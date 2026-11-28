@@ -1,7 +1,9 @@
 //! Local cross-mount move intent. A record is not proof that a move ran.
 use crate::FileIdentity;
 
+mod review;
 mod storage;
+pub use review::review_move_intent_contents;
 use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
