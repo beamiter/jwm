@@ -930,7 +930,7 @@ fn open_window_with_tabs(
         &copy_status,
     );
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
-    preview_ui::install(&window, &state, &selection, &status);
+    preview_ui::install(&window, &state, &selection, &views, &status);
     properties_ui::install(&window, &state, &selection, &status);
     index_search_ui::install(&window, &state, &status);
     folder_terminal_handoff::install(&window, &state, &status);
@@ -2831,6 +2831,140 @@ mod wayland_acceptance {
         assert_eq!(selection.selected(), saved);
         println!(
             "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
+        );
+
+        let near = "zzzz-reveal-a.txt";
+        let far = "zzzz-reveal-c.txt";
+        fs::write(source.join(near), b"nearby preview\n").unwrap();
+        for index in 0..160 {
+            std::os::unix::fs::symlink(
+                source.join(near),
+                source.join(format!("zzzz-reveal-b-{index:03}.link")),
+            )
+            .unwrap();
+        }
+        fs::write(source.join(far), b"far-away preview\n").unwrap();
+        until(
+            || {
+                rank(near)
+                    .zip(rank(far))
+                    .is_some_and(|(near, far)| far - near == 161)
+            },
+            "the two previewable files surround 160 skipped links",
+        );
+
+        let source_views = descendants(from.upcast_ref());
+        let primary = |widget: &gtk::Widget| {
+            widget
+                .downcast_ref::<gtk::ListView>()
+                .and_then(gtk::ListView::model)
+                .or_else(|| {
+                    widget
+                        .downcast_ref::<gtk::GridView>()
+                        .and_then(gtk::GridView::model)
+                })
+                .as_ref()
+                == Some(selection.upcast_ref::<gtk::SelectionModel>())
+        };
+        for (action, icons) in [("win.show-list", false), ("win.show-grid", true)] {
+            let view = source_views
+                .iter()
+                .find(|widget| {
+                    primary(widget)
+                        && if icons {
+                            widget.is::<gtk::GridView>()
+                        } else {
+                            widget.is::<gtk::ListView>()
+                        }
+                })
+                .unwrap();
+            gtk::prelude::WidgetExt::activate_action(&from, action, None).unwrap();
+            until(
+                || view.is_mapped() && view.height() > 0,
+                "primary view mapped",
+            );
+            let visible_item = |name: &str, selected: bool| {
+                descendants(view).into_iter().any(|widget| {
+                    let Some(label) = widget.downcast_ref::<gtk::Label>() else {
+                        return false;
+                    };
+                    if label.label().as_str() != name || !label.is_mapped() {
+                        return false;
+                    }
+                    let Some(bounds) = label.compute_bounds(view) else {
+                        return false;
+                    };
+                    if bounds.y() < 0.0
+                        || bounds.height() <= 0.0
+                        || bounds.y() + bounds.height() > view.height() as f32
+                        || hit_center(&from, label).is_none()
+                    {
+                        return false;
+                    }
+                    if !selected {
+                        return true;
+                    }
+                    let mut parent = label.parent();
+                    while let Some(widget) = parent {
+                        if &widget == view {
+                            break;
+                        }
+                        if widget.state_flags().contains(gtk::StateFlags::SELECTED) {
+                            return true;
+                        }
+                        parent = widget.parent();
+                    }
+                    false
+                })
+            };
+            gtk::prelude::WidgetExt::activate_action(
+                view,
+                "list.scroll-to-item",
+                Some(&rank(near).unwrap().to_variant()),
+            )
+            .unwrap();
+            until(|| visible_item(near, false), "near item is actually visible");
+            selection.set_selected(rank(far).unwrap());
+            pump_for(180);
+            assert!(
+                !visible_item(far, false),
+                "selection alone left the far item offscreen"
+            );
+
+            show_preview(near);
+            let owned = || {
+                app.windows().into_iter().find(|window| {
+                    window.is_mapped()
+                        && window.title().as_deref() == Some("JWM Files · Preview")
+                })
+            };
+            until(|| owned().is_some(), "preview maps for the near file");
+            let preview = owned().unwrap();
+            let title_at = |name: &str| {
+                descendants(preview.upcast_ref()).into_iter().find_map(|widget| {
+                    widget
+                        .downcast::<gtk::Label>()
+                        .ok()
+                        .filter(|label| label.label().ends_with(name))
+                })
+            };
+            until(|| title_at(near).is_some(), "preview owns the near file");
+            focus_preview(&preview, &title_at(near).unwrap());
+            key("ctrl+Page_Down");
+            until(
+                || title_at(far).is_some() && selection.selected() == rank(far).unwrap(),
+                "the preview advanced without closing and selected the far file",
+            );
+            assert!(preview.is_active(), "scroll must not focus the background pane");
+            key("Escape");
+            until(|| !preview.is_mapped(), "Escape still closes the same preview");
+            until(
+                || visible_item(far, true),
+                "the exact selected file is now visible in the parent viewport",
+            );
+        }
+        println!(
+            "GTK4 {backend_label} preview reveal: selected offscreen row and icon came into view without stealing popup focus"
         );
     }
 

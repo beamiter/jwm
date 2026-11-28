@@ -610,7 +610,9 @@ explicit preview request switches it to the newly selected file. An older
 read finishing later cannot overwrite the new view. With Quick Preview
 focused, **Ctrl+Page Up** and **Ctrl+Page Down** select and preview the previous
 or next regular file in the current directory. They skip directories
-and symbolic links, and stop at the ends. If the previewed item was
+and symbolic links, stop at the ends, and scroll the active list or icon
+view to the selected file without taking focus from Quick Preview.
+If the previewed item was
 replaced or the browser left its tab or directory, open a new preview
 to start stepping again.
 
