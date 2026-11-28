@@ -83,14 +83,9 @@ fn parent_at(parent: &DirectoryHandle, shown: &Path) -> io::Result<OwnedFd> {
     )?)
 }
 
-fn endpoint(
-    parent: &OwnedFd,
-    name: &std::ffi::OsStr,
-    expected: FileIdentity,
-) -> io::Result<()> {
+fn endpoint(parent: &OwnedFd, name: &std::ffi::OsStr, expected: FileIdentity) -> io::Result<()> {
     let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || identity(&stat) != expected
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || identity(&stat) != expected
     {
         return Err(invalid("move file selection changed"));
     }
@@ -114,7 +109,9 @@ fn prepare_with(
     intent: &MoveIntent,
     mut sync: impl FnMut(&OwnedFd) -> io::Result<()>,
 ) -> io::Result<u8> {
-    let bytes = intent.encode().ok_or_else(|| invalid("invalid move intent"))?;
+    let bytes = intent
+        .encode()
+        .ok_or_else(|| invalid("invalid move intent"))?;
     if source.identity() != intent.source_parent {
         return Err(invalid("move source directory changed"));
     }
@@ -124,7 +121,11 @@ fn prepare_with(
     if target.identity() != intent.destination_parent {
         return Err(invalid("move target directory changed"));
     }
-    endpoint(&target.fd, &intent.destination_name, intent.destination_file)?;
+    endpoint(
+        &target.fd,
+        &intent.destination_name,
+        intent.destination_file,
+    )?;
     match fs::mkdirat(&parent, ROOT, Mode::RWXU) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
@@ -160,7 +161,11 @@ fn prepare_with(
         if target.identity() != intent.destination_parent {
             return Err(invalid("move target directory changed"));
         }
-        endpoint(&target.fd, &intent.destination_name, intent.destination_file)?;
+        endpoint(
+            &target.fd,
+            &intent.destination_name,
+            intent.destination_file,
+        )?;
         return Ok(slot);
     }
     Err(io::Error::new(
@@ -177,7 +182,10 @@ pub fn read_move_intent(
     slot: u8,
 ) -> io::Result<MoveIntent> {
     if slot >= MOVE_INTENT_SLOTS {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown move slot"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unknown move slot",
+        ));
     }
     let parent = parent_at(source, displayed_source)?;
     let root = private_dir(&parent, ROOT)?;
@@ -205,13 +213,17 @@ pub fn read_move_intent(
     named_is(&parent, ROOT, &root)?;
     named_is(&root, &name, &dir)?;
     named_is(&dir, INTENT, &pin)?;
-    if crate::copy::content_observation(&stat) != crate::copy::content_observation(&fs::fstat(&pin)?) {
+    if crate::copy::content_observation(&stat)
+        != crate::copy::content_observation(&fs::fstat(&pin)?)
+    {
         return Err(invalid("move intent changed during read"));
     }
     parent_at(source, displayed_source)?;
     let value = MoveIntent::decode(&bytes).ok_or_else(|| invalid("invalid move intent"))?;
     if value.source_parent != source.identity() {
-        return Err(invalid("move record belongs to a different source directory"));
+        return Err(invalid(
+            "move record belongs to a different source directory",
+        ));
     }
     Ok(value)
 }
@@ -272,12 +284,24 @@ mod tests {
                 destination_path: to.clone(),
                 destination_name,
             };
-            Self { root, from, to, held, intent }
+            Self {
+                root,
+                from,
+                to,
+                held,
+                intent,
+            }
         }
 
         fn unchanged(&self) {
-            assert_eq!(files::read(self.from.join(&self.intent.source_name)).unwrap(), b"source");
-            assert_eq!(files::read(self.to.join(&self.intent.destination_name)).unwrap(), b"target");
+            assert_eq!(
+                files::read(self.from.join(&self.intent.source_name)).unwrap(),
+                b"source"
+            );
+            assert_eq!(
+                files::read(self.to.join(&self.intent.destination_name)).unwrap(),
+                b"target"
+            );
         }
     }
 
@@ -323,7 +347,10 @@ mod tests {
         let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
         assert_eq!(slot, 0);
         let reopened = DirectoryHandle::open(&f.from).unwrap();
-        assert_eq!(read_move_intent(&reopened, &f.from, slot).unwrap(), f.intent);
+        assert_eq!(
+            read_move_intent(&reopened, &f.from, slot).unwrap(),
+            f.intent
+        );
         assert_eq!(files::read_dir(f.from.join(ROOT)).unwrap().count(), 1);
         f.unchanged();
     }
@@ -383,11 +410,16 @@ mod tests {
             files::write(root.join(format!("{i:02}")), b"foreign").unwrap();
         }
         assert_eq!(
-            prepare_move_intent(&f.held, &f.from, &f.intent).unwrap_err().kind(),
+            prepare_move_intent(&f.held, &f.from, &f.intent)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::StorageFull
         );
         assert_eq!(files::read(root.join("00")).unwrap(), b"foreign");
-        assert_eq!(files::read_dir(root).unwrap().count(), usize::from(MOVE_INTENT_SLOTS));
+        assert_eq!(
+            files::read_dir(root).unwrap().count(),
+            usize::from(MOVE_INTENT_SLOTS)
+        );
         f.unchanged();
     }
 }

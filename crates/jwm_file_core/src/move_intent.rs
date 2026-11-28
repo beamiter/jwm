@@ -2,12 +2,12 @@
 use crate::FileIdentity;
 
 mod storage;
-pub use storage::{MOVE_INTENT_SLOTS, prepare_move_intent, read_move_intent};
 use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
+pub use storage::{MOVE_INTENT_SLOTS, prepare_move_intent, read_move_intent};
 
 const MAGIC: &[u8; 8] = b"JWMMOV01";
 const PATH_LIMIT: usize = 4096;
