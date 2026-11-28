@@ -20,6 +20,8 @@ mod local;
 mod mkdir;
 #[cfg(target_os = "linux")]
 mod move_file;
+#[cfg(target_os = "linux")]
+mod move_intent;
 mod name_find;
 #[cfg(target_os = "linux")]
 mod preview;
@@ -81,6 +83,10 @@ pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome};
 pub use move_file::{
     FolderMoveError, FolderMoveOutcome, FolderMoveSource, RegularMoveError, RegularMoveOutcome,
     RegularMoveSource, move_folder_no_replace, move_regular_no_replace,
+};
+#[cfg(target_os = "linux")]
+pub use move_intent::{
+    MOVE_INTENT_LIMIT, MOVE_INTENT_SLOTS, MoveIntent, prepare_move_intent, read_move_intent,
 };
 pub use name_find::NameQuery;
 #[cfg(target_os = "linux")]

@@ -242,7 +242,10 @@ Multi-item and cross-mount moves and move undo are not supported. The local
 provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
 observations during the check; a byte match is not permission to retire the
-source or proof that it cannot be modified afterwards.
+source or proof that it cannot be modified afterwards. A separate source-local
+move-intent record can be prepared and read by the provider for future
+recovery. It is not a copy receipt, does not move either file, and cannot
+establish that a future source hold is durable. No UI path uses it yet.
 
 ### Drag-copy one local file or folder between Files windows
 
