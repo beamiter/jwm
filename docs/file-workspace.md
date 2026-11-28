@@ -250,7 +250,9 @@ the 32 source-local slots without creating or cleaning state. A private
 reservation without a final record may still have a writer; ambiguous
 or unreadable names remain occupied. A readable historical record is not
 proof of durability, and a free observation does not reserve a slot.
-No UI path uses it yet.
+A read-only review can also compare both recorded files' current bytes.
+It rejects replaced endpoints or a changed record and cannot authorize
+moving or removing either file. No UI path uses it yet.
 
 ### Drag-copy one local file or folder between Files windows
 

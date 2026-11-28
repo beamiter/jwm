@@ -87,7 +87,7 @@ pub use move_file::{
 #[cfg(target_os = "linux")]
 pub use move_intent::{
     MOVE_INTENT_LIMIT, MOVE_INTENT_SLOTS, MoveIntent, MoveIntentSlot, inventory_move_intents,
-    prepare_move_intent, read_move_intent,
+    prepare_move_intent, read_move_intent, review_move_intent_contents,
 };
 pub use name_find::NameQuery;
 #[cfg(target_os = "linux")]

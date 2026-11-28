@@ -436,6 +436,68 @@ mod tests {
     }
 
     #[test]
+    fn move_review_reports_equal_or_different_without_editing_either_file() {
+        use crate::{Cancellation, ContentMatch, review_move_intent_contents};
+
+        let f = Fixture::new();
+        let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
+        let cancel = Cancellation::default();
+        assert_eq!(
+            review_move_intent_contents(&f.held, &f.from, slot, &f.intent, &cancel).unwrap(),
+            ContentMatch::Different
+        );
+        f.unchanged();
+
+        let destination = f.to.join(&f.intent.destination_name);
+        files::write(&destination, b"source").unwrap();
+        assert_eq!(
+            review_move_intent_contents(&f.held, &f.from, slot, &f.intent, &cancel).unwrap(),
+            ContentMatch::Equal
+        );
+        assert_eq!(files::read(&destination).unwrap(), b"source");
+        assert_eq!(
+            files::read(f.from.join(&f.intent.source_name)).unwrap(),
+            b"source"
+        );
+        assert_eq!(read_move_intent(&f.held, &f.from, slot).unwrap(), f.intent);
+    }
+
+    #[test]
+    fn move_review_rejects_stale_record_replaced_endpoint_and_cancelled_work() {
+        use crate::{Cancellation, ContentVerifyError, review_move_intent_contents};
+
+        let f = Fixture::new();
+        let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
+        let cancel = Cancellation::default();
+        let mut stale = f.intent.clone();
+        stale.destination_name = "another-name".into();
+        assert!(matches!(
+            review_move_intent_contents(&f.held, &f.from, slot, &stale, &cancel),
+            Err(ContentVerifyError::SelectionChanged)
+        ));
+
+        let target = f.to.join(&f.intent.destination_name);
+        let old = f.to.join("old-target");
+        files::rename(&target, &old).unwrap();
+        files::write(&target, b"source").unwrap();
+        assert!(matches!(
+            review_move_intent_contents(&f.held, &f.from, slot, &f.intent, &cancel),
+            Err(ContentVerifyError::SelectionChanged)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            review_move_intent_contents(&f.held, &f.from, slot, &f.intent, &cancel),
+            Err(ContentVerifyError::Cancelled)
+        ));
+        assert_eq!(files::read(&old).unwrap(), b"target");
+        assert_eq!(files::read(&target).unwrap(), b"source");
+        assert_eq!(
+            files::read(f.from.join(&f.intent.source_name)).unwrap(),
+            b"source"
+        );
+    }
+
+    #[test]
     fn move_intent_explicit_create_syncs_then_reopens_without_editing_endpoints() {
         let f = Fixture::new();
         assert_eq!(
