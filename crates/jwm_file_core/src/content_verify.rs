@@ -73,8 +73,8 @@ fn observation(stat: &Stat) -> Result<crate::CopyObservation, ContentVerifyError
 
 impl ContentSelection<'_> {
     fn verify_parent(&self) -> Result<(), ContentVerifyError> {
-        let path = DirectoryHandle::open_without_symlinks(self.displayed_parent)
-            .map_err(path_error)?;
+        let path =
+            DirectoryHandle::open_without_symlinks(self.displayed_parent).map_err(path_error)?;
         if path.identity() != self.parent.identity() {
             return Err(ContentVerifyError::SelectionChanged);
         }
@@ -114,8 +114,8 @@ impl ContentSelection<'_> {
     ) -> Result<(), ContentVerifyError> {
         self.verify_parent()?;
         let pin = fs::fstat(file).map_err(io_error)?;
-        let name = fs::statat(&self.parent.fd, self.name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io_error)?;
+        let name =
+            fs::statat(&self.parent.fd, self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_error)?;
         if observation(&pin)? != expected || observation(&name)? != expected {
             return Err(ContentVerifyError::SelectionChanged);
         }
@@ -215,7 +215,10 @@ mod tests {
                 .canonicalize()
                 .unwrap()
                 .join(format!("jwm-content-{}-{now}", std::process::id()));
-            std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
             let parent = DirectoryHandle::open(&root).unwrap();
             Self { root, parent }
         }
