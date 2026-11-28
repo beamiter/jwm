@@ -3509,8 +3509,16 @@ mod wayland_acceptance {
             || compare_result.text().starts_with("内容不同"),
             "same-name same-size comparison reports different bytes",
         );
-        assert!(compare_result.text().contains(&start.join("before.txt").display().to_string()));
-        assert!(compare_result.text().contains(&destination.display().to_string()));
+        assert!(
+            compare_result
+                .text()
+                .contains(&start.join("before.txt").display().to_string())
+        );
+        assert!(
+            compare_result
+                .text()
+                .contains(&destination.display().to_string())
+        );
         paste_right.emit_clicked();
         let copy_noticed = |needle: &str| {
             descendants(window.upcast_ref()).iter().any(|widget| {

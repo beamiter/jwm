@@ -176,7 +176,10 @@ fn browse_widgets(
                         &source.entries,
                         source.path(),
                         left.selected(),
-                        (source.comparison_scan_epoch, check.left_selection_epoch.get()),
+                        (
+                            source.comparison_scan_epoch,
+                            check.left_selection_epoch.get(),
+                        ),
                     )?,
                     right: content_check::Snapshot::selected(
                         target.parent.as_ref()?,

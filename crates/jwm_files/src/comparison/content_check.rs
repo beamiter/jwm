@@ -36,7 +36,12 @@ impl Check {
         if let Some(cancel) = self.running.borrow().as_ref() {
             cancel.cancel();
         }
-        if let Some(label) = self.result.borrow().as_ref().and_then(|label| label.upgrade()) {
+        if let Some(label) = self
+            .result
+            .borrow()
+            .as_ref()
+            .and_then(|label| label.upgrade())
+        {
             label.set_text(HINT);
             label.set_tooltip_text(None);
         }
