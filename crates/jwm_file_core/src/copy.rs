@@ -91,6 +91,9 @@ pub enum CopyEvidence {
     Recorded,
     /// The current name could not be tied to the output. Do not retry automatically.
     Unattributed,
+    /// The destination was linked but a directory sync could not be confirmed.
+    /// Do not retry or remove the source based on this result.
+    DestinationSyncUnconfirmed(io::Error),
     /// The link completed but persistence of its observation is uncertain.
     RecordUnavailable(io::Error),
 }
@@ -125,6 +128,7 @@ struct CopyTracking<'a> {
     intent: Option<CopyJournalReservation>,
     intent_error: Option<io::Error>,
     evidence: CopyEvidence,
+    sync_destination: fn(&DirectoryHandle) -> io::Result<()>,
 }
 
 impl CopyTracking<'_> {
@@ -172,6 +176,18 @@ impl CopyTracking<'_> {
         else {
             return;
         };
+        if matches!(self.namespace, JournalNamespace::Managed) {
+            if let Err(error) = (self.sync_destination)(destination) {
+                self.evidence = CopyEvidence::DestinationSyncUnconfirmed(error);
+                return;
+            }
+            // The directory entry can change while fsync is in progress.
+            if observe_linked_copy(destination, displayed_parent, name, output).as_ref()
+                != Some(&observation)
+            {
+                return;
+            }
+        }
         let record = CopyJournalRecord {
             destination_parent: displayed_parent.into(),
             parent: destination.identity(),
@@ -183,6 +199,19 @@ impl CopyTracking<'_> {
             Err(error) => CopyEvidence::RecordUnavailable(error),
         };
     }
+}
+
+fn sync_destination_directory(destination: &DirectoryHandle) -> io::Result<()> {
+    // DirectoryHandle can own an O_PATH fd. Open "." on that handle rather
+    // than resolving the display path again, and sync the exact directory.
+    let fd = fs::openat(
+        &destination.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    fs::fsync(&fd)?;
+    Ok(())
 }
 
 fn observe_linked_copy(
@@ -442,13 +471,15 @@ impl DirectoryHandle {
             state_base,
             cancel,
             JournalNamespace::Prototype,
+            sync_destination_directory,
         )
     }
 
     /// Explicit managed-journal copy of one local regular file without replacement.
     /// Does not fall back to normal or prototype copy if the intent cannot be
-    /// saved. A linked destination is still a success if only the publication
-    /// evidence cannot be persisted. No rollback or directory sync is implied.
+    /// saved. After link, sync the destination directory and recheck the
+    /// precise output before recording publication. If sync or evidence
+    /// fails after link, the result reflects uncertainty, never a retry or rollback.
     pub fn copy_regular_managed(
         &self,
         source: CopySource<'_>,
@@ -462,6 +493,7 @@ impl DirectoryHandle {
             state_base,
             cancel,
             JournalNamespace::Managed,
+            sync_destination_directory,
         )
     }
 
@@ -472,6 +504,7 @@ impl DirectoryHandle {
         state_base: &DirectoryHandle,
         cancel: &Cancellation,
         namespace: JournalNamespace,
+        sync_destination: fn(&DirectoryHandle) -> io::Result<()>,
     ) -> Result<TrackedCopyReceipt, TrackedCopyError> {
         let mut tracking = CopyTracking {
             namespace,
@@ -479,6 +512,7 @@ impl DirectoryHandle {
             intent: None,
             intent_error: None,
             evidence: CopyEvidence::Unattributed,
+            sync_destination,
         };
         let result = self.copy_with_naming(
             source,
@@ -745,6 +779,10 @@ mod tests {
 
     impl TrackedFixture {
         fn new() -> Self {
+            Self::new_in(&std::env::temp_dir())
+        }
+
+        fn new_in(parent: &Path) -> Self {
             use std::os::unix::fs::DirBuilderExt;
 
             let now = std::time::SystemTime::now()
@@ -752,7 +790,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let name = format!("jwm-tracked-copy-{}-{now}", std::process::id());
-            let path = std::env::temp_dir().join(name);
+            let path = parent.join(name);
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&path)
@@ -773,12 +811,21 @@ mod tests {
             cancel: &Cancellation,
             namespace: JournalNamespace,
         ) -> Result<TrackedCopyReceipt, TrackedCopyError> {
+            self.copy_to(&self.0.join("to"), cancel, namespace, None)
+        }
+
+        fn copy_to(
+            &self,
+            to_path: &Path,
+            cancel: &Cancellation,
+            namespace: JournalNamespace,
+            sync: Option<fn(&DirectoryHandle) -> io::Result<()>>,
+        ) -> Result<TrackedCopyReceipt, TrackedCopyError> {
             use std::os::unix::fs::MetadataExt;
 
             let from_path = self.0.join("from");
-            let to_path = self.0.join("to");
             let from = DirectoryHandle::open(&from_path).unwrap();
-            let to = DirectoryHandle::open(&to_path).unwrap();
+            let to = DirectoryHandle::open(to_path).unwrap();
             let state = DirectoryHandle::open(&self.0.join("state")).unwrap();
             let original = std::fs::metadata(from_path.join("file")).unwrap();
             let source = CopySource {
@@ -791,9 +838,12 @@ mod tests {
                 },
             };
             let destination = CopyDestination {
-                displayed_parent: &to_path,
+                displayed_parent: to_path,
                 name: OsStr::new("target"),
             };
+            if let Some(sync) = sync {
+                return to.copy_with_journal(source, destination, &state, cancel, namespace, sync);
+            }
             match namespace {
                 JournalNamespace::Prototype => {
                     to.copy_regular_tracked(source, destination, &state, cancel)
@@ -837,6 +887,148 @@ mod tests {
         assert!(!f.0.join("state/jwm-files-copy-journal-v1").exists());
         assert_eq!(std::fs::read(f.0.join("from/file")).unwrap(), b"original");
         assert_eq!(std::fs::read(f.0.join("to/target")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn managed_copy_syncs_the_link_before_recording_publication() {
+        let f = TrackedFixture::new();
+        let receipt = f
+            .copy_to(
+                &f.0.join("to"),
+                &Cancellation::default(),
+                JournalNamespace::Managed,
+                Some(|directory| {
+                    let linked = fs::statat(&directory.fd, "target", AtFlags::SYMLINK_NOFOLLOW)?;
+                    assert_eq!(linked.st_size, 8);
+                    assert!(
+                        fs::statat(
+                            &directory.fd,
+                            "../state/jwm-files-copy-journal-v2/00/intent",
+                            AtFlags::SYMLINK_NOFOLLOW
+                        )
+                        .is_ok()
+                    );
+                    assert!(matches!(
+                        fs::statat(
+                            &directory.fd,
+                            "../state/jwm-files-copy-journal-v2/00/published",
+                            AtFlags::SYMLINK_NOFOLLOW,
+                        ),
+                        Err(Errno::NOENT)
+                    ));
+                    sync_destination_directory(directory)
+                }),
+            )
+            .unwrap();
+        assert!(matches!(receipt.evidence, CopyEvidence::Recorded));
+        assert_eq!(std::fs::read(f.0.join("from/file")).unwrap(), b"original");
+        assert_eq!(std::fs::read(f.0.join("to/target")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn managed_copy_directory_sync_failure_is_published_without_retry() {
+        let f = TrackedFixture::new();
+        let receipt = f
+            .copy_to(
+                &f.0.join("to"),
+                &Cancellation::default(),
+                JournalNamespace::Managed,
+                Some(|_| {
+                    Err(io::Error::other(
+                        "simulated destination directory sync failure",
+                    ))
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            receipt.evidence,
+            CopyEvidence::DestinationSyncUnconfirmed(_)
+        ));
+        let journal = f.0.join("state/jwm-files-copy-journal-v2/00");
+        assert!(journal.join("intent").exists());
+        assert!(!journal.join("published").exists());
+        assert_eq!(std::fs::read(f.0.join("to/target")).unwrap(), b"original");
+        assert_eq!(std::fs::read(f.0.join("from/file")).unwrap(), b"original");
+        assert!(matches!(
+            f.copy_using(&Cancellation::default(), JournalNamespace::Managed),
+            Err(TrackedCopyError::Copy {
+                error: CopyError::DestinationExists,
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(f.0.join("to/target")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn managed_copy_rechecks_the_exact_link_after_directory_sync() {
+        let f = TrackedFixture::new();
+        let receipt = f
+            .copy_to(
+                &f.0.join("to"),
+                &Cancellation::default(),
+                JournalNamespace::Managed,
+                Some(|directory| {
+                    fs::renameat(&directory.fd, "target", &directory.fd, "original-link")?;
+                    let mut replacement = File::from(fs::openat(
+                        &directory.fd,
+                        "target",
+                        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                        Mode::RUSR | Mode::WUSR,
+                    )?);
+                    replacement.write_all(b"sentinel")?;
+                    sync_destination_directory(directory)
+                }),
+            )
+            .unwrap();
+        assert!(matches!(receipt.evidence, CopyEvidence::Unattributed));
+        let journal = f.0.join("state/jwm-files-copy-journal-v2/00");
+        assert!(journal.join("intent").exists());
+        assert!(!journal.join("published").exists());
+        assert_eq!(std::fs::read(f.0.join("to/target")).unwrap(), b"sentinel");
+        assert_eq!(
+            std::fs::read(f.0.join("to/original-link")).unwrap(),
+            b"original"
+        );
+        assert_eq!(std::fs::read(f.0.join("from/file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn managed_copy_syncs_a_destination_on_another_device_without_source_removal() {
+        use std::os::unix::fs::MetadataExt;
+
+        let source = TrackedFixture::new_in(Path::new("/tmp"));
+        let target = TrackedFixture::new_in(Path::new("/dev/shm"));
+        let from_path = source.0.join("from/file");
+        let to_path = target.0.join("to");
+        let before = std::fs::metadata(&from_path).unwrap();
+        assert_ne!(before.dev(), std::fs::metadata(&to_path).unwrap().dev());
+        let receipt = source
+            .copy_to(
+                &to_path,
+                &Cancellation::default(),
+                JournalNamespace::Managed,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(receipt.evidence, CopyEvidence::Recorded));
+        assert_eq!(std::fs::read(to_path.join("target")).unwrap(), b"original");
+        assert_eq!(std::fs::read(&from_path).unwrap(), b"original");
+        assert_eq!(std::fs::metadata(&from_path).unwrap().ino(), before.ino());
+    }
+
+    #[test]
+    fn prototype_copy_keeps_its_existing_directory_sync_contract() {
+        let f = TrackedFixture::new();
+        let receipt = f
+            .copy_to(
+                &f.0.join("to"),
+                &Cancellation::default(),
+                JournalNamespace::Prototype,
+                Some(|_| panic!("prototype copy must not request managed directory sync")),
+            )
+            .unwrap();
+        assert!(matches!(receipt.evidence, CopyEvidence::Recorded));
+        assert_eq!(f.review(receipt.slot), crate::CopyReview::MetadataMatches);
     }
 
     #[test]

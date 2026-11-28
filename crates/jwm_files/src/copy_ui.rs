@@ -425,6 +425,9 @@ pub(super) fn managed_copy_notice(receipt: TrackedCopyReceipt) -> String {
     let slot = receipt.slot + 1;
     match receipt.evidence {
         CopyEvidence::Recorded => format!("已复制并保存记录 {slot:02}。"),
+        CopyEvidence::DestinationSyncUnconfirmed(_) => {
+            format!("已复制，目标目录写入未确认。请核对目标和记录 {slot:02}，勿重复粘贴。")
+        }
         CopyEvidence::Unattributed | CopyEvidence::RecordUnavailable(_) => {
             format!("已写入目标，但记录 {slot:02} 未能确认结果。请检查目标，不要直接重试。")
         }
