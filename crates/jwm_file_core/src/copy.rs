@@ -900,12 +900,14 @@ mod tests {
                 Some(|directory| {
                     let linked = fs::statat(&directory.fd, "target", AtFlags::SYMLINK_NOFOLLOW)?;
                     assert_eq!(linked.st_size, 8);
-                    assert!(fs::statat(
-                        &directory.fd,
-                        "../state/jwm-files-copy-journal-v2/00/intent",
-                        AtFlags::SYMLINK_NOFOLLOW
-                    )
-                    .is_ok());
+                    assert!(
+                        fs::statat(
+                            &directory.fd,
+                            "../state/jwm-files-copy-journal-v2/00/intent",
+                            AtFlags::SYMLINK_NOFOLLOW
+                        )
+                        .is_ok()
+                    );
                     assert!(matches!(
                         fs::statat(
                             &directory.fd,
@@ -932,7 +934,9 @@ mod tests {
                 &Cancellation::default(),
                 JournalNamespace::Managed,
                 Some(|_| {
-                    Err(io::Error::other("simulated destination directory sync failure"))
+                    Err(io::Error::other(
+                        "simulated destination directory sync failure",
+                    ))
                 }),
             )
             .unwrap();
