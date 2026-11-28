@@ -2,6 +2,8 @@
 //! Providers may block; front ends must invoke them off the UI thread.
 
 #[cfg(target_os = "linux")]
+mod content_verify;
+#[cfg(target_os = "linux")]
 mod copy;
 #[cfg(target_os = "linux")]
 mod copy_batch;
@@ -45,6 +47,10 @@ mod tree_copy_stage;
 #[cfg(target_os = "linux")]
 mod watch;
 
+#[cfg(target_os = "linux")]
+pub use content_verify::{
+    ContentMatch, ContentSelection, ContentVerifyError, compare_regular_content,
+};
 #[cfg(target_os = "linux")]
 pub use copy::{
     CopyDestination, CopyError, CopyEvidence, CopyReceipt, CopySiblingReceipt, CopySource,

@@ -238,7 +238,11 @@ even across mounts. It keeps the original and any existing destination
 name. Once the copy starts, the pending cut is consumed so a later
 **Ctrl+V** cannot move the original. Normal **Ctrl+V** never falls back
 to copy across mounts, and comparison-pane paste still does not use cuts.
-Multi-item and cross-mount moves and move undo are not supported.
+Multi-item and cross-mount moves and move undo are not supported. The local
+provider's read-only content check can compare exact regular-file selections
+without changing either name. It rejects changed selections and file
+observations during the check; a byte match is not permission to retire the
+source or proof that it cannot be modified afterwards.
 
 ### Drag-copy one local file or folder between Files windows
 
