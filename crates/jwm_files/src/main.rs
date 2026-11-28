@@ -229,6 +229,7 @@ struct MutationWork {
 
 enum MutationOutcome {
     FileOperation,
+    NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
     MoveUnverified,
@@ -275,8 +276,8 @@ impl Mutation {
     ) -> Result<MutationOutcome, String> {
         match self {
             Self::NewFolder => parent
-                .create_directory_at(path, name)
-                .map(|_| MutationOutcome::FileOperation)
+                .create_directory_synced_at(path, name)
+                .map(|outcome| MutationOutcome::NewFolder(outcome, name.to_os_string()))
                 .map_err(|e| e.to_string()),
             Self::Rename { source, identity } => parent
                 .rename_child_recorded(path, source, *identity, name)
@@ -1546,6 +1547,20 @@ fn open_window_with_tabs(
                     None
                 }
                 MutationOutcome::FileOperation => None,
+                MutationOutcome::NewFolder(outcome, name) => {
+                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
+                        outcome
+                    {
+                        let target = trash_ui::display_path(work.path.join(name).as_os_str());
+                        copy_ui::notice(
+                            &copy_status,
+                            &format!(
+                                "文件夹已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
+                            ),
+                        );
+                    }
+                    None
+                }
                 MutationOutcome::CopyAsSibling(name) => Some(name),
                 MutationOutcome::ManagedCopy(receipt) => {
                     managed_copy = Some(receipt);

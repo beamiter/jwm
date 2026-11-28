@@ -52,6 +52,20 @@ fn creates_one_unicode_child_without_overwriting_anything() {
 }
 
 #[test]
+fn synced_mkdir_creates_unicode_child_in_the_held_parent() {
+    use jwm_file_core::MakeDirectoryOutcome;
+
+    let root = Fixture::new();
+    let parent = DirectoryHandle::open(&root.0).unwrap();
+    let name = OsStr::new("新文件夹");
+    assert!(matches!(
+        parent.create_directory_synced_at(&root.0, name).unwrap(),
+        MakeDirectoryOutcome::Created
+    ));
+    assert!(root.0.join(name).is_dir());
+}
+
+#[test]
 fn invalid_or_multicomponent_names_are_rejected() {
     let root = Fixture::new();
     let parent = DirectoryHandle::open(&root.0).unwrap();

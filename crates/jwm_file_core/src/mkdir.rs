@@ -21,6 +21,13 @@ pub enum MakeDirectoryError {
     Io(io::Error),
 }
 
+/// Result of creating a child and attempting to sync its parent directory.
+#[derive(Debug)]
+pub enum MakeDirectoryOutcome {
+    Created,
+    CreatedSyncUnconfirmed(io::Error),
+}
+
 impl fmt::Display for MakeDirectoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -133,6 +140,42 @@ impl DirectoryHandle {
         self.create_directory(name)
     }
 
+    /// Create an immediate child and sync the held parent directory. A sync
+    /// error happens after mkdir and must not be handled as a failed creation.
+    /// This does not sync ancestors or guarantee recovery after a crash.
+    pub fn create_directory_synced_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+    ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
+        self.create_directory_then_sync(displayed_path, name, Self::sync_entries)
+    }
+
+    fn create_directory_then_sync(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+        sync: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
+        self.create_directory_at(displayed_path, name)?;
+        Ok(match sync(self) {
+            Ok(()) => MakeDirectoryOutcome::Created,
+            Err(error) => MakeDirectoryOutcome::CreatedSyncUnconfirmed(error),
+        })
+    }
+
+    fn sync_entries(&self) -> io::Result<()> {
+        // The held fd can be O_PATH; reopen "." relative to it for fsync.
+        let fd = fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fs::fsync(&fd)?;
+        Ok(())
+    }
+
     /// Create only a single immediate child. Never replace an existing item
     /// or recursively create missing parents. The process umask still applies.
     /// If the parent is renamed, the operation remains bound to this handle.
@@ -148,4 +191,60 @@ impl DirectoryHandle {
 pub(crate) fn single_name(name: &OsStr) -> bool {
     matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
         && !name.as_encoded_bytes().contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn mkdir_sync_runs_only_after_creation_and_keeps_unconfirmed_folder() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("jwm-mkdir-sync-{}-{now}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let shown = root.join("shown");
+        let moved = root.join("moved");
+        let name = OsStr::new("child");
+        std::fs::create_dir(&shown).unwrap();
+        let parent = DirectoryHandle::open(&shown).unwrap();
+        let result = parent
+            .create_directory_then_sync(&shown, name, |held| {
+                assert_eq!(held.identity(), parent.identity());
+                assert!(shown.join(name).is_dir());
+                std::fs::rename(&shown, &moved).unwrap();
+                std::fs::create_dir(&shown).unwrap();
+                Err(io::Error::other("injected sync failure"))
+            })
+            .unwrap();
+        assert!(matches!(
+            result,
+            MakeDirectoryOutcome::CreatedSyncUnconfirmed(error)
+                if error.to_string() == "injected sync failure"
+        ));
+        assert!(moved.join(name).is_dir());
+        assert!(!shown.join(name).exists());
+        assert!(matches!(
+            parent.create_directory_then_sync(&shown, name, |_| panic!("replaced parent")),
+            Err(MakeDirectoryError::ParentChanged)
+        ));
+        assert!(matches!(
+            parent.create_directory_then_sync(&moved, name, |_| panic!("existing child")),
+            Err(MakeDirectoryError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
+        ));
+    }
 }

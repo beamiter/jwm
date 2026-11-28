@@ -406,9 +406,12 @@ or physical Linux desktop.
 The toolbar action or Ctrl+Shift+N creates one named folder in the currently
 opened Linux directory. A worker uses the same directory handle as the scan,
 and rejects a path that no longer points to that directory. It also rejects
-multiple path components and never replaces an existing item. The UI refreshes
-the directory on success when it is still current. Copy, move, rename,
-Trash, and crash recovery are not included in this operation slice.
+multiple path components and never replaces an existing item. After creation,
+the worker syncs the held parent directory, not the displayed path. If that
+sync cannot be confirmed, the folder is not removed and the UI asks you to
+check the target instead of retrying. The UI refreshes after creation when
+the same directory is still current. This does not sync ancestors or provide
+power-loss recovery.
 
 ### Directory history
 
