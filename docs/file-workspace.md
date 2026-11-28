@@ -608,7 +608,7 @@ it when focus is not on a preview toggle.
 The dialog shows the full source path. When it is already open, another
 explicit preview request switches it to the newly selected file. An older
 read finishing later cannot overwrite the new view. With Quick Preview
-focused, **Alt+Left** and **Alt+Right** select and preview the previous
+focused, **Ctrl+Page Up** and **Ctrl+Page Down** select and preview the previous
 or next regular file in the current directory. They skip directories
 and symbolic links, and stop at the ends. If the previewed item was
 replaced or the browser left its tab or directory, open a new preview

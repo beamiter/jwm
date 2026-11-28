@@ -326,7 +326,7 @@ impl PreviewState {
         if let Some(heading) = view.heading.upgrade() {
             heading.set_text(&source);
             heading.set_tooltip_text(Some(&format!(
-                "{source}\nAlt+← / Alt+→：上一个 / 下一个文件"
+                "{source}\nCtrl+Page Up / Ctrl+Page Down：上一个 / 下一个文件"
             )));
         }
         view.body.take();
@@ -567,16 +567,16 @@ impl PreviewState {
         let choices = [source_toggle.downgrade(), image_size.downgrade()];
         let preview = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            if matches!(key, gtk::gdk::Key::Left | gtk::gdk::Key::Right)
-                && modifiers.contains(gtk::gdk::ModifierType::ALT_MASK)
+            if matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
+                && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.intersects(
-                    gtk::gdk::ModifierType::CONTROL_MASK
+                    gtk::gdk::ModifierType::ALT_MASK
                         | gtk::gdk::ModifierType::SHIFT_MASK
                         | gtk::gdk::ModifierType::SUPER_MASK,
                 )
             {
                 if let Some(preview) = preview.upgrade() {
-                    let _ = preview.step(key == gtk::gdk::Key::Right);
+                    let _ = preview.step(key == gtk::gdk::Key::Page_Down);
                 }
                 return glib::Propagation::Stop;
             }

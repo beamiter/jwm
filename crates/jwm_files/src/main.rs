@@ -2773,21 +2773,22 @@ mod wayland_acceptance {
                         })
                     })
             };
-            until(matches, "the same preview shows the exact sibling path and body");
+            let description = format!("the same preview shows {name} with exact text");
+            until(matches, &description);
         };
         at(a, "first neighbor\n");
         focus_preview(&popup, &heading().unwrap());
-        key("alt+Right");
+        key("ctrl+Page_Down");
         at(c, "old third neighbor\n");
         assert_eq!(selection.selected(), rank(c).unwrap());
-        key("alt+Right");
+        key("ctrl+Page_Down");
         pump_for(300);
         assert_eq!(selection.selected(), rank(c).unwrap());
         at(c, "old third neighbor\n");
-        key("alt+Left");
+        key("ctrl+Page_Up");
         at(a, "first neighbor\n");
         assert_eq!(selection.selected(), rank(a).unwrap());
-        key("alt+Right");
+        key("ctrl+Page_Down");
         at(c, "old third neighbor\n");
 
         let old_model = from_model.item(rank(c).unwrap()).unwrap();
@@ -2803,14 +2804,14 @@ mod wayland_acceptance {
             "watcher committed a replacement at the same native leaf",
         );
         let saved = selection.selected();
-        key("alt+Left");
+        key("ctrl+Page_Up");
         pump_for(300);
         at(c, "old third neighbor\n");
         assert_eq!(selection.selected(), saved);
 
         show_preview(c);
         at(c, "new third neighbor\n");
-        key("alt+Left");
+        key("ctrl+Page_Up");
         at(a, "first neighbor\n");
         let old_model = from_model.item(rank(a).unwrap()).unwrap();
         gtk::prelude::WidgetExt::activate_action(&from, "win.new-tab", None).unwrap();
@@ -2824,12 +2825,12 @@ mod wayland_acceptance {
         );
         let saved = selection.selected();
         focus_preview(&popup, &heading().unwrap());
-        key("alt+Right");
+        key("ctrl+Page_Down");
         pump_for(300);
         at(a, "first neighbor\n");
         assert_eq!(selection.selected(), saved);
         println!(
-            "GTK4 {backend_label} preview siblings: real Alt arrows skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
+            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
         );
     }
 
