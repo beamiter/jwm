@@ -254,6 +254,7 @@ struct PreviewState {
     browser: Weak<RefCell<Browser>>,
     owner: glib::WeakRef<gtk::ApplicationWindow>,
     selection: glib::WeakRef<gtk::SingleSelection>,
+    primary_views: glib::WeakRef<gtk::Stack>,
     cursor: RefCell<Option<PreviewCursor>>,
     current: RefCell<Option<View>>,
     running: RefCell<Option<Cancellation>>,
@@ -297,9 +298,36 @@ impl PreviewState {
             }
             self.cursor.borrow().as_ref()?.step(&browser, forward)?
         };
-        selection.set_selected(u32::try_from(cursor.position).ok()?);
+        let row = u32::try_from(cursor.position).ok()?;
+        selection.set_selected(row);
+        if selection.selected() == row && committed(&selection, &state.borrow()) {
+            self.scroll_primary_to(&selection, row);
+        }
         self.show(&parent, cursor);
         Some(())
+    }
+
+    fn scroll_primary_to(&self, selection: &gtk::SingleSelection, row: u32) {
+        let Some(view) = self
+            .primary_views
+            .upgrade()
+            .and_then(|stack| stack.visible_child().and_downcast::<gtk::ScrolledWindow>())
+            .and_then(|scroll| scroll.child())
+            .filter(|view| view.is_mapped())
+        else {
+            return;
+        };
+        let model = view
+            .downcast_ref::<gtk::ListView>()
+            .and_then(gtk::ListView::model)
+            .or_else(|| {
+                view.downcast_ref::<gtk::GridView>()
+                    .and_then(gtk::GridView::model)
+            });
+        if model.as_ref() == Some(selection.upcast_ref::<gtk::SelectionModel>()) {
+            // Do not move GTK focus to a row behind the still-open popup.
+            let _ = view.activate_action("list.scroll-to-item", Some(&row.to_variant()));
+        }
     }
 
     fn show(self: &Rc<Self>, parent: &gtk::ApplicationWindow, cursor: PreviewCursor) {
@@ -628,6 +656,7 @@ pub(super) fn install(
     parent: &gtk::ApplicationWindow,
     state: &Shared,
     selection: &gtk::SingleSelection,
+    primary_views: &gtk::Stack,
     status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("quick-preview", None);
@@ -637,6 +666,7 @@ pub(super) fn install(
         browser: Rc::downgrade(&state),
         owner: parent.downgrade(),
         selection: selection.downgrade(),
+        primary_views: primary_views.downgrade(),
         ..PreviewState::default()
     });
     parent.connect_destroy({

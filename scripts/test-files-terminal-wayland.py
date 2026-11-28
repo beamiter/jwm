@@ -209,6 +209,7 @@ def run(args, root, log):
                 "GTK4 Wayland preview keyboard: Space toggled focused Markdown source; Escape and ordinary Space closed",
                 "GTK4 Wayland image zoom: small fit stayed native; original reused the texture, scrolled both axes, and reset on the next file",
                 "GTK4 Wayland preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab",
+                "GTK4 Wayland preview reveal: selected offscreen row and icon came into view without stealing popup focus",
             ):
                 assert output.count(marker) == 1, marker
                 print(marker)
