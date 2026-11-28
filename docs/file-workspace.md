@@ -481,6 +481,12 @@ the confirmed folder, is disabled during navigation, and never replaces
 a same-name file. The right pane does not redirect the main pane's file
 shortcuts, rename, delete, or support drag-and-drop. F3 closes it.
 
+For a read-only content check, select one regular file in each pane and
+click **比较文件内容**. The result names both paths and distinguishes a
+byte match, differing contents, and inability to verify. Changing either
+selection or directory invalidates the pending result; no copy, move, or
+deletion is performed.
+
 ### Separate windows
 
 **Ctrl+N** or **操作 → 新建窗口** opens a second browser at the last

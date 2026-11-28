@@ -13,7 +13,14 @@ use jwm_file_core::{
     DirectoryChange, DirectoryHandle, FileEntry, FileKind, ListOptions, LocalProvider, Location,
     ScanId, ScanWorker,
 };
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
+
+mod content_check;
 
 pub(super) const FOCUS_CLASS: &str = "jwm-files-readonly-comparison";
 
@@ -25,10 +32,14 @@ struct State {
     entries: Arc<Vec<FileEntry>>,
     parent: Option<Arc<DirectoryHandle>>,
     watched: Option<ScanId>,
+    scan_epoch: u64,
+    check: Rc<content_check::Check>,
 }
 
 impl State {
     fn request(&mut self, destination: Destination) {
+        self.scan_epoch = self.scan_epoch.wrapping_add(1);
+        self.check.invalidate();
         let id = self.scanner.submit(
             Location::Local(destination.path().to_path_buf()),
             ListOptions::default(),
@@ -40,6 +51,8 @@ impl State {
 fn browse_widgets(
     initial: PathBuf,
     source: &crate::Shared,
+    left_selection: &gtk::SingleSelection,
+    check: &Rc<content_check::Check>,
     buffer: &CopyBuffer,
     copy_status: &gtk::Label,
 ) -> Result<(gtk::Box, glib::JoinHandle<()>), std::io::Error> {
@@ -53,6 +66,8 @@ fn browse_widgets(
         entries: Arc::default(),
         parent: None,
         watched: None,
+        scan_epoch: 0,
+        check: check.clone(),
     }));
     let pane = gtk::Box::new(gtk::Orientation::Vertical, 6);
     pane.set_hexpand(true);
@@ -109,6 +124,71 @@ fn browse_widgets(
     let selection = gtk::SingleSelection::new(Some(model.clone()));
     selection.set_autoselect(false);
     selection.set_can_unselect(true);
+    let compare = gtk::Button::with_label("比较文件内容");
+    compare.set_tooltip_text(Some("只读比较两栏所选的普通文件，不修改文件"));
+    pane.append(&compare);
+    let result = gtk::Label::new(Some(content_check::HINT));
+    result.set_widget_name("jwm-files-content-comparison");
+    result.set_xalign(0.0);
+    result.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    result.set_lines(3);
+    result.set_max_width_chars(40);
+    result.set_selectable(true);
+    pane.append(&result);
+    check.attach(&result);
+    let right_epoch = Rc::new(Cell::new(0u64));
+    selection.connect_selected_notify({
+        let (epoch, check) = (right_epoch.clone(), check.clone());
+        move |_| {
+            epoch.set(epoch.get().wrapping_add(1));
+            check.invalidate();
+        }
+    });
+    compare.connect_clicked({
+        let (result, check) = (result.clone(), check.clone());
+        let (left, right) = (left_selection.downgrade(), selection.downgrade());
+        let (source, target) = (Rc::downgrade(source), Rc::downgrade(&state));
+        move |button| {
+            let (left, right) = (left.clone(), right.clone());
+            let (source, target) = (source.clone(), target.clone());
+            let (right_epoch, compare_check) = (right_epoch.clone(), Rc::downgrade(&check));
+            check.start(button, &result, move || {
+                let left = left.upgrade()?;
+                let right = right.upgrade()?;
+                let source = source.upgrade()?;
+                let target = target.upgrade()?;
+                let check = compare_check.upgrade()?;
+                let source = source.borrow();
+                let target = target.borrow();
+                if source.pending.is_some() || target.pending.is_some() {
+                    return None;
+                }
+                let left_model = left.model().and_downcast::<FileRowModel>()?;
+                let right_model = right.model().and_downcast::<FileRowModel>()?;
+                if !left_model.represents(&source.entries)
+                    || !right_model.represents(&target.entries)
+                {
+                    return None;
+                }
+                Some(content_check::Pair {
+                    left: content_check::Snapshot::selected(
+                        source.parent.as_ref()?,
+                        &source.entries,
+                        source.path(),
+                        left.selected(),
+                        (source.comparison_scan_epoch, check.left_selection_epoch.get()),
+                    )?,
+                    right: content_check::Snapshot::selected(
+                        target.parent.as_ref()?,
+                        &target.entries,
+                        &target.path,
+                        right.selected(),
+                        (target.scan_epoch, right_epoch.get()),
+                    )?,
+                })
+            });
+        }
+    });
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -197,6 +277,7 @@ fn browse_widgets(
                         if watch.change == DirectoryChange::Invalidated {
                             state.parent = None;
                             state.watched = None;
+                            state.check.invalidate();
                             paste.set_sensitive(false);
                             status.set_text("对照目录已变化，请刷新后再粘贴。");
                         } else if watch.change == DirectoryChange::Dirty {
@@ -290,25 +371,44 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     split: &gtk::Paned,
     source: &crate::Shared,
+    left_selection: &gtk::SingleSelection,
     status: &gtk::Label,
     copy_buffer: &CopyBuffer,
     copy_status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("comparison-pane", None);
+    let check = Rc::new(content_check::Check::default());
+    left_selection.connect_selected_notify({
+        let check = check.clone();
+        move |_| check.observe_left()
+    });
+    let left_selection = left_selection.downgrade();
     let worker = Rc::new(RefCell::new(None::<glib::JoinHandle<()>>));
     let (split, status) = (split.downgrade(), status.downgrade());
     let source = source.clone();
     let (copy_buffer, copy_status) = (copy_buffer.clone(), copy_status.clone());
     let state = worker.clone();
+    let active_check = check.clone();
     action.connect_activate(move |_, _| {
         let Some(split) = split.upgrade() else { return };
         if let Some(worker) = state.take() {
+            active_check.detach();
             worker.abort();
             split.set_end_child(None::<&gtk::Widget>);
             return;
         }
+        let Some(left_selection) = left_selection.upgrade() else {
+            return;
+        };
         let path = source.borrow().path().clone();
-        match browse_widgets(path, &source, &copy_buffer, &copy_status) {
+        match browse_widgets(
+            path,
+            &source,
+            &left_selection,
+            &active_check,
+            &copy_buffer,
+            &copy_status,
+        ) {
             Ok((pane, worker)) => {
                 let midpoint = (split.width() / 2).max(230);
                 split.set_end_child(Some(&pane));
@@ -324,6 +424,7 @@ pub(super) fn install(
     });
     window.add_action(&action);
     window.connect_destroy(move |_| {
+        check.detach();
         if let Some(worker) = worker.take() {
             worker.abort();
         }

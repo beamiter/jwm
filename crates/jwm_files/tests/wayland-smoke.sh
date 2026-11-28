@@ -45,6 +45,8 @@ grep -F 'GTK4 Wayland mounts: lazy native locations panel opened without changin
 grep -F 'GTK4 Wayland comparison: explicit right-pane copy refused overwrite and refreshed exact bytes' "$client_log"
 grep -F 'GTK4 Wayland comparison: replaced right directory required an explicit refresh' "$client_log"
 grep -F 'GTK4 Wayland comparison: independent navigation and read-only shortcut focus verified' "$client_log"
+grep -F 'GTK4 Wayland content check: matching and different same-name bytes verified' "$client_log"
+grep -F 'GTK4 Wayland content check: right refresh discarded pending comparison' "$client_log"
 grep -F 'GTK4 Wayland windows: cross-window copy preserved conflicts and published exact bytes' "$client_log"
 grep -F 'GTK4 Wayland windows: secondary navigation left the original browser unchanged' "$client_log"
 grep -F 'GTK4 Wayland grid: list and icon modes kept the same selection' "$client_log"
