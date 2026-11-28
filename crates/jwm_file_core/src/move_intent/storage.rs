@@ -541,14 +541,24 @@ mod tests {
         files::write(root.join("03"), b"foreign").unwrap();
         write(&root.join("04").join(INTENT), b"malformed");
         files::write(root.join("05").join("unknown"), b"unknown").unwrap();
-        symlink(f.from.join(&f.intent.source_name), root.join("06").join(TEMP)).unwrap();
+        symlink(
+            f.from.join(&f.intent.source_name),
+            root.join("06").join(TEMP),
+        )
+        .unwrap();
 
         let slots = inventory_move_intents(&f.held, &f.from).unwrap();
         assert_eq!(slots[0], MoveIntentSlot::Historical(f.intent.clone()));
-        assert!(slots[1..3]
-            .iter()
-            .all(|slot| *slot == MoveIntentSlot::Unpublished));
-        assert!(slots[3..7].iter().all(|slot| *slot == MoveIntentSlot::Occupied));
+        assert!(
+            slots[1..3]
+                .iter()
+                .all(|slot| *slot == MoveIntentSlot::Unpublished)
+        );
+        assert!(
+            slots[3..7]
+                .iter()
+                .all(|slot| *slot == MoveIntentSlot::Occupied)
+        );
         assert!(slots[7..].iter().all(|slot| *slot == MoveIntentSlot::Free));
         assert_eq!(files::read_dir(&root).unwrap().count(), 7);
         assert_eq!(files::read(root.join("02").join(TEMP)).unwrap(), b"partial");

@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use storage::{
-    MOVE_INTENT_SLOTS, MoveIntentSlot, inventory_move_intents, prepare_move_intent, read_move_intent,
+    MOVE_INTENT_SLOTS, MoveIntentSlot, inventory_move_intents, prepare_move_intent,
+    read_move_intent,
 };
 
 const MAGIC: &[u8; 8] = b"JWMMOV01";
