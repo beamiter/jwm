@@ -338,7 +338,12 @@ files. Ctrl+V, drag and drop, cut, folders, and batch copies do not use
 this mode. If the managed journal is full or unsafe, the action does not
 publish or fall back to a normal copy. The journal stores the destination
 name/path and basic identity evidence in private local state, not source or
-file contents. A saved start record does not guarantee that a copy completed.
+file contents. For new managed copies, Files syncs the destination directory
+after linking and rechecks the exact output before saving publication evidence.
+If the directory sync fails, the copy may already exist: Files warns not to
+paste again and keeps the intent for review. A saved start record does not
+guarantee that a copy completed. Older records do not gain a durability
+guarantee, and no record authorizes changing the source.
 The panel shows managed and prototype records in separate groups. **移出记录** is available only for
 a readable managed row when no earlier retired log awaits cleanup. It
 confirms the displayed record and destination, defaults to Cancel, and
