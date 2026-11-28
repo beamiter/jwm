@@ -252,7 +252,10 @@ or unreadable names remain occupied. A readable historical record is not
 proof of durability, and a free observation does not reserve a slot.
 A read-only review can also compare both recorded files' current bytes.
 It rejects replaced endpoints or a changed record and cannot authorize
-moving or removing either file. No UI path uses it yet.
+moving or removing either file. Intent publication takes a nonblocking
+guard on the source-local root, so another JWM writer returns busy rather
+than reserving a different slot concurrently. This does not lock the
+source file against external writers. No UI path uses it yet.
 
 ### Drag-copy one local file or folder between Files windows
 

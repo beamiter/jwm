@@ -3,7 +3,9 @@ use super::{MOVE_INTENT_LIMIT, MoveIntent};
 use crate::{DirectoryHandle, FileIdentity};
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
+    fs::{
+        self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat,
+    },
     io::Errno,
     process::geteuid,
 };
@@ -131,6 +133,11 @@ fn prepare_with(
         Err(error) => return Err(error.into()),
     }
     let root = private_dir(&parent, ROOT)?;
+    // One source may have several historical slots. Coordinate on the root,
+    // not a slot number. Readers remain independent and non-mutating.
+    fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
+    named_is(&parent_at(source, displayed_source)?, ROOT, &root)?;
+    endpoint(&parent, &intent.source_name, intent.source_file)?;
     for slot in 0..MOVE_INTENT_SLOTS {
         let name = format!("{slot:02}");
         match fs::mkdirat(&root, name.as_str(), Mode::RWXU) {
@@ -513,6 +520,29 @@ mod tests {
             f.intent
         );
         assert_eq!(files::read_dir(f.from.join(ROOT)).unwrap().count(), 1);
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_intent_writers_contend_at_the_same_source_root_and_release_on_error() {
+        let f = Fixture::new();
+        let other = DirectoryHandle::open(&f.from).unwrap();
+        let mut contender_checked = false;
+        let error = prepare_with(&f.held, &f.from, &f.intent, |_| {
+            let contender = prepare_move_intent(&other, &f.from, &f.intent).unwrap_err();
+            assert_eq!(contender.kind(), io::ErrorKind::WouldBlock);
+            contender_checked = true;
+            Err(io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
+        assert!(contender_checked);
+        assert_eq!(error.to_string(), "injected sync failure");
+        let root = f.from.join(ROOT);
+        assert_eq!(files::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(read_move_intent(&other, &f.from, 0).unwrap(), f.intent);
+
+        assert_eq!(prepare_move_intent(&other, &f.from, &f.intent).unwrap(), 1);
+        assert_eq!(read_move_intent(&f.held, &f.from, 0).unwrap(), f.intent);
         f.unchanged();
     }
 
