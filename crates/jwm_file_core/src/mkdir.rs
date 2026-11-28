@@ -210,8 +210,12 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("jwm-mkdir-sync-{}-{now}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("jwm-mkdir-sync-{}-{now}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let _cleanup = Cleanup(root.clone());
         let shown = root.join("shown");
         let moved = root.join("moved");

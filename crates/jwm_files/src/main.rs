@@ -228,6 +228,7 @@ struct MutationWork {
 }
 
 enum MutationOutcome {
+    FileOperation,
     NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
@@ -1545,6 +1546,7 @@ fn open_window_with_tabs(
                     browser.rename_undo = None;
                     None
                 }
+                MutationOutcome::FileOperation => None,
                 MutationOutcome::NewFolder(outcome, name) => {
                     if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
                         outcome
