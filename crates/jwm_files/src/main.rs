@@ -64,6 +64,7 @@ struct Browser {
     rename_undo: Option<Arc<RenameReceipt>>,
     activation: Option<Activation>,
     active_scan: Option<ScanId>,
+    comparison_scan_epoch: u64,
     automatic_scan: Option<ScanId>,
     reload_due: Option<Rc<Cell<bool>>>,
     dialog_open: bool,
@@ -477,6 +478,7 @@ fn request_scan(state: &Shared, target: Destination, address: &gtk::Entry, statu
         if let Some(activation) = browser.activation.take() {
             activation.cancel.cancel();
         }
+        browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
         browser.pending = Some((id, target));
         browser.automatic_scan = None;
     }
@@ -902,6 +904,7 @@ fn open_window_with_tabs(
         rename_undo: None,
         activation: None,
         active_scan: None,
+        comparison_scan_epoch: 0,
         automatic_scan: None,
         reload_due: None,
         dialog_open: false,
@@ -926,6 +929,7 @@ fn open_window_with_tabs(
         &window,
         &comparison_split,
         &state,
+        &selection,
         &status,
         copy_buffer,
         &copy_status,
@@ -1709,6 +1713,7 @@ fn open_window_with_tabs(
                     },
                 );
                 browser.automatic_scan = Some(id);
+                browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
                 browser.pending = Some((id, Destination::Visit(path)));
             }
         }
@@ -3479,10 +3484,40 @@ mod wayland_acceptance {
         gtk::prelude::WidgetExt::activate_action(&window, "win.copy-file", None).unwrap();
         let paste_right = button("粘贴副本到此");
         let destination = next.join("before.txt");
-        fs::write(&destination, b"right conflict").unwrap();
+        fs::write(&destination, b"new").unwrap();
         until(
             || right_model.n_items() == 2 && paste_right.is_sensitive(),
             "right watcher saw conflict",
+        );
+        let compare = button("比较文件内容");
+        let compare_result = descendants(&comparison)
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-content-comparison")
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        let before_row = || {
+            (0..right_model.n_items())
+                .find(|&position| {
+                    right_model.native_name_at(position).as_deref()
+                        == Some(std::ffi::OsStr::new("before.txt"))
+                })
+                .unwrap()
+        };
+        right_selection.set_selected(before_row());
+        compare.emit_clicked();
+        until(
+            || compare_result.text().starts_with("内容不同"),
+            "same-name same-size comparison reports different bytes",
+        );
+        assert!(
+            compare_result
+                .text()
+                .contains(&start.join("before.txt").display().to_string())
+        );
+        assert!(
+            compare_result
+                .text()
+                .contains(&destination.display().to_string())
         );
         paste_right.emit_clicked();
         let copy_noticed = |needle: &str| {
@@ -3496,7 +3531,7 @@ mod wayland_acceptance {
             || copy_noticed("目标已有同名项目，未覆盖"),
             "right copy reports conflict",
         );
-        assert_eq!(fs::read(&destination).unwrap(), b"right conflict");
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
         fs::remove_file(&destination).unwrap();
         until(
             || right_model.n_items() == 1 && paste_right.is_sensitive(),
@@ -3513,6 +3548,23 @@ mod wayland_acceptance {
         );
         assert_eq!(fs::read(start.join("before.txt")).unwrap(), b"old");
         assert_eq!(first_label(&main_model).as_deref(), Some("before.txt"));
+        right_selection.set_selected(before_row());
+        compare.emit_clicked();
+        until(
+            || compare_result.text().starts_with("内容一致"),
+            "comparison reports identical bytes",
+        );
+        println!("GTK4 Wayland content check: matching and different same-name bytes verified");
+        compare.emit_clicked();
+        assert!(!compare.is_sensitive());
+        button("刷新").emit_clicked();
+        until(
+            || compare.is_sensitive() && paste_right.is_sensitive(),
+            "pending comparison returned after the right pane refreshed",
+        );
+        assert_eq!(compare_result.text().as_str(), "在两栏各选一个普通文件");
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        println!("GTK4 Wayland content check: right refresh discarded pending comparison");
         fs::remove_file(&destination).unwrap();
         until(
             || right_model.n_items() == 1 && paste_right.is_sensitive(),
