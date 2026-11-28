@@ -248,8 +248,12 @@ recovery. It is not a copy receipt, does not move either file, and cannot
 establish that a future source hold is durable. The provider can inventory
 the 32 source-local slots without creating or cleaning state. A private
 reservation without a final record may still have a writer; ambiguous
-or unreadable names remain occupied. A readable historical record is not
-proof of durability, and a free observation does not reserve a slot.
+or unreadable names remain occupied. A private record whose source parent
+no longer matches is listed as occupied and unverified, not reusable.
+The inventory does not open the destination, so an offline target does not
+hide its source record. Neither case permits automatic rebinding. A readable
+historical record is not proof of durability, and a free observation does
+not reserve a slot.
 A read-only review can also compare both recorded files' current bytes.
 It rejects replaced endpoints or a changed record and cannot authorize
 moving or removing either file. Intent publication takes a nonblocking

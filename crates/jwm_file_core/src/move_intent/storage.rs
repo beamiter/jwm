@@ -198,7 +198,8 @@ pub fn read_move_intent(
     let root = private_dir(&parent, ROOT)?;
     let name = format!("{slot:02}");
     let dir = private_dir(&root, &name)?;
-    let value = read_record(&dir, source.identity())?;
+    let value = decode_record(&dir)?;
+    require_source_parent(&value, source.identity())?;
     named_is(&parent_at(source, displayed_source)?, ROOT, &root)?;
     named_is(&root, &name, &dir)?;
     Ok(value)
@@ -211,7 +212,7 @@ fn private_record(stat: &Stat) -> bool {
         && stat.st_nlink == 1
 }
 
-fn read_record(dir: &OwnedFd, source_parent: FileIdentity) -> io::Result<MoveIntent> {
+fn decode_record(dir: &OwnedFd) -> io::Result<MoveIntent> {
     let pin = fs::openat2(
         dir,
         INTENT,
@@ -233,13 +234,16 @@ fn read_record(dir: &OwnedFd, source_parent: FileIdentity) -> io::Result<MoveInt
     {
         return Err(invalid("move intent changed during read"));
     }
-    let value = MoveIntent::decode(&bytes).ok_or_else(|| invalid("invalid move intent"))?;
+    MoveIntent::decode(&bytes).ok_or_else(|| invalid("invalid move intent"))
+}
+
+fn require_source_parent(value: &MoveIntent, source_parent: FileIdentity) -> io::Result<()> {
     if value.source_parent != source_parent {
         return Err(invalid(
             "move record belongs to a different source directory",
         ));
     }
-    Ok(value)
+    Ok(())
 }
 
 /// Read-only status for one numbered source-local recovery slot.
@@ -251,6 +255,9 @@ pub enum MoveIntentSlot {
     Unpublished,
     /// Readable historical metadata, with no durability or recovery authority.
     Historical(MoveIntent),
+    /// Occupied by a private, parseable record bound to a different parent.
+    /// No endpoint information or authority to rebind is returned.
+    UnverifiedParent,
     /// Occupied by unknown, malformed, changing, or unreadable state.
     Occupied,
 }
@@ -317,7 +324,14 @@ fn inspect_slot(
         }
     }
     let status = match entry {
-        Some(true) => MoveIntentSlot::Historical(read_record(&dir, source_parent)?),
+        Some(true) => {
+            let value = decode_record(&dir)?;
+            if value.source_parent == source_parent {
+                MoveIntentSlot::Historical(value)
+            } else {
+                MoveIntentSlot::UnverifiedParent
+            }
+        }
         Some(false) => {
             let stat = fs::statat(&dir, TEMP, AtFlags::SYMLINK_NOFOLLOW)?;
             if !private_record(&stat) {
@@ -608,6 +622,61 @@ mod tests {
         assert!(inventory_move_intents(&f.held, &f.from).is_err());
         assert_eq!(files::read_dir(&root).unwrap().count(), 0);
         f.unchanged();
+    }
+
+    #[test]
+    fn move_inventory_marks_parent_mismatch_without_rebinding_or_freeing_slot() {
+        use crate::{Cancellation, review_move_intent_contents};
+
+        let f = Fixture::new();
+        let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
+        let record = f.from.join(ROOT).join("00").join(INTENT);
+        let mut detached = f.intent.clone();
+        detached.source_parent.device ^= 1;
+        detached.source_file.device ^= 1;
+        let bytes = detached.encode().unwrap();
+        files::write(&record, &bytes).unwrap();
+
+        let slots = inventory_move_intents(&f.held, &f.from).unwrap();
+        assert_eq!(slots[usize::from(slot)], MoveIntentSlot::UnverifiedParent);
+        assert_eq!(
+            read_move_intent(&f.held, &f.from, slot).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let cancel = Cancellation::default();
+        let result = review_move_intent_contents(&f.held, &f.from, slot, &detached, &cancel);
+        assert!(result.is_err());
+        assert_eq!(prepare_move_intent(&f.held, &f.from, &f.intent).unwrap(), 1);
+        assert_eq!(files::read(record).unwrap(), bytes);
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_inventory_lists_a_source_record_when_the_destination_is_gone() {
+        use crate::{Cancellation, ContentVerifyError, review_move_intent_contents};
+
+        let f = Fixture::new();
+        let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
+        let saved = f.root.join("destination-offline");
+        files::rename(&f.to, &saved).unwrap();
+
+        let slots = inventory_move_intents(&f.held, &f.from).unwrap();
+        assert_eq!(
+            slots[usize::from(slot)],
+            MoveIntentSlot::Historical(f.intent.clone())
+        );
+        let cancel = Cancellation::default();
+        let result = review_move_intent_contents(&f.held, &f.from, slot, &f.intent, &cancel);
+        assert!(matches!(result, Err(ContentVerifyError::SelectionChanged)));
+        assert!(!f.to.exists());
+        assert_eq!(
+            files::read(saved.join(&f.intent.destination_name)).unwrap(),
+            b"target"
+        );
+        assert_eq!(
+            files::read(f.from.join(&f.intent.source_name)).unwrap(),
+            b"source"
+        );
     }
 
     #[test]
