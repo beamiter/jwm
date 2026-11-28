@@ -13,6 +13,7 @@ mod folder_terminal_handoff;
 mod grid;
 mod index_search_ui;
 mod index_worker;
+mod move_intent_ui;
 mod native_path;
 mod navigation;
 mod preview_ui;
@@ -942,6 +943,7 @@ fn open_window_with_tabs(
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);
     copy_journal_ui::install(&window);
+    move_intent_ui::install(&window, &state, &status);
     trash_ui::install(&window);
     trash_move_ui::install(&window, &state, &selection, &copy_status);
     if drop_copy_ui::available() {
@@ -4175,6 +4177,98 @@ mod wayland_acceptance {
         action("win.undo-rename");
         assert!(status_matches(&|text| text == "没有可撤销的重命名。"));
         println!("GTK4 Wayland undo: directory-bound rename conflicts were non-destructive");
+
+        let local_move_root = undo_folder.join(".jwm-files-move-v1");
+        let move_panel = || {
+            app.windows().into_iter().find(|window| {
+                window.is_visible() && window.title().as_deref() == Some(move_intent_ui::TITLE)
+            })
+        };
+        let move_text = |needles: &[&str]| {
+            move_panel().is_some_and(|panel| {
+                panel.is_mapped()
+                    && needles.iter().all(|needle| {
+                        descendants(panel.upcast_ref()).into_iter().any(|widget| {
+                            widget
+                                .downcast::<gtk::Label>()
+                                .is_ok_and(|label| label.text().contains(needle))
+                        })
+                    })
+            })
+        };
+        action("win.move-intent-inventory");
+        until(
+            || move_text(&["已占用 0/32", "本目录暂无移动记录。"]),
+            "empty move records panel",
+        );
+        assert!(!local_move_root.exists());
+        move_panel().unwrap().close();
+
+        let target_folder = root.join("move-inventory-target");
+        fs::create_dir(&target_folder).unwrap();
+        let target_file = target_folder.join("offline-copy.txt");
+        fs::write(&target_file, b"retained target").unwrap();
+        let source_handle = DirectoryHandle::open(&undo_folder).unwrap();
+        let target_handle = DirectoryHandle::open(&target_folder).unwrap();
+        let file_id = |path: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = fs::metadata(path).unwrap();
+            FileIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            }
+        };
+        let record = jwm_file_core::MoveIntent {
+            source_parent: source_handle.identity(),
+            source_file: file_id(&original),
+            source_name: "initial.txt".into(),
+            destination_parent: target_handle.identity(),
+            destination_file: file_id(&target_file),
+            destination_path: target_folder.clone(),
+            destination_name: "offline-copy.txt".into(),
+        };
+        assert_eq!(
+            jwm_file_core::prepare_move_intent(&source_handle, &undo_folder, &record).unwrap(),
+            0
+        );
+        assert_eq!(
+            jwm_file_core::prepare_move_intent(&source_handle, &undo_folder, &record).unwrap(),
+            1
+        );
+        let mut unverified = record.clone();
+        unverified.source_parent.device ^= 1;
+        unverified.source_file.device ^= 1;
+        unverified.destination_name = "must-not-appear.txt".into();
+        let unverified_path = local_move_root.join("01/intent");
+        let unverified_bytes = unverified.encode().unwrap();
+        fs::write(&unverified_path, &unverified_bytes).unwrap();
+        let saved_target = root.join("move-inventory-offline");
+        fs::rename(&target_folder, &saved_target).unwrap();
+
+        action("win.move-intent-inventory");
+        until(
+            || {
+                move_text(&[
+                    "已占用 2/32",
+                    "历史记录：initial.txt → offline-copy.txt",
+                    "源目录身份不匹配，未验证",
+                    "不检查目标",
+                ])
+            },
+            "mixed source-local records with offline destination",
+        );
+        assert!(!move_text(&["must-not-appear.txt"]));
+        assert!(!target_folder.exists());
+        assert_eq!(fs::read(&unverified_path).unwrap(), unverified_bytes);
+        assert_eq!(fs::read(&original).unwrap(), b"exact original");
+        assert_eq!(
+            fs::read(saved_target.join("offline-copy.txt")).unwrap(),
+            b"retained target"
+        );
+        move_panel().unwrap().close();
+        println!(
+            "GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only"
+        );
 
         use std::os::unix::ffi::OsStringExt as _;
         let journal_state = root.parent().unwrap().join("state");

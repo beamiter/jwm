@@ -908,6 +908,7 @@ pub(super) fn install(
     crate::batch_copy_picker::install(window, state, buffer, status);
     menu.append(Some("查看批量复制结果"), Some("win.batch-copy-result"));
     menu.append(Some("查看复制记录"), Some("win.copy-journal"));
+    menu.append(Some("查看本目录移动记录"), Some("win.move-intent-inventory"));
     crate::batch_copy_result::install(window, state, status);
     for (name, label) in [
         ("copy-file", "复制选中项目（Ctrl+C）"),
