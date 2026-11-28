@@ -2923,7 +2923,10 @@ mod wayland_acceptance {
                 Some(&rank(near).unwrap().to_variant()),
             )
             .unwrap();
-            until(|| visible_item(near, false), "near item is actually visible");
+            until(
+                || visible_item(near, false),
+                "near item is actually visible",
+            );
             selection.set_selected(rank(far).unwrap());
             pump_for(180);
             assert!(
@@ -2934,19 +2937,20 @@ mod wayland_acceptance {
             show_preview(near);
             let owned = || {
                 app.windows().into_iter().find(|window| {
-                    window.is_mapped()
-                        && window.title().as_deref() == Some("JWM Files · Preview")
+                    window.is_mapped() && window.title().as_deref() == Some("JWM Files · Preview")
                 })
             };
             until(|| owned().is_some(), "preview maps for the near file");
             let preview = owned().unwrap();
             let title_at = |name: &str| {
-                descendants(preview.upcast_ref()).into_iter().find_map(|widget| {
-                    widget
-                        .downcast::<gtk::Label>()
-                        .ok()
-                        .filter(|label| label.label().ends_with(name))
-                })
+                descendants(preview.upcast_ref())
+                    .into_iter()
+                    .find_map(|widget| {
+                        widget
+                            .downcast::<gtk::Label>()
+                            .ok()
+                            .filter(|label| label.label().ends_with(name))
+                    })
             };
             until(|| title_at(near).is_some(), "preview owns the near file");
             focus_preview(&preview, &title_at(near).unwrap());
@@ -2955,9 +2959,15 @@ mod wayland_acceptance {
                 || title_at(far).is_some() && selection.selected() == rank(far).unwrap(),
                 "the preview advanced without closing and selected the far file",
             );
-            assert!(preview.is_active(), "scroll must not focus the background pane");
+            assert!(
+                preview.is_active(),
+                "scroll must not focus the background pane"
+            );
             key("Escape");
-            until(|| !preview.is_mapped(), "Escape still closes the same preview");
+            until(
+                || !preview.is_mapped(),
+                "Escape still closes the same preview",
+            );
             until(
                 || visible_item(far, true),
                 "the exact selected file is now visible in the parent viewport",

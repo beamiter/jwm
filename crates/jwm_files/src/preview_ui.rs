@@ -311,11 +311,7 @@ impl PreviewState {
         let Some(view) = self
             .primary_views
             .upgrade()
-            .and_then(|stack| {
-                stack
-                    .visible_child()
-                    .and_downcast::<gtk::ScrolledWindow>()
-            })
+            .and_then(|stack| stack.visible_child().and_downcast::<gtk::ScrolledWindow>())
             .and_then(|scroll| scroll.child())
             .filter(|view| view.is_mapped())
         else {
