@@ -7,7 +7,9 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
-pub use storage::{MOVE_INTENT_SLOTS, prepare_move_intent, read_move_intent};
+pub use storage::{
+    MOVE_INTENT_SLOTS, MoveIntentSlot, inventory_move_intents, prepare_move_intent, read_move_intent,
+};
 
 const MAGIC: &[u8; 8] = b"JWMMOV01";
 const PATH_LIMIT: usize = 4096;
