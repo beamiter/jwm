@@ -3,12 +3,12 @@ use crate::FileIdentity;
 
 mod review;
 mod storage;
+pub use review::review_move_intent_contents;
 use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
-pub use review::review_move_intent_contents;
 pub use storage::{
     MOVE_INTENT_SLOTS, MoveIntentSlot, inventory_move_intents, prepare_move_intent,
     read_move_intent,
