@@ -1,0 +1,393 @@
+//! Owner-only move intent publication, without any source or target mutation.
+use super::{MOVE_INTENT_LIMIT, MoveIntent};
+use crate::{DirectoryHandle, FileIdentity};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
+    io::Errno,
+    process::geteuid,
+};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
+    path::Path,
+};
+
+const ROOT: &str = ".jwm-files-move-v1";
+const INTENT: &str = "intent";
+const TEMP: &str = ".intent.writing";
+pub const MOVE_INTENT_SLOTS: u8 = 32;
+fn safe_resolution() -> ResolveFlags {
+    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn private() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "move state is not private")
+}
+
+fn identity(stat: &Stat) -> FileIdentity {
+    FileIdentity {
+        device: stat.st_dev,
+        inode: stat.st_ino,
+    }
+}
+
+fn named_is(parent: &OwnedFd, name: &str, held: &OwnedFd) -> io::Result<()> {
+    let named = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if identity(&named) != identity(&fs::fstat(held)?) {
+        return Err(invalid("move state directory changed"));
+    }
+    Ok(())
+}
+
+fn private_dir(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let dir = fs::openat2(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        safe_resolution(),
+    )?;
+    let stat = fs::fstat(&dir)?;
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+        return Err(private());
+    }
+    Ok(dir)
+}
+
+fn parent_at(parent: &DirectoryHandle, shown: &Path) -> io::Result<OwnedFd> {
+    if !shown.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute move source path",
+        ));
+    }
+    let named = DirectoryHandle::open_without_symlinks(shown)?;
+    let stat = fs::fstat(&parent.fd)?;
+    if named.identity() != parent.identity() || identity(&stat) != parent.identity() {
+        return Err(invalid("move source directory changed"));
+    }
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
+        return Err(private());
+    }
+    Ok(fs::openat(
+        &parent.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn endpoint(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+    expected: FileIdentity,
+) -> io::Result<()> {
+    let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || identity(&stat) != expected
+    {
+        return Err(invalid("move file selection changed"));
+    }
+    Ok(())
+}
+
+/// Reserve and sync an intent on the source volume. Does not rename either
+/// endpoint or attest that their contents match. A failed call can leave
+/// an occupied slot for review; retry never overwrites that record.
+pub fn prepare_move_intent(
+    source: &DirectoryHandle,
+    displayed_source: &Path,
+    intent: &MoveIntent,
+) -> io::Result<u8> {
+    prepare_with(source, displayed_source, intent, |fd| Ok(fs::fsync(fd)?))
+}
+
+fn prepare_with(
+    source: &DirectoryHandle,
+    displayed_source: &Path,
+    intent: &MoveIntent,
+    mut sync: impl FnMut(&OwnedFd) -> io::Result<()>,
+) -> io::Result<u8> {
+    let bytes = intent.encode().ok_or_else(|| invalid("invalid move intent"))?;
+    if source.identity() != intent.source_parent {
+        return Err(invalid("move source directory changed"));
+    }
+    let parent = parent_at(source, displayed_source)?;
+    endpoint(&parent, &intent.source_name, intent.source_file)?;
+    let target = DirectoryHandle::open_without_symlinks(&intent.destination_path)?;
+    if target.identity() != intent.destination_parent {
+        return Err(invalid("move target directory changed"));
+    }
+    endpoint(&target.fd, &intent.destination_name, intent.destination_file)?;
+    match fs::mkdirat(&parent, ROOT, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let root = private_dir(&parent, ROOT)?;
+    for slot in 0..MOVE_INTENT_SLOTS {
+        let name = format!("{slot:02}");
+        match fs::mkdirat(&root, name.as_str(), Mode::RWXU) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let dir = private_dir(&root, &name)?;
+        let fd = fs::openat(
+            &dir,
+            TEMP,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let mut file = File::from(fd);
+        fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::renameat_with(&dir, TEMP, &dir, INTENT, RenameFlags::NOREPLACE)?;
+        sync(&dir)?;
+        sync(&root)?;
+        sync(&parent)?;
+        let current = parent_at(source, displayed_source)?;
+        named_is(&current, ROOT, &root)?;
+        named_is(&root, &name, &dir)?;
+        endpoint(&current, &intent.source_name, intent.source_file)?;
+        let target = DirectoryHandle::open_without_symlinks(&intent.destination_path)?;
+        if target.identity() != intent.destination_parent {
+            return Err(invalid("move target directory changed"));
+        }
+        endpoint(&target.fd, &intent.destination_name, intent.destination_file)?;
+        return Ok(slot);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::StorageFull,
+        "move intent slots are full",
+    ))
+}
+
+/// Read one source-local recovery record without creating or editing state.
+/// Slot metadata is historical; it is not permission to rename or clean up.
+pub fn read_move_intent(
+    source: &DirectoryHandle,
+    displayed_source: &Path,
+    slot: u8,
+) -> io::Result<MoveIntent> {
+    if slot >= MOVE_INTENT_SLOTS {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown move slot"));
+    }
+    let parent = parent_at(source, displayed_source)?;
+    let root = private_dir(&parent, ROOT)?;
+    let name = format!("{slot:02}");
+    let dir = private_dir(&root, &name)?;
+    let pin = fs::openat2(
+        &dir,
+        INTENT,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        safe_resolution(),
+    )?;
+    let stat = fs::fstat(&pin)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_uid != geteuid().as_raw()
+        || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
+    {
+        return Err(private());
+    }
+    let mut bytes = Vec::new();
+    File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?
+        .take(MOVE_INTENT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    named_is(&parent, ROOT, &root)?;
+    named_is(&root, &name, &dir)?;
+    named_is(&dir, INTENT, &pin)?;
+    if crate::copy::content_observation(&stat) != crate::copy::content_observation(&fs::fstat(&pin)?) {
+        return Err(invalid("move intent changed during read"));
+    }
+    parent_at(source, displayed_source)?;
+    let value = MoveIntent::decode(&bytes).ok_or_else(|| invalid("invalid move intent"))?;
+    if value.source_parent != source.identity() {
+        return Err(invalid("move record belongs to a different source directory"));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs as files;
+    use std::os::unix::{
+        ffi::OsStringExt,
+        fs::{DirBuilderExt, MetadataExt, symlink},
+    };
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Fixture {
+        root: PathBuf,
+        from: PathBuf,
+        to: PathBuf,
+        held: DirectoryHandle,
+        intent: MoveIntent,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("jwm-move-intent-{}-{time}", std::process::id()));
+            files::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let from = root.join("from");
+            let to = root.join("to");
+            files::create_dir(&from).unwrap();
+            files::create_dir(&to).unwrap();
+            let held = DirectoryHandle::open(&from).unwrap();
+            let source_name = OsString::from_vec(b"chosen-\xff".to_vec());
+            let destination_name = OsString::from_vec(b"copy-\x80".to_vec());
+            files::write(from.join(&source_name), b"source").unwrap();
+            files::write(to.join(&destination_name), b"target").unwrap();
+            let file_id = |path: &Path| {
+                let stat = files::symlink_metadata(path).unwrap();
+                FileIdentity {
+                    device: stat.dev(),
+                    inode: stat.ino(),
+                }
+            };
+            let intent = MoveIntent {
+                source_parent: held.identity(),
+                source_file: file_id(&from.join(&source_name)),
+                source_name,
+                destination_parent: file_id(&to),
+                destination_file: file_id(&to.join(&destination_name)),
+                destination_path: to.clone(),
+                destination_name,
+            };
+            Self { root, from, to, held, intent }
+        }
+
+        fn unchanged(&self) {
+            assert_eq!(files::read(self.from.join(&self.intent.source_name)).unwrap(), b"source");
+            assert_eq!(files::read(self.to.join(&self.intent.destination_name)).unwrap(), b"target");
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = files::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn move_intent_preserves_native_names_in_an_exact_bounded_frame() {
+        let f = Fixture::new();
+        let bytes = f.intent.encode().unwrap();
+        assert_eq!(MoveIntent::decode(&bytes), Some(f.intent.clone()));
+        for len in 0..bytes.len() {
+            assert!(MoveIntent::decode(&bytes[..len]).is_none());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(MoveIntent::decode(&trailing).is_none());
+        let mut old_magic = bytes;
+        old_magic[0] ^= 0xff;
+        assert!(MoveIntent::decode(&old_magic).is_none());
+        let mut invalid = f.intent.clone();
+        invalid.source_name = "nested/name".into();
+        assert!(invalid.encode().is_none());
+        invalid.source_name = "a\0b".into();
+        assert!(invalid.encode().is_none());
+        invalid.source_name = f.intent.source_name.clone();
+        invalid.destination_path = "relative".into();
+        assert!(invalid.encode().is_none());
+        assert!(!f.from.join(ROOT).exists());
+    }
+
+    #[test]
+    fn move_intent_explicit_create_syncs_then_reopens_without_editing_endpoints() {
+        let f = Fixture::new();
+        assert_eq!(
+            read_move_intent(&f.held, &f.from, 0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!f.from.join(ROOT).exists());
+        let slot = prepare_move_intent(&f.held, &f.from, &f.intent).unwrap();
+        assert_eq!(slot, 0);
+        let reopened = DirectoryHandle::open(&f.from).unwrap();
+        assert_eq!(read_move_intent(&reopened, &f.from, slot).unwrap(), f.intent);
+        assert_eq!(files::read_dir(f.from.join(ROOT)).unwrap().count(), 1);
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_intent_sync_failure_keeps_record_and_retry_never_replaces_it() {
+        let f = Fixture::new();
+        let mut synced = Vec::new();
+        let failure = prepare_with(&f.held, &f.from, &f.intent, |fd| {
+            let observed = fs::fstat(fd)?;
+            synced.push(identity(&observed));
+            if synced.len() == 3 {
+                return Err(io::Error::other("injected source parent sync failure"));
+            }
+            Ok(fs::fsync(fd)?)
+        });
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "injected source parent sync failure"
+        );
+        assert_eq!(synced.len(), 3);
+        assert_ne!(synced[0], synced[1]);
+        assert_eq!(synced[2], f.held.identity());
+        assert_eq!(read_move_intent(&f.held, &f.from, 0).unwrap(), f.intent);
+        let original = files::read(f.from.join(ROOT).join("00").join(INTENT)).unwrap();
+        assert_eq!(prepare_move_intent(&f.held, &f.from, &f.intent).unwrap(), 1);
+        assert_eq!(
+            files::read(f.from.join(ROOT).join("00").join(INTENT)).unwrap(),
+            original
+        );
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_intent_rejects_aliased_state_and_stale_destination() {
+        let f = Fixture::new();
+        let path = f.from.join(ROOT);
+        symlink(&f.to, &path).unwrap();
+        assert!(prepare_move_intent(&f.held, &f.from, &f.intent).is_err());
+        assert!(read_move_intent(&f.held, &f.from, 0).is_err());
+        assert_eq!(files::read_dir(&f.to).unwrap().count(), 1);
+        files::remove_file(&path).unwrap();
+        let leaf = f.to.join(&f.intent.destination_name);
+        files::rename(&leaf, f.to.join("retired")).unwrap();
+        files::write(&leaf, b"target").unwrap();
+        assert!(prepare_move_intent(&f.held, &f.from, &f.intent).is_err());
+        assert!(!path.exists());
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_intent_refuses_full_slots_without_reusing_foreign_names() {
+        let f = Fixture::new();
+        let root = f.from.join(ROOT);
+        files::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        for i in 0..MOVE_INTENT_SLOTS {
+            files::write(root.join(format!("{i:02}")), b"foreign").unwrap();
+        }
+        assert_eq!(
+            prepare_move_intent(&f.held, &f.from, &f.intent).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(files::read(root.join("00")).unwrap(), b"foreign");
+        assert_eq!(files::read_dir(root).unwrap().count(), usize::from(MOVE_INTENT_SLOTS));
+        f.unchanged();
+    }
+}
