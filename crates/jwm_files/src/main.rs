@@ -2996,11 +2996,16 @@ mod wayland_acceptance {
         let blocked_id = source_id(&blocked);
         open_window(&app, &mount, &root, &[], &buffer);
         let cross_title = format!("JWM Files · {}", mount.display());
-        let cross = app
-            .windows()
-            .into_iter()
-            .find(|window| window.title().as_deref() == Some(cross_title.as_str()))
-            .expect("new Files window on the other mount");
+        let cross_window = || {
+            app.windows().into_iter().find(|window| {
+                window.is_mapped() && window.title().as_deref() == Some(cross_title.as_str())
+            })
+        };
+        until(
+            || cross_window().is_some(),
+            "native Files window committed the other mount",
+        );
+        let cross = cross_window().unwrap();
         let (_, cross_model) = get_model(&cross);
         until(
             || {
@@ -3031,7 +3036,11 @@ mod wayland_acceptance {
         cut();
         act(&cross, "win.paste-file");
         until(
-            || cross_status(&|message| message.contains("跨挂载点移动") && message.contains("未移动")),
+            || {
+                cross_status(&|message| {
+                    message.contains("跨挂载点移动") && message.contains("未移动")
+                })
+            },
             "ordinary paste refused cross-device movement with no automatic copy",
         );
         assert!(!copied.exists());
