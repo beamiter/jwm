@@ -2976,6 +2976,111 @@ mod wayland_acceptance {
         println!(
             "GTK4 {backend_label} preview reveal: selected offscreen row and icon came into view without stealing popup focus"
         );
+
+        let cross_name = OsStr::new("cut-cross.txt");
+        let moving = source.join(cross_name);
+        fs::write(&moving, b"preserve original bytes").unwrap();
+        let moving_id = source_id(&moving);
+        let mount = PathBuf::from(command_output(
+            Command::new("mktemp").args(["-d", "/dev/shm/jwm-files-cut-proof.XXXXXXXX"]),
+        ));
+        assert_eq!(mount.parent(), Some(Path::new("/dev/shm")));
+        assert_ne!(
+            source_id(&source).0,
+            source_id(&mount).0,
+            "fixture must exercise two different devices, not a mocked move error"
+        );
+        let blocked = mount.join(cross_name);
+        let copied = mount.join("cut-cross (copy).txt");
+        fs::write(&blocked, b"existing destination").unwrap();
+        let blocked_id = source_id(&blocked);
+        open_window(&app, &mount, &root, &[], &buffer);
+        let cross_title = format!("JWM Files · {}", mount.display());
+        let cross_window = || {
+            app.windows().into_iter().find(|window| {
+                window.is_mapped() && window.title().as_deref() == Some(cross_title.as_str())
+            })
+        };
+        until(
+            || cross_window().is_some(),
+            "native Files window committed the other mount",
+        );
+        let cross = cross_window().unwrap();
+        let (_, cross_model) = get_model(&cross);
+        until(
+            || {
+                cross.is_mapped()
+                    && cross_model.n_items() == 1
+                    && model_position(cross_name).is_some()
+            },
+            "both exact cut and copy directories are committed",
+        );
+        let act = |window: &gtk::Window, action: &str| {
+            gtk::prelude::WidgetExt::activate_action(window, action, None).unwrap();
+        };
+        let cross_status = |expected: &dyn Fn(&str) -> bool| {
+            descendants(cross.upcast_ref()).into_iter().any(|widget| {
+                widget
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|label| label.is_mapped() && expected(label.label().as_str()))
+            })
+        };
+        let cut = || {
+            selection.set_selected(model_position(cross_name).unwrap());
+            act(&from, "win.cut-file");
+            assert!(matches!(
+                buffer.borrow().as_ref(),
+                Some(copy_ui::StoredCopy::Cut(_, copy_ui::MoveKind::Regular))
+            ));
+        };
+        cut();
+        act(&cross, "win.paste-file");
+        until(
+            || {
+                cross_status(&|message| {
+                    message.contains("跨挂载点移动") && message.contains("未移动")
+                })
+            },
+            "ordinary paste refused cross-device movement with no automatic copy",
+        );
+        assert!(!copied.exists());
+        assert_eq!(source_id(&moving), moving_id);
+        assert_eq!(source_id(&blocked), blocked_id);
+
+        cut();
+        act(&cross, "win.paste-as-copy");
+        until(
+            || {
+                cross_status(&|message| {
+                    message.contains("cut-cross (copy).txt") && message.starts_with("已复制")
+                })
+            },
+            "explicit paste-as-copy reported the actual alternate filename",
+        );
+        assert_eq!(fs::read(&copied).unwrap(), b"preserve original bytes");
+        assert_eq!(source_id(&copied).0, blocked_id.0);
+        assert_ne!(source_id(&copied), blocked_id);
+        assert_eq!(source_id(&moving), moving_id);
+        assert_eq!(fs::read(&moving).unwrap(), b"preserve original bytes");
+        assert_eq!(source_id(&blocked), blocked_id);
+        assert_eq!(fs::read(&blocked).unwrap(), b"existing destination");
+
+        assert!(buffer.borrow().is_none());
+        act(&to, "win.paste-file");
+        until(
+            || status(&|message| message == "请先复制或剪切要粘贴的项目。"),
+            "ordinary paste has no latent cut after the explicit copy",
+        );
+        assert!(!target.join(cross_name).exists());
+        assert_eq!(source_id(&moving), moving_id);
+        assert_eq!(text_clipboard(&display), "unchanged independent clipboard");
+        cross.close();
+        fs::remove_file(&copied).unwrap();
+        fs::remove_file(&blocked).unwrap();
+        fs::remove_dir(&mount).unwrap();
+        println!(
+            "GTK4 {backend_label} cut as copy: explicit action copied across distinct devices, preserved source and conflict, and left no pending move"
+        );
     }
 
     fn verify_image_zoom(
@@ -5437,8 +5542,8 @@ mod wayland_acceptance {
         assert_eq!(fs::read(&origin).unwrap(), b"exact moved data");
         assert_eq!(fs::read(&destination).unwrap(), b"keep existing");
         assert!(source_list.grab_focus());
-        action("win.paste-as-copy");
-        assert!(copy_noticed("不支持粘贴为副本"));
+        action("win.paste-with-record");
+        assert!(copy_noticed("不会执行剪切"));
         assert_eq!(fs::read(&origin).unwrap(), b"exact moved data");
         assert!(file_key(gtk::gdk::Key::v));
         until(

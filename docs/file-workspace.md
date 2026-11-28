@@ -232,9 +232,13 @@ The Cut shortcut and a paste that would move a cut file only act when
 the primary file list or grid has keyboard focus.
 Use **操作 → 取消正在进行的复制或移动** to request cancellation before
 publication. A move attempt consumes the selection, so if it conflicts or
-is cancelled before the rename, you must cut again to retry. **Ctrl+Shift+V** and the comparison pane's
-copy button do not move a cut item. Multi-item and cross-mount moves
-and move undo are not supported.
+is cancelled before the rename, you must cut again to retry. For a single
+cut regular file, **Ctrl+Shift+V** (**粘贴为副本**) copies instead of moving,
+even across mounts. It keeps the original and any existing destination
+name. Once the copy starts, the pending cut is consumed so a later
+**Ctrl+V** cannot move the original. Normal **Ctrl+V** never falls back
+to copy across mounts, and comparison-pane paste still does not use cuts.
+Multi-item and cross-mount moves and move undo are not supported.
 
 ### Drag-copy one local file or folder between Files windows
 

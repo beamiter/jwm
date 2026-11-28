@@ -250,8 +250,14 @@ fn paste_with_mode(
         StoredCopy::Single(source) => source,
         StoredCopy::Cut(source, kind) => {
             drop(browser);
-            if mode != PasteMode::Main {
-                notice(status, "剪切只支持粘贴到主文件列表，不支持粘贴为副本。");
+            if mode == PasteMode::Sibling && matches!(kind, MoveKind::Regular) {
+                // This explicit action copies only. Once dispatched, there
+                // must not be a latent cut that a later Ctrl+V could move.
+                if dispatch_regular_copy(state, status, parent, path, source, true) {
+                    buffer.replace(None);
+                }
+            } else if mode != PasteMode::Main {
+                notice(status, "此剪切项目只支持粘贴到主文件列表。");
             } else if parent.identity() == source.parent.identity() {
                 notice(status, "请选择不同的目标目录。");
             } else {
