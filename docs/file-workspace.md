@@ -245,7 +245,12 @@ observations during the check; a byte match is not permission to retire the
 source or proof that it cannot be modified afterwards. A separate source-local
 move-intent record can be prepared and read by the provider for future
 recovery. It is not a copy receipt, does not move either file, and cannot
-establish that a future source hold is durable. No UI path uses it yet.
+establish that a future source hold is durable. The provider can inventory
+the 32 source-local slots without creating or cleaning state. A private
+reservation without a final record may still have a writer; ambiguous
+or unreadable names remain occupied. A readable historical record is not
+proof of durability, and a free observation does not reserve a slot.
+No UI path uses it yet.
 
 ### Drag-copy one local file or folder between Files windows
 

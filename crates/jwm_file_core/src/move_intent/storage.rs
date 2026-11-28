@@ -3,7 +3,7 @@ use super::{MOVE_INTENT_LIMIT, MoveIntent};
 use crate::{DirectoryHandle, FileIdentity};
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
+    fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
     io::Errno,
     process::geteuid,
 };
@@ -191,41 +191,140 @@ pub fn read_move_intent(
     let root = private_dir(&parent, ROOT)?;
     let name = format!("{slot:02}");
     let dir = private_dir(&root, &name)?;
+    let value = read_record(&dir, source.identity())?;
+    named_is(&parent_at(source, displayed_source)?, ROOT, &root)?;
+    named_is(&root, &name, &dir)?;
+    Ok(value)
+}
+
+fn private_record(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && stat.st_uid == geteuid().as_raw()
+        && stat.st_mode & 0o7777 == 0o600
+        && stat.st_nlink == 1
+}
+
+fn read_record(dir: &OwnedFd, source_parent: FileIdentity) -> io::Result<MoveIntent> {
     let pin = fs::openat2(
-        &dir,
+        dir,
         INTENT,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         safe_resolution(),
     )?;
     let stat = fs::fstat(&pin)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_uid != geteuid().as_raw()
-        || stat.st_mode & 0o7777 != 0o600
-        || stat.st_nlink != 1
-    {
+    if !private_record(&stat) {
         return Err(private());
     }
     let mut bytes = Vec::new();
     File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?
         .take(MOVE_INTENT_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)?;
-    named_is(&parent, ROOT, &root)?;
-    named_is(&root, &name, &dir)?;
-    named_is(&dir, INTENT, &pin)?;
+    named_is(dir, INTENT, &pin)?;
     if crate::copy::content_observation(&stat)
         != crate::copy::content_observation(&fs::fstat(&pin)?)
     {
         return Err(invalid("move intent changed during read"));
     }
-    parent_at(source, displayed_source)?;
     let value = MoveIntent::decode(&bytes).ok_or_else(|| invalid("invalid move intent"))?;
-    if value.source_parent != source.identity() {
+    if value.source_parent != source_parent {
         return Err(invalid(
             "move record belongs to a different source directory",
         ));
     }
     Ok(value)
+}
+
+/// Read-only status for one numbered source-local recovery slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MoveIntentSlot {
+    /// No entry observed for this number. This does not reserve it.
+    Free,
+    /// A private reservation has no final record. A writer may still be active.
+    Unpublished,
+    /// Readable historical metadata, with no durability or recovery authority.
+    Historical(MoveIntent),
+    /// Occupied by unknown, malformed, changing, or unreadable state.
+    Occupied,
+}
+
+/// Observe the 32 numbered names without creating, reserving, or cleaning up
+/// anything. Results are observations only, not a lock or atomic snapshot.
+pub fn inventory_move_intents(
+    source: &DirectoryHandle,
+    displayed_source: &Path,
+) -> io::Result<[MoveIntentSlot; MOVE_INTENT_SLOTS as usize]> {
+    let parent = parent_at(source, displayed_source)?;
+    let root = match private_dir(&parent, ROOT) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let current = parent_at(source, displayed_source)?;
+            return match fs::statat(&current, ROOT, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(std::array::from_fn(|_| MoveIntentSlot::Free)),
+                Err(error) => Err(error.into()),
+                Ok(_) => Err(invalid("move state root appeared during inventory")),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let start = crate::copy::content_observation(&fs::fstat(&root)?);
+    let slots = std::array::from_fn(|slot| {
+        let name = format!("{slot:02}");
+        match fs::statat(&root, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => MoveIntentSlot::Free,
+            Ok(stat) => inspect_slot(&root, &name, identity(&stat), source.identity())
+                .unwrap_or(MoveIntentSlot::Occupied),
+            Err(_) => MoveIntentSlot::Occupied,
+        }
+    });
+    named_is(&parent_at(source, displayed_source)?, ROOT, &root)?;
+    if start != crate::copy::content_observation(&fs::fstat(&root)?) {
+        return Err(invalid("move state root changed during inventory"));
+    }
+    Ok(slots)
+}
+
+fn inspect_slot(
+    root: &OwnedFd,
+    name: &str,
+    expected: FileIdentity,
+    source_parent: FileIdentity,
+) -> io::Result<MoveIntentSlot> {
+    let dir = private_dir(root, name)?;
+    let stat = fs::fstat(&dir)?;
+    if identity(&stat) != expected {
+        return Err(invalid("move slot replaced during inventory"));
+    }
+    let start = crate::copy::content_observation(&stat);
+    let mut entry = None;
+    for item in Dir::read_from(&dir)? {
+        let item = item?;
+        let kind = match item.file_name().to_bytes() {
+            b"." | b".." => continue,
+            b"intent" => true,
+            b".intent.writing" => false,
+            _ => return Ok(MoveIntentSlot::Occupied),
+        };
+        if entry.replace(kind).is_some() {
+            return Ok(MoveIntentSlot::Occupied);
+        }
+    }
+    let status = match entry {
+        Some(true) => MoveIntentSlot::Historical(read_record(&dir, source_parent)?),
+        Some(false) => {
+            let stat = fs::statat(&dir, TEMP, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !private_record(&stat) {
+                return Ok(MoveIntentSlot::Occupied);
+            }
+            MoveIntentSlot::Unpublished
+        }
+        None => MoveIntentSlot::Unpublished,
+    };
+    named_is(root, name, &dir)?;
+    if start != crate::copy::content_observation(&fs::fstat(&dir)?) {
+        return Err(invalid("move slot changed during inventory"));
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -235,7 +334,7 @@ mod tests {
     use std::fs as files;
     use std::os::unix::{
         ffi::OsStringExt,
-        fs::{DirBuilderExt, MetadataExt, symlink},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -398,6 +497,73 @@ mod tests {
         files::write(&leaf, b"target").unwrap();
         assert!(prepare_move_intent(&f.held, &f.from, &f.intent).is_err());
         assert!(!path.exists());
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_inventory_does_not_create_state_and_rejects_untrusted_root() {
+        let f = Fixture::new();
+        let root = f.from.join(ROOT);
+        let slots = inventory_move_intents(&f.held, &f.from).unwrap();
+        assert!(slots.iter().all(|slot| *slot == MoveIntentSlot::Free));
+        assert!(!root.exists());
+
+        symlink(&f.to, &root).unwrap();
+        assert!(inventory_move_intents(&f.held, &f.from).is_err());
+        files::remove_file(&root).unwrap();
+        files::create_dir(&root).unwrap();
+        files::set_permissions(&root, files::Permissions::from_mode(0o755)).unwrap();
+        assert!(inventory_move_intents(&f.held, &f.from).is_err());
+        assert_eq!(files::read_dir(&root).unwrap().count(), 0);
+        f.unchanged();
+    }
+
+    #[test]
+    fn move_inventory_distinguishes_free_unpublished_historical_and_foreign_slots() {
+        let f = Fixture::new();
+        let root = f.from.join(ROOT);
+        let failure = prepare_with(&f.held, &f.from, &f.intent, |_| {
+            Err(io::Error::other("intent dir sync failed"))
+        });
+        assert!(failure.is_err());
+
+        for name in ["01", "02", "04", "05", "06"] {
+            files::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(name))
+                .unwrap();
+        }
+        let write = |path: &Path, data: &[u8]| {
+            files::write(path, data).unwrap();
+            files::set_permissions(path, files::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(&root.join("02").join(TEMP), b"partial");
+        files::write(root.join("03"), b"foreign").unwrap();
+        write(&root.join("04").join(INTENT), b"malformed");
+        files::write(root.join("05").join("unknown"), b"unknown").unwrap();
+        symlink(
+            f.from.join(&f.intent.source_name),
+            root.join("06").join(TEMP),
+        )
+        .unwrap();
+
+        let slots = inventory_move_intents(&f.held, &f.from).unwrap();
+        assert_eq!(slots[0], MoveIntentSlot::Historical(f.intent.clone()));
+        assert!(
+            slots[1..3]
+                .iter()
+                .all(|slot| *slot == MoveIntentSlot::Unpublished)
+        );
+        assert!(
+            slots[3..7]
+                .iter()
+                .all(|slot| *slot == MoveIntentSlot::Occupied)
+        );
+        assert!(slots[7..].iter().all(|slot| *slot == MoveIntentSlot::Free));
+        assert_eq!(files::read_dir(&root).unwrap().count(), 7);
+        assert_eq!(files::read(root.join("02").join(TEMP)).unwrap(), b"partial");
+        assert_eq!(files::read(root.join("03")).unwrap(), b"foreign");
+        assert_eq!(prepare_move_intent(&f.held, &f.from, &f.intent).unwrap(), 7);
         f.unchanged();
     }
 
