@@ -263,8 +263,13 @@ source file against external writers. **操作 → 查看本目录移动记录**
 opens a read-only view anchored to the current local directory. It shows
 occupied slots and the names from verified historical records, but hides
 endpoint names for records with an unverified parent. Refresh reads only
-that source directory; the view does not check destinations or offer
-recovery, cleanup, or cross-mount moves.
+that source directory. On a verified historical row, explicitly choose
+**比较此记录的文件内容** to check the recorded regular files on a worker.
+The result reports whether their bytes matched during that check, or
+whether they could not be safely read. An offline or replaced endpoint
+does not disappear from the source inventory and is not rebound. Closing
+the panel requests cancellation; there is no recovery, cleanup, or
+cross-mount move action.
 
 ### Drag-copy one local file or folder between Files windows
 

@@ -4270,6 +4270,54 @@ mod wayland_acceptance {
             "GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only"
         );
 
+        action("win.move-intent-inventory");
+        until(
+            || move_text(&["已占用 2/32", "不检查目标"]),
+            "review panel initially read only",
+        );
+        let review_button = || {
+            let buttons: Vec<_> = descendants(move_panel().unwrap().upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .filter(|button| button.label().as_deref() == Some("比较此记录的文件内容"))
+                .collect();
+            assert_eq!(buttons.len(), 1, "only the verified record is reviewable");
+            buttons.into_iter().next().unwrap()
+        };
+        let verified_path = local_move_root.join("00/intent");
+        let verified_bytes = fs::read(&verified_path).unwrap();
+        review_button().emit_clicked();
+        until(
+            || move_text(&["无法安全比较"]),
+            "explicit comparison with detached destination",
+        );
+        assert!(!target_folder.exists());
+
+        fs::rename(&saved_target, &target_folder).unwrap();
+        fs::write(&target_file, b"other original").unwrap();
+        review_button().emit_clicked();
+        until(
+            || move_text(&["本次检查内容不同"]),
+            "explicit comparison of unequal retained files",
+        );
+        assert_eq!(fs::read(&target_file).unwrap(), b"other original");
+
+        fs::write(&target_file, b"exact original").unwrap();
+        review_button().emit_clicked();
+        until(
+            || move_text(&["本次检查内容一致，不代表可以删除或恢复"]),
+            "explicit comparison of equal retained files",
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"exact original");
+        assert_eq!(fs::read(&target_file).unwrap(), b"exact original");
+        assert_eq!(fs::read(&verified_path).unwrap(), verified_bytes);
+        assert_eq!(fs::read(&unverified_path).unwrap(), unverified_bytes);
+        assert!(!move_text(&["must-not-appear.txt"]));
+        move_panel().unwrap().close();
+        println!(
+            "GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged"
+        );
+
         use std::os::unix::ffi::OsStringExt as _;
         let journal_state = root.parent().unwrap().join("state");
         let journal_root = journal_state.join("jwm-files-copy-journal-v1");
