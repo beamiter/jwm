@@ -105,6 +105,8 @@ jobs:
       - name: Verify native Wayland mapping and navigation
         working-directory: crates/jwm_files
         timeout-minutes: 3
+        env:
+          JWM_FILE_WAYLAND_FRESH_BENCHMARK: "true"
         run: bash tests/wayland-smoke.sh
       - name: Exercise the opt-in UI benchmark in a private X11 window
         working-directory: crates/jwm_files
@@ -118,6 +120,13 @@ jobs:
         timeout-minutes: 3
         run: |
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+      - name: Measure first paint of a large directory in a fresh private X11 process
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
       - name: Measure real keyboard directory navigation in private X11

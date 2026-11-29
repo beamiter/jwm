@@ -96,3 +96,10 @@ grep -Fx 'GTK4 Wayland managed journal retirement: cancel, stale selection and e
 grep -Fx 'GTK4 Wayland managed copy: only explicit paste recorded; same-name target never replaced' "$client_log"
 grep -F 'GTK4 Wayland find: exact selected row and stale snapshot rejection verified' "$client_log"
 grep -F 'GTK4 Wayland find: one early Enter applied once and an edited query discarded it' "$client_log"
+
+if [[ "${JWM_FILE_WAYLAND_FRESH_BENCHMARK:-}" == true ]]; then
+  # Keep protocol tracing out of the timed fresh processes.
+  GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
+    dbus-run-session -- timeout 60s cargo test --locked bench_ui::fresh_window_benchmark -- \
+    --exact --ignored --nocapture
+fi
