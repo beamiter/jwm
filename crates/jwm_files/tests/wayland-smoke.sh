@@ -60,6 +60,7 @@ printf 'GTK4 Wayland smoke: compositor configured a native surface and the clien
 grep -F 'GTK4 Wayland mounts: lazy native locations panel opened without changing the folder' "$client_log"
 grep -Fx 'GTK4 Wayland bookmarks: explicit native bookmark navigation preserved GTK configuration' "$client_log"
 grep -Fx 'GTK4 Wayland bookmark labels: duplicate labels exposed distinct paths and opened exact folders' "$client_log"
+grep -Fx 'GTK4 Wayland bookmark accessibility: all labels and complete target descriptions match' "$client_log"
 grep -F 'GTK4 Wayland comparison: explicit right-pane copy refused overwrite and refreshed exact bytes' "$client_log"
 grep -F 'GTK4 Wayland comparison: replaced right directory required an explicit refresh' "$client_log"
 grep -F 'GTK4 Wayland comparison: independent navigation and read-only shortcut focus verified' "$client_log"
