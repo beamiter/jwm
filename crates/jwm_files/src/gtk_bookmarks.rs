@@ -1,6 +1,6 @@
 //! Read-only compatibility with GTK's local folder bookmarks.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs, io,
     os::unix::fs::MetadataExt,
@@ -135,14 +135,33 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
             }
             match result {
                 Ok(Ok(bookmarks)) if !bookmarks.is_empty() => {
+                    let mut label_counts = HashMap::new();
+                    for bookmark in &bookmarks {
+                        *label_counts.entry(bookmark.label.clone()).or_insert(0) += 1;
+                    }
                     for Bookmark { path, label } in bookmarks {
                         let text = gtk::Label::new(Some(&label));
                         text.set_xalign(0.0);
                         text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
                         let button = gtk::Button::new();
                         button.set_widget_name("jwm-files-gtk-bookmark-row");
-                        button.set_child(Some(&text));
-                        let selected = crate::native_path::path_text(&path).0;
+                        let selected = crate::native_path::path_text(&path)
+                            .0
+                            .escape_debug()
+                            .to_string();
+                        if label_counts.get(&label).copied().unwrap_or(0) > 1 {
+                            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                            row.append(&text);
+                            let location = gtk::Label::new(Some(&selected));
+                            location.set_widget_name("jwm-files-gtk-bookmark-location");
+                            location.add_css_class("dim-label");
+                            location.set_xalign(0.0);
+                            location.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+                            row.append(&location);
+                            button.set_child(Some(&row));
+                        } else {
+                            button.set_child(Some(&text));
+                        }
                         button.set_tooltip_text(Some(&selected));
                         let open = open.clone();
                         button.connect_clicked(move |_| open(path.clone()));

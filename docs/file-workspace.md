@@ -148,6 +148,8 @@ Expand **GTK 书签** to read local folder bookmarks from the shared
 Select a bookmark to open its exact native path. It does not edit or create
 bookmark files, fall back to legacy files, mount anything, or show remote
 URI schemes. The panel shows up to 64 distinct local paths in source order.
+If multiple bookmarks have the same label, their paths appear below the label
+so you can tell them apart without hovering.
 An unreadable or oversized list is reported without navigating anywhere.
 
 ### Already-mounted locations
