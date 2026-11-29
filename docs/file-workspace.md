@@ -153,11 +153,12 @@ so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
 
-The optional installed-Nemo pilot starts its own Xvfb display and D-Bus session.
-It uses two native Nemo Ctrl+D gestures to create bookmarks, checks that JWM
-opens the exact folders and returns, and compares the shared bookmark file
-before and after. It does not change any file associations. This is a migration
-check, not a performance comparison or a Nautilus result.
+The optional installed-file-manager pilot gives Nemo and Nautilus separate
+Xvfb displays, D-Bus sessions, and temporary profiles. Each application writes
+two bookmarks through its own Ctrl+D shortcut. JWM opens the exact folders and
+returns, and the pilot checks that the shared bookmark bytes did not change.
+This is a local bookmark migration check, not a performance comparison or a
+test of remote locations. It does not change any file associations.
 
 ### Already-mounted locations
 

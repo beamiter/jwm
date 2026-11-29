@@ -92,8 +92,8 @@ jobs:
             cargo test --locked native_tree_reads_independent_branches_and_activates_exact_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
-      - name: Detect installed Nemo pilot changes
-        id: nemo-pilot
+      - name: Detect installed GTK bookmark pilot changes
+        id: gtk-bookmark-pilot
         run: |
           git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
           if git diff --quiet HEAD^1 HEAD -- crates/jwm_files/tests/nemo-bookmark-pilot.py; then
@@ -103,22 +103,24 @@ jobs:
             test "$rc" -eq 1
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
-      - name: Install the private Nemo bookmark writer
-        if: steps.nemo-pilot.outputs.run == 'true'
-        run: bash scripts/ci-install-deps.sh nemo
-      - name: Verify real Nemo bookmarks in JWM Files
-        if: steps.nemo-pilot.outputs.run == 'true'
+      - name: Install the private Nemo and Nautilus bookmark writers
+        if: steps.gtk-bookmark-pilot.outputs.run == 'true'
+        run: bash scripts/ci-install-deps.sh nemo nautilus
+      - name: Verify real Nemo and Nautilus bookmarks in JWM Files
+        if: steps.gtk-bookmark-pilot.outputs.run == 'true'
         working-directory: crates/jwm_files
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           runner=$(cargo test --locked --no-run --message-format=json | jq -er '
             select(.reason == "compiler-artifact" and .target.name == "jwm-files"
               and .profile.test and .executable != null) | .executable')
           test -x "$runner"
-          xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -c '
-            export JWM_FILE_NEMO_PRIVATE_DISPLAY="$DISPLAY"
-            exec /usr/bin/python3 tests/nemo-bookmark-pilot.py "$1"
-          ' nemo-pilot "$runner"
+          for writer in nemo nautilus; do
+            xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -c '
+              export JWM_FILE_BOOKMARK_PRIVATE_DISPLAY="$DISPLAY"
+              exec /usr/bin/python3 tests/nemo-bookmark-pilot.py "$1" "$2"
+            ' gtk-bookmark-pilot "$runner" "$writer"
+          done
       - name: Install the private OpenDirectory portal test dependencies
         run: bash scripts/ci-install-deps.sh xdg-desktop-portal xdg-desktop-portal-gtk desktop-file-utils
       - name: Drive the real OpenDirectory portal with Unix file descriptors
