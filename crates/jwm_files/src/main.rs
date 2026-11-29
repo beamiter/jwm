@@ -3519,7 +3519,7 @@ mod wayland_acceptance {
         let gtk_config = config.join("gtk-3.0");
         fs::create_dir(&gtk_config).unwrap();
         let bookmark_file = gtk_config.join("bookmarks");
-        let disambiguation = root.join("第二个目录").join("next");
+        let disambiguation = root.with_file_name("第二个目录").join("next");
         fs::create_dir_all(&disambiguation).unwrap();
         fs::write(disambiguation.join("other-bookmark.txt"), b"other").unwrap();
         let marked = format!(
