@@ -195,7 +195,10 @@ mod tests {
     fn wave_accepts_ffmpeg_classic_and_extensible_pcm() {
         for (file, rate) in [(FFMPEG_48000, 48_000), (FFMPEG_96000, 96_000)] {
             let preview = decode(file, &Cancellation::default()).unwrap();
-            assert_eq!((preview.channels, preview.sample_rate, preview.frames), (2, rate, 16));
+            assert_eq!(
+                (preview.channels, preview.sample_rate, preview.frames),
+                (2, rate, 16)
+            );
             assert_eq!(preview.peaks, [0; 16]);
         }
     }

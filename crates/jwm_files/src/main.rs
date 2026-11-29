@@ -4520,7 +4520,9 @@ mod wayland_acceptance {
             },
             "valid high-rate FFmpeg extensible PCM preview",
         );
-        println!("GTK4 Wayland WAV preview: FFmpeg extensible PCM mapped at 96000 Hz without playback");
+        println!(
+            "GTK4 Wayland WAV preview: FFmpeg extensible PCM mapped at 96000 Hz without playback"
+        );
         grid_selection.set_selected(2);
         action("win.quick-preview");
         until(
