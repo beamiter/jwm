@@ -4,8 +4,8 @@ use std::{
     ffi::OsStr,
     fs, io,
     os::unix::{fs::MetadataExt, net::UnixStream},
-    sync::{Arc, Mutex},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use jwm_file_core::{Cancellation, DirectoryHandle, DirectoryWatch, FileIdentity};
@@ -143,7 +143,9 @@ fn run_worker(
             return;
         };
         if !matches!(
-            armed.watch.wait_for_child_change(stop, OsStr::new(armed.child)),
+            armed
+                .watch
+                .wait_for_child_change(stop, OsStr::new(armed.child)),
             Ok(Some(_))
         ) {
             return;
