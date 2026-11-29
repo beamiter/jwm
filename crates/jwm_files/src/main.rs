@@ -560,13 +560,11 @@ struct RevealRequest {
 struct IndexedReveal {
     parent: FileIdentity,
     item: FileIdentity,
-    current: Box<dyn Fn() -> bool>,
 }
 
 impl IndexedReveal {
     fn matches(&self, parent: Option<&DirectoryHandle>, entry: &FileEntry) -> bool {
-        (self.current)()
-            && parent.is_some_and(|parent| parent.identity() == self.parent)
+        parent.is_some_and(|parent| parent.identity() == self.parent)
             && entry.kind == FileKind::Regular
             && entry.identity == Some(self.item)
     }
@@ -720,7 +718,7 @@ fn open_window_with_tabs(
     selection.set_can_unselect(true);
     // A reveal can outlive the first map tick. Track only its target's
     // realized list item so an action submission is never mistaken for visibility.
-    let reveal_widget = reveal.as_ref().map(|_| Rc::new(RevealWidget::default()));
+    let reveal_widget = Rc::new(RevealWidget::default());
     let row_drag_view = Rc::new(RefCell::new(std::rc::Weak::new()));
     let row_drag_enabled = drop_copy_ui::available();
     let folder_drop_rows = Rc::new(drop_copy_ui::FolderRowTargets::default());
@@ -773,10 +771,8 @@ fn open_window_with_tabs(
             if let (Some(row), Some(label)) = (row, label) {
                 label.set_text(&row.borrow::<row_model::RowPresentation>().list_label());
             }
-            if let Some(reveal) = &reveal_widget
-                && reveal.position.get() == Some(item.position())
-            {
-                reveal.item.set(Some(item));
+            if reveal_widget.position.get() == Some(item.position()) {
+                reveal_widget.item.set(Some(item));
             }
         }
     });
@@ -954,7 +950,34 @@ fn open_window_with_tabs(
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
     preview_ui::install(&window, &state, &selection, &views, &status);
     properties_ui::install(&window, &state, &selection, &status);
-    index_search_ui::install(&window, &state, &status, home, special, copy_buffer);
+    let reveal_pending = Rc::new(RefCell::new(None::<(ScanId, RevealRequest)>));
+    index_search_ui::install(&window, &state, &status, {
+        let (state, address, status, toggle) = (
+            Rc::downgrade(&state),
+            address.downgrade(),
+            status.downgrade(),
+            view_toggle.downgrade(),
+        );
+        let pending = reveal_pending.clone();
+        move |folder, request| {
+            let (Some(state), Some(address), Some(status), Some(toggle)) = (
+                state.upgrade(),
+                address.upgrade(),
+                status.upgrade(),
+                toggle.upgrade(),
+            ) else {
+                return;
+            };
+            if state.borrow().pending.is_some() {
+                return;
+            }
+            toggle.set_active(false); // Reveal uses the list's exact visible row.
+            start_scan(&state, folder, &address, &status);
+            if let Some((id, _)) = state.borrow().pending.as_ref() {
+                pending.replace(Some((*id, request)));
+            }
+        }
+    });
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);
@@ -1356,10 +1379,10 @@ fn open_window_with_tabs(
     let weak_window = window.downgrade();
     let reveal_list = list.downgrade();
     let weak_primary = views.downgrade();
-    // Associate the incoming item only with the initial scan. User navigation
-    // can cancel it; the same folder revisited later must not revive it.
-    let mut reveal_pending =
-        reveal.and_then(|name| state.borrow().pending.as_ref().map(|(id, _)| (*id, name)));
+    // Associate each reveal only with its own scan, never a later visit.
+    reveal_pending.replace(
+        reveal.and_then(|name| state.borrow().pending.as_ref().map(|(id, _)| (*id, name))),
+    );
     let mut process = move || {
         let Some(window) = weak_window.upgrade() else {
             return glib::ControlFlow::Break;
@@ -1402,6 +1425,15 @@ fn open_window_with_tabs(
                             })
                             .map(|row| (row, id));
                         scroll_revealed_row = restore_row.is_some();
+                    }
+                    if !scroll_revealed_row
+                        && requested_item
+                            .as_ref()
+                            .is_some_and(|(_, request)| request.indexed.is_some())
+                    {
+                        address.set_text(&native_path::path_text(browser.path()).0);
+                        status.set_text("文件已变化或不能定位，请重新搜索。");
+                        return glib::ControlFlow::Continue;
                     }
                     browser.active_scan = Some(id);
                     browser.reload_due = None;
@@ -1455,15 +1487,13 @@ fn open_window_with_tabs(
                 .is_some_and(|views| primary_has_focus(&window, &views));
             breadcrumb.show(&path);
             selection.set_selected(gtk::INVALID_LIST_POSITION);
-            if let Some(reveal) = &reveal_widget {
-                let position = if reveal_reply.is_some() {
-                    restore_row.and_then(|(row, _)| u32::try_from(row).ok())
-                } else {
-                    None
-                };
-                reveal.position.set(position);
-                reveal.item.set(None);
-            }
+            let position = if reveal_reply.is_some() {
+                restore_row.and_then(|(row, _)| u32::try_from(row).ok())
+            } else {
+                None
+            };
+            reveal_widget.position.set(position);
+            reveal_widget.item.set(None);
             model.replace(entries);
             finder.snapshot_changed();
             if retain_primary
@@ -1483,8 +1513,8 @@ fn open_window_with_tabs(
                 selection.set_selected(row);
                 if let Some(request) = reveal_reply
                     && let Some(list) = reveal_list.upgrade()
-                    && let Some(reveal) = reveal_widget.clone()
                 {
+                    let reveal = reveal_widget.clone();
                     let (state, selection) = (Rc::downgrade(&state), selection.downgrade());
                     let request = RefCell::new(Some(request));
                     let deadline = Instant::now() + Duration::from_secs(4);
@@ -1498,21 +1528,6 @@ fn open_window_with_tabs(
                                     && selection.selected() == row
                             },
                         );
-                        let superseded = request.borrow().as_ref().is_some_and(|request| {
-                            request
-                                .indexed
-                                .as_ref()
-                                .is_some_and(|indexed| !(indexed.current)())
-                        });
-                        if superseded {
-                            if let Some((_, selection)) = valid {
-                                selection.set_selected(gtk::INVALID_LIST_POSITION);
-                            }
-                            if let Some(request) = request.take() {
-                                request.reply(Err("The indexed selection changed"));
-                            }
-                            return glib::ControlFlow::Break;
-                        }
                         let visible = valid.as_ref().is_some_and(|(_, selection)| {
                             reveal.item.upgrade().is_some_and(|item| {
                                 item.position() == row
@@ -5736,12 +5751,7 @@ mod wayland_acceptance {
         fresh_reveal.emit_clicked();
         until(|| !fresh_panel.is_mapped(), "fresh indexed item selected");
         let beta_title = format!("JWM Files · {}", beta.display());
-        let beta_window = || {
-            app.windows()
-                .into_iter()
-                .find(|window| window.title().as_deref() == Some(beta_title.as_str()))
-        };
-        let exact_selected = |window: &gtk::Window| {
+        let exact_selected = |window: &gtk::ApplicationWindow| {
             descendants(window.upcast_ref())
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
@@ -5762,11 +5772,10 @@ mod wayland_acceptance {
                 })
         };
         until(
-            || beta_window().as_ref().is_some_and(exact_selected),
+            || window.title().as_deref() == Some(beta_title.as_str()) && exact_selected(&window),
             "fresh duplicate selected and visible in its containing folder",
         );
-        let target = beta_window().unwrap();
-        target.close();
+        assert_eq!(app.windows().len(), old_window_count - 1);
         assert_eq!(fs::read(beta.join(duplicate)).unwrap(), b"new beta");
         assert_eq!(fs::read(alpha.join(duplicate)).unwrap(), b"alpha");
         println!(

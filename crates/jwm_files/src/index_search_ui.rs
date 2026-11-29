@@ -1,6 +1,6 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
 use crate::index_worker::IndexWorker;
-use crate::{IndexedReveal, RevealRequest, Shared, copy_ui, native_path, trash_ui};
+use crate::{IndexedReveal, RevealRequest, Shared, native_path, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -15,31 +15,20 @@ use std::sync::Arc;
 
 const TITLE: &str = "JWM Files · 查找子目录文件名";
 
-#[derive(Clone)]
-struct RevealContext {
-    home: PathBuf,
-    special: Vec<(glib::UserDirectory, Option<PathBuf>)>,
-    copy_buffer: copy_ui::CopyBuffer,
-}
+type RevealInFolder = Rc<dyn Fn(PathBuf, RevealRequest)>;
 
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &Shared,
     status: &gtk::Label,
-    home: &Path,
-    special: &[(glib::UserDirectory, Option<PathBuf>)],
-    copy_buffer: &copy_ui::CopyBuffer,
+    reveal_in_folder: impl Fn(PathBuf, RevealRequest) + 'static,
 ) {
     let action = gio::SimpleAction::new("search-subdirectories", None);
     let window_ref = window.downgrade();
     let state_ref = Rc::downgrade(state);
     let status_ref = status.downgrade();
     let panel_ref = glib::WeakRef::<gtk::Window>::new();
-    let reveal_context = RevealContext {
-        home: home.to_path_buf(),
-        special: special.to_vec(),
-        copy_buffer: copy_buffer.clone(),
-    };
+    let reveal_in_folder: RevealInFolder = Rc::new(reveal_in_folder);
     action.connect_activate(move |_, _| {
         let (Some(window), Some(state), Some(status)) = (
             window_ref.upgrade(),
@@ -69,7 +58,7 @@ pub(super) fn install(
             status.set_text("请先打开一个已载入的本地目录。");
             return;
         };
-        if let Some(panel) = show(&window, &state, &root, &held, &status, &reveal_context) {
+        if let Some(panel) = show(&window, &state, &root, &held, &status, &reveal_in_folder) {
             panel_ref.set(Some(&panel));
         }
     });
@@ -115,7 +104,7 @@ fn show(
     root: &Path,
     held: &Arc<DirectoryHandle>,
     status: &gtk::Label,
-    reveal_context: &RevealContext,
+    reveal_in_folder: &RevealInFolder,
 ) -> Option<gtk::Window> {
     let (worker, ready) = match IndexWorker::start(root.to_path_buf(), held.identity()) {
         Ok(ready) => ready,
@@ -253,8 +242,7 @@ fn show(
         let (panel, results, info) = (panel.downgrade(), results.downgrade(), info.downgrade());
         let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
         let (keys, worker) = (keys.clone(), worker.clone());
-        let source_status = status.downgrade();
-        let context = reveal_context.clone();
+        let reveal_in_folder = reveal_in_folder.clone();
         reveal.connect_clicked(move |button| {
             if reveal_pending.get() || closed.get() || !current(&scope) {
                 return;
@@ -305,9 +293,7 @@ fn show(
             let (panel, results, info) = (panel.clone(), results.clone(), info.clone());
             let button = button.downgrade();
             let reveal_pending = reveal_pending.clone();
-            let scope = scope.clone();
-            let source_status = source_status.clone();
-            let context = context.clone();
+            let reveal_in_folder = reveal_in_folder.clone();
             glib::spawn_future_local(async move {
                 let answer = answer.await;
                 let finish = move || {
@@ -329,41 +315,19 @@ fn show(
                     finish();
                     return;
                 };
-                let Some(app) = panel.application() else {
-                    finish();
-                    return;
-                };
-                // Commit the verified request and unmap the modal first. A new
-                // independent toplevel must not compete with that transient.
                 finish();
                 panel.close();
-                glib::idle_add_local_once(move || {
-                    if !current(&scope) {
-                        return;
-                    }
-                    crate::open_window_with_reveal(
-                        &app,
-                        &parent,
-                        &context.home,
-                        &context.special,
-                        &context.copy_buffer,
-                        Some(RevealRequest {
-                            name,
-                            indexed: Some(IndexedReveal {
-                                parent: witness.parent_identity,
-                                item: witness.identity,
-                                current: Box::new(move || current(&scope)),
-                            }),
-                            complete: Some(Box::new(move |result| {
-                                if result.is_err()
-                                    && let Some(status) = source_status.upgrade()
-                                {
-                                    status.set_text("文件已变化或不能定位，请重新搜索。");
-                                }
-                            })),
+                reveal_in_folder(
+                    parent,
+                    RevealRequest {
+                        name,
+                        indexed: Some(IndexedReveal {
+                            parent: witness.parent_identity,
+                            item: witness.identity,
                         }),
-                    );
-                });
+                        complete: None,
+                    },
+                );
             });
         });
     }

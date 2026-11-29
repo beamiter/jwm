@@ -413,10 +413,10 @@ shows up to 50 read-only relative paths. Select a result and use
 native filename cannot be represented as safe single-line UTF-8. Editing or
 resubmitting the query clears the preceding selection. For a regular file,
 **在所在目录中显示** checks that the item and its parent still match the
-completed search, then opens that directory in a new Files window and selects
-the exact item. If the saved result no longer matches, close the search and
-reopen it to rebuild the index. The action does not open the file itself,
-modify it, or change the original tab. Closing the panel discards the index;
+completed search, then navigates the active tab to that directory and selects
+the exact item in list view. Use Back to return to the search root. If the
+saved result no longer matches, close the search and reopen it to rebuild the
+index. The action does not open or modify the file. Closing the panel discards the index;
 if the bounded scan cannot complete, Files shows an error instead of partial
 results.
 If Enter is pressed before the index is ready, Files keeps one explicit
