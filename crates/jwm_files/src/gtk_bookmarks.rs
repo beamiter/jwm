@@ -178,8 +178,8 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
 }
 
 fn set_accessible(button: &gtk4::Button, label: &str, location: &str) {
-    use gtk4::{ffi, glib, prelude::*};
     use glib::translate::ToGlibPtr;
+    use gtk4::{ffi, glib, prelude::*};
 
     // The high-level gtk-rs helper requires newer features than our GTK 4.0 floor.
     #[link(name = "gtk-4")]
