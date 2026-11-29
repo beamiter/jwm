@@ -281,8 +281,10 @@ On a verified historical row, explicitly choose
 The result reports whether their bytes matched during that check, or
 whether they could not be safely read. An offline or replaced endpoint
 does not disappear from the source inventory and is not rebound. Closing
-the panel requests cancellation; there is no recovery, cleanup, or
-cross-mount move action.
+the panel requests cancellation. If the old comparison is still waiting
+for storage, reopening and refreshing the source records remain available.
+A new comparison is disabled until the prior worker exits. There is no
+recovery, cleanup, or cross-mount move action.
 
 ### Drag-copy one local file or folder between Files windows
 
