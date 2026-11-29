@@ -5736,28 +5736,36 @@ mod wayland_acceptance {
         fresh_reveal.emit_clicked();
         until(|| !fresh_panel.is_mapped(), "fresh indexed item selected");
         let beta_title = format!("JWM Files · {}", beta.display());
-        let target = app
-            .windows()
-            .into_iter()
-            .find(|window| window.title().as_deref() == Some(beta_title.as_str()))
-            .unwrap();
-        let selected = descendants(target.upcast_ref())
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
-            .filter_map(|list| list.model().and_downcast::<gtk::SingleSelection>())
-            .find_map(|selection| {
-                selection
-                    .selected_item()
-                    .and_downcast::<glib::BoxedAnyObject>()
-            })
-            .unwrap();
-        assert_eq!(
-            selected
-                .borrow::<row_model::RowPresentation>()
-                .name
-                .as_str(),
-            duplicate
+        let beta_window = || {
+            app.windows()
+                .into_iter()
+                .find(|window| window.title().as_deref() == Some(beta_title.as_str()))
+        };
+        let exact_selected = |window: &gtk::Window| {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
+                .any(|list| {
+                    list.model()
+                        .and_downcast::<gtk::SingleSelection>()
+                        .and_then(|selection| selection.selected_item())
+                        .and_downcast::<glib::BoxedAnyObject>()
+                        .is_some_and(|item| {
+                            item.borrow::<row_model::RowPresentation>().name == duplicate
+                                && descendants(list.upcast_ref()).iter().any(|widget| {
+                                    widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                                        label.text().as_str() == duplicate
+                                            && visible_in_file_list(widget, &list)
+                                    })
+                                })
+                        })
+                })
+        };
+        until(
+            || beta_window().as_ref().is_some_and(exact_selected),
+            "fresh duplicate selected and visible in its containing folder",
         );
+        let target = beta_window().unwrap();
         target.close();
         assert_eq!(fs::read(beta.join(duplicate)).unwrap(), b"new beta");
         assert_eq!(fs::read(alpha.join(duplicate)).unwrap(), b"alpha");

@@ -253,6 +253,7 @@ fn show(
         let (panel, results, info) = (panel.downgrade(), results.downgrade(), info.downgrade());
         let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
         let (keys, worker) = (keys.clone(), worker.clone());
+        let source_status = status.downgrade();
         let context = reveal_context.clone();
         reveal.connect_clicked(move |button| {
             if reveal_pending.get() || closed.get() || !current(&scope) {
@@ -304,6 +305,8 @@ fn show(
             let (panel, results, info) = (panel.clone(), results.clone(), info.clone());
             let button = button.downgrade();
             let reveal_pending = reveal_pending.clone();
+            let scope = scope.clone();
+            let source_status = source_status.clone();
             let context = context.clone();
             glib::spawn_future_local(async move {
                 let answer = answer.await;
@@ -330,40 +333,37 @@ fn show(
                     finish();
                     return;
                 };
-                let selection_guard = Rc::new(still_selected);
-                let success = panel.downgrade();
-                let failed = info.downgrade();
-                crate::open_window_with_reveal(
-                    &app,
-                    &parent,
-                    &context.home,
-                    &context.special,
-                    &context.copy_buffer,
-                    Some(RevealRequest {
-                        name,
-                        indexed: Some(IndexedReveal {
-                            parent: witness.parent_identity,
-                            item: witness.identity,
-                            current: Box::new({
-                                let selection_guard = selection_guard.clone();
-                                move || selection_guard()
+                // Commit the verified request and unmap the modal first. A new
+                // independent toplevel must not compete with that transient.
+                finish();
+                panel.close();
+                glib::idle_add_local_once(move || {
+                    if !current(&scope) {
+                        return;
+                    }
+                    crate::open_window_with_reveal(
+                        &app,
+                        &parent,
+                        &context.home,
+                        &context.special,
+                        &context.copy_buffer,
+                        Some(RevealRequest {
+                            name,
+                            indexed: Some(IndexedReveal {
+                                parent: witness.parent_identity,
+                                item: witness.identity,
+                                current: Box::new(move || current(&scope)),
                             }),
-                        }),
-                        complete: Some(Box::new(move |result| {
-                            finish();
-                            if !selection_guard() {
-                                return;
-                            }
-                            if result.is_ok() {
-                                if let Some(panel) = success.upgrade() {
-                                    panel.close();
+                            complete: Some(Box::new(move |result| {
+                                if result.is_err()
+                                    && let Some(status) = source_status.upgrade()
+                                {
+                                    status.set_text("文件已变化或不能定位，请重新搜索。");
                                 }
-                            } else if let Some(info) = failed.upgrade() {
-                                info.set_text("文件已变化或不能定位，请重新搜索。");
-                            }
-                        })),
-                    }),
-                );
+                            })),
+                        }),
+                    );
+                });
             });
         });
     }
