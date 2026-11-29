@@ -3518,6 +3518,80 @@ mod wayland_acceptance {
     }
 
     #[test]
+    #[ignore = "requires private X11 and real Nemo-created GTK bookmarks"]
+    fn native_nemo_bookmark_handoff() {
+        gtk::init().unwrap();
+        let display = gtk::gdk::Display::default().unwrap();
+        assert_eq!(display.type_().name(), "GdkX11Display");
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_NEMO_PILOT_ROOT").unwrap());
+        let config = glib::user_config_dir();
+        assert_eq!(config, root.join("xdg_config_home"));
+        let bookmarks_file = config.join("gtk-3.0/bookmarks");
+        let original = fs::read(&bookmarks_file).unwrap();
+        let start = root.join("start");
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.NemoBookmarkPilot")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        open_window(&app, &start, &root, &[], &copy_ui::CopyBuffer::default());
+        let window = app.active_window().unwrap();
+        let model = descendants(window.upcast_ref())
+            .into_iter()
+            .find_map(|widget| {
+                let list = widget.downcast::<gtk::ListView>().ok()?;
+                let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
+                selection.model()?.downcast::<row_model::FileRowModel>().ok()
+            })
+            .unwrap();
+        let at = |path: &Path, name: &str| {
+            let title = format!("JWM Files · {}", path.display());
+            window.is_mapped()
+                && window.title().as_deref() == Some(title.as_str())
+                && first_label(&model).as_deref() == Some(name)
+        };
+        until(|| at(&start, "neutral.txt"), "neutral JWM Files listing");
+        let bookmarks = descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-gtk-bookmarks")
+            .and_downcast::<gtk::Expander>()
+            .unwrap();
+        bookmarks.set_expanded(true);
+        let rows = || {
+            descendants(bookmarks.upcast_ref())
+                .into_iter()
+                .filter(|widget| widget.widget_name() == "jwm-files-gtk-bookmark-row")
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .collect::<Vec<_>>()
+        };
+        until(|| rows().len() == 2, "two real Nemo bookmarks");
+        let rows = rows();
+        for (ancestor, marker) in [("JWM 素材", "from-jwm.txt"), ("Doggy 素材", "from-doggy.txt")] {
+            let location = root.join(ancestor).join("Assets");
+            let expected = location.display().to_string();
+            let matching = rows
+                .iter()
+                .filter(|row| row.tooltip_text().as_deref() == Some(expected.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1);
+            let row = matching[0];
+            assert!(row.is_mapped());
+            assert!(descendants(row.upcast_ref()).into_iter().any(|widget| {
+                widget
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|label| label.text().as_str() == "Assets")
+            }));
+            row.emit_clicked();
+            until(|| at(&location, marker), "exact Nemo-written bookmark destination");
+            gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+            until(|| at(&start, "neutral.txt"), "Back after reading Nemo bookmark");
+        }
+        assert_eq!(fs::read(&bookmarks_file).unwrap(), original);
+        window.close();
+        println!("GTK4 X11 Nemo bookmark migration: two exact marker rows opened and both returned");
+    }
+
+    #[test]
     #[ignore = "requires a private native Wayland compositor"]
     fn native_wayland_window_maps_and_navigates() {
         gtk::init().unwrap();

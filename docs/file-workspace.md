@@ -153,6 +153,12 @@ so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
 
+The optional installed-Nemo pilot starts its own Xvfb display and D-Bus session.
+It uses two native Nemo Ctrl+D gestures to create bookmarks, checks that JWM
+opens the exact folders and returns, and compares the shared bookmark file
+before and after. It does not change any file associations. This is a migration
+check, not a performance comparison or a Nautilus result.
+
 ### Already-mounted locations
 
 Expand **已挂载设备** to see mounted locations that GIO exposes as native
