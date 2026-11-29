@@ -75,7 +75,9 @@ pub use copy_journal_storage::{
     select_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
 #[cfg(target_os = "linux")]
-pub use index_walk::{IndexEntry, WalkOptions, WalkSummary, visit_local_index};
+pub use index_walk::{
+    IndexEntry, WalkOptions, WalkSummary, validate_indexed_regular, visit_local_index,
+};
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
 pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome};

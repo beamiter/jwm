@@ -197,6 +197,7 @@ pub(super) fn install(
                             &copy_buffer,
                             Some(crate::RevealRequest {
                                 name: name.to_owned(),
+                                indexed: None,
                                 complete: Some(complete),
                             }),
                         );

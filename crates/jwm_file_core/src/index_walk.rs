@@ -7,7 +7,7 @@ use std::{
     ffi::OsStr,
     io,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_ENTRIES: usize = 100_000;
@@ -41,6 +41,7 @@ pub struct IndexEntry<'a> {
     pub relative: &'a Path,
     pub kind: FileKind,
     pub identity: FileIdentity,
+    pub parent_identity: FileIdentity,
 }
 
 fn identity(stat: &fs::Stat) -> FileIdentity {
@@ -99,6 +100,85 @@ fn open_entry(parent: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<OwnedFd, 
         Mode::empty(),
         WITHIN_ROOT,
     )
+}
+
+/// Recheck a search observation without opening file contents. Run on a worker.
+/// This is a point-in-time check, not permission to open the path later.
+pub fn validate_indexed_regular(
+    displayed_root: &Path,
+    expected_root: FileIdentity,
+    relative: &Path,
+    expected_parent: FileIdentity,
+    expected_item: FileIdentity,
+    cancel: &Cancellation,
+) -> Result<(), ListError> {
+    if !displayed_root.is_absolute()
+        || relative.as_os_str().is_empty()
+        || relative.as_os_str().len() > MAX_PATH
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid(displayed_root, "invalid indexed relative path"));
+    }
+    let failure = |source| ListError::ReadDirectory {
+        path: displayed_root.to_path_buf(),
+        source,
+    };
+    let stale = || failure(Errno::STALE.into());
+    let verify_root = || {
+        let root = DirectoryHandle::open_without_symlinks(displayed_root).map_err(failure)?;
+        if root.identity() != expected_root {
+            return Err(stale());
+        }
+        Ok(root)
+    };
+    cancel.check()?;
+    let root = verify_root()?;
+    let parent_path = relative.parent().unwrap_or(Path::new(""));
+    let parent_token = if parent_path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_path
+    };
+    let parent_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let open_parent = |root: &DirectoryHandle| {
+        let fd = fs::openat2(
+            &root.fd,
+            parent_token,
+            parent_flags,
+            Mode::empty(),
+            WITHIN_ROOT,
+        )
+        .map_err(|err| failure(err.into()))?;
+        let info = fs::fstat(&fd).map_err(|err| failure(err.into()))?;
+        if identity(&info) != expected_parent {
+            return Err(stale());
+        }
+        Ok(fd)
+    };
+    let verify_leaf = |parent: &OwnedFd| {
+        let name = relative.file_name().ok_or_else(stale)?;
+        let fd = fs::openat2(
+            parent,
+            name,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            WITHIN_ROOT,
+        )
+        .map_err(|err| failure(err.into()))?;
+        let info = fs::fstat(&fd).map_err(|err| failure(err.into()))?;
+        if identity(&info) != expected_item || kind(&info) != FileKind::Regular {
+            return Err(stale());
+        }
+        Ok(())
+    };
+    verify_leaf(&open_parent(&root)?)?;
+    cancel.check()?;
+    // Reopen through the still-displayed root to detect a detached ancestor
+    // or a substitution while the first descriptors were being inspected.
+    verify_leaf(&open_parent(&verify_root()?)?)?;
+    cancel.check()
 }
 
 fn visit_local_index_with_open(
@@ -217,6 +297,7 @@ fn visit_local_index_with_open(
                 relative: &path,
                 kind: file_kind,
                 identity: id,
+                parent_identity: expected_dir,
             });
             if file_kind == FileKind::Directory {
                 if depth >= options.depth
@@ -326,6 +407,55 @@ mod tests {
         assert!(found.contains(&(raw_peer.to_path_buf(), FileKind::Regular)));
         assert!(found.contains(&(PathBuf::from("outside-link"), FileKind::Symlink)));
         assert_eq!(found.len(), 4);
+    }
+
+    #[test]
+    fn indexed_regular_is_checked_against_current_parent_and_item() {
+        let root = Fixture::new();
+        let outside = Fixture::new();
+        std::fs::create_dir(root.0.join("branch")).unwrap();
+        let raw = Path::new(OsStr::from_bytes(b"branch/note-\x80.txt"));
+        std::fs::write(root.0.join(raw), b"original").unwrap();
+        let observe = || {
+            let mut result = None;
+            let summary = visit_local_index(
+                &root.0,
+                root.id(),
+                options(),
+                &Cancellation::default(),
+                |row| {
+                    if row.relative == raw {
+                        result = Some((row.parent_identity, row.identity));
+                    }
+                },
+            )
+            .unwrap();
+            assert!(!summary.incomplete);
+            result.unwrap()
+        };
+        let check = |relative, observation: (FileIdentity, FileIdentity)| {
+            validate_indexed_regular(
+                &root.0,
+                root.id(),
+                relative,
+                observation.0,
+                observation.1,
+                &Cancellation::default(),
+            )
+        };
+        let first = observe();
+        assert!(check(raw, first).is_ok());
+        assert!(check(Path::new("../outside"), first).is_err());
+        std::fs::rename(root.0.join(raw), outside.0.join("old")).unwrap();
+        std::fs::write(root.0.join(raw), b"replacement").unwrap();
+        assert!(check(raw, first).is_err());
+        let latest = observe();
+        assert_ne!(latest.1, first.1);
+        assert_eq!(latest.0, first.0);
+        assert!(check(raw, latest).is_ok());
+        std::fs::rename(root.0.join("branch"), outside.0.join("branch")).unwrap();
+        symlink(outside.0.join("branch"), root.0.join("branch")).unwrap();
+        assert!(check(raw, latest).is_err());
     }
 
     #[test]

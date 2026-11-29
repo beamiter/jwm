@@ -411,9 +411,14 @@ cross mount boundaries. Enter searches literal text, including Chinese, and
 shows up to 50 read-only relative paths. Select a result and use
 **复制完整路径** to copy it as text, or as a lossless local file URI if its
 native filename cannot be represented as safe single-line UTF-8. Editing or
-resubmitting the query clears the preceding selection. The panel does not open
-results or change the current directory. Closing it discards the index; if the bounded
-scan cannot complete, Files shows an error instead of partial results.
+resubmitting the query clears the preceding selection. For a regular file,
+**在所在目录中显示** checks that the item and its parent still match the
+completed search, then navigates the active tab to that directory and selects
+the exact item in list view. Use Back to return to the search root. If the
+saved result no longer matches, close the search and reopen it to rebuild the
+index. The action does not open or modify the file. Closing the panel discards the index;
+if the bounded scan cannot complete, Files shows an error instead of partial
+results.
 If Enter is pressed before the index is ready, Files keeps one explicit
 request for the unchanged query.
 
