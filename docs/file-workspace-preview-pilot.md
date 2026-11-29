@@ -39,3 +39,14 @@ first gesture, not a cold filesystem cache: the fixture is generated
 locally and its bytes are checked before the first trial. The displayed
 results are for this controlled X11 profile, not Finder or a physical
 display.
+
+For a paired build-profile comparison, generate the fixture once, build
+both `cargo build --locked` and `cargo build --release --locked`, then run
+the same driver against `target/debug/jwm-files` and
+`target/release/jwm-files` in fresh private Xvfb sessions on the same
+runner. Report per-image values and sizes rather than ranking the pooled
+paced median. CI runs the optimized arm only for pull requests changing the preview path,
+pilot or workflow. The CI order is debug then release; this is a small
+comparative pilot, not a randomized or cold-cache benchmark. The
+`release` executable is an optimized test build, not necessarily the
+same build as a distribution package.
