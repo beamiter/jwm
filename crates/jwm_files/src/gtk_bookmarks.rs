@@ -220,9 +220,10 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
             cancel: cancel.clone(),
             _stop: stop,
         }));
-        let (list, open) = (list.clone(), open.clone());
+        let (list, open, pane) = (list.clone(), open.clone(), expander.downgrade());
         glib::MainContext::default().spawn_local(async move {
             let mut rendered = None;
+            let mut rows = HashMap::new();
             while events.recv().await.is_ok() {
                 if cancel.check().is_err() {
                     break;
@@ -235,7 +236,10 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
                     && rendered.as_ref() != Some(&data)
                 {
                     rendered = Some(data.clone());
-                    render(&list, &open, data);
+                    let Some(pane) = pane.upgrade() else {
+                        break;
+                    };
+                    render(&pane, &list, &open, &mut rows, data);
                 }
             }
         });
@@ -243,52 +247,113 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
     expander
 }
 
-fn render(list: &gtk4::Box, open: &std::rc::Rc<impl Fn(PathBuf) + 'static>, result: Snapshot) {
+struct BookmarkRow {
+    button: gtk4::Button,
+    label: String,
+    show_location: bool,
+}
+
+fn render(
+    pane: &gtk4::Expander,
+    list: &gtk4::Box,
+    open: &std::rc::Rc<impl Fn(PathBuf) + 'static>,
+    rows: &mut HashMap<PathBuf, BookmarkRow>,
+    result: Snapshot,
+) {
     use gtk4 as gtk;
     use gtk4::prelude::*;
 
-    while let Some(child) = list.first_child() {
+    let (bookmarks, status) = match result {
+        Ok(bookmarks) if !bookmarks.is_empty() => (bookmarks, None),
+        Ok(_) => (Vec::new(), Some("没有本地 GTK 书签。")),
+        Err(_) => (Vec::new(), Some("无法读取 GTK 书签。")),
+    };
+    let incoming: HashSet<_> = bookmarks
+        .iter()
+        .map(|bookmark| bookmark.path.as_path())
+        .collect();
+    // A surviving target keeps its very same widget (and keyboard focus).
+    // Never let GTK move the focus from a deleted row to an arbitrary sibling.
+    if rows
+        .iter()
+        .any(|(path, row)| row.button.is_focus() && !incoming.contains(path.as_path()))
+    {
+        pane.grab_focus();
+    }
+    if let Some(child) = list.first_child()
+        && child.is::<gtk::Label>()
+    {
         list.remove(&child);
     }
-    match result {
-        Ok(bookmarks) if !bookmarks.is_empty() => {
-            let mut label_counts = HashMap::new();
-            for bookmark in &bookmarks {
-                *label_counts.entry(bookmark.label.clone()).or_insert(0) += 1;
-            }
-            for Bookmark { path, label } in bookmarks {
-                let text = gtk::Label::new(Some(&label));
-                text.set_xalign(0.0);
-                text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                let button = gtk::Button::new();
-                button.set_widget_name("jwm-files-gtk-bookmark-row");
-                let selected = crate::native_path::path_text(&path)
-                    .0
-                    .escape_debug()
-                    .to_string();
-                if label_counts.get(&label).copied().unwrap_or(0) > 1 {
-                    let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                    row.append(&text);
-                    let location = gtk::Label::new(Some(&selected));
-                    location.set_widget_name("jwm-files-gtk-bookmark-location");
-                    location.add_css_class("dim-label");
-                    location.set_xalign(0.0);
-                    location.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-                    row.append(&location);
-                    button.set_child(Some(&row));
-                } else {
-                    button.set_child(Some(&text));
-                }
-                button.set_tooltip_text(Some(&selected));
-                set_accessible(&button, &label, &selected);
-                let open = open.clone();
-                button.connect_clicked(move |_| open(path.clone()));
-                list.append(&button);
-            }
-        }
-        Ok(_) => list.append(&gtk::Label::new(Some("没有本地 GTK 书签。"))),
-        Err(_) => list.append(&gtk::Label::new(Some("无法读取 GTK 书签。"))),
+
+    drop(incoming);
+    let mut counts = HashMap::new();
+    for bookmark in &bookmarks {
+        *counts.entry(bookmark.label.clone()).or_insert(0) += 1;
     }
+    let mut previous: Option<gtk::Button> = None;
+    let mut next = HashMap::with_capacity(bookmarks.len());
+    for Bookmark { path, label } in bookmarks {
+        let show_location = counts.get(&label).copied().unwrap_or(0) > 1;
+        let row = if let Some(mut row) = rows.remove(&path) {
+            if row.label != label || row.show_location != show_location {
+                update_row(&row.button, &path, &label, show_location);
+                row.label = label;
+                row.show_location = show_location;
+            }
+            list.reorder_child_after(&row.button, previous.as_ref());
+            row
+        } else {
+            let button = gtk::Button::new();
+            button.set_widget_name("jwm-files-gtk-bookmark-row");
+            update_row(&button, &path, &label, show_location);
+            let (open, destination) = (open.clone(), path.clone());
+            button.connect_clicked(move |_| open(destination.clone()));
+            list.insert_child_after(&button, previous.as_ref());
+            BookmarkRow {
+                button,
+                label,
+                show_location,
+            }
+        };
+        previous = Some(row.button.clone());
+        next.insert(path, row);
+    }
+    for (_, row) in rows.drain() {
+        list.remove(&row.button);
+    }
+    *rows = next;
+    if let Some(status) = status {
+        list.append(&gtk::Label::new(Some(status)));
+    }
+}
+
+fn update_row(button: &gtk4::Button, path: &Path, label: &str, show_location: bool) {
+    use gtk4 as gtk;
+    use gtk4::prelude::*;
+
+    let text = gtk::Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    let selected = crate::native_path::path_text(path)
+        .0
+        .escape_debug()
+        .to_string();
+    if show_location {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        row.append(&text);
+        let location = gtk::Label::new(Some(&selected));
+        location.set_widget_name("jwm-files-gtk-bookmark-location");
+        location.add_css_class("dim-label");
+        location.set_xalign(0.0);
+        location.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+        row.append(&location);
+        button.set_child(Some(&row));
+    } else {
+        button.set_child(Some(&text));
+    }
+    button.set_tooltip_text(Some(&selected));
+    set_accessible(button, label, &selected);
 }
 
 fn set_accessible(button: &gtk4::Button, label: &str, location: &str) {

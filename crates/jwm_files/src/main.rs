@@ -3606,7 +3606,10 @@ mod wayland_acceptance {
             let opened = opened.clone();
             move |path| *opened.borrow_mut() = Some(path)
         });
-        let live = gtk::Window::builder().child(&pane).build();
+        let live = gtk::Window::builder()
+            .title("JWM Files live bookmark keyboard fixture")
+            .child(&pane)
+            .build();
         live.present();
         let empty = || {
             descendants(pane.upcast_ref()).into_iter().any(|widget| {
@@ -3656,9 +3659,92 @@ mod wayland_acceptance {
             || empty() && row_for(&right).is_none(),
             "reopening did not reuse stale rows",
         );
-        live.close();
         println!(
             "GTK4 X11 live bookmarks: first creation, atomic replacement and reopen kept exact paths read-only"
+        );
+
+        // Use real XTEST Space, scoped to the PID-owned test window, rather
+        // than directly emitting a GtkButton click for the keyboard contract.
+        let display = std::env::var_os("DISPLAY").unwrap();
+        assert_eq!(
+            std::env::var_os("JWM_FILE_BOOKMARK_PRIVATE_DISPLAY"),
+            Some(display)
+        );
+        let xdo = |args: &[&str]| {
+            let result = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "xdotool failed for {:?}: {}",
+                args,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let pid = std::process::id().to_string();
+        let owned = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--all",
+            "--pid",
+            &pid,
+            "--name",
+            "^JWM Files live bookmark keyboard fixture$",
+        ]);
+        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+        xdo(&["windowfocus", "--sync", &owned]);
+        assert_eq!(xdo(&["getwindowfocus"]), owned);
+
+        let sibling = root.join("New sibling/Assets");
+        fs::create_dir_all(&sibling).unwrap();
+        let write_bookmarks = |paths: &[&Path]| {
+            let data: String = paths.iter().map(|path| encode(path)).collect();
+            fs::write(&moved, data).unwrap();
+            fs::rename(&moved, &source).unwrap();
+        };
+        write_bookmarks(&[&left, &right]);
+        until(
+            || row_for(&left).is_some() && row_for(&right).is_some(),
+            "two same-name bookmarks are available for a keyboard selection",
+        );
+        let focused = row_for(&left).unwrap();
+        assert!(focused.grab_focus());
+        assert!(focused.is_focus());
+
+        // Replace and reorder the same-name sibling, but keep the focus path.
+        write_bookmarks(&[&sibling, &left]);
+        until(
+            || row_for(&right).is_none() && row_for(&sibling).is_some(),
+            "atomic same-name sibling replacement appeared",
+        );
+        assert_eq!(row_for(&left).unwrap(), focused);
+        assert!(focused.is_focus());
+        *opened.borrow_mut() = None;
+        xdo(&["key", "--clearmodifiers", "space"]);
+        until(
+            || opened.borrow().as_deref() == Some(left.as_path()),
+            "real Space still opens the exact focused bookmark",
+        );
+
+        // Removing the focused row moves focus to the expander, not another
+        // same-name folder. Space must not navigate to the surviving sibling.
+        *opened.borrow_mut() = None;
+        write_bookmarks(&[&sibling]);
+        until(
+            || row_for(&left).is_none() && pane.is_focus(),
+            "deleted bookmark focus safely returned to the expander",
+        );
+        xdo(&["key", "--clearmodifiers", "space"]);
+        until(|| !pane.is_expanded(), "Space acts on the expander after deletion");
+        assert!(opened.borrow().is_none());
+        assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
+
+        live.close();
+        println!(
+            "GTK4 X11 live bookmarks keyboard: Space preserved exact same-name focus and never opened a sibling after deletion"
         );
     }
 
