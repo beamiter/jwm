@@ -629,6 +629,38 @@ fn png_preview_keeps_native_filename_and_rejects_a_replacement_symlink() {
 }
 
 #[test]
+fn cached_preview_rechecks_read_access_identity_and_same_size_rewrites() {
+    use jwm_file_core::PreviewError;
+    use std::{fs::FileTimes, os::unix::fs::PermissionsExt, time::SystemTime};
+
+    let fixture = Fixture::new();
+    let name = OsStr::new("version.jpg");
+    let path = fixture.0.join(name);
+    fs::write(&path, b"first").unwrap();
+    let (parent, identity) = scanned_child(&fixture, name);
+    let cancel = Cancellation::default();
+    let open = || parent.open_preview_source(&fixture.0, name, identity, &cancel);
+    let old = open().unwrap();
+    let original = old.version();
+    fs::write(&path, b"newer").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+        .unwrap();
+    assert!(matches!(old.verify(&cancel), Err(PreviewError::Changed)));
+    let new = open().unwrap();
+    assert_ne!(original, new.version());
+    assert_eq!(new.read_image_bytes(&cancel).unwrap(), b"newer");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_err() {
+        assert!(matches!(open(), Err(PreviewError::Io(_))));
+    }
+    fs::rename(&path, fixture.0.join("moved")).unwrap();
+    fs::write(&path, b"other").unwrap();
+    assert!(matches!(open(), Err(PreviewError::Changed)));
+}
+
+#[test]
 fn listed_folder_target_never_follows_an_alias_or_accepts_a_replacement() {
     use std::os::unix::fs::symlink;
 

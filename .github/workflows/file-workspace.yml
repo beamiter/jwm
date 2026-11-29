@@ -36,6 +36,8 @@ jobs:
         with:
           toolchain: '1.92.0'
           components: rustfmt, clippy
+      - name: Install the native JPEG development library
+        run: bash scripts/ci-install-deps.sh libjpeg-dev
       - name: Check and test the isolated core
         working-directory: crates/jwm_file_core
         run: |
@@ -76,7 +78,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec python3-pil
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec python3-pil
       - name: Build and drive the native browser
         working-directory: crates/jwm_files
         run: |
@@ -150,18 +152,29 @@ jobs:
             JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root" \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
-      - name: Determine whether this PR changes the Quick Preview pipeline
-        if: github.event_name == 'pull_request'
+      - name: Determine whether changes affect the Quick Preview pipeline
         id: preview-changes
+        env:
+          PUSH_BASE: ${{ github.event.before }}
         run: |
-          git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
-          if git diff --quiet HEAD^1 HEAD -- \
+          base=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$PUSH_BASE"
+            # A multi-commit push may start outside this shallow checkout.
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo 'compare=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          git rev-parse --verify "${base}^{commit}" >/dev/null
+          if git diff --quiet "$base" HEAD -- \
             .github/workflows/file-workspace.yml \
             crates/jwm_files/Cargo.toml crates/jwm_files/Cargo.lock \
-            crates/jwm_file_core/Cargo.toml crates/jwm_file_core/src/preview.rs \
-            crates/jwm_files/src/preview_ui.rs \
+            crates/jwm_file_core \
+            crates/jwm_files/src/main.rs ':(glob)crates/jwm_files/src/preview*' ':(glob)crates/jwm_files/src/preview*/**' \
+            crates/jwm_files/examples/preview-stages.rs crates/jwm_files/tests/preview-stage-pilot.py \
             crates/jwm_files/tests/make-preview-benchmark-corpus.py \
-            crates/jwm_files/tests/preview-x11-pixel-pilot.py; then
+            crates/jwm_files/tests/preview-x11-pixel-pilot.py crates/jwm_files/tests/test-preview-pixel-receipts.py; then
             echo 'compare=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
@@ -172,7 +185,7 @@ jobs:
         if: steps.preview-changes.outputs.compare == 'true'
         working-directory: crates/jwm_files
         timeout-minutes: 10
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin jwm-files --example preview-stages
       - name: Validate painted image content in the private X11 Quick Preview pilot
         working-directory: crates/jwm_files
         timeout-minutes: 3
@@ -181,27 +194,37 @@ jobs:
         run: |
           fixture="$(mktemp -d)"
           trap 'rm -rf -- "$fixture"' EXIT
+          /usr/bin/python3 tests/test-preview-pixel-receipts.py
           /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
           run_pilot() {
-            printf 'JWM Files preview profile: %s\n' "$1"
+            local profile="$1" arm="$2"
+            shift 2
+            printf 'JWM Files preview profile: %s (%s)\n' "$profile" "$arm"
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
               export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
-              /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$1" "$2"
-            ' preview-pilot "$PWD/target/$1/jwm-files" "$fixture/corpus"
+              exec /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$@"
+            ' preview-pilot "$PWD/target/$profile/jwm-files" "$fixture/corpus" \
+              --report "$RUNNER_TEMP/preview-receipts/$profile-$arm" "$@"
           }
-          run_pilot debug
+          run_pilot debug paced
           if [[ "$COMPARE_OPTIMIZED" == true ]]; then
-            run_pilot release
+            run_pilot release paced
+            run_pilot release burst --burst
+            JWM_FILE_PREVIEW_TRACE=1 JWM_FILE_PREVIEW_PREFETCH=0 run_pilot release large-no-prefetch --large
+            JWM_FILE_PREVIEW_TRACE=1 run_pilot release large --large
+            JWM_FILE_PREVIEW_TRACE=1 run_pilot release rewrite --rewrite --trials 1
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+              export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+              exec /usr/bin/python3 tests/preview-stage-pilot.py "$@"
+            ' stage-pilot "$PWD/target/release/examples/preview-stages" "$fixture/corpus" \
+              > "$RUNNER_TEMP/preview-receipts/stages.log" 2>&1
+            cat "$RUNNER_TEMP/preview-receipts/stages.log"
           fi
-      - name: Validate final painted image after rapid Quick Preview navigation
-        if: steps.preview-changes.outputs.compare == 'true'
-        working-directory: crates/jwm_files
-        timeout-minutes: 3
-        run: |
-          fixture="$(mktemp -d)"
-          trap 'rm -rf -- "$fixture"' EXIT
-          /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
-            export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
-            /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$1" "$2" --burst
-          ' preview-burst "$PWD/target/release/jwm-files" "$fixture/corpus"
+      - name: Save Quick Preview measurement receipts
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: quick-preview-receipts
+          path: ${{ runner.temp }}/preview-receipts/
+          if-no-files-found: ignore
+          retention-days: 14

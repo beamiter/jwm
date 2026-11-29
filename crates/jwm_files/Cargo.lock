@@ -475,6 +475,8 @@ dependencies = [
 name = "jwm_file_core"
 version = "0.1.0"
 dependencies = [
+ "cc",
+ "pkg-config",
  "png",
  "rustix",
  "zune-jpeg",

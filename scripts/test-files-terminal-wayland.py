@@ -207,7 +207,7 @@ def run(args, root, log):
                 "GTK4 Wayland folder icon target: stationary rebound drop wrote nothing; fresh file and folder copies stayed inside the chosen directory",
                 "GTK4 Wayland folder icon target: reflow of live tiles cleared acceptance, stale release wrote nothing",
                 "GTK4 Wayland preview keyboard: Space toggled focused Markdown source; Escape and ordinary Space closed",
-                "GTK4 Wayland image zoom: small fit stayed native; original reused the texture, scrolled both axes, and reset on the next file",
+                "GTK4 Wayland image zoom: small fit stayed native; large fit upgraded to full size, scrolled both axes, and reset on the next file",
                 "GTK4 Wayland preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab",
                 "GTK4 Wayland preview controls: pointer Next and Tab/Space Previous selected exact files; Escape closed",
                 "GTK4 Wayland preview reveal: selected offscreen row and icon came into view without stealing popup focus",

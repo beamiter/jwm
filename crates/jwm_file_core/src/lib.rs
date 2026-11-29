@@ -94,7 +94,9 @@ pub use move_intent::{
 pub use name_find::NameQuery;
 #[cfg(target_os = "linux")]
 pub use preview::{
-    IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewError, TEXT_PREVIEW_LIMIT, TextPreview,
+    IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewDecodeTimings, PreviewError, PreviewFormat,
+    PreviewSize, PreviewSource, PreviewVersion, SizedImagePreview, TEXT_PREVIEW_LIMIT, TextPreview,
+    decode_preview_image,
 };
 #[cfg(target_os = "linux")]
 pub use rename::{RenameError, RenameReceipt};

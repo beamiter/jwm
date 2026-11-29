@@ -107,6 +107,8 @@ APT_MISC=(
     libdbus-1-dev
     libfontconfig1-dev libfreetype-dev
     libssl-dev
+    # File Workspace can decode large JPEG previews at reduced resolution.
+    libjpeg-dev
 )
 
 # Eva is included in the full source installation. Its native PulseAudio and

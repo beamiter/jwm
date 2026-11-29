@@ -13,3 +13,7 @@ publish = false
 png = { version = "=0.18.1", default-features = false }
 rustix = { version = "=1.1.5", features = ["fs", "pipe", "process"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = "=1.11.3"
+pkg-config = "=0.3.34"

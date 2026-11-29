@@ -1,19 +1,22 @@
+mod images;
+
 use super::{Browser, Shared, row_model::FileRowModel, tabs::TabId};
 use futures_channel::oneshot;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
-    Cancellation, DirectoryHandle, FileEntry, FileIdentity, FileKind, ImagePreview, PreviewError,
-    TextPreview,
+    Cancellation, DirectoryHandle, FileEntry, FileIdentity, FileKind, PreviewError, PreviewFormat,
+    PreviewSize, PreviewVersion, TextPreview,
 };
 use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
+    time::Instant,
 };
 
 #[derive(Clone)]
@@ -83,14 +86,64 @@ fn committed(selection: &gtk::SingleSelection, browser: &Browser) -> bool {
             .is_some_and(|model| model.represents(&browser.entries))
 }
 
-struct Request {
+#[derive(Clone, Copy)]
+struct Trace {
     id: u64,
+    start: Option<Instant>,
+}
+
+impl Trace {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            start: (std::env::var_os("JWM_FILE_PREVIEW_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Instant::now),
+        }
+    }
+
+    fn fields(self, phase: &str, details: std::fmt::Arguments<'_>) {
+        if let Some(start) = self.start {
+            eprintln!(
+                "JWM preview trace id={} phase={phase} elapsed_us={} {details}",
+                self.id,
+                start.elapsed().as_micros()
+            );
+        }
+    }
+
+    fn mark(self, phase: &str) {
+        self.fields(phase, format_args!(""));
+    }
+}
+
+struct Request {
+    trace: Trace,
     target: Target,
+    original: bool,
+    expected: Option<PreviewVersion>,
+}
+
+#[derive(Clone, Copy)]
+struct Shown {
+    version: PreviewVersion,
+    source_width: u32,
+    source_height: u32,
+    fit_width: u32,
+    fit_height: u32,
+}
+
+impl Shown {
+    fn needs_more_pixels(self, width: u32, height: u32) -> bool {
+        (PreviewSize::Fit { width, height })
+            .dimensions(self.source_width, self.source_height)
+            .is_ok_and(|(w, h)| self.fit_width < w || self.fit_height < h)
+    }
 }
 
 enum PreviewPayload {
     Text(PreviewBody),
-    Image(ImagePreview, &'static str),
+    Image(images::Loaded, PreviewFormat),
 }
 
 struct PreviewBody {
@@ -174,6 +227,7 @@ struct View {
 
 #[derive(Clone)]
 struct ImageView {
+    viewport: glib::WeakRef<gtk::DrawingArea>,
     stack: glib::WeakRef<gtk::Stack>,
     fit: glib::WeakRef<gtk::Picture>,
     original: glib::WeakRef<gtk::Picture>,
@@ -208,20 +262,44 @@ impl ImageView {
         }
     }
 
-    fn show(&self, texture: &gtk::gdk::MemoryTexture, description: &str) {
+    fn fit_size(&self) -> Option<PreviewSize> {
+        let area = self.viewport.upgrade()?;
+        let scale = area.scale_factor() as u32;
+        // Round up to small physical-pixel buckets to avoid decoding each resize step.
+        let bucket = |logical: i32| {
+            (logical.max(0) as u32)
+                .saturating_mul(scale)
+                .min(8192)
+                .next_multiple_of(64)
+        };
+        let (width, height) = (bucket(area.width()), bucket(area.height()));
+        (width > 0 && height > 0).then_some(PreviewSize::Fit { width, height })
+    }
+
+    fn show(
+        &self,
+        raster: &images::Raster,
+        texture: &gtk::gdk::MemoryTexture,
+        description: &str,
+        original_request: bool,
+    ) {
+        let full = (raster.width, raster.height) == (raster.source_width, raster.source_height);
         if let Some(original) = self.original.upgrade() {
-            // Set the viewport minimum from decoded dimensions, not the fit request.
-            original.set_size_request(texture.width(), texture.height());
+            original.set_size_request(raster.source_width as i32, raster.source_height as i32);
+            if full {
+                original.set_paintable(Some(texture));
+                original.set_alternative_text(Some(description));
+            }
         }
-        for picture in [&self.fit, &self.original]
-            .into_iter()
-            .filter_map(glib::WeakRef::upgrade)
-        {
-            picture.set_paintable(Some(texture));
-            picture.set_alternative_text(Some(description));
+        if !original_request && let Some(fit) = self.fit.upgrade() {
+            fit.set_paintable(Some(texture));
+            fit.set_alternative_text(Some(description));
         }
         if let Some(stack) = self.stack.upgrade() {
             stack.set_visible(true);
+            if original_request {
+                stack.set_visible_child_name("original");
+            }
         }
         if let Some(button) = self.size_button.upgrade() {
             button.set_visible(true);
@@ -261,6 +339,11 @@ struct PreviewState {
     current: RefCell<Option<View>>,
     running: RefCell<Option<Cancellation>>,
     pending: RefCell<Option<Request>>,
+    shown: Cell<Option<Shown>>,
+    cache: RefCell<Arc<Mutex<images::Cache>>>,
+    prefetch: RefCell<Option<Arc<images::Prefetch>>>,
+    reverse: Cell<bool>,
+    layout_queued: Cell<bool>,
 }
 
 impl PreviewState {
@@ -282,6 +365,11 @@ impl PreviewState {
         self.cursor.take();
         self.generation.clear();
         self.pending.take();
+        self.shown.set(None);
+        self.cache.replace(Arc::default());
+        if let Some(job) = self.prefetch.borrow().as_ref() {
+            job.cancel();
+        }
         if let Some(cancel) = self.running.borrow().as_ref() {
             cancel.cancel();
         }
@@ -305,6 +393,7 @@ impl PreviewState {
         if selection.selected() == row && committed(&selection, &state.borrow()) {
             self.scroll_primary_to(&selection, row);
         }
+        self.reverse.set(!forward);
         self.show(&parent, cursor);
         Some(())
     }
@@ -357,10 +446,7 @@ impl PreviewState {
         if let Some(next) = view.next.upgrade() {
             next.set_sensitive(has_next);
         }
-        let id = self.generation.next();
-        if let Some(cancel) = self.running.borrow().as_ref() {
-            cancel.cancel();
-        }
+        self.shown.set(None);
         let source = target
             .path
             .join(&target.name)
@@ -388,48 +474,192 @@ impl PreviewState {
         if let Some(text) = view.text.upgrade() {
             text.buffer().set_text("");
         }
-        self.pending.replace(Some(Request { id, target }));
         window.present();
+        self.request(false, None);
+    }
+
+    fn request(self: &Rc<Self>, original: bool, expected: Option<PreviewVersion>) {
+        let Some(target) = self.cursor.borrow().as_ref().map(|c| c.target.clone()) else {
+            return;
+        };
+        let trace = Trace::new(self.generation.next());
+        trace.fields(
+            "queued",
+            format_args!("mode={}", if original { "original" } else { "fit" }),
+        );
+        if let Some(cancel) = self.running.borrow().as_ref() {
+            cancel.cancel();
+            trace.mark("cancel_previous");
+        }
+        if let Some(job) = self.prefetch.borrow().as_ref()
+            && !job.matches(&target)
+        {
+            job.cancel();
+        }
+        self.pending.replace(Some(Request {
+            trace,
+            target,
+            original,
+            expected,
+        }));
         self.start_pending();
+    }
+
+    fn viewport_changed(self: &Rc<Self>) {
+        if self.layout_queued.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(state) = weak.upgrade() else { return };
+            state.layout_queued.set(false);
+            if state.pending.borrow().is_some() {
+                state.start_pending();
+                return;
+            }
+            if state.running.borrow().is_some() {
+                return;
+            }
+            let Some(shown) = state.shown.get() else {
+                return;
+            };
+            let Some(view) = state.current.borrow().clone() else {
+                return;
+            };
+            if !view
+                .image
+                .size_button
+                .upgrade()
+                .is_some_and(|b| b.is_active())
+                && let Some(PreviewSize::Fit { width, height }) = view.image.fit_size()
+                && shown.needs_more_pixels(width, height)
+            {
+                state.request(false, Some(shown.version));
+            }
+        });
+    }
+
+    fn change_size(self: &Rc<Self>, button: &gtk::ToggleButton) {
+        let Some(shown) = self.shown.get() else {
+            return;
+        };
+        let Some(view) = self.current.borrow().clone() else {
+            return;
+        };
+        let Some(stack) = view.image.stack.upgrade() else {
+            return;
+        };
+        if !button.is_active() {
+            stack.set_visible_child_name("fit");
+            // Reject an original completion that races the second toggle.
+            if self.running.borrow().is_some() || self.pending.borrow().is_some() {
+                self.request(false, Some(shown.version));
+            } else {
+                self.viewport_changed();
+            }
+        } else if view
+            .image
+            .original
+            .upgrade()
+            .and_then(|p| p.paintable())
+            .is_some()
+        {
+            stack.set_visible_child_name("original");
+        } else {
+            self.request(true, Some(shown.version));
+        }
+    }
+
+    fn read_ahead(&self, trace: Trace) {
+        if std::env::var_os("JWM_FILE_PREVIEW_PREFETCH").as_deref()
+            == Some(std::ffi::OsStr::new("0"))
+        {
+            return;
+        }
+        let (Some(browser), Some(selection)) = (self.browser.upgrade(), self.selection.upgrade())
+        else {
+            return;
+        };
+        let browser = browser.borrow();
+        if !committed(&selection, &browser) {
+            return;
+        }
+        let next = self
+            .cursor
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.step(&browser, !self.reverse.get()));
+        let Some(cursor) = next else { return };
+        if images::format(Path::new(&cursor.target.name)).is_none() {
+            return;
+        }
+        let mut slot = self.prefetch.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.matches(&cursor.target) || !p.finished())
+        {
+            return;
+        }
+        *slot = images::Prefetch::start(cursor.target, trace);
     }
 
     fn start_pending(self: &Rc<Self>) {
         if self.running.borrow().is_some() {
             return;
         }
-        let Some(Request { id, target }) = self.pending.take() else {
-            return;
+        let size = {
+            let pending = self.pending.borrow();
+            let Some(request) = pending.as_ref() else {
+                return;
+            };
+            if request.original || images::format(Path::new(&request.target.name)).is_none() {
+                PreviewSize::Original
+            } else {
+                // First open waits for the real content allocation, including scale factor.
+                let Some(size) = self
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .and_then(|v| v.image.fit_size())
+                else {
+                    return;
+                };
+                size
+            }
         };
+        let Request {
+            trace,
+            target,
+            original: _,
+            expected,
+        } = self.pending.take().expect("queued preview");
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
+        let cache = self.cache.borrow().clone();
+        let prefetch = self
+            .prefetch
+            .borrow()
+            .as_ref()
+            .filter(|p| p.matches(&target))
+            .cloned();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-preview".into())
             .spawn(move || {
+                trace.mark("worker_start");
                 let path = Path::new(&target.name);
-                let ext = path.extension();
-                let result = if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-                    target
-                        .parent
-                        .read_png_preview(
-                            &target.path,
-                            &target.name,
-                            target.identity,
-                            &worker_cancel,
-                        )
-                        .map(|image| PreviewPayload::Image(image, "PNG"))
-                } else if ext.is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
-                }) {
-                    target
-                        .parent
-                        .read_jpeg_preview(
-                            &target.path,
-                            &target.name,
-                            target.identity,
-                            &worker_cancel,
-                        )
-                        .map(|image| PreviewPayload::Image(image, "JPEG"))
+                let result = if let Some(format) = images::format(path) {
+                    images::Load {
+                        target: &target,
+                        size,
+                        expected,
+                        cancel: &worker_cancel,
+                        cache: &cache,
+                        prefetch: prefetch.as_deref(),
+                        trace,
+                    }
+                    .run(format)
+                    .map(|image| PreviewPayload::Image(image, format))
                 } else {
                     target
                         .parent
@@ -441,10 +671,11 @@ impl PreviewState {
                         )
                         .map(|source| PreviewPayload::Text(PreviewBody::from_text(source, path)))
                 };
+                trace.mark("worker_end");
                 let _ = send.send(result);
             })
         {
-            self.finish(id, Err(PreviewError::Io(error)));
+            self.finish(trace, size, Err(PreviewError::Io(error)));
             return;
         }
         self.running.replace(Some(cancel));
@@ -456,17 +687,23 @@ impl PreviewState {
                 )))
             });
             state.running.take();
-            state.finish(id, result);
+            state.finish(trace, size, result);
             state.start_pending();
         });
     }
 
-    fn finish(&self, id: u64, result: Result<PreviewPayload, PreviewError>) {
-        // Completion may belong to a closed window or to an earlier selection.
-        // It can release the worker slot but must not touch the current view.
-        if !self.generation.accepts(id) {
+    fn finish(
+        self: &Rc<Self>,
+        trace: Trace,
+        size: PreviewSize,
+        result: Result<PreviewPayload, PreviewError>,
+    ) {
+        let original = size == PreviewSize::Original;
+        if !self.generation.accepts(trace.id) {
+            trace.mark("stale");
             return;
         }
+        trace.mark("main_received");
         let Some(view) = self.current.borrow().clone() else {
             return;
         };
@@ -481,29 +718,77 @@ impl PreviewState {
                 view.body.replace(Some(result));
                 view.paint_body(false);
             }
-            Ok(PreviewPayload::Image(image, format_name)) => {
+            Ok(PreviewPayload::Image(loaded, format)) => {
+                let image = loaded.accept(&self.cache.borrow(), trace);
+                let name = match format {
+                    PreviewFormat::Png => "PNG",
+                    PreviewFormat::Jpeg => "JPEG",
+                };
+                let description = format!(
+                    "{name} 图片 · {} × {}",
+                    image.source_width, image.source_height
+                );
+                let texture = gtk::gdk::MemoryTexture::new(
+                    image.width as i32,
+                    image.height as i32,
+                    gtk::gdk::MemoryFormat::R8g8b8a8,
+                    &image.bytes,
+                    image.width as usize * 4,
+                );
+                trace.mark("texture_ready");
+                if !original {
+                    self.shown.set(Some(Shown {
+                        version: image.version,
+                        source_width: image.source_width,
+                        source_height: image.source_height,
+                        fit_width: image.width,
+                        fit_height: image.height,
+                    }));
+                }
+                notice.set_text(&description);
                 if let Some(scroll) = view.text_scroll.upgrade() {
-                    let description =
-                        format!("{format_name} 图片 · {} × {}", image.width, image.height);
-                    let texture = gtk::gdk::MemoryTexture::new(
-                        image.width as i32,
-                        image.height as i32,
-                        gtk::gdk::MemoryFormat::R8g8b8a8,
-                        &glib::Bytes::from_owned(image.rgba),
-                        image.width as usize * 4,
-                    );
-                    notice.set_text(&description);
                     scroll.set_visible(false);
-                    view.image.show(&texture, &description);
+                }
+                view.image.show(&image, &texture, &description, original);
+                trace.mark("bound");
+                if trace.start.is_some()
+                    && let Some(clock) = view.window.upgrade().and_then(|w| w.frame_clock())
+                {
+                    let handler = Rc::new(RefCell::new(None));
+                    let disconnect = handler.clone();
+                    let weak = Rc::downgrade(self);
+                    let id = clock.connect_after_paint(move |clock| {
+                        if weak
+                            .upgrade()
+                            .is_some_and(|s| s.generation.accepts(trace.id))
+                        {
+                            trace.mark("after_paint");
+                        }
+                        if let Some(id) = disconnect.take() {
+                            clock.disconnect(id);
+                        }
+                    });
+                    handler.replace(Some(id));
+                }
+                if !original {
+                    self.read_ahead(trace);
+                    self.viewport_changed();
                 }
             }
-            Err(PreviewError::NotStaticPng) => notice.set_text("不是有效的静态 PNG，无法预览。"),
-            Err(PreviewError::NotJpeg) => notice.set_text("不是受支持的 JPEG，无法预览。"),
-            Err(PreviewError::ImageLimit) => notice.set_text("图片超过快速预览的大小限制。"),
-            Err(PreviewError::NotText | PreviewError::NotRegular) => {
-                notice.set_text("此文件不支持纯文本预览。");
+            Err(error) => {
+                self.shown.set(None);
+                view.image.clear();
+                let message = match error {
+                    PreviewError::NotStaticPng => "不是有效的静态 PNG，无法预览。".into(),
+                    PreviewError::NotJpeg => "不是受支持的 JPEG，无法预览。".into(),
+                    PreviewError::ImageLimit => "图片超过快速预览的大小限制。".into(),
+                    PreviewError::NotText | PreviewError::NotRegular => {
+                        "此文件不支持纯文本预览。".into()
+                    }
+                    other => format!("无法预览：{other}"),
+                };
+                notice.set_text(&message);
             }
-            Err(error) => notice.set_text(&format!("无法预览：{error}")),
         }
     }
 
@@ -573,7 +858,8 @@ impl PreviewState {
             .hexpand(true)
             .child(&text)
             .build();
-        layout.append(&scroll);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&scroll);
         let image_fit = gtk::Picture::builder()
             .can_shrink(true)
             .halign(gtk::Align::Center)
@@ -600,18 +886,39 @@ impl PreviewState {
         image_stack.add_named(&image_scroll, Some("original"));
         image_stack.set_visible_child_name("fit");
         image_size.connect_toggled({
-            let stack = image_stack.downgrade();
+            let weak = Rc::downgrade(self);
             move |button| {
-                if let Some(stack) = stack.upgrade() {
-                    stack.set_visible_child_name(if button.is_active() {
-                        "original"
-                    } else {
-                        "fit"
-                    });
+                if button.is_visible()
+                    && let Some(state) = weak.upgrade()
+                {
+                    state.change_size(button);
                 }
             }
         });
-        layout.append(&image_stack);
+        content.append(&image_stack);
+        let area = gtk::DrawingArea::new();
+        area.set_can_target(false);
+        area.connect_resize({
+            let weak = Rc::downgrade(self);
+            move |_, _, _| {
+                if let Some(state) = weak.upgrade() {
+                    state.viewport_changed();
+                }
+            }
+        });
+        area.connect_scale_factor_notify({
+            let weak = Rc::downgrade(self);
+            move |_| {
+                if let Some(state) = weak.upgrade() {
+                    state.viewport_changed();
+                }
+            }
+        });
+        let overlay = gtk::Overlay::new();
+        overlay.set_vexpand(true);
+        overlay.set_child(Some(&content));
+        overlay.add_overlay(&area);
+        layout.append(&overlay);
         window.set_child(Some(&layout));
         window.connect_destroy({
             let state = self.clone();
@@ -676,6 +983,7 @@ impl PreviewState {
             text: text.downgrade(),
             text_scroll: scroll.downgrade(),
             image: ImageView {
+                viewport: area.downgrade(),
                 stack: image_stack.downgrade(),
                 fit: image_fit.downgrade(),
                 original: image_original.downgrade(),
@@ -711,6 +1019,18 @@ pub(super) fn install(
         primary_views: primary_views.downgrade(),
         ..PreviewState::default()
     });
+    // Replacing/refreshing a listing (including a tab switch) retires read-ahead
+    // for the old snapshot. A plain selection move can still join the same read.
+    selection.connect_items_changed({
+        let weak = Rc::downgrade(&preview);
+        move |_, _, _, _| {
+            if let Some(state) = weak.upgrade()
+                && let Some(job) = state.prefetch.borrow().as_ref()
+            {
+                job.cancel();
+            }
+        }
+    });
     parent.connect_destroy({
         let preview = preview.clone();
         move |_| preview.reset()
@@ -730,6 +1050,7 @@ pub(super) fn install(
             status.set_text("请选择一个可预览的普通文件。");
             return;
         };
+        preview.reverse.set(false);
         preview.show(&parent, cursor);
     });
     parent.add_action(&action);
@@ -756,6 +1077,40 @@ mod tests {
         let tsx = PreviewBody::from_text(source(), Path::new("example.tsx"));
         assert!(tsx.rendered.is_none());
         assert_eq!(tsx.source.text, raw);
+    }
+
+    #[test]
+    fn occupied_worker_coalesces_requests_and_close_discards_the_last_one() {
+        let state = Rc::new(PreviewState::default());
+        let root = std::env::temp_dir();
+        let parent = Arc::new(DirectoryHandle::open(&root).unwrap());
+        let old = state.generation.next();
+        let cancel = Cancellation::default();
+        state.running.replace(Some(cancel.clone()));
+        for name in ["intermediate.jpg", "last.png"] {
+            state.cursor.replace(Some(PreviewCursor {
+                tab: TabId::from_action_parameter(1),
+                position: 0,
+                target: Target {
+                    parent: parent.clone(),
+                    path: root.clone(),
+                    name: name.into(),
+                    identity: parent.identity(),
+                },
+            }));
+            state.request(false, None);
+        }
+        assert!(cancel.check().is_err());
+        assert!(!state.generation.accepts(old));
+        {
+            let pending = state.pending.borrow();
+            let last = pending.as_ref().unwrap();
+            assert_eq!(last.target.name, "last.png");
+            assert!(state.generation.accepts(last.trace.id));
+        }
+        state.reset();
+        assert!(state.pending.borrow().is_none());
+        assert!(state.generation.requested.get().is_none());
     }
 
     #[test]

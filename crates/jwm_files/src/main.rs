@@ -2829,7 +2829,7 @@ mod wayland_acceptance {
         };
         verify_image_zoom(&app, &show_preview, &focus_preview, &key);
         println!(
-            "GTK4 {backend_label} image zoom: small fit stayed native; original reused the texture, scrolled both axes, and reset on the next file"
+            "GTK4 {backend_label} image zoom: small fit stayed native; large fit upgraded to full size, scrolled both axes, and reset on the next file"
         );
 
         let a = "zz-preview-a.txt";
@@ -3291,8 +3291,10 @@ mod wayland_acceptance {
                 .and_downcast::<gtk::Viewport>()?
                 .child()
                 .and_downcast::<gtk::Picture>()?;
-            let texture = fit.paintable()?;
-            if (texture.intrinsic_width(), texture.intrinsic_height()) != dimensions {
+            let description = format!("PNG 图片 · {} × {}", dimensions.0, dimensions.1);
+            if fit.paintable().is_none()
+                || fit.alternative_text().as_deref() != Some(description.as_str())
+            {
                 return None;
             }
             let header = widgets
@@ -3332,8 +3334,10 @@ mod wayland_acceptance {
             || fit.is_mapped() && fit.width() > 0 && fit.width() < 1500 && fit.height() < 1100,
             "large Fit occupies only the preview viewport",
         );
-        let texture = fit.paintable().unwrap();
-        assert_eq!(original.paintable().as_ref(), Some(&texture));
+        let fit_texture = fit.paintable().unwrap();
+        assert!(fit_texture.intrinsic_width() < 1500);
+        assert!(fit_texture.intrinsic_height() < 1100);
+        assert!(original.paintable().is_none());
         focus_preview(&popup, &heading);
         assert!(heading.grab_focus());
         until(|| heading.has_focus(), "the image path owns GTK focus");
@@ -3352,7 +3356,6 @@ mod wayland_acceptance {
             "native Space activated the image size toggle",
         );
         assert!(popup.is_mapped(), "Space dismissed the image preview");
-        assert_eq!(stack.visible_child_name().as_deref(), Some("original"));
         let axes = [scroll.hadjustment(), scroll.vadjustment()];
         let has_range = |axis: &gtk::Adjustment| {
             axis.page_size() > 0.0 && axis.upper() - axis.page_size() > axis.lower()
@@ -3361,6 +3364,9 @@ mod wayland_acceptance {
         until(
             || {
                 if original.is_mapped()
+                    && original.paintable().is_some_and(|texture| {
+                        texture.intrinsic_width() == 1500 && texture.intrinsic_height() == 1100
+                    })
                     && original.width() == 1500
                     && original.height() == 1100
                     && axes.iter().all(has_range)
@@ -3385,7 +3391,9 @@ mod wayland_acceptance {
         assert_eq!(stack.visible_child_name().as_deref(), Some("original"));
         assert_eq!((popup.width(), popup.height()), viewport_size);
         assert!(!fit.is_mapped());
-        assert_eq!(original.paintable().as_ref(), Some(&texture));
+        let full_texture = original.paintable().unwrap();
+        assert_eq!(full_texture.intrinsic_width(), 1500);
+        assert_eq!(full_texture.intrinsic_height(), 1100);
         let viewport = scroll.child().and_downcast::<gtk::Viewport>().unwrap();
         let initial = original.compute_bounds(&viewport).unwrap();
         let start = axes.each_ref().map(|axis| axis.value());

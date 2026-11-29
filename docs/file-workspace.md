@@ -733,6 +733,19 @@ its decoded size in GTK logical pixels, with scrolling in both directions
 as needed. It does not promise one physical screen pixel per image pixel.
 Switching files resets Fit and both scroll positions.
 
+Fit requests use the allocated image area and the display scale. The size
+label always reports the oriented source dimensions. With libjpeg-turbo
+development files available at build time, eligible baseline JPEGs can be
+decoded at a reduced IDCT resolution before resampling. Progressive JPEGs
+and builds without the native decoder use the bounded Rust decoder. Selecting
+100% requests original detail and keeps the current Fit visible during loading.
+
+Within an open preview, a 32 MiB Fit cache can serve return visits after
+reopening and verifying the selected file. One neighboring image in the
+direction of travel may have its compressed bytes read ahead. Closing the
+preview cancels pending work and releases the session's cache.
+Set `JWM_FILE_PREVIEW_PREFETCH=0` to measure browsing without read-ahead.
+
 Decoding runs off the UI thread and accepts up to 8 MiB of input,
 8,388,608 pixels, and 8,192 pixels per axis. It rejects animated or invalid
 PNG data, never uses an external viewer and does not process embedded text

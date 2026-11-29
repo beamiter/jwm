@@ -18,8 +18,8 @@ Files binary. The clock starts before `xdotool` sends the key and ends at
 the first sampled preview-window pixels matching five points around the
 center. This includes input dispatch and polling overhead. It does not
 inspect the heading, measure compositor presentation or prove that no
-incorrect intermediate frame appeared. A timeout fails the pilot. Burst
-and cross-app measurements remain a separate manual protocol.
+incorrect intermediate frame appeared. A timeout fails the pilot. The optional
+burst arm is described below. Cross-app measurements use the manual protocol.
 
 From `crates/jwm_files`, build `cargo build --locked`. With Python/Pillow,
 Xvfb, xauth, xdotool, libX11, and a private D-Bus session available:
@@ -45,8 +45,9 @@ both `cargo build --locked` and `cargo build --release --locked`, then run
 the same driver against `target/debug/jwm-files` and
 `target/release/jwm-files` in fresh private Xvfb sessions on the same
 runner. Report per-image values and sizes rather than ranking the pooled
-paced median. CI runs the optimized arm only for pull requests changing the preview path,
-pilot or workflow. The CI order is debug then release; this is a small
+paced median. CI runs the optimized arm on relevant pull requests and master
+pushes, including changes to the decoder, preview UI, pilot or workflow.
+A shallow push checkout without its previous tip also runs it. The CI order is debug then release; this is a small
 comparative pilot, not a randomized or cold-cache benchmark. The
 `release` executable is an optimized test build, not necessarily the
 same build as a distribution package.
@@ -67,3 +68,53 @@ are samples of X11 backing pixels, not compositor acknowledgments. A missed
 50 ms target is visible in the receipt. The test cannot rule out a frame
 between samples and does not measure a physical monitor, prove that every
 trial overlaps a decode, or establish a comparison with another file manager.
+
+## Large JPEG first open and return
+
+Pass `--large` to the same driver to select the third listing row before the
+timed Space. The process opens on blue, navigates to yellow with Ctrl+Page Down,
+then returns to blue with Ctrl+Page Up. Each interval has its own pixel check
+and label (`fresh-large`, `away`, `revisit-large`). CI runs this release scenario
+with speculative reads disabled and enabled. Use `JWM_FILE_PREVIEW_PREFETCH=0`
+to disable only speculative reads. Both arms exercise the decoded Fit cache.
+After the timed center check, the driver locates the blue rectangle in the
+window and verifies all three asymmetric white bars and intervening blue gaps.
+Traced large-image trials require the bound revisit request to report a
+decoded cache hit without a read or decode. The release `--rewrite` regression
+uses its own disposable corpus copy. It writes a different valid JPEG of
+identical byte length into the blue file's inode while yellow is displayed,
+then checks for the new magenta pixels when navigating back.
+
+Pass `--report NEW_DIRECTORY` to persist the manifest and append run metadata,
+gesture starts, successful samples, burst observations and terminal status to
+`events.jsonl`. Each event is flushed. If the process is killed, an unfinished
+receipt may have a gesture without a completion or a final status. CI uploads
+these directories as `quick-preview-receipts` even after a failed test.
+The run record includes the tested executable SHA-256, GitHub SHA, X11 screen
+geometry and configured renderer. The corpus manifest records dimensions,
+compressed byte counts, image hashes and encoder versions.
+
+With `JWM_FILE_PREVIEW_TRACE=1`, a reported run also saves the application
+stderr separately for each trial. The two large-image CI arms enable traces;
+the historical paced and burst arms use ordinary execution. Read internal
+stage times relative to their request and compare them with the external
+input-to-window-pixels interval. GTK frame callbacks and the Cairo/Xvfb
+measurements do not supply physical presentation or GPU upload timings.
+
+The release stage probe uses the same corpus and a separate private display.
+It times in-memory JPEG decode, then drives GTK with already decoded Full and
+Fit RGBA rasters. `stages.log` records each result. Use these controls for
+attribution and the ordinary Files arm for product latency. The controlled
+measurements come from independent runs and should not be added or subtracted
+as if they were spans of a single frame.
+
+For the in-memory decode measurements on a host without a display, build
+the release example and run it against the generated large JPEG:
+
+```sh
+cargo build --release --locked --example preview-stages
+target/release/examples/preview-stages "$fixture/corpus/images/03-large-blue.jpg" 5 --decode-only
+```
+
+The example reports the selected decoder, output dimensions and elapsed
+time for each trial, alternating the order of Fit and Original.

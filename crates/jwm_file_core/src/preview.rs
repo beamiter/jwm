@@ -1,4 +1,11 @@
+mod fit;
+#[cfg(jwm_scaled_jpeg)]
+mod native_jpeg;
+
 use crate::{Cancellation, DirectoryHandle, FileIdentity};
+use fit::fit_image;
+#[cfg(jwm_scaled_jpeg)]
+use native_jpeg::reduced_jpeg;
 use rustix::{
     fd::AsRawFd,
     fs::{self, FileType, Mode, OFlags},
@@ -10,6 +17,7 @@ use std::{
     fs::File,
     io::{self, Cursor, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 
 pub const TEXT_PREVIEW_LIMIT: usize = 128 * 1024;
@@ -23,6 +31,115 @@ pub struct ImagePreview {
     pub height: u32,
     /// Packed straight-alpha RGBA, eight bits per component.
     pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PreviewSize {
+    Fit { width: u32, height: u32 },
+    Original,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PreviewFormat {
+    Jpeg,
+    Png,
+}
+
+#[derive(Debug)]
+pub struct SizedImagePreview {
+    /// Original dimensions after applying EXIF orientation.
+    pub source_width: u32,
+    pub source_height: u32,
+    pub image: ImagePreview,
+    pub timings: PreviewDecodeTimings,
+}
+
+/// For JPEG, header includes strict header and source-bound checks. Decode
+/// includes codec-internal allocations (and any optional native attempt).
+/// PNG currently reports the entire codec stage in decode.
+#[derive(Debug, Default)]
+pub struct PreviewDecodeTimings {
+    pub backend: &'static str,
+    pub header: Duration,
+    pub allocate: Duration,
+    pub decode: Duration,
+    pub orient: Duration,
+    pub resize: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PreviewVersion {
+    identity: FileIdentity,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl PreviewVersion {
+    fn of(stat: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            identity: FileIdentity {
+                device: stat.dev(),
+                inode: stat.ino(),
+            },
+            size: stat.size(),
+            modified: (stat.mtime(), stat.mtime_nsec()),
+            changed: (stat.ctime(), stat.ctime_nsec()),
+        }
+    }
+}
+
+/// Readable descriptor pinned to the validated, non-symlink regular file.
+/// Cache hits must still obtain this handle to recheck identity and access.
+pub struct PreviewSource {
+    input: File,
+    version: PreviewVersion,
+}
+
+impl PreviewSource {
+    pub fn version(&self) -> PreviewVersion {
+        self.version
+    }
+
+    pub fn verify(&self, cancel: &Cancellation) -> Result<(), PreviewError> {
+        ensure_active(cancel)?;
+        if PreviewVersion::of(&self.input.metadata().map_err(PreviewError::Io)?) != self.version {
+            return Err(PreviewError::Changed);
+        }
+        Ok(())
+    }
+
+    pub fn read_image_bytes(self, cancel: &Cancellation) -> Result<Vec<u8>, PreviewError> {
+        ensure_active(cancel)?;
+        if self.version.size > IMAGE_PREVIEW_BYTE_LIMIT as u64 {
+            return Err(PreviewError::ImageLimit);
+        }
+        let content = self.read(IMAGE_PREVIEW_BYTE_LIMIT, cancel)?;
+        if content.len() > IMAGE_PREVIEW_BYTE_LIMIT {
+            return Err(PreviewError::ImageLimit);
+        }
+        Ok(content)
+    }
+
+    fn read(mut self, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>, PreviewError> {
+        let mut content = Vec::with_capacity(self.version.size.min((limit + 1) as u64) as usize);
+        let mut buffer = [0_u8; 8192];
+        while content.len() <= limit {
+            ensure_active(cancel)?;
+            let cap = (limit + 1 - content.len()).min(buffer.len());
+            let count = match self.input.read(&mut buffer[..cap]) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.map_err(PreviewError::Io)?,
+            };
+            if count == 0 {
+                break;
+            }
+            content.extend_from_slice(&buffer[..count]);
+        }
+        self.verify(cancel)?;
+        Ok(content)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -110,16 +227,12 @@ impl DirectoryHandle {
         expected: FileIdentity,
         cancel: &Cancellation,
     ) -> Result<TextPreview, PreviewError> {
-        decode(self.read_preview_bytes(
-            displayed_parent,
-            name,
-            expected,
-            TEXT_PREVIEW_LIMIT,
-            cancel,
-        )?)
+        decode(
+            self.open_preview_source(displayed_parent, name, expected, cancel)?
+                .read(TEXT_PREVIEW_LIMIT, cancel)?,
+        )
     }
 
-    /// Decode a bounded static PNG without following a child symlink.
     pub fn read_png_preview(
         &self,
         displayed_parent: &Path,
@@ -127,17 +240,12 @@ impl DirectoryHandle {
         expected: FileIdentity,
         cancel: &Cancellation,
     ) -> Result<ImagePreview, PreviewError> {
-        let bytes = self.read_preview_bytes(
-            displayed_parent,
-            name,
-            expected,
-            IMAGE_PREVIEW_BYTE_LIMIT,
-            cancel,
-        )?;
+        let bytes = self
+            .open_preview_source(displayed_parent, name, expected, cancel)?
+            .read_image_bytes(cancel)?;
         decode_png(&bytes, cancel)
     }
 
-    /// Decode a bounded JPEG without following a child symlink.
     pub fn read_jpeg_preview(
         &self,
         displayed_parent: &Path,
@@ -145,24 +253,19 @@ impl DirectoryHandle {
         expected: FileIdentity,
         cancel: &Cancellation,
     ) -> Result<ImagePreview, PreviewError> {
-        let bytes = self.read_preview_bytes(
-            displayed_parent,
-            name,
-            expected,
-            IMAGE_PREVIEW_BYTE_LIMIT,
-            cancel,
-        )?;
+        let bytes = self
+            .open_preview_source(displayed_parent, name, expected, cancel)?
+            .read_image_bytes(cancel)?;
         decode_jpeg(&bytes, cancel)
     }
 
-    fn read_preview_bytes(
+    pub fn open_preview_source(
         &self,
         displayed_parent: &Path,
         name: &OsStr,
         expected: FileIdentity,
-        limit: usize,
         cancel: &Cancellation,
-    ) -> Result<Vec<u8>, PreviewError> {
+    ) -> Result<PreviewSource, PreviewError> {
         ensure_active(cancel)?;
         if !crate::mkdir::single_name(name) {
             return Err(PreviewError::InvalidName);
@@ -191,39 +294,12 @@ impl DirectoryHandle {
             Mode::empty(),
         )
         .map_err(io_error)?;
-        let mut input = File::from(reopened);
-        let mut content = Vec::new();
-        let mut buffer = [0_u8; 8192];
-        while content.len() <= limit {
-            ensure_active(cancel)?;
-            let cap = (limit + 1 - content.len()).min(buffer.len());
-            let count = match input.read(&mut buffer[..cap]) {
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                result => result.map_err(PreviewError::Io)?,
-            };
-            if count == 0 {
-                break;
-            }
-            content.extend_from_slice(&buffer[..count]);
-        }
-        ensure_active(cancel)?;
-        let after = fs::fstat(&pin).map_err(io_error)?;
-        if (
-            stat.st_size,
-            stat.st_mtime,
-            stat.st_mtime_nsec,
-            stat.st_ctime,
-            stat.st_ctime_nsec,
-        ) != (
-            after.st_size,
-            after.st_mtime,
-            after.st_mtime_nsec,
-            after.st_ctime,
-            after.st_ctime_nsec,
-        ) {
+        let input = File::from(reopened);
+        let version = PreviewVersion::of(&input.metadata().map_err(PreviewError::Io)?);
+        if version.identity != expected {
             return Err(PreviewError::Changed);
         }
-        Ok(content)
+        Ok(PreviewSource { input, version })
     }
 }
 
@@ -310,7 +386,47 @@ fn decode_png(bytes: &[u8], cancel: &Cancellation) -> Result<ImagePreview, Previ
     })
 }
 
+pub fn decode_preview_image(
+    bytes: &[u8],
+    format: PreviewFormat,
+    size: PreviewSize,
+    cancel: &Cancellation,
+) -> Result<SizedImagePreview, PreviewError> {
+    ensure_active(cancel)?;
+    match format {
+        PreviewFormat::Jpeg => decode_sized_jpeg(bytes, size, cancel),
+        PreviewFormat::Png => {
+            let start = Instant::now();
+            let image = decode_png(bytes, cancel)?;
+            let mut timings = PreviewDecodeTimings {
+                backend: "png",
+                decode: start.elapsed(),
+                ..Default::default()
+            };
+            let (source_width, source_height) = (image.width, image.height);
+            let (width, height) = size.dimensions(source_width, source_height)?;
+            let start = Instant::now();
+            let image = fit_image(image, width, height, cancel)?;
+            timings.resize = start.elapsed();
+            Ok(SizedImagePreview {
+                source_width,
+                source_height,
+                image,
+                timings,
+            })
+        }
+    }
+}
+
 fn decode_jpeg(bytes: &[u8], cancel: &Cancellation) -> Result<ImagePreview, PreviewError> {
+    Ok(decode_sized_jpeg(bytes, PreviewSize::Original, cancel)?.image)
+}
+
+fn decode_sized_jpeg(
+    bytes: &[u8],
+    size: PreviewSize,
+    cancel: &Cancellation,
+) -> Result<SizedImagePreview, PreviewError> {
     use zune_jpeg::{
         JpegDecoder,
         errors::DecodeErrors,
@@ -333,6 +449,7 @@ fn decode_jpeg(bytes: &[u8], cancel: &Cancellation) -> Result<ImagePreview, Prev
         DecodeErrors::LargeDimensions(_) => PreviewError::ImageLimit,
         _ => PreviewError::NotJpeg,
     };
+    let start = Instant::now();
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().map_err(error)?;
     let header = decoder.info().ok_or(PreviewError::NotJpeg)?;
@@ -341,24 +458,68 @@ fn decode_jpeg(bytes: &[u8], cancel: &Cancellation) -> Result<ImagePreview, Prev
     if decoder.output_buffer_size() != Some(length) {
         return Err(PreviewError::NotJpeg);
     }
-    ensure_active(cancel)?;
-    let mut rgba = vec![0; length];
-    decoder.decode_into(&mut rgba).map_err(error)?;
-    ensure_active(cancel)?;
     let orientation = header
         .exif_data
         .as_deref()
         .and_then(exif_orientation)
         .unwrap_or(1);
-    orient_image(
-        ImagePreview {
-            width,
-            height,
-            rgba,
-        },
-        orientation,
-        cancel,
-    )
+    let (source_width, source_height) = if orientation >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let (fit_w, fit_h) = size.dimensions(source_width, source_height)?;
+    let mut timings = PreviewDecodeTimings {
+        header: start.elapsed(),
+        backend: "zune-jpeg",
+        ..Default::default()
+    };
+    ensure_active(cancel)?;
+    #[cfg(jwm_scaled_jpeg)]
+    let reduced = if size != PreviewSize::Original && header.sof.is_sequential_dct() {
+        let requested = if orientation >= 5 {
+            (fit_h, fit_w)
+        } else {
+            (fit_w, fit_h)
+        };
+        reduced_jpeg(bytes, (width, height), requested, cancel, &mut timings)?
+    } else {
+        None
+    };
+    #[cfg(not(jwm_scaled_jpeg))]
+    let reduced: Option<ImagePreview> = None;
+    let image = match reduced {
+        Some(image) => {
+            timings.backend = "libjpeg-reduced-idct";
+            image
+        }
+        None => {
+            let start = Instant::now();
+            let mut rgba = vec![0; length];
+            timings.allocate += start.elapsed();
+            let start = Instant::now();
+            decoder.decode_into(&mut rgba).map_err(error)?;
+            timings.decode += start.elapsed();
+            ImagePreview {
+                width,
+                height,
+                rgba,
+            }
+        }
+    };
+    ensure_active(cancel)?;
+    let start = Instant::now();
+    let image = orient_image(image, orientation, cancel)?;
+    timings.orient = start.elapsed();
+    let start = Instant::now();
+    let image = fit_image(image, fit_w, fit_h, cancel)?;
+    timings.resize = start.elapsed();
+    Ok(SizedImagePreview {
+        source_width,
+        source_height,
+        image,
+        timings,
+    })
 }
 
 /// Read only the inline Orientation SHORT in the primary TIFF directory.
@@ -446,6 +607,70 @@ fn orient_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_fit_preserves_oriented_quadrants_and_original_dimensions() {
+        let bytes = include_bytes!("../tests/fixtures/preview-oriented-quadrants.jpg");
+        let cancel = Cancellation::default();
+        let fit = PreviewSize::Fit {
+            width: 8,
+            height: 13,
+        };
+        let out = decode_preview_image(bytes, PreviewFormat::Jpeg, fit, &cancel).unwrap();
+        assert_eq!((out.source_width, out.source_height), (32, 64));
+        assert_eq!((out.image.width, out.image.height), (6, 13));
+        // Source orientation 6 rotates clockwise. Verify away from JPEG edges.
+        for (x, y, color) in [
+            (1, 2, [0, 0, 255]),
+            (4, 2, [255, 0, 0]),
+            (1, 10, [255, 255, 0]),
+            (4, 10, [0, 255, 0]),
+        ] {
+            let offset = (y * 6 + x) * 4;
+            assert!(
+                out.image.rgba[offset..offset + 3]
+                    .iter()
+                    .zip(color)
+                    .all(|(a, b)| a.abs_diff(b) <= 12)
+            );
+            assert_eq!(out.image.rgba[offset + 3], 255);
+        }
+        let full = decode_preview_image(bytes, PreviewFormat::Jpeg, PreviewSize::Original, &cancel)
+            .unwrap();
+        assert_eq!((full.image.width, full.image.height), (32, 64));
+        assert_eq!(full.timings.backend, "zune-jpeg");
+        let mut truncated = bytes[..bytes.len() / 2].to_vec();
+        truncated.extend_from_slice(&[0xff, 0xd9]);
+        assert!(decode_preview_image(&truncated, PreviewFormat::Jpeg, fit, &cancel).is_err());
+    }
+
+    #[test]
+    fn fit_handles_transparency_no_upscale_and_zero_viewports() {
+        let bytes = fixture_png(
+            2,
+            1,
+            png::ColorType::Rgba,
+            &[255, 0, 0, 0, 0, 0, 255, 255],
+            false,
+        );
+        let cancel = Cancellation::default();
+        let run = |w, h| {
+            decode_preview_image(
+                &bytes,
+                PreviewFormat::Png,
+                PreviewSize::Fit {
+                    width: w,
+                    height: h,
+                },
+                &cancel,
+            )
+        };
+        assert_eq!(run(1, 1).unwrap().image.rgba, [0, 0, 255, 128]);
+        assert_eq!(run(u32::MAX, u32::MAX).unwrap().image.width, 2);
+        assert!(matches!(run(0, 100), Err(PreviewError::ImageLimit)));
+        cancel.cancel();
+        assert!(matches!(run(1, 1), Err(PreviewError::Cancelled)));
+    }
 
     #[test]
     fn jpeg_quick_preview_decodes_progressive_gray_and_honors_orientation() {
