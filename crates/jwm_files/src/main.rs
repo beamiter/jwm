@@ -11,6 +11,7 @@ mod file_manager_bus;
 mod find_in_folder;
 mod folder_terminal_handoff;
 mod grid;
+mod gtk_bookmarks;
 mod index_search_ui;
 mod index_worker;
 mod move_intent_ui;
@@ -929,6 +930,11 @@ fn open_window_with_tabs(
         move |mount| start_scan(&state, mount, &address, &status)
     });
     sidebar.append(&mounts);
+    let bookmarks = gtk_bookmarks::install(glib::user_config_dir(), {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    sidebar.append(&bookmarks);
     let finder = find_in_folder::install(
         app,
         &window,
@@ -3508,6 +3514,16 @@ mod wayland_acceptance {
         fs::create_dir(&next).unwrap();
         fs::write(start.join("before.txt"), b"old").unwrap();
         fs::write(next.join("after.txt"), b"new").unwrap();
+        let config = glib::user_config_dir();
+        assert_eq!(config, root.parent().unwrap().join("config"));
+        let gtk_config = config.join("gtk-3.0");
+        fs::create_dir(&gtk_config).unwrap();
+        let bookmark_file = gtk_config.join("bookmarks");
+        let marked = format!(
+            "{} 测试书签\nsmb://invalid.example/share 未列出的远程项\n",
+            gio::File::for_path(&next).uri()
+        );
+        fs::write(&bookmark_file, &marked).unwrap();
         let app = gtk::Application::builder()
             .application_id("org.jwm.Files.WaylandSmoke")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -3576,6 +3592,46 @@ mod wayland_acceptance {
         mounts.set_expanded(false);
         println!(
             "GTK4 Wayland mounts: lazy native locations panel opened without changing the folder"
+        );
+
+        let bookmarks = descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-gtk-bookmarks")
+            .and_downcast::<gtk::Expander>()
+            .unwrap();
+        assert!(!bookmarks.is_expanded());
+        let buttons = || {
+            descendants(bookmarks.upcast_ref())
+                .into_iter()
+                .filter(|widget| widget.widget_name() == "jwm-files-gtk-bookmark-row")
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .collect::<Vec<_>>()
+        };
+        assert!(buttons().is_empty());
+        bookmarks.set_expanded(true);
+        until(|| buttons().len() == 1, "local GTK bookmark shown");
+        let button = buttons().pop().unwrap();
+        assert_eq!(
+            button.child().and_downcast::<gtk::Label>().unwrap().text(),
+            "测试书签"
+        );
+        assert_eq!(window.title().as_deref(), Some(first_title.as_str()));
+        button.emit_clicked();
+        until(
+            || first_label(&main_model).as_deref() == Some("after.txt"),
+            "GTK bookmark opened the exact directory",
+        );
+        let next_title = format!("JWM Files · {}", next.display());
+        assert_eq!(window.title().as_deref(), Some(next_title.as_str()));
+        assert_eq!(fs::read_to_string(bookmark_file).unwrap(), marked);
+        bookmarks.set_expanded(false);
+        gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+        until(
+            || first_label(&main_model).as_deref() == Some("before.txt"),
+            "history returned from the GTK bookmark",
+        );
+        println!(
+            "GTK4 Wayland bookmarks: explicit native bookmark navigation preserved GTK configuration"
         );
 
         assert_eq!(app.accels_for_action("win.comparison-pane").len(), 1);
