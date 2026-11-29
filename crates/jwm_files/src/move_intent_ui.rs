@@ -308,7 +308,9 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
                 return;
             };
             if !refresh.is_sensitive()
-                || !window_ref.upgrade().is_some_and(|window| window.is_visible())
+                || !window_ref
+                    .upgrade()
+                    .is_some_and(|window| window.is_visible())
             {
                 return;
             }
