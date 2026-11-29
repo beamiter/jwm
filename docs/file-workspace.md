@@ -34,6 +34,15 @@ entries. It reuses a fixture with warm OS caches and includes test
 harness startup. The CI run uses five samples for coverage, not a
 release latency gate. This is not a production cold-disk or hardware result.
 
+CI also runs five fresh clients per backend against the same shape of
+10,000-entry directory: one distinctive first file and 9,999 other files.
+It verifies the actual GTK backend (X11 under Xvfb, native Wayland under a
+private Weston compositor) and waits for the known row to be allocated and
+the client frame to paint. This measures time to first useful client paint
+with warm OS caches, not all rows being laid out, cold storage I/O, physical
+presentation, or an X11-versus-Wayland ranking. Set
+`JWM_FILE_FRESH_WINDOW_ENTRIES=10000` to select the larger fixture locally.
+
 A separate keyboard measurement in private X11 starts a fresh Files test
 window, waits for a confirmed ready listing, then sends one **Ctrl+L** and
 **Return** to a fixture directory with spaces and Chinese characters. It

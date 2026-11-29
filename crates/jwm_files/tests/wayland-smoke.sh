@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+shell_args=(--shell=kiosk)
+benchmark=false
+case "${1:-}" in
+  "") ;;
+  --fresh-benchmark) shell_args=(); benchmark=true ;;
+  *) echo "Usage: $0 [--fresh-benchmark]" >&2; exit 2 ;;
+esac
+
 fixture=$(mktemp -d)
 weston_pid=
 client_log="$fixture/client.log"
@@ -25,7 +33,7 @@ export XDG_RUNTIME_DIR="$fixture/run" XDG_CONFIG_HOME="$fixture/config" XDG_DATA
 export WAYLAND_DISPLAY=jwm-files-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=test
 export JWM_FILE_SMOKE_FIXTURE="$fixture/files"
 unset DISPLAY WAYLAND_SOCKET
-weston --backend=headless --renderer=pixman --shell=kiosk --no-config   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0   --log="$weston_log" &
+weston --backend=headless --renderer=pixman "${shell_args[@]}" --no-config   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0   --log="$weston_log" &
 weston_pid=$!
 for _ in {1..80}; do
   [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
@@ -36,6 +44,14 @@ for _ in {1..80}; do
   sleep 0.1
 done
 [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+if [[ "$benchmark" == true ]]; then
+  # Isolate the timed clients from the smoke compositor and its prior sessions.
+  GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
+    dbus-run-session -- timeout 60s cargo test --locked bench_ui::fresh_window_benchmark -- \
+    --exact --ignored --nocapture
+  kill -0 "$weston_pid"
+  exit 0
+fi
 WAYLAND_DEBUG=client timeout 45s cargo test --locked native_wayland_window_maps_and_navigates --   --ignored --nocapture >"$client_log" 2>&1
 grep -F 'GTK4 Wayland smoke: native window mapped and navigation replaced the listing' "$client_log"
 grep -Eq 'xdg_surface[@#][0-9]+\.configure\(' "$client_log"

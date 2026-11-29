@@ -2880,12 +2880,34 @@ mod wayland_acceptance {
         };
         let next_file = nav_button("jwm-files-preview-next");
         let previous_file = nav_button("jwm-files-preview-previous");
-        assert!(next_file.is_mapped() && next_file.is_sensitive());
-        let bounds = next_file.compute_bounds(&popup).unwrap();
-        let x = f64::from(bounds.x() + bounds.width() / 2.0);
-        let y = f64::from(bounds.y() + bounds.height() / 2.0);
-        let picked = popup.pick(x, y, gtk::PickFlags::DEFAULT).unwrap();
-        assert!(&picked == next_file.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&next_file));
+        let mut hit = None;
+        until(
+            || {
+                let Some(bounds) = next_file.compute_bounds(&popup) else {
+                    return false;
+                };
+                if !next_file.is_mapped()
+                    || !next_file.is_sensitive()
+                    || bounds.width() <= 0.0
+                    || bounds.height() <= 0.0
+                {
+                    return false;
+                }
+                let x = f64::from(bounds.x() + bounds.width() / 2.0);
+                let y = f64::from(bounds.y() + bounds.height() / 2.0);
+                let picked = popup.pick(x, y, gtk::PickFlags::DEFAULT);
+                let hits_next = picked.is_some_and(|widget| {
+                    let next: &gtk::Widget = next_file.upcast_ref();
+                    &widget == next || widget.is_ancestor(next)
+                });
+                if hits_next {
+                    hit = Some((x, y));
+                }
+                hit.is_some()
+            },
+            "the mapped preview Next button has a native hit point",
+        );
+        let (x, y) = hit.unwrap();
         let (tx, ty) = popup.surface_transform();
         let (x, y) = ((x - tx).round() as i32, (y - ty).round() as i32);
         if wayland {

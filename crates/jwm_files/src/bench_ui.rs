@@ -174,6 +174,14 @@ fn fresh_window_child() {
     eprintln!("fresh-window child: initializing GTK");
     gtk::init().unwrap();
     eprintln!("fresh-window child: GTK initialized");
+    if let Ok(backend) = std::env::var("GDK_BACKEND") {
+        let display = gtk::gdk::Display::default().expect("initialized display");
+        match backend.as_str() {
+            "x11" => assert_eq!(display.type_().name(), "GdkX11Display"),
+            "wayland" => assert_eq!(display.type_().name(), "GdkWaylandDisplay"),
+            _ => {}
+        }
+    }
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.FreshWindowBenchmark")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -227,13 +235,16 @@ fn fresh_window_benchmark() {
     let samples = std::env::var("JWM_FILE_FRESH_WINDOW_SAMPLES")
         .map_or(20, |value| value.parse::<usize>().unwrap());
     assert!((5..=100).contains(&samples));
+    let entries = std::env::var("JWM_FILE_FRESH_WINDOW_ENTRIES")
+        .map_or(100, |value| value.parse::<usize>().unwrap());
+    assert!(COUNTS.contains(&entries));
     let fixture = Fixture::new();
     fs::File::create_new(fixture.0.join(FRESH_FILE)).unwrap();
-    for index in 1..100 {
+    for index in 1..entries {
         fs::File::create_new(fixture.0.join(format!("entry-{index:06}"))).unwrap();
     }
-    // A new test process and GTK application per sample. The same 100-row
-    // synthetic fixture is reused; this does not flush kernel disk caches.
+    // A new test process and GTK application per sample. The synthetic
+    // fixture is reused; this does not flush kernel disk caches.
     let executable = std::env::current_exe().unwrap();
     let mut result = Vec::with_capacity(samples);
     for _ in 0..samples {
@@ -283,7 +294,7 @@ fn fresh_window_benchmark() {
     let backend = std::env::var("GDK_BACKEND").unwrap_or_else(|_| "auto".into());
     println!(
         "measure: spawn fresh GTK test client to confirmed first Files listing paint; \
-         GDK_BACKEND={backend}; warm OS cache; fixture has 100 entries"
+         GDK_BACKEND={backend}; warm OS cache; fixture has {entries} entries"
     );
     println!("samples,p50_ms,p95_ms,max_ms");
     println!(
