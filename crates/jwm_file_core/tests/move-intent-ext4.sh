@@ -25,10 +25,10 @@ cleanup() {
     sudo -n umount -- "$root/source" || rc=1
   fi
   if [[ -n $dst_loop && $(sudo -n losetup --list --noheadings --output BACK-FILE "$dst_loop") == "$root/target.ext4" ]]; then
-    sudo -n losetup -d -- "$dst_loop" || rc=1
+    sudo -n losetup -d "$dst_loop" || rc=1
   fi
   if [[ -n $src_loop && $(sudo -n losetup --list --noheadings --output BACK-FILE "$src_loop") == "$root/source.ext4" ]]; then
-    sudo -n losetup -d -- "$src_loop" || rc=1
+    sudo -n losetup -d "$src_loop" || rc=1
   fi
   rmdir -- "$root/source" "$root/target" || rc=1
   rm -f -- "$root/source.ext4" "$root/target.ext4" "$root/witness" || rc=1
