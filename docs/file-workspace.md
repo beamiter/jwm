@@ -726,7 +726,7 @@ With that button focused, Space switches between source and rendering.
 HTML is escaped; links and images never load external resources. Other
 UTF-8 files, including TSX, remain plain text. The preview does not
 execute any file and reports when only a truncated prefix is shown.
-Image previews use a separate format-specific path; audio and video are not yet supported.
+Image and WAV previews use separate format-specific paths. Video preview\nand audio playback are not yet supported.\n\n### WAV Quick Preview\n\nSpace can show a duration, sample rate, channel count, and peak envelope for\nlocal mono or stereo 16-bit PCM WAV files up to 8 MiB (8–192 kHz). The\nenvelope summarizes consecutive frame ranges without playing sound. Unsupported\nor malformed WAV files show an explicit error. The worker reads the same\nverified local regular file as text and image previews; no media backend or\nexternal application is launched.
 
 ### PNG and JPEG Quick Preview
 

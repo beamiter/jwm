@@ -97,6 +97,7 @@ grep -F 'GTK4 Wayland undo: directory-bound rename conflicts were non-destructiv
 grep -F 'GTK4 Wayland Markdown: native heading style and exact source toggle verified' "$client_log"
 grep -F 'GTK4 Wayland PNG: native texture appeared and cleared when returning to Markdown' "$client_log"
 grep -F 'GTK4 Wayland JPEG: native texture honored the selected photo orientation' "$client_log"
+grep -Fx 'GTK4 Wayland WAV preview: exact PCM peaks shown, malformed file refused and old waveform cleared' "$client_log"
 grep -Fx 'GTK4 Wayland move to Trash: default Enter action cancelled without any write' "$client_log"
 grep -Fx 'GTK4 Wayland move to Trash: read and cancel unchanged, fresh write and exact readback' "$client_log"
 grep -Fx 'GTK4 Wayland Trash confirmation: stale Copy disposal kept Restore guarded' "$client_log"

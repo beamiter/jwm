@@ -1,0 +1,163 @@
+//! Bounded, read-only metadata and peak bins for ordinary PCM WAVE files.
+use super::{Cancellation, PreviewError, ensure_active};
+
+pub const WAVE_PREVIEW_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_CHUNKS: usize = 1024;
+const PEAK_BINS: usize = 64;
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct WavePreview {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub frames: u64,
+    /// Maximum absolute sample in each consecutive frame bin, across channels.
+    /// The full-scale magnitude is 32768.
+    pub peaks: Vec<u16>,
+}
+
+struct Format {
+    channels: u16,
+    sample_rate: u32,
+    stride: usize,
+}
+
+fn le16(bytes: &[u8], start: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(start..start + 2)?.try_into().ok()?))
+}
+
+fn le32(bytes: &[u8], start: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?))
+}
+
+fn format(bytes: &[u8]) -> Option<Format> {
+    if !matches!(bytes.len(), 16 | 18)
+        || (bytes.len() == 18 && le16(bytes, 16)? != 0)
+        || le16(bytes, 0)? != 1
+        || le16(bytes, 14)? != 16
+    {
+        return None;
+    }
+    let channels = le16(bytes, 2)?;
+    let sample_rate = le32(bytes, 4)?;
+    let stride = u32::from(channels) * 2;
+    if !(1..=2).contains(&channels)
+        || !(8_000..=192_000).contains(&sample_rate)
+        || u32::from(le16(bytes, 12)?) != stride
+        || le32(bytes, 8)? != sample_rate * stride
+    {
+        return None;
+    }
+    Some(Format {
+        channels,
+        sample_rate,
+        stride: stride as usize,
+    })
+}
+
+pub(super) fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<WavePreview, PreviewError> {
+    ensure_active(cancel)?;
+    if bytes.len() > WAVE_PREVIEW_BYTE_LIMIT {
+        return Err(PreviewError::WaveLimit);
+    }
+    if bytes.get(..4) != Some(b"RIFF")
+        || bytes.get(8..12) != Some(b"WAVE")
+        || le32(bytes, 4).and_then(|n| (n as usize).checked_add(8)) != Some(bytes.len())
+    {
+        return Err(PreviewError::NotPcmWave);
+    }
+    let mut cursor = 12_usize;
+    let (mut audio_format, mut data) = (None, None);
+    for _ in 0..MAX_CHUNKS {
+        if cursor == bytes.len() {
+            break;
+        }
+        ensure_active(cancel)?;
+        let header = bytes.get(cursor..cursor + 8).ok_or(PreviewError::NotPcmWave)?;
+        let size = le32(header, 4).ok_or(PreviewError::NotPcmWave)? as usize;
+        let end = (cursor + 8).checked_add(size).ok_or(PreviewError::NotPcmWave)?;
+        let chunk = bytes.get(cursor + 8..end).ok_or(PreviewError::NotPcmWave)?;
+        cursor = end.checked_add(size % 2).ok_or(PreviewError::NotPcmWave)?;
+        if cursor > bytes.len() {
+            return Err(PreviewError::NotPcmWave);
+        }
+        match &header[..4] {
+            b"fmt " if audio_format.is_none() && data.is_none() => {
+                audio_format = Some(format(chunk).ok_or(PreviewError::NotPcmWave)?);
+            }
+            b"data" if audio_format.is_some() && data.is_none() => data = Some(chunk),
+            b"fmt " | b"data" => return Err(PreviewError::NotPcmWave),
+            _ => {}
+        }
+    }
+    let format = audio_format.ok_or(PreviewError::NotPcmWave)?;
+    let data = data.ok_or(PreviewError::NotPcmWave)?;
+    if cursor != bytes.len() || data.is_empty() || !data.len().is_multiple_of(format.stride) {
+        return Err(PreviewError::NotPcmWave);
+    }
+    let frames = data.len() / format.stride;
+    let bins = frames.min(PEAK_BINS);
+    let mut peaks = vec![0; bins];
+    for (n, frame) in data.chunks_exact(format.stride).enumerate() {
+        if n % 4096 == 0 {
+            ensure_active(cancel)?;
+        }
+        let bin = ((n as u64 * bins as u64) / frames as u64) as usize;
+        for sample in frame.chunks_exact(2) {
+            let magnitude = i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs();
+            peaks[bin] = peaks[bin].max(magnitude);
+        }
+    }
+    ensure_active(cancel)?;
+    Ok(WavePreview {
+        channels: format.channels,
+        sample_rate: format.sample_rate,
+        frames: frames as u64,
+        peaks,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = b"RIFF\x36\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        // PCM, two channels, 8000 frames/s, 32000 bytes/s, 4 bytes/frame, 16 bits.
+        bytes.extend_from_slice(b"\x01\0\x02\0\x40\x1f\0\0\0\x7d\0\0\x04\0\x10\0");
+        bytes.extend_from_slice(b"JUNK\x01\0\0\0x\0data\x08\0\0\0");
+        bytes.extend_from_slice(b"\0\x80\xff\x7f\xff\xff\0\x01");
+        bytes
+    }
+
+    #[test]
+    fn wave_reads_little_endian_peaks_across_channels_and_skips_padded_chunks() {
+        let bytes = fixture();
+        let preview = decode(&bytes, &Cancellation::default()).unwrap();
+        assert_eq!(preview.channels, 2);
+        assert_eq!(preview.sample_rate, 8000);
+        assert_eq!(preview.frames, 2);
+        assert_eq!(preview.peaks, [32768, 256]);
+    }
+
+    #[test]
+    fn wave_refuses_invalid_lengths_formats_and_cancelled_reads() {
+        let cancel = Cancellation::default();
+        let bytes = fixture();
+        for end in 0..bytes.len() {
+            assert!(matches!(
+                decode(&bytes[..end], &cancel),
+                Err(PreviewError::NotPcmWave)
+            ));
+        }
+        for position in [12, 20, 22, 28, 32, 34, 40, 50] {
+            let mut broken = bytes.clone();
+            broken[position] = 0xff;
+            assert!(matches!(
+                decode(&broken, &cancel),
+                Err(PreviewError::NotPcmWave)
+            ));
+        }
+        cancel.cancel();
+        assert!(matches!(decode(&bytes, &cancel), Err(PreviewError::Cancelled)));
+    }
+}

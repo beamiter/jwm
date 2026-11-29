@@ -1,6 +1,9 @@
 mod fit;
 #[cfg(jwm_scaled_jpeg)]
 mod native_jpeg;
+mod wave;
+
+pub use wave::{WAVE_PREVIEW_BYTE_LIMIT, WavePreview};
 
 use crate::{Cancellation, DirectoryHandle, FileIdentity};
 use fit::fit_image;
@@ -156,6 +159,8 @@ pub enum PreviewError {
     NotText,
     NotStaticPng,
     NotJpeg,
+    NotPcmWave,
+    WaveLimit,
     ImageLimit,
     Cancelled,
     Io(io::Error),
@@ -170,6 +175,8 @@ impl fmt::Display for PreviewError {
             Self::NotText => out.write_str("not a supported plain UTF-8 text file"),
             Self::NotStaticPng => out.write_str("not a supported static PNG"),
             Self::NotJpeg => out.write_str("not a supported JPEG"),
+            Self::NotPcmWave => out.write_str("not a supported 16-bit PCM WAVE file"),
+            Self::WaveLimit => out.write_str("WAVE exceeds quick preview size limits"),
             Self::ImageLimit => out.write_str("image exceeds quick preview size limits"),
             Self::Cancelled => out.write_str("preview cancelled"),
             Self::Io(err) => err.fmt(out),
@@ -231,6 +238,22 @@ impl DirectoryHandle {
             self.open_preview_source(displayed_parent, name, expected, cancel)?
                 .read(TEXT_PREVIEW_LIMIT, cancel)?,
         )
+    }
+
+    /// Read a bounded, render-only WAVE preview from the pinned regular file.
+    pub fn read_wave_preview(
+        &self,
+        displayed_parent: &Path,
+        name: &OsStr,
+        expected: FileIdentity,
+        cancel: &Cancellation,
+    ) -> Result<WavePreview, PreviewError> {
+        let source = self.open_preview_source(displayed_parent, name, expected, cancel)?;
+        if source.version.size > WAVE_PREVIEW_BYTE_LIMIT as u64 {
+            return Err(PreviewError::WaveLimit);
+        }
+        let bytes = source.read(WAVE_PREVIEW_BYTE_LIMIT, cancel)?;
+        wave::decode(&bytes, cancel)
     }
 
     pub fn read_png_preview(
