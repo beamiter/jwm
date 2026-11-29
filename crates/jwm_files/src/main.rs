@@ -5685,7 +5685,10 @@ mod wayland_acceptance {
             query.set_text(literal);
             assert!(!next_page.is_sensitive());
             query.emit_activate();
-            until(|| next_page.is_sensitive(), "duplicate filenames offer next page");
+            until(
+                || next_page.is_sensitive(),
+                "duplicate filenames offer next page",
+            );
             assert_eq!(displayed().as_deref(), Some("sub/proj-000/巡检报告.txt"));
             assert!(index_results.row_at_index(49).is_some());
             assert!(index_results.row_at_index(50).is_none());
@@ -5706,7 +5709,10 @@ mod wayland_acceptance {
                     .unwrap()
             );
             query.emit_activate();
-            until(|| next_page.is_sensitive(), "same query returned to first page");
+            until(
+                || next_page.is_sensitive(),
+                "same query returned to first page",
+            );
             next_page.emit_clicked();
             query.set_text("合同外部");
             query.emit_activate();
@@ -5717,7 +5723,9 @@ mod wayland_acceptance {
             assert!(displayed().is_none());
             assert!(!next_page.is_sensitive());
         }
-        println!("GTK4 Wayland scoped search pages: exact 51st duplicate reached without stale rows");
+        println!(
+            "GTK4 Wayland scoped search pages: exact 51st duplicate reached without stale rows"
+        );
         panel.close();
         until(|| !panel.is_mapped(), "scoped search panel close");
         at(&search_root, "▸ sub");

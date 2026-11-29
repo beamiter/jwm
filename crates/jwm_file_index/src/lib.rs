@@ -261,9 +261,10 @@ impl NameIndex {
         let after = cursor.map_or(&[][..], |cursor| cursor.after.as_slice());
         let mut stmt = self.connection.prepare(sql)?;
         let mut paths = stmt
-            .query_map(params![id, parameter, after, (PAGE_SIZE + 1) as i64], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })?
+            .query_map(
+                params![id, parameter, after, (PAGE_SIZE + 1) as i64],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         let next = if paths.len() > PAGE_SIZE {
             paths.truncate(PAGE_SIZE);
