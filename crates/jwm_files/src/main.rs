@@ -1975,6 +1975,26 @@ mod wayland_acceptance {
         }
     }
 
+    fn tab_to(popup: &gtk::Window, target: &gtk::Widget, key: &impl Fn(&str), description: &str) {
+        let focused = || {
+            descendants(popup.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.has_focus())
+        };
+        for _ in 0..8 {
+            if target.has_focus() {
+                return;
+            }
+            let before = focused();
+            key("Tab");
+            until(
+                || focused().is_some_and(|widget| before.as_ref() != Some(&widget)),
+                "native Tab changed preview focus",
+            );
+        }
+        assert!(target.has_focus(), "{description}");
+    }
+
     fn text_clipboard(display: &gtk::gdk::Display) -> String {
         let received = Rc::new(RefCell::new(None));
         let out = received.clone();
@@ -2851,6 +2871,56 @@ mod wayland_acceptance {
         };
         at(a, "first neighbor\n");
         focus_preview(&popup, &heading().unwrap());
+        let nav_button = |name: &str| {
+            descendants(popup.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.widget_name().as_str() == name)
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let next_file = nav_button("jwm-files-preview-next");
+        let previous_file = nav_button("jwm-files-preview-previous");
+        assert!(next_file.is_mapped() && next_file.is_sensitive());
+        let bounds = next_file.compute_bounds(&popup).unwrap();
+        let x = f64::from(bounds.x() + bounds.width() / 2.0);
+        let y = f64::from(bounds.y() + bounds.height() / 2.0);
+        let picked = popup.pick(x, y, gtk::PickFlags::DEFAULT).unwrap();
+        assert!(&picked == next_file.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&next_file));
+        let (tx, ty) = popup.surface_transform();
+        let (x, y) = ((x - tx).round() as i32, (y - ty).round() as i32);
+        if wayland {
+            move_in("preview", x, y);
+        } else {
+            let title = xd(&["search", "--onlyvisible", "--name", "^JWM Files · Preview$"]);
+            assert_eq!(title.lines().count(), 1);
+            assert_eq!(
+                xd(&["getwindowpid", &title]),
+                std::process::id().to_string()
+            );
+            xd(&[
+                "mousemove",
+                "--window",
+                &title,
+                &x.to_string(),
+                &y.to_string(),
+            ]);
+        }
+        xd(&["click", "1"]);
+        at(c, "old third neighbor\n");
+        assert_eq!(selection.selected(), rank(c).unwrap());
+        assert!(!next_file.is_sensitive());
+        assert!(previous_file.is_sensitive());
+        assert!(heading().unwrap().grab_focus());
+        tab_to(
+            &popup,
+            previous_file.upcast_ref(),
+            &key,
+            "native Tab reached the previous-file button",
+        );
+        key("space");
+        at(a, "first neighbor\n");
+        assert_eq!(selection.selected(), rank(a).unwrap());
+        assert!(popup.is_mapped());
         key("ctrl+Page_Down");
         at(c, "old third neighbor\n");
         assert_eq!(selection.selected(), rank(c).unwrap());
@@ -2904,6 +2974,14 @@ mod wayland_acceptance {
         assert_eq!(selection.selected(), saved);
         println!(
             "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
+        );
+        key("Escape");
+        until(
+            || !popup.is_mapped(),
+            "Escape closes the preview after navigation",
+        );
+        println!(
+            "GTK4 {backend_label} preview controls: pointer Next and Tab/Space Previous selected exact files; Escape closed"
         );
 
         let near = "zzzz-reveal-a.txt";
@@ -3233,9 +3311,10 @@ mod wayland_acceptance {
         until(|| heading.has_focus(), "the image path owns GTK focus");
         // A Wayland focus click can still be en route to the path label.
         // Follow it with real Tab instead of racing it with a direct focus grab.
-        key("Tab");
-        until(
-            || toggle.has_focus(),
+        tab_to(
+            &popup,
+            toggle.upcast_ref(),
+            key,
             "native Tab reached the image size toggle",
         );
         let viewport_size = (popup.width(), popup.height());
@@ -3356,9 +3435,10 @@ mod wayland_acceptance {
         focus_preview(&popup, &heading);
         assert!(heading.grab_focus());
         until(|| heading.has_focus(), "the preview path owns GTK focus");
-        key("Tab");
-        until(
-            || toggle.has_focus(),
+        tab_to(
+            &popup,
+            toggle.upcast_ref(),
+            key,
             "native Tab reached the Markdown source button",
         );
         let body = || text.text(&text.start_iter(), &text.end_iter(), false);
