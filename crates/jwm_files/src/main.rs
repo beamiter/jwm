@@ -3588,10 +3588,7 @@ mod wayland_acceptance {
                     .is_ok_and(|label| label.text().as_str() == "Assets")
             }));
             row.emit_clicked();
-            until(
-                || at(&location, marker),
-                "exact GTK bookmark destination",
-            );
+            until(|| at(&location, marker), "exact GTK bookmark destination");
             gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
             until(
                 || at(&start, "neutral.txt"),
