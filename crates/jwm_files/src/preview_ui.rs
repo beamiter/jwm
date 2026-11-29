@@ -829,7 +829,9 @@ impl PreviewState {
                 let message = match error {
                     PreviewError::NotStaticPng => "不是有效的静态 PNG，无法预览。".into(),
                     PreviewError::NotJpeg => "不是受支持的 JPEG，无法预览。".into(),
-                    PreviewError::NotPcmWave => "只支持 16 或 24 位单声道或双声道 PCM WAV 预览。".into(),
+                    PreviewError::NotPcmWave => {
+                        "只支持 16 或 24 位单声道或双声道 PCM WAV 预览。".into()
+                    }
                     PreviewError::WaveLimit => "WAV 文件超过快速预览的 8 MiB 限制。".into(),
                     PreviewError::ImageLimit => "图片超过快速预览的大小限制。".into(),
                     PreviewError::NotText | PreviewError::NotRegular => {

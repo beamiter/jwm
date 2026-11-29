@@ -235,7 +235,9 @@ mod tests {
         );
         assert_eq!(
             preview.peaks,
-            [32768, 32768, 128, 128, 1, 0, 0, 0, 16384, 1, 1, 1, 32767, 256, 2734, 3906]
+            [
+                32768, 32768, 128, 128, 1, 0, 0, 0, 16384, 1, 1, 1, 32767, 256, 2734, 3906
+            ]
         );
 
         // Classic mono, one odd-length packed sample plus the RIFF pad byte.
