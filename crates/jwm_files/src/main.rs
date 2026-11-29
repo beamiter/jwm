@@ -3518,19 +3518,19 @@ mod wayland_acceptance {
     }
 
     #[test]
-    #[ignore = "requires private X11 and real Nemo-created GTK bookmarks"]
-    fn native_nemo_bookmark_handoff() {
+    #[ignore = "requires private X11 and real file-manager-created GTK bookmarks"]
+    fn native_installed_gtk_bookmark_handoff() {
         gtk::init().unwrap();
         let display = gtk::gdk::Display::default().unwrap();
         assert_eq!(display.type_().name(), "GdkX11Display");
-        let root = PathBuf::from(std::env::var_os("JWM_FILE_NEMO_PILOT_ROOT").unwrap());
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_BOOKMARK_PILOT_ROOT").unwrap());
         let config = glib::user_config_dir();
         assert_eq!(config, root.join("xdg_config_home"));
         let bookmarks_file = config.join("gtk-3.0/bookmarks");
         let original = fs::read(&bookmarks_file).unwrap();
         let start = root.join("start");
         let app = gtk::Application::builder()
-            .application_id("org.jwm.Files.NemoBookmarkPilot")
+            .application_id("org.jwm.Files.InstalledBookmarkPilot")
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
@@ -3567,7 +3567,7 @@ mod wayland_acceptance {
                 .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
                 .collect::<Vec<_>>()
         };
-        until(|| rows().len() == 2, "two real Nemo bookmarks");
+        until(|| rows().len() == 2, "two real GTK bookmarks");
         let rows = rows();
         for (ancestor, marker) in [
             ("JWM 素材", "from-jwm.txt"),
@@ -3588,21 +3588,16 @@ mod wayland_acceptance {
                     .is_ok_and(|label| label.text().as_str() == "Assets")
             }));
             row.emit_clicked();
-            until(
-                || at(&location, marker),
-                "exact Nemo-written bookmark destination",
-            );
+            until(|| at(&location, marker), "exact GTK bookmark destination");
             gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
             until(
                 || at(&start, "neutral.txt"),
-                "Back after reading Nemo bookmark",
+                "Back after reading a GTK bookmark",
             );
         }
         assert_eq!(fs::read(&bookmarks_file).unwrap(), original);
         window.close();
-        println!(
-            "GTK4 X11 Nemo bookmark migration: two exact marker rows opened and both returned"
-        );
+        println!("GTK4 X11 bookmark migration: two exact marker rows opened and both returned");
     }
 
     #[test]
