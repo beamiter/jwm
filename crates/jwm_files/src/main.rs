@@ -4239,6 +4239,7 @@ mod wayland_acceptance {
         unverified.source_parent.device ^= 1;
         unverified.source_file.device ^= 1;
         unverified.destination_name = "must-not-appear.txt".into();
+        unverified.destination_path = root.join("must-not-appear-directory");
         let unverified_path = local_move_root.join("01/intent");
         let unverified_bytes = unverified.encode().unwrap();
         fs::write(&unverified_path, &unverified_bytes).unwrap();
@@ -4316,6 +4317,96 @@ mod wayland_acceptance {
         move_panel().unwrap().close();
         println!(
             "GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged"
+        );
+
+        let second_folder = root.join(std::ffi::OsString::from_vec(b"move-backup-\xff".to_vec()));
+        fs::create_dir(&second_folder).unwrap();
+        let second_file = second_folder.join("offline-copy.txt");
+        fs::write(&second_file, b"other original").unwrap();
+        let second_handle = DirectoryHandle::open(&second_folder).unwrap();
+        let second_record = jwm_file_core::MoveIntent {
+            destination_parent: second_handle.identity(),
+            destination_file: file_id(&second_file),
+            destination_path: second_folder.clone(),
+            ..record
+        };
+        assert_eq!(
+            jwm_file_core::prepare_move_intent(&source_handle, &undo_folder, &second_record)
+                .unwrap(),
+            2
+        );
+        let second_path = local_move_root.join("02/intent");
+        let second_bytes = fs::read(&second_path).unwrap();
+        let first_saved = trash_ui::display_path(target_folder.as_os_str());
+        let second_saved = trash_ui::display_path(second_folder.as_os_str());
+        assert!(second_saved.ends_with(r"move-backup-\xFF"));
+        let offline_second = root.join("move-second-offline");
+        fs::rename(&second_folder, &offline_second).unwrap();
+        action("win.move-intent-inventory");
+        until(
+            || move_text(&["已占用 3/32", &first_saved, &second_saved]),
+            "two same-name records remain distinguishable while one target is offline",
+        );
+        assert!(!second_folder.exists());
+        let row_has_text = |row: &gtk::Box, text: &str| {
+            descendants(row.upcast_ref()).into_iter().any(|widget| {
+                widget
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|label| label.text().contains(text))
+            })
+        };
+        let backup_buttons = move_panel()
+            .map(|panel| descendants(panel.upcast_ref()))
+            .unwrap()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .filter(|button| button.label().as_deref() == Some("比较此记录的文件内容"))
+            .collect::<Vec<_>>();
+        assert_eq!(backup_buttons.len(), 2, "the unverified row has no action");
+        let find_backup = |directory: &str| {
+            backup_buttons
+                .iter()
+                .find_map(|button| {
+                    let row = button.parent()?.downcast::<gtk::Box>().ok()?;
+                    row_has_text(&row, &format!("记录中的目标目录：{directory}"))
+                        .then(|| (row, button.clone()))
+                })
+                .unwrap()
+        };
+        let (first_row, first_button) = find_backup(&first_saved);
+        let (second_row, second_button) = find_backup(&second_saved);
+        assert!(row_has_text(
+            &first_row,
+            "历史记录：initial.txt → offline-copy.txt"
+        ));
+        assert!(row_has_text(
+            &second_row,
+            "历史记录：initial.txt → offline-copy.txt"
+        ));
+        fs::rename(&offline_second, &second_folder).unwrap();
+        first_button.emit_clicked();
+        until(
+            || row_has_text(&first_row, "本次检查内容一致"),
+            "same-name first destination matches",
+        );
+        assert!(!row_has_text(&second_row, "本次检查内容一致"));
+        second_button.emit_clicked();
+        until(
+            || row_has_text(&second_row, "本次检查内容不同"),
+            "same-name second destination differs",
+        );
+        assert!(!row_has_text(&first_row, "本次检查内容不同"));
+        assert!(!move_text(&["must-not-appear.txt"]));
+        assert!(!move_text(&["must-not-appear-directory"]));
+        assert_eq!(fs::read(&original).unwrap(), b"exact original");
+        assert_eq!(fs::read(&target_file).unwrap(), b"exact original");
+        assert_eq!(fs::read(&second_file).unwrap(), b"other original");
+        assert_eq!(fs::read(&verified_path).unwrap(), verified_bytes);
+        assert_eq!(fs::read(&unverified_path).unwrap(), unverified_bytes);
+        assert_eq!(fs::read(&second_path).unwrap(), second_bytes);
+        move_panel().unwrap().close();
+        println!(
+            "GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons"
         );
 
         use std::os::unix::ffi::OsStringExt as _;

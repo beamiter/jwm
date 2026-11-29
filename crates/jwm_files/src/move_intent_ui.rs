@@ -40,6 +40,10 @@ impl Review {
         button.set_halign(gtk::Align::Start);
         let result = label("");
         row.append(&label(detail));
+        row.append(&label(&format!(
+            "记录中的目标目录：{}",
+            display_path(record.destination_path.as_os_str())
+        )));
         row.append(&button);
         row.append(&result);
         let controls = self.clone();

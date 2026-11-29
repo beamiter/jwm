@@ -263,7 +263,10 @@ source file against external writers. **操作 → 查看本目录移动记录**
 opens a read-only view anchored to the current local directory. It shows
 occupied slots and the names from verified historical records, but hides
 endpoint names for records with an unverified parent. Refresh reads only
-that source directory. On a verified historical row, explicitly choose
+that source directory. A verified historical row includes its escaped saved
+destination directory even when offline, so identical basenames can be
+distinguished. This label is read from the record without probing the target.
+On a verified historical row, explicitly choose
 **比较此记录的文件内容** to check the recorded regular files on a worker.
 The result reports whether their bytes matched during that check, or
 whether they could not be safely read. An offline or replaced endpoint
