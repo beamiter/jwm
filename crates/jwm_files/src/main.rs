@@ -2864,9 +2864,7 @@ mod wayland_acceptance {
         let bounds = next_file.compute_bounds(&popup).unwrap();
         let x = f64::from(bounds.x() + bounds.width() / 2.0);
         let y = f64::from(bounds.y() + bounds.height() / 2.0);
-        let picked = popup
-            .pick(x, y, gtk::PickFlags::DEFAULT)
-            .unwrap();
+        let picked = popup.pick(x, y, gtk::PickFlags::DEFAULT).unwrap();
         assert!(&picked == next_file.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&next_file));
         let (tx, ty) = popup.surface_transform();
         let (x, y) = ((x - tx).round() as i32, (y - ty).round() as i32);
