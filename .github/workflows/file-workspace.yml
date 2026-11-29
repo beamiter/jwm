@@ -105,9 +105,11 @@ jobs:
       - name: Verify native Wayland mapping and navigation
         working-directory: crates/jwm_files
         timeout-minutes: 3
-        env:
-          JWM_FILE_WAYLAND_FRESH_BENCHMARK: "true"
         run: bash tests/wayland-smoke.sh
+      - name: Measure first paint of a large directory in a fresh private Wayland process
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: bash tests/wayland-smoke.sh --fresh-benchmark
       - name: Exercise the opt-in UI benchmark in a private X11 window
         working-directory: crates/jwm_files
         timeout-minutes: 3
