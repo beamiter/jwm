@@ -3,23 +3,28 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
-use jwm_file_core::{Cancellation, DirectoryHandle, FileIdentity};
+use jwm_file_core::{Cancellation, DirectoryHandle, DirectoryWatch, FileIdentity};
+
+use crate::wake::Wake;
 
 const VISIBLE_LIMIT: usize = 64;
 const URI_LIMIT: usize = 4096;
 const LABEL_LIMIT: usize = 128;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bookmark {
     pub(super) path: PathBuf,
     pub(super) label: String,
 }
 
-pub(super) fn load(config: &Path) -> Result<Vec<Bookmark>, String> {
+type Snapshot = Result<Vec<Bookmark>, String>;
+
+fn load(config: &Path, cancel: &Cancellation) -> Snapshot {
     let parent = config.join("gtk-3.0");
     let name = OsStr::new("bookmarks");
     let file = parent.join(name);
@@ -37,7 +42,7 @@ pub(super) fn load(config: &Path) -> Result<Vec<Bookmark>, String> {
     };
     let handle = DirectoryHandle::open(&parent).map_err(|error| error.to_string())?;
     let data = handle
-        .read_text_preview(&parent, name, expected, &Cancellation::default())
+        .read_text_preview(&parent, name, expected, cancel)
         .map_err(|error| error.to_string())?;
     if data.truncated {
         return Err("bookmark source exceeds the supported size".into());
@@ -72,10 +77,97 @@ fn parse(text: &str) -> Vec<Bookmark> {
         .collect()
 }
 
+struct Armed {
+    watch: DirectoryWatch,
+    identity: FileIdentity,
+    child: &'static str,
+}
+
+fn watch_target(config: &Path, parent: &Path) -> io::Result<(DirectoryHandle, &'static str)> {
+    match DirectoryHandle::open(parent) {
+        Ok(handle) => Ok((handle, "bookmarks")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok((DirectoryHandle::open(config)?, "gtk-3.0"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn snapshot(config: &Path, parent: &Path, cancel: &Cancellation) -> (Snapshot, Option<Armed>) {
+    for _ in 0..4 {
+        let Some(watched) = watch_target(config, parent)
+            .and_then(|(handle, child)| {
+                Ok(Armed {
+                    watch: DirectoryWatch::new(&handle)?,
+                    identity: handle.identity(),
+                    child,
+                })
+            })
+            .ok()
+        else {
+            return (load(config, cancel), None);
+        };
+        let data = load(config, cancel);
+        if cancel.check().is_err() {
+            return (data, None);
+        }
+        // Arm before reading and verify we watched the current generation
+        // of the right directory. A queued inotify event covers later moves.
+        if watch_target(config, parent).is_ok_and(|(handle, child)| {
+            child == watched.child && handle.identity() == watched.identity
+        }) {
+            return (data, Some(watched));
+        }
+    }
+    (Err("bookmark directory changed repeatedly".into()), None)
+}
+
+fn run_worker(
+    config: &Path,
+    stop: &UnixStream,
+    cancel: &Cancellation,
+    mut publish: impl FnMut(Snapshot),
+) {
+    let parent = config.join("gtk-3.0");
+    let mut previous = None;
+    while cancel.check().is_ok() {
+        let (data, armed) = snapshot(config, &parent, cancel);
+        if cancel.check().is_err() {
+            return;
+        }
+        if previous.as_ref() != Some(&data) {
+            previous = Some(data.clone());
+            publish(data);
+        }
+        let Some(armed) = armed else {
+            return;
+        };
+        if !matches!(
+            armed
+                .watch
+                .wait_for_child_change(stop, OsStr::new(armed.child)),
+            Ok(Some(_))
+        ) {
+            return;
+        }
+    }
+}
+
+struct Subscription {
+    cancel: Cancellation,
+    _stop: UnixStream,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4::Expander {
     use gtk4 as gtk;
     use gtk4::{glib, prelude::*};
-    use std::{cell::Cell, rc::Rc, thread};
+    use std::{cell::RefCell, rc::Rc, thread};
 
     let expander = gtk::Expander::new(Some("GTK 书签"));
     expander.set_widget_name("jwm-files-gtk-bookmarks");
@@ -90,13 +182,13 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
     expander.set_child(Some(&scroll));
     let list = list.downgrade();
     let open = Rc::new(open);
-    let busy = Rc::new(Cell::new(false));
+    let subscription = RefCell::new(None::<Subscription>);
     expander.connect_expanded_notify(move |expander| {
-        if !expander.is_expanded() || busy.replace(true) {
+        subscription.take();
+        if !expander.is_expanded() {
             return;
         }
         let Some(current) = list.upgrade() else {
-            busy.set(false);
             return;
         };
         while let Some(child) = current.first_child() {
@@ -104,77 +196,164 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
         }
         let status = gtk::Label::new(Some("正在读取书签…"));
         current.append(&status);
-        let (send, receive) = futures_channel::oneshot::channel();
-        let path = config.clone();
+        let Ok((stop, worker_stop)) = UnixStream::pair() else {
+            status.set_text("无法启动书签读取。");
+            return;
+        };
+        let (wake, mut events) = Wake::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let cancel = Cancellation::default();
+        let (path, worker_cancel, worker_latest) = (config.clone(), cancel.clone(), latest.clone());
         let started = thread::Builder::new()
             .name("jwm-files-bookmarks".into())
             .spawn(move || {
-                let _ = send.send(load(&path));
+                run_worker(&path, &worker_stop, &worker_cancel, |data| {
+                    *worker_latest.lock().expect("bookmark snapshot poisoned") = Some(data);
+                    wake.signal();
+                });
             });
         if started.is_err() {
-            busy.set(false);
             status.set_text("无法启动书签读取。");
             return;
         }
-        let (list, expander) = (list.clone(), expander.downgrade());
-        let (busy, open) = (busy.clone(), open.clone());
+        subscription.replace(Some(Subscription {
+            cancel: cancel.clone(),
+            _stop: stop,
+        }));
+        let (list, open, pane) = (list.clone(), open.clone(), expander.downgrade());
         glib::MainContext::default().spawn_local(async move {
-            let result = receive.await;
-            busy.set(false);
-            let Some(expander) = expander.upgrade() else {
-                return;
-            };
-            if !expander.is_expanded() {
-                return;
-            }
-            let Some(list) = list.upgrade() else {
-                return;
-            };
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
-            match result {
-                Ok(Ok(bookmarks)) if !bookmarks.is_empty() => {
-                    let mut label_counts = HashMap::new();
-                    for bookmark in &bookmarks {
-                        *label_counts.entry(bookmark.label.clone()).or_insert(0) += 1;
-                    }
-                    for Bookmark { path, label } in bookmarks {
-                        let text = gtk::Label::new(Some(&label));
-                        text.set_xalign(0.0);
-                        text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                        let button = gtk::Button::new();
-                        button.set_widget_name("jwm-files-gtk-bookmark-row");
-                        let selected = crate::native_path::path_text(&path)
-                            .0
-                            .escape_debug()
-                            .to_string();
-                        if label_counts.get(&label).copied().unwrap_or(0) > 1 {
-                            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                            row.append(&text);
-                            let location = gtk::Label::new(Some(&selected));
-                            location.set_widget_name("jwm-files-gtk-bookmark-location");
-                            location.add_css_class("dim-label");
-                            location.set_xalign(0.0);
-                            location.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-                            row.append(&location);
-                            button.set_child(Some(&row));
-                        } else {
-                            button.set_child(Some(&text));
-                        }
-                        button.set_tooltip_text(Some(&selected));
-                        set_accessible(&button, &label, &selected);
-                        let open = open.clone();
-                        button.connect_clicked(move |_| open(path.clone()));
-                        list.append(&button);
-                    }
+            let mut rendered = None;
+            let mut rows = HashMap::new();
+            while events.recv().await.is_ok() {
+                if cancel.check().is_err() {
+                    break;
                 }
-                Ok(Ok(_)) => list.append(&gtk::Label::new(Some("没有本地 GTK 书签。"))),
-                Ok(Err(_)) | Err(_) => list.append(&gtk::Label::new(Some("无法读取 GTK 书签。"))),
+                let Some(list) = list.upgrade() else {
+                    break;
+                };
+                let data = latest.lock().expect("bookmark snapshot poisoned").take();
+                if let Some(data) = data
+                    && rendered.as_ref() != Some(&data)
+                {
+                    rendered = Some(data.clone());
+                    let Some(pane) = pane.upgrade() else {
+                        break;
+                    };
+                    render(&pane, &list, &open, &mut rows, data);
+                }
             }
         });
     });
     expander
+}
+
+struct BookmarkRow {
+    button: gtk4::Button,
+    label: String,
+    show_location: bool,
+}
+
+fn render(
+    pane: &gtk4::Expander,
+    list: &gtk4::Box,
+    open: &std::rc::Rc<impl Fn(PathBuf) + 'static>,
+    rows: &mut HashMap<PathBuf, BookmarkRow>,
+    result: Snapshot,
+) {
+    use gtk4 as gtk;
+    use gtk4::prelude::*;
+
+    let (bookmarks, status) = match result {
+        Ok(bookmarks) if !bookmarks.is_empty() => (bookmarks, None),
+        Ok(_) => (Vec::new(), Some("没有本地 GTK 书签。")),
+        Err(_) => (Vec::new(), Some("无法读取 GTK 书签。")),
+    };
+    let incoming: HashSet<_> = bookmarks
+        .iter()
+        .map(|bookmark| bookmark.path.as_path())
+        .collect();
+    // A surviving target keeps its very same widget (and keyboard focus).
+    // Never let GTK move the focus from a deleted row to an arbitrary sibling.
+    if rows
+        .iter()
+        .any(|(path, row)| row.button.is_focus() && !incoming.contains(path.as_path()))
+    {
+        pane.grab_focus();
+    }
+    if let Some(child) = list.first_child()
+        && child.is::<gtk::Label>()
+    {
+        list.remove(&child);
+    }
+
+    drop(incoming);
+    let mut counts = HashMap::new();
+    for bookmark in &bookmarks {
+        *counts.entry(bookmark.label.clone()).or_insert(0) += 1;
+    }
+    let mut previous: Option<gtk::Button> = None;
+    let mut next = HashMap::with_capacity(bookmarks.len());
+    for Bookmark { path, label } in bookmarks {
+        let show_location = counts.get(&label).copied().unwrap_or(0) > 1;
+        let row = if let Some(mut row) = rows.remove(&path) {
+            if row.label != label || row.show_location != show_location {
+                update_row(&row.button, &path, &label, show_location);
+                row.label = label;
+                row.show_location = show_location;
+            }
+            list.reorder_child_after(&row.button, previous.as_ref());
+            row
+        } else {
+            let button = gtk::Button::new();
+            button.set_widget_name("jwm-files-gtk-bookmark-row");
+            update_row(&button, &path, &label, show_location);
+            let (open, destination) = (open.clone(), path.clone());
+            button.connect_clicked(move |_| open(destination.clone()));
+            list.insert_child_after(&button, previous.as_ref());
+            BookmarkRow {
+                button,
+                label,
+                show_location,
+            }
+        };
+        previous = Some(row.button.clone());
+        next.insert(path, row);
+    }
+    for (_, row) in rows.drain() {
+        list.remove(&row.button);
+    }
+    *rows = next;
+    if let Some(status) = status {
+        list.append(&gtk::Label::new(Some(status)));
+    }
+}
+
+fn update_row(button: &gtk4::Button, path: &Path, label: &str, show_location: bool) {
+    use gtk4 as gtk;
+    use gtk4::prelude::*;
+
+    let text = gtk::Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    let selected = crate::native_path::path_text(path)
+        .0
+        .escape_debug()
+        .to_string();
+    if show_location {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        row.append(&text);
+        let location = gtk::Label::new(Some(&selected));
+        location.set_widget_name("jwm-files-gtk-bookmark-location");
+        location.add_css_class("dim-label");
+        location.set_xalign(0.0);
+        location.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+        row.append(&location);
+        button.set_child(Some(&row));
+    } else {
+        button.set_child(Some(&text));
+    }
+    button.set_tooltip_text(Some(&selected));
+    set_accessible(button, label, &selected);
 }
 
 fn set_accessible(button: &gtk4::Button, label: &str, location: &str) {

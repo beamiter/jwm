@@ -3598,6 +3598,157 @@ mod wayland_acceptance {
         assert_eq!(fs::read(&bookmarks_file).unwrap(), original);
         window.close();
         println!("GTK4 X11 bookmark migration: two exact marker rows opened and both returned");
+
+        let watch_config = root.join("live-bookmark-config");
+        fs::create_dir(&watch_config).unwrap();
+        let opened = Rc::new(RefCell::new(None));
+        let pane = gtk_bookmarks::install(watch_config.clone(), {
+            let opened = opened.clone();
+            move |path| *opened.borrow_mut() = Some(path)
+        });
+        let live = gtk::Window::builder()
+            .title("JWM Files live bookmark keyboard fixture")
+            .child(&pane)
+            .build();
+        live.present();
+        let empty = || {
+            descendants(pane.upcast_ref()).into_iter().any(|widget| {
+                widget
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|label| label.text().as_str() == "没有本地 GTK 书签。")
+            })
+        };
+        let row_for = |path: &Path| {
+            let expected = path.to_str().unwrap();
+            descendants(pane.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|button| button.tooltip_text().as_deref() == Some(expected))
+        };
+        pane.set_expanded(true);
+        until(empty, "empty GTK bookmark list without a gtk-3.0 directory");
+
+        let left = root.join("JWM 素材/Assets");
+        let right = root.join("Doggy 素材/Assets");
+        let encode = |path: &Path| format!("{}\n", gio::File::for_path(path).uri());
+        let staged = watch_config.join("staged");
+        let directory = watch_config.join("gtk-3.0");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("bookmarks"), encode(&left)).unwrap();
+        fs::rename(&staged, &directory).unwrap();
+        until(
+            || row_for(&left).is_some(),
+            "bookmarks appeared after gtk-3.0 atomic creation",
+        );
+        let moved = directory.join("replacement");
+        let source = directory.join("bookmarks");
+        fs::write(&moved, encode(&right)).unwrap();
+        fs::rename(&moved, &source).unwrap();
+        until(
+            || row_for(&left).is_none() && row_for(&right).is_some(),
+            "bookmarks refreshed after atomic replacement",
+        );
+        row_for(&right).unwrap().emit_clicked();
+        assert_eq!(opened.borrow().as_deref(), Some(right.as_path()));
+        assert_eq!(fs::read(&source).unwrap(), encode(&right).as_bytes());
+
+        pane.set_expanded(false);
+        fs::remove_file(&source).unwrap();
+        pane.set_expanded(true);
+        until(
+            || empty() && row_for(&right).is_none(),
+            "reopening did not reuse stale rows",
+        );
+        println!(
+            "GTK4 X11 live bookmarks: first creation, atomic replacement and reopen kept exact paths read-only"
+        );
+
+        // Use real XTEST Space, scoped to the PID-owned test window, rather
+        // than directly emitting a GtkButton click for the keyboard contract.
+        let display = std::env::var_os("DISPLAY").unwrap();
+        assert_eq!(
+            std::env::var_os("JWM_FILE_BOOKMARK_PRIVATE_DISPLAY"),
+            Some(display)
+        );
+        let xdo = |args: &[&str]| {
+            let result = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "xdotool failed for {:?}: {}",
+                args,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let pid = std::process::id().to_string();
+        let owned = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--all",
+            "--pid",
+            &pid,
+            "--name",
+            "^JWM Files live bookmark keyboard fixture$",
+        ]);
+        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+        xdo(&["windowfocus", "--sync", &owned]);
+        assert_eq!(xdo(&["getwindowfocus"]), owned);
+
+        let sibling = root.join("New sibling/Assets");
+        fs::create_dir_all(&sibling).unwrap();
+        let write_bookmarks = |paths: &[&Path]| {
+            let data: String = paths.iter().map(|path| encode(path)).collect();
+            fs::write(&moved, data).unwrap();
+            fs::rename(&moved, &source).unwrap();
+        };
+        write_bookmarks(&[&left, &right]);
+        until(
+            || row_for(&left).is_some() && row_for(&right).is_some(),
+            "two same-name bookmarks are available for a keyboard selection",
+        );
+        let focused = row_for(&left).unwrap();
+        assert!(focused.grab_focus());
+        assert!(focused.is_focus());
+
+        // Replace and reorder the same-name sibling, but keep the focus path.
+        write_bookmarks(&[&sibling, &left]);
+        until(
+            || row_for(&right).is_none() && row_for(&sibling).is_some(),
+            "atomic same-name sibling replacement appeared",
+        );
+        assert_eq!(row_for(&left).unwrap(), focused);
+        assert!(focused.is_focus());
+        *opened.borrow_mut() = None;
+        xdo(&["key", "--clearmodifiers", "space"]);
+        until(
+            || opened.borrow().as_deref() == Some(left.as_path()),
+            "real Space still opens the exact focused bookmark",
+        );
+
+        // Removing the focused row moves focus to the expander, not another
+        // same-name folder. Space must not navigate to the surviving sibling.
+        *opened.borrow_mut() = None;
+        write_bookmarks(&[&sibling]);
+        until(
+            || row_for(&left).is_none() && pane.is_focus(),
+            "deleted bookmark focus safely returned to the expander",
+        );
+        xdo(&["key", "--clearmodifiers", "space"]);
+        until(
+            || !pane.is_expanded(),
+            "Space acts on the expander after deletion",
+        );
+        assert!(opened.borrow().is_none());
+        assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
+
+        live.close();
+        println!(
+            "GTK4 X11 live bookmarks keyboard: Space preserved exact same-name focus and never opened a sibling after deletion"
+        );
     }
 
     #[test]
