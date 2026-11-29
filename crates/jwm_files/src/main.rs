@@ -1975,6 +1975,31 @@ mod wayland_acceptance {
         }
     }
 
+    fn tab_to(
+        popup: &gtk::Window,
+        target: &gtk::Widget,
+        key: &impl Fn(&str),
+        description: &str,
+    ) {
+        let focused = || {
+            descendants(popup.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.has_focus())
+        };
+        for _ in 0..8 {
+            if target.has_focus() {
+                return;
+            }
+            let before = focused();
+            key("Tab");
+            until(
+                || focused().is_some_and(|widget| before.as_ref() != Some(&widget)),
+                "native Tab changed preview focus",
+            );
+        }
+        assert!(target.has_focus(), "{description}");
+    }
+
     fn text_clipboard(display: &gtk::gdk::Display) -> String {
         let received = Rc::new(RefCell::new(None));
         let out = received.clone();
@@ -2891,14 +2916,12 @@ mod wayland_acceptance {
         assert!(!next_file.is_sensitive());
         assert!(previous_file.is_sensitive());
         assert!(heading().unwrap().grab_focus());
-        for _ in 0..8 {
-            key("Tab");
-            pump_for(40);
-            if previous_file.has_focus() {
-                break;
-            }
-        }
-        assert!(previous_file.has_focus());
+        tab_to(
+            &popup,
+            previous_file.upcast_ref(),
+            &key,
+            "native Tab reached the previous-file button",
+        );
         key("space");
         at(a, "first neighbor\n");
         assert_eq!(selection.selected(), rank(a).unwrap());
@@ -3293,9 +3316,10 @@ mod wayland_acceptance {
         until(|| heading.has_focus(), "the image path owns GTK focus");
         // A Wayland focus click can still be en route to the path label.
         // Follow it with real Tab instead of racing it with a direct focus grab.
-        key("Tab");
-        until(
-            || toggle.has_focus(),
+        tab_to(
+            &popup,
+            toggle.upcast_ref(),
+            key,
             "native Tab reached the image size toggle",
         );
         let viewport_size = (popup.width(), popup.height());
@@ -3416,9 +3440,10 @@ mod wayland_acceptance {
         focus_preview(&popup, &heading);
         assert!(heading.grab_focus());
         until(|| heading.has_focus(), "the preview path owns GTK focus");
-        key("Tab");
-        until(
-            || toggle.has_focus(),
+        tab_to(
+            &popup,
+            toggle.upcast_ref(),
+            key,
             "native Tab reached the Markdown source button",
         );
         let body = || text.text(&text.start_iter(), &text.end_iter(), false);
