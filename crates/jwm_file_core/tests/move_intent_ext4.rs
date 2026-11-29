@@ -68,15 +68,17 @@ fn move_intent_across_ext4_volume_lifecycle() {
         &inventory_move_intents(&held, &source).unwrap()[0],
         MoveIntentSlot::Historical(found) if found == &record
     ));
-    let compare = || {
-        review_move_intent_contents(&held, &source, 0, &record, &Cancellation::default())
-    };
+    let compare =
+        || review_move_intent_contents(&held, &source, 0, &record, &Cancellation::default());
 
     match phase.as_str() {
         "offline" => {
             assert_eq!(identity(&target).device, identity(&root).device);
             assert!(!target_file.exists());
-            assert!(matches!(compare(), Err(ContentVerifyError::SelectionChanged)));
+            assert!(matches!(
+                compare(),
+                Err(ContentVerifyError::SelectionChanged)
+            ));
         }
         "reconnected" => {
             assert_eq!(identity(&target), record.destination_parent);
