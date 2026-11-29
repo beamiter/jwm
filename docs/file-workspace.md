@@ -70,8 +70,8 @@ cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml
 
 The GTK4 shell keeps the selected path as bytes, separates display labels
 from path identity, keys results by request generation, and reports partial
-snapshots. Default-handler migration is gated on P2 rather than performed at
-install time.
+snapshots. Default-handler changes require the explicit opt-in command below;
+installing or launching JWM Files does not enable them.
 
 ## GTK4 browser
 
@@ -101,13 +101,166 @@ install -Dm644 crates/jwm_files/data/org.jwm.Files.desktop \
 
 This adds a menu launcher only. It does not advertise a folder MIME
 association or change an existing or inferred default handler.
-Remove that desktop entry to remove the launcher. The launcher does not start the optional FileManager1 D-Bus service.
+If you have never enabled the folder default, removing that desktop entry
+removes the launcher. After opting in, follow the uninstall procedure below
+before removing the launcher. The launcher does not start the optional
+FileManager1 D-Bus service.
 
-The native X11 pilot additionally uses an association-enabled copy only in a
-disposable XDG profile. A real GIO folder request opens the exact local path in
-JWM Files; removing the fixture override restores the previous handler. The
-pilot checks that the previous and unrelated MIME preferences were unchanged.
-This does not opt a real desktop session in or provide a settings editor.
+### Opt-in default file manager
+
+`crates/jwm_files/scripts/jwm-files-default` provides a separate user command
+for inspecting, enabling and undoing the `inode/directory` association.
+It requires Python 3; enabling and querying the effective handler also
+require GIO's `gio` command. To enable it, `jwm-files` must already be
+executable on the session's PATH and the normal desktop entry above must
+be installed. Neither installation nor ordinary application startup
+changes the current default.
+
+Run from the repository root, **as the desktop user**:
+
+```sh
+python3 crates/jwm_files/scripts/jwm-files-default status
+python3 crates/jwm_files/scripts/jwm-files-default enable
+python3 crates/jwm_files/scripts/jwm-files-default disable
+```
+
+These are separate actions: use `enable` when you want to switch to JWM
+Files and `disable` when you want to undo that choice. `status` is read-only.
+Add `--json` to any action for a structured result. To make the command
+available independently of this checkout, install the script explicitly:
+
+```sh
+install -Dm755 crates/jwm_files/scripts/jwm-files-default \
+  "$HOME/.local/bin/jwm-files-default"
+```
+
+Ensure `$HOME/.local/bin` is on PATH, or use the full installed path in
+the commands below.
+
+The operation affects the current account. When `XDG_CURRENT_DESKTOP` is
+set, the default is written to the user configuration file for its first
+nonempty desktop name, converted to ASCII lowercase. For example, `JWM:GNOME` uses
+`$XDG_CONFIG_HOME/jwm-mimeapps.list`; it does not overwrite the generic
+`[Default Applications]` preference or the GNOME-specific default. With no
+desktop name, the command uses `$XDG_CONFIG_HOME/mimeapps.list`. Unset XDG
+home variables use the standard locations under the user's home directory.
+The first enable checks the effective default in a fresh GIO process. If
+GIO does not select JWM Files, the command rolls the attempted activation
+back and returns an error. Later commands report both the managed state
+and the observed GIO default; these are separate facts:
+
+| State | Meaning |
+| --- | --- |
+| `enabled` | The recorded MIME entries still match and GIO currently selects JWM Files. |
+| `user-modified` | A recorded entry changed, or GIO no longer selects JWM Files. This can also mean the launcher/executable became unavailable or the GIO query failed. |
+| `interrupted` | A transaction is pending; run `recover` before another change. |
+| `disabled` | There is no managed transaction. An independently configured JWM default can still exist. |
+| `error` | The command could not safely inspect or change its configuration; read the error and retain the journal. |
+
+Inspect `effective_default` as well as `state`. A failed GIO query is
+reported as `query_error` in JSON or `GIO query unavailable` in text;
+its effective handler is unknown. `status` can return zero with that
+warning, and a zero exit code alone does not prove the effective default.
+Cleanup can still complete without GIO, although the helper cannot then
+confirm which application the desktop will use.
+
+The helper establishes the folder association in the generic user
+`mimeapps.list`, using `[Added Associations]` and, if necessary, removing
+the conflicting JWM entry from `[Removed Associations]`. Desktop-specific
+files only receive `[Default Applications]`. Existing default candidates
+remain after JWM Files as fallbacks. The packaged desktop entry stays
+MIME-neutral; the helper does not change its `MimeType` field. This follows
+the [MIME Apps file precedence](https://specifications.freedesktop.org/mime-apps/latest/file.html)
+and [association rules](https://specifications.freedesktop.org/mime-apps/latest/associations.html).
+The generic association is account-wide: another desktop with no explicit
+folder default may use it as an inferred handler, even though this command
+writes an explicit default only for the selected desktop.
+
+#### Backup and later changes
+
+Before changing any association, the helper records the original bytes,
+the planned change, and whether each file existed in
+`$XDG_STATE_HOME/jwm-files/default-handler-v1/state.json`. The standard
+state location is `$HOME/.local/state`. Keep this state while the setting
+is enabled. Repeating `enable` does not replace the original backup or
+override later preferences; it can return successfully with
+`user-modified` still reported. To intentionally choose JWM Files again,
+first run `disable`, inspect the result, and then run `enable`. A different
+desktop scope likewise requires releasing the previous scope first.
+
+`disable` restores the original bytes when the managed file is unchanged.
+If another application or the user has edited it, the helper restores only
+the managed `inode/directory` entries that still match its own change. It
+preserves later default choices and unrelated MIME preferences; where a
+list has changed, it removes only the JWM candidate that it introduced.
+An originally absent default is removed again, allowing the current
+inherited preference to take effect. The helper never turns a remembered
+system default into a new user override and never restores an entire
+backup over later edits. An identical later choice cannot be distinguished
+from the setting that JWM wrote.
+
+#### Interrupted changes and uninstall
+
+The helper serializes its own writes, persists the transaction before
+editing MIME files, and publishes each file with an atomic replacement.
+It compares files again before replacement, but unrelated settings
+editors do not share its lock; avoid simultaneous changes in another
+preferences tool. Atomic replacement applies to each file, while the
+journal handles an interruption between files.
+After an interruption, inspect and recover with:
+
+```sh
+jwm-files-default status
+jwm-files-default recover
+```
+
+Recovery uses the saved transaction rather than guessing the original
+default. It rolls back an interrupted enable or finishes an interrupted
+release. The helper remains usable after the JWM Files executable has
+been removed. Do not delete its state to resolve an interruption.
+Recovery retains the recorded desktop scope even if the current desktop
+name has changed. If the XDG configuration or data home has changed, restore
+the original environment before recovery; the command refuses to apply a
+saved transaction to different profile roots.
+
+Before uninstalling a per-user launcher or executable, run:
+
+```sh
+jwm-files-default uninstall && \
+  rm -- "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop"
+```
+
+The conditional removal above is for the explicitly installed per-user
+launcher. Remove a separately installed executable only after the helper
+succeeds. The helper releases the managed default and removes its own
+`inode/directory` references from `mimeapps.list` and `*-mimeapps.list`
+under the current user's XDG configuration home and data `applications`
+directory, including orphan references when no state remains. It does not
+delete application binaries, other MIME associations, or system
+configuration. On a conflict, corrupt journal or I/O failure it returns
+nonzero; retain the helper, launcher and state until recovery succeeds.
+Uninstall recovery also scans for references in files added while it was
+interrupted. A final scan detects references reintroduced during cleanup
+and retains the journal for another recovery instead of allowing removal
+to proceed with known stale references.
+If a packaging system installs JWM Files,
+its per-user removal flow should invoke the same command before deleting
+the launcher. This change does not install a package-removal hook or a
+background process that observes deleted executables. A root package
+script must not infer or modify every user's home directory. Manually
+deleting the executable bypasses the cleanup command; rerun the standalone
+helper to complete association cleanup. If its journal has also been
+deleted, `uninstall` can remove stale references but cannot reconstruct
+the missing original preferences.
+
+The existing native X11 pilot now invokes the production helper in a
+disposable XDG profile. A real GIO folder request opens the exact path,
+including spaces, percent signs and Chinese characters, in the native
+GTK4 window. Disabling restores dispatch to the previous handler and
+checks the original generic/system MIME bytes and the unrelated text
+association. The companion Python regression suite exercises ownership,
+priority, later edits, uninstall and interrupted transactions using private
+profiles. Neither test changes the current desktop configuration.
 
 ### Opt-in FileManager1 folder requests
 
@@ -124,8 +277,8 @@ and reveals it in its parent without activating the item. It returns
 success only after the exact selected row is visible in the list; a
 missing item returns an error. A request is rejected in full if any URI
 is invalid or remote. The startup ID is not used for focus negotiation
-yet. Remote GVFS locations, automatic activation and default-handler
-migration remain outside this slice.
+yet. Remote GVFS locations and automatic activation remain outside this
+service slice; MIME default selection is handled separately above.
 
 The native Linux integration test starts the packaged XDG Desktop Portal
 on a private X11 session bus and sends a real `OpenDirectory` descriptor

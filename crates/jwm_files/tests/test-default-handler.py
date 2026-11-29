@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Exercise default-handler ownership with private XDG profiles and real GIO.
+
+The application in these tests is an argument-recording executable. The existing
+x11-smoke.sh pilot remains responsible for proving the real GTK window opens.
+No test reads or changes the caller's desktop preferences or session bus.
+"""
+
+import configparser
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "scripts" / "jwm-files-default"
+DESKTOP = ROOT / "data" / "org.jwm.Files.desktop"
+JWM = "org.jwm.Files.desktop"
+PREVIOUS = "org.jwm.TestPreviousFolder.desktop"
+LATER = "org.jwm.TestLaterFolder.desktop"
+MIME = "inode/directory"
+
+
+def read_keys(path):
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    parser.optionxform = str
+    if path.exists():
+        parser.read_string(path.read_text(encoding="utf-8"))
+    return parser
+
+
+def values(path, section, key=MIME):
+    parser = read_keys(path)
+    value = parser.get(section, key, fallback="")
+    return [item for item in value.split(";") if item]
+
+
+def put_value(path, section, value, key=MIME):
+    """Model an external settings application which rewrites the keyfile."""
+    parser = read_keys(path)
+    if not parser.has_section(section):
+        parser.add_section(section)
+    if value is None:
+        parser.remove_option(section, key)
+    else:
+        parser.set(section, key, value)
+    with path.open("w", encoding="utf-8") as output:
+        parser.write(output)
+
+
+@unittest.skipUnless(shutil.which("gio"), "real gio is required for default-handler tests")
+class DefaultHandlerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="jwm-default-handler-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.config = self.root / "config"
+        self.data = self.root / "data"
+        self.state = self.root / "state"
+        self.system_config = self.root / "system-config"
+        self.system_data = self.root / "system-data"
+        self.apps = self.data / "applications"
+        self.bin = self.root / "bin"
+        self.target = self.root / "- supplied folder % 资料 #"
+        for path in [self.home, self.config, self.apps, self.system_config,
+                     self.system_data, self.bin, self.target, self.root / "runtime"]:
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.env = os.environ.copy()
+        self.env.update({
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.config),
+            "XDG_CONFIG_DIRS": str(self.system_config),
+            "XDG_DATA_HOME": str(self.data),
+            "XDG_DATA_DIRS": str(self.system_data),
+            "XDG_CACHE_HOME": str(self.root / "cache"),
+            "XDG_STATE_HOME": str(self.state),
+            "XDG_RUNTIME_DIR": str(self.root / "runtime"),
+            "XDG_CURRENT_DESKTOP": "JWM",
+            "GIO_USE_VFS": "local",
+            "GTK_USE_PORTAL": "0",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(self.root / "no-session-bus"),
+            "PATH": str(self.bin) + os.pathsep + "/usr/bin:/bin",
+            "LC_ALL": "C",
+        })
+        self.env.pop("DISPLAY", None)
+        self.env.pop("WAYLAND_DISPLAY", None)
+        self.env.pop("DESKTOP_STARTUP_ID", None)
+        self.generic = self.config / "mimeapps.list"
+        self.override = self.config / "jwm-mimeapps.list"
+        self.inherited = self.system_config / "mimeapps.list"
+        self.generic.write_text(
+            "# unrelated user preference\n[Default Applications]\n"
+            f"text/plain={PREVIOUS};\n", encoding="utf-8")
+        self.inherited.write_text(
+            "[Default Applications]\n" + f"{MIME}={PREVIOUS};\n", encoding="utf-8")
+        self.recorder = self.root / "record.py"
+        self.recorder.write_text(
+            "import os, pathlib, sys\n"
+            "receipt = pathlib.Path(__file__).with_name(sys.argv[1] + '.receipt')\n"
+            "staged = receipt.with_suffix('.stage')\n"
+            "args = sys.argv[2:]\n"
+            "if args and args[0] == '--': args = args[1:]\n"
+            "assert len(args) == 1, args\n"
+            "staged.write_bytes(os.fsencode(args[0]))\n"
+            "staged.replace(receipt)\n", encoding="utf-8")
+        self.stub = self.bin / "jwm-files"
+        self.stub.write_text(
+            f"#!{sys.executable}\nimport os, sys\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, {str(self.recorder)!r}, "
+            "'jwm'] + sys.argv[1:])\n", encoding="utf-8")
+        self.stub.chmod(0o755)
+        shutil.copyfile(DESKTOP, self.apps / JWM)
+        for app_id, name in [(PREVIOUS, "previous"), (LATER, "later")]:
+            (self.apps / app_id).write_text(
+                "[Desktop Entry]\nType=Application\nName=Private test folder handler\n"
+                f"Exec={sys.executable} {self.recorder} {name} %f\n"
+                "MimeType=inode/directory;text/plain;\nNoDisplay=true\n", encoding="utf-8")
+        if shutil.which("update-desktop-database"):
+            self.command(["update-desktop-database", str(self.apps)])
+
+    def command(self, args, env=None, check=True):
+        process = subprocess.run(args, env=env or self.env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 timeout=15, cwd=self.root)
+        if check:
+            self.assertEqual(process.returncode, 0,
+                             f"{args}:\n{process.stdout}\n{process.stderr}")
+        return process
+
+    def control(self, action, env=None, check=True):
+        process = self.command([sys.executable, str(HELPER), action, "--json"], env, check)
+        if check:
+            try:
+                json.loads(process.stdout)
+            except ValueError:
+                self.fail(f"{action} did not return JSON: {process.stdout!r}")
+        return process
+
+    def interrupted_control(self, action, stage):
+        # The production helper has no crash-control environment variable. Load
+        # it only in this disposable subprocess and replace its no-op test seam.
+        loader = (
+            "import importlib.machinery, importlib.util, os, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('jwm_default_test', sys.argv[1])\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[loader.name] = module\n"
+            "loader.exec_module(module)\n"
+            "def interrupt(stage):\n"
+            "    if stage == sys.argv[3]: os._exit(73)\n"
+            "module.checkpoint = interrupt\n"
+            "sys.exit(module.main([sys.argv[2], '--json']))\n"
+        )
+        result = self.command([sys.executable, "-c", loader, str(HELPER), action, stage], check=False)
+        self.assertEqual(result.returncode, 73, f"checkpoint {stage}: {result.stdout}\n{result.stderr}")
+        return result
+
+    def assert_default(self, desktop_id, mime=MIME, env=None):
+        result = self.command(["gio", "mime", mime], env)
+        first = result.stdout.splitlines()[0] if result.stdout else ""
+        self.assertTrue(first.endswith(desktop_id), result.stdout + result.stderr)
+
+    def assert_open(self, name):
+        receipt = self.root / (name + ".receipt")
+        receipt.unlink(missing_ok=True)
+        self.command(["gio", "open", str(self.target)])
+        deadline = time.monotonic() + 5
+        while not receipt.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(receipt.exists(), f"{name} never received the GIO request")
+        self.assertEqual(receipt.read_bytes(), os.fsencode(self.target))
+
+    def profile_snapshot(self):
+        result = {}
+        for path in sorted(self.root.rglob("*")):
+            relative = str(path.relative_to(self.root))
+            if path.is_symlink():
+                result[relative] = ("link", os.readlink(path))
+            elif path.is_file():
+                result[relative] = (stat.S_IMODE(path.stat().st_mode), path.read_bytes())
+            elif path.is_dir():
+                result[relative] = ("directory", stat.S_IMODE(path.stat().st_mode))
+        return result
+
+    def test_status_is_read_only_before_enable(self):
+        before = self.profile_snapshot()
+        self.control("status")
+        self.assertEqual(self.profile_snapshot(), before)
+        self.assertFalse(self.state.exists())
+
+    def test_real_gio_dispatch_exact_path_and_restore_inherited_default(self):
+        generic, inherited = self.generic.read_bytes(), self.inherited.read_bytes()
+        desktop = (self.apps / JWM).read_bytes()
+        self.assert_default(PREVIOUS)
+        self.assert_open("previous")
+        self.control("enable")
+        self.assert_default(JWM)
+        self.assert_open("jwm")
+        self.assert_default(PREVIOUS, "text/plain")
+        self.assertEqual((self.apps / JWM).read_bytes(), desktop)
+        self.control("disable")
+        self.assert_default(PREVIOUS)
+        self.assert_open("previous")
+        self.assertEqual(self.generic.read_bytes(), generic)
+        self.assertEqual(self.inherited.read_bytes(), inherited)
+        self.assertFalse(self.override.exists())
+
+    def test_exact_bytes_modes_and_fallback_list_are_restored(self):
+        original_override = (b"# keep this comment\r\n[Default Applications]\r\n"
+                             + f"{MIME} = {PREVIOUS};{LATER};\r\n".encode()
+                             + b"application/pdf=example-pdf.desktop;\r\n")
+        original_generic = (f"# original\n[Added Associations]\n{MIME}={LATER};\n"
+                            f"[Removed Associations]\n{MIME}={JWM};\n"
+                            f"[Default Applications]\ntext/plain={PREVIOUS};\n").encode()
+        self.override.write_bytes(original_override)
+        self.generic.write_bytes(original_generic)
+        self.override.chmod(0o640)
+        self.generic.chmod(0o600)
+        self.control("enable")
+        self.assertEqual(values(self.override, "Default Applications"), [JWM, PREVIOUS, LATER])
+        self.assertNotIn(JWM, values(self.generic, "Removed Associations"))
+        self.assertIn(JWM, values(self.generic, "Added Associations"))
+        self.assert_default(JWM)
+        self.control("disable")
+        self.assertEqual(self.override.read_bytes(), original_override)
+        self.assertEqual(self.generic.read_bytes(), original_generic)
+        self.assertEqual(stat.S_IMODE(self.override.stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(self.generic.stat().st_mode), 0o600)
+
+    def test_files_absent_before_enable_are_absent_after_disable(self):
+        self.generic.unlink()
+        self.control("enable")
+        self.assert_default(JWM)
+        self.control("disable")
+        self.assertFalse(self.generic.exists())
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_repeated_enable_keeps_the_first_backup(self):
+        before = self.generic.read_bytes()
+        self.control("enable")
+        self.control("enable")
+        self.control("disable")
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_repeated_enable_does_not_take_back_a_later_user_choice(self):
+        self.control("enable")
+        put_value(self.override, "Default Applications", LATER + ";")
+        before = self.generic.read_bytes(), self.override.read_bytes()
+        state_file = self.state / "jwm-files" / "default-handler-v1" / "state.json"
+        saved_state = state_file.read_bytes()
+        self.control("enable")
+        self.assertEqual((self.generic.read_bytes(), self.override.read_bytes()), before)
+        self.assertEqual(state_file.read_bytes(), saved_state)
+        self.assert_default(LATER)
+        self.control("disable")
+        self.assert_default(LATER)
+
+    def test_later_user_choice_and_unrelated_keys_survive_disable(self):
+        self.control("enable")
+        put_value(self.override, "Default Applications", LATER + ";")
+        put_value(self.generic, "Default Applications", "notes.desktop;", "text/markdown")
+        self.control("disable")
+        self.assertEqual(values(self.override, "Default Applications"), [LATER])
+        self.assertEqual(values(self.generic, "Default Applications", "text/markdown"), ["notes.desktop"])
+        self.assert_default(LATER)
+        self.assertNotIn(JWM, values(self.generic, "Added Associations"))
+
+    def test_later_fallback_edit_preserves_new_order_without_managed_id(self):
+        self.override.write_text(f"[Default Applications]\n{MIME}={PREVIOUS};\n", encoding="utf-8")
+        self.control("enable")
+        put_value(self.override, "Default Applications", f"{JWM};{LATER};{PREVIOUS};")
+        self.control("disable")
+        self.assertEqual(values(self.override, "Default Applications"), [LATER, PREVIOUS])
+        self.assert_default(LATER)
+
+    def test_reformatted_managed_key_can_restore_without_overwriting_other_mime(self):
+        self.override.write_text(f"[Default Applications]\n{MIME}={PREVIOUS};\n", encoding="utf-8")
+        self.control("enable")
+        # The existing media installer also serializes this file with ConfigParser.
+        put_value(self.override, "Default Applications", "new-player.desktop;", "audio/mpeg")
+        self.control("disable")
+        self.assertEqual(values(self.override, "Default Applications"), [PREVIOUS])
+        self.assertEqual(values(self.override, "Default Applications", "audio/mpeg"), ["new-player.desktop"])
+
+    def test_later_added_associations_keep_user_additions(self):
+        self.control("enable")
+        put_value(self.generic, "Added Associations", f"{LATER};{JWM};{PREVIOUS};")
+        self.control("disable")
+        self.assertEqual(values(self.generic, "Added Associations"), [LATER, PREVIOUS])
+
+    def test_preexisting_jwm_association_is_not_claimed_by_enable(self):
+        put_value(self.generic, "Added Associations", f"{LATER};{JWM};")
+        before = self.generic.read_bytes()
+        self.control("enable")
+        self.control("disable")
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertIn(JWM, values(self.generic, "Added Associations"))
+
+    def test_removed_associations_later_edit_is_preserved(self):
+        put_value(self.generic, "Removed Associations", JWM + ";")
+        self.control("enable")
+        put_value(self.generic, "Removed Associations", "user-blocked.desktop;")
+        self.control("disable")
+        self.assertEqual(values(self.generic, "Removed Associations"), ["user-blocked.desktop"])
+
+    def test_first_desktop_has_priority_without_changing_other_defaults(self):
+        env = dict(self.env, XDG_CURRENT_DESKTOP="GNOME:JWM")
+        gnome = self.config / "gnome-mimeapps.list"
+        gnome.write_text(f"[Default Applications]\n{MIME}={LATER};\n", encoding="utf-8")
+        self.override.write_text(f"[Default Applications]\n{MIME}={PREVIOUS};\n", encoding="utf-8")
+        put_value(self.generic, "Default Applications", PREVIOUS + ";")
+        before = {path: path.read_bytes() for path in [gnome, self.override, self.generic]}
+        self.assert_default(LATER, env=env)
+        self.control("enable", env)
+        self.assert_default(JWM, env=env)
+        self.assertEqual(values(gnome, "Default Applications"), [JWM, LATER])
+        self.assertEqual(self.override.read_bytes(), before[self.override])
+        self.assertEqual(values(self.generic, "Default Applications"), [PREVIOUS])
+        self.control("disable", env)
+        for path, original in before.items():
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_no_current_desktop_uses_generic_default(self):
+        env = dict(self.env, XDG_CURRENT_DESKTOP="")
+        before = self.generic.read_bytes()
+        self.control("enable", env)
+        self.assert_default(JWM, env=env)
+        self.assertIn(JWM, values(self.generic, "Default Applications"))
+        self.assertFalse(self.override.exists())
+        self.control("disable", env)
+        self.assertEqual(self.generic.read_bytes(), before)
+
+    def test_disable_uses_recorded_scope_after_desktop_changes(self):
+        self.control("enable")
+        new_scope = self.config / "gnome-mimeapps.list"
+        new_scope.write_text(f"[Default Applications]\n{MIME}={LATER};\n", encoding="utf-8")
+        before = new_scope.read_bytes()
+        self.control("disable", dict(self.env, XDG_CURRENT_DESKTOP="GNOME"))
+        self.assertFalse(self.override.exists())
+        self.assertEqual(new_scope.read_bytes(), before)
+        self.assert_default(PREVIOUS)
+
+    def test_disable_still_restores_after_application_was_removed(self):
+        before = self.generic.read_bytes()
+        self.control("enable")
+        (self.apps / JWM).unlink()
+        self.stub.unlink()
+        self.control("disable")
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_changed_inherited_default_is_revealed_when_no_original_user_key(self):
+        self.control("enable")
+        self.inherited.write_text(f"[Default Applications]\n{MIME}={LATER};\n", encoding="utf-8")
+        self.control("disable")
+        self.assert_default(LATER)
+        self.assertFalse(self.override.exists())
+
+    def test_user_deletion_of_managed_override_is_not_undone(self):
+        self.override.write_text(f"[Default Applications]\n{MIME}={LATER};\n", encoding="utf-8")
+        self.control("enable")
+        self.override.unlink()
+        self.control("disable")
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_new_enable_cycle_backs_up_the_current_preference(self):
+        self.control("enable")
+        self.control("disable")
+        self.override.write_text(f"[Default Applications]\n{MIME}={LATER};\n", encoding="utf-8")
+        original = self.override.read_bytes()
+        self.control("enable")
+        self.control("disable")
+        self.assertEqual(self.override.read_bytes(), original)
+        self.assert_default(LATER)
+
+    def test_missing_application_refuses_enable_before_mime_writes(self):
+        (self.apps / JWM).unlink()
+        before = self.generic.read_bytes()
+        result = self.control("enable", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse(self.override.exists())
+
+    def test_failed_gio_selection_rolls_back_the_entire_activation(self):
+        launcher = self.apps / JWM
+        launcher.write_text(
+            launcher.read_text(encoding="utf-8").replace(
+                "TryExec=jwm-files", "TryExec=/jwm-test-uninstalled-executable"), encoding="utf-8")
+        before = self.generic.read_bytes()
+        result = self.control("enable", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_symlinked_mime_file_is_rejected_without_changing_target(self):
+        external = self.root / "external-preference"
+        self.generic.rename(external)
+        self.generic.symlink_to(external)
+        original = external.read_bytes()
+        result = self.control("enable", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.generic.is_symlink())
+        self.assertEqual(external.read_bytes(), original)
+        self.assertFalse(self.override.exists())
+
+    def test_path_traversal_desktop_identifier_is_rejected(self):
+        before = self.generic.read_bytes()
+        result = self.control("enable", dict(self.env, XDG_CURRENT_DESKTOP="../escaped"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse((self.root / "escaped-mimeapps.list").exists())
+
+    def test_relative_xdg_config_home_is_rejected(self):
+        before = self.generic.read_bytes()
+        result = self.control("enable", dict(self.env, XDG_CONFIG_HOME="relative-config"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse((self.root / "relative-config").exists())
+
+    def test_ambiguous_duplicate_key_is_rejected_before_writes(self):
+        self.override.write_text(
+            f"[Default Applications]\n{MIME}={PREVIOUS};\n{MIME}={LATER};\n", encoding="utf-8")
+        before = self.generic.read_bytes(), self.override.read_bytes()
+        result = self.control("enable", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.generic.read_bytes(), self.override.read_bytes()), before)
+
+    def test_interrupted_enable_recovers_both_possible_partial_writes(self):
+        original = self.generic.read_bytes()
+        for stage in ["journal:enable", "file:enable:0", "file:enable:1"]:
+            with self.subTest(stage=stage):
+                self.interrupted_control("enable", stage)
+                self.control("recover")
+                self.control("recover")
+                self.assertEqual(self.generic.read_bytes(), original)
+                self.assertFalse(self.override.exists())
+                self.assert_default(PREVIOUS)
+
+    def test_interruption_after_enable_commit_keeps_committed_setting(self):
+        self.interrupted_control("enable", "commit:enable")
+        self.control("recover")
+        self.assert_default(JWM)
+        self.control("disable")
+        self.assert_default(PREVIOUS)
+
+    def test_interrupted_disable_finishes_restoration(self):
+        original = self.generic.read_bytes()
+        for stage in ["journal:disable", "file:disable:0", "commit:disable"]:
+            with self.subTest(stage=stage):
+                self.control("enable")
+                self.interrupted_control("disable", stage)
+                self.control("recover")
+                self.assertEqual(self.generic.read_bytes(), original)
+                self.assertFalse(self.override.exists())
+                self.assert_default(PREVIOUS)
+
+    def test_recovering_disable_preserves_an_edit_made_after_interruption(self):
+        self.control("enable")
+        self.interrupted_control("disable", "journal:disable")
+        put_value(self.override, "Default Applications", LATER + ";")
+        self.control("recover")
+        self.assertEqual(values(self.override, "Default Applications"), [LATER])
+        self.assertNotIn(JWM, values(self.generic, "Added Associations"))
+        self.assert_default(LATER)
+
+    def test_recovery_after_partial_enable_keeps_a_new_user_edit(self):
+        self.interrupted_control("enable", "file:enable:0")
+        put_value(self.generic, "Default Applications", LATER + ";", "text/plain")
+        self.control("recover")
+        self.assertNotIn(JWM, values(self.generic, "Added Associations"))
+        self.assertEqual(values(self.generic, "Default Applications", "text/plain"), [LATER])
+        self.assertFalse(self.override.exists())
+
+    def test_corrupt_journal_refuses_destructive_guessing(self):
+        self.control("enable")
+        state_file = self.state / "jwm-files" / "default-handler-v1" / "state.json"
+        self.assertTrue(state_file.is_file())
+        state_file.write_text('{"version": invalid', encoding="utf-8")
+        before = self.generic.read_bytes(), self.override.read_bytes()
+        result = self.control("disable", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.generic.read_bytes(), self.override.read_bytes()), before)
+
+    def test_inconsistent_journal_structure_is_retained_without_mime_writes(self):
+        self.control("enable")
+        state_file = self.state / "jwm-files" / "default-handler-v1" / "state.json"
+        original_state = state_file.read_bytes()
+        original_mime = self.generic.read_bytes(), self.override.read_bytes()
+        for variant in ["empty-baseline", "enabled-with-pending", "enable-pending-mismatch"]:
+            with self.subTest(variant=variant):
+                journal = json.loads(original_state)
+                if variant == "empty-baseline":
+                    journal["baseline"] = []
+                elif variant == "enabled-with-pending":
+                    journal["pending"] = journal["baseline"]
+                else:
+                    journal["phase"] = "enable"
+                    journal["pending"] = journal["baseline"][:-1]
+                corrupt = json.dumps(journal).encode()
+                state_file.write_bytes(corrupt)
+                try:
+                    result = self.control("recover" if journal["phase"] == "enable" else "disable", check=False)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(state_file.read_bytes(), corrupt)
+                    self.assertEqual((self.generic.read_bytes(), self.override.read_bytes()), original_mime)
+                finally:
+                    # Keep each malformed-state variant independent even when
+                    # testing an implementation which incorrectly accepts it.
+                    state_file.write_bytes(original_state)
+                    self.generic.write_bytes(original_mime[0])
+                    self.override.write_bytes(original_mime[1])
+
+    def test_uninstall_restores_then_cleans_only_owned_directory_references(self):
+        put_value(self.generic, "Added Associations", f"{JWM};{PREVIOUS};")
+        self.override.write_text(
+            f"[Default Applications]\n{MIME}={JWM};{PREVIOUS};\n", encoding="utf-8")
+        self.control("enable")
+        inactive = self.config / "gnome-mimeapps.list"
+        inactive.write_text(
+            "# other desktop\n[Default Applications]\n"
+            f"{MIME}={LATER};{JWM};\ntext/plain={JWM};\n", encoding="utf-8")
+        legacy = self.apps / "mimeapps.list"
+        legacy.write_text(
+            f"[Default Applications]\n{MIME}={JWM};{PREVIOUS};\n"
+            f"[Removed Associations]\n{MIME}={JWM};other.desktop;\n", encoding="utf-8")
+        inherited = self.inherited.read_bytes()
+        desktop = (self.apps / JWM).read_bytes()
+        self.control("uninstall")
+        for path in [self.generic, self.override, inactive, legacy]:
+            for section in ["Default Applications", "Added Associations", "Removed Associations"]:
+                self.assertNotIn(JWM, values(path, section), (path, section))
+        self.assertEqual(values(self.override, "Default Applications"), [PREVIOUS])
+        self.assertEqual(values(inactive, "Default Applications"), [LATER])
+        self.assertEqual(values(inactive, "Default Applications", "text/plain"), [JWM])
+        self.assertEqual(values(legacy, "Removed Associations"), ["other.desktop"])
+        self.assertEqual(self.inherited.read_bytes(), inherited)
+        self.assertEqual((self.apps / JWM).read_bytes(), desktop)
+        self.assertTrue(self.stub.is_file())
+        self.assert_default(PREVIOUS)
+
+    def test_uninstall_without_state_removes_leftover_references(self):
+        self.override.write_text(
+            f"[Default Applications]\n{MIME}={JWM};{LATER};\n", encoding="utf-8")
+        put_value(self.generic, "Added Associations", f"{JWM};{PREVIOUS};")
+        self.control("uninstall")
+        self.assertEqual(values(self.override, "Default Applications"), [LATER])
+        self.assertEqual(values(self.generic, "Added Associations"), [PREVIOUS])
+        self.assert_default(LATER)
+
+    def test_uninstall_journal_recovers_even_without_an_installed_app(self):
+        self.control("enable")
+        self.interrupted_control("uninstall", "journal:uninstall")
+        (self.apps / JWM).unlink()
+        self.stub.unlink()
+        self.control("recover")
+        self.assertNotIn(JWM, values(self.generic, "Added Associations"))
+        self.assertFalse(self.override.exists())
+        self.assert_default(PREVIOUS)
+
+    def test_uninstall_recovery_discovers_new_user_configuration_files(self):
+        self.control("enable")
+        self.interrupted_control("uninstall", "journal:uninstall")
+        later_files = [self.apps / "gnome-mimeapps.list", self.config / "new-desktop-mimeapps.list"]
+        for path in later_files:
+            path.write_text(
+                "# created after the interrupted uninstall\n[Default Applications]\n"
+                f"{MIME}={LATER};{JWM};\ntext/plain={PREVIOUS};\n", encoding="utf-8")
+        self.control("recover")
+        for path in later_files:
+            self.assertEqual(values(path, "Default Applications"), [LATER])
+            self.assertEqual(values(path, "Default Applications", "text/plain"), [PREVIOUS])
+            self.assertTrue(path.read_text(encoding="utf-8").startswith("# created after"))
+        self.assertNotIn(JWM, values(self.generic, "Added Associations"))
+        self.assert_default(PREVIOUS)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
