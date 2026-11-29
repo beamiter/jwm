@@ -141,6 +141,15 @@ The optional FileManager1 `ShowItemProperties` call also opens this
 panel for one distinct native item. Up to four properties panels can be
 open per process.
 
+### GTK folder bookmarks
+
+Expand **GTK 书签** to read local folder bookmarks from the shared
+`gtk-3.0/bookmarks` file under the active XDG configuration directory.
+Select a bookmark to open its exact native path. It does not edit or create
+bookmark files, fall back to legacy files, mount anything, or show remote
+URI schemes. The panel shows up to 64 distinct local paths in source order.
+An unreadable or oversized list is reported without navigating anywhere.
+
 ### Already-mounted locations
 
 Expand **已挂载设备** to see mounted locations that GIO exposes as native
