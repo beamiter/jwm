@@ -5591,6 +5591,11 @@ mod wayland_acceptance {
         fs::write(&raw_hit, b"raw").unwrap();
         fs::write(search_root.join("sub/.合同隐藏.txt"), b"hidden").unwrap();
         fs::write(outside_index.join("合同外部.txt"), b"outside").unwrap();
+        for i in 0..51 {
+            let duplicate_dir = search_root.join("sub").join(format!("proj-{i:03}"));
+            fs::create_dir(&duplicate_dir).unwrap();
+            fs::write(duplicate_dir.join("巡检报告.txt"), b"duplicate").unwrap();
+        }
         std::os::unix::fs::symlink(&outside_index, search_root.join("z-external-link")).unwrap();
         navigate(&search_root);
         at(&search_root, "▸ sub");
@@ -5673,6 +5678,54 @@ mod wayland_acceptance {
         assert!(raw_uri.starts_with("file://"));
         assert_eq!(gio::File::for_uri(&raw_uri).path().as_ref(), Some(&raw_hit));
         println!("GTK4 Wayland scoped search copy: Unicode and exact raw URI, stale rows rejected");
+        let next_page = field("jwm-files-index-next-page")
+            .downcast::<gtk::Button>()
+            .unwrap();
+        for literal in ["报告", "巡检报告"] {
+            query.set_text(literal);
+            assert!(!next_page.is_sensitive());
+            query.emit_activate();
+            until(
+                || next_page.is_sensitive(),
+                "duplicate filenames offer next page",
+            );
+            assert_eq!(displayed().as_deref(), Some("sub/proj-000/巡检报告.txt"));
+            assert!(index_results.row_at_index(49).is_some());
+            assert!(index_results.row_at_index(50).is_none());
+            index_results.select_row(index_results.row_at_index(0).as_ref());
+            next_page.emit_clicked();
+            assert!(!index_copy.is_sensitive());
+            assert!(!next_page.is_sensitive());
+            until(
+                || displayed().as_deref() == Some("sub/proj-050/巡检报告.txt"),
+                "exact 51st duplicate filename reached",
+            );
+            assert!(index_results.row_at_index(1).is_none());
+            assert_eq!(
+                copy_first(),
+                search_root
+                    .join("sub/proj-050/巡检报告.txt")
+                    .to_str()
+                    .unwrap()
+            );
+            query.emit_activate();
+            until(
+                || next_page.is_sensitive(),
+                "same query returned to first page",
+            );
+            next_page.emit_clicked();
+            query.set_text("合同外部");
+            query.emit_activate();
+            until(
+                || index_status.text() == "没有匹配的文件名。",
+                "old page did not repaint a new query",
+            );
+            assert!(displayed().is_none());
+            assert!(!next_page.is_sensitive());
+        }
+        println!(
+            "GTK4 Wayland scoped search pages: exact 51st duplicate reached without stale rows"
+        );
         panel.close();
         until(|| !panel.is_mapped(), "scoped search panel close");
         at(&search_root, "▸ sub");

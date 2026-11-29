@@ -408,7 +408,10 @@ or a global transaction guarantee.
 currently loaded local directory and builds a temporary filename index in
 memory. It does not read file contents, include hidden names, follow links or
 cross mount boundaries. Enter searches literal text, including Chinese, and
-shows up to 50 read-only relative paths. Select a result and use
+shows up to 50 read-only relative paths per page. **下一页** continues in the
+same completed search, and pressing Enter or **查找** starts again at the
+first page. Changing the query clears previous results and page state.
+Select a result and use
 **复制完整路径** to copy it as text, or as a lossless local file URI if its
 native filename cannot be represented as safe single-line UTF-8. Editing or
 resubmitting the query clears the preceding selection. For a regular file,
