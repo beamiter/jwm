@@ -78,7 +78,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec python3-pil
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec python3-pil desktop-file-utils
       - name: Build and drive the native browser
         working-directory: crates/jwm_files
         run: |
