@@ -498,7 +498,10 @@ mod tests {
                 writer.0.try_wait().unwrap().is_none(),
                 "writer exited before the post-publication barrier"
             );
-            assert!(Instant::now() < deadline, "writer never reached the barrier");
+            assert!(
+                Instant::now() < deadline,
+                "writer never reached the barrier"
+            );
             thread::sleep(Duration::from_millis(10));
         }
         let slot = fixture.from.join(ROOT).join("00").join(INTENT);
