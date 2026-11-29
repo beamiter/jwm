@@ -444,7 +444,9 @@ mod tests {
         assert_eq!(a.identity.inode, meta.ino());
         assert_eq!(
             a.parent_identity,
-            DirectoryHandle::open(&f.0.join("alpha")).unwrap().identity()
+            DirectoryHandle::open(&f.0.join("alpha"))
+                .unwrap()
+                .identity()
         );
         assert_ne!(a.identity, b.identity);
         assert_ne!(a.parent_identity, b.parent_identity);

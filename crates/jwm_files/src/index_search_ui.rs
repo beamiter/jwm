@@ -286,7 +286,8 @@ fn show(
             };
             let epoch = generation.get();
             let still_selected = {
-                let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
+                let (scope, closed, generation) =
+                    (scope.clone(), closed.clone(), generation.clone());
                 let (list, row) = (list.downgrade(), row.downgrade());
                 move || {
                     !closed.get()

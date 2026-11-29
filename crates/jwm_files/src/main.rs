@@ -1499,7 +1499,10 @@ fn open_window_with_tabs(
                             },
                         );
                         let superseded = request.borrow().as_ref().is_some_and(|request| {
-                            request.indexed.as_ref().is_some_and(|indexed| !(indexed.current)())
+                            request
+                                .indexed
+                                .as_ref()
+                                .is_some_and(|indexed| !(indexed.current)())
                         });
                         if superseded {
                             if let Some((_, selection)) = valid {
@@ -5678,7 +5681,9 @@ mod wayland_acceptance {
             let panel = app
                 .windows()
                 .into_iter()
-                .find(|window| window.is_visible() && window.title().as_deref() == Some(panel_title))
+                .find(|window| {
+                    window.is_visible() && window.title().as_deref() == Some(panel_title)
+                })
                 .unwrap();
             let field = |name: &str| {
                 descendants(panel.upcast_ref())
@@ -5705,7 +5710,8 @@ mod wayland_acceptance {
                 "two exact search reveal rows",
             );
             assert!(results.row_at_index(2).is_none());
-            for (index, expected) in ["alpha/交接.txt", "beta/交接.txt"].into_iter().enumerate() {
+            for (index, expected) in ["alpha/交接.txt", "beta/交接.txt"].into_iter().enumerate()
+            {
                 let row = results.row_at_index(index as i32).unwrap();
                 let actual = row.child().and_downcast::<gtk::Label>().unwrap();
                 assert_eq!(actual.text().as_str(), expected);
@@ -5739,16 +5745,25 @@ mod wayland_acceptance {
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
             .filter_map(|list| list.model().and_downcast::<gtk::SingleSelection>())
-            .find_map(|selection| selection.selected_item().and_downcast::<glib::BoxedAnyObject>())
+            .find_map(|selection| {
+                selection
+                    .selected_item()
+                    .and_downcast::<glib::BoxedAnyObject>()
+            })
             .unwrap();
         assert_eq!(
-            selected.borrow::<row_model::RowPresentation>().name.as_str(),
+            selected
+                .borrow::<row_model::RowPresentation>()
+                .name
+                .as_str(),
             duplicate
         );
         target.close();
         assert_eq!(fs::read(beta.join(duplicate)).unwrap(), b"new beta");
         assert_eq!(fs::read(alpha.join(duplicate)).unwrap(), b"alpha");
-        println!("GTK4 Wayland scoped search reveal: replaced item refused; rebuilt exact sibling revealed");
+        println!(
+            "GTK4 Wayland scoped search reveal: replaced item refused; rebuilt exact sibling revealed"
+        );
 
         let batch_source = root.join("batch-source");
         let batch_target = root.join("batch-target");

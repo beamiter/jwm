@@ -1,6 +1,8 @@
 //! One explicitly selected root, one worker-owned memory index.
 use futures_channel::oneshot;
-use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary, validate_indexed_regular};
+use jwm_file_core::{
+    Cancellation, FileIdentity, WalkOptions, WalkSummary, validate_indexed_regular,
+};
 use jwm_file_index::{IndexError, IndexScope, IndexedItem, NameIndex};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -103,7 +105,13 @@ impl IndexWorker {
                     }
                 }
             })?;
-        Ok((Self { requests: send, cancel }, wait))
+        Ok((
+            Self {
+                requests: send,
+                cancel,
+            },
+            wait,
+        ))
     }
 
     pub(crate) fn query(&self, literal: String) -> Result<oneshot::Receiver<SearchReply>, Busy> {
