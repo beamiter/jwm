@@ -4409,6 +4409,92 @@ mod wayland_acceptance {
             "GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons"
         );
 
+        action("win.move-intent-inventory");
+        until(
+            || move_text(&["已占用 3/32", &first_saved, &second_saved]),
+            "saved records are ready before the slow comparison",
+        );
+        let current_button = |text: &str| {
+            move_panel().and_then(|panel| {
+                descendants(panel.upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| {
+                        if button.label().as_deref() != Some(text) {
+                            return false;
+                        }
+                        text != "比较此记录的文件内容"
+                            || button
+                                .parent()
+                                .and_downcast::<gtk::Box>()
+                                .is_some_and(|row| row_has_text(&row, &first_saved))
+                    })
+            })
+        };
+        let compare_text = "比较此记录的文件内容";
+        let pending_text = "上一项比较尚未结束";
+        let (started, release) = move_intent_ui::pause_next_review();
+        current_button(compare_text).unwrap().emit_clicked();
+        until(
+            || started.try_recv().is_ok(),
+            "comparison owns the destination worker before completion",
+        );
+        let old_panel = move_panel().unwrap();
+        old_panel.close();
+        action("win.move-intent-inventory");
+        until(
+            || {
+                move_panel().is_some_and(|panel| panel != old_panel)
+                    && move_text(&["已占用 3/32", &first_saved, &second_saved])
+                    && current_button(compare_text).is_some()
+            },
+            "reopened panel lists saved source records during old comparison",
+        );
+        assert!(move_text(&[pending_text]));
+        let first_compare = current_button(compare_text).unwrap();
+        assert!(!first_compare.is_sensitive());
+        let refresh = current_button("刷新移动记录").unwrap();
+        assert!(refresh.is_sensitive());
+        refresh.emit_clicked();
+        until(
+            || {
+                current_button(compare_text).is_some_and(|button| button != first_compare)
+                    && move_text(&["已占用 3/32", &first_saved, &second_saved])
+            },
+            "refresh reloads source rows independently of comparison",
+        );
+        let reopened_compare = current_button(compare_text).unwrap();
+        assert!(!reopened_compare.is_sensitive());
+        let (next_started, next_release) = move_intent_ui::pause_next_review();
+        reopened_compare.emit_clicked();
+        assert!(matches!(
+            next_started.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        until(
+            || reopened_compare.is_sensitive(),
+            "old worker completed and re-enabled explicit comparison",
+        );
+        assert!(!move_text(&["已取消比较。"]));
+        assert!(!move_text(&["本次检查内容"]));
+        reopened_compare.emit_clicked();
+        until(
+            || next_started.try_recv().is_ok(),
+            "a new comparison starts only after the previous worker exits",
+        );
+        next_release.send(()).unwrap();
+        until(
+            || move_text(&["本次检查内容一致"]),
+            "reopened panel accepts its own fresh comparison result",
+        );
+        assert_eq!(fs::read(&verified_path).unwrap(), verified_bytes);
+        assert_eq!(fs::read(&second_path).unwrap(), second_bytes);
+        move_panel().unwrap().close();
+        println!(
+            "GTK4 Wayland move responsiveness: blocked comparison did not stall reopened source inventory or refresh"
+        );
+
         use std::os::unix::ffi::OsStringExt as _;
         let journal_state = root.parent().unwrap().join("state");
         let journal_root = journal_state.join("jwm-files-copy-journal-v1");

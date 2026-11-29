@@ -27,9 +27,8 @@ struct Review {
     directory: Arc<DirectoryHandle>,
     shown: PathBuf,
     window: glib::WeakRef<gtk::Window>,
-    rows: glib::WeakRef<gtk::Box>,
-    refresh: glib::WeakRef<gtk::Button>,
-    busy: Rc<Cell<bool>>,
+    generation: Rc<Cell<u64>>,
+    gate: gio::SimpleAction,
     cancel: Rc<RefCell<Option<Cancellation>>>,
 }
 
@@ -38,6 +37,10 @@ impl Review {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let button = gtk::Button::with_label("比较此记录的文件内容");
         button.set_halign(gtk::Align::Start);
+        self.gate
+            .bind_property("enabled", &button, "sensitive")
+            .sync_create()
+            .build();
         let result = label("");
         row.append(&label(detail));
         row.append(&label(&format!(
@@ -53,23 +56,35 @@ impl Review {
     }
 
     fn start(&self, slot: u8, record: MoveIntent, result: &glib::WeakRef<gtk::Label>) {
-        let Some((rows, refresh)) = self.rows.upgrade().zip(self.refresh.upgrade()) else {
-            return;
-        };
         let Some(label) = result.upgrade() else {
             return;
         };
-        if self.busy.replace(true) {
+        if !self.gate.is_enabled()
+            || !self
+                .window
+                .upgrade()
+                .is_some_and(|window| window.is_visible())
+            || label.root().is_none()
+        {
             return;
         }
+        self.gate.set_enabled(false);
+        let generation = self.generation.get();
 
         let token = Cancellation::default();
         let worker_token = token.clone();
         let (send, receive) = futures_channel::oneshot::channel();
         let (directory, shown) = (self.directory.clone(), self.shown.clone());
+        #[cfg(test)]
+        let barrier = NEXT_REVIEW_BARRIER.with(|next| next.borrow_mut().take());
         let worker = std::thread::Builder::new()
             .name("jwm-files-move-review".into())
             .spawn(move || {
+                #[cfg(test)]
+                if let Some((ready, release)) = barrier {
+                    let _ = ready.send(());
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(20));
+                }
                 let _ = send.send(review_move_intent_contents(
                     &directory,
                     &shown,
@@ -79,32 +94,25 @@ impl Review {
                 ));
             });
         if worker.is_err() {
-            self.busy.set(false);
+            self.gate.set_enabled(true);
             label.set_text("无法启动内容比较。");
             return;
         }
 
         *self.cancel.borrow_mut() = Some(token);
         label.set_text("正在比较文件内容…");
-        refresh.set_sensitive(false);
-        rows.set_sensitive(false);
         let (controls, result) = (self.clone(), result.clone());
         glib::spawn_future_local(async move {
             let outcome = receive.await;
             let _ = controls.cancel.borrow_mut().take();
-            controls.busy.set(false);
-            if !controls
-                .window
-                .upgrade()
-                .is_some_and(|window| window.is_visible())
+            controls.gate.set_enabled(true);
+            if generation != controls.generation.get()
+                || !controls
+                    .window
+                    .upgrade()
+                    .is_some_and(|window| window.is_visible())
             {
                 return;
-            }
-            if let Some(rows) = controls.rows.upgrade() {
-                rows.set_sensitive(true);
-            }
-            if let Some(refresh) = controls.refresh.upgrade() {
-                refresh.set_sensitive(true);
             }
             if let Some(label) = result.upgrade() {
                 label.set_text(match outcome {
@@ -152,13 +160,33 @@ fn render(
     }
 }
 
+#[cfg(test)]
+type ReviewBarrier = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_REVIEW_BARRIER: RefCell<Option<ReviewBarrier>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn pause_next_review() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (ready, started) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    NEXT_REVIEW_BARRIER.with(|next| {
+        assert!(next.borrow_mut().replace((ready, proceed)).is_none());
+    });
+    (started, release)
+}
+
 pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &gtk::Label) {
     let action = gio::SimpleAction::new("move-intent-inventory", None);
     let weak_parent = parent.downgrade();
     let weak_state = Rc::downgrade(state);
     let weak_notice = notice.downgrade();
     let popup = glib::WeakRef::<gtk::Window>::new();
-    let busy = Rc::new(Cell::new(false));
+    let inventory_busy = Rc::new(Cell::new(false));
+    let pending_refresh = Rc::new(RefCell::new(None::<glib::WeakRef<gtk::Button>>));
+    let compare_gate = gio::SimpleAction::new("move-review-available", None);
     action.connect_activate(move |_, _| {
         let Some((parent, state)) = weak_parent.upgrade().zip(weak_state.upgrade()) else {
             return;
@@ -209,6 +237,13 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
             "刷新仅查看此目录，不检查目标。仅在主动比较时读取文件，不恢复或删除。",
         ));
 
+        let busy_notice = label("上一项比较尚未结束。仍可查看和刷新记录。");
+        compare_gate
+            .bind_property("enabled", &busy_notice, "visible")
+            .flags(glib::BindingFlags::SYNC_CREATE | glib::BindingFlags::INVERT_BOOLEAN)
+            .build();
+        pane.append(&busy_notice);
+
         let status = label("");
         status.set_hexpand(true);
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -250,7 +285,9 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
         let window_ref = window.downgrade();
         let rows_ref = rows.downgrade();
         let status_ref = status.downgrade();
-        let busy = busy.clone();
+        let busy = inventory_busy.clone();
+        let pending_refresh = pending_refresh.clone();
+        let generation = Rc::new(Cell::new(0_u64));
         let cancel = Rc::new(RefCell::<Option<Cancellation>>::new(None));
         let cancel_on_hide = cancel.clone();
         window.connect_hide(move |_| {
@@ -262,19 +299,27 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
             directory: directory.clone(),
             shown: shown.clone(),
             window: window_ref.clone(),
-            rows: rows_ref.clone(),
-            refresh: refresh.downgrade(),
-            busy: busy.clone(),
+            generation: generation.clone(),
+            gate: compare_gate.clone(),
             cancel,
         };
         refresh.connect_clicked(move |refresh| {
             let Some((rows, status)) = rows_ref.upgrade().zip(status_ref.upgrade()) else {
                 return;
             };
-            if busy.replace(true) {
-                status.set_text("已有一次读取正在进行，请稍后刷新。");
+            if !refresh.is_sensitive()
+                || !window_ref
+                    .upgrade()
+                    .is_some_and(|window| window.is_visible())
+            {
                 return;
             }
+            if busy.replace(true) {
+                status.set_text("等待上一次目录读取结束…");
+                *pending_refresh.borrow_mut() = Some(refresh.downgrade());
+                return;
+            }
+            generation.set(generation.get().wrapping_add(1));
             while let Some(row) = rows.first_child() {
                 rows.remove(&row);
             }
@@ -300,9 +345,14 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
                 busy.clone(),
             );
             let review = review.clone();
+            let pending_refresh = pending_refresh.clone();
             glib::spawn_future_local(async move {
                 let result = receive.await;
                 busy.set(false);
+                let queued = pending_refresh.borrow_mut().take();
+                if let Some(button) = queued.and_then(|button| button.upgrade()) {
+                    button.emit_clicked();
+                }
                 if !window.upgrade().is_some_and(|window| window.is_visible()) {
                     return;
                 }

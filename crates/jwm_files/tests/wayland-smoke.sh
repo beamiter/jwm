@@ -84,6 +84,7 @@ grep -Fx 'GTK4 Wayland folder cut: descendant and conflict refused, held destina
 grep -Fx 'GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only' "$client_log"
 grep -Fx 'GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged' "$client_log"
 grep -Fx 'GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons' "$client_log"
+grep -Fx 'GTK4 Wayland move responsiveness: blocked comparison did not stall reopened source inventory or refresh' "$client_log"
 grep -Fx 'GTK4 Wayland copy journal: fresh state left untouched; saved, incomplete and unreadable records shown without destination check' "$client_log"
 grep -Fx 'GTK4 Wayland copy journal check: explicit probe only; refresh dismissed the delayed result' "$client_log"
 grep -Fx 'GTK4 Wayland managed journal: new numbered record and pending retired cleanup shown separately' "$client_log"
