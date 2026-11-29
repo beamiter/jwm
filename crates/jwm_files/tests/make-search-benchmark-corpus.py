@@ -5,6 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
+ENTRY_LIMIT = 25_000
+DIRECTORY_LIMIT = 1_024
+DEPTH_LIMIT = 24
 QUERY = "机房交接"
 TARGETS = {
     "projects/alpha/records/机房交接.txt": "alpha-proof-4701\n",
@@ -24,7 +27,7 @@ def main() -> None:
     out.mkdir(mode=0o700)
     root = out / "search-root"
     for i in range(9997):
-        path = root / "dataset" / f"group-{i // 100:03d}" / f"section-{i // 10 % 10:02d}"
+        path = root / "dataset" / f"group-{i // 100:03d}" / f"section-{i // 20 % 5:02d}"
         write(path / f"entry-{i:05d}.txt", f"synthetic search fixture {i:05d}\n")
     for name, value in TARGETS.items():
         write(root / name, value)
@@ -33,13 +36,24 @@ def main() -> None:
     write(root / content_decoy, f"name filter must not match this content: {QUERY}\n")
     write(out / outside_decoy, "out-of-scope-proof-1882\n")
     files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.txt") if p.is_file())
-    assert len(files) == 10000
-    assert [name for name in files if QUERY in Path(name).name] == sorted(TARGETS)
+    directories = [path for path in root.rglob("*") if path.is_dir()]
+    directory_count = len(directories) + 1  # Include the search root conservatively.
+    max_depth = max(len(Path(name).parts) for name in files)
+    if not (
+        len(files) == 10_000
+        and len(files) + directory_count <= ENTRY_LIMIT
+        and directory_count <= DIRECTORY_LIMIT
+        and max_depth <= DEPTH_LIMIT
+        and [name for name in files if QUERY in Path(name).name] == sorted(TARGETS)
+    ):
+        raise ValueError("fixture does not fit the bounded filename-index traversal")
     manifest = {
         "schema": "jwm-search-task-fixture-1",
         "root": "search-root",
         "query": QUERY,
         "file_count": len(files),
+        "directory_count_including_root": directory_count,
+        "max_file_depth": max_depth,
         "target_paths": {
             k: {"sha256": hashlib.sha256(v.encode("utf-8")).hexdigest(), "content": v}
             for k, v in sorted(TARGETS.items())

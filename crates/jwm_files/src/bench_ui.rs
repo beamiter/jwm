@@ -464,3 +464,134 @@ fn keyboard_navigation_benchmark() {
     println!("samples,missed_commits,p50_ms,max_ms");
     println!("{samples},0,{median:.3},{max:.3}");
 }
+
+// Controlled signal-to-client-paint probe; neither human input nor a desktop handler.
+#[test]
+#[ignore = "opt-in search task pilot requiring an owned X11 session and corpus"]
+fn scoped_duplicate_search_pilot() {
+    gtk::init().unwrap();
+    let display = gtk::gdk::Display::default().unwrap();
+    assert!(display.type_().name().contains("X11"));
+    let root = PathBuf::from(
+        std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").expect("private generated search-root"),
+    );
+    assert!(root.is_absolute());
+    let expected = [
+        ("projects/alpha/records/机房交接.txt", "alpha-proof-4701"),
+        ("projects/beta/records/机房交接.txt", "beta-proof-7193"),
+    ];
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SearchPilot")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    open_window(&app, &root, &root, &[], &copy_ui::CopyBuffer::default());
+    let window = app.active_window().unwrap();
+    let title = format!("JWM Files · {}", root.display());
+    until(|| {
+        window.is_mapped()
+            && window.title().as_deref() == Some(title.as_str())
+            && visit(window.upcast_ref(), &mut |w| {
+                w.is_mapped()
+                    && w.downcast_ref::<gtk::Label>()
+                        .is_some_and(|label| label.text().as_str() == "▸ projects")
+            })
+    });
+    let clipboard = display.clipboard();
+    let painted = |surface: &gtk::Window| {
+        until(|| surface.frame_clock().is_some());
+        let clock = surface.frame_clock().unwrap();
+        let done = Rc::new(Cell::new(false));
+        let handler = clock.connect_after_paint({
+            let done = done.clone();
+            move |_| done.set(true)
+        });
+        surface.queue_draw();
+        until(|| done.get());
+        clock.disconnect(handler);
+    };
+    for cycle in 0..3 {
+        let first = Instant::now();
+        gtk::prelude::WidgetExt::activate_action(&window, "win.search-subdirectories", None)
+            .unwrap();
+        let panel = app.windows().into_iter()
+            .find(|w| w.title().as_deref() == Some("JWM Files · 查找子目录文件名"))
+            .expect("native scoped search panel");
+        let field = |name: &str| {
+            let mut result = None;
+            assert!(visit(panel.upcast_ref(), &mut |widget| {
+                if widget.widget_name().as_str() == name {
+                    result = Some(widget.clone());
+                    true
+                } else {
+                    false
+                }
+            }));
+            result.unwrap()
+        };
+        let query = field("jwm-files-index-query").downcast::<gtk::Entry>().unwrap();
+        let results = field("jwm-files-index-results").downcast::<gtk::ListBox>().unwrap();
+        let copy = field("jwm-files-index-copy-path").downcast::<gtk::Button>().unwrap();
+        for iteration in 0..2 {
+            let start = if iteration == 0 { first } else { Instant::now() };
+            query.set_text("机房交接");
+            query.emit_activate();
+            let names = || {
+                (0..3)
+                    .filter_map(|i| results.row_at_index(i))
+                    .filter_map(|r| r.child().and_downcast::<gtk::Label>())
+                    .filter(|l| l.is_mapped()
+                        && l.compute_bounds(&results).is_some_and(|b| {
+                            b.height() > 0.0 && b.y() >= 0.0
+                                && b.y() + b.height() <= results.height() as f32
+                        }))
+                    .map(|l| l.text().to_string())
+                    .collect::<Vec<_>>()
+            };
+            until(|| names().len() >= 2);
+            assert_eq!(names(), vec![expected[0].0.to_owned(), expected[1].0.to_owned()]);
+            assert!(results.row_at_index(2).is_none());
+            painted(&panel);
+            let hits = start.elapsed();
+            let want = (cycle + iteration) % expected.len();
+            let (relative, expected_body) = expected[want];
+            results.select_row(results.row_at_index(want as i32).as_ref());
+            assert!(copy.is_sensitive());
+            clipboard.set_text("search-pilot-guard");
+            copy.emit_clicked();
+            let received = Rc::new(RefCell::new(None));
+            clipboard.read_text_async(None::<&gio::Cancellable>, {
+                let received = received.clone();
+                move |result| { received.replace(Some(result)); }
+            });
+            until(|| received.borrow().is_some());
+            let text = received.take().unwrap().unwrap().unwrap();
+            let path = Path::new(text.as_str());
+            assert_eq!(path, root.join(relative));
+            // An owned, read-only GTK viewer, not a measurement of the OS handler.
+            let body = fs::read_to_string(path).unwrap();
+            assert_eq!(body.strip_suffix('\n'), Some(expected_body));
+            let label = gtk::Label::new(Some(&body));
+            let viewer = gtk::Window::builder()
+                .title("Search pilot test viewer")
+                .default_width(360)
+                .default_height(180)
+                .child(&label)
+                .build();
+            viewer.present();
+            until(|| label.is_mapped() && label.width() > 0 && label.height() > 0);
+            painted(&viewer);
+            println!(
+                "JWM Files search pilot: {} {}; signal-to-rows-ms={:.3}; controlled-open-ms={:.3}",
+                if iteration == 0 { "new-panel" } else { "reused-panel" },
+                relative,
+                display_ms(hits),
+                display_ms(start.elapsed()),
+            );
+            viewer.close();
+        }
+        panel.close();
+        until(|| !panel.is_mapped());
+    }
+    window.close();
+}

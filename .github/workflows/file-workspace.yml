@@ -127,3 +127,14 @@ jobs:
             GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_KEYBOARD_SAMPLES=5 \
             JWM_FILE_KEYBOARD_PRIVATE_DISPLAY="$DISPLAY" \
             cargo test --locked bench_ui::keyboard_navigation_benchmark -- --exact --ignored --nocapture'
+      - name: Validate scoped duplicate search in a private X11 window
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          python3 tests/make-search-benchmark-corpus.py "$fixture/corpus"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root" \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            cargo test --locked bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
