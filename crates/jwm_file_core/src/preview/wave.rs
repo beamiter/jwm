@@ -110,8 +110,8 @@ pub(super) fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<WavePreview,
             ensure_active(cancel)?;
         }
         let bin = ((n as u64 * bins as u64) / frames as u64) as usize;
-        for sample in frame.chunks_exact(2) {
-            let magnitude = i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs();
+        for &sample in frame.as_chunks::<2>().0 {
+            let magnitude = i16::from_le_bytes(sample).unsigned_abs();
             peaks[bin] = peaks[bin].max(magnitude);
         }
     }
