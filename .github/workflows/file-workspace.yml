@@ -182,3 +182,15 @@ jobs:
           if [[ "$COMPARE_OPTIMIZED" == true ]]; then
             run_pilot release
           fi
+      - name: Validate final painted image after rapid Quick Preview navigation
+        if: steps.preview-changes.outputs.compare == 'true'
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+            export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+            /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$1" "$2" --burst
+          ' preview-burst "$PWD/target/release/jwm-files" "$fixture/corpus"
