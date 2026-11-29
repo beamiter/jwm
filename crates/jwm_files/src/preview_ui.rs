@@ -162,6 +162,8 @@ impl Generation {
 struct View {
     window: glib::WeakRef<gtk::Window>,
     heading: glib::WeakRef<gtk::Label>,
+    previous: glib::WeakRef<gtk::Button>,
+    next: glib::WeakRef<gtk::Button>,
     notice: glib::WeakRef<gtk::Label>,
     text: glib::WeakRef<gtk::TextView>,
     text_scroll: glib::WeakRef<gtk::ScrolledWindow>,
@@ -332,6 +334,13 @@ impl PreviewState {
 
     fn show(self: &Rc<Self>, parent: &gtk::ApplicationWindow, cursor: PreviewCursor) {
         let target = cursor.target.clone();
+        let neighbors = self.browser.upgrade().map(|state| {
+            let browser = state.borrow();
+            (
+                cursor.step(&browser, false).is_some(),
+                cursor.step(&browser, true).is_some(),
+            )
+        });
         self.cursor.replace(Some(cursor));
         let view = self.current.borrow().clone();
         let (view, window) = match view.and_then(|view| {
@@ -341,6 +350,13 @@ impl PreviewState {
             Some(current) => current,
             None => self.build_view(parent),
         };
+        let (has_previous, has_next) = neighbors.unwrap_or_default();
+        if let Some(previous) = view.previous.upgrade() {
+            previous.set_sensitive(has_previous);
+        }
+        if let Some(next) = view.next.upgrade() {
+            next.set_sensitive(has_next);
+        }
         let id = self.generation.next();
         if let Some(cancel) = self.running.borrow().as_ref() {
             cancel.cancel();
@@ -509,6 +525,25 @@ impl PreviewState {
         heading.set_margin_end(12);
         heading.set_margin_top(8);
         layout.append(&heading);
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        navigation.set_margin_start(12);
+        navigation.set_margin_end(12);
+        let previous = gtk::Button::with_label("上一个文件");
+        previous.set_widget_name("jwm-files-preview-previous");
+        previous.set_tooltip_text(Some("Ctrl+Page Up"));
+        let next = gtk::Button::with_label("下一个文件");
+        next.set_widget_name("jwm-files-preview-next");
+        next.set_tooltip_text(Some("Ctrl+Page Down"));
+        for (button, forward) in [(&previous, false), (&next, true)] {
+            let preview = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    let _ = preview.step(forward);
+                }
+            });
+            navigation.append(button);
+        }
+        layout.append(&navigation);
         let notice = gtk::Label::new(None);
         notice.set_xalign(0.0);
         notice.set_margin_start(12);
@@ -592,7 +627,12 @@ impl PreviewState {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = window.downgrade();
-        let choices = [source_toggle.downgrade(), image_size.downgrade()];
+        let choices = [
+            source_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            image_size.upcast_ref::<gtk::Widget>().downgrade(),
+            previous.upcast_ref::<gtk::Widget>().downgrade(),
+            next.upcast_ref::<gtk::Widget>().downgrade(),
+        ];
         let preview = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             if matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
@@ -608,13 +648,13 @@ impl PreviewState {
                 }
                 return glib::Propagation::Stop;
             }
-            let focused_toggle = choices
+            let focused_control = choices
                 .iter()
                 .filter_map(glib::WeakRef::upgrade)
                 .any(|button| button.is_mapped() && button.has_focus());
             // Let GTK activate the focused control instead of closing the preview.
             let dismiss =
-                key == gtk::gdk::Key::Escape || (key == gtk::gdk::Key::space && !focused_toggle);
+                key == gtk::gdk::Key::Escape || (key == gtk::gdk::Key::space && !focused_control);
             if dismiss
                 && !modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
@@ -630,6 +670,8 @@ impl PreviewState {
         let view = View {
             window: window.downgrade(),
             heading: heading.downgrade(),
+            previous: previous.downgrade(),
+            next: next.downgrade(),
             notice: notice.downgrade(),
             text: text.downgrade(),
             text_scroll: scroll.downgrade(),

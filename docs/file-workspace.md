@@ -680,12 +680,14 @@ physical or virtual. No timings are asserted by these benchmarks.
 Choose **快速预览** from the operation menu, or press Space with the
 main list or icon view focused, to preview the first 128 KiB of a
 selected regular file. Escape closes the preview, and Space closes
-it when focus is not on a preview toggle.
+it when focus is not on a preview button.
 The dialog shows the full source path. When it is already open, another
 explicit preview request switches it to the newly selected file. An older
 read finishing later cannot overwrite the new view. With Quick Preview
-focused, **Ctrl+Page Up** and **Ctrl+Page Down** select and preview the previous
-or next regular file in the current directory. They skip directories
+focused, **上一个文件** and **下一个文件** select and preview the previous
+or next regular file. Click the buttons, or use Tab to focus a button and
+Space to activate it. **Ctrl+Page Up** and **Ctrl+Page Down** still work.
+All methods stay in the current directory, skip directories
 and symbolic links, stop at the ends, and scroll the active list or icon
 view to the selected file without taking focus from Quick Preview.
 If the previewed item was

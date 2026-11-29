@@ -2851,6 +2851,62 @@ mod wayland_acceptance {
         };
         at(a, "first neighbor\n");
         focus_preview(&popup, &heading().unwrap());
+        let nav_button = |name: &str| {
+            descendants(popup.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.widget_name().as_str() == name)
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+        };
+        let next_file = nav_button("jwm-files-preview-next");
+        let previous_file = nav_button("jwm-files-preview-previous");
+        assert!(next_file.is_mapped() && next_file.is_sensitive());
+        let bounds = next_file.compute_bounds(&popup).unwrap();
+        let x = bounds.x() + bounds.width() / 2.0;
+        let y = bounds.y() + bounds.height() / 2.0;
+        let picked = popup
+            .pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT)
+            .unwrap();
+        assert!(
+            &picked == next_file.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&next_file)
+        );
+        let (tx, ty) = popup.surface_transform();
+        let (x, y) = ((x - tx).round() as i32, (y - ty).round() as i32);
+        if wayland {
+            move_in("preview", x, y);
+        } else {
+            let title = xd(&["search", "--onlyvisible", "--name", "^JWM Files · Preview$"]);
+            assert_eq!(title.lines().count(), 1);
+            assert_eq!(
+                xd(&["getwindowpid", &title]),
+                std::process::id().to_string()
+            );
+            xd(&[
+                "mousemove",
+                "--window",
+                &title,
+                &x.to_string(),
+                &y.to_string(),
+            ]);
+        }
+        xd(&["click", "1"]);
+        at(c, "old third neighbor\n");
+        assert_eq!(selection.selected(), rank(c).unwrap());
+        assert!(!next_file.is_sensitive());
+        assert!(previous_file.is_sensitive());
+        assert!(heading().unwrap().grab_focus());
+        for _ in 0..8 {
+            key("Tab");
+            pump_for(40);
+            if previous_file.has_focus() {
+                break;
+            }
+        }
+        assert!(previous_file.has_focus());
+        key("space");
+        at(a, "first neighbor\n");
+        assert_eq!(selection.selected(), rank(a).unwrap());
+        assert!(popup.is_mapped());
         key("ctrl+Page_Down");
         at(c, "old third neighbor\n");
         assert_eq!(selection.selected(), rank(c).unwrap());
@@ -2904,6 +2960,11 @@ mod wayland_acceptance {
         assert_eq!(selection.selected(), saved);
         println!(
             "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
+        );
+        key("Escape");
+        until(|| !popup.is_mapped(), "Escape closes the preview after navigation");
+        println!(
+            "GTK4 {backend_label} preview controls: pointer Next and Tab/Space Previous selected exact files; Escape closed"
         );
 
         let near = "zzzz-reveal-a.txt";
