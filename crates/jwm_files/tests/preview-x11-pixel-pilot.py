@@ -127,6 +127,69 @@ def colors(exposure, window):
         lib.XDestroyImage(crop)
 
 
+def measure_burst(exposure, preview, entries, trial):
+    """Start on verified red; request green, large blue, then yellow without waiting."""
+    period_ns = 50_000_000
+    names = [item["name"] for item in entries[:4]]
+    expected = [tuple(item["center_rgb"]) for item in entries[:4]]
+    sent = []
+    observations = []
+    final_seen = None
+
+    def sample():
+        nonlocal final_seen
+        frame = colors(exposure, preview)
+        stamp = time.monotonic_ns()
+        match = next(
+            (idx for idx, rgb in enumerate(expected)
+             if all(max(abs(a - b) for a, b in zip(px, rgb)) <= 12 for px in frame)),
+            None,
+        )
+        if match == 3 and len(sent) == 3 and final_seen is None:
+            final_seen = stamp
+        if final_seen is not None and match in (0, 1, 2):
+            raise RuntimeError(f"Older frame {names[match]} appeared after the requested yellow")
+        if not observations or observations[-1][1] != match:
+            observations.append((stamp, match))
+        return stamp
+
+    sample()
+    origin = time.monotonic_ns()
+    for idx in range(3):
+        # Poll during each gap. The observed dispatch gap is reported even if
+        # scheduler delay or event injection makes it miss the intended cadence.
+        due = origin + idx * period_ns
+        while time.monotonic_ns() < due:
+            sample()
+            time.sleep(0.004)
+        sent.append(time.monotonic_ns())
+        key("ctrl+Page_Down")
+
+    timeout = sent[-1] + 8_000_000_000
+    quiet_ns = 350_000_000
+    while True:
+        stamp = sample()
+        if final_seen is not None and stamp >= final_seen + quiet_ns:
+            if observations[-1][1] != 3:
+                raise RuntimeError("Requested yellow was not retained to the end of observation")
+            break
+        if stamp >= timeout:
+            raise RuntimeError("Final requested yellow was not painted in time")
+        time.sleep(0.004)
+    # Dispatch timestamps are not compositor acknowledgments. Observation
+    # timestamps are samples, not the actual instant a frame was painted.
+    ref = sent[0]
+    events = ",".join(f"{names[i + 1]}@{(t - ref) / 1e6:.3f}" for i, t in enumerate(sent))
+    frames = ",".join(
+        f"{('other' if idx is None else names[idx])}@{(t - ref) / 1e6:.3f}"
+        for t, idx in observations
+    )
+    print(
+        f"JWM Files preview burst: trial={trial + 1} dispatch_ms={events} "
+        f"sample_ms={frames} final_after_ms={(final_seen - sent[-1]) / 1e6:.3f}"
+    )
+
+
 def wait_pixels(exposure, window, rgb):
     def matched():
         actual = colors(exposure, window)
@@ -154,7 +217,7 @@ def verified_fixture(directory):
     return images, entries
 
 
-def measure(binary, fixture, trials):
+def measure(binary, fixture, trials, burst=False):
     owned = os.environ.get("JWM_FILE_PREVIEW_PRIVATE_DISPLAY")
     if not owned or not owned.startswith(":") or owned != os.environ.get("DISPLAY"):
         raise RuntimeError("Run only under a dedicated xvfb-run; see the protocol")
@@ -180,6 +243,9 @@ def measure(binary, fixture, trials):
                 stamp = wait_pixels(exposure, preview, entries[0]["center_rgb"])
                 rows.append(("fresh", trial, entries[0]["name"], (stamp - start) / 1e6))
                 xdo("windowfocus", "--sync", str(preview))
+                if burst:
+                    measure_burst(exposure, preview, entries, trial)
+                    continue
                 for item in entries[1:]:
                     start = time.monotonic_ns()
                     key("ctrl+Page_Down")
@@ -193,8 +259,14 @@ def main():
     p.add_argument("binary", type=Path)
     p.add_argument("fixture", type=Path)
     p.add_argument("--trials", type=int, default=3, choices=range(1, 11))
+    p.add_argument("--burst", action="store_true", help="run the fast navigation arm instead")
     args = p.parse_args()
-    rows = measure(args.binary.resolve(strict=True), args.fixture.resolve(strict=True), args.trials)
+    rows = measure(
+        args.binary.resolve(strict=True), args.fixture.resolve(strict=True),
+        args.trials, burst=args.burst,
+    )
+    if args.burst:
+        return
     for mode, trial, name, elapsed in rows:
         print(f"JWM Files preview pilot: {mode} trial={trial + 1} body={name} input-to-x11-pixels-ms={elapsed:.3f}")
     for mode in ("fresh", "paced"):

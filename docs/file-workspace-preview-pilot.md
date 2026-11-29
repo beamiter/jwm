@@ -50,3 +50,20 @@ pilot or workflow. The CI order is debug then release; this is a small
 comparative pilot, not a randomized or cold-cache benchmark. The
 `release` executable is an optimized test build, not necessarily the
 same build as a distribution package.
+
+## Rapid navigation (optimized X11 pilot)
+
+Use the same six-image SHA-256 manifest in a dedicated Xvfb session. Run the
+pilot with `--burst` on the optimized Files binary to start with the verified red
+image, then send three real Ctrl+Page Down inputs about 50 ms apart (green,
+large blue JPEG, yellow). Record the actual dispatch offsets and the sampled
+image transitions. Do not require the intermediate images to paint. Require
+the last request to paint yellow and watch for an older image reappearing
+during a 350 ms sample window. This complements rather than replaces the
+paced run and does not change Files behavior.
+
+Dispatch times are recorded just before xdotool, and frame observation times
+are samples of X11 backing pixels, not compositor acknowledgments. A missed
+50 ms target is visible in the receipt. The test cannot rule out a frame
+between samples and does not measure a physical monitor, prove that every
+trial overlaps a decode, or establish a comparison with another file manager.
