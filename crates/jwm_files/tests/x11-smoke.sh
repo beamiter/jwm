@@ -685,3 +685,78 @@ mkdir -m700 "$root/dnd"
     timeout 50s cargo test --locked wayland_acceptance::native_x11_drop_copies_one_exact_file -- --exact --ignored --nocapture
   ' files-dnd "$root/dnd"
 )
+
+# Exercise real GIO default dispatch and rollback without touching any session
+# defaults. The association-enabled desktop file exists only in this fixture.
+(
+  trial="$root/folder-default-pilot"
+  trial_child=
+  trap 'if [[ -n "$trial_child" && $(readlink "/proc/$trial_child/exe" || true) == "$binary" ]]; then kill "$trial_child" 2>/dev/null || true; fi' EXIT
+  export HOME="$trial/home"
+  export XDG_CONFIG_HOME="$trial/config" XDG_CONFIG_DIRS="$trial/system-config"
+  export XDG_DATA_HOME="$trial/data" XDG_DATA_DIRS="$trial/system-data"
+  export XDG_CACHE_HOME="$trial/cache" XDG_STATE_HOME="$trial/state"
+  export XDG_CURRENT_DESKTOP=JWM GIO_USE_VFS=local GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+  export PATH="$(dirname "$binary"):$PATH"
+  apps="$XDG_DATA_HOME/applications"
+  target="$trial/- supplied folder % 资料 #"
+  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CONFIG_DIRS" "$apps" "$XDG_DATA_DIRS" \
+           "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$target"
+  cat > "$trial/record.py" <<'PYTHON'
+import os
+from pathlib import Path
+import sys
+
+receipt = Path(__file__).with_name("original-handler.receipt")
+staged = receipt.with_suffix(".stage")
+staged.write_bytes(os.fsencode(sys.argv[1]))
+staged.replace(receipt)
+PYTHON
+  cat > "$apps/org.jwm.TestPreviousFolder.desktop" <<DESKTOP
+[Desktop Entry]
+Name=Previous folder handler
+Type=Application
+Exec=/usr/bin/python3 $trial/record.py %f
+MimeType=text/plain;inode/directory;
+NoDisplay=true
+DESKTOP
+  inherited="$XDG_CONFIG_DIRS/mimeapps.list"
+  generic="$XDG_CONFIG_HOME/mimeapps.list"
+  override="$XDG_CONFIG_HOME/jwm-mimeapps.list"
+  printf '%s\n' '[Default Applications]' 'inode/directory=org.jwm.TestPreviousFolder.desktop;' > "$inherited"
+  printf '%s\n' '# unchanged user preference' '[Default Applications]' 'text/plain=org.jwm.TestPreviousFolder.desktop;' > "$generic"
+  old_bytes=$(sha256sum "$inherited" "$generic")
+  { cat "$desktop_entry"; printf '\n%s\n' 'MimeType=inode/directory;'; } > "$apps/org.jwm.Files.desktop"
+  desktop-file-validate "$apps/org.jwm.Files.desktop"
+  update-desktop-database "$apps"
+
+  open_with_previous() {
+    local receipt="$trial/original-handler.receipt"
+    rm -f -- "$receipt"
+    [[ $(gio mime inode/directory | sed -n '1p') == *org.jwm.TestPreviousFolder.desktop ]]
+    timeout 5s gio open "$target"
+    for _ in {1..50}; do
+      [[ ! -f "$receipt" ]] || break
+      sleep 0.1
+    done
+    printf '%s' "$target" | cmp - "$receipt"
+  }
+
+  open_with_previous
+  rm -- "$trial/original-handler.receipt"
+  printf '%s\n' '[Default Applications]' 'inode/directory=org.jwm.Files.desktop;' > "$override"
+  [[ $(gio mime inode/directory | sed -n '1p') == *org.jwm.Files.desktop ]]
+  timeout 5s gio open "$target"
+  trial_window=$(title_id '^JWM Files · .*/- supplied folder % 资料 #$')
+  [[ $(xdotool getwindowname "$trial_window") == "JWM Files · $target" ]]
+  trial_child=$(xdotool getwindowpid "$trial_window")
+  [[ "$trial_child" =~ ^[0-9]+$ && $(readlink "/proc/$trial_child/exe") == "$binary" ]]
+  [[ ! -e "$trial/original-handler.receipt" ]]
+  echo 'GTK4 X11 folder default pilot: GIO launched the native JWM Files window at the exact folder'
+
+  rm -- "$override"
+  open_with_previous
+  [[ $(sha256sum "$inherited" "$generic") == "$old_bytes" ]]
+  [[ $(gio mime text/plain | sed -n '1p') == *org.jwm.TestPreviousFolder.desktop ]]
+  echo 'GTK4 X11 folder default pilot: rollback dispatched to the previous handler and preserved unrelated preferences'
+)

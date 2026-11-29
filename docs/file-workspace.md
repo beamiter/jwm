@@ -103,6 +103,12 @@ This adds a menu launcher only. It does not advertise a folder MIME
 association or change an existing or inferred default handler.
 Remove that desktop entry to remove the launcher. The launcher does not start the optional FileManager1 D-Bus service.
 
+The native X11 pilot additionally uses an association-enabled copy only in a
+disposable XDG profile. A real GIO folder request opens the exact local path in
+JWM Files; removing the fixture override restores the previous handler. The
+pilot checks that the previous and unrelated MIME preferences were unchanged.
+This does not opt a real desktop session in or provide a settings editor.
+
 ### Opt-in FileManager1 folder requests
 
 For manual integration testing, run `jwm-files --file-manager-service`.
