@@ -264,6 +264,11 @@ window after record publication but before the first directory sync: the
 contending writer is blocked until exit, then a fresh handle can read the
 original record and publish to a different slot. This is a live-filesystem
 process test, not a remount or power-loss guarantee.
+A separate hosted fixture uses two dedicated loop-backed ext4 images and
+fresh processes to check source-side history with the target unmounted,
+then read-only comparison after both images are remounted. This uses clean
+unmounts and preserves both endpoints; it cannot attest to sudden device
+loss, power loss, cross-volume cut/paste, or automatic recovery.
 **操作 → 查看本目录移动记录**
 opens a read-only view anchored to the current local directory. It shows
 occupied slots and the names from verified historical records, but hides

@@ -49,6 +49,11 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      - name: Review recorded files on two disposable ext4 images
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: crates/jwm_file_core
+        run: bash tests/move-intent-ext4.sh
+
   gtk-browser:
     name: File Workspace GTK4 browser
     runs-on: ubuntu-24.04
