@@ -2,8 +2,16 @@
 use crate::{Shared, trash_ui::display_path};
 use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
-use jwm_file_core::{MOVE_INTENT_SLOTS, MoveIntentSlot, inventory_move_intents};
-use std::{cell::Cell, rc::Rc};
+use jwm_file_core::{
+    Cancellation, ContentMatch, ContentVerifyError, DirectoryHandle, MOVE_INTENT_SLOTS, MoveIntent,
+    MoveIntentSlot, inventory_move_intents, review_move_intent_contents,
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 pub(super) const TITLE: &str = "JWM Files · 本目录移动记录";
 
@@ -14,26 +22,125 @@ fn label(text: &str) -> gtk::Label {
     label
 }
 
+#[derive(Clone)]
+struct Review {
+    directory: Arc<DirectoryHandle>,
+    shown: PathBuf,
+    window: glib::WeakRef<gtk::Window>,
+    rows: glib::WeakRef<gtk::Box>,
+    refresh: glib::WeakRef<gtk::Button>,
+    busy: Rc<Cell<bool>>,
+    cancel: Rc<RefCell<Option<Cancellation>>>,
+}
+
+impl Review {
+    fn row(&self, number: u8, record: MoveIntent, detail: &str) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let button = gtk::Button::with_label("比较此记录的文件内容");
+        button.set_halign(gtk::Align::Start);
+        let result = label("");
+        row.append(&label(detail));
+        row.append(&button);
+        row.append(&result);
+        let controls = self.clone();
+        let result = result.downgrade();
+        button.connect_clicked(move |_| controls.start(number, record.clone(), &result));
+        row
+    }
+
+    fn start(&self, slot: u8, record: MoveIntent, result: &glib::WeakRef<gtk::Label>) {
+        let Some((rows, refresh)) = self.rows.upgrade().zip(self.refresh.upgrade()) else {
+            return;
+        };
+        let Some(label) = result.upgrade() else {
+            return;
+        };
+        if self.busy.replace(true) {
+            return;
+        }
+
+        let token = Cancellation::default();
+        let worker_token = token.clone();
+        let (send, receive) = futures_channel::oneshot::channel();
+        let (directory, shown) = (self.directory.clone(), self.shown.clone());
+        let worker = std::thread::Builder::new()
+            .name("jwm-files-move-review".into())
+            .spawn(move || {
+                let _ = send.send(review_move_intent_contents(
+                    &directory,
+                    &shown,
+                    slot,
+                    &record,
+                    &worker_token,
+                ));
+            });
+        if worker.is_err() {
+            self.busy.set(false);
+            label.set_text("无法启动内容比较。");
+            return;
+        }
+
+        *self.cancel.borrow_mut() = Some(token);
+        label.set_text("正在比较文件内容…");
+        refresh.set_sensitive(false);
+        rows.set_sensitive(false);
+        let (controls, result) = (self.clone(), result.clone());
+        glib::spawn_future_local(async move {
+            let outcome = receive.await;
+            let _ = controls.cancel.borrow_mut().take();
+            controls.busy.set(false);
+            if !controls
+                .window
+                .upgrade()
+                .is_some_and(|window| window.is_visible())
+            {
+                return;
+            }
+            if let Some(rows) = controls.rows.upgrade() {
+                rows.set_sensitive(true);
+            }
+            if let Some(refresh) = controls.refresh.upgrade() {
+                refresh.set_sensitive(true);
+            }
+            if let Some(label) = result.upgrade() {
+                label.set_text(match outcome {
+                    Ok(Ok(ContentMatch::Equal)) => "本次检查内容一致，不代表可以删除或恢复。",
+                    Ok(Ok(ContentMatch::Different)) => "本次检查内容不同。",
+                    Ok(Err(ContentVerifyError::Cancelled)) => "已取消比较。",
+                    _ => "无法安全比较：记录或文件已变化、离线或无法读取。",
+                });
+            }
+        });
+    }
+}
+
 fn render(
     rows: &gtk::Box,
     status: &gtk::Label,
     slots: [MoveIntentSlot; MOVE_INTENT_SLOTS as usize],
+    review: &Review,
 ) {
     let mut used = 0;
     for (number, slot) in slots.into_iter().enumerate() {
+        let heading = number + 1;
         let detail = match slot {
             MoveIntentSlot::Free => continue,
-            MoveIntentSlot::Unpublished => "尚未写完，可能仍在写入".into(),
-            MoveIntentSlot::Historical(record) => format!(
-                "历史记录：{} → {}",
-                display_path(&record.source_name),
-                display_path(&record.destination_name),
-            ),
-            MoveIntentSlot::UnverifiedParent => "源目录身份不匹配，未验证".into(),
-            MoveIntentSlot::Occupied => "无法读取或未知占用".into(),
+            MoveIntentSlot::Unpublished => "尚未写完，可能仍在写入",
+            MoveIntentSlot::Historical(record) => {
+                let detail = format!(
+                    "{heading:02}  历史记录：{} → {}",
+                    display_path(&record.source_name),
+                    display_path(&record.destination_name),
+                );
+                rows.append(&review.row(number as u8, record, &detail));
+                used += 1;
+                continue;
+            }
+            MoveIntentSlot::UnverifiedParent => "源目录身份不匹配，未验证",
+            MoveIntentSlot::Occupied => "无法读取或未知占用",
         };
         used += 1;
-        rows.append(&label(&format!("{:02}  {detail}", number + 1)));
+        rows.append(&label(&format!("{heading:02}  {detail}")));
     }
     status.set_text(&format!("已占用 {used}/{MOVE_INTENT_SLOTS}"));
     if used == 0 {
@@ -94,7 +201,9 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
             "源目录：{}",
             display_path(shown.as_os_str())
         )));
-        pane.append(&label("仅查看此目录，不检查目标，不恢复或删除文件。"));
+        pane.append(&label(
+            "刷新仅查看此目录，不检查目标。仅在主动比较时读取文件，不恢复或删除。",
+        ));
 
         let status = label("");
         status.set_hexpand(true);
@@ -138,6 +247,22 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
         let rows_ref = rows.downgrade();
         let status_ref = status.downgrade();
         let busy = busy.clone();
+        let cancel = Rc::new(RefCell::<Option<Cancellation>>::new(None));
+        let cancel_on_hide = cancel.clone();
+        window.connect_hide(move |_| {
+            if let Some(token) = cancel_on_hide.borrow().as_ref() {
+                token.cancel();
+            }
+        });
+        let review = Review {
+            directory: directory.clone(),
+            shown: shown.clone(),
+            window: window_ref.clone(),
+            rows: rows_ref.clone(),
+            refresh: refresh.downgrade(),
+            busy: busy.clone(),
+            cancel,
+        };
         refresh.connect_clicked(move |refresh| {
             let Some((rows, status)) = rows_ref.upgrade().zip(status_ref.upgrade()) else {
                 return;
@@ -170,6 +295,7 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
                 refresh.downgrade(),
                 busy.clone(),
             );
+            let review = review.clone();
             glib::spawn_future_local(async move {
                 let result = receive.await;
                 busy.set(false);
@@ -183,7 +309,7 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
                 };
                 refresh.set_sensitive(true);
                 match result {
-                    Ok(Ok(slots)) => render(&rows, &status, slots),
+                    Ok(Ok(slots)) => render(&rows, &status, slots, &review),
                     _ => status.set_text("无法安全读取此目录的移动记录。"),
                 }
             });
