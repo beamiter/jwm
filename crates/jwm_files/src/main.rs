@@ -1975,12 +1975,7 @@ mod wayland_acceptance {
         }
     }
 
-    fn tab_to(
-        popup: &gtk::Window,
-        target: &gtk::Widget,
-        key: &impl Fn(&str),
-        description: &str,
-    ) {
+    fn tab_to(popup: &gtk::Window, target: &gtk::Widget, key: &impl Fn(&str), description: &str) {
         let focused = || {
             descendants(popup.upcast_ref())
                 .into_iter()
