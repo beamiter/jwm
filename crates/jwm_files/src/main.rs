@@ -553,7 +553,23 @@ fn open_window(
 type RevealCallback = Box<dyn FnOnce(Result<(), &'static str>)>;
 struct RevealRequest {
     name: OsString,
+    indexed: Option<IndexedReveal>,
     complete: Option<RevealCallback>,
+}
+
+struct IndexedReveal {
+    parent: FileIdentity,
+    item: FileIdentity,
+    current: Box<dyn Fn() -> bool>,
+}
+
+impl IndexedReveal {
+    fn matches(&self, parent: Option<&DirectoryHandle>, entry: &FileEntry) -> bool {
+        (self.current)()
+            && parent.is_some_and(|parent| parent.identity() == self.parent)
+            && entry.kind == FileKind::Regular
+            && entry.identity == Some(self.item)
+    }
 }
 
 impl RevealRequest {
@@ -938,7 +954,7 @@ fn open_window_with_tabs(
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
     preview_ui::install(&window, &state, &selection, &views, &status);
     properties_ui::install(&window, &state, &selection, &status);
-    index_search_ui::install(&window, &state, &status);
+    index_search_ui::install(&window, &state, &status, home, special, copy_buffer);
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);
@@ -1378,7 +1394,12 @@ fn open_window_with_tabs(
                         restore_row = snapshot
                             .entries
                             .iter()
-                            .position(|entry| entry.name == request.name)
+                            .position(|entry| {
+                                entry.name == request.name
+                                    && request.indexed.as_ref().is_none_or(|indexed| {
+                                        indexed.matches(snapshot.local_parent.as_deref(), entry)
+                                    })
+                            })
                             .map(|row| (row, id));
                         scroll_revealed_row = restore_row.is_some();
                     }
@@ -1477,6 +1498,18 @@ fn open_window_with_tabs(
                                     && selection.selected() == row
                             },
                         );
+                        let superseded = request.borrow().as_ref().is_some_and(|request| {
+                            request.indexed.as_ref().is_some_and(|indexed| !(indexed.current)())
+                        });
+                        if superseded {
+                            if let Some((_, selection)) = valid {
+                                selection.set_selected(gtk::INVALID_LIST_POSITION);
+                            }
+                            if let Some(request) = request.take() {
+                                request.reply(Err("The indexed selection changed"));
+                            }
+                            return glib::ControlFlow::Break;
+                        }
                         let visible = valid.as_ref().is_some_and(|(_, selection)| {
                             reveal.item.upgrade().is_some_and(|item| {
                                 item.position() == row
@@ -5408,6 +5441,7 @@ mod wayland_acceptance {
             &copy_ui::CopyBuffer::default(),
             Some(RevealRequest {
                 name: reveal_name.into(),
+                indexed: None,
                 complete: Some(Box::new({
                     let reveal_reply = reveal_reply.clone();
                     move |result| {
@@ -5627,6 +5661,94 @@ mod wayland_acceptance {
         println!(
             "GTK4 Wayland scoped filename search: local Unicode result, no external or hidden results"
         );
+
+        let reveal_scope = root.join("search-reveal-scope");
+        let alpha = reveal_scope.join("alpha");
+        let beta = reveal_scope.join("beta");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+        let duplicate = "交接.txt";
+        fs::write(alpha.join(duplicate), b"alpha").unwrap();
+        fs::write(beta.join(duplicate), b"beta").unwrap();
+        navigate(&reveal_scope);
+        at(&reveal_scope, "▸ alpha");
+        let panel_title = "JWM Files · 查找子目录文件名";
+        let lookup = || {
+            action("win.search-subdirectories");
+            let panel = app
+                .windows()
+                .into_iter()
+                .find(|window| window.is_visible() && window.title().as_deref() == Some(panel_title))
+                .unwrap();
+            let field = |name: &str| {
+                descendants(panel.upcast_ref())
+                    .into_iter()
+                    .find(|widget| widget.widget_name().as_str() == name)
+                    .unwrap()
+            };
+            let query = field("jwm-files-index-query")
+                .downcast::<gtk::Entry>()
+                .unwrap();
+            let results = field("jwm-files-index-results")
+                .downcast::<gtk::ListBox>()
+                .unwrap();
+            let reveal = field("jwm-files-index-reveal")
+                .downcast::<gtk::Button>()
+                .unwrap();
+            let info = field("jwm-files-index-status")
+                .downcast::<gtk::Label>()
+                .unwrap();
+            query.set_text("交接");
+            query.emit_activate();
+            until(
+                || results.row_at_index(1).is_some(),
+                "two exact search reveal rows",
+            );
+            assert!(results.row_at_index(2).is_none());
+            for (index, expected) in ["alpha/交接.txt", "beta/交接.txt"].into_iter().enumerate() {
+                let row = results.row_at_index(index as i32).unwrap();
+                let actual = row.child().and_downcast::<gtk::Label>().unwrap();
+                assert_eq!(actual.text().as_str(), expected);
+            }
+            (panel, results, reveal, info)
+        };
+        let (stale_panel, stale_rows, stale_reveal, stale_info) = lookup();
+        stale_rows.select_row(stale_rows.row_at_index(1).as_ref());
+        fs::rename(beta.join(duplicate), root.join("old-reveal-beta.txt")).unwrap();
+        fs::write(beta.join(duplicate), b"new beta").unwrap();
+        let old_window_count = app.windows().len();
+        stale_reveal.emit_clicked();
+        until(
+            || stale_info.text().as_str() == "文件已变化或不能定位，请重新搜索。",
+            "stale search reveal rejected",
+        );
+        assert_eq!(app.windows().len(), old_window_count);
+        stale_panel.close();
+        until(|| !stale_panel.is_mapped(), "stale search reveal close");
+        let (fresh_panel, fresh_rows, fresh_reveal, _) = lookup();
+        fresh_rows.select_row(fresh_rows.row_at_index(1).as_ref());
+        fresh_reveal.emit_clicked();
+        until(|| !fresh_panel.is_mapped(), "fresh indexed item selected");
+        let beta_title = format!("JWM Files · {}", beta.display());
+        let target = app
+            .windows()
+            .into_iter()
+            .find(|window| window.title().as_deref() == Some(beta_title.as_str()))
+            .unwrap();
+        let selected = descendants(target.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
+            .filter_map(|list| list.model().and_downcast::<gtk::SingleSelection>())
+            .find_map(|selection| selection.selected_item().and_downcast::<glib::BoxedAnyObject>())
+            .unwrap();
+        assert_eq!(
+            selected.borrow::<row_model::RowPresentation>().name.as_str(),
+            duplicate
+        );
+        target.close();
+        assert_eq!(fs::read(beta.join(duplicate)).unwrap(), b"new beta");
+        assert_eq!(fs::read(alpha.join(duplicate)).unwrap(), b"alpha");
+        println!("GTK4 Wayland scoped search reveal: replaced item refused; rebuilt exact sibling revealed");
 
         let batch_source = root.join("batch-source");
         let batch_target = root.join("batch-target");

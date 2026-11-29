@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use jwm_file_core::{
-    Cancellation, FileIdentity, ListError, WalkOptions, WalkSummary, visit_local_index,
+    Cancellation, FileIdentity, FileKind, ListError, WalkOptions, WalkSummary, visit_local_index,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::ffi::OsString;
@@ -35,6 +35,15 @@ impl From<rusqlite::Error> for IndexError {
     fn from(value: rusqlite::Error) -> Self {
         Self::Sql(value)
     }
+}
+
+/// Metadata observed during a complete index walk. It is not a live handle or
+/// authorization to operate on the current pathname.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexedItem {
+    pub identity: FileIdentity,
+    pub parent_identity: FileIdentity,
+    pub regular: bool,
 }
 
 pub struct NameIndex {
@@ -114,7 +123,14 @@ impl NameIndex {
         let summary = visit_local_index(&root, identity, options, cancel, |entry| {
             byte_count = byte_count.saturating_add(entry.relative.as_os_str().as_bytes().len());
             if byte_count <= MAX_STAGED_PATH_BYTES {
-                names.push(entry.relative.to_path_buf());
+                names.push((
+                    entry.relative.to_path_buf(),
+                    IndexedItem {
+                        identity: entry.identity,
+                        parent_identity: entry.parent_identity,
+                        regular: entry.kind == FileKind::Regular,
+                    },
+                ));
             }
         })
         .map_err(IndexError::Walk)?;
@@ -132,7 +148,7 @@ impl NameIndex {
         &mut self,
         id: i64,
         scope: IndexScope,
-        names: &[PathBuf],
+        names: &[(PathBuf, IndexedItem)],
         cancel: &Cancellation,
     ) -> Result<IndexScope, IndexError> {
         cancel.check().map_err(IndexError::Walk)?;
@@ -152,9 +168,11 @@ impl NameIndex {
         }
         transaction.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
         {
-            let mut insert = transaction
-                .prepare("INSERT INTO entries(root_id,raw_key,folded) VALUES (?1,?2,?3)")?;
-            for path in names {
+            let mut insert = transaction.prepare(
+                "INSERT INTO entries(root_id,raw_key,folded,item_identity,parent_identity,regular)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+            )?;
+            for (path, item) in names {
                 cancel.check().map_err(IndexError::Walk)?;
                 let label = path
                     .file_name()
@@ -163,7 +181,10 @@ impl NameIndex {
                 insert.execute(params![
                     id,
                     path.as_os_str().as_bytes(),
-                    label.to_lowercase()
+                    label.to_lowercase(),
+                    encode_identity(item.identity).as_slice(),
+                    encode_identity(item.parent_identity).as_slice(),
+                    item.regular,
                 ])?;
             }
         }
@@ -211,6 +232,38 @@ impl NameIndex {
         Ok(raw)
     }
 
+    /// Lookup by the exact native relative key, in the current complete generation.
+    /// Callers must revalidate live ancestry and the item before showing a reveal.
+    pub fn observed_regular(
+        &self,
+        id: i64,
+        scope: IndexScope,
+        raw_key: &[u8],
+    ) -> Result<Option<IndexedItem>, IndexError> {
+        self.root_for(id, scope)?;
+        if raw_key.is_empty() || raw_key.len() > 4096 || raw_key.contains(&0) {
+            return Ok(None);
+        }
+        let saved = self
+            .connection
+            .query_row(
+                "SELECT item_identity,parent_identity FROM entries
+                 WHERE root_id=?1 AND raw_key=?2 AND regular=1",
+                params![id, raw_key],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        saved
+            .map(|(item, parent)| {
+                Ok(IndexedItem {
+                    identity: decode_identity(&item).ok_or(IndexError::Incomplete)?,
+                    parent_identity: decode_identity(&parent).ok_or(IndexError::Incomplete)?,
+                    regular: true,
+                })
+            })
+            .transpose()
+    }
+
     fn root_for(&self, id: i64, scope: IndexScope) -> Result<(PathBuf, FileIdentity), IndexError> {
         let (raw, encoded) = self
             .connection
@@ -222,13 +275,17 @@ impl NameIndex {
             )
             .optional()?
             .ok_or(IndexError::StaleScope)?;
-        let (device, inode) = encoded.split_at_checked(8).ok_or(IndexError::InvalidRoot)?;
-        let identity = FileIdentity {
-            device: u64::from_le_bytes(device.try_into().map_err(|_| IndexError::InvalidRoot)?),
-            inode: u64::from_le_bytes(inode.try_into().map_err(|_| IndexError::InvalidRoot)?),
-        };
+        let identity = decode_identity(&encoded).ok_or(IndexError::InvalidRoot)?;
         Ok((PathBuf::from(OsString::from_vec(raw)), identity))
     }
+}
+
+fn decode_identity(encoded: &[u8]) -> Option<FileIdentity> {
+    let (device, inode) = encoded.split_at_checked(8)?;
+    Some(FileIdentity {
+        device: u64::from_le_bytes(device.try_into().ok()?),
+        inode: u64::from_le_bytes(inode.try_into().ok()?),
+    })
 }
 
 fn encode_identity(identity: FileIdentity) -> [u8; 16] {
@@ -362,6 +419,42 @@ mod tests {
             [b"first".as_slice()]
         );
         assert!(index.search(1, complete, "second").unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_exact_keys_keep_distinct_item_and_parent_witnesses() {
+        use std::os::unix::fs::MetadataExt;
+
+        let f = Fixture::new();
+        for dir in ["alpha", "beta"] {
+            fs::create_dir(f.0.join(dir)).unwrap();
+            fs::write(f.0.join(dir).join("note.txt"), dir).unwrap();
+        }
+        std::os::unix::fs::symlink("alpha/note.txt", f.0.join("link.txt")).unwrap();
+        let mut index = NameIndex::memory().unwrap();
+        let start = index.register(1, &f.0, f.identity()).unwrap();
+        let (scope, _) = index
+            .rebuild(1, start, options(), &Cancellation::default())
+            .unwrap();
+        let get = |key: &[u8]| index.observed_regular(1, scope, key).unwrap();
+        let a = get(b"alpha/note.txt").unwrap();
+        let b = get(b"beta/note.txt").unwrap();
+        let meta = fs::metadata(f.0.join("alpha/note.txt")).unwrap();
+        assert_eq!(a.identity.device, meta.dev());
+        assert_eq!(a.identity.inode, meta.ino());
+        assert_eq!(
+            a.parent_identity,
+            DirectoryHandle::open(&f.0.join("alpha")).unwrap().identity()
+        );
+        assert_ne!(a.identity, b.identity);
+        assert_ne!(a.parent_identity, b.parent_identity);
+        assert!(get(b"link.txt").is_none());
+        assert!(get(b"beta").is_none());
+        assert!(get(b"missing").is_none());
+        assert!(matches!(
+            index.observed_regular(1, start, b"alpha/note.txt"),
+            Err(IndexError::StaleScope)
+        ));
     }
 
     #[test]

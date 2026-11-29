@@ -14,6 +14,9 @@ CREATE TABLE entries(
     root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
     raw_key BLOB NOT NULL CHECK (typeof(raw_key) = 'blob'),
     folded TEXT NOT NULL,
+    item_identity BLOB NOT NULL CHECK (typeof(item_identity) = 'blob' AND length(item_identity)=16),
+    parent_identity BLOB NOT NULL CHECK (typeof(parent_identity) = 'blob' AND length(parent_identity)=16),
+    regular INTEGER NOT NULL CHECK (regular in (0, 1)),
     UNIQUE (root_id, raw_key)
 );
 CREATE VIRTUAL TABLE names USING fts5(

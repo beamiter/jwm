@@ -1,6 +1,6 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
 use crate::index_worker::IndexWorker;
-use crate::{Shared, native_path, trash_ui};
+use crate::{IndexedReveal, RevealRequest, Shared, copy_ui, native_path, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -9,18 +9,37 @@ use jwm_file_index::IndexError;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 const TITLE: &str = "JWM Files · 查找子目录文件名";
 
-pub(super) fn install(window: &gtk::ApplicationWindow, state: &Shared, status: &gtk::Label) {
+#[derive(Clone)]
+struct RevealContext {
+    home: PathBuf,
+    special: Vec<(glib::UserDirectory, Option<PathBuf>)>,
+    copy_buffer: copy_ui::CopyBuffer,
+}
+
+pub(super) fn install(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    status: &gtk::Label,
+    home: &Path,
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
+    copy_buffer: &copy_ui::CopyBuffer,
+) {
     let action = gio::SimpleAction::new("search-subdirectories", None);
     let window_ref = window.downgrade();
     let state_ref = Rc::downgrade(state);
     let status_ref = status.downgrade();
     let panel_ref = glib::WeakRef::<gtk::Window>::new();
+    let reveal_context = RevealContext {
+        home: home.to_path_buf(),
+        special: special.to_vec(),
+        copy_buffer: copy_buffer.clone(),
+    };
     action.connect_activate(move |_, _| {
         let (Some(window), Some(state), Some(status)) = (
             window_ref.upgrade(),
@@ -50,7 +69,7 @@ pub(super) fn install(window: &gtk::ApplicationWindow, state: &Shared, status: &
             status.set_text("请先打开一个已载入的本地目录。");
             return;
         };
-        if let Some(panel) = show(&window, &state, &root, &held, &status) {
+        if let Some(panel) = show(&window, &state, &root, &held, &status, &reveal_context) {
             panel_ref.set(Some(&panel));
         }
     });
@@ -96,6 +115,7 @@ fn show(
     root: &Path,
     held: &Arc<DirectoryHandle>,
     status: &gtk::Label,
+    reveal_context: &RevealContext,
 ) -> Option<gtk::Window> {
     let (worker, ready) = match IndexWorker::start(root.to_path_buf(), held.identity()) {
         Ok(ready) => ready,
@@ -165,6 +185,10 @@ fn show(
     copy.set_widget_name("jwm-files-index-copy-path");
     copy.set_sensitive(false);
     footer.append(&copy);
+    let reveal = gtk::Button::with_label("在所在目录中显示");
+    reveal.set_widget_name("jwm-files-index-reveal");
+    reveal.set_sensitive(false);
+    footer.append(&reveal);
     let close = gtk::Button::with_label("关闭");
     let panel_ref = panel.downgrade();
     close.connect_clicked(move |_| {
@@ -175,11 +199,17 @@ fn show(
     footer.append(&close);
     column.append(&footer);
     panel.set_child(Some(&column));
+    let reveal_pending = Rc::new(Cell::new(false));
     {
         let copy = copy.downgrade();
+        let reveal = reveal.downgrade();
+        let reveal_pending = reveal_pending.clone();
         results.connect_row_selected(move |_, row| {
             if let Some(copy) = copy.upgrade() {
                 copy.set_sensitive(row.is_some());
+            }
+            if let Some(reveal) = reveal.upgrade() {
+                reveal.set_sensitive(row.is_some() && !reveal_pending.get());
             }
         });
     }
@@ -219,6 +249,123 @@ fn show(
         });
     }
 
+    {
+        let (panel, results, info) = (panel.downgrade(), results.downgrade(), info.downgrade());
+        let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
+        let (keys, worker) = (keys.clone(), worker.clone());
+        let context = reveal_context.clone();
+        reveal.connect_clicked(move |button| {
+            if reveal_pending.get() || closed.get() || !current(&scope) {
+                return;
+            }
+            let (Some(list), Some(info_live)) = (results.upgrade(), info.upgrade()) else {
+                return;
+            };
+            let Some(row) = list.selected_row() else {
+                return;
+            };
+            let Ok(position) = usize::try_from(row.index()) else {
+                return;
+            };
+            let Some(raw) = keys.borrow().get(position).cloned() else {
+                return;
+            };
+            let relative = PathBuf::from(OsStr::from_bytes(&raw));
+            let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+                return;
+            };
+            let name = name.to_os_string();
+            let parent = scope.1.join(parent);
+            let answer = worker
+                .borrow()
+                .as_ref()
+                .and_then(|worker| worker.reveal(raw).ok());
+            let Some(answer) = answer else {
+                info_live.set_text("定位暂不可用，请重试。");
+                return;
+            };
+            let epoch = generation.get();
+            let still_selected = {
+                let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
+                let (list, row) = (list.downgrade(), row.downgrade());
+                move || {
+                    !closed.get()
+                        && generation.get() == epoch
+                        && current(&scope)
+                        && row.upgrade().is_some_and(|row| {
+                            list.upgrade().and_then(|list| list.selected_row()) == Some(row)
+                        })
+                }
+            };
+            reveal_pending.set(true);
+            button.set_sensitive(false);
+            info_live.set_text("正在核对位置…");
+            let (panel, results, info) = (panel.clone(), results.clone(), info.clone());
+            let button = button.downgrade();
+            let reveal_pending = reveal_pending.clone();
+            let context = context.clone();
+            glib::spawn_future_local(async move {
+                let answer = answer.await;
+                let finish = move || {
+                    reveal_pending.set(false);
+                    if let (Some(button), Some(list)) = (button.upgrade(), results.upgrade()) {
+                        button.set_sensitive(list.selected_row().is_some());
+                    }
+                };
+                if !still_selected() {
+                    finish();
+                    return;
+                }
+                let (Some(panel), Some(info)) = (panel.upgrade(), info.upgrade()) else {
+                    finish();
+                    return;
+                };
+                let Ok(Ok(Some(witness))) = answer else {
+                    info.set_text("文件已变化或不能定位，请重新搜索。");
+                    finish();
+                    return;
+                };
+                let Some(app) = panel.application() else {
+                    finish();
+                    return;
+                };
+                let selection_guard = Rc::new(still_selected);
+                let success = panel.downgrade();
+                let failed = info.downgrade();
+                crate::open_window_with_reveal(
+                    &app,
+                    &parent,
+                    &context.home,
+                    &context.special,
+                    &context.copy_buffer,
+                    Some(RevealRequest {
+                        name,
+                        indexed: Some(IndexedReveal {
+                            parent: witness.parent_identity,
+                            item: witness.identity,
+                            current: Box::new({
+                                let selection_guard = selection_guard.clone();
+                                move || selection_guard()
+                            }),
+                        }),
+                        complete: Some(Box::new(move |result| {
+                            finish();
+                            if !selection_guard() {
+                                return;
+                            }
+                            if result.is_ok() {
+                                if let Some(panel) = success.upgrade() {
+                                    panel.close();
+                                }
+                            } else if let Some(info) = failed.upgrade() {
+                                info.set_text("文件已变化或不能定位，请重新搜索。");
+                            }
+                        })),
+                    }),
+                );
+            });
+        });
+    }
     {
         let (worker, closed, queued) = (worker.clone(), closed.clone(), queued.clone());
         panel.connect_close_request(move |_| {
