@@ -4319,7 +4319,6 @@ mod wayland_acceptance {
             "GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged"
         );
 
-
         let second_folder = root.join(std::ffi::OsString::from_vec(b"move-backup-\xff".to_vec()));
         fs::create_dir(&second_folder).unwrap();
         let second_file = second_folder.join("offline-copy.txt");
