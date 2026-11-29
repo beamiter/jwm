@@ -15,6 +15,13 @@ const MAX_QUERY_CHARS: usize = 128;
 const MAX_STAGED_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REGISTERED_ROOTS: i64 = 8;
 
+// Drive selective filename searches from FTS, not one FTS probe per candidate
+// path. The raw-key bound otherwise favors the entries covering index first.
+const TRIGRAM_PAGE_SQL: &str = "SELECT e.raw_key FROM names
+    CROSS JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
+    WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
+    ORDER BY e.raw_key LIMIT ?4";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexScope {
     incarnation: [u8; 16],
@@ -250,13 +257,8 @@ impl NameIndex {
                 folded,
             )
         } else {
-            (
-                "SELECT e.raw_key FROM names
-                 JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
-                 WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
-                 ORDER BY e.raw_key LIMIT ?4",
-                format!("\"{}\"", folded.replace('"', "\"\"")),
-            )
+            let phrase = format!("\"{}\"", folded.replace('"', "\"\""));
+            (TRIGRAM_PAGE_SQL, phrase)
         };
         let after = cursor.map_or(&[][..], |cursor| cursor.after.as_slice());
         let mut stmt = self.connection.prepare(sql)?;
@@ -505,6 +507,29 @@ mod tests {
             index.observed_regular(1, start, b"alpha/note.txt"),
             Err(IndexError::StaleScope)
         ));
+    }
+
+    #[test]
+    fn trigram_pagination_drives_from_fts_before_the_exact_path_lookup() {
+        let index = NameIndex::memory().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {TRIGRAM_PAGE_SQL}");
+        let mut stmt = index.connection.prepare(&sql).unwrap();
+        let binds = params![1, "\"机房交接\"", &b"project/a"[..], 51];
+        let plan = stmt
+            .query_map(binds, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let fts = plan
+            .iter()
+            .position(|detail| detail.contains("names VIRTUAL TABLE INDEX"));
+        let item = plan
+            .iter()
+            .position(|detail| detail.contains("e USING INTEGER PRIMARY KEY"));
+        assert!(
+            matches!((fts, item), (Some(fts), Some(item)) if fts < item),
+            "{plan:?}"
+        );
     }
 
     #[test]
