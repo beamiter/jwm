@@ -4473,7 +4473,12 @@ mod wayland_acceptance {
             wave.extend_from_slice(&sample.to_le_bytes());
         }
         fs::write(wavs.join("01-tone.WAV"), &wave).unwrap();
-        fs::write(wavs.join("02-broken.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        fs::write(
+            wavs.join("02-ffmpeg.wav"),
+            include_bytes!("../../jwm_file_core/tests/fixtures/wav-ffmpeg-96000-16frames.wav"),
+        )
+        .unwrap();
+        fs::write(wavs.join("03-broken.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
         navigate(&wavs);
         at(&wavs, "01-tone.WAV");
         grid_selection.set_selected(0);
@@ -4503,6 +4508,22 @@ mod wayland_acceptance {
         assert!(picture.paintable().is_none());
 
         grid_selection.set_selected(1);
+        action("win.quick-preview");
+        let quiet = format!(
+            "峰值波形（从左到右）\n{}\n\n此预览不播放声音。",
+            "·".repeat(16)
+        );
+        until(
+            || {
+                label("WAV · 0.00 秒 · 96000 Hz · 2 声道 · 16 位 PCM")
+                    && preview_text().as_str() == quiet
+            },
+            "valid high-rate FFmpeg extensible PCM preview",
+        );
+        println!(
+            "GTK4 Wayland WAV preview: FFmpeg extensible PCM mapped at 96000 Hz without playback"
+        );
+        grid_selection.set_selected(2);
         action("win.quick-preview");
         until(
             || label("只支持 16 位单声道或双声道 PCM WAV 预览。") && preview_text().is_empty(),

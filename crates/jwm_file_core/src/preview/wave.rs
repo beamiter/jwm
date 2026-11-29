@@ -34,14 +34,26 @@ fn le32(bytes: &[u8], start: usize) -> Option<u32> {
 }
 
 fn format(bytes: &[u8]) -> Option<Format> {
-    if !matches!(bytes.len(), 16 | 18)
-        || (bytes.len() == 18 && le16(bytes, 16)? != 0)
-        || le16(bytes, 0)? != 1
-        || le16(bytes, 14)? != 16
-    {
+    const PCM_GUID: &[u8; 16] = b"\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71";
+    let channels = le16(bytes, 2)?;
+    if le16(bytes, 14)? != 16 {
         return None;
     }
-    let channels = le16(bytes, 2)?;
+    match (le16(bytes, 0)?, bytes.len()) {
+        (1, 16) => {}
+        (1, 18) if le16(bytes, 16)? == 0 => {}
+        (0xfffe, 40)
+            if le16(bytes, 16)? == 22
+                && le16(bytes, 18)? == 16
+                && bytes.get(24..40)? == PCM_GUID =>
+        {
+            let mask = le32(bytes, 20)?;
+            if mask != 0 && (mask & !0x0003_ffff != 0 || mask.count_ones() != u32::from(channels)) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
     let sample_rate = le32(bytes, 4)?;
     let stride = u32::from(channels) * 2;
     if !(1..=2).contains(&channels)
@@ -170,5 +182,37 @@ mod tests {
             decode(&bytes, &cancel),
             Err(PreviewError::Cancelled)
         ));
+    }
+
+    // FFmpeg 7.1.5, anullsrc stereo, atrim=end_sample=16, pcm_s16le.
+    const FFMPEG_48000: &[u8] =
+        include_bytes!("../../tests/fixtures/wav-ffmpeg-48000-16frames.wav");
+
+    const FFMPEG_96000: &[u8] =
+        include_bytes!("../../tests/fixtures/wav-ffmpeg-96000-16frames.wav");
+
+    #[test]
+    fn wave_accepts_ffmpeg_classic_and_extensible_pcm() {
+        for (file, rate) in [(FFMPEG_48000, 48_000), (FFMPEG_96000, 96_000)] {
+            let preview = decode(file, &Cancellation::default()).unwrap();
+            assert_eq!(
+                (preview.channels, preview.sample_rate, preview.frames),
+                (2, rate, 16)
+            );
+            assert_eq!(preview.peaks, [0; 16]);
+        }
+    }
+
+    #[test]
+    fn wave_refuses_non_pcm_or_inconsistent_extensible_metadata() {
+        let cancel = Cancellation::default();
+        for (pos, byte) in [(36, 21), (38, 15), (40, 1), (43, 8), (44, 3), (59, 0)] {
+            let mut bytes = FFMPEG_96000.to_vec();
+            bytes[pos] = byte;
+            assert!(matches!(
+                decode(&bytes, &cancel),
+                Err(PreviewError::NotPcmWave)
+            ));
+        }
     }
 }
