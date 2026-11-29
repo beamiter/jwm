@@ -23,7 +23,23 @@ cleanup() {
     if [[ -f "$weston_log" ]]; then tail -n 80 "$weston_log" >&2; fi
     if [[ -f "$client_log" ]]; then tail -n 120 "$client_log" >&2; fi
   fi
-  rm -rf -- "$fixture"
+  # The private D-Bus session may stop before its document portal releases
+  # the FUSE mount. Do not traverse it or count teardown in the measurements.
+  local documents="$fixture/run/doc"
+  if [[ "$benchmark" == true ]]; then
+    for _ in {1..50}; do
+      if ! findmnt --kernel --nocanonicalize --mountpoint "$documents" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    if findmnt --kernel --nocanonicalize --mountpoint "$documents" >/dev/null 2>&1; then
+      echo 'Private Wayland benchmark document portal did not unmount' >&2
+      exit 1
+    fi
+  fi
+  rm -rf --one-file-system -- "$fixture"
+  exit "$result"
 }
 trap cleanup EXIT
 
