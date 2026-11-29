@@ -417,6 +417,10 @@ scan cannot complete, Files shows an error instead of partial results.
 If Enter is pressed before the index is ready, Files keeps one explicit
 request for the unchanged query.
 
+The [filename-search acceptance protocol](file-workspace-search-benchmark.md)
+uses a deterministic 10,000-file fixture to measure whether a user can find
+and open the correct duplicate, not just how quickly the index builds.
+
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current
