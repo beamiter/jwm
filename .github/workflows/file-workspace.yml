@@ -57,13 +57,14 @@ jobs:
   gtk-browser:
     name: File Workspace GTK4 browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
@@ -138,14 +139,46 @@ jobs:
             JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root" \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
+      - name: Determine whether this PR changes the Quick Preview pipeline
+        if: github.event_name == 'pull_request'
+        id: preview-changes
+        run: |
+          git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
+          if git diff --quiet HEAD^1 HEAD -- \
+            .github/workflows/file-workspace.yml \
+            crates/jwm_files/Cargo.toml crates/jwm_files/Cargo.lock \
+            crates/jwm_file_core/Cargo.toml crates/jwm_file_core/src/preview.rs \
+            crates/jwm_files/src/preview_ui.rs \
+            crates/jwm_files/tests/make-preview-benchmark-corpus.py \
+            crates/jwm_files/tests/preview-x11-pixel-pilot.py; then
+            echo 'compare=false' >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            test "$rc" -eq 1
+            echo 'compare=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the optimized Files binary for the Quick Preview comparison
+        if: steps.preview-changes.outputs.compare == 'true'
+        working-directory: crates/jwm_files
+        timeout-minutes: 10
+        run: cargo build --release --locked
       - name: Validate painted image content in the private X11 Quick Preview pilot
         working-directory: crates/jwm_files
         timeout-minutes: 3
+        env:
+          COMPARE_OPTIMIZED: ${{ steps.preview-changes.outputs.compare }}
         run: |
           fixture="$(mktemp -d)"
           trap 'rm -rf -- "$fixture"' EXIT
           /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
-            export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
-            /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$1" "$2"
-          ' preview-pilot "$PWD/target/debug/jwm-files" "$fixture/corpus"
+          run_pilot() {
+            printf 'JWM Files preview profile: %s\n' "$1"
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+              export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+              /usr/bin/python3 tests/preview-x11-pixel-pilot.py "$1" "$2"
+            ' preview-pilot "$PWD/target/$1/jwm-files" "$fixture/corpus"
+          }
+          run_pilot debug
+          if [[ "$COMPARE_OPTIMIZED" == true ]]; then
+            run_pilot release
+          fi
