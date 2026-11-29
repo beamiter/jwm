@@ -149,7 +149,8 @@ Select a bookmark to open its exact native path. It does not edit or create
 bookmark files, fall back to legacy files, mount anything, or show remote
 URI schemes. The panel shows up to 64 distinct local paths in source order.
 If multiple bookmarks have the same label, their paths appear below the label
-so you can tell them apart without hovering.
+so you can tell them apart without hovering. Each bookmark also exposes its
+label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
 
 ### Already-mounted locations

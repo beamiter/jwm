@@ -3640,6 +3640,7 @@ mod wayland_acceptance {
                 .collect::<Vec<_>>()
         };
         assert_eq!(labels(&rows[2]), ["唯一书签"]);
+        gtk_bookmarks::assert_accessible(&rows[2], "唯一书签", &start.display().to_string());
         assert_eq!(window.title().as_deref(), Some(first_title.as_str()));
         for (button, target, leaf) in [
             (&rows[0], &next, "after.txt"),
@@ -3649,6 +3650,7 @@ mod wayland_acceptance {
                 labels(button),
                 ["测试书签".to_string(), target.display().to_string()]
             );
+            gtk_bookmarks::assert_accessible(button, "测试书签", &target.display().to_string());
             button.emit_clicked();
             let title = format!("JWM Files · {}", target.display());
             until(
@@ -3674,6 +3676,9 @@ mod wayland_acceptance {
         );
         println!(
             "GTK4 Wayland bookmark labels: duplicate labels exposed distinct paths and opened exact folders"
+        );
+        println!(
+            "GTK4 Wayland bookmark accessibility: all labels and complete target descriptions match"
         );
 
         assert_eq!(app.accels_for_action("win.comparison-pane").len(), 1);
