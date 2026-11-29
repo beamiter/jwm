@@ -3738,7 +3738,10 @@ mod wayland_acceptance {
             "deleted bookmark focus safely returned to the expander",
         );
         xdo(&["key", "--clearmodifiers", "space"]);
-        until(|| !pane.is_expanded(), "Space acts on the expander after deletion");
+        until(
+            || !pane.is_expanded(),
+            "Space acts on the expander after deletion",
+        );
         assert!(opened.borrow().is_none());
         assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
 
