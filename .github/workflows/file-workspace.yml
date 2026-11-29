@@ -96,7 +96,7 @@ jobs:
         id: gtk-bookmark-pilot
         run: |
           git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
-          if git diff --quiet HEAD^1 HEAD -- crates/jwm_files/tests/nemo-bookmark-pilot.py; then
+          if git diff --quiet HEAD^1 HEAD -- crates/jwm_files/tests/nemo-bookmark-pilot.py crates/jwm_files/src/gtk_bookmarks.rs; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?

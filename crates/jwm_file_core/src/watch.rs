@@ -1,8 +1,8 @@
 use crate::DirectoryHandle;
-use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
-use std::io;
-use std::mem::MaybeUninit;
+use std::{ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectoryChange {
@@ -40,10 +40,47 @@ impl DirectoryWatch {
         Ok(Self(fd))
     }
 
+    /// Wait for changes to one child, or invalidation of the directory itself.
+    /// A readable or closed stop stream wins even if inotify was also ready.
+    pub fn wait_for_child_change(
+        &self,
+        stop: &impl AsFd,
+        name: &OsStr,
+    ) -> io::Result<Option<DirectoryChange>> {
+        let mut fds = [
+            PollFd::new(stop, PollFlags::IN),
+            PollFd::new(&self.0, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if !fds[0].revents().is_empty() {
+                return Ok(None);
+            }
+            let ready = fds[1].revents();
+            if ready.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+                return Ok(Some(DirectoryChange::Invalidated));
+            }
+            if ready.contains(PollFlags::IN) {
+                let changed = self.read_change_matching(Some(name))?;
+                if changed != DirectoryChange::Unchanged {
+                    return Ok(Some(changed));
+                }
+            }
+        }
+    }
+
     /// Drain complete read batches and summarize changes, without maintaining
     /// a path delta from untrusted event names. The bound applies between
     /// kernel reads; any unread kernel events remain for the next call.
     pub fn read_change(&self) -> io::Result<DirectoryChange> {
+        self.read_change_matching(None)
+    }
+
+    fn read_change_matching(&self, name: Option<&OsStr>) -> io::Result<DirectoryChange> {
         let mut buf = [MaybeUninit::uninit(); 4096];
         let mut reader = Reader::new(&self.0, &mut buf);
         let mut change = DirectoryChange::Unchanged;
@@ -60,7 +97,14 @@ impl DirectoryWatch {
                             | ReadFlags::IGNORED,
                     ) {
                         change = DirectoryChange::Invalidated;
-                    } else if change == DirectoryChange::Unchanged {
+                    } else if change == DirectoryChange::Unchanged
+                        && (flags.contains(ReadFlags::QUEUE_OVERFLOW)
+                            || name.is_none_or(|name| {
+                                event.file_name().is_some_and(|event_name| {
+                                    event_name.to_bytes() == name.as_bytes()
+                                })
+                            }))
+                    {
                         change = DirectoryChange::Dirty;
                     }
                 }

@@ -3598,6 +3598,68 @@ mod wayland_acceptance {
         assert_eq!(fs::read(&bookmarks_file).unwrap(), original);
         window.close();
         println!("GTK4 X11 bookmark migration: two exact marker rows opened and both returned");
+
+        let watch_config = root.join("live-bookmark-config");
+        fs::create_dir(&watch_config).unwrap();
+        let opened = Rc::new(RefCell::new(None));
+        let pane = gtk_bookmarks::install(watch_config.clone(), {
+            let opened = opened.clone();
+            move |path| *opened.borrow_mut() = Some(path)
+        });
+        let live = gtk::Window::builder().child(&pane).build();
+        live.present();
+        let empty = || {
+            descendants(pane.upcast_ref()).into_iter().any(|widget| {
+                widget
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|label| label.text().as_str() == "没有本地 GTK 书签。")
+            })
+        };
+        let row_for = |path: &Path| {
+            let expected = path.to_str().unwrap();
+            descendants(pane.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|button| button.tooltip_text().as_deref() == Some(expected))
+        };
+        pane.set_expanded(true);
+        until(empty, "empty GTK bookmark list without a gtk-3.0 directory");
+
+        let left = root.join("JWM 素材/Assets");
+        let right = root.join("Doggy 素材/Assets");
+        let encode = |path: &Path| format!("{}\n", gio::File::for_path(path).uri());
+        let staged = watch_config.join("staged");
+        let directory = watch_config.join("gtk-3.0");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("bookmarks"), encode(&left)).unwrap();
+        fs::rename(&staged, &directory).unwrap();
+        until(
+            || row_for(&left).is_some(),
+            "bookmarks appeared after gtk-3.0 atomic creation",
+        );
+        let moved = directory.join("replacement");
+        let source = directory.join("bookmarks");
+        fs::write(&moved, encode(&right)).unwrap();
+        fs::rename(&moved, &source).unwrap();
+        until(
+            || row_for(&left).is_none() && row_for(&right).is_some(),
+            "bookmarks refreshed after atomic replacement",
+        );
+        row_for(&right).unwrap().emit_clicked();
+        assert_eq!(opened.borrow().as_deref(), Some(right.as_path()));
+        assert_eq!(fs::read(&source).unwrap(), encode(&right).as_bytes());
+
+        pane.set_expanded(false);
+        fs::remove_file(&source).unwrap();
+        pane.set_expanded(true);
+        until(
+            || empty() && row_for(&right).is_none(),
+            "reopening did not reuse stale rows",
+        );
+        live.close();
+        println!(
+            "GTK4 X11 live bookmarks: first creation, atomic replacement and reopen kept exact paths read-only"
+        );
     }
 
     #[test]

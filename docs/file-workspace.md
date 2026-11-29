@@ -158,6 +158,10 @@ If multiple bookmarks have the same label, their paths appear below the label
 so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
+While the section is expanded, changes to the shared bookmark file refresh
+it automatically, including an atomically replaced file or the first creation
+of `gtk-3.0` under an existing config directory. It stops watching when
+collapsed. If the configuration cannot be watched, expand it again to reload.
 
 The optional installed-file-manager pilot gives Nemo and Nautilus separate
 Xvfb displays, D-Bus sessions, and temporary profiles. Each application writes
