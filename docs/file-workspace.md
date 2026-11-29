@@ -743,8 +743,18 @@ With that button focused, Space switches between source and rendering.
 HTML is escaped; links and images never load external resources. Other
 UTF-8 files, including TSX, remain plain text. The preview does not
 execute any file and reports when only a truncated prefix is shown.
-Image and WAV previews use separate format-specific paths. Video preview\nand audio playback are not yet supported.\n\n### WAV Quick Preview\n\nSpace can show a duration, sample rate, channel count, and peak envelope for\nlocal mono or stereo 16-bit PCM WAV files up to 8 MiB (8–192 kHz), including
-classic PCM and WAVE_FORMAT_EXTENSIBLE with the PCM subtype and 16 valid bits. The\nenvelope summarizes consecutive frame ranges without playing sound. Unsupported\nor malformed WAV files show an explicit error. The worker reads the same\nverified local regular file as text and image previews; no media backend or\nexternal application is launched.
+Image and WAV previews use separate format-specific paths. Video preview
+and audio playback are not yet supported.
+
+### WAV Quick Preview
+
+Space can show a duration, sample rate, channel count, bit depth, and peak
+envelope for local mono or stereo 16-bit or packed 24-bit PCM WAV files up to
+8 MiB (8–192 kHz), including classic PCM and WAVE_FORMAT_EXTENSIBLE with the
+PCM subtype and a valid-bit count equal to the container bit depth. The peak
+display uses the same normalized scale for both depths. Unsupported or
+malformed WAV files show an explicit error. The worker reads the verified
+local regular file without playing sound or launching another application.
 
 ### PNG and JPEG Quick Preview
 
