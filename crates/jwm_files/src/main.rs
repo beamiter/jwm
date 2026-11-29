@@ -3541,7 +3541,10 @@ mod wayland_acceptance {
             .find_map(|widget| {
                 let list = widget.downcast::<gtk::ListView>().ok()?;
                 let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
-                selection.model()?.downcast::<row_model::FileRowModel>().ok()
+                selection
+                    .model()?
+                    .downcast::<row_model::FileRowModel>()
+                    .ok()
             })
             .unwrap();
         let at = |path: &Path, name: &str| {
@@ -3566,7 +3569,10 @@ mod wayland_acceptance {
         };
         until(|| rows().len() == 2, "two real Nemo bookmarks");
         let rows = rows();
-        for (ancestor, marker) in [("JWM 素材", "from-jwm.txt"), ("Doggy 素材", "from-doggy.txt")] {
+        for (ancestor, marker) in [
+            ("JWM 素材", "from-jwm.txt"),
+            ("Doggy 素材", "from-doggy.txt"),
+        ] {
             let location = root.join(ancestor).join("Assets");
             let expected = location.display().to_string();
             let matching = rows
@@ -3582,13 +3588,21 @@ mod wayland_acceptance {
                     .is_ok_and(|label| label.text().as_str() == "Assets")
             }));
             row.emit_clicked();
-            until(|| at(&location, marker), "exact Nemo-written bookmark destination");
+            until(
+                || at(&location, marker),
+                "exact Nemo-written bookmark destination",
+            );
             gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
-            until(|| at(&start, "neutral.txt"), "Back after reading Nemo bookmark");
+            until(
+                || at(&start, "neutral.txt"),
+                "Back after reading Nemo bookmark",
+            );
         }
         assert_eq!(fs::read(&bookmarks_file).unwrap(), original);
         window.close();
-        println!("GTK4 X11 Nemo bookmark migration: two exact marker rows opened and both returned");
+        println!(
+            "GTK4 X11 Nemo bookmark migration: two exact marker rows opened and both returned"
+        );
     }
 
     #[test]
