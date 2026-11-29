@@ -3519,9 +3519,14 @@ mod wayland_acceptance {
         let gtk_config = config.join("gtk-3.0");
         fs::create_dir(&gtk_config).unwrap();
         let bookmark_file = gtk_config.join("bookmarks");
+        let disambiguation = root.with_file_name("第二个目录").join("next");
+        fs::create_dir_all(&disambiguation).unwrap();
+        fs::write(disambiguation.join("other-bookmark.txt"), b"other").unwrap();
         let marked = format!(
-            "{} 测试书签\nsmb://invalid.example/share 未列出的远程项\n",
-            gio::File::for_path(&next).uri()
+            "{} 测试书签\n{} 测试书签\n{} 唯一书签\nsmb://invalid.example/share 未列出的远程项\n",
+            gio::File::for_path(&next).uri(),
+            gio::File::for_path(&disambiguation).uri(),
+            gio::File::for_path(&start).uri()
         );
         fs::write(&bookmark_file, &marked).unwrap();
         let app = gtk::Application::builder()
@@ -3609,29 +3614,50 @@ mod wayland_acceptance {
         };
         assert!(buttons().is_empty());
         bookmarks.set_expanded(true);
-        until(|| buttons().len() == 1, "local GTK bookmark shown");
-        let button = buttons().pop().unwrap();
-        assert_eq!(
-            button.child().and_downcast::<gtk::Label>().unwrap().text(),
-            "测试书签"
-        );
+        until(|| buttons().len() == 3, "three local GTK bookmarks shown");
+        let rows = buttons();
+        let labels = |button: &gtk::Button| {
+            descendants(button.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&rows[2]), ["唯一书签"]);
         assert_eq!(window.title().as_deref(), Some(first_title.as_str()));
-        button.emit_clicked();
-        until(
-            || first_label(&main_model).as_deref() == Some("after.txt"),
-            "GTK bookmark opened the exact directory",
-        );
-        let next_title = format!("JWM Files · {}", next.display());
-        assert_eq!(window.title().as_deref(), Some(next_title.as_str()));
+        for (button, target, leaf) in [
+            (&rows[0], &next, "after.txt"),
+            (&rows[1], &disambiguation, "other-bookmark.txt"),
+        ] {
+            assert_eq!(
+                labels(button),
+                ["测试书签".to_string(), target.display().to_string()]
+            );
+            button.emit_clicked();
+            let title = format!("JWM Files · {}", target.display());
+            until(
+                || {
+                    window.title().as_deref() == Some(title.as_str())
+                        && first_label(&main_model).as_deref() == Some(leaf)
+                },
+                "GTK bookmark opened the exact directory",
+            );
+            gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+            until(
+                || {
+                    window.title().as_deref() == Some(first_title.as_str())
+                        && first_label(&main_model).as_deref() == Some("before.txt")
+                },
+                "history returned from the tested GTK bookmark",
+            );
+        }
         assert_eq!(fs::read_to_string(bookmark_file).unwrap(), marked);
         bookmarks.set_expanded(false);
-        gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
-        until(
-            || first_label(&main_model).as_deref() == Some("before.txt"),
-            "history returned from the GTK bookmark",
-        );
         println!(
             "GTK4 Wayland bookmarks: explicit native bookmark navigation preserved GTK configuration"
+        );
+        println!(
+            "GTK4 Wayland bookmark labels: duplicate labels exposed distinct paths and opened exact folders"
         );
 
         assert_eq!(app.accels_for_action("win.comparison-pane").len(), 1);
