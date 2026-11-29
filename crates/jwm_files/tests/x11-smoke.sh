@@ -686,8 +686,8 @@ mkdir -m700 "$root/dnd"
   ' files-dnd "$root/dnd"
 )
 
-# Exercise real GIO default dispatch and rollback without touching any session
-# defaults. The association-enabled desktop file exists only in this fixture.
+# Exercise the shipped opt-in helper, real GIO dispatch and rollback in a
+# disposable XDG profile. The normal desktop entry remains MIME-neutral.
 (
   trial="$root/folder-default-pilot"
   trial_child=
@@ -723,10 +723,12 @@ DESKTOP
   inherited="$XDG_CONFIG_DIRS/mimeapps.list"
   generic="$XDG_CONFIG_HOME/mimeapps.list"
   override="$XDG_CONFIG_HOME/jwm-mimeapps.list"
+  default_helper="$(dirname "$0")/../scripts/jwm-files-default"
   printf '%s\n' '[Default Applications]' 'inode/directory=org.jwm.TestPreviousFolder.desktop;' > "$inherited"
   printf '%s\n' '# unchanged user preference' '[Default Applications]' 'text/plain=org.jwm.TestPreviousFolder.desktop;' > "$generic"
   old_bytes=$(sha256sum "$inherited" "$generic")
-  { cat "$desktop_entry"; printf '\n%s\n' 'MimeType=inode/directory;'; } > "$apps/org.jwm.Files.desktop"
+  install -m644 "$desktop_entry" "$apps/org.jwm.Files.desktop"
+  desktop_bytes=$(sha256sum "$apps/org.jwm.Files.desktop")
   desktop-file-validate "$apps/org.jwm.Files.desktop"
   update-desktop-database "$apps"
 
@@ -743,8 +745,12 @@ DESKTOP
   }
 
   open_with_previous
+  python3 "$default_helper" status --json
+  [[ $(sha256sum "$inherited" "$generic") == "$old_bytes" ]]
+  [[ ! -e "$override" ]]
   rm -- "$trial/original-handler.receipt"
-  printf '%s\n' '[Default Applications]' 'inode/directory=org.jwm.Files.desktop;' > "$override"
+  python3 "$default_helper" enable --json
+  [[ $(sha256sum "$apps/org.jwm.Files.desktop") == "$desktop_bytes" ]]
   [[ $(gio mime inode/directory | sed -n '1p') == *org.jwm.Files.desktop ]]
   timeout 5s gio open "$target"
   trial_window=$(title_id '^JWM Files · .*/- supplied folder % 资料 #$')
@@ -754,9 +760,11 @@ DESKTOP
   [[ ! -e "$trial/original-handler.receipt" ]]
   echo 'GTK4 X11 folder default pilot: GIO launched the native JWM Files window at the exact folder'
 
-  rm -- "$override"
+  python3 "$default_helper" disable --json
   open_with_previous
   [[ $(sha256sum "$inherited" "$generic") == "$old_bytes" ]]
+  [[ $(sha256sum "$apps/org.jwm.Files.desktop") == "$desktop_bytes" ]]
+  [[ ! -e "$override" ]]
   [[ $(gio mime text/plain | sed -n '1p') == *org.jwm.TestPreviousFolder.desktop ]]
   echo 'GTK4 X11 folder default pilot: rollback dispatched to the previous handler and preserved unrelated preferences'
 )

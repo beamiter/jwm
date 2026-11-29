@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Opt-in directory defaults, with a durable, user-preserving inverse.
+
+No third-party Python dependencies. GIO is queried in a fresh process, never
+used to reset a MIME type wholesale. Installation of this command does nothing.
+"""
+
+import argparse
+import base64
+import configparser
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+APP_ID = "org.jwm.Files.desktop"
+MIME = "inode/directory"
+DEFAULT = "Default Applications"
+ADDED = "Added Associations"
+REMOVED = "Removed Associations"
+GROUPS = (DEFAULT, ADDED, REMOVED)
+LIMIT = 4 * 1024 * 1024
+VERSION = 1
+
+
+class SettingsError(Exception):
+    pass
+
+
+def checkpoint(stage):
+    """Test seam: imported crash tests replace this; no environment kill switch."""
+
+
+def absolute_env(name, fallback):
+    value = os.environ.get(name) or str(fallback)
+    if not os.path.isabs(value):
+        raise SettingsError(f"{name} must be an absolute path")
+    return Path(os.path.normpath(value))
+
+
+def profile():
+    home = absolute_env("HOME", Path.home())
+    config = absolute_env("XDG_CONFIG_HOME", home / ".config")
+    data = absolute_env("XDG_DATA_HOME", home / ".local/share")
+    state = absolute_env("XDG_STATE_HOME", home / ".local/state")
+    desktops = []
+    for name in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        if not name:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise SettingsError("XDG_CURRENT_DESKTOP contains an unsafe desktop name")
+        name = name.lower()
+        if name not in desktops:
+            desktops.append(name)
+    scope = config / (desktops[0] + "-mimeapps.list" if desktops else "mimeapps.list")
+    return {"config_home": str(config), "data_home": str(data),
+            "state_home": str(state), "scope_file": str(scope)}
+
+
+def check_parents(path):
+    """Reject symlinks/non-directories before reading or replacing managed files."""
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise SettingsError(f"Refusing non-directory or symlink parent: {parent}")
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def make_parents(path):
+    check_parents(path / "placeholder")
+    missing = []
+    parent = path
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+        sync_directory(directory.parent)
+
+
+def packed(data, mode=0o600):
+    if data is None:
+        return {"data": None, "mode": None, "sha256": None}
+    return {"data": base64.b64encode(data).decode("ascii"), "mode": mode,
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def unpacked(snapshot):
+    try:
+        if snapshot["data"] is None:
+            if snapshot["mode"] is not None or snapshot["sha256"] is not None:
+                raise ValueError("invalid absent snapshot")
+            return None
+        data = base64.b64decode(snapshot["data"], validate=True)
+        if (len(data) > LIMIT or type(snapshot["mode"]) is not int
+                or not 0 <= snapshot["mode"] <= 0o777
+                or hashlib.sha256(data).hexdigest() != snapshot["sha256"]):
+            raise ValueError("snapshot checksum or mode mismatch")
+        return data
+    except (ValueError, TypeError, KeyError) as error:
+        raise SettingsError(f"Invalid journal snapshot: {error}") from error
+
+
+def read_snapshot(path, limit=LIMIT):
+    check_parents(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return packed(None)
+    except OSError as error:
+        raise SettingsError(f"Cannot safely read {path}: {error}") from error
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SettingsError(f"Refusing non-regular or hard-linked file: {path}")
+        data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise SettingsError(f"File is too large: {path}")
+        return packed(data, stat.S_IMODE(info.st_mode) & 0o777)
+
+
+def same(left, right):
+    return left["data"] == right["data"] and left["mode"] == right["mode"]
+
+
+def replace_snapshot(path, expected, desired):
+    """Compare before replacing. External editors need not honor our flock."""
+    if same(expected, desired):
+        return
+    if not same(read_snapshot(path), expected):
+        raise SettingsError(f"File changed concurrently; run recover: {path}")
+    data = unpacked(desired)
+    if data is None:
+        path.unlink()
+        sync_directory(path.parent)
+        return
+    make_parents(path.parent)
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".jwm-files-default-", dir=path.parent)
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), desired["mode"])
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not same(read_snapshot(path), expected):
+            raise SettingsError(f"File changed concurrently; run recover: {path}")
+        os.replace(temporary, path)
+        temporary = None
+        sync_directory(path.parent)
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+class MimeFile:
+    """Lossless edits of one MIME key; ambiguity is an error, never a rewrite."""
+
+    def __init__(self, data):
+        self.lines = (data or b"").splitlines(keepends=True)
+        self.sections = {}
+        self.entries = {}
+        section = None
+        for index, line in enumerate(self.lines):
+            text = line.rstrip(b"\r\n").strip(b" \t")
+            if not text or text.startswith(b"#"):
+                continue
+            if text.startswith(b"[") and text.endswith(b"]"):
+                section = text[1:-1].decode("utf-8")
+                if section in self.sections:
+                    raise SettingsError(f"Duplicate MIME group: {section}")
+                self.sections[section] = index
+            elif section is not None and b"=" in text:
+                key, value = text.split(b"=", 1)
+                key = key.strip(b" \t")
+                identity = (section, key)
+                if identity in self.entries:
+                    raise SettingsError(f"Duplicate MIME key in {section}")
+                self.entries[identity] = (index, value.strip(b" \t"))
+            else:
+                raise SettingsError("Malformed MIME configuration; refusing to rewrite it")
+
+    def data(self):
+        return b"".join(self.lines)
+
+    def tokens(self, group):
+        entry = self.entries.get((group, MIME.encode()))
+        if entry is None:
+            return None
+        return [part.strip() for part in entry[1].decode("utf-8").split(";") if part.strip()]
+
+    def raw(self, group):
+        entry = self.entries.get((group, MIME.encode()))
+        return self.lines[entry[0]] if entry is not None else None
+
+    def set_raw(self, group, line):
+        entry = self.entries.get((group, MIME.encode()))
+        if entry is not None:
+            if line is None:
+                del self.lines[entry[0]]
+            else:
+                self.lines[entry[0]] = line
+                if entry[0] + 1 < len(self.lines) and not line.endswith(b"\n"):
+                    self.lines[entry[0]] += b"\n"
+        elif line is not None:
+            newline = b"\r\n" if any(row.endswith(b"\r\n") for row in self.lines) else b"\n"
+            if group not in self.sections:
+                if self.lines and not self.lines[-1].endswith(b"\n"):
+                    self.lines[-1] += newline
+                self.lines.append(b"[" + group.encode() + b"]" + newline)
+                self.lines.append(line)
+            else:
+                index = self.sections[group] + 1
+                if not self.lines[index - 1].endswith(b"\n"):
+                    self.lines[index - 1] += newline
+                if index < len(self.lines) and not line.endswith(b"\n"):
+                    line += newline
+                self.lines.insert(index, line)
+        self.__init__(self.data())
+
+    def set_tokens(self, group, tokens):
+        if tokens is None:
+            self.set_raw(group, None)
+            return
+        if self.tokens(group) == tokens:
+            return
+        newline = b"\r\n" if any(row.endswith(b"\r\n") for row in self.lines) else b"\n"
+        value = (";".join(tokens) + (";" if tokens else "")).encode("utf-8")
+        self.set_raw(group, MIME.encode() + b"=" + value + newline)
+
+
+def merged(start, goal, current, keys):
+    """Apply a transition only where it still owns the key, not the whole file."""
+    if same(current, goal) or current["data"] is None:
+        return current
+    if current["data"] == start["data"]:
+        # Keep a later chmod, but restore exact original bytes when untouched.
+        result = dict(goal)
+        if goal["data"] is not None and current["mode"] != start["mode"]:
+            result["mode"] = current["mode"]
+        return result
+    before = MimeFile(unpacked(start))
+    after = MimeFile(unpacked(goal))
+    document = MimeFile(unpacked(current))
+    for group in keys:
+        old, new, now = before.tokens(group), after.tokens(group), document.tokens(group)
+        if now == old:
+            document.set_raw(group, after.raw(group))
+        elif (group != REMOVED and APP_ID in (old or [])
+              and APP_ID not in (new or []) and APP_ID in (now or [])):
+            # The user edited the list: remove only our contribution, never
+            # resurrect the other handlers the user may have removed.
+            remaining = [item for item in now if item != APP_ID]
+            document.set_tokens(group, remaining or None)
+    return packed(document.data(), current["mode"])
+
+
+def query_default():
+    try:
+        result = subprocess.run(["gio", "mime", MIME], capture_output=True,
+                                env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
+                                timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, str(error)
+    if result.returncode:
+        return None, result.stderr.decode("utf-8", errors="replace").strip()
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("Default application for ") and ": " in line:
+            return line.rsplit(": ", 1)[1].strip(), None
+    return None, None
+
+
+def ensure_launcher(settings):
+    if not shutil.which("gio") or not shutil.which("jwm-files"):
+        raise SettingsError("Enabling requires gio and an installed jwm-files on PATH")
+    paths = [Path(settings["data_home"])]
+    for directory in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if not directory:
+            continue
+        if not os.path.isabs(directory):
+            raise SettingsError("XDG_DATA_DIRS must contain absolute paths")
+        paths.append(Path(directory))
+    for directory in paths:
+        desktop = directory / "applications" / APP_ID
+        snapshot = read_snapshot(desktop)
+        if snapshot["data"] is None:
+            continue
+        config = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        config.optionxform = str
+        config.read_string(unpacked(snapshot).decode("utf-8"))
+        section = config["Desktop Entry"] if config.has_section("Desktop Entry") else {}
+        if (section.get("Type") != "Application" or section.get("Hidden") == "true"
+                or not section.get("Exec")):
+            raise SettingsError(f"The highest-priority JWM Files launcher is invalid: {desktop}")
+        return
+    raise SettingsError(f"Install the neutral {APP_ID} launcher before enabling")
+
+
+def journal_path(settings):
+    return Path(settings["state_home"]) / "jwm-files/default-handler-v1/state.json"
+
+
+@contextlib.contextmanager
+def mutation_lock(settings):
+    directory = journal_path(settings).parent
+    make_parents(directory)
+    info = directory.lstat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise SettingsError(f"Journal directory must be private and owned by this user: {directory}")
+    fd = os.open(directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise SettingsError("Unsafe settings lock file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SettingsError("Another default-handler operation is running; retry later") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def validate_record(record, settings):
+    path = Path(record["path"])
+    allowed = (Path(settings["config_home"]), Path(settings["data_home"]) / "applications")
+    if (path.parent not in allowed
+            or not re.fullmatch(r"(?:[A-Za-z0-9_-]+-)?mimeapps\.list", path.name)):
+        raise SettingsError(f"Journal contains an out-of-profile path: {path}")
+    if not isinstance(record["keys"], list) or any(key not in GROUPS for key in record["keys"]):
+        raise SettingsError("Journal contains invalid MIME keys")
+    unpacked(record["before"])
+    unpacked(record["after"])
+
+
+def validate_transaction(state, settings):
+    """A syntactically valid but incomplete journal is not recovery evidence."""
+    scope = Path(state["scope_file"])
+    generic = Path(settings["config_home"]) / "mimeapps.list"
+    if (scope.parent != generic.parent
+            or not re.fullmatch(r"(?:[a-z0-9_-]+-)?mimeapps\.list", scope.name)):
+        raise ValueError("invalid desktop scope")
+    baseline = state["baseline"]
+    pending = state["pending"]
+    phase = state["phase"]
+    if not isinstance(baseline, list) or not isinstance(pending, list):
+        raise ValueError("invalid transaction records")
+    if not baseline and phase != "uninstall":
+        raise ValueError("missing original preference backup")
+    if baseline:
+        paths = [generic] if generic == scope else [generic, scope]
+        if [record["path"] for record in baseline] != [str(path) for path in paths]:
+            raise ValueError("incomplete original preference backup")
+        for record, path in zip(baseline, paths):
+            planned = enable_record(path, record["before"], scope)
+            if record != planned:
+                raise ValueError("original backup does not match the activation plan")
+    if phase == "enabled" and pending:
+        raise ValueError("committed activation has pending writes")
+    if phase == "enable" and pending != baseline:
+        raise ValueError("incomplete pending activation")
+    if phase in ("disable", "uninstall"):
+        original = {record["path"]: record for record in baseline}
+        planned = {record["path"]: record for record in pending}
+        if not original.keys() <= planned.keys():
+            raise ValueError("incomplete pending release")
+        if phase == "disable" and original.keys() != planned.keys():
+            raise ValueError("unexpected files in pending release")
+        for path, record in planned.items():
+            keys = list(GROUPS) if phase == "uninstall" else original[path]["keys"]
+            if record["keys"] != keys:
+                raise ValueError("incomplete MIME keys in pending release")
+
+
+def load_state(settings):
+    path = journal_path(settings)
+    snapshot = read_snapshot(path, limit=64 * LIMIT)
+    if snapshot["data"] is None:
+        return None
+    if snapshot["mode"] & 0o077:
+        raise SettingsError(f"Journal must not be readable by other users: {path}")
+    try:
+        # A journal contains several snapshots, so its own size limit is larger.
+        state = json.loads(base64.b64decode(snapshot["data"]))
+        if (state["version"] != VERSION
+                or state["phase"] not in ("enable", "enabled", "disable", "uninstall")):
+            raise ValueError("unknown version or phase")
+        for key in ("config_home", "data_home"):
+            if state["profile"][key] != settings[key]:
+                raise SettingsError("This journal belongs to different XDG config/data roots; "
+                                    "restore the original environment before recovery")
+        seen = set()
+        for record in state["baseline"]:
+            validate_record(record, settings)
+            if record["path"] in seen:
+                raise ValueError("duplicate baseline path")
+            seen.add(record["path"])
+        seen.clear()
+        for record in state["pending"]:
+            validate_record(record, settings)
+            if record["path"] in seen:
+                raise ValueError("duplicate pending path")
+            seen.add(record["path"])
+        validate_transaction(state, settings)
+        return state
+    except (ValueError, KeyError, TypeError) as error:
+        raise SettingsError(f"Damaged journal; retained for manual recovery: {path}: {error}") from error
+
+
+def save_state(settings, state):
+    path = journal_path(settings)
+    old = read_snapshot(path, limit=64 * LIMIT)
+    data = json.dumps(state, ensure_ascii=True, sort_keys=True, indent=2).encode() + b"\n"
+    # A MIME snapshot is bounded separately when loading the journal.
+    if len(data) > LIMIT:
+        raise SettingsError("Transaction journal is too large; no further changes made")
+    replace_snapshot(path, old, packed(data))
+
+
+def delete_state(settings):
+    path = journal_path(settings)
+    replace_snapshot(path, read_snapshot(path), packed(None))
+
+
+def new_record(path, before, after, keys):
+    return {"path": str(path), "before": before, "after": after, "keys": list(keys)}
+
+
+def enable_record(path, before, scope):
+    document = MimeFile(unpacked(before))
+    keys = []
+    if path.name == "mimeapps.list":
+        added = document.tokens(ADDED) or []
+        if APP_ID not in added:
+            document.set_tokens(ADDED, [APP_ID, *added])
+        removed = document.tokens(REMOVED)
+        if APP_ID in (removed or []):
+            document.set_tokens(REMOVED, [item for item in removed if item != APP_ID] or None)
+        keys.extend((ADDED, REMOVED))
+    if path == scope:
+        previous = document.tokens(DEFAULT) or []
+        document.set_tokens(DEFAULT, [APP_ID, *[item for item in previous if item != APP_ID]])
+        keys.append(DEFAULT)
+    after = packed(document.data(), before["mode"] if before["data"] is not None else 0o600)
+    return new_record(path, before, after, keys)
+
+
+def make_enable_plan(settings):
+    generic = Path(settings["config_home"]) / "mimeapps.list"
+    scope = Path(settings["scope_file"])
+    paths = [generic] if generic == scope else [generic, scope]
+    return [enable_record(path, read_snapshot(path), scope) for path in paths]
+
+
+def user_mime_paths(settings):
+    paths = set()
+    for directory in (Path(settings["config_home"]), Path(settings["data_home"]) / "applications"):
+        check_parents(directory / "placeholder")
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            if re.fullmatch(r"(?:[A-Za-z0-9_-]+-)?mimeapps\.list", path.name):
+                paths.add(path)
+    return paths
+
+
+def remove_own_references(snapshot):
+    if snapshot["data"] is None:
+        return snapshot
+    document = MimeFile(unpacked(snapshot))
+    for group in GROUPS:
+        value = document.tokens(group)
+        if APP_ID in (value or []):
+            document.set_tokens(group, [item for item in value if item != APP_ID] or None)
+    return packed(document.data(), snapshot["mode"])
+
+
+def refresh_uninstall(settings, state):
+    """Journal references added in a new file while the uninstaller was down."""
+    known = {record["path"] for record in state["pending"]}
+    additional = []
+    for path in sorted(user_mime_paths(settings)):
+        if str(path) in known:
+            continue
+        current = read_snapshot(path)
+        desired = remove_own_references(current)
+        if not same(current, desired):
+            additional.append(new_record(path, current, desired, GROUPS))
+    if additional:
+        state["pending"].extend(additional)
+        save_state(settings, state)
+
+
+def begin_release(settings, state, action):
+    baseline = {record["path"]: record for record in state["baseline"]} if state else {}
+    paths = {Path(path) for path in baseline}
+    if action == "uninstall":
+        paths.update(user_mime_paths(settings))
+    pending = []
+    for path in sorted(paths):
+        current = read_snapshot(path)
+        record = baseline.get(str(path))
+        desired = (merged(record["after"], record["before"], current, record["keys"])
+                   if record else current)
+        keys = record["keys"] if record else list(GROUPS)
+        if action == "uninstall":
+            desired = remove_own_references(desired)
+            keys = list(GROUPS)
+        pending.append(new_record(path, current, desired, keys))
+    state = {**(state or {}), "version": VERSION, "phase": action,
+             "profile": {key: settings[key] for key in ("config_home", "data_home")},
+             "scope_file": state["scope_file"] if state else settings["scope_file"],
+             "baseline": list(baseline.values()), "pending": pending}
+    save_state(settings, state)
+    checkpoint("journal:" + action)
+    finish_release(settings, state)
+
+
+def finish_release(settings, state):
+    action = state["phase"]
+    if action == "uninstall":
+        refresh_uninstall(settings, state)
+    for index, record in enumerate(state["pending"]):
+        path = Path(record["path"])
+        current = read_snapshot(path)
+        desired = merged(record["before"], record["after"], current, record["keys"])
+        # A file still absent before the original transition may need creation.
+        if same(current, record["before"]):
+            desired = record["after"]
+        if action == "uninstall":
+            desired = remove_own_references(desired)
+        if not same(current, record["before"]) or not same(desired, record["after"]):
+            record = new_record(path, current, desired, record["keys"])
+            state["pending"][index] = record
+            save_state(settings, state)
+        replace_snapshot(path, current, desired)
+        checkpoint(f"file:{action}:{index}")
+    if action == "uninstall":
+        # Do not release a packaging/removal caller while a concurrent editor
+        # has reintroduced references. Keep the journal for another recovery.
+        for path in sorted(user_mime_paths(settings)):
+            current = read_snapshot(path)
+            if not same(current, remove_own_references(current)):
+                raise SettingsError("JWM directory references appeared during uninstall; "
+                                    "close other settings editors and run recover")
+    delete_state(settings)
+    checkpoint("commit:" + action)
+
+
+def enable(settings, state):
+    if state:
+        if state["scope_file"] != settings["scope_file"]:
+            raise SettingsError("A different desktop scope is already managed; disable it first")
+        # Never turn an idempotent request into a new baseline or reassertion.
+        return "Already managed; the original backup and later preferences were kept"
+    ensure_launcher(settings)
+    records = make_enable_plan(settings)
+    state = {"version": VERSION, "phase": "enable",
+             "profile": {key: settings[key] for key in ("config_home", "data_home")},
+             "scope_file": settings["scope_file"], "baseline": records, "pending": records}
+    save_state(settings, state)
+    checkpoint("journal:enable")
+    for index, record in enumerate(records):
+        replace_snapshot(Path(record["path"]), record["before"], record["after"])
+        checkpoint(f"file:enable:{index}")
+    effective, error = query_default()
+    if effective != APP_ID or error:
+        begin_release(settings, state, "disable")
+        raise SettingsError("GIO did not select JWM Files; activation was rolled back: "
+                            + (error or str(effective)))
+    state["phase"] = "enabled"
+    state["pending"] = []
+    save_state(settings, state)
+    checkpoint("commit:enable")
+    return "JWM Files enabled for the current desktop; original preferences recorded"
+
+
+def status(settings, state, message=None):
+    effective, error = query_default()
+    phase = "disabled"
+    if state:
+        phase = "interrupted" if state["phase"] != "enabled" else "enabled"
+        if phase == "enabled":
+            intact = True
+            for record in state["baseline"]:
+                current = MimeFile(unpacked(read_snapshot(Path(record["path"]))))
+                installed = MimeFile(unpacked(record["after"]))
+                intact &= all(current.tokens(key) == installed.tokens(key) for key in record["keys"])
+            if not intact or effective != APP_ID:
+                phase = "user-modified"
+    result = {"state": phase, "effective_default": effective,
+              "scope_file": state["scope_file"] if state else settings["scope_file"],
+              "journal": str(journal_path(settings))}
+    if state and state["phase"] != "enabled":
+        result["pending_action"] = state["phase"]
+    if error:
+        result["query_error"] = error
+    if message:
+        result["message"] = message
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("status", "enable", "disable", "recover", "uninstall"))
+    parser.add_argument("--json", action="store_true", help="emit machine-readable status")
+    args = parser.parse_args(argv)
+    try:
+        settings = profile()
+        message = None
+        if args.action == "status":
+            result = status(settings, load_state(settings))
+        else:
+            with mutation_lock(settings):
+                state = load_state(settings)
+                if args.action == "recover":
+                    if state and state["phase"] == "enable":
+                        begin_release(settings, state, "disable")
+                        message = "Interrupted activation rolled back"
+                    elif state and state["phase"] in ("disable", "uninstall"):
+                        finish_release(settings, state)
+                        message = "Interrupted release completed"
+                    else:
+                        message = "No interrupted transaction; preferences left unchanged"
+                elif state and state["phase"] != "enabled":
+                    raise SettingsError("An interrupted transaction is pending; run recover first")
+                elif args.action == "enable":
+                    message = enable(settings, state)
+                elif args.action == "uninstall" or state:
+                    begin_release(settings, state, args.action)
+                    message = "Directory defaults released; later user choices preserved"
+                else:
+                    message = "No managed defaults; preferences left unchanged"
+                result = status(settings, load_state(settings), message)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"State: {result['state']}\nEffective default: {result['effective_default'] or '(none)'}")
+            print(f"Scope: {result['scope_file']}\nJournal: {result['journal']}")
+            if result.get("message"):
+                print(result["message"])
+            if result.get("query_error"):
+                print("GIO query unavailable: " + result["query_error"])
+        return 0
+    except (SettingsError, OSError, UnicodeError, configparser.Error) as error:
+        if args.json:
+            print(json.dumps({"state": "error", "error": str(error)}, ensure_ascii=False))
+        else:
+            print(f"jwm-files-default: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
