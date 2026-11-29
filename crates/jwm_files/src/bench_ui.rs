@@ -514,7 +514,9 @@ fn scoped_duplicate_search_pilot() {
         let first = Instant::now();
         gtk::prelude::WidgetExt::activate_action(&window, "win.search-subdirectories", None)
             .unwrap();
-        let panel = app.windows().into_iter()
+        let panel = app
+            .windows()
+            .into_iter()
             .find(|w| w.title().as_deref() == Some("JWM Files · 查找子目录文件名"))
             .expect("native scoped search panel");
         let field = |name: &str| {
@@ -529,27 +531,43 @@ fn scoped_duplicate_search_pilot() {
             }));
             result.unwrap()
         };
-        let query = field("jwm-files-index-query").downcast::<gtk::Entry>().unwrap();
-        let results = field("jwm-files-index-results").downcast::<gtk::ListBox>().unwrap();
-        let copy = field("jwm-files-index-copy-path").downcast::<gtk::Button>().unwrap();
+        let query = field("jwm-files-index-query")
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let results = field("jwm-files-index-results")
+            .downcast::<gtk::ListBox>()
+            .unwrap();
+        let copy = field("jwm-files-index-copy-path")
+            .downcast::<gtk::Button>()
+            .unwrap();
         for iteration in 0..2 {
-            let start = if iteration == 0 { first } else { Instant::now() };
+            let start = if iteration == 0 {
+                first
+            } else {
+                Instant::now()
+            };
             query.set_text("机房交接");
             query.emit_activate();
             let names = || {
                 (0..3)
                     .filter_map(|i| results.row_at_index(i))
                     .filter_map(|r| r.child().and_downcast::<gtk::Label>())
-                    .filter(|l| l.is_mapped()
-                        && l.compute_bounds(&results).is_some_and(|b| {
-                            b.height() > 0.0 && b.y() >= 0.0
-                                && b.y() + b.height() <= results.height() as f32
-                        }))
+                    .filter(|l| {
+                        l.is_mapped()
+                            && l.compute_bounds(&results).is_some_and(|b| {
+                                b.height() > 0.0
+                                    && b.y() >= 0.0
+                                    && b.y() + b.height() <= results.height() as f32
+                            })
+                    })
                     .map(|l| l.text().to_string())
                     .collect::<Vec<_>>()
             };
             until(|| names().len() >= 2);
-            assert_eq!(names(), vec![expected[0].0.to_owned(), expected[1].0.to_owned()]);
+            assert_eq!(
+                names(),
+                vec![expected[0].0.to_owned(), expected[1].0.to_owned()]
+            );
             assert!(results.row_at_index(2).is_none());
             painted(&panel);
             let hits = start.elapsed();
@@ -562,7 +580,9 @@ fn scoped_duplicate_search_pilot() {
             let received = Rc::new(RefCell::new(None));
             clipboard.read_text_async(None::<&gio::Cancellable>, {
                 let received = received.clone();
-                move |result| { received.replace(Some(result)); }
+                move |result| {
+                    received.replace(Some(result));
+                }
             });
             until(|| received.borrow().is_some());
             let text = received.take().unwrap().unwrap().unwrap();
@@ -583,7 +603,11 @@ fn scoped_duplicate_search_pilot() {
             painted(&viewer);
             println!(
                 "JWM Files search pilot: {} {}; signal-to-rows-ms={:.3}; controlled-open-ms={:.3}",
-                if iteration == 0 { "new-panel" } else { "reused-panel" },
+                if iteration == 0 {
+                    "new-panel"
+                } else {
+                    "reused-panel"
+                },
                 relative,
                 display_ms(hits),
                 display_ms(start.elapsed()),
