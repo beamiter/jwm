@@ -4393,9 +4393,9 @@ mod wayland_acceptance {
         assert_eq!(popup_for().as_ref(), Some(&popup));
         let label = |text: &str| {
             descendants(popup.upcast_ref()).iter().any(|widget| {
-                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
-                    label.is_mapped() && label.text().as_str() == text
-                })
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.is_mapped() && label.text().as_str() == text)
             })
         };
         let preview_text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
@@ -4417,13 +4417,12 @@ mod wayland_acceptance {
         grid_selection.set_selected(1);
         action("win.quick-preview");
         until(
-            || {
-                label("只支持 16 位单声道或双声道 PCM WAV 预览。")
-                    && preview_text().is_empty()
-            },
+            || label("只支持 16 位单声道或双声道 PCM WAV 预览。") && preview_text().is_empty(),
             "malformed WAV hidden, no previous waveform",
         );
-        println!("GTK4 Wayland WAV preview: exact PCM peaks shown, malformed file refused and old waveform cleared");
+        println!(
+            "GTK4 Wayland WAV preview: exact PCM peaks shown, malformed file refused and old waveform cleared"
+        );
         popup.close();
 
         let undo_folder = root.join("undo-fixture");

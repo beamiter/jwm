@@ -22,11 +22,15 @@ struct Format {
 }
 
 fn le16(bytes: &[u8], start: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(start..start + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        bytes.get(start..start + 2)?.try_into().ok()?,
+    ))
 }
 
 fn le32(bytes: &[u8], start: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(start..start + 4)?.try_into().ok()?,
+    ))
 }
 
 fn format(bytes: &[u8]) -> Option<Format> {
@@ -72,9 +76,13 @@ pub(super) fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<WavePreview,
             break;
         }
         ensure_active(cancel)?;
-        let header = bytes.get(cursor..cursor + 8).ok_or(PreviewError::NotPcmWave)?;
+        let header = bytes
+            .get(cursor..cursor + 8)
+            .ok_or(PreviewError::NotPcmWave)?;
         let size = le32(header, 4).ok_or(PreviewError::NotPcmWave)? as usize;
-        let end = (cursor + 8).checked_add(size).ok_or(PreviewError::NotPcmWave)?;
+        let end = (cursor + 8)
+            .checked_add(size)
+            .ok_or(PreviewError::NotPcmWave)?;
         let chunk = bytes.get(cursor + 8..end).ok_or(PreviewError::NotPcmWave)?;
         cursor = end.checked_add(size % 2).ok_or(PreviewError::NotPcmWave)?;
         if cursor > bytes.len() {
@@ -158,6 +166,9 @@ mod tests {
             ));
         }
         cancel.cancel();
-        assert!(matches!(decode(&bytes, &cancel), Err(PreviewError::Cancelled)));
+        assert!(matches!(
+            decode(&bytes, &cancel),
+            Err(PreviewError::Cancelled)
+        ));
     }
 }
