@@ -2,8 +2,7 @@
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    fs,
-    io,
+    fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
