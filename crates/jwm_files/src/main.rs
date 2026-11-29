@@ -4374,6 +4374,55 @@ mod wayland_acceptance {
         assert!(!source_mode.is_visible());
         assert_eq!(buffer.char_count(), 0);
         println!("GTK4 Wayland JPEG: native texture honored the selected photo orientation");
+
+        let wavs = root.join("wav-fixture");
+        fs::create_dir(&wavs).unwrap();
+        let mut wave = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0".to_vec();
+        wave.extend_from_slice(b"\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0");
+        wave.extend_from_slice(b"data\x80\x3e\0\0");
+        for n in 0..8000 {
+            let sample: i16 = if n < 4000 { i16::MIN } else { 4096 };
+            wave.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(wavs.join("01-tone.WAV"), &wave).unwrap();
+        fs::write(wavs.join("02-broken.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        navigate(&wavs);
+        at(&wavs, "01-tone.WAV");
+        grid_selection.set_selected(0);
+        action("win.quick-preview");
+        assert_eq!(popup_for().as_ref(), Some(&popup));
+        let label = |text: &str| {
+            descendants(popup.upcast_ref()).iter().any(|widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.is_mapped() && label.text().as_str() == text)
+            })
+        };
+        let preview_text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        let exact = format!(
+            "峰值波形（从左到右）\n{}{}\n\n此预览不播放声音。",
+            "█".repeat(32),
+            "▁".repeat(32)
+        );
+        until(
+            || {
+                label("WAV · 1.00 秒 · 8000 Hz · 1 声道 · 16 位 PCM")
+                    && preview_text().as_str() == exact
+            },
+            "exact bounded native PCM envelope and metadata",
+        );
+        assert!(!source_mode.is_visible());
+        assert!(picture.paintable().is_none());
+
+        grid_selection.set_selected(1);
+        action("win.quick-preview");
+        until(
+            || label("只支持 16 位单声道或双声道 PCM WAV 预览。") && preview_text().is_empty(),
+            "malformed WAV hidden, no previous waveform",
+        );
+        println!(
+            "GTK4 Wayland WAV preview: exact PCM peaks shown, malformed file refused and old waveform cleared"
+        );
         popup.close();
 
         let undo_folder = root.join("undo-fixture");

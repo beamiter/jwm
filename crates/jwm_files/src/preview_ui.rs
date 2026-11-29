@@ -7,7 +7,7 @@ use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
     Cancellation, DirectoryHandle, FileEntry, FileIdentity, FileKind, PreviewError, PreviewFormat,
-    PreviewSize, PreviewVersion, TextPreview,
+    PreviewSize, PreviewVersion, TextPreview, WavePreview,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -143,7 +143,31 @@ impl Shown {
 
 enum PreviewPayload {
     Text(PreviewBody),
+    Wave(WavePreview),
     Image(images::Loaded, PreviewFormat),
+}
+
+fn wave_summary(wave: &WavePreview) -> String {
+    format!(
+        "WAV · {:.2} 秒 · {} Hz · {} 声道 · 16 位 PCM",
+        wave.frames as f64 / f64::from(wave.sample_rate),
+        wave.sample_rate,
+        wave.channels
+    )
+}
+
+fn wave_peaks(wave: &WavePreview) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    wave.peaks
+        .iter()
+        .map(|peak| {
+            if *peak == 0 {
+                '·'
+            } else {
+                LEVELS[(usize::from(*peak) - 1) / 4096]
+            }
+        })
+        .collect()
 }
 
 struct PreviewBody {
@@ -660,6 +684,19 @@ impl PreviewState {
                     }
                     .run(format)
                     .map(|image| PreviewPayload::Image(image, format))
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+                {
+                    target
+                        .parent
+                        .read_wave_preview(
+                            &target.path,
+                            &target.name,
+                            target.identity,
+                            &worker_cancel,
+                        )
+                        .map(PreviewPayload::Wave)
                 } else {
                     target
                         .parent
@@ -717,6 +754,16 @@ impl PreviewState {
                 }
                 view.body.replace(Some(result));
                 view.paint_body(false);
+            }
+            Ok(PreviewPayload::Wave(wave)) => {
+                notice.set_text(&wave_summary(&wave));
+                if let Some(text) = view.text.upgrade() {
+                    text.set_monospace(true);
+                    text.buffer().set_text(&format!(
+                        "峰值波形（从左到右）\n{}\n\n此预览不播放声音。",
+                        wave_peaks(&wave)
+                    ));
+                }
             }
             Ok(PreviewPayload::Image(loaded, format)) => {
                 let image = loaded.accept(&self.cache.borrow(), trace);
@@ -781,6 +828,8 @@ impl PreviewState {
                 let message = match error {
                     PreviewError::NotStaticPng => "不是有效的静态 PNG，无法预览。".into(),
                     PreviewError::NotJpeg => "不是受支持的 JPEG，无法预览。".into(),
+                    PreviewError::NotPcmWave => "只支持 16 位单声道或双声道 PCM WAV 预览。".into(),
+                    PreviewError::WaveLimit => "WAV 文件超过快速预览的 8 MiB 限制。".into(),
                     PreviewError::ImageLimit => "图片超过快速预览的大小限制。".into(),
                     PreviewError::NotText | PreviewError::NotRegular => {
                         "此文件不支持纯文本预览。".into()
