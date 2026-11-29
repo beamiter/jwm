@@ -1383,7 +1383,7 @@ fn open_window_with_tabs(
     reveal_pending.replace(
         reveal.and_then(|name| state.borrow().pending.as_ref().map(|(id, _)| (*id, name))),
     );
-    let mut process = move || {
+    let process = move || {
         let Some(window) = weak_window.upgrade() else {
             return glib::ControlFlow::Break;
         };
@@ -5751,7 +5751,7 @@ mod wayland_acceptance {
         fresh_reveal.emit_clicked();
         until(|| !fresh_panel.is_mapped(), "fresh indexed item selected");
         let beta_title = format!("JWM Files · {}", beta.display());
-        let exact_selected = |window: &gtk::ApplicationWindow| {
+        let exact_selected = |window: &gtk::Window| {
             descendants(window.upcast_ref())
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
