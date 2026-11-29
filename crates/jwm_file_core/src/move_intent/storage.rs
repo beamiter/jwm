@@ -431,6 +431,107 @@ mod tests {
         }
     }
 
+    const CHILD_FIXTURE: &str = "JWM_FILE_CORE_MOVE_INTENT_CHILD_FIXTURE";
+    const KILLED_CHILD: &str = "move_intent::storage::tests::move_intent_killed_writer_child";
+
+    struct WriterProcess(std::process::Child);
+
+    impl Drop for WriterProcess {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned only by the private interrupted-writer fixture"]
+    fn move_intent_killed_writer_child() {
+        let Some(root) = std::env::var_os(CHILD_FIXTURE).map(PathBuf::from) else {
+            return;
+        };
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(root.parent(), Some(temp.as_path()));
+        assert!(
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("jwm-move-intent-"))
+        );
+        let source = root.join("from");
+        let held = DirectoryHandle::open(&source).unwrap();
+        let intent = MoveIntent::decode(&files::read(root.join("seed")).unwrap()).unwrap();
+        assert_eq!(intent.destination_path, root.join("to"));
+        // The file has been synced and renamed, but the first directory
+        // sync has not happened. Keep the real root flock held until death.
+        let _ = prepare_with(&held, &source, &intent, |_| {
+            files::File::create_new(root.join("published")).unwrap();
+            loop {
+                std::thread::park();
+            }
+        });
+        panic!("setup did not reach the post-publication sync boundary");
+    }
+
+    #[test]
+    fn move_intent_survives_writer_exit_and_releases_guard_without_reusing_slot() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new();
+        let bytes = fixture.intent.encode().unwrap();
+        files::write(fixture.root.join("seed"), &bytes).unwrap();
+        let mut writer = WriterProcess(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", KILLED_CHILD])
+                .env(CHILD_FIXTURE, &fixture.root)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let published = fixture.root.join("published");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !published.exists() {
+            assert!(
+                writer.0.try_wait().unwrap().is_none(),
+                "writer exited before the post-publication barrier"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "writer never reached the barrier"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let slot = fixture.from.join(ROOT).join("00").join(INTENT);
+        assert_eq!(files::read(&slot).unwrap(), bytes);
+        let held = DirectoryHandle::open(&fixture.from).unwrap();
+        let error = prepare_move_intent(&held, &fixture.from, &fixture.intent).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert!(!fixture.from.join(ROOT).join("01").exists());
+
+        writer.0.kill().unwrap();
+        let status = writer.0.wait().unwrap();
+        assert_eq!(status.signal(), Some(9), "writer did not end by SIGKILL");
+        let reopened = DirectoryHandle::open(&fixture.from).unwrap();
+        assert_eq!(
+            read_move_intent(&reopened, &fixture.from, 0).unwrap(),
+            fixture.intent
+        );
+        assert_eq!(
+            prepare_move_intent(&reopened, &fixture.from, &fixture.intent).unwrap(),
+            1
+        );
+        assert_eq!(
+            read_move_intent(&reopened, &fixture.from, 1).unwrap(),
+            fixture.intent
+        );
+        assert_eq!(files::read(slot).unwrap(), bytes);
+        fixture.unchanged();
+    }
+
     #[test]
     fn move_intent_preserves_native_names_in_an_exact_bounded_frame() {
         let f = Fixture::new();

@@ -259,7 +259,12 @@ It rejects replaced endpoints or a changed record and cannot authorize
 moving or removing either file. Intent publication takes a nonblocking
 guard on the source-local root, so another JWM writer returns busy rather
 than reserving a different slot concurrently. This does not lock the
-source file against external writers. **操作 → 查看本目录移动记录**
+source file against external writers. A process-kill test exercises the
+window after record publication but before the first directory sync: the
+contending writer is blocked until exit, then a fresh handle can read the
+original record and publish to a different slot. This is a live-filesystem
+process test, not a remount or power-loss guarantee.
+**操作 → 查看本目录移动记录**
 opens a read-only view anchored to the current local directory. It shows
 occupied slots and the names from verified historical records, but hides
 endpoint names for records with an unverified parent. Refresh reads only
