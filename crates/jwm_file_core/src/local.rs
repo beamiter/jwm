@@ -31,12 +31,61 @@ impl FileProvider for LocalProvider {
     }
 }
 
-#[derive(Clone, Copy)]
 enum ScanMode {
     Plain,
     Watched,
     #[cfg(target_os = "linux")]
     Tree(Option<FileIdentity>),
+    #[cfg(target_os = "linux")]
+    Indexed(IndexedLocation),
+}
+
+/// Native observations from the result the user selected.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct IndexedLocation {
+    pub root: std::path::PathBuf,
+    pub root_identity: FileIdentity,
+    pub relative: std::path::PathBuf,
+    pub parent: FileIdentity,
+    pub item: FileIdentity,
+}
+
+#[cfg(target_os = "linux")]
+impl IndexedLocation {
+    pub fn matches(&self, parent: Option<&crate::DirectoryHandle>, entry: &FileEntry) -> bool {
+        parent.is_some_and(|parent| parent.identity() == self.parent)
+            && self.relative.file_name() == Some(entry.name.as_os_str())
+            && entry.kind == FileKind::Regular
+            && entry.identity == Some(self.item)
+    }
+
+    fn open_parent(&self, cancel: &Cancellation) -> Result<crate::DirectoryHandle, ListError> {
+        crate::index_walk::open_indexed_parent(
+            &self.root,
+            self.root_identity,
+            &self.relative,
+            self.parent,
+            self.item,
+            cancel,
+        )
+    }
+
+    pub(crate) fn list(
+        self,
+        options: ListOptions,
+        cancel: &Cancellation,
+    ) -> Result<DirectorySnapshot, ListError> {
+        let path = self
+            .root
+            .join(self.relative.parent().unwrap_or(std::path::Path::new("")));
+        list_local(
+            &Location::Local(path),
+            options,
+            cancel,
+            ScanMode::Indexed(self),
+        )
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -152,10 +201,11 @@ fn list_local(
         path: path.clone(),
         source,
     };
-    let parent = match mode {
+    let parent = match &mode {
+        ScanMode::Indexed(observed) => observed.open_parent(cancellation)?,
         ScanMode::Tree(Some(expected)) => {
             let handle = DirectoryHandle::open_tree_node(path).map_err(open_error)?;
-            if handle.identity() != expected {
+            if handle.identity() != *expected {
                 return Err(open_error(std::io::Error::other("tree directory changed")));
             }
             handle
@@ -163,7 +213,7 @@ fn list_local(
         _ => DirectoryHandle::open(path).map_err(open_error)?,
     };
     let tree = matches!(mode, ScanMode::Tree(_));
-    let local_watch = matches!(mode, ScanMode::Watched)
+    let local_watch = matches!(mode, ScanMode::Watched | ScanMode::Indexed(_))
         .then(|| DirectoryWatch::new(&parent).ok())
         .flatten();
     let fd = fs::openat(
@@ -221,6 +271,11 @@ fn list_local(
         });
     }
     sort_entries(&mut entries, cancellation)?;
+    // Enumeration used the pinned parent. Recheck the displayed route and leaf
+    // after enumeration before publishing the snapshot to the UI.
+    if let ScanMode::Indexed(observed) = &mode {
+        observed.open_parent(cancellation)?;
+    }
     Ok(DirectorySnapshot {
         location: location.clone(),
         entries,

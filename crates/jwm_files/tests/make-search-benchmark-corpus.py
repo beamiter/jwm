@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
-ENTRY_LIMIT = 25_000
-DIRECTORY_LIMIT = 1_024
-DEPTH_LIMIT = 24
+ENTRY_LIMIT = 160_000
+DIRECTORY_LIMIT = 8_192
+DEPTH_LIMIT = 48
 QUERY = "机房交接"
 TARGETS = {
     "projects/alpha/records/机房交接.txt": "alpha-proof-4701\n",
@@ -22,11 +22,13 @@ def write(path: Path, data: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("new_directory", type=Path)
+    parser.add_argument("--files", type=int, choices=(10_000, 100_000), default=10_000,
+                        help="number of in-scope regular files; directories are counted separately")
     args = parser.parse_args()
     out = args.new_directory
     out.mkdir(mode=0o700)
     root = out / "search-root"
-    for i in range(9997):
+    for i in range(args.files - 3):
         path = root / "dataset" / f"group-{i // 100:03d}" / f"section-{i // 20 % 5:02d}"
         write(path / f"entry-{i:05d}.txt", f"synthetic search fixture {i:05d}\n")
     for name, value in TARGETS.items():
@@ -40,7 +42,7 @@ def main() -> None:
     directory_count = len(directories) + 1  # Include the search root conservatively.
     max_depth = max(len(Path(name).parts) for name in files)
     if not (
-        len(files) == 10_000
+        len(files) == args.files
         and len(files) + directory_count <= ENTRY_LIMIT
         and directory_count <= DIRECTORY_LIMIT
         and max_depth <= DEPTH_LIMIT

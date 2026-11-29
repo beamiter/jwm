@@ -468,15 +468,28 @@ fn start_scan(state: &Shared, path: PathBuf, address: &gtk::Entry, status: &gtk:
 }
 
 fn request_scan(state: &Shared, target: Destination, address: &gtk::Entry, status: &gtk::Label) {
+    request_scan_with_observation(state, target, address, status, None);
+}
+
+fn request_scan_with_observation(
+    state: &Shared,
+    target: Destination,
+    address: &gtk::Entry,
+    status: &gtk::Label,
+    observed: Option<IndexedReveal>,
+) {
     let path = target.path().to_path_buf();
     {
         let mut browser = state.borrow_mut();
-        let id = browser.worker.submit(
-            Location::Local(path.clone()),
-            ListOptions {
-                show_hidden: browser.show_hidden,
-            },
-        );
+        let options = ListOptions {
+            show_hidden: browser.show_hidden,
+        };
+        let id = match observed {
+            Some(observed) => browser.worker.submit_indexed(observed, options),
+            None => browser
+                .worker
+                .submit(Location::Local(path.clone()), options),
+        };
         if let Some(activation) = browser.activation.take() {
             activation.cancel.cancel();
         }
@@ -558,18 +571,7 @@ struct RevealRequest {
     complete: Option<RevealCallback>,
 }
 
-struct IndexedReveal {
-    parent: FileIdentity,
-    item: FileIdentity,
-}
-
-impl IndexedReveal {
-    fn matches(&self, parent: Option<&DirectoryHandle>, entry: &FileEntry) -> bool {
-        parent.is_some_and(|parent| parent.identity() == self.parent)
-            && entry.kind == FileKind::Regular
-            && entry.identity == Some(self.item)
-    }
-}
+type IndexedReveal = jwm_file_core::IndexedLocation;
 
 impl RevealRequest {
     fn reply(mut self, result: Result<(), &'static str>) {
@@ -978,7 +980,13 @@ fn open_window_with_tabs(
                 return;
             }
             toggle.set_active(false); // Reveal uses the list's exact visible row.
-            start_scan(&state, folder, &address, &status);
+            request_scan_with_observation(
+                &state,
+                Destination::Visit(folder),
+                &address,
+                &status,
+                request.indexed.clone(),
+            );
             if let Some((id, _)) = state.borrow().pending.as_ref() {
                 pending.replace(Some((*id, request)));
             }
@@ -5873,6 +5881,9 @@ mod wayland_acceptance {
         let next_page = field("jwm-files-index-next-page")
             .downcast::<gtk::Button>()
             .unwrap();
+        let previous = field("jwm-files-index-previous-page")
+            .downcast::<gtk::Button>()
+            .unwrap();
         for literal in ["报告", "巡检报告"] {
             query.set_text(literal);
             assert!(!next_page.is_sensitive());
@@ -5884,7 +5895,8 @@ mod wayland_acceptance {
             assert_eq!(displayed().as_deref(), Some("sub/proj-000/巡检报告.txt"));
             assert!(index_results.row_at_index(49).is_some());
             assert!(index_results.row_at_index(50).is_none());
-            index_results.select_row(index_results.row_at_index(0).as_ref());
+            assert!(!previous.is_sensitive());
+            index_results.select_row(index_results.row_at_index(37).as_ref());
             next_page.emit_clicked();
             assert!(!index_copy.is_sensitive());
             assert!(!next_page.is_sensitive());
@@ -5900,9 +5912,26 @@ mod wayland_acceptance {
                     .to_str()
                     .unwrap()
             );
+            assert!(previous.is_sensitive());
+            previous.emit_clicked();
+            until(
+                || next_page.is_sensitive() && !previous.is_sensitive(),
+                "previous page restored",
+            );
+            assert_eq!(index_results.selected_row().unwrap().index(), 37);
+            index_copy.emit_clicked();
+            assert_eq!(
+                text_clipboard(&display),
+                search_root
+                    .join("sub/proj-037/巡检报告.txt")
+                    .to_str()
+                    .unwrap()
+            );
+            next_page.emit_clicked();
+            until(|| previous.is_sensitive(), "second page reached again");
             query.emit_activate();
             until(
-                || next_page.is_sensitive(),
+                || next_page.is_sensitive() && !previous.is_sensitive(),
                 "same query returned to first page",
             );
             next_page.emit_clicked();
@@ -5933,6 +5962,8 @@ mod wayland_acceptance {
         let duplicate = "交接.txt";
         fs::write(alpha.join(duplicate), b"alpha").unwrap();
         fs::write(beta.join(duplicate), b"beta").unwrap();
+        fs::write(alpha.join("rank-extra"), b"prefix").unwrap();
+        fs::write(beta.join("rank"), b"exact").unwrap();
         navigate(&reveal_scope);
         at(&reveal_scope, "▸ alpha");
         let panel_title = "JWM Files · 查找子目录文件名";
@@ -5976,25 +6007,66 @@ mod wayland_acceptance {
                 let actual = row.child().and_downcast::<gtk::Label>().unwrap();
                 assert_eq!(actual.text().as_str(), expected);
             }
-            (panel, results, reveal, info)
+            let sort = field("jwm-files-index-relevance")
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            let refresh = field("jwm-files-index-refresh")
+                .downcast::<gtk::Button>()
+                .unwrap();
+            (panel, results, reveal, info, query, sort, refresh)
         };
-        let (stale_panel, stale_rows, stale_reveal, stale_info) = lookup();
+        let (stale_panel, stale_rows, stale_reveal, stale_info, field, sort, refresh) = lookup();
+        let first_hit = || {
+            stale_rows
+                .row_at_index(0)?
+                .child()?
+                .downcast::<gtk::Label>()
+                .ok()
+                .map(|label| label.text())
+        };
+        field.set_text("rank");
+        field.emit_activate();
+        until(
+            || first_hit().as_deref() == Some("alpha/rank-extra"),
+            "bytewise path order",
+        );
+        sort.set_active(true);
+        until(
+            || first_hit().as_deref() == Some("beta/rank"),
+            "exact basename ranks first",
+        );
+        field.set_text("交接");
+        field.emit_activate();
+        until(
+            || stale_rows.row_at_index(1).is_some(),
+            "duplicate rows restored after sort",
+        );
+
         stale_rows.select_row(stale_rows.row_at_index(1).as_ref());
         fs::rename(beta.join(duplicate), root.join("old-reveal-beta.txt")).unwrap();
         fs::write(beta.join(duplicate), b"new beta").unwrap();
         let old_window_count = app.windows().len();
         stale_reveal.emit_clicked();
         until(
-            || stale_info.text().as_str() == "文件已变化或不能定位，请重新搜索。",
+            || stale_info.text().as_str() == "文件已变化或不能定位，请刷新此目录。",
             "stale search reveal rejected",
         );
         assert_eq!(app.windows().len(), old_window_count);
-        stale_panel.close();
-        until(|| !stale_panel.is_mapped(), "stale search reveal close");
-        let (fresh_panel, fresh_rows, fresh_reveal, _) = lookup();
-        fresh_rows.select_row(fresh_rows.row_at_index(1).as_ref());
-        fresh_reveal.emit_clicked();
-        until(|| !fresh_panel.is_mapped(), "fresh indexed item selected");
+        assert!(refresh.is_sensitive());
+        refresh.emit_clicked();
+        assert!(!stale_reveal.is_sensitive());
+        until(
+            || refresh.is_sensitive() && stale_rows.row_at_index(1).is_some(),
+            "updated directory searched in place",
+        );
+        assert_eq!(field.text().as_str(), "交接");
+        assert!(
+            stale_rows.selected_row().is_none(),
+            "replacement was not implicitly reselected"
+        );
+        stale_rows.select_row(stale_rows.row_at_index(1).as_ref());
+        stale_reveal.emit_clicked();
+        until(|| !stale_panel.is_mapped(), "fresh indexed item selected");
         let beta_title = format!("JWM Files · {}", beta.display());
         let exact_selected = |window: &gtk::Window| {
             descendants(window.upcast_ref())

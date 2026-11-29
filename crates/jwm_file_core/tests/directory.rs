@@ -157,3 +157,53 @@ fn a_large_directory_does_not_silently_truncate_entries() {
     assert_eq!(snapshot.entries[0].name, "entry-00000");
     assert_eq!(snapshot.entries[9_999].name, "entry-09999");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn indexed_scan_keeps_the_original_route_as_well_as_parent_and_item_identity() {
+    use jwm_file_core::{DirectoryHandle, IndexedLocation, ScanWorker};
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = Fixture::new();
+    let branch = root.0.join("branch");
+    fs::create_dir(&branch).unwrap();
+    fs::write(branch.join("match"), b"original").unwrap();
+    let listing = LocalProvider
+        .list(
+            &Location::Local(branch.clone()),
+            ListOptions::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+    let observation = IndexedLocation {
+        root: root.0.clone(),
+        root_identity: DirectoryHandle::open(&root.0).unwrap().identity(),
+        relative: "branch/match".into(),
+        parent: listing.local_parent.unwrap().identity(),
+        item: listing.entries[0].identity.unwrap(),
+    };
+    let (notify, ready) = mpsc::channel();
+    let worker = ScanWorker::start_notifying(LocalProvider, move || {
+        let _ = notify.send(());
+    })
+    .unwrap();
+    let scan = || {
+        let id = worker.submit_indexed(observation.clone(), ListOptions::default());
+        loop {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Some(reply) = worker.take_reply() {
+                assert_eq!(reply.id, id);
+                return reply.result;
+            }
+        }
+    };
+    let snapshot = scan().unwrap();
+    assert!(observation.matches(snapshot.local_parent.as_deref(), &snapshot.entries[0]));
+    // Same objects remain reachable by name, but the original route has changed.
+    let relocated = root.0.join("moved");
+    fs::rename(&branch, &relocated).unwrap();
+    symlink(&relocated, &branch).unwrap();
+    assert!(scan().is_err());
+}

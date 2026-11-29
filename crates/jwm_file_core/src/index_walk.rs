@@ -10,8 +10,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_ENTRIES: usize = 100_000;
-const MAX_DIRS: usize = 4_096;
+const MAX_ENTRIES: usize = 160_000;
+const MAX_DIRS: usize = 8_192;
 const MAX_DEPTH: usize = 48;
 const MAX_PATH: usize = 4_096;
 const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
@@ -112,6 +112,30 @@ pub fn validate_indexed_regular(
     expected_item: FileIdentity,
     cancel: &Cancellation,
 ) -> Result<(), ListError> {
+    let open = || {
+        open_indexed_parent(
+            displayed_root,
+            expected_root,
+            relative,
+            expected_parent,
+            expected_item,
+            cancel,
+        )
+    };
+    open()?;
+    open()?;
+    cancel.check()
+}
+
+/// Return the same constrained parent handle used to verify the leaf.
+pub(crate) fn open_indexed_parent(
+    displayed_root: &Path,
+    expected_root: FileIdentity,
+    relative: &Path,
+    expected_parent: FileIdentity,
+    expected_item: FileIdentity,
+    cancel: &Cancellation,
+) -> Result<DirectoryHandle, ListError> {
     if !displayed_root.is_absolute()
         || relative.as_os_str().is_empty()
         || relative.as_os_str().len() > MAX_PATH
@@ -173,12 +197,10 @@ pub fn validate_indexed_regular(
         }
         Ok(())
     };
-    verify_leaf(&open_parent(&root)?)?;
+    let fd = open_parent(&root)?;
+    verify_leaf(&fd)?;
     cancel.check()?;
-    // Reopen through the still-displayed root to detect a detached ancestor
-    // or a substitution while the first descriptors were being inspected.
-    verify_leaf(&open_parent(&verify_root()?)?)?;
-    cancel.check()
+    DirectoryHandle::from_directory_fd(fd).map_err(failure)
 }
 
 fn visit_local_index_with_open(
@@ -186,6 +208,92 @@ fn visit_local_index_with_open(
     expected_root: FileIdentity,
     options: WalkOptions,
     cancel: &Cancellation,
+    open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
+    visit: impl FnMut(IndexEntry<'_>),
+) -> Result<WalkSummary, ListError> {
+    walk_from(
+        (displayed_root, expected_root),
+        options,
+        cancel,
+        Start::Root(None),
+        open,
+        visit,
+    )
+}
+
+enum Start<'a> {
+    Root(Option<&'a mut crate::IndexWatchSet>),
+    Children(&'a Path, FileIdentity),
+}
+
+/// Install a single inotify instance's directory watches before reading the
+/// corresponding directories. Callers drain changes before serving the index.
+pub fn visit_watched_local_index(
+    root: &Path,
+    identity: FileIdentity,
+    options: WalkOptions,
+    cancel: &Cancellation,
+    watch: &mut crate::IndexWatchSet,
+    visit: impl FnMut(IndexEntry<'_>),
+) -> Result<WalkSummary, ListError> {
+    walk_from(
+        (root, identity),
+        options,
+        cancel,
+        Start::Root(Some(watch)),
+        open_entry,
+        visit,
+    )
+}
+
+/// Enumerate only a dirty directory's immediate children, retaining the full
+/// walk's raw-key, root, mount, and ancestry constraints and counting rules.
+pub fn visit_index_children(
+    root: &Path,
+    identity: FileIdentity,
+    directory: (&Path, FileIdentity),
+    options: WalkOptions,
+    cancel: &Cancellation,
+    visit: impl FnMut(IndexEntry<'_>),
+) -> Result<WalkSummary, ListError> {
+    if directory
+        .0
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid(root, "invalid dirty index directory"));
+    }
+    walk_from(
+        (root, identity),
+        options,
+        cancel,
+        Start::Children(directory.0, directory.1),
+        open_entry,
+        visit,
+    )
+}
+
+/// Check that an idle cached index still belongs to the displayed root.
+pub fn check_index_root(root: &Path, identity: FileIdentity) -> Result<(), ListError> {
+    if !root.is_absolute()
+        || DirectoryHandle::open_without_symlinks(root)
+            .map_err(|source| ListError::ReadDirectory {
+                path: root.to_owned(),
+                source,
+            })?
+            .identity()
+            != identity
+    {
+        return Err(invalid(root, "local index root changed"));
+    }
+    Ok(())
+}
+
+fn walk_from(
+    (displayed_root, expected_root): (&Path, FileIdentity),
+    options: WalkOptions,
+    cancel: &Cancellation,
+    mut start: Start<'_>,
     mut open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
     mut visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
@@ -210,7 +318,12 @@ fn visit_local_index_with_open(
         return Err(invalid(displayed_root, "local index root changed"));
     }
     let mut summary = WalkSummary::default();
-    let mut pending = vec![(PathBuf::new(), expected_root, 0usize)];
+    let recursive = matches!(start, Start::Root(_));
+    let initial = match &start {
+        Start::Root(_) => (PathBuf::new(), expected_root, 0usize),
+        Start::Children(path, id) => (path.to_path_buf(), *id, 0usize),
+    };
+    let mut pending = vec![initial];
     'walk: while let Some((relative, expected_dir, depth)) = pending.pop() {
         cancel.check()?;
         let token = if relative.as_os_str().is_empty() {
@@ -235,6 +348,15 @@ fn visit_local_index_with_open(
                 summary.skipped += 1;
                 continue;
             }
+        };
+        let before = summary;
+        let wd = match &mut start {
+            Start::Root(Some(watch)) => Some(
+                watch
+                    .arm(fd.as_fd(), &relative, expected_dir)
+                    .map_err(root_error)?,
+            ),
+            _ => None,
         };
         summary.read_directories += 1;
         for entry in directory {
@@ -299,7 +421,7 @@ fn visit_local_index_with_open(
                 identity: id,
                 parent_identity: expected_dir,
             });
-            if file_kind == FileKind::Directory {
+            if recursive && file_kind == FileKind::Directory {
                 if depth >= options.depth
                     || summary.read_directories + pending.len() >= options.directories
                 {
@@ -309,6 +431,13 @@ fn visit_local_index_with_open(
                     pending.push((path, id, depth + 1));
                 }
             }
+        }
+        if let (Some(wd), Start::Root(Some(watch))) = (wd, &mut start) {
+            watch.record_counts(
+                wd,
+                summary.observed_names - before.observed_names,
+                summary.excluded_mounts - before.excluded_mounts,
+            );
         }
         let still_here = fs::openat2(
             &root.fd,

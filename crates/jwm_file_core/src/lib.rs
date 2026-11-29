@@ -76,8 +76,11 @@ pub use copy_journal_storage::{
 };
 #[cfg(target_os = "linux")]
 pub use index_walk::{
-    IndexEntry, WalkOptions, WalkSummary, validate_indexed_regular, visit_local_index,
+    IndexEntry, WalkOptions, WalkSummary, check_index_root, validate_indexed_regular,
+    visit_index_children, visit_local_index, visit_watched_local_index,
 };
+#[cfg(target_os = "linux")]
+pub use local::IndexedLocation;
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
 pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome};
@@ -129,7 +132,7 @@ pub use tree_copy_plan::{
     plan_tree_copy,
 };
 #[cfg(target_os = "linux")]
-pub use watch::{DirectoryChange, DirectoryWatch};
+pub use watch::{DirectoryChange, DirectoryWatch, IndexChanges, IndexWatchSet, WatchedDirectory};
 
 use std::ffi::OsString;
 use std::fmt;

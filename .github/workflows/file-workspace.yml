@@ -152,6 +152,18 @@ jobs:
             JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root" \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
+      - name: Verify 100k recursive search, index reuse and every result page
+        working-directory: crates/jwm_files
+        timeout-minutes: 5
+        run: |
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          python3 tests/make-search-benchmark-corpus.py "$fixture/corpus" --files 100000
+          export JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root"
+          cargo test --locked bench_ui::search_worker_100k -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            cargo test --locked bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
       - name: Determine whether changes affect the Quick Preview pipeline
         id: preview-changes
         env:

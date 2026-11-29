@@ -20,9 +20,15 @@ pub struct WatchNotice {
     pub change: DirectoryChange,
 }
 
+enum ScanTarget {
+    Location(Location),
+    #[cfg(target_os = "linux")]
+    Indexed(crate::IndexedLocation),
+}
+
 struct Request {
     id: ScanId,
-    location: Location,
+    target: ScanTarget,
     options: ListOptions,
     cancel: Cancellation,
 }
@@ -65,6 +71,16 @@ impl ScanWorker {
     }
 
     pub fn submit(&self, location: Location, options: ListOptions) -> ScanId {
+        self.enqueue(ScanTarget::Location(location), options)
+    }
+
+    /// Enumerate the selected local result's verified parent, anchored below its root.
+    #[cfg(target_os = "linux")]
+    pub fn submit_indexed(&self, observed: crate::IndexedLocation, options: ListOptions) -> ScanId {
+        self.enqueue(ScanTarget::Indexed(observed), options)
+    }
+
+    fn enqueue(&self, target: ScanTarget, options: ListOptions) -> ScanId {
         let (state, wake) = &*self.shared;
         let mut state = state.lock().expect("scan mailbox poisoned");
         state.latest = state
@@ -78,7 +94,7 @@ impl ScanWorker {
         state.ready = None;
         state.pending = Some(Request {
             id,
-            location,
+            target,
             options,
             cancel: Cancellation::default(),
         });
@@ -172,7 +188,13 @@ fn run(shared: &(Mutex<State>, Condvar), provider: impl FileProvider, notify: im
             }
             continue;
         };
-        let result = provider.list_with_watch(&request.location, request.options, &request.cancel);
+        let result = match request.target {
+            ScanTarget::Location(location) => {
+                provider.list_with_watch(&location, request.options, &request.cancel)
+            }
+            #[cfg(target_os = "linux")]
+            ScanTarget::Indexed(observed) => observed.list(request.options, &request.cancel),
+        };
         let mut state = mailbox.lock().expect("scan mailbox poisoned");
         state.active = None;
         if !state.stopping && request.id.0 == state.latest {

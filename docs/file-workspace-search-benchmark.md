@@ -22,3 +22,35 @@ The output directory must not already exist. Open its `search-root` as the searc
 For repeated trials, record results separately for a fresh search surface and for a subsequent query on a reused surface, where supported. Record OS and app versions, hardware, filesystem, display backend, locale, indexing state and whether it is known, search mode, recording method, and whether any setup time was excluded. Do not call a freshly opened window or panel a cold filesystem cache. Do not drop system caches. If background indexing is a prerequisite, record that separately and keep its state consistent inside each trial set. For Linux comparisons use the same machine and filesystem for JWM Files, Nemo and Nautilus; report Finder in a separate macOS cohort and do not attribute hardware differences to the apps.
 
 Report planned and completed sample counts, median and P95 latency to distinguishable rows and to verified open (successful trials only, nearest-rank P95), user actions, failures, and the timeout used. Use at least 30 trials per supported state for a comparative result, or label smaller samples a pilot. Preserve failures alongside timings; do not average them away. Automated probes and human/video timings should be labeled separately.
+
+## 100,000-file worker and UI pilot
+
+From the repository root, build a separate disposable corpus. The generator
+requires a new destination. Directory creation and fixture validation are
+outside the measured intervals.
+
+```sh
+python3 crates/jwm_files/tests/make-search-benchmark-corpus.py /tmp/jwm-search-100k --files 100000
+export JWM_FILE_SEARCH_PILOT_ROOT=/tmp/jwm-search-100k/search-root
+cd crates/jwm_files
+cargo test --locked --release bench_ui::search_worker_100k -- --exact --ignored --nocapture
+GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+  dbus-run-session -- xvfb-run -a cargo test --locked --release \
+  bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
+```
+
+The tree has 100,000 regular files and 6,007 directories including the root.
+The worker pilot times attachment through completed indexing, checks the
+scope survives a close/reopen, verifies every raw key of 99,997 common
+matches across 2,000 pages against the generator's expected names, and
+collects 100 timings each for a selective name, a long miss, an absent Unicode
+scalar and a missing pair of individually present scalars. It also reports
+process peak RSS growth when procfs provides it. Time per request includes dispatch and reconciliation.
+The worker pilot runs without displaying a GTK window.
+
+The private X11 pilot measures client after-paint for the two distinct
+matching paths and for the controlled viewer. Its first panel in a fresh
+process builds the index. Subsequent newly opened panels may reuse the
+recent root. Preserve the individual trials and distinguish those states
+when reporting performance. Debug CI verifies completeness and behavior;
+calibrate performance thresholds on a fixed release reference machine.

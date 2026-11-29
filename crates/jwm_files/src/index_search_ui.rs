@@ -1,12 +1,13 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
-use crate::index_worker::IndexWorker;
+use crate::index_worker::{Busy, IndexWorker, Ready};
 use crate::{IndexedReveal, RevealRequest, Shared, native_path, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{DirectoryHandle, WalkSummary};
-use jwm_file_index::{IndexError, SearchCursor};
+use jwm_file_index::{IndexError, IndexScope, IndexedItem, SearchCursor, SearchOrder, SearchPage};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -84,18 +85,564 @@ fn current(scope: &BrowserScope) -> bool {
             .is_some_and(|parent| parent.identity() == scope.2.identity())
 }
 
-fn clear_results(list: &gtk::ListBox, keys: &RefCell<Vec<Vec<u8>>>) {
-    keys.borrow_mut().clear();
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-}
-
 fn ready_label(summary: WalkSummary) -> String {
     format!(
         "目录已读取，可输入文件名。已跳过 {} 个挂载点。",
         summary.excluded_mounts
     )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    First,
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Default)]
+struct Bookmark {
+    start: Option<SearchCursor>,
+    selection: Option<Vec<u8>>,
+    scroll: f64,
+}
+
+#[derive(Default)]
+struct Pages {
+    scope: Option<IndexScope>,
+    paths: Vec<Vec<u8>>,
+    items: Vec<IndexedItem>,
+    start: Option<SearchCursor>,
+    next: Option<SearchCursor>,
+    first_ordinal: usize,
+    history: VecDeque<Bookmark>,
+}
+
+// Keep navigation bounded even if future providers grow past the local walk budget.
+// 4096 anchors cover 204,800 hits with the current 50-row page size.
+const MAX_BOOKMARKS: usize = 4096;
+
+struct SearchPanel {
+    window: glib::WeakRef<gtk::Window>,
+    browser: BrowserScope,
+    worker: RefCell<Option<IndexWorker>>,
+    reveal_in_folder: RevealInFolder,
+    pages: RefCell<Pages>,
+    refresh_selection: RefCell<Option<(Vec<u8>, IndexedItem, f64)>>,
+    epoch: Cell<u64>,
+    reading: Cell<bool>,
+    querying: Cell<bool>,
+    revealing: Cell<bool>,
+    ready: Cell<bool>,
+    stale: Cell<bool>,
+    queued: Cell<bool>,
+    closed: Cell<bool>,
+    entry: gtk::Entry,
+    sort: gtk::CheckButton,
+    search: gtk::Button,
+    previous: gtk::Button,
+    next: gtk::Button,
+    refresh: gtk::Button,
+    copy: gtk::Button,
+    reveal: gtk::Button,
+    info: gtk::Label,
+    list: gtk::ListBox,
+    scroll: gtk::ScrolledWindow,
+}
+
+impl SearchPanel {
+    fn controls(&self) {
+        let idle = !self.reading.get() && !self.querying.get() && !self.revealing.get();
+        let usable = idle && self.ready.get() && !self.stale.get();
+        let pages = self.pages.borrow();
+        self.search
+            .set_sensitive(usable && !self.entry.text().is_empty());
+        self.previous
+            .set_sensitive(usable && !pages.history.is_empty());
+        self.next.set_sensitive(usable && pages.next.is_some());
+        self.refresh.set_sensitive(idle);
+        let selected = usable && pages.scope.is_some() && self.list.selected_row().is_some();
+        self.copy.set_sensitive(selected);
+        let regular = self
+            .list
+            .selected_row()
+            .and_then(|row| pages.items.get(row.index() as usize))
+            .is_some_and(|item| item.regular);
+        self.reveal.set_sensitive(selected && regular);
+    }
+
+    fn clear_rows(&self) {
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+    }
+
+    fn invalidate(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.queued.set(false);
+        if let Some(worker) = self.worker.borrow().as_ref() {
+            worker.cancel_query();
+        }
+        self.refresh_selection.take();
+        self.pages.replace(Pages::default());
+        self.clear_rows();
+        if self.ready.get() && !self.stale.get() {
+            self.info.set_text("按 Enter 或点击「查找」。");
+        }
+        self.controls();
+    }
+
+    fn selected(&self) -> Option<Vec<u8>> {
+        let row = self.list.selected_row()?;
+        self.pages.borrow().paths.get(row.index() as usize).cloned()
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if !self.refresh.is_sensitive() || !current(&self.browser) {
+            return;
+        }
+        let answer = self
+            .worker
+            .borrow()
+            .as_ref()
+            .and_then(|worker| worker.refresh(self.pages.borrow().scope).ok());
+        let Some(answer) = answer else {
+            self.info
+                .set_text("暂时无法刷新此目录，请重试或重新打开搜索。");
+            return;
+        };
+        let selection = self.list.selected_row().and_then(|row| {
+            let i = row.index() as usize;
+            let pages = self.pages.borrow();
+            Some((
+                pages.paths.get(i)?.clone(),
+                *pages.items.get(i)?,
+                self.scroll.vadjustment().value(),
+            ))
+        });
+        // Leave the last completed page visible and inert until its replacement
+        // arrives, so a read error preserves the user's location for retry.
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.stale.set(true);
+        self.refresh_selection.replace(selection);
+        self.queued.set(!self.entry.text().is_empty());
+        self.ready.set(false);
+        self.reading.set(true);
+        self.info.set_text("正在刷新搜索范围…");
+        self.controls();
+        self.wait_for_index(answer);
+    }
+
+    fn wait_for_index(self: &Rc<Self>, answer: Ready) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let response = answer.await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.reading.set(false);
+            if !current(&ui.browser) {
+                ui.root_changed();
+                return;
+            }
+            match response {
+                Ok(Ok(summary)) => {
+                    ui.ready.set(true);
+                    ui.stale.set(false);
+                    let mut label = ready_label(summary);
+                    if ui
+                        .worker
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(IndexWorker::limited_monitoring)
+                    {
+                        label.push_str(" 当前文件系统的变化监控受限，可手动刷新。");
+                    }
+                    ui.info.set_text(&label);
+                }
+                Ok(Err(IndexError::Incomplete | IndexError::ByteBudget)) => {
+                    ui.info
+                        .set_text("无法完整读取搜索范围。请选择更小的目录，未显示部分结果。");
+                }
+                _ => ui.info.set_text("无法读取此目录用于搜索。"),
+            }
+            ui.controls();
+            if ui.queued.replace(false) && ui.ready.get() {
+                ui.submit(Direction::First);
+            }
+        });
+    }
+
+    fn root_changed(&self) {
+        self.stale.set(true);
+        self.invalidate();
+        self.refresh.set_sensitive(false);
+        self.info.set_text("当前目录已变化。请关闭后重新打开搜索。");
+    }
+
+    fn submit(self: &Rc<Self>, direction: Direction) {
+        if self.closed.get() {
+            return;
+        }
+        if !current(&self.browser) {
+            self.root_changed();
+            return;
+        }
+        let literal = self.entry.text().to_string();
+        if literal.is_empty() {
+            return;
+        }
+        if self.reading.get() || self.querying.get() || self.revealing.get() {
+            if direction == Direction::First {
+                self.queued.set(true);
+                self.info.set_text("已记住本次查找，准备好后会执行。");
+            }
+            return;
+        }
+        if !self.ready.get() || self.stale.get() {
+            return;
+        }
+        let pages = self.pages.borrow();
+        let target = match direction {
+            Direction::First => Bookmark::default(),
+            Direction::Previous => match pages.history.back() {
+                Some(bookmark) => bookmark.clone(),
+                None => return,
+            },
+            Direction::Next => match pages.next.clone() {
+                Some(start) => Bookmark {
+                    start: Some(start),
+                    ..Bookmark::default()
+                },
+                None => return,
+            },
+        };
+        let scope = pages.scope;
+        drop(pages);
+        let order = if self.sort.is_active() {
+            SearchOrder::Relevance
+        } else {
+            SearchOrder::Path
+        };
+        let epoch = self.epoch.get();
+        let answer = self
+            .worker
+            .borrow()
+            .as_ref()
+            .map(|worker| worker.query(literal, target.start.clone(), order));
+        let answer = match answer {
+            Some(Ok(answer)) => answer,
+            Some(Err(Busy::Pending)) => {
+                self.querying.set(true);
+                self.controls();
+                self.info.set_text("正在等待搜索线程…");
+                let weak = Rc::downgrade(self);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(25), move || {
+                    let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                        return;
+                    };
+                    ui.querying.set(false);
+                    if ui.queued.replace(false) {
+                        ui.submit(Direction::First);
+                    } else if ui.epoch.get() == epoch {
+                        ui.submit(direction);
+                    }
+                    ui.controls();
+                });
+                return;
+            }
+            _ => {
+                self.info.set_text("搜索暂不可用，请重试。");
+                return;
+            }
+        };
+        self.querying.set(true);
+        self.controls();
+        self.info.set_text("正在查找…");
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let response = answer.await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.querying.set(false);
+            if !current(&ui.browser) {
+                ui.root_changed();
+                return;
+            }
+            if ui.queued.replace(false) {
+                ui.submit(Direction::First);
+                ui.controls();
+                return;
+            }
+            if ui.epoch.get() == epoch {
+                match response {
+                    Ok(Ok(page)) if direction == Direction::First || page.scope == scope => {
+                        ui.show_page(direction, target, page);
+                    }
+                    Ok(Ok(_)) | Ok(Err(IndexError::StaleScope)) => {
+                        ui.stale.set(true);
+                        ui.info.set_text("目录已更新，请刷新结果。");
+                    }
+                    _ => ui.info.set_text("查找未完成。可再次查找或重试翻页。"),
+                }
+            }
+            ui.controls();
+        });
+    }
+
+    fn show_page(self: &Rc<Self>, direction: Direction, target: Bookmark, page: SearchPage) {
+        let previous_selected = self.selected();
+        let mut pages = self.pages.borrow_mut();
+        match direction {
+            Direction::First => {
+                pages.history.clear();
+                pages.first_ordinal = 0;
+            }
+            Direction::Next => {
+                if pages.history.len() == MAX_BOOKMARKS {
+                    pages.history.pop_front();
+                }
+                let old = Bookmark {
+                    start: pages.start.take(),
+                    selection: previous_selected,
+                    scroll: self.scroll.vadjustment().value(),
+                };
+                pages.first_ordinal += pages.paths.len();
+                pages.history.push_back(old);
+            }
+            Direction::Previous => {
+                pages.history.pop_back();
+                pages.first_ordinal = pages.first_ordinal.saturating_sub(page.paths.len());
+            }
+        }
+        let count = page.paths.len();
+        let first = pages.first_ordinal + 1;
+        let more = page.next.is_some();
+        pages.scope = page.scope;
+        pages.paths = page.paths;
+        pages.items = page.items;
+        pages.next = page.next;
+        pages.start = target.start;
+        drop(pages);
+
+        self.clear_rows();
+        let pages = self.pages.borrow();
+        for raw in &pages.paths {
+            let full = trash_ui::display_path(OsStr::from_bytes(raw));
+            let (parent, leaf) = match full.rfind('/') {
+                Some(split) => full.split_at(split + 1),
+                None => ("", full.as_str()),
+            };
+            let label = gtk::Label::new(None);
+            label.set_markup(&format!(
+                "{}<b>{}</b>",
+                glib::markup_escape_text(parent),
+                glib::markup_escape_text(leaf)
+            ));
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_margin_top(4);
+            label.set_margin_bottom(4);
+            self.list.append(&label);
+        }
+        let selected = target
+            .selection
+            .and_then(|raw| pages.paths.iter().position(|key| key == &raw));
+        let restored = self
+            .refresh_selection
+            .take()
+            .and_then(|(raw, saved, scroll)| {
+                let i = pages.paths.iter().position(|key| key == &raw)?;
+                (pages.items.get(i) == Some(&saved)).then_some((i, scroll))
+            });
+        drop(pages);
+        self.list.unselect_all();
+        let selected = selected.or(restored.map(|(i, _)| i));
+        if let Some(row) = selected.and_then(|i| self.list.row_at_index(i as i32)) {
+            self.list.select_row(Some(&row));
+            row.grab_focus();
+        }
+        let position = restored.map_or(target.scroll, |(_, scroll)| scroll);
+        self.scroll.vadjustment().set_value(position);
+        if position > 0.0
+            && let Some(first_row) = self.list.row_at_index(0)
+        {
+            // Coming back from a short last page, the adjustment can still be
+            // clamped to the previous allocation. Tick callbacks precede layout;
+            // the second tick sees the full page. A replaced row cancels this.
+            let first_row = first_row.downgrade();
+            let first_tick = Cell::new(true);
+            self.scroll.add_tick_callback(move |scroll, _| {
+                if first_row.upgrade().is_none_or(|row| row.parent().is_none()) {
+                    return glib::ControlFlow::Break;
+                }
+                if first_tick.replace(false) {
+                    return glib::ControlFlow::Continue;
+                }
+                scroll.vadjustment().set_value(position);
+                glib::ControlFlow::Break
+            });
+        }
+        if count == 0 {
+            self.info.set_text("没有匹配的文件名。");
+        } else {
+            let last = first + count - 1;
+            let tail = if more {
+                "还有结果"
+            } else {
+                "已到最后一页"
+            };
+            self.info
+                .set_text(&format!("第 {first}–{last} 项 · {tail}"));
+        }
+    }
+
+    fn copy_path(&self) {
+        if !self.copy.is_sensitive() || self.closed.get() {
+            return;
+        }
+        if !current(&self.browser) {
+            self.root_changed();
+            return;
+        }
+        let Some(raw) = self.selected() else { return };
+        let path = self.browser.1.join(OsStr::from_bytes(&raw));
+        let (text, uri) = native_path::path_text(&path);
+        gtk::prelude::WidgetExt::display(&self.copy)
+            .clipboard()
+            .set_text(&text);
+        self.info.set_text(if uri {
+            "已复制文件 URI，保留完整路径。"
+        } else {
+            "已复制完整路径。"
+        });
+    }
+
+    fn reveal_selected(self: &Rc<Self>) {
+        if !self.reveal.is_sensitive() || self.closed.get() {
+            return;
+        }
+        if !current(&self.browser) {
+            self.root_changed();
+            return;
+        }
+        let Some(row) = self.list.selected_row() else {
+            return;
+        };
+        let i = row.index() as usize;
+        let pages = self.pages.borrow();
+        let (Some(raw), Some(scope), Some(saved)) = (
+            pages.paths.get(i).cloned(),
+            pages.scope,
+            pages.items.get(i).copied(),
+        ) else {
+            return;
+        };
+        drop(pages);
+        let relative = PathBuf::from(OsStr::from_bytes(&raw));
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return;
+        };
+        let name = name.to_os_string();
+        let parent = self.browser.1.join(parent);
+        let answer = self
+            .worker
+            .borrow()
+            .as_ref()
+            .and_then(|worker| worker.reveal(raw.clone(), scope).ok());
+        let Some(answer) = answer else {
+            self.info.set_text("定位暂不可用，请重试。");
+            return;
+        };
+        self.revealing.set(true);
+        self.controls();
+        self.info.set_text("正在核对位置…");
+        let epoch = self.epoch.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let response = answer.await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            if ui.queued.replace(false) {
+                ui.revealing.set(false);
+                ui.submit(Direction::First);
+                ui.controls();
+                return;
+            }
+            if epoch != ui.epoch.get()
+                || !current(&ui.browser)
+                || ui.selected().as_ref() != Some(&raw)
+            {
+                ui.revealing.set(false);
+                ui.controls();
+                return;
+            }
+            if !matches!(response, Ok(Ok(Some(observed))) if observed == saved) {
+                ui.revealing.set(false);
+                ui.stale.set(true);
+                ui.info.set_text("文件已变化或不能定位，请刷新此目录。");
+                ui.controls();
+                return;
+            };
+            let indexed = IndexedReveal {
+                root: ui.browser.1.clone(),
+                root_identity: ui.browser.2.identity(),
+                relative,
+                parent: saved.parent_identity,
+                item: saved.identity,
+            };
+            // Keep the modal search panel and its selection until the destination scan commits.
+            if let Some(window) = ui.window.upgrade() {
+                window.set_sensitive(false);
+            }
+            (ui.reveal_in_folder)(
+                parent,
+                RevealRequest {
+                    name,
+                    indexed: Some(indexed),
+                    complete: Some(Box::new(move |outcome| {
+                        glib::idle_add_local_once(move || {
+                            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                                return;
+                            };
+                            ui.revealing.set(false);
+                            let Some(window) = ui.window.upgrade() else {
+                                return;
+                            };
+                            window.set_sensitive(true);
+                            match outcome {
+                                Ok(()) => window.close(),
+                                Err(reason) => {
+                                    ui.info.set_text(reason);
+                                    ui.controls();
+                                }
+                            }
+                        });
+                    })),
+                },
+            );
+        });
+    }
+}
+
+fn page_button(label: &str, name: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.set_widget_name(name);
+    button
+}
+
+fn on_click(
+    button: &gtk::Button,
+    ui: &Rc<SearchPanel>,
+    action: impl Fn(&Rc<SearchPanel>) + 'static,
+) {
+    let weak = Rc::downgrade(ui);
+    button.connect_clicked(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            action(&ui);
+        }
+    });
 }
 
 fn show(
@@ -119,17 +666,9 @@ fn show(
         .destroy_with_parent(true)
         .modal(true)
         .title(TITLE)
-        .default_width(620)
-        .default_height(360)
+        .default_width(690)
+        .default_height(390)
         .build();
-    let scope = Rc::new((Rc::downgrade(state), root.to_path_buf(), held.clone()));
-    let worker = Rc::new(RefCell::new(Some(worker)));
-    let loaded = Rc::new(Cell::new(false));
-    let pending = Rc::new(Cell::new(None::<u64>));
-    let queued = Rc::new(Cell::new(None::<u64>));
-    let generation = Rc::new(Cell::new(0u64));
-    let closed = Rc::new(Cell::new(false));
-
     let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
     column.set_margin_start(16);
     column.set_margin_end(16);
@@ -148,442 +687,168 @@ fn show(
         .build();
     entry.set_widget_name("jwm-files-index-query");
     let search = gtk::Button::with_label("查找");
-    search.set_sensitive(false);
+    let sort = gtk::CheckButton::with_label("相关度排序");
+    sort.set_widget_name("jwm-files-index-relevance");
     row.append(&entry);
     row.append(&search);
+    row.append(&sort);
     column.append(&row);
     let info = gtk::Label::new(Some("正在读取此目录和子目录，索引不会写入磁盘…"));
     info.set_widget_name("jwm-files-index-status");
     info.set_xalign(0.0);
     info.set_wrap(true);
     column.append(&info);
-    let keys = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
-    let results = gtk::ListBox::builder()
+    let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .activate_on_single_click(false)
         .build();
-    results.set_widget_name("jwm-files-index-results");
+    list.set_widget_name("jwm-files-index-results");
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
-        .child(&results)
+        .child(&list)
         .build();
     column.append(&scroll);
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     footer.set_halign(gtk::Align::End);
-    let next = gtk::Button::with_label("下一页");
-    next.set_widget_name("jwm-files-index-next-page");
-    next.set_sensitive(false);
-    footer.append(&next);
-    let next_cursor = Rc::new(RefCell::new(None::<SearchCursor>));
-    let requested_cursor = Rc::new(RefCell::new(None::<SearchCursor>));
-    let copy = gtk::Button::with_label("复制完整路径");
-    copy.set_widget_name("jwm-files-index-copy-path");
-    copy.set_sensitive(false);
-    footer.append(&copy);
-    let reveal = gtk::Button::with_label("在所在目录中显示");
-    reveal.set_widget_name("jwm-files-index-reveal");
-    reveal.set_sensitive(false);
-    footer.append(&reveal);
+    let previous = page_button("上一页", "jwm-files-index-previous-page");
+    let next = page_button("下一页", "jwm-files-index-next-page");
+    let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
+    let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
+    let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     let close = gtk::Button::with_label("关闭");
-    let panel_ref = panel.downgrade();
-    close.connect_clicked(move |_| {
-        if let Some(panel) = panel_ref.upgrade() {
+    for button in [&previous, &next, &refresh, &copy, &reveal, &close] {
+        footer.append(button);
+    }
+    column.append(&footer);
+    panel.set_child(Some(&column));
+
+    let ui = Rc::new(SearchPanel {
+        window: panel.downgrade(),
+        browser: (Rc::downgrade(state), root.to_path_buf(), held.clone()),
+        worker: RefCell::new(Some(worker)),
+        reveal_in_folder: reveal_in_folder.clone(),
+        pages: RefCell::new(Pages::default()),
+        refresh_selection: RefCell::new(None),
+        epoch: Cell::new(0),
+        reading: Cell::new(true),
+        querying: Cell::new(false),
+        revealing: Cell::new(false),
+        ready: Cell::new(false),
+        stale: Cell::new(false),
+        queued: Cell::new(false),
+        closed: Cell::new(false),
+        entry,
+        sort,
+        search,
+        previous,
+        next,
+        refresh,
+        copy,
+        reveal,
+        info,
+        list,
+        scroll,
+    });
+    on_click(&ui.previous, &ui, |ui| ui.submit(Direction::Previous));
+    on_click(&ui.next, &ui, |ui| ui.submit(Direction::Next));
+    on_click(&ui.search, &ui, |ui| ui.submit(Direction::First));
+    on_click(&ui.refresh, &ui, SearchPanel::refresh);
+    on_click(&ui.copy, &ui, |ui| ui.copy_path());
+    on_click(&ui.reveal, &ui, SearchPanel::reveal_selected);
+    on_click(&close, &ui, |ui| {
+        if let Some(panel) = ui.window.upgrade() {
             panel.close();
         }
     });
-    footer.append(&close);
-    column.append(&footer);
-    panel.set_child(Some(&column));
-    let reveal_pending = Rc::new(Cell::new(false));
-    {
-        let copy = copy.downgrade();
-        let reveal = reveal.downgrade();
-        let reveal_pending = reveal_pending.clone();
-        results.connect_row_selected(move |_, row| {
-            if let Some(copy) = copy.upgrade() {
-                copy.set_sensitive(row.is_some());
-            }
-            if let Some(reveal) = reveal.upgrade() {
-                reveal.set_sensitive(row.is_some() && !reveal_pending.get());
-            }
-        });
-    }
-    {
-        let (results, info) = (results.downgrade(), info.downgrade());
-        let (keys, scope, closed) = (keys.clone(), scope.clone(), closed.clone());
-        copy.connect_clicked(move |copy| {
-            let (Some(results), Some(info)) = (results.upgrade(), info.upgrade()) else {
-                return;
-            };
-            if closed.get() || !current(&scope) {
-                clear_results(&results, &keys);
-                copy.set_sensitive(false);
-                info.set_text("当前目录已变化。请关闭后重新打开搜索。");
-                return;
-            }
-            let Some(row) = results.selected_row() else {
-                return;
-            };
-            let Ok(i) = usize::try_from(row.index()) else {
-                return;
-            };
-            let keys = keys.borrow();
-            let Some(raw) = keys.get(i) else {
-                return;
-            };
-            let path = scope.1.join(OsStr::from_bytes(raw));
-            let (text, uri) = native_path::path_text(&path);
-            gtk::prelude::WidgetExt::display(copy)
-                .clipboard()
-                .set_text(&text);
-            info.set_text(if uri {
-                "已复制文件 URI，保留完整路径。"
-            } else {
-                "已复制完整路径。"
-            });
-        });
-    }
+    let weak = Rc::downgrade(&ui);
+    ui.list.connect_row_selected(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            ui.controls();
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    ui.sort.connect_toggled(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.invalidate();
+            ui.submit(Direction::First);
+        }
+    });
+    // Start work only on explicit activation. IME preedit never queues a query.
+    let weak = Rc::downgrade(&ui);
+    ui.entry.connect_changed(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.invalidate();
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    ui.entry.connect_activate(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.submit(Direction::First);
+        }
+    });
 
-    {
-        let (panel, results, info) = (panel.downgrade(), results.downgrade(), info.downgrade());
-        let (scope, closed, generation) = (scope.clone(), closed.clone(), generation.clone());
-        let (keys, worker) = (keys.clone(), worker.clone());
-        let reveal_in_folder = reveal_in_folder.clone();
-        reveal.connect_clicked(move |button| {
-            if reveal_pending.get() || closed.get() || !current(&scope) {
-                return;
+    let keys = gtk::EventControllerKey::new();
+    let weak = Rc::downgrade(&ui);
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(ui) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let alt = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK);
+        if alt && key == gtk::gdk::Key::Left && ui.previous.is_sensitive() {
+            ui.submit(Direction::Previous);
+        } else if alt && key == gtk::gdk::Key::Right && ui.next.is_sensitive() {
+            ui.submit(Direction::Next);
+        } else if key == gtk::gdk::Key::Escape && ui.querying.get() {
+            ui.epoch.set(ui.epoch.get().wrapping_add(1));
+            ui.queued.set(false);
+            if let Some(worker) = ui.worker.borrow().as_ref() {
+                worker.cancel_query();
             }
-            let (Some(list), Some(info_live)) = (results.upgrade(), info.upgrade()) else {
-                return;
-            };
-            let Some(row) = list.selected_row() else {
-                return;
-            };
-            let Ok(position) = usize::try_from(row.index()) else {
-                return;
-            };
-            let Some(raw) = keys.borrow().get(position).cloned() else {
-                return;
-            };
-            let relative = PathBuf::from(OsStr::from_bytes(&raw));
-            let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
-                return;
-            };
-            let name = name.to_os_string();
-            let parent = scope.1.join(parent);
-            let answer = worker
+            ui.info.set_text("已取消查找。");
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
+    });
+    panel.add_controller(keys);
+
+    let weak = Rc::downgrade(&ui);
+    glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+        let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+            return glib::ControlFlow::Break;
+        };
+        if !ui.stale.get()
+            && !ui.querying.get()
+            && !ui.reading.get()
+            && !ui.revealing.get()
+            && let Some(scope) = ui.pages.borrow().scope
+            && ui
+                .worker
                 .borrow()
                 .as_ref()
-                .and_then(|worker| worker.reveal(raw).ok());
-            let Some(answer) = answer else {
-                info_live.set_text("定位暂不可用，请重试。");
-                return;
-            };
-            let epoch = generation.get();
-            let still_selected = {
-                let (scope, closed, generation) =
-                    (scope.clone(), closed.clone(), generation.clone());
-                let (list, row) = (list.downgrade(), row.downgrade());
-                move || {
-                    !closed.get()
-                        && generation.get() == epoch
-                        && current(&scope)
-                        && row.upgrade().is_some_and(|row| {
-                            list.upgrade().and_then(|list| list.selected_row()) == Some(row)
-                        })
-                }
-            };
-            reveal_pending.set(true);
-            button.set_sensitive(false);
-            info_live.set_text("正在核对位置…");
-            let (panel, results, info) = (panel.clone(), results.clone(), info.clone());
-            let button = button.downgrade();
-            let reveal_pending = reveal_pending.clone();
-            let reveal_in_folder = reveal_in_folder.clone();
-            glib::spawn_future_local(async move {
-                let answer = answer.await;
-                let finish = move || {
-                    reveal_pending.set(false);
-                    if let (Some(button), Some(list)) = (button.upgrade(), results.upgrade()) {
-                        button.set_sensitive(list.selected_row().is_some());
-                    }
-                };
-                if !still_selected() {
-                    finish();
-                    return;
-                }
-                let (Some(panel), Some(info)) = (panel.upgrade(), info.upgrade()) else {
-                    finish();
-                    return;
-                };
-                let Ok(Ok(Some(witness))) = answer else {
-                    info.set_text("文件已变化或不能定位，请重新搜索。");
-                    finish();
-                    return;
-                };
-                finish();
-                panel.close();
-                reveal_in_folder(
-                    parent,
-                    RevealRequest {
-                        name,
-                        indexed: Some(IndexedReveal {
-                            parent: witness.parent_identity,
-                            item: witness.identity,
-                        }),
-                        complete: None,
-                    },
-                );
-            });
-        });
-    }
-    {
-        let (worker, closed, queued) = (worker.clone(), closed.clone(), queued.clone());
-        panel.connect_close_request(move |_| {
-            closed.set(true);
-            queued.set(None);
-            worker.borrow_mut().take();
-            glib::Propagation::Proceed
-        });
-    }
-    {
-        let search = search.downgrade();
-        let (next_cursor, requested_cursor) = (next_cursor.clone(), requested_cursor.clone());
-        next.connect_clicked(move |next| {
-            if !next.is_sensitive() {
-                return;
-            }
-            if let Some(search) = search.upgrade() {
-                requested_cursor.replace(next_cursor.borrow().clone());
-                search.emit_clicked();
-            }
-        });
-    }
-    {
-        let (loaded, pending, generation, queued) = (
-            loaded.clone(),
-            pending.clone(),
-            generation.clone(),
-            queued.clone(),
-        );
-        let (search, info, results) = (search.downgrade(), info.downgrade(), results.downgrade());
-        let keys = keys.clone();
-        let next = next.downgrade();
-        let next_cursor = next_cursor.clone();
-        entry.connect_changed(move |entry| {
-            next_cursor.replace(None);
-            if let Some(next) = next.upgrade() {
-                next.set_sensitive(false);
-            }
-            generation.set(generation.get().wrapping_add(1));
-            queued.set(None);
-            if let Some(results) = results.upgrade() {
-                clear_results(&results, &keys);
-            }
-            if loaded.get() {
-                if let Some(info) = info.upgrade() {
-                    info.set_text("按 Enter 或点击「查找」。");
-                }
-                if let Some(search) = search.upgrade() {
-                    search.set_sensitive(pending.get().is_none() && !entry.text().is_empty());
-                }
-            }
-        });
-    }
-    {
-        let search = search.downgrade();
-        entry.connect_activate(move |_| {
-            if let Some(search) = search.upgrade() {
-                search.emit_clicked();
-            }
-        });
-    }
-    {
-        let (entry, info, results) = (entry.downgrade(), info.downgrade(), results.downgrade());
-        let (worker, loaded, pending, generation, scope, closed, queued) = (
-            worker.clone(),
-            loaded.clone(),
-            pending.clone(),
-            generation.clone(),
-            scope.clone(),
-            closed.clone(),
-            queued.clone(),
-        );
-        let keys = keys.clone();
-        let (next, scroll) = (next.downgrade(), scroll.downgrade());
-        search.connect_clicked(move |search| {
-            let cursor = requested_cursor.replace(None);
-            let first_page = cursor.is_none();
-            if closed.get() || worker.borrow().is_none() {
-                return;
-            }
-            let Some(entry_live) = entry.upgrade() else {
-                return;
-            };
-            let Some(info_live) = info.upgrade() else {
-                return;
-            };
-            if !current(&scope) {
-                queued.set(None);
-                next_cursor.replace(None);
-                if let Some(next) = next.upgrade() {
-                    next.set_sensitive(false);
-                }
-                if let Some(results) = results.upgrade() {
-                    clear_results(&results, &keys);
-                }
-                info_live.set_text("当前目录已变化。请关闭后重新打开搜索。");
-                search.set_sensitive(false);
-                return;
-            }
-            let literal = entry_live.text().to_string();
-            if literal.is_empty() {
-                return;
-            }
-            let epoch = generation.get();
-            if !loaded.get() || pending.get().is_some() {
-                if pending.get() != Some(epoch) {
-                    queued.set(Some(epoch));
-                    info_live.set_text("已记住本次查找，准备好后会执行。");
-                }
-                return;
-            }
-            let answer = worker
-                .borrow()
-                .as_ref()
-                .map(|worker| worker.query(literal, cursor));
-            let Some(Ok(answer)) = answer else {
-                info_live.set_text("搜索暂不可用。");
-                return;
-            };
-            pending.set(Some(epoch));
-            next_cursor.replace(None);
-            if let Some(next) = next.upgrade() {
-                next.set_sensitive(false);
-            }
-            if let Some(results) = results.upgrade() {
-                clear_results(&results, &keys);
-            }
-            search.set_sensitive(false);
-            info_live.set_text("正在查找…");
-            let (entry, info, results, search) = (
-                entry.clone(),
-                info.clone(),
-                results.clone(),
-                search.downgrade(),
-            );
-            let (pending, generation, scope, closed, queued) = (
-                pending.clone(),
-                generation.clone(),
-                scope.clone(),
-                closed.clone(),
-                queued.clone(),
-            );
-            let keys = keys.clone();
-            let (next, scroll, next_cursor) = (next.clone(), scroll.clone(), next_cursor.clone());
-            glib::spawn_future_local(async move {
-                let response = answer.await;
-                pending.set(None);
-                if closed.get() {
-                    return;
-                }
-                let (Some(entry), Some(info), Some(results), Some(search)) = (
-                    entry.upgrade(),
-                    info.upgrade(),
-                    results.upgrade(),
-                    search.upgrade(),
-                ) else {
-                    return;
-                };
-                if !current(&scope) {
-                    queued.set(None);
-                    clear_results(&results, &keys);
-                    info.set_text("当前目录已变化。请关闭后重新打开搜索。");
-                    return;
-                }
-                search.set_sensitive(!entry.text().is_empty());
-                if queued.take() == Some(generation.get()) {
-                    search.emit_clicked();
-                    return;
-                }
-                if generation.get() != epoch {
-                    return;
-                }
-                match response {
-                    Ok(Ok(page)) => {
-                        let len = page.paths.len();
-                        let more = page.next.is_some();
-                        next_cursor.replace(page.next);
-                        if let Some(next) = next.upgrade() {
-                            next.set_sensitive(more);
-                        }
-                        keys.replace(page.paths);
-                        for raw in keys.borrow().iter() {
-                            let name = trash_ui::display_path(OsStr::from_bytes(raw));
-                            let label = gtk::Label::new(Some(&name));
-                            label.set_xalign(0.0);
-                            label.set_wrap(true);
-                            label.set_margin_top(4);
-                            label.set_margin_bottom(4);
-                            results.append(&label);
-                        }
-                        if let Some(scroll) = scroll.upgrade() {
-                            let adjustment = scroll.vadjustment();
-                            adjustment.set_value(adjustment.lower());
-                        }
-                        info.set_text(match (len, first_page, more) {
-                            (0, _, _) => "没有匹配的文件名。",
-                            (_, _, true) => "本页显示 50 个匹配项，可继续下一页。",
-                            (_, false, false) => "已到最后一页。点击「查找」可返回第一页。",
-                            _ => "匹配的相对路径（只读）：",
-                        });
-                    }
-                    _ => info.set_text("查找未完成，请重试。"),
-                }
-            });
-        });
-    }
-    {
-        let (entry, info, search) = (entry.downgrade(), info.downgrade(), search.downgrade());
-        glib::spawn_future_local(async move {
-            let response = ready.await;
-            if closed.get() {
-                return;
-            }
-            let (Some(entry), Some(info), Some(search)) =
-                (entry.upgrade(), info.upgrade(), search.upgrade())
-            else {
-                return;
-            };
-            if !current(&scope) {
-                queued.set(None);
-                worker.borrow_mut().take();
-                info.set_text("当前目录已变化。请关闭后重新打开搜索。");
-                return;
-            }
-            match response {
-                Ok(Ok(summary)) => {
-                    loaded.set(true);
-                    info.set_text(&ready_label(summary));
-                    search.set_sensitive(!entry.text().is_empty());
-                    if queued.take() == Some(generation.get()) {
-                        search.emit_clicked();
-                    }
-                }
-                Ok(Err(IndexError::Incomplete | IndexError::ByteBudget)) => {
-                    queued.set(None);
-                    worker.borrow_mut().take();
-                    info.set_text("无法完整读取搜索范围。请选择更小的目录，未显示部分结果。");
-                }
-                _ => {
-                    queued.set(None);
-                    worker.borrow_mut().take();
-                    info.set_text("无法读取此目录用于搜索。");
-                }
-            }
-        });
-    }
+                .is_some_and(|worker| worker.is_stale(scope))
+        {
+            ui.stale.set(true);
+            ui.info.set_text("目录已更新，请刷新结果。");
+            ui.controls();
+        }
+        glib::ControlFlow::Continue
+    });
+    ui.controls();
+    ui.wait_for_index(ready);
     panel.present();
-    entry.grab_focus();
+    ui.entry.grab_focus();
+    panel.connect_close_request({
+        let ui = ui.clone();
+        move |_| {
+            ui.closed.set(true);
+            ui.worker.borrow_mut().take();
+            glib::Propagation::Proceed
+        }
+    });
+    panel.connect_destroy(move |_| {
+        ui.closed.set(true);
+        ui.worker.borrow_mut().take();
+    });
     Some(panel)
 }

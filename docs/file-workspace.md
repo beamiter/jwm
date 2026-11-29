@@ -424,30 +424,33 @@ or a global transaction guarantee.
 
 ### Find filenames in subdirectories
 
-**操作 → 查找子目录文件名** is separate from Ctrl+F. It starts only for the
-currently loaded local directory and builds a temporary filename index in
-memory. It does not read file contents, include hidden names, follow links or
-cross mount boundaries. Enter searches literal text, including Chinese, and
-shows up to 50 read-only relative paths per page. **下一页** continues in the
-same completed search, and pressing Enter or **查找** starts again at the
-first page. Changing the query clears previous results and page state.
-Select a result and use
-**复制完整路径** to copy it as text, or as a lossless local file URI if its
-native filename cannot be represented as safe single-line UTF-8. Editing or
-resubmitting the query clears the preceding selection. For a regular file,
-**在所在目录中显示** checks that the item and its parent still match the
-completed search, then navigates the active tab to that directory and selects
-the exact item in list view. Use Back to return to the search root. If the
-saved result no longer matches, close the search and reopen it to rebuild the
-index. The action does not open or modify the file. Closing the panel discards the index;
-if the bounded scan cannot complete, Files shows an error instead of partial
-results.
-If Enter is pressed before the index is ready, Files keeps one explicit
-request for the unchanged query.
+**操作 → 查找子目录文件名** searches literal substrings of filenames below
+the loaded local directory. It uses a process-local SQLite index and reads
+directory entries and metadata only. Hidden names are excluded. Traversal
+stays on the selected mount and does not follow symlinks. The traversal budget
+is 160,000 observed names (including directory and hidden names), 8,192
+directories, and depth 48. A failed or over-budget scan is reported explicitly.
 
-The [filename-search acceptance protocol](file-workspace-search-benchmark.md)
-uses a deterministic 10,000-file fixture to measure whether a user can find
-and open the correct duplicate, not just how quickly the index builds.
+Press Enter or **查找** to start at the first page. Path order compares the
+original relative path bytes. The optional relevance order puts exact names
+first, followed by prefixes and other substrings, with depth and raw path
+as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
+the query or order starts a new search. Escape can cancel a running query.
+The most recent root is retained briefly after closing the panel. Changes to
+watched directories are reconciled into complete index generations. A new
+generation invalidates previous cursors. Use **刷新此目录** to refresh the
+results while retaining the query. A change to the directory topology can
+require a new full walk.
+
+Select **复制完整路径** to copy the path as text, or as a lossless local
+file URI for names unsuitable for single-line UTF-8. For a regular file,
+**在所在目录中显示** checks the root, parent and item against the selected
+generation, enumerates the verified containing directory, and selects the
+matching native name in the Files list. Selection does not open the file.
+If the item was replaced, refresh and select the new result explicitly.
+
+The [filename-search benchmark](file-workspace-search-benchmark.md) includes
+both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.
 
 ### Save and restore tabs (opt-in)
 

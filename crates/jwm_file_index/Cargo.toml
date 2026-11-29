@@ -10,4 +10,4 @@ publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 jwm_file_core = { path = "../jwm_file_core" }
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }

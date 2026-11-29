@@ -42,9 +42,13 @@ fn visit(widget: &gtk::Widget, accept: &mut impl FnMut(&gtk::Widget) -> bool) ->
     false
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
+fn until(ready: impl FnMut() -> bool) {
+    wait_for(Duration::from_secs(8), ready);
+}
+
+fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
     let context = glib::MainContext::default();
-    let end = Instant::now() + Duration::from_secs(8);
+    let end = Instant::now() + timeout;
     while !ready() {
         assert!(
             Instant::now() < end,
@@ -574,7 +578,7 @@ fn scoped_duplicate_search_pilot() {
                     .map(|l| l.text().to_string())
                     .collect::<Vec<_>>()
             };
-            until(|| names().len() >= 2);
+            wait_for(Duration::from_secs(45), || names().len() >= 2);
             assert_eq!(
                 names(),
                 vec![expected[0].0.to_owned(), expected[1].0.to_owned()]
@@ -629,4 +633,111 @@ fn scoped_duplicate_search_pilot() {
         until(|| !panel.is_mapped());
     }
     window.close();
+}
+
+/// Read-only, real worker benchmark against the --files 100000 fixture.
+/// The manifest's synthetic names are an independent, byte-exact pagination oracle.
+#[test]
+#[ignore = "requires the generated 100k filename search fixture"]
+fn search_worker_100k() {
+    use crate::index_worker::IndexWorker;
+    use jwm_file_index::SearchOrder;
+
+    let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+    let held = DirectoryHandle::open(&root).unwrap();
+    let context = glib::MainContext::new();
+    let attach = || {
+        let start = Instant::now();
+        let (worker, ready) = IndexWorker::start(root.clone(), held.identity()).unwrap();
+        let summary = context.block_on(ready).unwrap().unwrap();
+        assert!(!summary.incomplete);
+        assert_eq!(summary.observed_names, 106_006);
+        (worker, display_ms(start.elapsed()))
+    };
+    let peak_kib = || {
+        fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+    };
+    let baseline_peak = peak_kib();
+    let (first, build_ms) = attach();
+    let query = |worker: &IndexWorker, literal: &str, cursor| {
+        context
+            .block_on(
+                worker
+                    .query(literal.to_owned(), cursor, SearchOrder::Path)
+                    .unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let expected = [
+        "projects/alpha/records/机房交接.txt",
+        "projects/beta/records/机房交接.txt",
+    ];
+    let pair = query(&first, "机房交接", None);
+    assert_eq!(pair.paths, expected.map(|path| path.as_bytes()));
+    let generation = pair.scope.unwrap();
+    drop(first);
+    let (worker, reopen_ms) = attach();
+    assert_eq!(query(&worker, "机房交接", None).scope, Some(generation));
+
+    let mut cursor = None;
+    let mut seen = 0;
+    let mut page_times = Vec::new();
+    loop {
+        let start = Instant::now();
+        let page = query(&worker, "entry-", cursor);
+        page_times.push(display_ms(start.elapsed()));
+        assert_eq!(page.scope, Some(generation));
+        for raw in page.paths {
+            let key = format!(
+                "dataset/group-{:03}/section-{:02}/entry-{seen:05}.txt",
+                seen / 100,
+                seen / 20 % 5
+            );
+            assert_eq!(raw, key.as_bytes());
+            seen += 1;
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, 99_997);
+    page_times.sort_by(f64::total_cmp);
+    println!(
+        "search-worker-100k files=100000 dirs=6007 first-build-ms={build_ms:.3} reopen-ms={reopen_ms:.3} pages={} page-p50-ms={:.3} page-p95-ms={:.3}",
+        page_times.len(),
+        page_times[page_times.len().div_ceil(2) - 1],
+        page_times[(page_times.len() * 95).div_ceil(100) - 1]
+    );
+    for (literal, count) in [("机房交接", 2), ("不存在的文件名", 0), ("龘", 0), ("tt", 0)]
+    {
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            let page = query(&worker, literal, None);
+            times.push(display_ms(start.elapsed()));
+            assert_eq!(page.paths.len(), count);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "search-worker-100k literal={literal:?} n=100 p50-ms={:.3} p95-ms={:.3}",
+            times[49], times[94]
+        );
+    }
+    if let Some(delta) = peak_kib()
+        .zip(baseline_peak)
+        .map(|(end, start)| end.saturating_sub(start))
+    {
+        println!("search-worker-100k process-peak-growth-kib={delta}");
+    }
 }

@@ -1,7 +1,15 @@
 #![cfg(target_os = "linux")]
 
+mod delta;
+mod query;
+
+pub use delta::DirectoryDelta;
+use delta::{INSERT_ENTRY, advance_generation, insert_entry};
+pub use query::SearchOrder;
+
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, ListError, WalkOptions, WalkSummary, visit_local_index,
+    Cancellation, FileIdentity, FileKind, IndexEntry, IndexWatchSet, ListError, WalkOptions,
+    WalkSummary, visit_local_index, visit_watched_local_index,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::ffi::OsString;
@@ -12,12 +20,13 @@ const SCHEMA: &str = include_str!("schema.sql");
 const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_QUERY_CHARS: usize = 128;
-const MAX_STAGED_PATH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REGISTERED_ROOTS: i64 = 8;
 
 // Drive selective filename searches from FTS, not one FTS probe per candidate
 // path. The raw-key bound otherwise favors the entries covering index first.
-const TRIGRAM_PAGE_SQL: &str = "SELECT e.raw_key FROM names
+const TRIGRAM_PAGE_SQL: &str =
+    "SELECT e.raw_key,e.item_identity,e.parent_identity,e.regular,e.directory FROM names
     CROSS JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
     WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
     ORDER BY e.raw_key LIMIT ?4";
@@ -52,6 +61,7 @@ pub struct IndexedItem {
     pub identity: FileIdentity,
     pub parent_identity: FileIdentity,
     pub regular: bool,
+    pub directory: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,16 +70,23 @@ pub struct SearchCursor {
     scope: IndexScope,
     literal: String,
     after: Vec<u8>,
+    order: SearchOrder,
+    tier: i64,
+    depth: i64,
 }
 
 #[derive(Debug, Default)]
 pub struct SearchPage {
     pub paths: Vec<Vec<u8>>,
+    /// Identity observations in the same order as paths.
+    pub items: Vec<IndexedItem>,
+    pub scope: Option<IndexScope>,
     pub next: Option<SearchCursor>,
 }
 
 pub struct NameIndex {
     connection: Connection,
+    characters: query::CharacterSet,
 }
 
 impl NameIndex {
@@ -77,7 +94,10 @@ impl NameIndex {
     pub fn memory() -> Result<Self, IndexError> {
         let connection = Connection::open_in_memory()?;
         connection.execute_batch(SCHEMA)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            characters: query::CharacterSet::default(),
+        })
     }
 
     pub fn register(
@@ -139,83 +159,85 @@ impl NameIndex {
         options: WalkOptions,
         cancel: &Cancellation,
     ) -> Result<(IndexScope, WalkSummary), IndexError> {
-        let (root, identity) = self.root_for(id, scope)?;
-        let mut names = Vec::new();
-        let mut byte_count = 0usize;
-        let summary = visit_local_index(&root, identity, options, cancel, |entry| {
-            byte_count = byte_count.saturating_add(entry.relative.as_os_str().as_bytes().len());
-            if byte_count <= MAX_STAGED_PATH_BYTES {
-                names.push((
-                    entry.relative.to_path_buf(),
-                    IndexedItem {
-                        identity: entry.identity,
-                        parent_identity: entry.parent_identity,
-                        regular: entry.kind == FileKind::Regular,
-                    },
-                ));
-            }
-        })
-        .map_err(IndexError::Walk)?;
-        if summary.incomplete {
-            return Err(IndexError::Incomplete);
-        }
-        if byte_count > MAX_STAGED_PATH_BYTES {
-            return Err(IndexError::ByteBudget);
-        }
-        let scope = self.replace_complete(id, scope, &names, cancel)?;
-        Ok((scope, summary))
+        self.rebuild_inner(id, scope, options, cancel, None)
     }
 
-    fn replace_complete(
+    /// Arm directory watches before reading their children in the initial walk.
+    pub fn rebuild_watched(
         &mut self,
         id: i64,
         scope: IndexScope,
-        names: &[(PathBuf, IndexedItem)],
+        options: WalkOptions,
         cancel: &Cancellation,
-    ) -> Result<IndexScope, IndexError> {
-        cancel.check().map_err(IndexError::Walk)?;
-        let transaction = self
+        watch: &mut IndexWatchSet,
+    ) -> Result<(IndexScope, WalkSummary), IndexError> {
+        self.rebuild_inner(id, scope, options, cancel, Some(watch))
+    }
+
+    fn rebuild_inner(
+        &mut self,
+        id: i64,
+        scope: IndexScope,
+        options: WalkOptions,
+        cancel: &Cancellation,
+        watch: Option<&mut IndexWatchSet>,
+    ) -> Result<(IndexScope, WalkSummary), IndexError> {
+        let (root, identity) = self.root_for(id, scope)?;
+        let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next = scope
-            .generation
-            .checked_add(1)
-            .ok_or(IndexError::StaleScope)?;
-        let n = transaction.execute(
-            "UPDATE roots SET generation=?4 WHERE id=?1 AND enabled AND incarnation=?2 AND generation=?3",
-            params![id, scope.incarnation.as_slice(), scope.generation, next],
-        )?;
-        if n != 1 {
-            return Err(IndexError::StaleScope);
-        }
-        transaction.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
-        {
-            let mut insert = transaction.prepare(
-                "INSERT INTO entries(root_id,raw_key,folded,item_identity,parent_identity,regular)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-            )?;
-            for (path, item) in names {
-                cancel.check().map_err(IndexError::Walk)?;
-                let label = path
-                    .file_name()
-                    .ok_or(IndexError::Incomplete)?
-                    .to_string_lossy();
-                insert.execute(params![
-                    id,
-                    path.as_os_str().as_bytes(),
-                    label.to_lowercase(),
-                    encode_identity(item.identity).as_slice(),
-                    encode_identity(item.parent_identity).as_slice(),
-                    item.regular,
-                ])?;
+        let fresh = advance_generation(&tx, id, scope)?;
+        tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        let mut insert = tx.prepare(INSERT_ENTRY)?;
+        let mut written = Ok(());
+        let mut visit = |entry: IndexEntry<'_>| {
+            if written.is_err() {
+                return;
             }
+            count += 1;
+            bytes = bytes.saturating_add(entry.relative.as_os_str().len());
+            if bytes > MAX_INDEXED_PATH_BYTES {
+                written = Err(IndexError::ByteBudget);
+                return;
+            }
+            let item = IndexedItem {
+                identity: entry.identity,
+                parent_identity: entry.parent_identity,
+                regular: entry.kind == FileKind::Regular,
+                directory: entry.kind == FileKind::Directory,
+            };
+            written = insert_entry(&mut insert, &mut self.characters, id, entry.relative, item);
+        };
+        let summary = match watch {
+            Some(watch) => {
+                visit_watched_local_index(&root, identity, options, cancel, watch, &mut visit)
+            }
+            None => visit_local_index(&root, identity, options, cancel, &mut visit),
+        }
+        .map_err(IndexError::Walk)?;
+        written?;
+        drop(insert);
+        if summary.incomplete {
+            return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
-        transaction.commit()?;
-        Ok(IndexScope {
-            generation: next,
-            ..scope
-        })
+        tx.execute(
+            "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
+             show_hidden=?7 WHERE id=?3",
+            params![
+                count as i64,
+                bytes as i64,
+                id,
+                options.entries as i64,
+                options.directories as i64,
+                options.depth as i64,
+                options.show_hidden
+            ],
+        )?;
+        tx.commit()?;
+        Ok((fresh, summary))
     }
 
     pub fn search(
@@ -235,51 +257,7 @@ impl NameIndex {
         literal: &str,
         cursor: Option<&SearchCursor>,
     ) -> Result<SearchPage, IndexError> {
-        self.root_for(id, scope)?;
-        if cursor.is_some_and(|cursor| {
-            cursor.root_id != id || cursor.scope != scope || cursor.literal != literal
-        }) {
-            return Err(IndexError::StaleScope);
-        }
-        if literal.is_empty() || literal.len() > MAX_QUERY_BYTES || literal.contains('\0') {
-            return Ok(SearchPage::default());
-        }
-        let folded = literal.to_lowercase();
-        let size = folded.chars().count();
-        if size > MAX_QUERY_CHARS {
-            return Ok(SearchPage::default());
-        }
-        let (sql, parameter) = if size < 3 {
-            (
-                "SELECT e.raw_key FROM entries e JOIN roots r ON r.id=e.root_id
-                 WHERE r.id=?1 AND r.enabled AND instr(e.folded,?2)>0 AND e.raw_key>?3
-                 ORDER BY e.raw_key LIMIT ?4",
-                folded,
-            )
-        } else {
-            let phrase = format!("\"{}\"", folded.replace('"', "\"\""));
-            (TRIGRAM_PAGE_SQL, phrase)
-        };
-        let after = cursor.map_or(&[][..], |cursor| cursor.after.as_slice());
-        let mut stmt = self.connection.prepare(sql)?;
-        let mut paths = stmt
-            .query_map(
-                params![id, parameter, after, (PAGE_SIZE + 1) as i64],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        let next = if paths.len() > PAGE_SIZE {
-            paths.truncate(PAGE_SIZE);
-            paths.last().cloned().map(|after| SearchCursor {
-                root_id: id,
-                scope,
-                literal: literal.to_owned(),
-                after,
-            })
-        } else {
-            None
-        };
-        Ok(SearchPage { paths, next })
+        self.ordered_page(id, scope, literal, cursor, SearchOrder::Path)
     }
 
     /// Lookup by the exact native relative key, in the current complete generation.
@@ -290,7 +268,7 @@ impl NameIndex {
         scope: IndexScope,
         raw_key: &[u8],
     ) -> Result<Option<IndexedItem>, IndexError> {
-        self.root_for(id, scope)?;
+        self.completed_root(id, scope)?;
         if raw_key.is_empty() || raw_key.len() > 4096 || raw_key.contains(&0) {
             return Ok(None);
         }
@@ -309,9 +287,22 @@ impl NameIndex {
                     identity: decode_identity(&item).ok_or(IndexError::Incomplete)?,
                     parent_identity: decode_identity(&parent).ok_or(IndexError::Incomplete)?,
                     regular: true,
+                    directory: false,
                 })
             })
             .transpose()
+    }
+
+    fn completed_root(
+        &self,
+        id: i64,
+        scope: IndexScope,
+    ) -> Result<(PathBuf, FileIdentity), IndexError> {
+        let root = self.root_for(id, scope)?;
+        if scope.generation == 0 {
+            return Err(IndexError::Incomplete);
+        }
+        Ok(root)
     }
 
     fn root_for(&self, id: i64, scope: IndexScope) -> Result<(PathBuf, FileIdentity), IndexError> {
@@ -328,6 +319,19 @@ impl NameIndex {
         let identity = decode_identity(&encoded).ok_or(IndexError::InvalidRoot)?;
         Ok((PathBuf::from(OsString::from_vec(raw)), identity))
     }
+}
+
+fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
+    let identity = |column: usize| {
+        let bytes: [u8; 16] = row.get(column)?;
+        decode_identity(&bytes).ok_or(rusqlite::Error::InvalidQuery)
+    };
+    Ok(IndexedItem {
+        identity: identity(1)?,
+        parent_identity: identity(2)?,
+        regular: row.get(3)?,
+        directory: row.get(4)?,
+    })
 }
 
 fn decode_identity(encoded: &[u8]) -> Option<FileIdentity> {
@@ -576,6 +580,296 @@ mod tests {
         let exactly = index.search_page(1, fresh, "报告", None).unwrap();
         assert_eq!(exactly.paths.len(), 50);
         assert!(exactly.next.is_none());
+    }
+
+    #[test]
+    fn short_queries_keep_unicode_results_after_build_and_directory_update() {
+        let f = Fixture::new();
+        f.file(b"bad-\x80-name");
+        f.file("İ".as_bytes());
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        assert_eq!(
+            index.search(1, scope, "�").unwrap(),
+            [b"bad-\x80-name".to_vec()]
+        );
+        assert_eq!(index.search(1, scope, "İ").unwrap(), ["İ".as_bytes()]);
+        assert!(index.search(1, scope, "龘").unwrap().is_empty());
+        let items = ["İ", "�"]
+            .iter()
+            .map(|literal| {
+                let page = index.search_page(1, scope, literal, None).unwrap();
+                (
+                    PathBuf::from(OsString::from_vec(page.paths[0].clone())),
+                    page.items[0],
+                )
+            })
+            .collect::<Vec<_>>();
+        let witness = items[0].1;
+        let mut delta = DirectoryDelta {
+            identity: f.identity(),
+            parent: PathBuf::new(),
+            entries: items,
+            namespace_changed: true,
+        };
+        delta.entries.push((PathBuf::from("甲龘"), witness));
+        let scope = index
+            .update_directories(1, scope, &[delta], options(), &cancel)
+            .unwrap();
+        for order in [SearchOrder::Path, SearchOrder::Relevance] {
+            let after = index
+                .query_page(1, scope, "龘", None, order, &cancel)
+                .unwrap();
+            assert_eq!(after.paths, ["甲龘".as_bytes()]);
+            assert_eq!(
+                index
+                    .query_page(1, scope, "甲龘", None, order, &cancel)
+                    .unwrap()
+                    .paths,
+                after.paths
+            );
+            assert!(
+                index
+                    .query_page(1, scope, "龘乙", None, order, &cancel)
+                    .unwrap()
+                    .paths
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_root_and_malformed_parent_refresh_cannot_publish_results() {
+        let f = Fixture::new();
+        f.file(b"original");
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        assert!(matches!(
+            index.search(1, initial, "original"),
+            Err(IndexError::Incomplete)
+        ));
+        assert!(matches!(
+            index.observed_regular(1, initial, b"original"),
+            Err(IndexError::Incomplete)
+        ));
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let original = index.search_page(1, scope, "original", None).unwrap();
+        let witness = original.items[0];
+        let delta = |path: &str| DirectoryDelta {
+            parent: PathBuf::new(),
+            identity: f.identity(),
+            namespace_changed: false,
+            entries: vec![(PathBuf::from(path), witness)],
+        };
+        for path in [
+            "",
+            "/outside",
+            "other/file",
+            "./injected",
+            "dir/../escape",
+            ".secret",
+            "trailing/",
+        ] {
+            assert!(matches!(
+                index.update_directories(1, scope, &[delta(path)], options(), &cancel),
+                Err(IndexError::Incomplete)
+            ));
+        }
+        let changed_policy = WalkOptions {
+            show_hidden: true,
+            ..options()
+        };
+        assert!(matches!(
+            index.update_directories(1, scope, &[delta(".secret")], changed_policy, &cancel),
+            Err(IndexError::Incomplete)
+        ));
+        assert_eq!(
+            index.observed_regular(1, scope, b"original").unwrap(),
+            Some(witness)
+        );
+        let mut namespace = delta("original");
+        namespace.namespace_changed = true;
+        let fresh = index
+            .update_directories(1, scope, &[namespace], options(), &cancel)
+            .unwrap();
+        assert_ne!(fresh, scope);
+        assert_eq!(
+            index.observed_regular(1, fresh, b"original").unwrap(),
+            Some(witness)
+        );
+    }
+
+    #[test]
+    fn ranked_cursor_preserves_whole_result_order_and_binds_sort_mode() {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("z")).unwrap();
+        fs::create_dir_all(f.0.join("nested/deep")).unwrap();
+        for path in [
+            "nested/deep/report",
+            "z/report",
+            "z/report-tail",
+            "00-report",
+        ] {
+            fs::write(f.0.join(path), "").unwrap();
+        }
+        for i in 0..110 {
+            fs::write(f.0.join(format!("report-{i:03}")), "").unwrap();
+        }
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let opts = WalkOptions {
+            entries: 500,
+            ..options()
+        };
+        let (scope, _) = index.rebuild(1, initial, opts, &cancel).unwrap();
+        for literal in ["re", "report"] {
+            let mut ordered = Vec::new();
+            let mut after = None;
+            loop {
+                let page = index
+                    .query_page(
+                        1,
+                        scope,
+                        literal,
+                        after.as_ref(),
+                        SearchOrder::Relevance,
+                        &cancel,
+                    )
+                    .unwrap();
+                assert_eq!(page.scope, Some(scope));
+                ordered.extend(page.paths);
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+                assert!(matches!(
+                    index.search_page(1, scope, literal, after.as_ref()),
+                    Err(IndexError::StaleScope)
+                ));
+            }
+            assert_eq!(ordered.len(), 114);
+            let mut golden: Vec<_> = (0..110)
+                .map(|i| format!("report-{i:03}").into_bytes())
+                .collect();
+            if literal == "report" {
+                golden.splice(0..0, [b"z/report".to_vec(), b"nested/deep/report".to_vec()]);
+                golden.push(b"z/report-tail".to_vec());
+            } else {
+                golden.extend([
+                    b"z/report".to_vec(),
+                    b"z/report-tail".to_vec(),
+                    b"nested/deep/report".to_vec(),
+                ]);
+            }
+            golden.push(b"00-report".to_vec());
+            assert_eq!(ordered, golden);
+        }
+    }
+
+    #[test]
+    fn dense_probe_falls_back_from_original_key_when_matches_are_sparse() {
+        let f = Fixture::new();
+        for i in 0..600 {
+            let suffix = if i % 10 == 0 { "needle" } else { "other" };
+            fs::write(f.0.join(format!("item-{i:03}-{suffix}")), "").unwrap();
+        }
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let opts = WalkOptions {
+            entries: 700,
+            ..options()
+        };
+        let (scope, _) = index
+            .rebuild(1, initial, opts, &Cancellation::default())
+            .unwrap();
+        for (term, expected) in [("item", 600), ("needle", 60)] {
+            let mut all = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = index.search_page(1, scope, term, cursor.as_ref()).unwrap();
+                all.extend(page.paths);
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let mut oracle: Vec<_> = fs::read_dir(&f.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_vec())
+                .filter(|raw| std::str::from_utf8(raw).unwrap().contains(term))
+                .collect();
+            oracle.sort();
+            assert_eq!(oracle.len(), expected);
+            assert_eq!(all, oracle);
+        }
+    }
+
+    #[test]
+    fn directory_deltas_change_fts_atomically_and_preserve_unmodified_generations() {
+        let f = Fixture::new();
+        f.file(b"oldwood.txt");
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let saved = index
+            .observed_regular(1, scope, b"oldwood.txt")
+            .unwrap()
+            .unwrap();
+        let delta = |key: &str| DirectoryDelta {
+            namespace_changed: false,
+            parent: PathBuf::new(),
+            identity: f.identity(),
+            entries: vec![(PathBuf::from(key), saved)],
+        };
+        let stable = index
+            .update_directories(1, scope, &[delta("oldwood.txt")], options(), &cancel)
+            .unwrap();
+        assert_eq!(scope, stable);
+        let invalid = DirectoryDelta {
+            namespace_changed: false,
+            parent: PathBuf::from("missing"),
+            identity: f.identity(),
+            entries: vec![],
+        };
+        assert!(
+            index
+                .update_directories(
+                    1,
+                    scope,
+                    &[delta("newmaple.txt"), invalid],
+                    options(),
+                    &cancel
+                )
+                .is_err()
+        );
+        assert_eq!(
+            index.search(1, scope, "oldwood").unwrap(),
+            [b"oldwood.txt".to_vec()]
+        );
+        assert!(index.search(1, scope, "newmaple").unwrap().is_empty());
+        fs::rename(f.0.join("oldwood.txt"), f.0.join("newmaple.txt")).unwrap();
+        let fresh = index
+            .update_directories(1, scope, &[delta("newmaple.txt")], options(), &cancel)
+            .unwrap();
+        assert_ne!(fresh, scope);
+        assert!(matches!(
+            index.observed_regular(1, scope, b"oldwood.txt"),
+            Err(IndexError::StaleScope)
+        ));
+        assert!(index.search(1, fresh, "oldwood").unwrap().is_empty());
+        assert_eq!(
+            index.search(1, fresh, "newmaple").unwrap(),
+            [b"newmaple.txt".to_vec()]
+        );
+        index
+            .connection
+            .execute_batch("INSERT INTO names(names,rank) VALUES('integrity-check',1)")
+            .unwrap();
     }
 
     #[test]
