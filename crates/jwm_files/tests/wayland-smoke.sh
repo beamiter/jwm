@@ -77,6 +77,7 @@ grep -F 'GTK4 Wayland location: raw bytes round-tripped through the editable URI
 grep -Fx 'GTK4 Wayland scoped filename search: local Unicode result, no external or hidden results' "$client_log"
 grep -Fx 'GTK4 Wayland scoped search copy: Unicode and exact raw URI, stale rows rejected' "$client_log"
 grep -Fx 'GTK4 Wayland scoped search reveal: replaced item refused; rebuilt exact sibling revealed' "$client_log"
+grep -Fx 'GTK4 Wayland scoped search pages: exact 51st duplicate reached without stale rows' "$client_log"
 grep -Fx 'GTK4 Wayland batch copy: native picker, exact path bytes, conflict kept, per-file result' "$client_log"
 grep -Fx 'GTK4 Wayland folder copy: raw leaf and empty directory, descendant and conflict refused' "$client_log"
 grep -Fx 'GTK4 Wayland cut focus: a focused sidebar could neither arm nor consume a cut' "$client_log"

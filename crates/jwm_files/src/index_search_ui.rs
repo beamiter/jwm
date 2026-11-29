@@ -5,7 +5,7 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{DirectoryHandle, WalkSummary};
-use jwm_file_index::IndexError;
+use jwm_file_index::{IndexError, SearchCursor};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -170,6 +170,12 @@ fn show(
     column.append(&scroll);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.set_halign(gtk::Align::End);
+    let next = gtk::Button::with_label("下一页");
+    next.set_widget_name("jwm-files-index-next-page");
+    next.set_sensitive(false);
+    footer.append(&next);
+    let next_cursor = Rc::new(RefCell::new(None::<SearchCursor>));
+    let requested_cursor = Rc::new(RefCell::new(None::<SearchCursor>));
     let copy = gtk::Button::with_label("复制完整路径");
     copy.set_widget_name("jwm-files-index-copy-path");
     copy.set_sensitive(false);
@@ -341,6 +347,19 @@ fn show(
         });
     }
     {
+        let search = search.downgrade();
+        let (next_cursor, requested_cursor) = (next_cursor.clone(), requested_cursor.clone());
+        next.connect_clicked(move |next| {
+            if !next.is_sensitive() {
+                return;
+            }
+            if let Some(search) = search.upgrade() {
+                requested_cursor.replace(next_cursor.borrow().clone());
+                search.emit_clicked();
+            }
+        });
+    }
+    {
         let (loaded, pending, generation, queued) = (
             loaded.clone(),
             pending.clone(),
@@ -349,7 +368,13 @@ fn show(
         );
         let (search, info, results) = (search.downgrade(), info.downgrade(), results.downgrade());
         let keys = keys.clone();
+        let next = next.downgrade();
+        let next_cursor = next_cursor.clone();
         entry.connect_changed(move |entry| {
+            next_cursor.replace(None);
+            if let Some(next) = next.upgrade() {
+                next.set_sensitive(false);
+            }
             generation.set(generation.get().wrapping_add(1));
             queued.set(None);
             if let Some(results) = results.upgrade() {
@@ -385,7 +410,10 @@ fn show(
             queued.clone(),
         );
         let keys = keys.clone();
+        let (next, scroll) = (next.downgrade(), scroll.downgrade());
         search.connect_clicked(move |search| {
+            let cursor = requested_cursor.replace(None);
+            let first_page = cursor.is_none();
             if closed.get() || worker.borrow().is_none() {
                 return;
             }
@@ -397,6 +425,10 @@ fn show(
             };
             if !current(&scope) {
                 queued.set(None);
+                next_cursor.replace(None);
+                if let Some(next) = next.upgrade() {
+                    next.set_sensitive(false);
+                }
                 if let Some(results) = results.upgrade() {
                     clear_results(&results, &keys);
                 }
@@ -416,12 +448,19 @@ fn show(
                 }
                 return;
             }
-            let answer = worker.borrow().as_ref().map(|worker| worker.query(literal));
+            let answer = worker
+                .borrow()
+                .as_ref()
+                .map(|worker| worker.query(literal, cursor));
             let Some(Ok(answer)) = answer else {
                 info_live.set_text("搜索暂不可用。");
                 return;
             };
             pending.set(Some(epoch));
+            next_cursor.replace(None);
+            if let Some(next) = next.upgrade() {
+                next.set_sensitive(false);
+            }
             if let Some(results) = results.upgrade() {
                 clear_results(&results, &keys);
             }
@@ -441,6 +480,7 @@ fn show(
                 queued.clone(),
             );
             let keys = keys.clone();
+            let (next, scroll, next_cursor) = (next.clone(), scroll.clone(), next_cursor.clone());
             glib::spawn_future_local(async move {
                 let response = answer.await;
                 pending.set(None);
@@ -470,9 +510,14 @@ fn show(
                     return;
                 }
                 match response {
-                    Ok(Ok(rows)) => {
-                        let len = rows.len();
-                        keys.replace(rows);
+                    Ok(Ok(page)) => {
+                        let len = page.paths.len();
+                        let more = page.next.is_some();
+                        next_cursor.replace(page.next);
+                        if let Some(next) = next.upgrade() {
+                            next.set_sensitive(more);
+                        }
+                        keys.replace(page.paths);
                         for raw in keys.borrow().iter() {
                             let name = trash_ui::display_path(OsStr::from_bytes(raw));
                             let label = gtk::Label::new(Some(&name));
@@ -482,9 +527,14 @@ fn show(
                             label.set_margin_bottom(4);
                             results.append(&label);
                         }
-                        info.set_text(match len {
-                            0 => "没有匹配的文件名。",
-                            50 => "显示前 50 个匹配项。可缩小搜索范围。",
+                        if let Some(scroll) = scroll.upgrade() {
+                            let adjustment = scroll.vadjustment();
+                            adjustment.set_value(adjustment.lower());
+                        }
+                        info.set_text(match (len, first_page, more) {
+                            (0, _, _) => "没有匹配的文件名。",
+                            (_, _, true) => "本页显示 50 个匹配项，可继续下一页。",
+                            (_, false, false) => "已到最后一页。点击「查找」可返回第一页。",
                             _ => "匹配的相对路径（只读）：",
                         });
                     }

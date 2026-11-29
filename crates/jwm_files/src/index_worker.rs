@@ -3,14 +3,14 @@ use futures_channel::oneshot;
 use jwm_file_core::{
     Cancellation, FileIdentity, WalkOptions, WalkSummary, validate_indexed_regular,
 };
-use jwm_file_index::{IndexError, IndexScope, IndexedItem, NameIndex};
+use jwm_file_index::{IndexError, IndexScope, IndexedItem, NameIndex, SearchCursor, SearchPage};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
-pub(crate) type SearchReply = Result<Vec<Vec<u8>>, IndexError>;
+pub(crate) type SearchReply = Result<SearchPage, IndexError>;
 type Ready = oneshot::Receiver<Result<WalkSummary, IndexError>>;
 
 pub(crate) type RevealReply = Result<Option<IndexedItem>, IndexError>;
@@ -18,6 +18,7 @@ pub(crate) type RevealReply = Result<Option<IndexedItem>, IndexError>;
 enum Request {
     Query {
         literal: String,
+        after: Option<SearchCursor>,
         reply: oneshot::Sender<SearchReply>,
     },
     Reveal {
@@ -68,8 +69,17 @@ impl IndexWorker {
                                 break;
                             }
                             match request {
-                                Request::Query { literal, reply } => {
-                                    let result = index.search(ROOT_SLOT, scope, &literal);
+                                Request::Query {
+                                    literal,
+                                    after,
+                                    reply,
+                                } => {
+                                    let result = index.search_page(
+                                        ROOT_SLOT,
+                                        scope,
+                                        &literal,
+                                        after.as_ref(),
+                                    );
                                     if worker_cancel.check().is_err() {
                                         break;
                                     }
@@ -114,9 +124,17 @@ impl IndexWorker {
         ))
     }
 
-    pub(crate) fn query(&self, literal: String) -> Result<oneshot::Receiver<SearchReply>, Busy> {
+    pub(crate) fn query(
+        &self,
+        literal: String,
+        after: Option<SearchCursor>,
+    ) -> Result<oneshot::Receiver<SearchReply>, Busy> {
         let (reply, receive) = oneshot::channel();
-        self.send(Request::Query { literal, reply })?;
+        self.send(Request::Query {
+            literal,
+            after,
+            reply,
+        })?;
         Ok(receive)
     }
 

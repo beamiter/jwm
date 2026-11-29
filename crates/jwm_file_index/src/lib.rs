@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
+const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_QUERY_CHARS: usize = 128;
 const MAX_STAGED_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -44,6 +45,20 @@ pub struct IndexedItem {
     pub identity: FileIdentity,
     pub parent_identity: FileIdentity,
     pub regular: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchCursor {
+    root_id: i64,
+    scope: IndexScope,
+    literal: String,
+    after: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+pub struct SearchPage {
+    pub paths: Vec<Vec<u8>>,
+    pub next: Option<SearchCursor>,
 }
 
 pub struct NameIndex {
@@ -202,34 +217,66 @@ impl NameIndex {
         scope: IndexScope,
         literal: &str,
     ) -> Result<Vec<Vec<u8>>, IndexError> {
+        Ok(self.search_page(id, scope, literal, None)?.paths)
+    }
+
+    /// Return at most one bounded page from the same completed search scope.
+    pub fn search_page(
+        &self,
+        id: i64,
+        scope: IndexScope,
+        literal: &str,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<SearchPage, IndexError> {
         self.root_for(id, scope)?;
+        if cursor.is_some_and(|cursor| {
+            cursor.root_id != id || cursor.scope != scope || cursor.literal != literal
+        }) {
+            return Err(IndexError::StaleScope);
+        }
         if literal.is_empty() || literal.len() > MAX_QUERY_BYTES || literal.contains('\0') {
-            return Ok(Vec::new());
+            return Ok(SearchPage::default());
         }
         let folded = literal.to_lowercase();
         let size = folded.chars().count();
         if size > MAX_QUERY_CHARS {
-            return Ok(Vec::new());
+            return Ok(SearchPage::default());
         }
         let (sql, parameter) = if size < 3 {
             (
                 "SELECT e.raw_key FROM entries e JOIN roots r ON r.id=e.root_id
-                 WHERE r.id=?1 AND r.enabled AND instr(e.folded,?2)>0 ORDER BY e.raw_key LIMIT 50",
+                 WHERE r.id=?1 AND r.enabled AND instr(e.folded,?2)>0 AND e.raw_key>?3
+                 ORDER BY e.raw_key LIMIT ?4",
                 folded,
             )
         } else {
             (
                 "SELECT e.raw_key FROM names
                  JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
-                 WHERE r.id=?1 AND r.enabled AND names MATCH ?2 ORDER BY e.raw_key LIMIT 50",
+                 WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
+                 ORDER BY e.raw_key LIMIT ?4",
                 format!("\"{}\"", folded.replace('"', "\"\"")),
             )
         };
+        let after = cursor.map_or(&[][..], |cursor| cursor.after.as_slice());
         let mut stmt = self.connection.prepare(sql)?;
-        let raw = stmt
-            .query_map(params![id, parameter], |row| row.get(0))?
+        let mut paths = stmt
+            .query_map(params![id, parameter, after, (PAGE_SIZE + 1) as i64], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(raw)
+        let next = if paths.len() > PAGE_SIZE {
+            paths.truncate(PAGE_SIZE);
+            paths.last().cloned().map(|after| SearchCursor {
+                root_id: id,
+                scope,
+                literal: literal.to_owned(),
+                after,
+            })
+        } else {
+            None
+        };
+        Ok(SearchPage { paths, next })
     }
 
     /// Lookup by the exact native relative key, in the current complete generation.
@@ -457,6 +504,52 @@ mod tests {
             index.observed_regular(1, start, b"alpha/note.txt"),
             Err(IndexError::StaleScope)
         ));
+    }
+
+    #[test]
+    fn bounded_pages_reach_the_last_duplicate_and_reject_stale_cursors() {
+        let f = Fixture::new();
+        for n in 0..51 {
+            let dir = f.0.join(format!("proj-{n:03}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("巡检报告.txt"), format!("payload {n}")).unwrap();
+        }
+        let mut index = NameIndex::memory().unwrap();
+        let start = index.register(1, &f.0, f.identity()).unwrap();
+        let options = WalkOptions {
+            directories: 60,
+            entries: 120,
+            ..options()
+        };
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, start, options, &cancel).unwrap();
+        let mut short_cursor = None;
+        for literal in ["报告", "巡检报告"] {
+            let first = index.search_page(1, scope, literal, None).unwrap();
+            assert_eq!(first.paths.len(), 50);
+            assert_eq!(first.paths[49], "proj-049/巡检报告.txt".as_bytes());
+            let second = index
+                .search_page(1, scope, literal, first.next.as_ref())
+                .unwrap();
+            assert_eq!(second.paths, ["proj-050/巡检报告.txt".as_bytes()]);
+            assert!(second.next.is_none());
+            assert!(matches!(
+                index.search_page(1, scope, "no match", first.next.as_ref()),
+                Err(IndexError::StaleScope)
+            ));
+            if literal == "报告" {
+                short_cursor = first.next;
+            }
+        }
+        fs::remove_file(f.0.join("proj-050/巡检报告.txt")).unwrap();
+        let (fresh, _) = index.rebuild(1, scope, options, &cancel).unwrap();
+        assert!(matches!(
+            index.search_page(1, fresh, "报告", short_cursor.as_ref()),
+            Err(IndexError::StaleScope)
+        ));
+        let exactly = index.search_page(1, fresh, "报告", None).unwrap();
+        assert_eq!(exactly.paths.len(), 50);
+        assert!(exactly.next.is_none());
     }
 
     #[test]
