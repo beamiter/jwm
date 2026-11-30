@@ -382,6 +382,40 @@ jobs:
               > "$RUNNER_TEMP/preview-receipts/core-stages.log"
             cat "$RUNNER_TEMP/preview-receipts/core-stages.log"
           fi
+      - name: Compare original and acknowledged X11 input on the same runner (diagnostic only)
+        if: ${{ !cancelled() && steps.preview-changes.outputs.compare == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number == 440 }}
+        working-directory: crates/jwm_files
+        timeout-minutes: 10
+        run: |
+          test "$(git rev-parse HEAD^1)" = 9bcb0babad394fc22776b4bc4dc9bfb4de5fd134
+          binary="$PWD/target/release/jwm-files"
+          test -x "$binary"
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
+          git show HEAD^1:crates/jwm_files/tests/preview-regression-pilot.py > "$fixture/preview-regression-pilot.py"
+          ln -s "$PWD/tests/preview-x11-pixel-pilot.py" "$fixture/preview-x11-pixel-pilot.py"
+          report="$RUNNER_TEMP/preview-receipts/paired-input"
+          mkdir -p "$report"
+          sha256sum "$binary" "$fixture/preview-regression-pilot.py" tests/preview-regression-pilot.py > "$report/inputs.sha256"
+          printf 'pair\tarm\texit_code\n' > "$report/outcomes.tsv"
+          for pair in 1 2 3 4 5 6; do
+            arms=(original acknowledged)
+            if (( pair % 2 == 0 )); then arms=(acknowledged original); fi
+            for arm in "${arms[@]}"; do
+              pilot="$PWD/tests/preview-regression-pilot.py"
+              if [[ "$arm" == original ]]; then pilot="$fixture/preview-regression-pilot.py"; fi
+              out="$report/$pair-$arm"
+              rc=0
+              env -u JWM_FILE_PREVIEW_INPUT_TRACE dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+                export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+                exec /usr/bin/python3 "$@"
+              ' paired-preview "$pilot" "$binary" "$fixture/corpus" --report "$out" --trials 2 --loops 4 \
+                > "$out.console" 2>&1 || rc=$?
+              printf '%s\t%s\t%s\n' "$pair" "$arm" "$rc" | tee -a "$report/outcomes.tsv"
+              test -f "$out/events.jsonl"
+            done
+          done
       - name: Save Quick Preview measurement receipts
         if: always() && !cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
