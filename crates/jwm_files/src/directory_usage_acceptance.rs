@@ -425,7 +425,7 @@ fn native_grouped_properties_bind_exact_main_selection_and_cancel_stale_scope() 
         })
         .collect::<Vec<_>>();
     assert_eq!(labels.len(), 8);
-    for (pair, name) in labels.chunks_exact(2).zip(&committed_selection) {
+    for (pair, name) in labels.as_chunks::<2>().0.iter().zip(&committed_selection) {
         assert_eq!(pair[0].widget_name(), "jwm-files-property-path");
         assert_eq!(pair[1].widget_name(), "jwm-files-property-detail");
         let (suffix, detail) = if name == raw {
