@@ -53,7 +53,8 @@ jobs:
         id: bundle
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files
+          test "$(rustc +1.92.0 --version | cut -d' ' -f2)" = 1.92.0
+          cargo +1.92.0 build --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files
           payload="$RUNNER_TEMP/preview-race-inputs"
           mkdir "$payload"
           cp crates/jwm_files/target/release/jwm-files "$payload/jwm-files"
@@ -61,7 +62,7 @@ jobs:
           git ls-files -z 'crates/jwm_files/tests/*preview*.py' 'crates/jwm_files/tests/preview-race-pairs.sh' crates/jwm_files/Cargo.lock |
             xargs -0 sha256sum > "$payload/source.sha256"
           printf '%s\n' "$SOURCE_SHA" > "$payload/source.commit"
-          rustc -Vv > "$payload/rustc.txt"
+          rustc +1.92.0 -Vv > "$payload/rustc.txt"
           (cd "$payload" && sha256sum jwm-files corpus/manifest.json corpus/images/* > payload.sha256)
           tar -C "$payload" -cf "$RUNNER_TEMP/preview-race-inputs.tar" .
           echo "name=quick-preview-race-inputs-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
