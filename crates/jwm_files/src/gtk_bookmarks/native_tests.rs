@@ -319,6 +319,9 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
     until(|| row().is_none(), "watcher removed exact local row");
     pane.set_expanded(false);
     window.destroy();
-    until(|| worker_resources(&config).0 == 0, "bookmark worker closed");
+    until(
+        || worker_resources(&config).0 == 0,
+        "bookmark worker closed",
+    );
     fs::remove_dir_all(config).unwrap();
 }
