@@ -95,6 +95,8 @@ jobs:
             cargo test --locked native_tree_reads_independent_branches_and_activates_exact_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
       - name: Detect installed GTK bookmark pilot changes
         id: gtk-bookmark-pilot
         run: |
@@ -218,9 +220,8 @@ jobs:
             crates/jwm_files/Cargo.toml crates/jwm_files/Cargo.lock \
             crates/jwm_file_core \
             crates/jwm_files/src/main.rs ':(glob)crates/jwm_files/src/preview*' ':(glob)crates/jwm_files/src/preview*/**' \
-            crates/jwm_files/examples/preview-stages.rs crates/jwm_files/tests/preview-stage-pilot.py \
-            crates/jwm_files/tests/make-preview-benchmark-corpus.py \
-            crates/jwm_files/tests/preview-x11-pixel-pilot.py crates/jwm_files/tests/test-preview-pixel-receipts.py; then
+            crates/jwm_files/examples/preview-stages.rs \
+            ':(glob)crates/jwm_files/tests/*preview*'; then
             echo 'compare=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
@@ -234,13 +235,14 @@ jobs:
         run: cargo build --release --locked --bin jwm-files --example preview-stages
       - name: Validate painted image content in the private X11 Quick Preview pilot
         working-directory: crates/jwm_files
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           COMPARE_OPTIMIZED: ${{ steps.preview-changes.outputs.compare }}
         run: |
           fixture="$(mktemp -d)"
           trap 'rm -rf -- "$fixture"' EXIT
           /usr/bin/python3 tests/test-preview-pixel-receipts.py
+          /usr/bin/python3 tests/test-preview-regression-pilot.py
           /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
           run_pilot() {
             local profile="$1" arm="$2"
@@ -261,10 +263,19 @@ jobs:
             JWM_FILE_PREVIEW_TRACE=1 run_pilot release rewrite --rewrite --trials 1
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
               export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+              exec /usr/bin/python3 tests/preview-regression-pilot.py "$@"
+            ' regression-pilot "$PWD/target/release/jwm-files" "$fixture/corpus" \
+              --report "$RUNNER_TEMP/preview-receipts/regressions" --trials 2 --loops 4
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+              export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
               exec /usr/bin/python3 tests/preview-stage-pilot.py "$@"
             ' stage-pilot "$PWD/target/release/examples/preview-stages" "$fixture/corpus" \
               > "$RUNNER_TEMP/preview-receipts/stages.log" 2>&1
             cat "$RUNNER_TEMP/preview-receipts/stages.log"
+            cargo run --release --locked --manifest-path ../jwm_file_core/Cargo.toml \
+              --example preview_profile -- "$fixture/corpus/images/03-large-blue.jpg" 5 \
+              > "$RUNNER_TEMP/preview-receipts/core-stages.log"
+            cat "$RUNNER_TEMP/preview-receipts/core-stages.log"
           fi
       - name: Save Quick Preview measurement receipts
         if: always() && !cancelled()

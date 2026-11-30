@@ -71,11 +71,16 @@ fn main() {
                 );
             }
             println!(
-                "in_memory_jpeg trial={} mode={name} backend={} raster={}x{} ms={ms:.3}",
+                "in_memory_jpeg trial={} mode={name} backend={} raster={}x{} ms={ms:.3} header_us={} alloc_us={} decode_us={} orient_us={} resize_us={}",
                 trial + 1,
                 decoded.timings.backend,
                 image.width,
-                image.height
+                image.height,
+                decoded.timings.header.as_micros(),
+                decoded.timings.allocate.as_micros(),
+                decoded.timings.decode.as_micros(),
+                decoded.timings.orient.as_micros(),
+                decoded.timings.resize.as_micros()
             );
             let frame = Frame {
                 width: image.width as i32,

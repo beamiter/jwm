@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const FIT_BUDGET: usize = 32 * 1024 * 1024;
@@ -105,7 +105,13 @@ impl Cache {
             return;
         }
         self.entries.retain(|(old, image)| {
-            let keep = old.location != key.location || (old.version == key.version && old != &key);
+            // A larger raster of the same source also satisfies every smaller
+            // viewport. Release the superseded pixels before enforcing LRU so
+            // resizing one image does not evict unrelated files unnecessarily.
+            let keep = old.location != key.location
+                || (old.version == key.version
+                    && old != &key
+                    && (image.width > raster.width || image.height > raster.height));
             if !keep {
                 self.bytes -= image.bytes.len();
             }
@@ -249,6 +255,7 @@ pub(super) struct Load<'a> {
 
 impl Load<'_> {
     pub(super) fn run(&self, format: PreviewFormat) -> Result<Loaded, PreviewError> {
+        let open_start = Instant::now();
         let source = self.target.parent.open_preview_source(
             &self.target.path,
             &self.target.name,
@@ -256,7 +263,10 @@ impl Load<'_> {
             self.cancel,
         )?;
         let version = source.version();
-        self.trace.mark("opened");
+        self.trace.fields(
+            "opened",
+            format_args!("open_us={}", open_start.elapsed().as_micros()),
+        );
         if self.expected.is_some_and(|old| old != version) {
             return Err(PreviewError::Changed);
         }
@@ -274,10 +284,13 @@ impl Load<'_> {
                 cache_key: None,
             });
         }
+        let prefetch_start = Instant::now();
         let shared = match self.prefetch.filter(|p| p.matches(self.target)) {
             Some(job) => job.join(version, self.cancel)?,
             None => None,
         };
+        let prefetch_wait_us = prefetch_start.elapsed().as_micros();
+        let read_start = Instant::now();
         let bytes = if let Some(bytes) = shared {
             source.verify(self.cancel)?;
             self.trace.mark("prefetch_hit");
@@ -285,8 +298,14 @@ impl Load<'_> {
         } else {
             Arc::new(source.read_image_bytes(self.cancel)?)
         };
-        self.trace
-            .fields("read_end", format_args!("bytes={}", bytes.len()));
+        self.trace.fields(
+            "read_end",
+            format_args!(
+                "bytes={} read_us={} prefetch_wait_us={prefetch_wait_us}",
+                bytes.len(),
+                read_start.elapsed().as_micros()
+            ),
+        );
         let decoded = decode_preview_image(&bytes, format, self.size, self.cancel)?;
         self.trace.fields(
             "decode_end",
@@ -328,7 +347,7 @@ mod tests {
         fs,
         os::unix::fs::{MetadataExt, symlink},
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     };
 
     // A known-good 2 x 1 RGB fixture, shared in shape with the GTK smoke.
@@ -367,6 +386,276 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn version(target: &Target) -> PreviewVersion {
+        target
+            .parent
+            .open_preview_source(
+                &target.path,
+                &target.name,
+                target.identity,
+                &Cancellation::default(),
+            )
+            .unwrap()
+            .version()
+    }
+
+    fn fit_key(target: &Target, width: u32, height: u32) -> Key {
+        Key {
+            location: Location::from(target),
+            version: version(target),
+            size: PreviewSize::Fit { width, height },
+        }
+    }
+
+    // Count the actual owned RGBA allocations, including those still shared
+    // with a displayed frame. This detects retained bytes, not just a counter
+    // that happens to agree with Cache::insert's bookkeeping.
+    struct CountedPixels {
+        rgba: Vec<u8>,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for CountedPixels {
+        fn as_ref(&self) -> &[u8] {
+            &self.rgba
+        }
+    }
+
+    impl Drop for CountedPixels {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.rgba.len(), Ordering::SeqCst);
+        }
+    }
+
+    fn counted_raster(
+        target: &Target,
+        source: (u32, u32),
+        size: (u32, u32),
+        color: [u8; 4],
+        live: &Arc<AtomicUsize>,
+    ) -> Raster {
+        let rgba = color.repeat((size.0 * size.1) as usize);
+        live.fetch_add(rgba.len(), Ordering::SeqCst);
+        Raster {
+            version: version(target),
+            source_width: source.0,
+            source_height: source.1,
+            width: size.0,
+            height: size.1,
+            bytes: glib::Bytes::from_owned(CountedPixels {
+                rgba,
+                live: live.clone(),
+            }),
+        }
+    }
+
+    #[test]
+    fn growing_fit_replaces_redundant_pixels_without_evicting_another_file() {
+        let fixture = Fixture::new();
+        let neighbor = fixture.target("neighbor.png");
+        let target = fixture.target("growing.png");
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut cache = Cache::default();
+        let neighbor_size = (1536, 1024);
+        let neighbor_bytes = (neighbor_size.0 * neighbor_size.1 * 4) as usize;
+        let raster = counted_raster(
+            &neighbor,
+            (3072, 2048),
+            neighbor_size,
+            [12, 34, 56, 255],
+            &live,
+        );
+        let neighbor_pointer = raster.bytes.as_ptr();
+        cache.insert(fit_key(&neighbor, neighbor_size.0, neighbor_size.1), raster);
+        let mut largest_pointer = std::ptr::null_mut();
+        for size in [
+            (768, 576),
+            (1024, 768),
+            (1536, 1152),
+            (2048, 1536),
+            (2560, 1920),
+        ] {
+            let raster = counted_raster(&target, (3200, 2400), size, [71, 93, 17, 255], &live);
+            largest_pointer = raster.bytes.as_ptr();
+            cache.insert(fit_key(&target, size.0, size.1), raster);
+            let expected = neighbor_bytes + (size.0 * size.1 * 4) as usize;
+            assert_eq!(live.load(Ordering::SeqCst), expected);
+            assert_eq!(cache.bytes, expected);
+            assert!(cache.bytes <= FIT_BUDGET);
+        }
+        // Do not touch the neighbor during growth: refreshing its LRU position
+        // would conceal the original redundant-raster eviction regression.
+        assert_eq!(
+            cache
+                .get(&fit_key(&neighbor, 768, 512))
+                .unwrap()
+                .bytes
+                .as_ptr(),
+            neighbor_pointer
+        );
+        let small = cache.get(&fit_key(&target, 768, 576)).unwrap();
+        assert_eq!(small.bytes.as_ptr(), largest_pointer);
+        assert_eq!((small.width, small.height), (2560, 1920));
+        assert_eq!(&small.bytes[small.bytes.len() - 4..], &[71, 93, 17, 255]);
+        assert_eq!(cache.entries.len(), 2);
+        drop(small);
+        drop(cache);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn entry_cap_evicts_the_oldest_file_even_when_byte_budget_is_not_full() {
+        let fixture = Fixture::new();
+        let targets: Vec<_> = (0..=MAX_FIT_ENTRIES)
+            .map(|i| fixture.target(&format!("small-{i}.png")))
+            .collect();
+        let cache = Mutex::new(Cache::default());
+        let cancel = Cancellation::default();
+        let load = |target: &Target| {
+            Load {
+                target,
+                size: PreviewSize::Fit {
+                    width: 64,
+                    height: 64,
+                },
+                expected: None,
+                cancel: &cancel,
+                cache: &cache,
+                prefetch: None,
+                trace: Trace::new(1),
+            }
+            .run(PreviewFormat::Png)
+            .unwrap()
+            .accept(&cache, Trace::new(1))
+        };
+        for target in &targets[..MAX_FIT_ENTRIES] {
+            load(target);
+        }
+        let refreshed = load(&targets[0]);
+        load(&targets[MAX_FIT_ENTRIES]);
+        let mut cache = cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), MAX_FIT_ENTRIES);
+        assert_eq!(cache.bytes, MAX_FIT_ENTRIES * 2 * 4);
+        assert!(cache.bytes < FIT_BUDGET);
+        assert!(cache.get(&fit_key(&targets[1], 64, 64)).is_none());
+        assert_eq!(
+            cache
+                .get(&fit_key(&targets[0], 64, 64))
+                .unwrap()
+                .bytes
+                .as_ptr(),
+            refreshed.bytes.as_ptr()
+        );
+    }
+
+    #[test]
+    fn oversized_raster_is_not_retained_or_allowed_to_displace_cached_pixels() {
+        let fixture = Fixture::new();
+        let small = fixture.target("small.png");
+        let large = fixture.target("large.png");
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut cache = Cache {
+            budget: 64,
+            ..Cache::default()
+        };
+        cache.insert(
+            fit_key(&small, 2, 1),
+            counted_raster(&small, (2, 1), (2, 1), [1, 2, 3, 255], &live),
+        );
+        cache.insert(
+            fit_key(&large, 8, 4),
+            counted_raster(&large, (8, 4), (8, 4), [4, 5, 6, 255], &live),
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 8);
+        assert_eq!(cache.bytes, 8);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get(&fit_key(&large, 8, 4)).is_none());
+        assert_eq!(
+            &cache.get(&fit_key(&small, 2, 1)).unwrap().bytes[..4],
+            &[1, 2, 3, 255]
+        );
+        drop(cache);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn original_bypasses_fit_cache_and_cancelled_load_cannot_use_cached_pixels() {
+        let fixture = Fixture::new();
+        let target = fixture.target("original.png");
+        let cache = Mutex::new(Cache::default());
+        let cancel = Cancellation::default();
+        let fit = Load {
+            target: &target,
+            size: PreviewSize::Fit {
+                width: 64,
+                height: 64,
+            },
+            expected: None,
+            cancel: &cancel,
+            cache: &cache,
+            prefetch: None,
+            trace: Trace::new(1),
+        };
+        let original = Load {
+            size: PreviewSize::Original,
+            ..fit
+        };
+        let first = original
+            .run(PreviewFormat::Png)
+            .unwrap()
+            .accept(&cache, original.trace);
+        assert!(cache.lock().unwrap().entries.is_empty());
+        let cached = fit
+            .run(PreviewFormat::Png)
+            .unwrap()
+            .accept(&cache, fit.trace);
+        let second = original
+            .run(PreviewFormat::Png)
+            .unwrap()
+            .accept(&cache, original.trace);
+        assert_eq!(first.bytes, second.bytes);
+        assert_ne!(cached.bytes.as_ptr(), second.bytes.as_ptr());
+        assert_eq!(cache.lock().unwrap().bytes, 8);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        cancel.cancel();
+        assert!(matches!(
+            fit.run(PreviewFormat::Png),
+            Err(PreviewError::Cancelled)
+        ));
+        assert_eq!(cache.lock().unwrap().bytes, 8);
+    }
+
+    #[test]
+    fn unaccepted_completion_releases_pixels_and_only_display_holds_retired_cache() {
+        let fixture = Fixture::new();
+        let target = fixture.target("completion.png");
+        let cache = Mutex::new(Cache::default());
+        let live = Arc::new(AtomicUsize::new(0));
+        let loaded = || Loaded {
+            raster: counted_raster(&target, (3200, 2400), (640, 480), [5, 6, 7, 255], &live),
+            cache_key: Some(fit_key(&target, 640, 480)),
+        };
+        let generation = super::super::Generation::default();
+        let old = generation.next();
+        let stale = loaded();
+        generation.next();
+        assert!(!generation.accepts(old));
+        // finish() drops an obsolete Loaded before accept(); it must never
+        // populate the cache or keep an otherwise unreferenced RGBA allocation.
+        drop(stale);
+        assert!(cache.lock().unwrap().entries.is_empty());
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        let displayed = loaded().accept(&cache, Trace::new(2));
+        assert_eq!(live.load(Ordering::SeqCst), 640 * 480 * 4);
+        // The cache and GTK frame share pixels. Retiring the cache alone must
+        // neither free displayed memory early nor keep it after the view drops.
+        *cache.lock().unwrap() = Cache::default();
+        assert_eq!(live.load(Ordering::SeqCst), 640 * 480 * 4);
+        assert_eq!(&displayed.bytes[..4], &[5, 6, 7, 255]);
+        drop(displayed);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -487,7 +776,9 @@ mod tests {
             size: PreviewSize::Fit { width, height },
         };
         let mut cache = Cache::default();
-        for (w, h) in [(4, 2), (8, 4)] {
+        // A later smaller insertion must not evict a larger raster needed by
+        // a future viewport. When both remain, prefer the sufficient minimum.
+        for (w, h) in [(8, 4), (4, 2)] {
             cache.insert(
                 key(w, h),
                 Raster {

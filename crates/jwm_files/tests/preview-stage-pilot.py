@@ -20,9 +20,7 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--trials", type=int, choices=range(1, 11), default=3)
     args = parser.parse_args()
-    owned = os.environ.get("JWM_FILE_PREVIEW_PRIVATE_DISPLAY", "")
-    if not owned.startswith(":") or owned != os.environ.get("DISPLAY"):
-        parser.error("use a dedicated Xvfb display")
+    pixels.private_display()
     images, entries = pixels.verified_fixture(args.fixture)
     blue = next(item for item in entries if item["name"] == "03-large-blue.jpg")
     env = os.environ | {"GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "GTK_A11Y": "none"}
