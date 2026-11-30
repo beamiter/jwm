@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native Cairo windows on private Xvfb and D-Bus sessions.
 
-Requires Xvfb, xdotool, xprop (x11-utils), ImageMagick, D-Bus and Pillow. Never
+Requires Xvfb, xdotool, xprop (x11-utils), ImageMagick, D-Bus, cc and Pillow. Never
 uses the user's display, session bus, notes, or application defaults. Build the
 apps before running.
 """
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def require_tools():
     # Check before starting any session: a missing probe must not look like an
     # application that never created its window.
-    for tool in ("dbus-run-session", "Xvfb", "xdotool", "xprop", "import"):
+    for tool in ("dbus-run-session", "Xvfb", "xdotool", "xprop", "import", "cc"):
         if not shutil.which(tool):
             raise SystemExit(f"Required tool unavailable: {tool}")
 
@@ -905,6 +905,50 @@ def main():
                 close_button(explicit_window)
                 wait(lambda: explicit.poll() is not None, "Explicit file list viewer did not close")
                 print("Image viewer preserves explicitly opened file order and endpoints: PASS", flush=True)
+
+                # Hold only this fixture's directory discovery. Rotation is a
+                # real framebuffer acknowledgement that the preceding Right
+                # event was delivered before we let the scan complete.
+                slow_images = work / "held-discovery-images"
+                slow_images.mkdir()
+                red = slow_images / "held-red.png"
+                blue = slow_images / "held-blue.png"
+                # The blue path sorts first, so Right from red must wrap.
+                Image.new("RGB", (320, 160), (240, 20, 20)).save(red)
+                Image.new("RGB", (160, 320), (20, 20, 240)).save(blue)
+                entered, release = work / "scan-entered", work / "scan-release"
+                scan_gate = work / "scan-gate.so"
+                command("cc", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                        "-o", scan_gate, ROOT / "scripts/test-native-viewer-scan-gate.c", "-ldl",
+                        timeout=10)
+                scan_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_IMAGE_DIR=str(slow_images),
+                                JWM_TEST_SCAN_ENTERED=str(entered), JWM_TEST_SCAN_RELEASE=str(release))
+                delayed = subprocess.Popen([binary_dir / "jwm-image-viewer", "--", red],
+                                           env=scan_env, stdout=log, stderr=log)
+                processes.append(delayed)
+                try:
+                    delayed_window = window("held-red.png.*JWM 图片查看器")
+                    wait(entered.exists, "Viewer did not reach the held directory scan")
+                    wait(lambda: center_color(delayed_window) == (240, 20, 20),
+                         "First image did not render during the held scan")
+                    focus(delayed_window)
+                    key("1")
+                    wait(lambda: color_bounds(delayed_window) == (320, 160),
+                         "First image did not render at actual size during the held scan")
+                    assert command("xdotool", "getwindowfocus") == delayed_window
+                    command("xdotool", "key", "--clearmodifiers", "Right", "r", timeout=2)
+                    wait(lambda: color_bounds(delayed_window) == (160, 320),
+                         "Rotation did not acknowledge the keys during the held scan")
+                    assert center_color(delayed_window) == (240, 20, 20)
+                finally:
+                    release.touch()
+                window("held-blue.png.*JWM 图片查看器")
+                wait(lambda: center_color(delayed_window) == (20, 20, 240),
+                     "Right during discovery did not render the next image after release")
+                close_button(delayed_window)
+                wait(lambda: delayed.poll() is not None, "Delayed discovery viewer did not close")
+                print("Viewer kept Right during held discovery and rendered the next image: PASS",
+                      flush=True)
 
                 jpeg = images / "oriented.jpg"
                 exif = Image.Exif()
