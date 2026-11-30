@@ -78,8 +78,8 @@ pub struct PreviewVersion {
     changed: (i64, i64),
 }
 
-impl PreviewVersion {
-    fn of(stat: &std::fs::Metadata) -> Self {
+impl From<&std::fs::Metadata> for PreviewVersion {
+    fn from(stat: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             identity: FileIdentity {
@@ -107,7 +107,7 @@ impl PreviewSource {
 
     pub fn verify(&self, cancel: &Cancellation) -> Result<(), PreviewError> {
         ensure_active(cancel)?;
-        if PreviewVersion::of(&self.input.metadata().map_err(PreviewError::Io)?) != self.version {
+        if PreviewVersion::from(&self.input.metadata().map_err(PreviewError::Io)?) != self.version {
             return Err(PreviewError::Changed);
         }
         Ok(())
@@ -318,7 +318,7 @@ impl DirectoryHandle {
         )
         .map_err(io_error)?;
         let input = File::from(reopened);
-        let version = PreviewVersion::of(&input.metadata().map_err(PreviewError::Io)?);
+        let version = PreviewVersion::from(&input.metadata().map_err(PreviewError::Io)?);
         if version.identity != expected {
             return Err(PreviewError::Changed);
         }
