@@ -14,7 +14,6 @@ set -eu
 test -t 0
 /usr/bin/stat -c '%d:%i' . > "$JWM_TEST_TERMINAL_ROOT/shell.tmp"
 mv -- "$JWM_TEST_TERMINAL_ROOT/shell.tmp" "$JWM_TEST_TERMINAL_ROOT/shell.receipt"
-sleep 0.4
 SESSION_SHELL
   cat > "$JWM_TEST_TERMINAL_ROOT/launcher" <<'SESSION_LAUNCHER'
 #!/bin/sh
@@ -34,8 +33,10 @@ shift
 # Only mutate the private synthetic path after the product pinned it.
 mv -- "$JWM_TEST_TERMINAL_FOLDER" "$root/original"
 mkdir -- "$JWM_TEST_TERMINAL_FOLDER"
-exec /usr/bin/xterm -fn fixed -T 'JWM Files Terminal Fixture' -e \
+/usr/bin/xterm -fn fixed -T 'JWM Files Terminal Fixture' -e \
   /usr/bin/env "SHELL=$root/expected-shell" "$@"
+# With set -e, only a successful foreground xterm exit publishes this receipt.
+touch "$root/xterm.closed"
 SESSION_LAUNCHER
   chmod 0700 "$JWM_TEST_TERMINAL_ROOT/expected-shell" "$JWM_TEST_TERMINAL_ROOT/launcher"
   local descriptor=org.jwm.FilesTerminalFixture.desktop
@@ -69,13 +70,15 @@ exercise_terminal_fixture() {
   [[ $(title_id '^JWM Files · .*/terminal-x11/held-%20-.*$') == "$window" ]]
   printf '%s\n' 'GTK4 X11 terminal: known native Files window selected the raw path'
   xdotool key --clearmodifiers ctrl+shift+Return
+  # A PTY cwd receipt can precede destruction of xterm's X windows. Wait
+  # for its process before the next xdotool search traverses the X11 tree.
   for _ in {1..95}; do
-    [[ ! -f "$dest/shell.receipt" ]] || break
+    [[ ! -f "$dest/xterm.closed" ]] || break
     sleep 0.1
   done
-  if [[ ! -f "$dest/shell.receipt" ]]; then
+  if [[ ! -f "$dest/xterm.closed" || ! -f "$dest/shell.receipt" ]]; then
     cat "$dest/selector.receipt" "$dest/xterm.log" >&2 || true
-    echo 'terminal PTY did not report final cwd' >&2
+    echo 'terminal did not exit successfully after reporting the PTY cwd' >&2
     return 1
   fi
   grep -Fx 'packaged selector invoked' "$dest/selector.receipt"
