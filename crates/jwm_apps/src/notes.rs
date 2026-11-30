@@ -575,13 +575,13 @@ impl Notes {
         self.painted_refresh = keep_painted && self.search_pending();
     }
     pub fn open_result(&mut self, path: PathBuf) -> Result<(), String> {
-        // Save before loading another note, but scan the result list only
-        // once. If the save succeeded and the load failed, still refresh to
-        // reflect the saved file's new title, contents and modification time.
+        // Keep save and load ordered; only the notebook scan belongs off
+        // the input loop. If a save succeeded but loading failed, still
+        // refresh so the saved title and modification time can be shown.
         let saved = self.persist().map_err(SaveError::message)?;
         let opened = self.load(path);
-        if opened.is_ok() || (saved && self.managed) {
-            self.refresh();
+        if opened.is_ok() || saved {
+            self.refresh_notebook();
         }
         opened
     }
@@ -983,6 +983,84 @@ mod tests {
         assert!(notes.poll_search());
         assert!(!notes.painted_refresh() && notes.current_rows().is_some());
         assert_eq!(notes.rows, vec![(current, "new title".into())]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn result_switch_opens_before_refresh_and_preserves_the_save_guard() {
+        let dir = std::env::temp_dir().join(format!("jwm-result-worker-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        let external = dir.join("external.txt");
+        std::fs::write(&first, "first needle").unwrap();
+        std::fs::write(&second, "second needle").unwrap();
+        std::fs::write(&external, "not in the current filter").unwrap();
+        let mut notes = Notes::new(Some(first.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        let original_rows = notes.rows.clone();
+        let sync_refreshes = notes.refreshes;
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        let wait = || {
+            ready
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+        };
+
+        notes.editor = Editor::new("first needle saved".into());
+        notes.edited();
+        std::fs::write(&external, "external needle").unwrap();
+        notes.open_result(second.clone()).unwrap();
+        assert_eq!(notes.editor.text, "second needle");
+        assert_eq!(
+            std::fs::read_to_string(first).unwrap(),
+            "first needle saved"
+        );
+        assert!(notes.painted_refresh());
+        assert_eq!(notes.rows, original_rows);
+        assert!(notes.current_rows().is_none());
+        wait();
+        assert!(notes.poll_search());
+        assert!(notes.current_rows().is_some());
+        assert!(notes.rows.iter().any(|(p, _)| p == &external));
+
+        // A successful save followed by a failed load still schedules one scan.
+        notes.editor = Editor::new("second needle saved".into());
+        notes.edited();
+        assert!(notes.open_result(dir.join("missing.txt")).is_err());
+        assert_eq!(notes.editor.text, "second needle saved");
+        assert!(!notes.dirty && notes.current_rows().is_none());
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "second needle saved"
+        );
+        wait();
+        assert!(notes.poll_search());
+        assert!(
+            notes
+                .rows
+                .iter()
+                .any(|(p, t)| p == &second && t == "second needle saved")
+        );
+
+        // A conflict must prevent loading another note or scheduling a scan.
+        notes.editor = Editor::new("unsaved text".into());
+        notes.edited();
+        std::fs::write(&second, "external replacement with more bytes").unwrap();
+        assert!(notes.open_result(external).is_err());
+        assert_eq!(notes.editor.text, "unsaved text");
+        assert!(notes.dirty && notes.current_rows().is_some());
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "external replacement with more bytes"
+        );
+        assert_eq!(notes.refreshes, sync_refreshes);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

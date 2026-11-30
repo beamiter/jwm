@@ -251,6 +251,54 @@ def main():
                 wait(lambda: notebook.poll() is not None, "Recovered notebook did not close")
                 print("Managed autosave conflict, Cancel, and no-clobber Keep Both: PASS", flush=True)
 
+                # Route real keyboard events through a managed notebook with
+                # a settled filter. Opening a result must refresh changes made
+                # externally to a different note without editing either target.
+                older = notes_dir / "switch-older.txt"
+                target = notes_dir / "switch-target.txt"
+                changed = notes_dir / "switch-external.txt"
+                source = notes_dir / "switch-source.txt"
+                token = "JwmSwitchReceipt"
+                older.write_text(f"Older {token}")
+                target.write_text(f"Target {token}")
+                changed.write_text("Unmatched external note")
+                source.write_text("Switch source")
+                now = time.time_ns()
+                for index, note in enumerate((older, target, changed, source)):
+                    timestamp = now + index * 1_000_000
+                    os.utime(note, ns=(timestamp, timestamp))
+                notebook = launch("jwm-notes")
+                notes_window = window("Switch source.*JWM 备忘录")
+                focus(notes_window)
+
+                def open_result(direction, title):
+                    # A key delivered while the worker is pending is ignored.
+                    # Wait on the actual title, not an assumed scan duration.
+                    def opened():
+                        if find_window(command, title) == notes_window:
+                            return True
+                        key("ctrl+f", direction, "Return")
+                        return False
+                    wait(opened, f"Notebook result did not open: {title}")
+
+                key("End")
+                type_text(" draft")
+                key("ctrl+f")
+                type_text(token)
+                open_result("Down", f"Target {token}.*JWM 备忘录")
+                assert source.read_bytes() == b"Switch source draft"
+                changed.write_text(f"Updated {token}")
+                # Its new timestamp must sort after the initially matched rows.
+                os.utime(changed, ns=(now + 1_000_000_000, now + 1_000_000_000))
+                open_result("Up", f"Older {token}.*JWM 备忘录")
+                open_result("Down", f"Updated {token}.*JWM 备忘录")
+                assert target.read_text() == f"Target {token}"
+                assert older.read_text() == f"Older {token}"
+                assert changed.read_text() == f"Updated {token}"
+                key("ctrl+w")
+                wait(lambda: notebook.poll() is not None, "Notebook result smoke did not close")
+                print("Managed Notes result switch, saved source and refreshed external note: PASS", flush=True)
+
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"
                 mixed.write_bytes(b"\xef\xbb\xbfa\r\nb\nc")
