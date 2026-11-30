@@ -33,7 +33,7 @@ class NativeAppsHarnessTests(unittest.TestCase):
         with patch.object(HARNESS.shutil, "which", return_value="/bin/tool") as which:
             HARNESS.require_tools()
         self.assertEqual([call.args[0] for call in which.call_args_list],
-                         ["dbus-run-session", "Xvfb", "xdotool", "xprop", "import"])
+                         ["dbus-run-session", "Xvfb", "xdotool", "xprop", "import", "cc"])
 
     def test_private_server_argv_disables_reset_and_tcp(self):
         # Stop at the process boundary: never start a display or import Pillow.

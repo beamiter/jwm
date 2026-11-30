@@ -114,6 +114,12 @@ impl Drop for ScanWorker {
     }
 }
 
+#[derive(Default)]
+struct DeferredNavigation {
+    endpoint: Option<bool>,
+    steps: isize,
+}
+
 pub(crate) struct Viewer {
     pub paths: Vec<PathBuf>,
     pub index: usize,
@@ -131,6 +137,7 @@ pub(crate) struct Viewer {
     pending: Option<(PathBuf, bool, u64)>,
     scanner: Option<ScanWorker>,
     pending_scan: Option<(PathBuf, u64)>,
+    deferred_navigation: DeferredNavigation,
 }
 impl Viewer {
     pub fn new(paths: Vec<PathBuf>) -> Self {
@@ -152,6 +159,7 @@ impl Viewer {
             pending: None,
             scanner: None,
             pending_scan: None,
+            deferred_navigation: DeferredNavigation::default(),
         };
         this.open(paths);
         this
@@ -172,19 +180,28 @@ impl Viewer {
             .unwrap_or_else(|| "图片查看器".into())
     }
     pub fn navigate(&mut self, direction: isize) {
-        if self.paths.len() > 1 {
-            self.index =
-                (self.index as isize + direction).rem_euclid(self.paths.len() as isize) as usize;
-            self.load(false);
+        if self.discovering_neighbors() {
+            self.deferred_navigation.steps =
+                self.deferred_navigation.steps.saturating_add(direction);
+        } else if self.paths.len() > 1 {
+            self.select(Self::wrapped_index(self.index, direction, self.paths.len()));
         }
     }
     pub fn jump_to_endpoint(&mut self, last: bool) {
-        let Some(end) = self.paths.len().checked_sub(1) else {
-            return;
-        };
-        let target = if last { end } else { 0 };
-        // Keep the frame, view state and current decode/scan intact if the
-        // selected image is already the one requested.
+        if self.discovering_neighbors() {
+            self.deferred_navigation = DeferredNavigation {
+                endpoint: Some(last),
+                steps: 0,
+            };
+        } else if let Some(end) = self.paths.len().checked_sub(1) {
+            self.select(if last { end } else { 0 });
+        }
+    }
+    fn wrapped_index(index: usize, steps: isize, len: usize) -> usize {
+        (index + steps.rem_euclid(len as isize) as usize) % len
+    }
+    fn select(&mut self, target: usize) {
+        // A no-op preserves the current frame, view state and in-flight work.
         if target != self.index {
             self.index = target;
             self.load(false);
@@ -197,6 +214,7 @@ impl Viewer {
         self.generation = self.generation.wrapping_add(1);
         self.pending = Some((path.clone(), scan && self.paths.len() == 1, self.generation));
         self.pending_scan = None;
+        self.deferred_navigation = DeferredNavigation::default();
         if let Some(scanner) = &self.scanner {
             scanner.cancelled.store(true, Ordering::Relaxed);
         }
@@ -241,16 +259,17 @@ impl Viewer {
             }
         });
     }
-    pub fn collection_status(&self) -> String {
-        let discovering = self
-            .scanner
+    fn discovering_neighbors(&self) -> bool {
+        self.scanner
             .as_ref()
             .is_some_and(|scanner| scanner.generation == self.generation)
             || self
                 .pending_scan
                 .as_ref()
-                .is_some_and(|(_, generation)| *generation == self.generation);
-        if discovering {
+                .is_some_and(|(_, generation)| *generation == self.generation)
+    }
+    pub fn collection_status(&self) -> String {
+        if self.discovering_neighbors() {
             "正在查找同目录图片…".into()
         } else {
             format!("{} / {}", self.index + 1, self.paths.len())
@@ -312,12 +331,21 @@ impl Viewer {
         };
         self.scanner = None;
         let current = generation == self.generation;
-        if current
-            && let Ok((paths, path)) = result
-            && let Some(index) = paths.iter().position(|candidate| candidate == &path)
-        {
-            self.paths = paths;
-            self.index = index;
+        if current {
+            let request = std::mem::take(&mut self.deferred_navigation);
+            if let Ok((paths, path)) = result
+                && let Some(index) = paths.iter().position(|candidate| candidate == &path)
+            {
+                self.paths = paths;
+                self.index = index;
+                let anchor = match request.endpoint {
+                    Some(true) => self.paths.len() - 1,
+                    Some(false) => 0,
+                    None => index,
+                };
+                // Coalesce input into one decode after discovery, not one per key.
+                self.select(Self::wrapped_index(anchor, request.steps, self.paths.len()));
+            }
         }
         self.start_scan();
         // Even a disconnected current scanner changes the collection status.
@@ -618,6 +646,85 @@ mod tests {
     }
 
     #[test]
+    fn navigation_while_discovering_applies_once_neighbors_are_ready() {
+        let mut viewer = Viewer::new(Vec::new());
+        let selected = PathBuf::from("selected.png");
+        let next = PathBuf::from("up-next.png");
+        viewer.paths = vec![selected.clone()];
+        let (scan_tx, scan_rx) = mpsc::channel();
+        viewer.scanner = Some(ScanWorker {
+            generation: viewer.generation,
+            receiver: scan_rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        deliver_decoded(&mut viewer, 3, None);
+        assert!(viewer.poll());
+        assert_eq!(viewer.dimensions(), (3., 1.));
+        viewer.navigate(1);
+        assert_eq!(viewer.title(), "selected.png");
+        assert_eq!(viewer.dimensions(), (3., 1.));
+
+        // Hold the decoder lane: observe a queued request without filesystem races.
+        let (_decode_tx, decode_rx) = mpsc::channel();
+        viewer.worker = Some(decode_rx);
+        scan_tx
+            .send((vec![selected.clone(), next.clone()], selected))
+            .unwrap();
+        assert!(viewer.poll());
+        assert_eq!(viewer.title(), "up-next.png");
+        assert_eq!(
+            viewer.pending.as_ref().map(|request| &request.0),
+            Some(&next)
+        );
+    }
+
+    #[test]
+    fn discovery_coalesces_navigation_with_endpoints_and_avoids_noop_decodes() {
+        let names = ["first.png", "selected.png", "last.png"].map(PathBuf::from);
+        for (requests, expected) in [
+            (vec![1, 1], 0),
+            (vec![1, -1], 1),
+            (vec![1, 2, -1], 1),
+            (vec![-2, -1], 2),
+        ] {
+            let mut viewer = Viewer::new(Vec::new());
+            viewer.paths = vec![names[1].clone()];
+            let (scan_tx, scan_rx) = mpsc::channel();
+            viewer.scanner = Some(ScanWorker {
+                generation: viewer.generation,
+                receiver: scan_rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+            deliver_decoded(&mut viewer, 3, None);
+            assert!(viewer.poll());
+            viewer.rotation = 1;
+            for request in requests {
+                match request {
+                    -2 => viewer.jump_to_endpoint(false),
+                    2 => viewer.jump_to_endpoint(true),
+                    n => viewer.navigate(n),
+                }
+            }
+            let (_decode_tx, decode_rx) = mpsc::channel();
+            viewer.worker = Some(decode_rx);
+            scan_tx.send((names.to_vec(), names[1].clone())).unwrap();
+            assert!(viewer.poll());
+            assert_eq!(viewer.index, expected);
+            if expected == 1 {
+                assert_eq!(viewer.dimensions(), (1., 3.));
+                assert!(viewer.pending.is_none());
+                assert_eq!(viewer.generation, 0);
+            } else {
+                assert_eq!(
+                    viewer.pending.as_ref().map(|request| &request.0),
+                    Some(&names[expected])
+                );
+                assert_eq!(viewer.generation, 1);
+            }
+        }
+    }
+
+    #[test]
     fn viewer_publishes_decoded_image_while_directory_scan_is_pending() {
         let mut viewer = Viewer::new(Vec::new());
         let selected = PathBuf::from("selected.png");
@@ -655,6 +762,7 @@ mod tests {
         let old = PathBuf::from("old.png");
         let first = PathBuf::from("new-1.png");
         let second = PathBuf::from("new-2.png");
+        viewer.paths = vec![old.clone()];
         let (scan_tx, scan_rx) = mpsc::channel();
         viewer.scanner = Some(ScanWorker {
             generation: viewer.generation,
@@ -662,11 +770,15 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         });
 
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.deferred_navigation.endpoint, Some(true));
+
         // Hold the decoder lane so open queues work without touching disk.
         let (old_tx, old_rx) = mpsc::channel();
         viewer.worker = Some(old_rx);
         let old_generation = viewer.generation;
         viewer.open(vec![first.clone(), second.clone()]);
+        assert_eq!(viewer.deferred_navigation.endpoint, None);
         assert!(
             viewer
                 .scanner
@@ -776,6 +888,7 @@ mod tests {
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
             assert_eq!(viewer.collection_status(), "正在查找同目录图片…");
+            viewer.navigate(1);
             if succeeds {
                 scan_tx
                     .send((vec![selected.clone()], selected.clone()))
@@ -784,6 +897,8 @@ mod tests {
             drop(scan_tx);
             assert!(viewer.poll());
             assert_eq!(viewer.collection_status(), "1 / 1");
+            assert_eq!(viewer.deferred_navigation.steps, 0);
+            assert!(viewer.pending.is_none());
             assert!(!viewer.loading());
         }
     }
