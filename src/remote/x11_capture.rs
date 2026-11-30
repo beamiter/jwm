@@ -36,6 +36,8 @@ use x11rb::x11_utils::TryParseFd;
 
 #[path = "x11_capture_regions.rs"]
 mod regions;
+#[path = "x11_capture_snapshot.rs"]
+mod snapshot;
 
 const COMPOSITE_CLIENT_VERSION: (u32, u32) = (0, 4);
 const COMPOSITE_OVERLAY_VERSION: (u32, u32) = (0, 3);
@@ -1249,7 +1251,7 @@ pub struct X11Capture {
     /// Whether XRender may scale at all; see [`ScalingPolicy`].
     gpu_scaling: bool,
     event_attribution: EventAttribution,
-    shm_readback: ShmReadback,
+    readback: snapshot::DesktopReadback,
     cpu_scaler: super::downscale::CpuScaler,
     rgb_buffers: CaptureImageRecycler,
     capture_metrics: Option<X11CaptureMetrics>,
@@ -1439,11 +1441,13 @@ impl X11Capture {
                 return Err(error);
             }
         };
-        if !gpu_scaling && scaling == ScalingPolicy::Auto {
+        let snapshot = nvidia && scaling == ScalingPolicy::Auto;
+        if snapshot {
             eprintln!(
-                "jwm-remote: NVIDIA driver: direct readback with CPU scaling to capture complete compositor frames"
+                "jwm-remote: NVIDIA driver: capturing desktop pixels through a private X11 pixmap with CPU scaling"
             );
         }
+        let readback = snapshot::DesktopReadback::new(shm_readback, snapshot);
         let render_scaler = if max_width == 0 || !gpu_scaling {
             None
         } else {
@@ -1498,7 +1502,7 @@ impl X11Capture {
             render_failures: 0,
             gpu_scaling,
             event_attribution,
-            shm_readback,
+            readback,
             cpu_scaler: super::downscale::CpuScaler::default(),
             rgb_buffers: CaptureImageRecycler::default(),
             capture_metrics: None,
@@ -1894,22 +1898,18 @@ impl X11Capture {
                 return Ok(None);
             }
         };
-        let root_depth = self.screen()?.root_depth;
-        let layout = ReadbackLayout::ReplyVisual {
-            screen_num: self.screen_num,
-            expected_depth: root_depth,
-        };
         for &rect in &rectangles {
             if let Some(metrics) = &mut self.capture_metrics {
                 metrics.regional_readback.requests += 1;
                 metrics.regional_readback.pixels += u64::from(rect.width) * u64::from(rect.height);
             }
-            let patch = self.shm_readback.capture_rgb(
+            let patch = self.readback.capture(
                 &self.conn,
+                self.screen_num,
                 scope.drawable,
                 (rect.x, rect.y),
                 (rect.width, rect.height),
-                layout,
+                true,
                 &mut self.rgb_buffers,
                 self.capture_metrics.as_mut(),
             );
@@ -1995,7 +1995,7 @@ impl X11Capture {
                 .expect("Render scaler presence checked above")
                 .capture(
                     &self.conn,
-                    &mut self.shm_readback,
+                    &mut self.readback.shm,
                     &mut self.rgb_buffers,
                     render_source,
                     origin,
@@ -2057,21 +2057,18 @@ impl X11Capture {
             }
         }
 
-        let root_depth = self.screen().map_err(CaptureFailure::fatal)?.root_depth;
         let pending_cursor = if self.cursor_plane {
             PendingCursor::Disabled
         } else {
             prepare_cursor_for_frame(&self.conn, self.root, &mut self.cursor)?
         };
-        let image_result = self.shm_readback.capture_rgb(
+        let image_result = self.readback.capture(
             &self.conn,
+            self.screen_num,
             drawable,
             origin,
             (source_width, source_height),
-            ReadbackLayout::ReplyVisual {
-                screen_num: self.screen_num,
-                expected_depth: root_depth,
-            },
+            allow_render,
             &mut self.rgb_buffers,
             self.capture_metrics.as_mut(),
         );
@@ -2088,6 +2085,23 @@ impl X11Capture {
         let position = translate_cursor(position, origin);
         self.finish_cursor(position, &mut image, source_width, source_height)
             .map_err(CaptureFailure::fatal)?;
+        // CopyArea can clip on a concurrent root resize. Apply the same
+        // post-copy epoch check as the XRender root snapshot before publishing.
+        if allow_render
+            && self.readback.uses_snapshot()
+            && !self
+                .root_geometry
+                .root_snapshot_is_current(
+                    &self.conn,
+                    self.root,
+                    source_geometry_epoch,
+                    root_dimensions,
+                )
+                .map_err(CaptureFailure::fatal)?
+        {
+            self.rgb_buffers.recycle_image(image);
+            return Ok(CaptureDrawableOutcome::RootGeometryChanged);
+        }
         let image = if output_width == source_width && output_height == source_height {
             image
         } else if output_width <= source_width && output_height <= source_height {
@@ -2585,7 +2599,7 @@ impl X11Capture {
             CaptureMode::XRENDER,
             self.render_scaler.is_some() && !self.render_suspended(Instant::now()),
         );
-        mode.set(CaptureMode::SHM, self.shm_readback.is_enabled());
+        mode.set(CaptureMode::SHM, self.readback.shm.is_enabled());
         mode.set(CaptureMode::DAMAGE, self.damage.active().is_some());
         mode.set(
             CaptureMode::CURSOR_EVENTS,
@@ -4320,28 +4334,9 @@ impl RenderScaler {
             release_render_source(conn, old);
         }
 
-        let pixmap = conn.generate_id()?;
-        let gc = conn.generate_id()?;
         let picture = conn.generate_id()?;
-        conn.create_pixmap(self.root_depth, pixmap, self.root, width, height)?
-            .check()?;
-        let create_gc = match conn.create_gc(
-            gc,
-            pixmap,
-            &CreateGCAux::new()
-                .subwindow_mode(SubwindowMode::INCLUDE_INFERIORS)
-                .graphics_exposures(0_u32),
-        ) {
-            Ok(cookie) => cookie,
-            Err(error) => {
-                free_pixmap_checked(conn, pixmap);
-                return Err(error.into());
-            }
-        };
-        if let Err(error) = create_gc.check() {
-            free_pixmap_checked(conn, pixmap);
-            return Err(error.into());
-        }
+        let (pixmap, gc) =
+            snapshot::create_copy_pixmap(conn, self.root, self.root_depth, (width, height))?;
         let create_picture = match render::create_picture(
             conn,
             picture,
@@ -5034,7 +5029,7 @@ impl Drop for X11Capture {
         }
         self.release_overlay_cleanup();
         self.release_render_scaler();
-        self.shm_readback.release(&self.conn);
+        self.readback.release(&self.conn);
         if let Ok(cookie) = self.conn.get_property(
             false,
             self.root,
@@ -5371,6 +5366,28 @@ mod tests {
     #[test]
     fn owned_x_direct_readback_policy_survives_viewport_limits_and_source_switch() {
         let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (scene, screen) = open_display(Some(x11.name())).unwrap();
+        let root = scene.setup().roots[screen].root;
+        let gc = scene.generate_id().unwrap();
+        scene
+            .create_gc(gc, root, &CreateGCAux::new().foreground(0x3768ac_u32))
+            .unwrap()
+            .check()
+            .unwrap();
+        scene
+            .poly_fill_rectangle(
+                root,
+                gc,
+                &[x11rb::protocol::xproto::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 48,
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
         for (policy, probe) in [
             (
                 ScalingPolicy::Cpu,
@@ -5423,12 +5440,19 @@ mod tests {
                     }
                     assert!(!capture.gpu_scaling);
                     assert!(capture.render_scaler.is_none());
-                    assert_ne!(capture.shm_readback.is_enabled(), core);
+                    assert_ne!(capture.readback.shm.is_enabled(), core);
+                    assert_ne!(capture.readback.uses_snapshot(), core);
                     let before = READBACK_REQUESTS.with(Cell::get);
                     let CaptureOutcome::Frame(frame) = capture.frame().unwrap() else {
                         panic!("fresh frame required");
                     };
                     assert_eq!((frame.source_width, frame.source_height), (64, 48));
+                    let expected = if step == 3 {
+                        [0, 0, 0]
+                    } else {
+                        [0x37, 0x68, 0xac]
+                    };
+                    assert!(frame.image.pixels().all(|pixel| pixel.0 == expected));
                     let metrics = capture.take_capture_metrics().unwrap();
                     assert!(metrics.monitor_geometry.is_none());
                     assert_eq!(metrics.core_readback.is_some(), core);
@@ -5449,7 +5473,7 @@ mod tests {
                             "no SHM image or segment requests"
                         );
                     } else {
-                        assert_eq!(after.0, 0, "NVIDIA Auto uses direct MIT-SHM");
+                        assert_eq!(after.0, 0, "NVIDIA Auto reads its snapshot with MIT-SHM");
                         assert!(after.1 > before.1 && after.2 > 0);
                     }
                 }
@@ -5457,7 +5481,16 @@ mod tests {
         }
         // Positive control: software/non-NVIDIA Auto and explicit GPU keep
         // their native-width SHM path. This fixture requires SHM 1.2 support.
-        for policy in [ScalingPolicy::Auto, ScalingPolicy::Gpu] {
+        for (policy, probe) in [
+            (
+                ScalingPolicy::Auto,
+                (|_: &RustConnection| false) as fn(&RustConnection) -> bool,
+            ),
+            (
+                ScalingPolicy::Gpu,
+                (|_: &RustConnection| true) as fn(&RustConnection) -> bool,
+            ),
+        ] {
             READBACK_REQUESTS.with(|c| c.set((0, 0, 0)));
             let mut capture = X11Capture::connect_with_driver_probe(
                 Some(x11.name()),
@@ -5470,14 +5503,15 @@ mod tests {
                     height: 48,
                 }),
                 policy,
-                |_| false,
+                probe,
             )
             .unwrap();
             capture.cursor.disable();
             capture.enable_capture_metrics();
             assert!(capture.gpu_scaling);
+            assert!(!capture.readback.uses_snapshot());
             assert!(
-                capture.shm_readback.is_enabled(),
+                capture.readback.shm.is_enabled(),
                 "owned Xvfb must offer SHM FD segments"
             );
             assert!(matches!(capture.frame().unwrap(), CaptureOutcome::Frame(_)));
