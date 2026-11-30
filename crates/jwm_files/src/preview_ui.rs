@@ -1,3 +1,4 @@
+use crate::preview_race::{self as race, Event, RequestCause, record};
 use crate::selection::PrimarySelectionExt;
 mod images;
 pub(crate) use images::format as image_format;
@@ -333,6 +334,7 @@ impl Generation {
 
 #[derive(Clone)]
 struct View {
+    window_cookie: u64,
     window: glib::WeakRef<gtk::Window>,
     heading: glib::WeakRef<gtk::Label>,
     previous: glib::WeakRef<gtk::Button>,
@@ -502,6 +504,9 @@ impl PreviewState {
     }
 
     fn reset(&self) {
+        record(Event::Reset, || {
+            [self.generation.requested.get().unwrap_or(0)]
+        });
         if let Some(trace) = self.active_trace.take() {
             trace.mark("closed");
         }
@@ -539,7 +544,12 @@ impl PreviewState {
             self.scroll_primary_to(&selection, row);
         }
         self.reverse.set(!forward);
-        self.show(&parent, cursor);
+        let cause = if forward {
+            RequestCause::Next
+        } else {
+            RequestCause::Previous
+        };
+        self.show(&parent, cursor, cause);
         Some(())
     }
 
@@ -565,7 +575,12 @@ impl PreviewState {
         }
     }
 
-    fn show(self: &Rc<Self>, parent: &gtk::ApplicationWindow, cursor: PreviewCursor) {
+    fn show(
+        self: &Rc<Self>,
+        parent: &gtk::ApplicationWindow,
+        cursor: PreviewCursor,
+        cause: RequestCause,
+    ) {
         let target = cursor.target.clone();
         let neighbors = self.browser.upgrade().map(|state| {
             let browser = state.borrow();
@@ -613,15 +628,41 @@ impl PreviewState {
         if let Some(text) = view.text.upgrade() {
             text.buffer().set_text("");
         }
+        record(Event::Present, || {
+            [
+                view.window_cookie,
+                self.generation.requested.get().unwrap_or(0),
+            ]
+        });
         window.present();
-        self.request(false, None);
+        self.request(false, None, cause);
     }
 
-    fn request(self: &Rc<Self>, original: bool, expected: Option<PreviewVersion>) {
+    fn request(
+        self: &Rc<Self>,
+        original: bool,
+        expected: Option<PreviewVersion>,
+        cause: RequestCause,
+    ) {
         let Some(target) = self.cursor.borrow().as_ref().map(|c| c.target.clone()) else {
             return;
         };
         let trace = Trace::new(self.generation.next());
+        record(Event::Requested, || {
+            [
+                trace.id,
+                original.into(),
+                target.identity.device,
+                target.identity.inode,
+            ]
+        });
+        record(Event::RequestCause, || {
+            [
+                trace.id,
+                self.active_trace.get().map_or(0, |prior| prior.id),
+                cause as u64,
+            ]
+        });
         self.active_trace.set(Some(trace));
         self.paint_trace.take();
         trace.fields(
@@ -675,7 +716,7 @@ impl PreviewState {
                 && let Some(PreviewSize::Fit { width, height }) = view.image.fit_size()
                 && shown.needs_more_pixels(width, height)
             {
-                state.request(false, Some(shown.version));
+                state.request(false, Some(shown.version), RequestCause::ViewportUpgrade);
             }
         });
     }
@@ -694,7 +735,7 @@ impl PreviewState {
             stack.set_visible_child_name("fit");
             // Reject an original completion that races the second toggle.
             if self.running.borrow().is_some() || self.pending.borrow().is_some() {
-                self.request(false, Some(shown.version));
+                self.request(false, Some(shown.version), RequestCause::SizeToggle);
             } else {
                 self.viewport_changed();
             }
@@ -707,7 +748,7 @@ impl PreviewState {
         {
             stack.set_visible_child_name("original");
         } else {
-            self.request(true, Some(shown.version));
+            self.request(true, Some(shown.version), RequestCause::SizeToggle);
         }
     }
 
@@ -790,6 +831,7 @@ impl PreviewState {
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-preview".into())
             .spawn(move || {
+                record(Event::WorkerStart, || [trace.id]);
                 trace.mark("worker_start");
                 let path = Path::new(&target.name);
                 let result = if let Some(format) = images::format(path) {
@@ -828,11 +870,12 @@ impl PreviewState {
                         )
                         .map(|source| PreviewPayload::Text(PreviewBody::from_text(source, path)))
                 };
-                let status = match &result {
-                    Ok(_) => "ok",
-                    Err(PreviewError::Cancelled) => "cancelled",
-                    Err(_) => "error",
+                let (status, code) = match &result {
+                    Ok(_) => ("ok", 0),
+                    Err(PreviewError::Cancelled) => ("cancelled", 1),
+                    Err(_) => ("error", 2),
                 };
+                record(Event::WorkerEnd, || [trace.id, code]);
                 trace.fields("worker_end", format_args!("status={status}"));
                 drop(target);
                 drop(prefetch);
@@ -869,9 +912,13 @@ impl PreviewState {
     ) {
         let original = size == PreviewSize::Original;
         if !self.generation.accepts(trace.id) {
+            record(Event::Stale, || {
+                [trace.id, self.generation.requested.get().unwrap_or(0)]
+            });
             trace.mark("stale");
             return;
         }
+        record(Event::Accepted, || [trace.id]);
         trace.mark("main_received");
         let Some(view) = self.current.borrow().clone() else {
             return;
@@ -940,6 +987,9 @@ impl PreviewState {
                 }
                 let bind_start = Instant::now();
                 view.image.show(&image, &texture, &description, original);
+                record(Event::ImageBound, || {
+                    [trace.id, image.width.into(), image.height.into()]
+                });
                 trace.fields(
                     "bound",
                     format_args!("bind_us={}", bind_start.elapsed().as_micros()),
@@ -1137,13 +1187,22 @@ impl PreviewState {
         overlay.add_overlay(&area);
         layout.append(&overlay);
         window.set_child(Some(&layout));
+        let cookie = race::window_cookie();
         window.connect_destroy({
             let state = self.clone();
-            move |window| state.cancel_window(window)
+            move |window| {
+                record(Event::Destroy, || {
+                    [cookie, state.generation.requested.get().unwrap_or(0)]
+                });
+                state.cancel_window(window);
+            }
         });
         window.connect_close_request({
             let state = self.clone();
             move |window| {
+                record(Event::CloseRequest, || {
+                    [cookie, state.generation.requested.get().unwrap_or(0)]
+                });
                 state.cancel_window(window);
                 glib::Propagation::Proceed
             }
@@ -1158,7 +1217,14 @@ impl PreviewState {
             next.upcast_ref::<gtk::Widget>().downgrade(),
         ];
         let preview = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
+        keys.connect_key_pressed(move |_, key, code, modifiers| {
+            let generation = || {
+                preview
+                    .upgrade()
+                    .and_then(|state| state.generation.requested.get())
+                    .unwrap_or(0)
+            };
+            race::popup_key(cookie, key, code, modifiers, generation);
             if matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
                 && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.intersects(
@@ -1185,13 +1251,16 @@ impl PreviewState {
                 )
                 && let Some(window) = weak.upgrade()
             {
+                record(Event::Dismiss, || [cookie, generation()]);
                 window.close();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         window.add_controller(keys);
+        race::observe_window(&window, cookie, 2);
         let view = View {
+            window_cookie: cookie,
             window: window.downgrade(),
             heading: heading.downgrade(),
             previous: previous.downgrade(),
@@ -1226,6 +1295,7 @@ pub(super) fn install(
     primary_views: &gtk::Stack,
     status: &gtk::Label,
 ) {
+    race::observe_window(parent.upcast_ref(), race::window_cookie(), 1);
     let action = gio::SimpleAction::new("quick-preview", None);
     let weak_parent = parent.downgrade();
     let (state, selection, status) = (state.clone(), selection.clone(), status.clone());
@@ -1241,7 +1311,15 @@ pub(super) fn install(
     // for the old snapshot. A plain selection move can still join the same read.
     selection.connect_items_changed({
         let weak = Rc::downgrade(&preview);
-        move |_, _, _, _| {
+        move |selection, position, removed, added| {
+            record(Event::Items, || {
+                [
+                    position.into(),
+                    removed.into(),
+                    added.into(),
+                    selection.n_items().into(),
+                ]
+            });
             if let Some(state) = weak.upgrade()
                 && let Some(job) = state.prefetch.borrow().as_ref()
             {
@@ -1255,21 +1333,49 @@ pub(super) fn install(
     });
     action.connect_activate(move |_, _| {
         let Some(parent) = weak_parent.upgrade() else {
+            record(Event::ParentGone, || []);
             return;
         };
         let cursor = {
             let browser = state.borrow();
-            if !committed(&selection, &browser) {
+            let committed = committed(&selection, &browser);
+            if !committed {
+                record(Event::Action, || {
+                    [
+                        0,
+                        browser.pending.is_some().into(),
+                        browser.entries.len() as u64,
+                        selection.selected().into(),
+                        browser.selection_epoch.get(),
+                    ]
+                });
                 return;
             }
-            PreviewCursor::at(&browser, selection.selected() as usize)
+            let selected = selection.selected();
+            record(Event::Action, || {
+                [
+                    1,
+                    0,
+                    browser.entries.len() as u64,
+                    selected.into(),
+                    browser.selection_epoch.get(),
+                ]
+            });
+            PreviewCursor::at(&browser, selected as usize)
         };
         let Some(cursor) = cursor else {
             status.set_text("请选择一个可预览的普通文件。");
             return;
         };
+        record(Event::Cursor, || {
+            [
+                cursor.position as u64,
+                cursor.target.identity.device,
+                cursor.target.identity.inode,
+            ]
+        });
         preview.reverse.set(false);
-        preview.show(&parent, cursor);
+        preview.show(&parent, cursor, RequestCause::Open);
     });
     parent.add_action(&action);
 }
@@ -1326,7 +1432,7 @@ mod tests {
                     identity: parent.identity(),
                 },
             }));
-            state.request(false, None);
+            state.request(false, None, RequestCause::Open);
         }
         assert!(cancel.check().is_err());
         assert!(!state.generation.accepts(old));
