@@ -142,6 +142,10 @@ def main():
                         "click", "1")
                 time.sleep(.15)
 
+            def center_color(identifier):
+                image = screenshot(identifier)
+                return image.getpixel((image.width // 2, image.height // 2))
+
             def color_bounds(identifier):
                 image = screenshot(identifier)
                 # Red/green test images have high saturation; the neutral chrome
@@ -685,12 +689,27 @@ def main():
                 key("Right")
                 window("shot1.png.*JWM 图片查看器")
                 key("f")
+                # Jump directly to the natural-order endpoints. Repeating
+                # End on the last image must preserve its manual zoom.
+                key("End")
+                window("shot10.png.*JWM 图片查看器")
+                wait(lambda: center_color(image_window) == (20, 20, 240), "End did not decode the last image")
+                key("1")
+                wait(lambda: color_bounds(image_window) == (100, 100), "End did not render the last image")
+                key("plus", "End")
+                wait(lambda: color_bounds(image_window) == (125, 125), "End at the endpoint reset the zoom")
+                key("Home")
+                window("shot1.png.*JWM 图片查看器")
+                wait(lambda: center_color(image_window) == (240, 20, 20), "Home did not decode the first image")
+                key("1")
+                wait(lambda: color_bounds(image_window) == (400, 200), "Home did not render the first image")
+                key("f")
                 if args.evidence_dir:
                     time.sleep(.2)
                     screenshot(image_window).save(args.evidence_dir / "image-viewer.png")
                 close_button(image_window)
                 wait(lambda: viewer.poll() is not None, "Viewer did not exit after closing")
-                print("Image rendering, actual size, rotation, zoom, WebP, numeric order and directory wrap: PASS",
+                print("Image rendering, actual size, rotation, zoom, WebP, numeric order, directory wrap and Home/End: PASS",
                       flush=True)
 
                 explicit = launch("jwm-image-viewer", first, tenth, second)
@@ -700,9 +719,21 @@ def main():
                 window("shot10.png.*JWM 图片查看器")
                 key("Right")
                 window("shot2.webp.*JWM 图片查看器")
+                key("Home")
+                window("shot1.png.*JWM 图片查看器")
+                key("End")
+                window("shot2.webp.*JWM 图片查看器")
+                def explicit_last_decoded():
+                    red, green, blue = center_color(explicit_window)
+                    return green > 200 and max(red, blue) < 60
+
+                wait(explicit_last_decoded, "End did not decode the explicit last image")
+                key("1")
+                wait(lambda: color_bounds(explicit_window) == (200, 400),
+                     "End did not render the explicit last image")
                 close_button(explicit_window)
                 wait(lambda: explicit.poll() is not None, "Explicit file list viewer did not close")
-                print("Image viewer preserves explicitly opened file order: PASS", flush=True)
+                print("Image viewer preserves explicitly opened file order and endpoints: PASS", flush=True)
 
                 log.flush()
                 contents = (work / "apps.log").read_text()

@@ -98,6 +98,10 @@ def main():
                 bounds = mask.getbbox()
                 return (bounds[2] - bounds[0], bounds[3] - bounds[1]) if bounds else None
 
+            def image_ratio(name, numerator, denominator):
+                bounds = image_bounds(name)
+                return bounds and abs(bounds[0] * denominator - bounds[1] * numerator) <= 3
+
             try:
                 launch("sway", "--unsupported-gpu", "-c", config)
                 env["SWAYSOCK"] = str(wait(lambda: next(runtime.glob("sway-ipc.*.sock"), None), "Sway socket"))
@@ -121,7 +125,9 @@ def main():
 
                 path = work / "red image.png"
                 Image.new("RGB", (400, 200), (240, 20, 20)).save(path)
-                viewer = launch(args.bin_dir / "jwm-image-viewer", "--", path)
+                last = work / "last red image.png"
+                Image.new("RGB", (120, 80), (240, 20, 20)).save(last)
+                viewer = launch(args.bin_dir / "jwm-image-viewer", "--", path, last)
                 wait(lambda: window("org.jwm.ImageViewer"), "Native viewer app_id")
                 # Wait for decoded pixels, then change the view through real keys.
                 wait(lambda: image_bounds("viewer"), "Decoded image pixels")
@@ -129,13 +135,23 @@ def main():
                 wait(lambda: image_bounds("viewer") == (400 * args.scale, 200 * args.scale), "Actual size")
                 type_keys("r")
                 wait(lambda: image_bounds("rotated") == (200 * args.scale, 400 * args.scale), "Rotation")
+                type_keys("-k", "End")
+                wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(last.name), "End selected last image")
+                wait(lambda: image_ratio("last-decoded", 3, 2), "End decoded new image")
+                type_keys("1")
+                wait(lambda: image_bounds("last") == (120 * args.scale, 80 * args.scale), "End image pixels")
+                type_keys("-k", "Home")
+                wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(path.name), "Home selected first image")
+                wait(lambda: image_ratio("first-decoded", 2, 1), "Home decoded new image")
+                type_keys("1")
+                wait(lambda: image_bounds("first") == (400 * args.scale, 200 * args.scale), "Home image pixels")
                 type_keys("-k", "F11")
                 wait(lambda: window("org.jwm.ImageViewer")["fullscreen_mode"] == 1, "Native fullscreen")
                 type_keys("-k", "Escape")
                 wait(lambda: window("org.jwm.ImageViewer")["fullscreen_mode"] == 0, "Leave fullscreen")
                 type_keys("-M", "ctrl", "-k", "w", "-m", "ctrl")
                 wait(lambda: viewer.poll() is not None, "Native viewer close")
-                print(f"Wayland {args.scale}x image pixels, rotation, actual size and fullscreen: PASS", flush=True)
+                print(f"Wayland {args.scale}x image pixels, rotation, actual size, Home/End and fullscreen: PASS", flush=True)
             finally:
                 for process in reversed(processes):
                     if process.poll() is None:
