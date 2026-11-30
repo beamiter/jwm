@@ -229,7 +229,9 @@ compositor's activation policy.
 
 Embedded subtitle tracks and matching local sidecar files (for example
 `movie.mkv` plus `movie.en.srt` or `movie.ass`) appear in the Subtitles panel.
-Select a track or Off; mpv handles subtitle timing and rendering. Sidecar
+The panel opens with the active primary subtitle track focused. If there is
+no active track, it opens on Off. Use Home then Enter to turn subtitles off
+without changing the play position or pause state. Sidecar
 matching uses mpv's `sub-auto=fuzzy` in the media directory. No subtitle download
 service is contacted.
 

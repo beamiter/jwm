@@ -108,6 +108,13 @@ local function audio_tracks()
     end
     return tracks
 end
+local function subtitle_tracks()
+    local tracks = {}
+    for _, track in ipairs(mp.get_property_native('track-list', {})) do
+        if track.type == 'sub' then tracks[#tracks+1] = track end
+    end
+    return tracks
+end
 local function active_queue_row(entries)
     -- mpv's current entry can point at the next selection while a
     -- different occurrence (even of the same path) is still playing.
@@ -126,6 +133,17 @@ local function toggle(name)
         local row = active_queue_row(entries) or 1
         selected, offset = row, math.max(0, row - PAGE_ROWS)
         queue_selection_id = entries[row] and entries[row].id
+    elseif panel == 'Subtitles' then
+        -- sid is the primary subtitle; track.selected can also be true
+        -- for a secondary track. The first UI row is the explicit Off.
+        local sid = number('sid', -1)
+        for i, track in ipairs(subtitle_tracks()) do
+            if track.id == sid then
+                local row = i + 1
+                selected, offset = row, math.max(0, row - PAGE_ROWS)
+                break
+            end
+        end
     elseif panel == 'Audio tracks' then
         for row, track in ipairs(audio_tracks()) do
             if track.selected then
@@ -273,12 +291,10 @@ local function items()
     elseif panel == 'Subtitles' then
         local list = {{label='Off', current=mp.get_property('sid') == 'no',
             action=function() mp.set_property('sid', 'no') end}}
-        for _, track in ipairs(mp.get_property_native('track-list', {})) do
-            if track.type == 'sub' then
-                local id = track.id
-                list[#list+1] = {label=track.title or track.lang or ('Subtitle '..id),
-                    current=track.selected, action=function() mp.set_property_number('sid', id) end}
-            end
+        for _, track in ipairs(subtitle_tracks()) do
+            local id = track.id
+            list[#list+1] = {label=track.title or track.lang or ('Subtitle '..id),
+                current=track.selected, action=function() mp.set_property_number('sid', id) end}
         end
         return list
     elseif panel == 'Audio tracks' then
