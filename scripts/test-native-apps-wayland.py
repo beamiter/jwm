@@ -87,11 +87,14 @@ def main():
 
             def capture(name):
                 path = evidence / f"wayland-{args.scale}x-{name}.png"
-                run("grim", path)
+                run("grim", "-o", "HEADLESS-1", path)
                 return path
 
-            def image_bounds(name):
-                image = Image.open(capture(name)).convert("RGB")
+            def image_bounds(name, output_size=None):
+                with Image.open(capture(name)) as frame:
+                    if output_size is not None and frame.size != output_size:
+                        return None
+                    image = frame.convert("RGB")
                 red, green, _ = image.split()
                 mask = ImageChops.multiply(red.point(lambda p: 255 if p > 180 else 0),
                                           green.point(lambda p: 255 if p < 80 else 0))
@@ -136,19 +139,41 @@ def main():
                 # Wait for decoded pixels, then change the view through real keys.
                 wait(lambda: image_bounds("viewer"), "Decoded image pixels")
                 type_keys("1")
-                wait(lambda: image_bounds("viewer") == (400 * args.scale, 200 * args.scale), "Actual size")
+                wait(lambda: image_bounds("viewer") == (400, 200), "Actual size (one backing pixel per image pixel)")
                 type_keys("r")
-                wait(lambda: image_bounds("rotated") == (200 * args.scale, 400 * args.scale), "Rotation")
+                wait(lambda: image_bounds("rotated") == (200, 400), "Rotation")
                 type_keys("-k", "End")
                 wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(last.name), "End selected last image")
                 wait(lambda: image_ratio("last-decoded", 3, 2), "End decoded new image")
                 type_keys("1")
-                wait(lambda: image_bounds("last") == (120 * args.scale, 80 * args.scale), "End image pixels")
+                wait(lambda: image_bounds("last") == (120, 80), "End image pixels")
                 type_keys("-k", "Home")
                 wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(path.name), "Home selected first image")
                 wait(lambda: image_ratio("first-decoded", 2, 1), "Home decoded new image")
                 type_keys("1")
-                wait(lambda: image_bounds("first") == (400 * args.scale, 200 * args.scale), "Home image pixels")
+                wait(lambda: image_bounds("first") == (400, 200), "Home image pixels")
+                if args.scale == 1:
+                    # Keep the same window and zoom selection through both
+                    # scale changes. Grim captures at the current output's
+                    # native resolution. A compositor-stretched old frame
+                    # alone would not keep the same physical image bounds.
+                    initial_id = window("org.jwm.ImageViewer")["id"]
+                    for density in (2, 1):
+                        size = (1280 * density, 900 * density)
+                        run("swaymsg", "output", "HEADLESS-1", "mode", f"{size[0]}x{size[1]}",
+                            "scale", density)
+                        wait(lambda: image_bounds(f"live-{density}x", size) == (400, 200)
+                             and (window("org.jwm.ImageViewer") or {}).get("id") == initial_id,
+                             f"Actual-size pixels after live scale change to {density}x")
+                        # Rotate without resetting zoom: prove the same
+                        # surface processes input and renders a fresh frame.
+                        type_keys("r")
+                        wait(lambda: image_bounds(f"live-{density}x-rotated", size) == (200, 400),
+                             f"Fresh rotated frame at {density}x")
+                        type_keys("r")
+                        wait(lambda: image_bounds(f"live-{density}x-settled", size) == (400, 200),
+                             f"Restored landscape pixels at {density}x")
+                    print("Wayland live 1x -> 2x -> 1x: same window, exact image pixels: PASS", flush=True)
                 type_keys("-k", "F11")
                 wait(lambda: window("org.jwm.ImageViewer")["fullscreen_mode"] == 1, "Native fullscreen")
                 type_keys("-k", "Escape")

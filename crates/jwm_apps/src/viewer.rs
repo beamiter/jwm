@@ -92,7 +92,9 @@ pub(crate) struct Viewer {
     pub index: usize,
     pub image: Option<ImageSurface>,
     pub fit: bool,
+    /// Manual zoom in backing pixels per source pixel.
     pub zoom: f64,
+    device_scale: f64,
     pub rotation: u8,
     pub pan: (f64, f64),
     pub status: String,
@@ -111,6 +113,7 @@ impl Viewer {
             image: None,
             fit: true,
             zoom: 1.,
+            device_scale: 1.,
             rotation: 0,
             pan: (0., 0.),
             status: String::new(),
@@ -308,13 +311,38 @@ impl Viewer {
         (width / w).min(height / h)
     }
 
+    pub fn set_device_scale(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0. {
+            self.device_scale = scale;
+        }
+    }
+
     pub fn scale(&self, width: f64, height: f64) -> f64 {
         if self.fit {
             self.fit_scale(width, height)
         } else {
-            self.zoom
+            self.zoom / self.device_scale
         }
     }
+
+    pub fn actual_pixels(&self) -> bool {
+        !self.fit && self.zoom == 1.
+    }
+
+    pub fn paint_center(&self, center: (f64, f64)) -> (f64, f64) {
+        if !self.actual_pixels() {
+            return center;
+        }
+        let (width, height) = self.dimensions();
+        // Align the rotated source's top-left edge to the backing pixel grid.
+        // Snap only the paint position; do not quantize interactive pan state.
+        let snap = |center: f64, extent: f64| {
+            let half = extent / 2.;
+            ((center * self.device_scale - half).round() + half) / self.device_scale
+        };
+        (snap(center.0, width), snap(center.1, height))
+    }
+
     pub fn clamp_pan(&mut self, width: f64, height: f64) {
         let (w, h) = self.dimensions();
         let scale = self.scale(width, height);
@@ -359,11 +387,11 @@ impl Viewer {
         if self.image.is_none() || !factor.is_finite() || factor <= 0. {
             return;
         }
-        let fit = self.fit_scale(width, height);
+        let fit = self.fit_scale(width, height) * self.device_scale;
         if !fit.is_finite() || fit <= 0. {
             return;
         }
-        let current = self.scale(width, height);
+        let current = if self.fit { fit } else { self.zoom };
         // Fit can display very large or tiny images beyond the normal zoom
         // limits. Include fit and the current scale in the range so stepping
         // after Fit (or after resizing) never zooms in the opposite direction.
@@ -471,6 +499,38 @@ mod tests {
         viewer.zoom_at(0.125, 400., 300., (100., -50.));
         assert_eq!(viewer.zoom, 0.25);
         assert_eq!(viewer.pan, (0., 0.));
+    }
+
+    #[test]
+    fn manual_zoom_tracks_backing_pixels_and_actual_size_snaps_rotated_edges() {
+        let mut viewer = Viewer::new(Vec::new());
+        viewer.image = Some(ImageSurface::create(Format::ARgb32, 801, 602).unwrap());
+        viewer.fit = false;
+        for density in [1., 1.25, 1.5, 2.] {
+            viewer.set_device_scale(density);
+            assert_eq!(viewer.scale(400., 300.) * density, 1.);
+            for rotation in [0, 1, 2, 3] {
+                viewer.rotation = rotation;
+                let center = viewer.paint_center((100.2, 71.3));
+                let (w, h) = viewer.dimensions();
+                for edge in [center.0 * density - w / 2., center.1 * density - h / 2.] {
+                    assert!((edge - edge.round()).abs() < 1e-10);
+                }
+            }
+        }
+        viewer.zoom_at(1.25, 400., 300., (20., -10.));
+        assert_eq!(viewer.zoom, 1.25);
+        viewer.set_device_scale(1.);
+        assert_eq!(viewer.scale(400., 300.), 1.25);
+        assert!(!viewer.actual_pixels());
+        assert_eq!(viewer.paint_center((100.2, 71.3)), (100.2, 71.3));
+
+        viewer.rotation = 0;
+        viewer.fit = true;
+        viewer.set_device_scale(2.);
+        let fit = viewer.scale(400., 300.);
+        viewer.zoom_by(1.25, 400., 300.);
+        assert_eq!(viewer.scale(400., 300.), fit * 1.25);
     }
 
     #[test]
