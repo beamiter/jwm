@@ -496,7 +496,11 @@ mod tests {
                 let elapsed = started.elapsed();
                 assert!(!worker.limited_monitoring());
                 let page = context
-                    .block_on(worker.query("机房交接".into(), None, SearchOrder::Path).unwrap())
+                    .block_on(
+                        worker
+                            .query("机房交接".into(), None, SearchOrder::Path)
+                            .unwrap(),
+                    )
                     .unwrap()
                     .unwrap();
                 assert_eq!(page.paths, expected);
