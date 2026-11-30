@@ -3347,6 +3347,17 @@ mod wayland_acceptance {
         assert_eq!(source_id(&moving), moving_id);
         assert!(!system_transfer::has_files(&display.clipboard()));
         fs::remove_file(&blocked).unwrap();
+        // The previous copy and external removal can each refresh the
+        // target. This action requires a committed directory, not a model
+        // that still contains the removed blocker or a scan in progress.
+        until(
+            || {
+                cross_model.n_items() == 1
+                    && cross_model.native_name_at(0).as_deref()
+                        == Some(OsStr::new("cut-cross (copy).txt"))
+            },
+            "other volume committed the clean target after removing its blocker",
+        );
         cut();
         act(&cross, "win.paste-file");
         until(
