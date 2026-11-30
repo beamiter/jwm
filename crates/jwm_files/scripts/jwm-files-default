@@ -344,9 +344,124 @@ def session_settings(settings):
             "scope_file": str(Path(settings["config_home"]) / "jwm-mimeapps.list")}
 
 
+def policy_path(settings):
+    return Path(settings["state_home"]) / "jwm-files/session-policy-v1.json"
+
+
+def load_policy(settings):
+    path = policy_path(settings)
+    snapshot = read_snapshot(path)
+    if snapshot["data"] is None:
+        return None
+    if snapshot["mode"] & 0o077:
+        raise SettingsError(f"Session policy must be private: {path}")
+    try:
+        policy = json.loads(unpacked(snapshot))
+        if (policy["version"] != VERSION or policy["disabled"] is not True
+                or policy["pending_action"] not in (None, "disable", "uninstall")
+                or policy["target"] not in ("all", "session")
+                or type(policy["drop_session_override"]) is not bool
+                or not isinstance(policy["reason"], str)
+                or not re.fullmatch(r"[0-9a-f]{32}", policy["generation"])):
+            raise ValueError("invalid policy or release intent")
+        if policy["pending_action"] == "uninstall" and policy["target"] != "all":
+            raise ValueError("invalid uninstall target")
+        if policy["profile"] != {key: settings[key] for key in ("config_home", "data_home")}:
+            raise ValueError("policy belongs to different XDG config/data roots")
+        return policy
+    except (ValueError, TypeError, KeyError) as error:
+        raise SettingsError(f"Damaged session policy; retained for recovery: {path}: {error}") from error
+
+
+def save_policy(settings, reason, pending_action=None, target="all", drop_session_override=False):
+    # This preference outlives the transaction journals. Persist the compound
+    # release intent before touching either journal, including the no-journal case.
+    old = load_policy(settings)
+    generation = (old["generation"] if old and (old["pending_action"] or not pending_action)
+                  else uuid.uuid4().hex)
+    policy = {"version": VERSION, "disabled": True, "reason": reason,
+              "profile": {key: settings[key] for key in ("config_home", "data_home")},
+              "generation": generation,
+              "pending_action": pending_action, "target": target,
+              "drop_session_override": drop_session_override}
+    path = policy_path(settings)
+    data = json.dumps(policy, sort_keys=True, indent=2).encode() + b"\n"
+    replace_snapshot(path, read_snapshot(path), packed(data))
+    return policy
+
+
+def clear_policy(settings):
+    path = policy_path(settings)
+    replace_snapshot(path, read_snapshot(path), packed(None))
+
+
+def observe_session_choices(settings, names=None):
+    """Observe user choices even when our higher-priority override masks GIO.
+
+    Store only directory keys, not whole unrelated files. Desktop-list changes
+    can introduce another applicable path on a later login; that is checked too.
+    System defaults are not user choices and are intentionally outside this set.
+    """
+    if names is None:
+        names = {name + "-mimeapps.list" for name in
+                 os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":") if name}
+    names = {"mimeapps.list", "jwm-mimeapps.list", *names}
+    observations = []
+    scope = Path(session_settings(settings)["scope_file"])
+    for directory in (Path(settings["config_home"]), Path(settings["data_home"]) / "applications"):
+        for name in sorted(names):
+            path = directory / name
+            if path == scope:
+                continue
+            document = MimeFile(unpacked(read_snapshot(path)))
+            observations.append({"path": str(path), "default": document.tokens(DEFAULT),
+                                 "removed": APP_ID in (document.tokens(REMOVED) or [])})
+    return observations
+
+
+def has_user_choice(observation):
+    return observation["default"] is not None or observation["removed"]
+
+
+def later_session_choice(settings, state, manual=None):
+    previous = {item["path"]: item for item in state.get("observed_choices", [])}
+    if manual and manual["phase"] == "enabled" and manual["scope_file"] == state["scope_file"]:
+        # An explicit enable is a newer, deliberate selection. Its generic
+        # baseline distinguishes a choice it intentionally overrode from a
+        # choice made later through gio/xdg-mime.
+        for record in manual["baseline"]:
+            if is_service_record(record):
+                continue
+            document = MimeFile(unpacked(record["after"]))
+            previous[record["path"]] = {"path": record["path"], "default": document.tokens(DEFAULT),
+                                        "removed": APP_ID in (document.tokens(REMOVED) or [])}
+    desktops = [name for name in os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":") if name]
+    # Recovery is also allowed from another desktop. Inspect the session's
+    # recorded paths there, not that other desktop's unrelated preference.
+    names = ({Path(item["path"]).name for item in state.get("observed_choices", [])}
+             if not desktops or desktops[0] != "jwm" else None)
+    current = observe_session_choices(settings, names)
+    for item in current:
+        old = previous.get(item["path"])
+        # Missing observations are legacy v1 evidence, not permission to replace
+        # an explicit choice. A user setting JWM itself does not opt out.
+        choice = item["default"]
+        different_handler = choice is not None and (not choice or choice[0] != APP_ID)
+        if ((different_handler and (old is None or old["default"] != choice))
+                or (item["removed"] and (old is None or not old["removed"]))):
+            return True
+    return False
+
+
 def transaction_token(state):
     encoded = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def reviewed_token(state, session, policy):
+    if not (state or session or (policy and policy["pending_action"])):
+        return None
+    return transaction_token({"explicit": state, "session": session, "policy": policy})
 
 
 @contextlib.contextmanager
@@ -404,6 +519,21 @@ def validate_transaction(state, settings):
     phase = state["phase"]
     if not isinstance(baseline, list) or not isinstance(pending, list):
         raise ValueError("invalid transaction records")
+    if "observed_choices" in state:
+        if not settings.get("session_only") or not isinstance(state["observed_choices"], list):
+            raise ValueError("invalid session choice observations")
+        seen = set()
+        for item in state["observed_choices"]:
+            path = Path(item["path"])
+            if (path.parent not in (Path(settings["config_home"]), Path(settings["data_home"]) / "applications")
+                    or path == scope or str(path) in seen
+                    or not re.fullmatch(r"(?:[a-z0-9_-]+-)?mimeapps\.list", path.name)
+                    or type(item["removed"]) is not bool
+                    or (item["default"] is not None and (
+                        not isinstance(item["default"], list)
+                        or any(not isinstance(value, str) for value in item["default"])) )):
+                raise ValueError("invalid session choice observation")
+            seen.add(str(path))
     if not baseline and phase != "uninstall":
         raise ValueError("missing original preference backup")
     if baseline:
@@ -644,7 +774,7 @@ def refresh_uninstall(settings, state):
         save_state(settings, state)
 
 
-def begin_release(settings, state, action):
+def begin_release(settings, state, action, drop_session_override=False, preserve_session_choice=False):
     baseline = {record["path"]: record for record in state["baseline"]} if state else {}
     paths = {Path(path) for path in baseline}
     if action == "uninstall":
@@ -665,6 +795,22 @@ def begin_release(settings, state, action):
             continue
         desired = (merged(record["after"], record["before"], current, record["keys"])
                    if record else current)
+        if preserve_session_choice and record and settings.get("session_only"):
+            if (MimeFile(unpacked(current)).tokens(DEFAULT)
+                    != MimeFile(unpacked(record["after"])).tokens(DEFAULT)):
+                # Startup observing a new choice is not an explicit request to
+                # edit its fallback list. Relinquish ownership without changing
+                # even formatting or a user-retained JWM fallback.
+                desired = current
+        if drop_session_override and record and settings.get("session_only"):
+            document = MimeFile(unpacked(current))
+            installed = MimeFile(unpacked(record["after"]))
+            if document.tokens(DEFAULT) == installed.tokens(DEFAULT):
+                # A later generic choice is masked by this still-owned desktop
+                # key. Relinquish it instead of resurrecting a legacy fallback
+                # which would mask the user's newer choice in exactly the same way.
+                document.set_raw(DEFAULT, None)
+                desired = packed(document.data(), current["mode"]) if current["data"] is not None else current
         keys = record["keys"] if record else list(GROUPS)
         if action == "uninstall":
             desired = remove_own_references(desired)
@@ -701,6 +847,21 @@ def finish_release(settings, state):
         # A file still absent before the original transition may need creation.
         if same(current, record["before"]):
             desired = record["after"]
+        if settings.get("session_only") and state["baseline"] and later_session_choice(settings, state):
+            # A choice can arrive after the release plan was journaled, or after
+            # its old fallback was restored but before the journal was removed.
+            # Recheck the lower-priority keys on recovery as well as on startup.
+            document = MimeFile(unpacked(current))
+            installed = MimeFile(unpacked(state["baseline"][0]["after"]))
+            before = MimeFile(unpacked(record["before"]))
+            after = MimeFile(unpacked(record["after"]))
+            selected = document.tokens(DEFAULT)
+            restored_by_us = (before.tokens(DEFAULT) != after.tokens(DEFAULT)
+                              and selected == after.tokens(DEFAULT))
+            if desired["data"] is not None and (selected == installed.tokens(DEFAULT) or restored_by_us):
+                document.set_raw(DEFAULT, None)
+                desired = (packed(document.data(), current["mode"])
+                           if current["data"] is not None else current)
         if action == "uninstall":
             desired = remove_own_references(desired)
         if not same(current, record["before"]) or not same(desired, record["after"]):
@@ -734,6 +895,15 @@ def enable(settings, state, expected_default=None):
         return "Already managed; the original backup and later preferences were kept"
     ensure_launcher(settings)
     records = make_enable_plan(settings)
+    observations = None
+    if settings.get("session_only"):
+        observations = observe_session_choices(settings)
+        scope_before = MimeFile(unpacked(records[0]["before"]))
+        if (scope_before.tokens(DEFAULT) is not None
+                or APP_ID in (scope_before.tokens(REMOVED) or [])
+                or any(has_user_choice(item) for item in observations)):
+            save_policy(settings, "existing-user-choice")
+            return "Skipped: an existing user folder choice was preserved"
     if expected_default is not None:
         effective, error = query_default()
         if error:
@@ -743,11 +913,16 @@ def enable(settings, state, expected_default=None):
     state = {"version": VERSION, "phase": "enable", "generation": uuid.uuid4().hex,
              "profile": {key: settings[key] for key in ("config_home", "data_home")},
              "scope_file": settings["scope_file"], "baseline": records, "pending": records}
+    if observations is not None:
+        state["observed_choices"] = observations
     save_state(settings, state)
     checkpoint("journal:enable")
     for index, record in enumerate(records):
         replace_snapshot(Path(record["path"]), record["before"], record["after"])
         checkpoint(f"file:enable:{index}")
+    if observations is not None and later_session_choice(settings, state):
+        suspend_session(settings, "external-user-choice", drop_override=True)
+        return "Skipped: a concurrent user folder choice was preserved"
     if not settings.get("session_only"):
         reload_bus_services()
     effective, error = query_default()
@@ -763,45 +938,119 @@ def enable(settings, state, expected_default=None):
 
 
 
-def recover_session(settings, release=False):
-    settings = session_settings(settings)
+def release_one(settings, action="disable", drop_override=False, preserve_choice=False):
     state = load_state(settings)
-    if not state:
-        return
-    if state["phase"] == "enable" or (release and state["phase"] == "enabled"):
-        begin_release(settings, state, "disable")
-    elif state["phase"] in ("disable", "uninstall"):
+    if state and state["phase"] in ("disable", "uninstall"):
+        previous_action = state["phase"]
         finish_release(settings, state)
+        if action == "uninstall" and previous_action != "uninstall":
+            begin_release(settings, None, "uninstall")
+    elif state or action == "uninstall":
+        begin_release(settings, state, action, drop_override, preserve_choice)
+
+
+def finish_group_release(settings, policy):
+    """Resume even after a crash in the gap between two journal deletions."""
+    action = policy["pending_action"]
+    if not action:
+        return
+    automatic = session_settings(settings)
+    if action == "uninstall":
+        # Restore the session baseline before the final account-wide scrub, so
+        # neither an old baseline nor an interrupted recovery can re-add our ID.
+        release_one(automatic)
+        checkpoint("release:session")
+        release_one(settings, "uninstall")
+        checkpoint("release:explicit")
+    else:
+        if policy["target"] == "all":
+            release_one(settings)
+            checkpoint("release:explicit")
+        release_one(automatic, drop_override=policy["drop_session_override"],
+                    preserve_choice=policy["target"] == "session")
+        checkpoint("release:session")
+    save_policy(settings, policy["reason"])
+    checkpoint("policy:released")
+
+
+def begin_group_release(settings, action, reason="disabled-by-user", target="all", drop_override=False):
+    policy = save_policy(settings, reason, action, target, drop_override)
+    checkpoint("policy:" + action)
+    finish_group_release(settings, policy)
+
+
+def suspend_session(settings, reason, drop_override=False):
+    # Use the ordinary profile for the common lock/coordinator, even if called
+    # from the automatic transaction's enable validation.
+    ordinary = {key: value for key, value in settings.items() if key != "session_only"}
+    begin_group_release(ordinary, "disable", reason, "session", drop_override)
+
+
+def recover_all(settings, state, session, policy):
+    if policy and policy["pending_action"]:
+        finish_group_release(settings, policy)
+        return "Interrupted release completed; automatic association remains disabled"
+    if state and state["phase"] in ("disable", "uninstall"):
+        # Upgrade a legacy release with no compound intent before resuming it.
+        begin_group_release(settings, state["phase"], "recovered-release")
+        return "Interrupted release completed; automatic association remains disabled"
+    changed = False
+    if state and state["phase"] == "enable":
+        begin_release(settings, state, "disable")
+        changed = True
+    if session and session["phase"] != "enabled":
+        suspend_session(settings, "interrupted-session-activation")
+        changed = True
+    return ("Interrupted activation rolled back" if changed
+            else "No interrupted transaction; preferences left unchanged")
 
 
 def enable_jwm_session(settings):
+    manual = load_state(settings)
     scope = session_settings(settings)
+    state = load_state(scope)
+    policy = load_policy(settings)
+    if policy and policy["pending_action"]:
+        finish_group_release(settings, policy)
+        return "Skipped: interrupted release completed; automatic association is disabled"
+    if policy:
+        return "Skipped: automatic association is persistently disabled; use enable to opt in"
+    if manual and manual["phase"] != "enabled":
+        return "Skipped: an explicit JWM default-handler transaction is managed"
+    if state and state["phase"] != "enabled":
+        suspend_session(settings, "interrupted-session-activation")
+        return "Skipped: interrupted automatic activation rolled back; use enable to opt in"
     try:
         ensure_launcher(settings)
     except LauncherUnavailable as error:
         return f"Skipped: {error}"
-    manual = load_state(settings)
-    settings = scope
-    if manual and manual["scope_file"] == settings["scope_file"]:
-        return "Skipped: an explicit JWM default-handler transaction is managed"
-    state = load_state(settings)
-    if state and state["phase"] != "enabled":
-        recover_session(settings)
-        state = load_state(settings)
     if state:
-        current = read_snapshot(Path(settings["scope_file"]))
-        installed = state["baseline"][0]["after"]
-        if MimeFile(unpacked(current)).tokens(DEFAULT) == MimeFile(unpacked(installed)).tokens(DEFAULT):
-            effective, error = query_default()
-            if effective == APP_ID and error is None:
-                return "JWM Files is already the JWM session default"
-        # Keep a later user's choice as the next cycle's restoration baseline.
-        begin_release(settings, state, "disable")
-    return enable(settings, None)
+        current = read_snapshot(Path(scope["scope_file"]))
+        selected = MimeFile(unpacked(current)).tokens(DEFAULT) or []
+        if not selected or selected[0] != APP_ID:
+            suspend_session(settings, "external-user-choice")
+            return "Skipped: the user's changed folder preference was preserved"
+        if later_session_choice(settings, state, manual):
+            suspend_session(settings, "external-user-choice", drop_override=True)
+            return "Skipped: the user's newer folder choice was revealed"
+        if manual and manual["scope_file"] == scope["scope_file"]:
+            return "Skipped: an explicit JWM default-handler transaction is managed"
+        effective, error = query_default()
+        if error:
+            return f"Skipped: could not verify folder preferences: {error}"
+        if effective != APP_ID:
+            suspend_session(settings, "external-user-choice")
+            return "Skipped: the user's effective folder handler was preserved"
+        # No new baseline, even if only comments, formatting or fallbacks changed.
+        # Legacy journals stay byte-for-byte intact; a missing observation is
+        # interpreted conservatively by later_session_choice on every invocation.
+        return "JWM Files is already the JWM session default"
+    if manual and manual["scope_file"] == scope["scope_file"]:
+        return "Skipped: an explicit JWM default-handler transaction is managed"
+    return enable(scope, None)
 
 
-def status(settings, state, message=None):
-    effective, error = query_default()
+def state_phase(settings, state, effective, error):
     phase = "disabled"
     if state:
         phase = "interrupted" if state["phase"] != "enabled" else "enabled"
@@ -814,50 +1063,76 @@ def status(settings, state, message=None):
                 current = MimeFile(unpacked(read_snapshot(Path(record["path"]))))
                 installed = MimeFile(unpacked(record["after"]))
                 intact &= all(current.tokens(key) == installed.tokens(key) for key in record["keys"])
-            if not intact or (not error and effective != APP_ID):
+            same_scope = state["scope_file"] == settings["scope_file"]
+            if not intact or (same_scope and not error and effective != APP_ID):
                 phase = "user-modified"
-            elif error:
+            elif same_scope and error:
                 phase = "unverified"
+    return phase
+
+
+def status(settings, state, message=None):
+    session = load_state(session_settings(settings))
+    policy = load_policy(settings)
+    effective, error = query_default()
+    explicit_phase = state_phase(settings, state, effective, error)
+    automatic_phase = state_phase(settings, session, effective, error)
+    if (session and session["phase"] == "enabled"
+            and settings["scope_file"] == session["scope_file"]
+            and later_session_choice(settings, session, state)):
+        automatic_phase = "user-modified"
+    pending = (policy["pending_action"] if policy else None)
+    if not pending:
+        pending = next((item["phase"] for item in (state, session)
+                        if item and item["phase"] != "enabled"), None)
+    phase = "interrupted" if pending else "disabled"
+    if not pending:
+        for candidate in ("user-modified", "unverified", "enabled"):
+            if candidate in (explicit_phase, automatic_phase):
+                phase = candidate
+                break
+    primary = state or session
     result = {"state": phase, "effective_default": effective,
-              "scope_file": state["scope_file"] if state else settings["scope_file"],
-              "journal": str(journal_path(settings))}
-    if state:
-        result["transaction"] = transaction_token(state)
-    if state and state["phase"] != "enabled":
-        result["pending_action"] = state["phase"]
+              "scope_file": primary["scope_file"] if primary else settings["scope_file"],
+              "journal": str(journal_path(settings)),
+              "session_journal": str(journal_path(session_settings(settings))),
+              "session_state": automatic_phase, "explicit_state": explicit_phase,
+              "session_policy": "disabled" if policy else "automatic",
+              "managed_by": "both" if state and session else "explicit" if state else "session" if session else None}
+    token = reviewed_token(state, session, policy)
+    if token:
+        result["transaction"] = token
+    if pending:
+        result["pending_action"] = pending
+    if policy:
+        result["session_policy_reason"] = policy["reason"]
     if error:
         result["query_error"] = error
-    if state is None and effective == APP_ID:
-        automatic = session_settings(settings)
-        if settings["scope_file"] == automatic["scope_file"]:
-            session = load_state(automatic)
-            if session and session["phase"] == "enabled":
-                result["session_default"] = True
+    if (session and session["phase"] == "enabled" and not error and effective == APP_ID
+            and settings["scope_file"] == session["scope_file"]):
+        result["session_default"] = True
     if message:
         result["message"] = message
     return result
 
 
-def run_manual(args, settings, state):
-    message = None
+def run_manual(args, settings, state, session, policy):
     if args.action == "recover":
-        if state and state["phase"] == "enable":
-            begin_release(settings, state, "disable")
-            message = "Interrupted activation rolled back"
-        elif state and state["phase"] in ("disable", "uninstall"):
-            finish_release(settings, state)
-            message = "Interrupted release completed"
-        else:
-            message = "No interrupted transaction; preferences left unchanged"
-    elif state and state["phase"] != "enabled":
+        message = recover_all(settings, state, session, policy)
+    elif ((state and state["phase"] != "enabled") or (policy and policy["pending_action"])):
         raise SettingsError("An interrupted transaction is pending; run recover first")
     elif args.action == "enable":
+        if session and session["phase"] != "enabled":
+            raise SettingsError("An interrupted session transaction is pending; run recover first")
         message = enable(settings, state, args.expect_default)
-    elif args.action == "uninstall" or state:
-        begin_release(settings, state, args.action)
-        message = "Directory defaults released; later user choices preserved"
+        if not state:
+            # A failed or interrupted explicit enable must not silently re-arm
+            # startup. Clear the opt-out only after its journal has committed.
+            clear_policy(settings)
+            checkpoint("policy:enabled")
     else:
-        message = "No managed defaults; preferences left unchanged"
+        begin_group_release(settings, args.action)
+        message = "Directory defaults released; automatic association persistently disabled; later choices preserved"
     return status(settings, load_state(settings), message)
 
 
@@ -888,15 +1163,12 @@ def main(argv=None):
                     result = status(settings, load_state(settings), message)
                 else:
                     state = load_state(settings)
+                    session = load_state(session_settings(settings))
+                    policy = load_policy(settings)
                     if args.expect_transaction is not None and (
-                            not state or transaction_token(state) != args.expect_transaction):
+                            reviewed_token(state, session, policy) != args.expect_transaction):
                         raise SettingsError("The saved transaction changed; refresh status and confirm again")
-                    if args.expect_transaction is None:
-                        if args.action in ("disable", "uninstall"):
-                            recover_session(settings, release=True)
-                        elif args.action == "recover":
-                            recover_session(settings)
-                    result = run_manual(args, settings, state)
+                    result = run_manual(args, settings, state, session, policy)
 
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))

@@ -157,22 +157,47 @@ procedure below before removing a per-user launcher, executable or helper.
 After the X11 or Wayland JWM backend starts, the WM runs
 `jwm-files-default enable-jwm-session` with the session's environment.
 The action checks that JWM is the first entry in `XDG_CURRENT_DESKTOP`
-and that the Files launcher, executable and GIO are available. It puts
-Files first for `inode/directory` in `$XDG_CONFIG_HOME/jwm-mimeapps.list`
-and keeps the existing candidates as fallbacks. It verifies the effective
-handler with GIO. Shared MIME preferences and the account's D-Bus activation
-settings are outside this startup action.
+and that the Files launcher, executable and GIO are available. It respects
+the saved automatic-association policy and existing user directory defaults
+or exclusions. When an initial automatic choice is eligible, it puts Files
+first for `inode/directory` in `$XDG_CONFIG_HOME/jwm-mimeapps.list`, keeps the
+existing candidates as fallbacks, and verifies the effective handler with GIO.
+Shared MIME preferences and the account's D-Bus activation settings are
+outside this startup action.
 
-The helper records the change separately from the explicit setting below.
-`jwm-files-default disable` releases the managed setting until a later JWM
-startup runs the policy again. `jwm-files-default recover` handles interrupted
-changes. A manual transaction for the same JWM scope takes precedence.
-The GUI's explicit FileManager1 option manages its own transaction.
+The helper keeps separate automatic and explicit transaction journals, with
+one shared lock and a persistent session policy. `jwm-files-default disable`
+releases both managed settings and **keeps automatic association disabled**
+across WM restarts, new logins and upgrades. It also records this choice when
+no transaction exists yet. `uninstall` keeps the same disabled policy, so a
+later installation does not silently opt the account back in. Retain the
+policy at `$XDG_STATE_HOME/jwm-files/session-policy-v1.json` along with any
+recovery journals.
 
-Private sessions using the XCB, X11RB and nested Wayland backends verified
-that startup redirected `gio open` to the exact Files window. The same
-profiles kept their GNOME handler and restored the previous JWM preferences
-byte for byte after release.
+Choosing another manager after automatic activation, or removing the managed
+directory override, suspends automatic association. A later startup preserves
+that choice. A later default written to the generic `mimeapps.list` is detected
+even while the JWM-specific override masks it; the helper releases its owned
+directory override to expose the user's new choice. Changing unrelated MIME
+entries, comments or formatting does not
+replace the original backup. A temporary GIO query failure does not authorize
+the helper to reassert JWM. An explicit transaction for the same JWM scope
+takes precedence; a transaction for another desktop can coexist.
+
+This automatic relinquishment applies to a directory key owned by the automatic
+transaction. With an explicit-only transaction, the user's explicit desktop
+override retains its scope and can still take precedence over a later generic
+MIME choice. Use the dialog's release action or `disable` before relying on that
+lower-priority choice. A startup probe does not implicitly revoke an explicit-only
+transaction or its FileManager1 service.
+
+To intentionally choose Files again, inspect `status`, finish any `recover`,
+then use the explicit `enable` action. An existing modified transaction must
+be released with `disable` before starting a new enable cycle. Only a successful
+explicit enable clears the saved disabled policy; startup never clears it.
+Explicit enable also configures the account's FileManager1 activation described
+below. `recover` rolls back interrupted activation or completes release of both
+journals; it does not start a new activation.
 
 ### Opt-in default file manager
 
@@ -185,15 +210,18 @@ desktop entry above. The explicit enable action records the managed changes.
 
 In the GTK browser, choose **操作 → 默认文件管理器…**. Opening the dialog
 queries the current GIO handler and shows the scoped preference file.
-Select **设为默认文件管理器** to opt in, **撤销本次设置** to release the
-managed change, or the displayed recovery action after an interruption.
+Select **设为默认文件管理器** to opt in, **撤销并关闭自动关联** to release
+the managed changes and keep automatic association off, or the displayed
+recovery action after an interruption. An automatic-only setting offers the
+same guarded release action. A saved disabled policy offers **重新启用默认文件管理器**
+for an intentional new choice.
 The dialog uses the matching `jwm-files-default` executable installed on
 the desktop session's PATH (installed with Files). A JWM default previously
 selected in another application is shown as externally managed.
 
 The dialog binds enable to the handler shown at review time. If it changes
 before submission, refresh and review again. Release and recovery are bound
-to the reviewed journal revision. See the [integration design and desktop
+to a reviewed digest of both journals and the persistent policy. See the [integration design and desktop
 acceptance matrix](jwm-files-default-manager-design.md) for the user scope,
 FileManager1/portal routing, rollout and Rust migration plan.
 
@@ -205,8 +233,12 @@ python3 crates/jwm_files/scripts/jwm-files-default enable
 python3 crates/jwm_files/scripts/jwm-files-default disable
 ```
 
-Use `enable` to switch to JWM Files and `disable` to release that change.
-`status` is read-only. Add `--json` to any action for a structured result.
+Use `enable` to switch to JWM Files and `disable` to release the recorded
+changes and persistently turn off automatic association. `status` is read-only.
+Add `--json` to any action for a structured result. Its top-level `state`
+includes automatic-only transactions; `managed_by` distinguishes `session`,
+`explicit`, `both`, or no managed transaction. `session_policy` is `automatic`
+or `disabled`, independently of which handler GIO currently selects.
 The installed `jwm-files-default` command accepts the same actions.
 
 Enabling also records and writes
@@ -269,8 +301,10 @@ writes an explicit default only for the selected desktop.
 Before changing the associations or activation file, the helper records the
 original bytes, mode, planned change, and whether each file existed in
 `$XDG_STATE_HOME/jwm-files/default-handler-v1/state.json`. The standard
-state location is `$HOME/.local/state`. Keep this state while the setting
-is enabled. Repeating `enable` does not replace the original backup or
+state location is `$HOME/.local/state`. Automatic activation uses the separate
+`jwm-files/jwm-session-default-v1/state.json` journal. Keep these journals while
+their settings are managed, and keep the persistent policy after release.
+Repeating `enable` does not replace the original backup or
 override later preferences; it can return successfully with
 `user-modified` still reported. To intentionally choose JWM Files again,
 first run `disable`, inspect the result, and then run `enable`. A different
@@ -278,7 +312,8 @@ desktop scope likewise requires releasing the previous scope first.
 An older MIME-only v1 journal remains readable and recoverable. To add the
 activation file to that installation, release the old cycle and enable again.
 
-`disable` restores the original bytes when the managed file is unchanged.
+`disable` first saves the disabled policy and the pending release, then restores
+both managed transactions. It restores the original bytes when the managed file is unchanged.
 If another application or the user has edited it, the helper restores only
 the managed `inode/directory` entries that still match its own change. It
 preserves later default choices and unrelated MIME preferences; where a
@@ -312,9 +347,11 @@ jwm-files-default status
 jwm-files-default recover
 ```
 
-Recovery uses the saved transaction rather than guessing the original
-default. It rolls back an interrupted enable or finishes an interrupted
-release. The helper remains usable after the JWM Files executable has
+Recovery uses the saved transactions and pending compound action rather than
+guessing the original default. It rolls back an interrupted enable or finishes
+an interrupted release, including a stop between the two journals. A pending
+disable keeps automatic association off throughout recovery. The helper remains
+usable after the JWM Files executable has
 been removed. Do not delete its state to resolve an interruption.
 Recovery retains the recorded desktop scope even if the current desktop
 name has changed. If the XDG configuration or data home has changed, restore
@@ -333,7 +370,8 @@ launcher. Remove a separately installed executable only after the helper
 succeeds. The helper releases the managed default and removes its own
 `inode/directory` references from `mimeapps.list` and `*-mimeapps.list`
 under the current user's XDG configuration home and data `applications`
-directory, including orphan references when no state remains. It also removes an
+directory, including orphan references when no transaction journal remains.
+The persistent disabled policy remains after cleanup. It also removes an
 orphan activation file matching the helper's exact generated format. It does not
 delete application binaries, other MIME associations, or system
 configuration. On a conflict, corrupt journal or I/O failure it returns

@@ -154,7 +154,8 @@ usage() {
   - 完整安装默认同时构建 Eva，沿用 --mode、--jobs 和 CARGO_TARGET_DIR，安装到登录用户的 ~/.local/bin。
     保留已有 eva.toml；图形用户会话可用时启用并重启，否则仅安装文件并提示后续启用命令。
   - 音乐和视频播放运行时需要 mpv；缺少它不影响 JWM 的构建与安装。
-  - 同时安装 GTK4 文件管理器 jwm-files 和 jwm-files-default。JWM 会话启动时自动设置目录默认关联。
+  - 同时安装 GTK4 文件管理器 jwm-files 和 jwm-files-default。会话启动尊重已有目录偏好和持久关闭选择。
+    jwm-files-default disable 可撤销并关闭自动关联；重启、登录或升级不会重新接管，主动 enable 才重新启用。
   - 同时安装原生 jwm-notes 备忘录和 jwm-image-viewer 图片查看器（Cairo/Pango 自绘，支持 X11/Wayland）。
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
   - jwm 通过 ~/.config/jwm/config_x11.toml 和 config_wayland.toml 的 status_bar.name

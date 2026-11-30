@@ -53,15 +53,21 @@ Both installation paths include the independent GTK4 `jwm-files` application,
 Files needs GTK4 and libjpeg development libraries. The default-association helper
 uses Python 3 and the GIO command. The shared Shell's Files
 button opens JWM Files when available, with the system directory handler as a
-fallback on older installations. On login, JWM sets its local-folder default
-in the current user's `jwm-mimeapps.list`. The Files settings dialog and
-`jwm-files-default enable` offer explicit default and FileManager1 setup.
+fallback on older installations. On login, JWM may initialize its local-folder
+default in the current user's `jwm-mimeapps.list`, respecting existing user
+directory choices and the persistent automatic-association policy. The Files
+settings dialog and `jwm-files-default enable` offer explicit default and
+FileManager1 setup. `disable` releases both automatic and explicit transactions
+and keeps automatic association off across restart, login and upgrade; a
+successful explicit `enable` is required to opt back in. Installers preserve
+the journals and `$XDG_STATE_HOME/jwm-files/session-policy-v1.json`.
 
 Before removing an installation, every account that used Files as its default
 should run
 `jwm-files-default uninstall` as that user. Resolve any reported journal or
 configuration conflict before deleting the helper and launcher. System package
-removal does not modify other accounts' preferences. Keep a copy of the
+removal does not modify other accounts' preferences. User cleanup retains the
+disabled policy, including across reinstall. Keep a copy of the
 standalone helper if an account needs to finish recovery after removal. The
 Files operational and recovery details are in [File Workspace](../docs/file-workspace.md).
 
