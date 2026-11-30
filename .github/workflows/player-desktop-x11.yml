@@ -49,7 +49,7 @@ jobs:
           JWM_CI_BRIDGE_DOWNLOAD_RETRY: '1'
         run: |
           bash scripts/ci-install-deps.sh dbus mpv ffmpeg
-          bash scripts/ci-install-deps.sh xvfb xauth libxtst6 libglib2.0-bin
+          bash scripts/ci-install-deps.sh xvfb xauth libxtst6 libglib2.0-bin xdotool x11-utils
       - name: Build the shipping player
         run: cargo build --manifest-path bridge/Cargo.toml --locked --bin jwm-player --target-dir target/player-desktop
       - name: Launch the Music and Video desktop entries with real GIO, player and mpv
