@@ -106,6 +106,7 @@ Animated formats display their first frame. Rotation changes only the view.
 | --- | --- |
 | Ctrl+O | Open images |
 | Left / Right, Page Up / Page Down | Previous / next (wraps) |
+| Home / End | First / last image in the current order (no reload at the endpoint) |
 | Space | Next image |
 | + / - or Ctrl+wheel | Zoom (5%–1600%) |
 | 1 | Original size |

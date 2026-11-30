@@ -45,7 +45,7 @@ def main():
     if not args.under_bus:
         return subprocess.call(["dbus-run-session", "--", sys.executable, __file__,
                                 *sys.argv[1:], "--under-bus"])
-    from PIL import Image
+    from PIL import Image, ImageChops
 
     binary_dir = args.bin_dir.resolve()
     processes = []
@@ -141,6 +141,19 @@ def main():
                 command("xdotool", "mousemove", "--window", identifier, image.width - 34, 32,
                         "click", "1")
                 time.sleep(.15)
+
+            def blue_bounds(image):
+                red, green, blue = image.split()
+                mask = ImageChops.multiply(
+                    blue.point(lambda p: 255 if p > 180 else 0),
+                    ImageChops.multiply(red.point(lambda p: 255 if p < 80 else 0),
+                                        green.point(lambda p: 255 if p < 80 else 0)),
+                )
+                return mask.getbbox()
+
+            def center_color(identifier):
+                image = screenshot(identifier)
+                return image.getpixel((image.width // 2, image.height // 2))
 
             def color_bounds(identifier):
                 image = screenshot(identifier)
@@ -685,12 +698,71 @@ def main():
                 key("Right")
                 window("shot1.png.*JWM 图片查看器")
                 key("f")
+                # Jump directly to the natural-order endpoints. Repeating
+                # End on the last image must preserve its manual zoom.
+                key("End")
+                window("shot10.png.*JWM 图片查看器")
+                wait(lambda: center_color(image_window) == (20, 20, 240), "End did not decode the last image")
+                key("1")
+                wait(lambda: color_bounds(image_window) == (100, 100), "End did not render the last image")
+                # '=' is the same ZoomIn action without synthesizing Shift.
+                # Confirm its result before delivering End as a separate event.
+                key("equal")
+                measured = None
+
+                def zoomed_frame():
+                    nonlocal measured
+                    frame = screenshot(image_window, timeout=2)
+                    measured = blue_bounds(frame)
+                    if measured is None:
+                        return None
+                    left, top, right, bottom = measured
+                    if abs(right - left - 125) <= 2 and abs(bottom - top - 125) <= 2:
+                        return frame
+
+                try:
+                    before = wait(zoomed_frame, "Zoom did not produce a ~125x125 last image before End")
+                except AssertionError as error:
+                    raise AssertionError(f"Last blue bbox before End: {measured!r}\n{error}") from error
+                expected_box = blue_bounds(before)
+                left, top, right, bottom = expected_box
+                region = (left - 2, top - 2, right + 2, bottom + 2)
+                expected_pixels = before.crop(region)
+                title_before = command("xprop", "-id", image_window, "_NET_WM_NAME")
+                assert command("xdotool", "getwindowfocus") == image_window, "Lost viewer input focus before End"
+                key("End")
+                # Inspect several frames after the event, not an immediate
+                # equality success that could predate event handling.
+                observation_start = time.monotonic()
+                for sample in range(5):
+                    frame = screenshot(image_window, timeout=2)
+                    bounds = blue_bounds(frame)
+                    title = command("xprop", "-id", image_window, "_NET_WM_NAME")
+                    difference = ImageChops.difference(expected_pixels, frame.crop(region)).getbbox()
+                    if bounds != expected_box or difference or title != title_before:
+                        if args.evidence_dir:
+                            before.save(args.evidence_dir / "viewer-end-before.png")
+                            frame.save(args.evidence_dir / "viewer-end-after.png")
+                        raise AssertionError(
+                            f"End changed zoomed last frame at sample {sample}: "
+                            f"bbox {expected_box!r} -> {bounds!r}, pixel difference={difference!r}, "
+                            f"title {title_before!r} -> {title!r}")
+                    if sample < 4:
+                        time.sleep(.15)
+                print(f"Viewer repeated End preserved bbox {expected_box} and pixels after "
+                      f"{time.monotonic() - observation_start:.2f}s observation: PASS", flush=True)
+                key("Home")
+                window("shot1.png.*JWM 图片查看器")
+                wait(lambda: center_color(image_window) == (240, 20, 20), "Home did not decode the first image")
+                key("1")
+                wait(lambda: color_bounds(image_window) == (400, 200), "Home did not render the first image")
+                key("f")
                 if args.evidence_dir:
                     time.sleep(.2)
                     screenshot(image_window).save(args.evidence_dir / "image-viewer.png")
                 close_button(image_window)
                 wait(lambda: viewer.poll() is not None, "Viewer did not exit after closing")
-                print("Image rendering, actual size, rotation, zoom, WebP, numeric order and directory wrap: PASS",
+                print("Image rendering, actual size, rotation, zoom, WebP, numeric order, directory wrap and Home/End: PASS",
                       flush=True)
 
                 explicit = launch("jwm-image-viewer", first, tenth, second)
@@ -700,9 +772,21 @@ def main():
                 window("shot10.png.*JWM 图片查看器")
                 key("Right")
                 window("shot2.webp.*JWM 图片查看器")
+                key("Home")
+                window("shot1.png.*JWM 图片查看器")
+                key("End")
+                window("shot2.webp.*JWM 图片查看器")
+                def explicit_last_decoded():
+                    red, green, blue = center_color(explicit_window)
+                    return green > 200 and max(red, blue) < 60
+
+                wait(explicit_last_decoded, "End did not decode the explicit last image")
+                key("1")
+                wait(lambda: color_bounds(explicit_window) == (200, 400),
+                     "End did not render the explicit last image")
                 close_button(explicit_window)
                 wait(lambda: explicit.poll() is not None, "Explicit file list viewer did not close")
-                print("Image viewer preserves explicitly opened file order: PASS", flush=True)
+                print("Image viewer preserves explicitly opened file order and endpoints: PASS", flush=True)
 
                 log.flush()
                 contents = (work / "apps.log").read_text()

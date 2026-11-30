@@ -114,7 +114,9 @@ impl Viewer {
             rotation: 0,
             pan: (0., 0.),
             status: String::new(),
-            message: "打开或拖入图片\nCtrl+O 打开 · ← → 切换 · F 适应窗口 · F11 全屏".into(),
+            message:
+                "打开或拖入图片\nCtrl+O 打开 · ← → 切换 · Home/End 首末 · F 适应窗口 · F11 全屏"
+                    .into(),
             generation: 0,
             worker: None,
             pending: None,
@@ -143,6 +145,18 @@ impl Viewer {
         if self.paths.len() > 1 {
             self.index =
                 (self.index as isize + direction).rem_euclid(self.paths.len() as isize) as usize;
+            self.load(false);
+        }
+    }
+    pub fn jump_to_endpoint(&mut self, last: bool) {
+        let Some(end) = self.paths.len().checked_sub(1) else {
+            return;
+        };
+        let target = if last { end } else { 0 };
+        // Keep the frame, view state and current decode/scan intact if the
+        // selected image is already the one requested.
+        if target != self.index {
+            self.index = target;
             self.load(false);
         }
     }
@@ -568,6 +582,75 @@ mod tests {
         assert_eq!(viewer.index, 0);
         assert_eq!(viewer.collection_status(), "1 / 2");
         assert_eq!(viewer.dimensions(), (4., 1.));
+        assert!(!viewer.loading());
+    }
+
+    #[test]
+    fn viewer_endpoint_noop_keeps_current_frame_and_prevents_stale_decode() {
+        use std::time::{Duration, Instant};
+
+        let mut viewer = Viewer::new(Vec::new());
+        viewer.jump_to_endpoint(false);
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.generation, 0);
+        assert!(!viewer.loading());
+
+        let folder =
+            std::env::temp_dir().join(format!("jwm-viewer-endpoints-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(folder.clone());
+        let paths = ["shot2.png", "shot1.png", "shot10.png"].map(|name| folder.join(name));
+        image::RgbImage::from_pixel(7, 2, image::Rgb([240, 20, 20]))
+            .save(&paths[2])
+            .unwrap();
+        let (old_tx, old_rx) = mpsc::channel();
+        viewer.worker = Some(old_rx);
+        viewer.open(paths.to_vec());
+        let (_, scan, generation) = viewer.pending.take().unwrap();
+        assert!(!scan);
+
+        viewer.jump_to_endpoint(false);
+        assert_eq!(viewer.generation, generation);
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.index, 2);
+        assert_eq!(&viewer.pending.as_ref().unwrap().0, &paths[2]);
+        let generation_last = viewer.generation;
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.generation, generation_last);
+        assert_eq!(&viewer.pending.as_ref().unwrap().0, &paths[2]);
+
+        old_tx
+            .send((
+                Ok(prepare_surface_pixels(DecodedImage {
+                    pixels: vec![255; 12],
+                    width: 3,
+                    height: 1,
+                })),
+                None,
+                generation,
+            ))
+            .unwrap();
+        assert!(viewer.poll());
+        assert!(viewer.image.is_none(), "stale image was presented");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while viewer.loading() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!viewer.loading());
+        assert_eq!(viewer.paths, paths);
+        assert_eq!(viewer.dimensions(), (7., 2.));
+
+        viewer.rotation = 1;
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.generation, generation_last);
+        assert_eq!(viewer.dimensions(), (2., 7.));
         assert!(!viewer.loading());
     }
 
