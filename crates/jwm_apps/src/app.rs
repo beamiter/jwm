@@ -31,6 +31,8 @@ enum Action {
     Trash,
     Previous,
     Next,
+    First,
+    Last,
     ZoomIn,
     ZoomOut,
     Actual,
@@ -1268,6 +1270,8 @@ impl App {
                         match action {
                             Action::Previous => v.navigate(-1),
                             Action::Next => v.navigate(1),
+                            Action::First => v.jump_to_endpoint(false),
+                            Action::Last => v.jump_to_endpoint(true),
                             Action::ZoomIn => v.zoom_at(1.25, body.w, body.h, (0., 0.)),
                             Action::ZoomOut => v.zoom_at(0.8, body.w, body.h, (0., 0.)),
                             Action::Actual => {
@@ -1782,6 +1786,8 @@ impl App {
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
                 Some(Action::Next)
             }
+            Key::Named(NamedKey::Home) if mods.is_empty() => Some(Action::First),
+            Key::Named(NamedKey::End) if mods.is_empty() => Some(Action::Last),
             Key::Named(NamedKey::F11) => Some(Action::Fullscreen),
             Key::Named(NamedKey::Escape) => {
                 self.effects.push(Effect::LeaveFullscreen);
