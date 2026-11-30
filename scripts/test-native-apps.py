@@ -318,6 +318,48 @@ def main():
                 print("Managed Notes dirty Ctrl+N with active filter, exact saved bytes and editor focus: PASS",
                       flush=True)
 
+                # For managed Ctrl+S, block only post-save folder reads and
+                # witness a new real key reaching the window while blocked.
+                # The write itself must already be present, before release.
+                manual_source = notes_dir / "manual-save-source.txt"
+                manual_source.write_text("Manual save original")
+                # Make it newest independently of the runner's wall clock.
+                newest = max(p.stat().st_mtime_ns for p in notes_dir.glob("*.txt"))
+                os.utime(manual_source, ns=(newest + 1, newest + 1))
+                armed = work / "manual-save-scan-armed"
+                entered = work / "manual-save-scan-entered"
+                release = work / "manual-save-scan-release"
+                scan_gate = work / "manual-save-scan-gate.so"
+                command("cc", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                        "-o", scan_gate, ROOT / "scripts/test-native-viewer-scan-gate.c", "-ldl",
+                        timeout=10)
+                scan_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_SCAN_DIRECTORY=str(notes_dir),
+                                JWM_TEST_SCAN_ARM=str(armed), JWM_TEST_SCAN_ENTERED=str(entered),
+                                JWM_TEST_SCAN_RELEASE=str(release))
+                manual = subprocess.Popen([binary_dir / "jwm-notes"],
+                                          env=scan_env, stdout=log, stderr=log)
+                processes.append(manual)
+                try:
+                    manual_window = window("Manual save original.*JWM 备忘录")
+                    focus(manual_window)
+                    armed.touch()
+                    command("xdotool", "key", "--clearmodifiers", "--delay", "1",
+                            "ctrl+a", *"updated", "ctrl+s", timeout=2)
+                    wait(entered.exists, "Manual save did not start the held notebook scan")
+                    assert manual_source.read_bytes() == b"updated"
+                    window(r'WM_NAME.*"updated.*JWM 备忘录')
+                    # The clean title is stronger than bytes alone: under
+                    # the old synchronous save, the guard is still blocked
+                    # in opendir and the new clean title cannot be drawn.
+                    command("xdotool", "key", "--clearmodifiers", "ctrl+w", timeout=2)
+                    wait(lambda: manual.poll() is not None,
+                         "Saved Notes window did not close while its notebook scan was held")
+                    assert manual.returncode == 0
+                finally:
+                    release.touch()
+                print("Notes manual save persisted and accepted close while the notebook scan was held: PASS",
+                      flush=True)
+
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"
                 mixed.write_bytes(b"\xef\xbb\xbfa\r\nb\nc")
@@ -921,7 +963,7 @@ def main():
                 command("cc", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
                         "-o", scan_gate, ROOT / "scripts/test-native-viewer-scan-gate.c", "-ldl",
                         timeout=10)
-                scan_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_IMAGE_DIR=str(slow_images),
+                scan_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_SCAN_DIRECTORY=str(slow_images),
                                 JWM_TEST_SCAN_ENTERED=str(entered), JWM_TEST_SCAN_RELEASE=str(release))
                 delayed = subprocess.Popen([binary_dir / "jwm-image-viewer", "--", red],
                                            env=scan_env, stdout=log, stderr=log)

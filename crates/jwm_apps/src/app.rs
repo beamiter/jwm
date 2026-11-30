@@ -224,7 +224,7 @@ impl App {
             Document::Notes(n)
                 if self.dialog.is_none() && n.due.is_some_and(|due| Instant::now() >= due) =>
             {
-                if let Err(error) = n.autosave() {
+                if let Err(error) = n.save_with_refresh() {
                     n.status = "保存失败；内容仍在编辑器中，请重试或另存为".into();
                     self.show_save_error(error);
                 }
@@ -1120,7 +1120,7 @@ impl App {
             }),
             Action::Save => {
                 if let Document::Notes(n) = &mut self.document
-                    && let Err(error) = n.save_explicitly()
+                    && let Err(error) = n.save_with_refresh()
                 {
                     self.show_save_error(error);
                 }
@@ -3409,6 +3409,103 @@ mod tests {
         assert_eq!(notes.editor.text, "draft original");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_save_persists_and_blocks_stale_rows_until_the_filter_settles() {
+        use std::sync::{Arc, mpsc};
+        let dir = std::env::temp_dir().join(format!("jwm-app-save-filter-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.txt");
+        let other = dir.join("other.txt");
+        std::fs::write(&path, "needle source").unwrap();
+        std::fs::write(&other, "other needle").unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        let (send, ready) = mpsc::channel();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!("expected notes");
+        };
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        assert_eq!(notes.rows.len(), 2);
+        let generation = notes.current_rows().unwrap();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        notes.editor = Editor::new("no longer matches".into());
+        notes.edited();
+
+        app.action(Action::Save);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "no longer matches");
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes");
+        };
+        assert!(notes.painted_refresh());
+        assert_eq!(notes.rows.len(), 2);
+        assert!(notes.current_rows().is_none());
+        app.action(Action::Note(other.clone(), generation));
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes");
+        };
+        assert_eq!(notes.editor.text, "no longer matches");
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(app.poll_search());
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes");
+        };
+        assert_eq!(notes.rows, vec![(other, "other needle".into())]);
+        assert!(notes.current_rows().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_dirty_close_requires_persistence_but_not_a_settled_filter() {
+        use std::sync::{Arc, mpsc};
+        let dir = std::env::temp_dir().join(format!("jwm-app-save-close-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.txt");
+        for conflict in [false, true] {
+            std::fs::write(&path, "original").unwrap();
+            let mut app = App::new(true, vec![path.clone()]).unwrap();
+            let (send, _ready) = mpsc::channel();
+            let Document::Notes(notes) = &mut app.document else {
+                panic!("expected notes");
+            };
+            notes.managed = true;
+            notes.directory = dir.clone();
+            notes.set_search_wake(Arc::new(move || {
+                let _ = send.send(());
+            }));
+            notes.editor = Editor::new("local draft".into());
+            notes.edited();
+            if conflict {
+                let replacement = dir.join("replacement");
+                std::fs::write(&replacement, "outside edit").unwrap();
+                std::fs::rename(&replacement, &path).unwrap();
+            }
+
+            app.close();
+            let Document::Notes(notes) = &app.document else {
+                panic!("expected notes");
+            };
+            if conflict {
+                assert!(matches!(app.dialog, Some(Dialog::Unsaved)));
+                assert!(app.effects.is_empty());
+                assert!(notes.dirty);
+                assert_eq!(notes.editor.text, "local draft");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside edit");
+                assert!(!notes.search_pending());
+            } else {
+                assert!(matches!(app.effects.as_slice(), [Effect::Close]));
+                assert!(app.dialog.is_none());
+                assert!(!notes.dirty);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "local draft");
+                assert!(notes.search_pending());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
