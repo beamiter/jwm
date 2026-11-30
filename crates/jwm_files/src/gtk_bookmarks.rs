@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jwm_file_core::{Cancellation, DirectoryChange, DirectoryHandle, DirectoryWatch, FileIdentity};
+use jwm_file_core::{
+    Cancellation, DirectoryChange, DirectoryHandle, DirectoryWatch, FileIdentity, PreviewError,
+};
 
 use crate::wake::Wake;
 
@@ -24,30 +26,54 @@ pub(super) struct Bookmark {
     pub(super) label: String,
 }
 
-type Snapshot = Result<Vec<Bookmark>, String>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BookmarkError {
+    Changed,
+    Unavailable,
+}
 
-fn load(config: &Path, cancel: &Cancellation) -> Snapshot {
+impl BookmarkError {
+    fn after_metadata(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Changed
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+type Snapshot = Result<Vec<Bookmark>, BookmarkError>;
+
+fn load(
+    config: &Path,
+    cancel: &Cancellation,
+    metadata: &mut impl FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> Snapshot {
     let parent = config.join("gtk-3.0");
     let name = OsStr::new("bookmarks");
     let file = parent.join(name);
-    let metadata = match fs::symlink_metadata(&file) {
+    let metadata = match metadata(&file) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.to_string()),
+        Err(_) => return Err(BookmarkError::Unavailable),
     };
     if !metadata.is_file() {
-        return Err("bookmark source is not a regular file".into());
+        return Err(BookmarkError::Unavailable);
     }
     let expected = FileIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
     };
-    let handle = DirectoryHandle::open(&parent).map_err(|error| error.to_string())?;
+    let handle = DirectoryHandle::open(&parent).map_err(BookmarkError::after_metadata)?;
     let data = handle
         .read_text_preview(&parent, name, expected, cancel)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            PreviewError::Changed | PreviewError::NotRegular => BookmarkError::Changed,
+            PreviewError::Io(error) => BookmarkError::after_metadata(error),
+            _ => BookmarkError::Unavailable,
+        })?;
     if data.truncated {
-        return Err("bookmark source exceeds the supported size".into());
+        return Err(BookmarkError::Unavailable);
     }
     Ok(parse(&data.text))
 }
@@ -127,19 +153,40 @@ fn run_worker(
     config: &Path,
     stop: &UnixStream,
     cancel: &Cancellation,
+    publish: impl FnMut(Snapshot),
+) {
+    run_worker_with_metadata(
+        config,
+        stop,
+        cancel,
+        |path| fs::symlink_metadata(path),
+        publish,
+    );
+}
+
+fn run_worker_with_metadata(
+    config: &Path,
+    stop: &UnixStream,
+    cancel: &Cancellation,
+    mut metadata: impl FnMut(&Path) -> io::Result<fs::Metadata>,
     mut publish: impl FnMut(Snapshot),
 ) {
     let parent = config.join("gtk-3.0");
     let mut previous = None;
     while cancel.check().is_ok() {
         let armed = Armed::new(&parent).ok();
-        let data = load(config, cancel);
+        let mut data = load(config, cancel, &mut metadata);
+        if data == Err(BookmarkError::Changed) && armed.is_none() && cancel.check().is_ok() {
+            data = load(config, cancel, &mut metadata);
+        }
         if cancel.check().is_err() {
             return;
         }
-        // Arm before reading. If the path changed while loading, discard
-        // this generation and retry on the next event or identity deadline.
-        let current = armed.as_ref().is_none_or(|watch| watch.is_current(&parent));
+        // An obsolete file read must not evict still-present focused rows.
+        // Retry it or a changed directory on the next event or deadline.
+        let current = armed
+            .as_ref()
+            .is_none_or(|watch| data != Err(BookmarkError::Changed) && watch.is_current(&parent));
         if current && previous.as_ref() != Some(&data) {
             previous = Some(data.clone());
             publish(data);
@@ -449,6 +496,74 @@ mod native_tests;
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn raced_leaf_identity_never_publishes_an_error_for_a_surviving_bookmark() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            thread,
+        };
+
+        let config = std::env::temp_dir().join(format!("jwm-bookmark-save-{}", std::process::id()));
+        let dir = config.join("gtk-3.0");
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("bookmarks");
+        fs::write(&source, b"file:///keep Initial").unwrap();
+        let first = config.join("first-save");
+        let second = config.join("second-save");
+        fs::write(&first, b"file:///keep First").unwrap();
+        fs::write(&second, b"file:///keep Latest").unwrap();
+        let (peer, stop) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker_config = config.clone();
+        let unlink = Arc::new(AtomicBool::new(false));
+        let worker_unlink = unlink.clone();
+        let worker = thread::spawn(move || {
+            let mut replace = Some(second);
+            let mut initial = true;
+            let mut stale = None;
+            run_worker_with_metadata(
+                &worker_config,
+                &stop,
+                &Cancellation::default(),
+                |file| {
+                    let metadata = fs::symlink_metadata(file)?;
+                    if initial {
+                        initial = false;
+                    } else if let Some(second) = replace.take() {
+                        // Real second atomic save between lstat and descriptor validation.
+                        fs::rename(second, file)?;
+                        stale = Some(metadata.clone());
+                    } else if let Some(old) = stale.take() {
+                        // Repeat the stale sample without a new event. The same
+                        // directory must retry at its deadline too.
+                        return Ok(old);
+                    } else if worker_unlink.swap(false, Ordering::Relaxed) {
+                        fs::remove_file(file)?;
+                    }
+                    Ok(metadata)
+                },
+                |data| tx.send(data).unwrap(),
+            );
+        });
+        let receive = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(receive(), Ok(parse("file:///keep Initial")));
+        fs::rename(first, &source).unwrap();
+        assert_eq!(receive(), Ok(parse("file:///keep Latest")));
+        // A persistent malformed source must still reach the UI.
+        fs::write(&source, [0]).unwrap();
+        assert_eq!(receive(), Err(BookmarkError::Unavailable));
+        // ENOENT after a successful lstat retries. A fresh missing path is empty.
+        unlink.store(true, Ordering::Relaxed);
+        fs::write(source, b"file:///keep Final").unwrap();
+        assert_eq!(receive(), Ok(Vec::new()));
+        drop(peer);
+        worker.join().unwrap();
+        fs::remove_dir_all(config).unwrap();
+    }
 
     #[test]
     fn live_worker_recovers_after_directory_and_ancestor_replacement() {
