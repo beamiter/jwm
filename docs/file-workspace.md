@@ -148,6 +148,20 @@ executable on the session's PATH and the normal desktop entry above must
 be installed. Neither installation nor ordinary application startup
 changes the current default.
 
+In the GTK browser, choose **操作 → 默认文件管理器…**. Opening the dialog
+queries the current GIO handler and shows the scoped preference file.
+Select **设为默认文件管理器** to opt in, **撤销本次设置** to release the
+managed change, or the displayed recovery action after an interruption.
+The dialog uses the matching `jwm-files-default` executable installed on
+the desktop session's PATH (installation below). A JWM default previously
+selected in another application is shown as externally managed.
+
+The dialog binds enable to the handler shown at review time. If it changes
+before submission, refresh and review again. Release and recovery are bound
+to the reviewed journal revision. See the [integration design and desktop
+acceptance matrix](jwm-files-default-manager-design.md) for the user scope,
+FileManager1/portal routing, rollout and Rust migration plan.
+
 Run from the repository root, **as the desktop user**:
 
 ```sh
@@ -184,7 +198,8 @@ and the observed GIO default; these are separate facts:
 | State | Meaning |
 | --- | --- |
 | `enabled` | The recorded MIME entries still match and GIO currently selects JWM Files. |
-| `user-modified` | A recorded entry changed, or GIO no longer selects JWM Files. This can also mean the launcher/executable became unavailable or the GIO query failed. |
+| `user-modified` | A recorded entry changed, or GIO no longer selects JWM Files. This can also mean the launcher/executable became unavailable. |
+| `unverified` | The recorded entries match, but the GIO query failed. The handler is unknown and the managed change can still be released. |
 | `interrupted` | A transaction is pending; run `recover` before another change. |
 | `disabled` | There is no managed transaction. An independently configured JWM default can still exist. |
 | `error` | The command could not safely inspect or change its configuration; read the error and retain the journal. |
@@ -193,6 +208,11 @@ Inspect `effective_default` as well as `state`. A failed GIO query is
 reported as `query_error` in JSON or `GIO query unavailable` in text;
 its effective handler is unknown. `status` can return zero with that
 warning, and a zero exit code alone does not prove the effective default.
+For clients presenting a confirmation, `enable --expect-default=DESKTOP_ID`
+rechecks the displayed handler inside the writer lock. An explicitly empty
+value checks for a known absence. Pass the JSON `transaction` field as
+`--expect-transaction=DIGEST` to `disable` or `recover` to reject a
+superseded journal. The original CLI verbs also work without these options.
 Cleanup can still complete without GIO, although the helper cannot then
 confirm which application the desktop will use.
 

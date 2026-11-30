@@ -4,6 +4,7 @@
 The application in these tests is an argument-recording executable. The existing
 x11-smoke.sh pilot remains responsible for proving the real GTK window opens.
 No test reads or changes the caller's desktop preferences or session bus.
+Run with --gtk-dialog to drive the Rust settings dialog under a private Xvfb.
 """
 
 import configparser
@@ -135,8 +136,13 @@ class DefaultHandlerTests(unittest.TestCase):
                              f"{args}:\n{process.stdout}\n{process.stderr}")
         return process
 
-    def control(self, action, env=None, check=True):
-        process = self.command([sys.executable, str(HELPER), action, "--json"], env, check)
+    def control(self, action, env=None, check=True, expected_default=None, expected_transaction=None):
+        args = [sys.executable, str(HELPER), action, "--json"]
+        if expected_default is not None:
+            args.extend(["--expect-default", expected_default])
+        if expected_transaction is not None:
+            args.extend(["--expect-transaction", expected_transaction])
+        process = self.command(args, env, check)
         if check:
             try:
                 json.loads(process.stdout)
@@ -195,6 +201,151 @@ class DefaultHandlerTests(unittest.TestCase):
         self.control("status")
         self.assertEqual(self.profile_snapshot(), before)
         self.assertFalse(self.state.exists())
+
+    def test_confirmed_enable_detects_changed_default_before_writing_preferences(self):
+        observed = json.loads(self.control("status").stdout)["effective_default"]
+        self.assertEqual(observed, PREVIOUS)
+        put_value(self.override, "Default Applications", LATER + ";")
+        before = self.generic.read_bytes(), self.override.read_bytes()
+        failed = self.control("enable", check=False, expected_default=observed)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("changed", json.loads(failed.stdout)["error"])
+        self.assertEqual(before, (self.generic.read_bytes(), self.override.read_bytes()))
+        self.assertFalse((self.state / "jwm-files/default-handler-v1/state.json").exists())
+        self.control("enable", expected_default=LATER)
+        self.assert_default(JWM)
+        self.control("enable", expected_default=LATER)  # idempotent after commit
+        self.control("disable")
+        self.assert_default(LATER)
+
+    def test_confirmed_enable_with_explicit_absent_default(self):
+        for desktop in (PREVIOUS, LATER):
+            (self.apps / desktop).unlink()
+        observed = json.loads(self.control("status").stdout)
+        self.assertIsNone(observed["effective_default"])
+        self.assertNotIn("query_error", observed)
+        self.control("enable", expected_default="")
+        self.assert_default(JWM)
+
+    def test_confirmation_compares_exact_unicode_desktop_ids(self):
+        original = "旧版.desktop"
+        replacement = "新版.desktop"
+        (self.apps / PREVIOUS).rename(self.apps / original)
+        (self.apps / LATER).rename(self.apps / replacement)
+        put_value(self.override, "Default Applications", original + ";")
+        observed = json.loads(self.control("status").stdout)["effective_default"]
+        self.assertEqual(observed, original)
+        put_value(self.override, "Default Applications", replacement + ";")
+        failed = self.control("enable", check=False, expected_default=observed)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(json.loads(self.control("status").stdout)["effective_default"], replacement)
+
+    def test_unavailable_query_is_distinct_from_no_default_and_external_edit(self):
+        fake_gio = self.bin / "gio"
+        for script in ("exit 9", "echo 'response from an unknown GIO version'"):
+            with self.subTest(script=script):
+                fake_gio.write_text("#!/bin/sh\n" + script + "\n", encoding="ascii")
+                fake_gio.chmod(0o755)
+                output = json.loads(self.control("status").stdout)
+                self.assertTrue(output["query_error"])
+                result = self.control("enable", check=False, expected_default="")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("verify", json.loads(result.stdout)["error"])
+                self.assertFalse(self.override.exists())
+        fake_gio.unlink()
+        self.control("enable")
+        fake_gio.write_text("#!/bin/sh\nexit 9\n", encoding="ascii")
+        fake_gio.chmod(0o755)
+        output = json.loads(self.control("status").stdout)
+        self.assertEqual(output["state"], "unverified")
+        self.assertTrue(output["query_error"])
+        self.control("disable")
+        self.assertFalse(self.override.exists())
+
+    def test_enable_precondition_is_rejected_for_other_verbs(self):
+        before = self.profile_snapshot()
+        result = self.control("uninstall", check=False, expected_default="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.profile_snapshot(), before)
+
+    def test_guarded_disable_requires_the_reviewed_journal(self):
+        self.assertNotIn("transaction", json.loads(self.control("status").stdout))
+        enabled = json.loads(self.control("enable").stdout)
+        token = enabled["transaction"]
+        self.assertRegex(token, r"^[0-9a-f]{64}$")
+        self.assertEqual(token, json.loads(self.control("status").stdout)["transaction"])
+        for action, wrong in (("disable", "stale"), ("uninstall", token)):
+            rejected = self.control(action, check=False, expected_transaction=wrong)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assert_default(JWM)
+        self.control("disable", expected_transaction=token)
+        self.assert_default(PREVIOUS)
+        absent = self.control("disable", check=False, expected_transaction=token)
+        self.assertNotEqual(absent.returncode, 0)
+        next_cycle = json.loads(self.control("enable").stdout)["transaction"]
+        self.assertNotEqual(next_cycle, token)
+        stale = self.control("disable", check=False, expected_transaction=token)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assert_default(JWM)
+        self.control("disable", expected_transaction=next_cycle)
+
+    def test_legacy_v1_journal_without_generation_can_still_be_released(self):
+        report = json.loads(self.control("enable").stdout)
+        path = Path(report["journal"])
+        legacy = json.loads(path.read_bytes())
+        legacy.pop("generation")
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        token = json.loads(self.control("status").stdout)["transaction"]
+        self.control("disable", expected_transaction=token)
+        self.assert_default(PREVIOUS)
+
+    def test_stale_recover_does_not_complete_new_pending_uninstall(self):
+        self.interrupted_control("enable", "file:enable:0")
+        prior = json.loads(self.control("status").stdout)["transaction"]
+        self.control("recover", expected_transaction=prior)
+        self.control("enable")
+        self.interrupted_control("uninstall", "journal:uninstall")
+        status = json.loads(self.control("status").stdout)
+        self.assertEqual(status["pending_action"], "uninstall")
+        self.assertNotEqual(status["transaction"], prior)
+        before = self.profile_snapshot()
+        rejected = self.control("recover", check=False, expected_transaction=prior)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(self.profile_snapshot(), before)
+        self.control("recover", expected_transaction=status["transaction"])
+        self.assert_default(PREVIOUS)
+
+    def gtk_dialog_round_trip(self):
+        # Build with the normal Cargo cache, then run only the test executable
+        # under this fixture's private HOME, XDG roots, display and session bus.
+        build = subprocess.run(["cargo", "test", "--locked", "--bin", "jwm-files",
+                                "--no-run", "--message-format=json"], cwd=ROOT, text=True,
+                               stdout=subprocess.PIPE, check=True)
+        runners = []
+        for line in build.stdout.splitlines():
+            artifact = json.loads(line)
+            if (artifact["reason"] == "compiler-artifact" and artifact["profile"]["test"]
+                    and artifact["target"]["name"] == "jwm-files" and artifact["executable"]):
+                runners.append(artifact["executable"])
+        self.assertEqual(len(runners), 1, runners)
+        runner = runners[0]
+        test = "default_handler_ui::tests::folder_default_dialog_round_trip"
+        listed = self.command([runner, "--exact", test, "--ignored", "--list"])
+        self.assertIn(f"{test}: test", listed.stdout.splitlines())
+        shutil.copy2(HELPER, self.bin / "jwm-files-default")
+        before = self.generic.read_bytes()
+        self.assert_default(PREVIOUS)
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                   GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none",
+                   GSETTINGS_BACKEND="memory", GSETTINGS_SCHEMA_DIR="/usr/share/glib-2.0/schemas",
+                   JWM_FILE_DEFAULT_UI_TEST_ROOT=str(self.root))
+        subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
+                        "-screen 0 1280x800x24 -nolisten tcp -noreset", runner, "--exact",
+                        test, "--ignored", "--nocapture"], env=env, cwd=self.root,
+                       check=True, timeout=60)
+        self.assert_default(PREVIOUS)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse(self.override.exists())
 
     def test_real_gio_dispatch_exact_path_and_restore_inherited_default(self):
         generic, inherited = self.generic.read_bytes(), self.inherited.read_bytes()
@@ -306,6 +457,18 @@ class DefaultHandlerTests(unittest.TestCase):
         self.control("disable")
         self.assertEqual(self.generic.read_bytes(), before)
         self.assertIn(JWM, values(self.generic, "Added Associations"))
+
+    def test_release_preserves_external_format_of_key_enable_did_not_write(self):
+        # The association already exists; only the removal list needs an edit.
+        original = (f"[Added Associations]\n{MIME}={JWM};\n"
+                    f"[Removed Associations]\n{MIME}={JWM};{LATER};\n").encode()
+        self.generic.write_bytes(original)
+        self.control("enable")
+        previous_line = f"{MIME}={JWM};\n".encode()
+        external_line = f"{MIME} = {JWM};\r\n".encode()
+        self.generic.write_bytes(self.generic.read_bytes().replace(previous_line, external_line))
+        self.control("disable")
+        self.assertEqual(self.generic.read_bytes(), original.replace(previous_line, external_line))
 
     def test_removed_associations_later_edit_is_preserved(self):
         put_value(self.generic, "Removed Associations", JWM + ";")
@@ -589,4 +752,8 @@ class DefaultHandlerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--gtk-dialog"]:
+        if not shutil.which("gio"):
+            sys.exit("The GTK dialog round trip requires gio")
+        sys.argv[1:] = ["DefaultHandlerTests.gtk_dialog_round_trip"]
     unittest.main(verbosity=2)

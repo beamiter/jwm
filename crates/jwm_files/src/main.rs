@@ -6,6 +6,7 @@ mod breadcrumb;
 mod comparison;
 mod copy_journal_ui;
 mod copy_ui;
+mod default_handler_ui;
 mod drop_copy_ui;
 mod file_manager_bus;
 mod find_in_folder;
