@@ -2,9 +2,22 @@
 set -euo pipefail
 
 benchmark=false
+parent_display=
 case "${1:-}" in
-  "") ;;
-  --fresh-benchmark) benchmark=true ;;
+  "")
+    # Weston 13's headless backend has no seat for GTK's grabbing popovers.
+    # Only the compositor connects to this private X server.
+    exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+      bash "$0" --private-input-seat
+    ;;
+  --private-input-seat)
+    parent_display=${DISPLAY:?missing Xvfb display}
+    weston_command=(env "DISPLAY=$parent_display" weston --backend=x11)
+    ;;
+  --fresh-benchmark)
+    benchmark=true
+    weston_command=(weston --backend=headless)
+    ;;
   *) echo "Usage: $0 [--fresh-benchmark]" >&2; exit 2 ;;
 esac
 
@@ -51,7 +64,7 @@ unset DISPLAY WAYLAND_SOCKET
 # The desktop shell (also used by the fresh benchmark) must stay up across
 # the separate clients. Ubuntu's Weston 13 kiosk shell crashed after the
 # first client's successful multi-window run, before the next could connect.
-weston --backend=headless --renderer=pixman --no-config \
+"${weston_command[@]}" --renderer=pixman --no-config \
   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
   --log="$weston_log" &
 weston_pid=$!
@@ -73,8 +86,12 @@ if [[ "$benchmark" == true ]]; then
   kill -0 "$weston_pid"
   exit 0
 fi
+DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
+  --class '^Weston Compositor$' windowfocus --sync
 WAYLAND_DEBUG=client timeout 45s cargo test --locked native_wayland_window_maps_and_navigates --   --ignored --nocapture >"$client_log" 2>&1
 grep -F 'GTK4 Wayland smoke: native window mapped and navigation replaced the listing' "$client_log"
+grep -Eq 'wl_seat[@#][0-9]+\.get_pointer\(' "$client_log"
+grep -Eq 'wl_seat[@#][0-9]+\.get_keyboard\(' "$client_log"
 grep -Eq 'xdg_surface[@#][0-9]+\.configure\(' "$client_log"
 grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer' "$client_log"
 printf 'GTK4 Wayland smoke: compositor configured a native surface and the client attached a buffer\n'

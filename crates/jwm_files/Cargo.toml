@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 futures-channel = "=0.3.34"
 gtk4 = "=0.11.4"
+libc = "=0.2.191"
 jwm_file_core = { path = "../jwm_file_core" }
 jwm_file_index = { path = "../jwm_file_index" }
 jwm_markdown = { path = "../jwm_markdown" }
