@@ -107,6 +107,11 @@ selected direction; returning to Forward restores normal time progression.
 MPRIS reports reverse playback as a negative Rate and supports signed rates
 from -4× to -0.25× and 0.25× to 4×.
 
+For a clip with more than one audio track, choose **Settings → Audio tracks**
+or press **Ctrl+Alt+A**. The picker identifies tracks by number and shows
+their language and title when present, so duplicate titles can be distinguished.
+Switching tracks keeps the current file, queue and playback position.
+
 Queue entries can be selected directly, with paging for large queues; arrow
 keys and Enter work while a panel is open, Page Up/Down change pages, and Escape
 closes it. Settings includes hardware decoding, subtitle visibility/delay,
@@ -144,6 +149,7 @@ installs its UI; no third-party scripts or downloaded artwork are loaded.
 | Fullscreen | F |
 | Queue panel | L |
 | Subtitle selection panel | S |
+| Audio track selection panel | Ctrl+Alt+A |
 | Cycle subtitle track / toggle subtitle visibility | J / V |
 | Adjust subtitle delay | Z / X |
 | Quit player | Q |
