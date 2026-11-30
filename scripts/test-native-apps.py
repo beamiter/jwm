@@ -295,9 +295,28 @@ def main():
                 assert target.read_text() == f"Target {token}"
                 assert older.read_text() == f"Older {token}"
                 assert changed.read_text() == f"Updated {token}"
-                key("ctrl+w")
-                wait(lambda: notebook.poll() is not None, "Notebook result smoke did not close")
                 print("Managed Notes result switch, saved source and refreshed external note: PASS", flush=True)
+
+                before_new = set(notes_dir.glob("*.txt"))
+                key("End")
+                type_text(" dirty")
+                key("ctrl+n")
+
+                def created_note():
+                    added = set(notes_dir.glob("*.txt")) - before_new
+                    return next(iter(added)) if len(added) == 1 else None
+
+                created = wait(created_note, "Filtered Ctrl+N did not create exactly one note")
+                assert changed.read_bytes() == f"Updated {token} dirty".encode()
+                assert created.read_bytes() == b"", "New notebook file was not empty"
+                type_text("Fresh editor accepts input")
+                wait(lambda: created.read_bytes() == b"Fresh editor accepts input",
+                     "Ctrl+N did not return focus to the new note editor")
+                assert set(notes_dir.glob("*.txt")) - before_new == {created}
+                key("ctrl+w")
+                wait(lambda: notebook.poll() is not None, "Notebook result and creation smoke did not close")
+                print("Managed Notes dirty Ctrl+N with active filter, exact saved bytes and editor focus: PASS",
+                      flush=True)
 
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"

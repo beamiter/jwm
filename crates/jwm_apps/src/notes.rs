@@ -789,12 +789,19 @@ impl Notes {
     }
 
     pub fn new_note(&mut self) -> Result<(), String> {
-        self.save()?;
-        let path = create_note(&self.directory)?;
-        self.load(path)?;
+        // Save the predecessor before creating a file, but do not scan an
+        // obsolete filter on success. A new filter must hide the previous
+        // rows until its worker settles, even when they were painted.
+        let saved = self.persist().map_err(SaveError::message)?;
+        if let Err(error) = create_note(&self.directory).and_then(|path| self.load(path)) {
+            if saved {
+                self.refresh_notebook();
+            }
+            return Err(error);
+        }
         self.search = Editor::default();
-        self.refresh();
         self.list_scroll = 0.;
+        self.update_query();
         Ok(())
     }
     pub fn trash(&mut self) -> Result<(), String> {
@@ -824,6 +831,102 @@ impl Drop for Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_note_saves_before_creation_and_refreshes_only_the_new_filter() {
+        let dir = std::env::temp_dir().join(format!("jwm-new-note-bg-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.txt");
+        let decoy = dir.join("decoy.txt");
+        std::fs::write(&source, "needle original").unwrap();
+        std::fs::write(&decoy, "other note").unwrap();
+        let mut notes = Notes::new(Some(source.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        assert_eq!(notes.rows, [(source.clone(), "needle original".into())]);
+        let scans = notes.refreshes;
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+
+        notes.editor = Editor::new("needle saved".into());
+        notes.edited();
+        notes.new_note().unwrap();
+        let created = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_ne!(created, source);
+        assert_eq!(std::fs::read(&created).unwrap(), b"");
+        assert_eq!(std::fs::read(&source).unwrap(), b"needle saved");
+        assert!(notes.editor.text.is_empty() && notes.search.text.is_empty());
+        assert!(notes.search_pending());
+        assert!(notes.current_rows().is_none() && !notes.painted_refresh());
+        assert_eq!(notes.refreshes, scans);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(notes.poll_search());
+        assert!(notes.current_rows().is_some());
+        assert_eq!(notes.rows.len(), 3);
+        assert!(notes.rows.iter().any(|(p, _)| p == &decoy));
+
+        notes.editor.insert("unsaved");
+        notes.edited();
+        std::fs::write(&created, "external replacement").unwrap();
+        let paths = || std::fs::read_dir(&dir).unwrap().count();
+        let entries = paths();
+        assert!(notes.new_note().is_err());
+        assert_eq!(paths(), entries);
+        assert_eq!(notes.editor.text, "unsaved");
+        assert!(notes.dirty && !notes.search_pending());
+        assert_eq!(std::fs::read(&created).unwrap(), b"external replacement");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_note_keeps_the_saved_editor_and_old_filter_when_creation_fails() {
+        let dir = std::env::temp_dir().join(format!("jwm-new-note-error-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.txt");
+        let occupied = dir.join("not-a-directory");
+        std::fs::write(&source, "needle old").unwrap();
+        std::fs::write(&occupied, "do not replace").unwrap();
+        let mut notes = Notes::new(Some(source.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        let rows = notes.rows.clone();
+        let scans = notes.refreshes;
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+
+        notes.directory = occupied.clone();
+        notes.editor = Editor::new("needle saved".into());
+        notes.edited();
+        assert!(notes.new_note().is_err());
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path(),
+            Some(source.clone())
+        );
+        assert_eq!(notes.editor.text, "needle saved");
+        assert_eq!(std::fs::read(&source).unwrap(), b"needle saved");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"do not replace");
+        assert_eq!(notes.search.text, "needle");
+        assert!(!notes.dirty);
+        assert!(notes.painted_refresh() && notes.current_rows().is_none());
+        assert_eq!(notes.rows, rows);
+        assert_eq!(notes.refreshes, scans);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(notes.poll_search());
+        assert!(notes.current_rows().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reloading_changed_external_text_keeps_the_logical_caret() {
