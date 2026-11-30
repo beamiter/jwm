@@ -194,6 +194,12 @@ jobs:
           python3 tests/make-search-benchmark-corpus.py "$fixture/corpus" --files 100000
           export JWM_FILE_SEARCH_PILOT_ROOT="$fixture/corpus/search-root"
           cargo test --locked bench_ui::search_worker_100k -- --exact --ignored --nocapture
+          export JWM_FILE_SEARCH_PROFILE_FILES=100000
+          for mode in walk watch build attach; do
+            JWM_FILE_SEARCH_PROFILE_MODE="$mode" \
+              cargo test --locked index_worker::tests::search_build_breakdown \
+              -- --exact --ignored --nocapture
+          done
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             bash -eu -c 'export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"

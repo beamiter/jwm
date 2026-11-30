@@ -555,20 +555,23 @@ fn scoped_duplicate_search_pilot() {
         clock.disconnect(handler);
     };
     for cycle in 0..3 {
-        let first = Instant::now();
         let panel_title = "JWM Files · 查找子目录文件名";
         let find_panel = || {
             app.windows()
                 .into_iter()
                 .find(|w| w.is_mapped() && w.title().as_deref() == Some(panel_title))
         };
-        if cycle == 0 {
+        let first = if cycle == 0 {
             focus(&title);
+            let invoked = Instant::now();
             xdo(&["key", "--clearmodifiers", "ctrl+shift+f"]);
+            invoked
         } else {
+            let invoked = Instant::now();
             gtk::prelude::WidgetExt::activate_action(&window, "win.search-subdirectories", None)
                 .unwrap();
-        }
+            invoked
+        };
         until(|| find_panel().is_some());
         let panel = find_panel().expect("mapped native scoped search panel");
         let field = |name: &str| {
@@ -634,8 +637,14 @@ fn scoped_duplicate_search_pilot() {
             );
             assert!(results.row_at_index(2).is_none());
             painted(&panel);
-            let hits = start.elapsed();
+            let painted_at = Instant::now();
+            let hits = painted_at.saturating_duration_since(start);
             if keyboard {
+                println!(
+                    "JWM Files search task latency: shortcut-to-rows-ms={:.3}; submit-to-rows-ms={:.3}",
+                    display_ms(painted_at.saturating_duration_since(first)),
+                    display_ms(hits)
+                );
                 println!(
                     "GTK4 X11 recursive search keyboard: Ctrl+Shift+F and Return painted two exact Unicode paths; submit-to-rows-ms={:.3}",
                     display_ms(hits)

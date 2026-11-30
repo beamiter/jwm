@@ -426,6 +426,98 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in fresh-process search setup timing on a disposable corpus"]
+    fn search_build_breakdown() {
+        use jwm_file_core::{
+            DirectoryHandle, FileKind, IndexWatchSet, visit_local_index, visit_watched_local_index,
+        };
+        use jwm_file_index::NameIndex;
+
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+        let mode = std::env::var("JWM_FILE_SEARCH_PROFILE_MODE").unwrap();
+        let files = std::env::var("JWM_FILE_SEARCH_PROFILE_FILES")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let directories = match files {
+            10_000 => 607,
+            100_000 => 6_007,
+            _ => panic!("use the 10k or 100k search benchmark corpus"),
+        };
+        let identity = DirectoryHandle::open(&root).unwrap().identity();
+        let cancel = Cancellation::default();
+        let expected = [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt",
+        ]
+        .map(|path| path.as_bytes().to_vec());
+        let context = glib::MainContext::new();
+        let mut visited_files = 0;
+        let mut visit = |entry: jwm_file_core::IndexEntry<'_>| {
+            if entry.kind == FileKind::Regular {
+                visited_files += 1;
+            }
+        };
+        let started = Instant::now();
+        let (summary, elapsed) = match mode.as_str() {
+            "walk" => {
+                let summary = visit_local_index(&root, identity, OPTIONS, &cancel, &mut visit);
+                (summary.unwrap(), started.elapsed())
+            }
+            "watch" => {
+                let mut watches = IndexWatchSet::new().unwrap();
+                let summary = visit_watched_local_index(
+                    &root,
+                    identity,
+                    OPTIONS,
+                    &cancel,
+                    &mut watches,
+                    &mut visit,
+                );
+                let elapsed = started.elapsed();
+                assert!(!watches.unavailable());
+                (summary.unwrap(), elapsed)
+            }
+            "build" => {
+                let mut db = NameIndex::memory().unwrap();
+                let base = db.register(ROOT_SLOT, &root, identity).unwrap();
+                let mut watches = IndexWatchSet::new().unwrap();
+                let (scope, summary) = db
+                    .rebuild_watched(ROOT_SLOT, base, OPTIONS, &cancel, &mut watches)
+                    .unwrap();
+                let elapsed = started.elapsed();
+                assert!(!watches.unavailable());
+                assert_eq!(db.search(ROOT_SLOT, scope, "机房交接").unwrap(), expected);
+                (summary, elapsed)
+            }
+            "attach" => {
+                let (worker, ready) = IndexWorker::start(root, identity).unwrap();
+                let summary = context.block_on(ready).unwrap().unwrap();
+                let elapsed = started.elapsed();
+                assert!(!worker.limited_monitoring());
+                let page = context
+                    .block_on(worker.query("机房交接".into(), None, SearchOrder::Path).unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(page.paths, expected);
+                (summary, elapsed)
+            }
+            _ => panic!("profile mode must be walk, watch, build, or attach"),
+        };
+        assert!(!summary.incomplete);
+        assert_eq!(summary.excluded_mounts, 0);
+        assert_eq!(summary.observed_names, files + directories - 1);
+        assert_eq!(summary.read_directories, directories);
+        if matches!(mode.as_str(), "walk" | "watch") {
+            assert_eq!(visited_files, files);
+        }
+        println!(
+            "search-build-profile mode={mode} files={files} dirs={directories} fresh-process-ms={:.3}",
+            elapsed.as_secs_f64() * 1_000.0,
+        );
+    }
+
+    #[test]
     #[ignore = "opt-in actual filesystem rename-to-publication timing"]
     fn search_incremental_rename_benchmark() {
         let root = Fixture(std::env::temp_dir().join(format!(

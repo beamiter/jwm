@@ -52,11 +52,41 @@ The worker pilot runs without displaying a GTK window.
 
 The private X11 pilot needs `xdotool`. Its first search in a fresh process
 uses XTEST for Ctrl+Shift+F, paste of the exact Unicode query, and Return.
-It measures from Return to client after-paint of both distinct paths;
-the setup and paste are outside that interval. This first panel builds the
-index, but the build starts when the panel opens, before Return. Later
+It reports dispatch of Ctrl+Shift+F to client after-paint of both distinct
+paths, plus the narrower interval from dispatch of Return. The first includes
+the panel opening and scripted clipboard paste but excludes initial X11
+focus setup. The index starts when the panel opens, before Return. Later
 samples use GTK signals and can reuse the recent index for the same root.
 Keep these measurements separate; the controlled viewer is not an OS
 handler, and GTK client paint does not measure presentation to a monitor.
 Debug CI verifies correctness. Measure comparative performance on a fixed
 release reference machine using the task protocol above.
+
+## Optional cold index attribution
+
+Use a newly generated corpus as above. Each sample starts a separate process
+with no reusable index, but OS file caches are untouched. Run on a fixed
+release machine; rotate the mode order and report each trial and filesystem.
+
+```sh
+# From crates/jwm_files after generating the corpus:
+export JWM_FILE_SEARCH_PILOT_ROOT=/tmp/jwm-search-100k/search-root
+export JWM_FILE_SEARCH_PROFILE_FILES=100000
+cargo test --locked --release --no-run
+for modes in 'walk watch build attach' 'watch build attach walk' \
+             'build attach walk watch' 'attach walk watch build'; do
+  for mode in $modes; do
+    JWM_FILE_SEARCH_PROFILE_MODE="$mode" cargo test --locked --release \
+      index_worker::tests::search_build_breakdown -- --exact --ignored --nocapture || exit
+  done
+done
+```
+
+`walk` measures descriptor-relative enumeration only. `watch` adds directory
+watch setup. `build` also creates a fresh process-local SQLite database and
+commits the complete watched index. `attach` measures the actual UI worker
+from attachment through readiness, including mount checks and publication.
+All modes check identical corpus counts. The index modes also verify the two
+exact duplicate filenames after the timer stops. These timings overlap; the
+differences are diagnostic, not measured component durations. Do not compare
+them to input-to-paint or to a different file manager's search time.
