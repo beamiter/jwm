@@ -132,8 +132,10 @@ def main():
 
                 path = work / "red image.png"
                 Image.new("RGB", (400, 200), (240, 20, 20)).save(path)
-                last = work / "last red image.png"
-                Image.new("RGB", (120, 80), (240, 20, 20)).save(last)
+                last = work / "last red image.jpg"
+                exif = Image.Exif()
+                exif[274] = 6
+                Image.new("RGB", (80, 120), (240, 20, 20)).save(last, quality=95, exif=exif)
                 viewer = launch(args.bin_dir / "jwm-image-viewer", "--", path, last)
                 wait(lambda: window("org.jwm.ImageViewer"), "Native viewer app_id")
                 # Wait for decoded pixels, then change the view through real keys.
@@ -146,7 +148,7 @@ def main():
                 wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(last.name), "End selected last image")
                 wait(lambda: image_ratio("last-decoded", 3, 2), "End decoded new image")
                 type_keys("1")
-                wait(lambda: image_bounds("last") == (120, 80), "End image pixels")
+                wait(lambda: image_bounds("last") == (120, 80), "End JPEG pixels at EXIF-oriented actual size")
                 type_keys("-k", "Home")
                 wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(path.name), "Home selected first image")
                 wait(lambda: image_ratio("first-decoded", 2, 1), "Home decoded new image")
