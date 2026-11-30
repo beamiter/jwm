@@ -25,6 +25,10 @@ struct Report {
     effective_default: Option<String>,
     #[serde(default)]
     session_default: bool,
+    #[serde(default)]
+    session_policy: Option<String>,
+    #[serde(default)]
+    managed_by: Option<String>,
     query_error: Option<String>,
     pending_action: Option<String>,
     transaction: Option<String>,
@@ -47,9 +51,16 @@ impl Report {
             State::Disabled if self.query_error.is_some() => {
                 ("尚未托管。读取当前处理器后可以启用。", None)
             }
+            State::Disabled if self.session_policy.as_deref() == Some("disabled") => (
+                "已关闭 JWM 会话自动关联；重启、重新登录或升级后仍保留此选择。主动启用会重新选择 Files，并为本账号配置按需文件定位服务和通用目录关联。",
+                Some((
+                    Action::Enable(self.effective_default.clone().unwrap_or_default()),
+                    "重新启用默认文件管理器",
+                )),
+            ),
             State::Disabled if self.session_default => (
-                "JWM 会话已将 Files 设为本地目录默认应用。这里还可为本账号启用按需文件定位服务和通用目录关联。",
-                Some((Action::Enable(DESKTOP_ID.into()), "启用文件定位设置")),
+                "JWM 会话已将 Files 设为本地目录默认应用。请安装同版本辅助程序，以查看完整事务并持久关闭自动关联。",
+                None,
             ),
             State::Disabled if self.effective_default.as_deref() == Some(DESKTOP_ID) => {
                 ("桌面已选择 JWM Files。此选择由桌面设置管理。", None)
@@ -61,17 +72,21 @@ impl Report {
                     "设为默认文件管理器",
                 )),
             ),
+            State::Enabled if self.managed_by.as_deref() == Some("session") => (
+                "JWM 会话已将 Files 设为本地目录默认应用。撤销会恢复原目录偏好并持久关闭自动关联；重启、重新登录或升级后不会再次接管。",
+                managed(Action::Release, "撤销并关闭自动关联"),
+            ),
             State::Enabled => (
-                "已启用。撤销会恢复目录偏好和文件定位服务设置。",
-                managed(Action::Release, "撤销本次设置"),
+                "已启用。撤销会释放所记录的目录偏好和文件定位服务设置，并持久关闭会话自动关联；重启、重新登录或升级后不会再次接管。",
+                managed(Action::Release, "撤销并关闭自动关联"),
             ),
             State::UserModified => (
-                "托管后的设置或实际处理器已变化。撤销会保留后来选择的处理器。",
-                managed(Action::Release, "撤销本次设置"),
+                "托管后的设置或实际处理器已变化。撤销会保留后来选择的处理器，并持久关闭会话自动关联。",
+                managed(Action::Release, "撤销并关闭自动关联"),
             ),
             State::Unverified => (
-                "已记录设置。暂时无法验证当前处理器，仍可撤销。",
-                managed(Action::Release, "撤销本次设置"),
+                "已记录设置。暂时无法验证当前处理器，仍可撤销并持久关闭会话自动关联。",
+                managed(Action::Release, "撤销并关闭自动关联"),
             ),
             State::Interrupted => match self.pending_action.as_deref() {
                 Some("enable") => (
@@ -79,7 +94,7 @@ impl Report {
                     managed(Action::Recover, "恢复原设置"),
                 ),
                 Some("disable") => (
-                    "上次撤销中断。可以继续恢复目录偏好。",
+                    "上次撤销中断。自动关联保持关闭，可以继续释放所记录的设置并恢复目录偏好。",
                     managed(Action::Recover, "继续撤销"),
                 ),
                 Some("uninstall") => (
@@ -286,10 +301,8 @@ mod tests {
         report.effective_default = Some(DESKTOP_ID.into());
         assert!(report.choice().1.is_none());
         report.session_default = true;
-        assert_eq!(
-            report.choice().1.unwrap().0,
-            Action::Enable(DESKTOP_ID.into())
-        );
+        // An older helper cannot provide a reviewed aggregate release token.
+        assert!(report.choice().1.is_none());
         report.state = State::Unverified;
         assert!(report.choice().1.is_none());
         report.transaction = Some("reviewed".into());
@@ -313,6 +326,62 @@ mod tests {
     }
 
     #[test]
+    fn automatic_and_combined_defaults_offer_guarded_persistent_release() {
+        for owner in ["session", "explicit", "both"] {
+            for state in ["enabled", "user-modified", "unverified"] {
+                let mut report: Report = serde_json::from_value(serde_json::json!({
+                    "state": state,
+                    "effective_default": DESKTOP_ID,
+                    "scope_file": "/cfg/jwm-mimeapps.list",
+                    "session_default": true,
+                    "session_policy": "automatic",
+                    "managed_by": owner,
+                    "transaction": "both-journals-and-policy"
+                }))
+                .unwrap();
+                assert_eq!(
+                    report.choice().1.unwrap().0,
+                    Action::Release("both-journals-and-policy".into())
+                );
+                report.transaction = None;
+                assert!(report.choice().1.is_none());
+            }
+        }
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "state": "interrupted",
+            "effective_default": null,
+            "scope_file": "/cfg/jwm-mimeapps.list",
+            "session_policy": "disabled",
+            "pending_action": "disable",
+            "transaction": "compound-release"
+        }))
+        .unwrap();
+        assert_eq!(
+            report.choice().1.unwrap().0,
+            Action::Recover("compound-release".into())
+        );
+    }
+
+    #[test]
+    fn persistent_off_can_be_explicitly_reenabled_with_the_displayed_handler() {
+        for handler in [None, Some("org.example.Other.desktop"), Some(DESKTOP_ID)] {
+            let mut report: Report = serde_json::from_value(serde_json::json!({
+                "state": "disabled",
+                "effective_default": handler,
+                "scope_file": "/cfg/jwm-mimeapps.list",
+                "session_policy": "disabled"
+            }))
+            .unwrap();
+            assert_eq!(
+                report.choice().1.unwrap().0,
+                Action::Enable(handler.unwrap_or_default().into())
+            );
+            report.query_error = Some("unavailable".into());
+            assert!(report.choice().1.is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "requires the private XDG, D-Bus and Xvfb fixture in test-default-handler.py --gtk-dialog"]
     fn folder_default_dialog_round_trip() {
         let root =
@@ -331,8 +400,25 @@ mod tests {
         let inherited = root.join("system-config/mimeapps.list");
         let original = fs::read(&inherited).unwrap();
         let journal = root.join("state/jwm-files/default-handler-v1/state.json");
+        let automatic = root.join("state/jwm-files/jwm-session-default-v1/state.json");
         let previous = "org.jwm.TestPreviousFolder.desktop";
         let later = "org.jwm.TestLaterFolder.desktop";
+        let session_start = || {
+            let output = Command::new("jwm-files-default")
+                .args(["enable-jwm-session", "--json"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Report>(&output.stdout).unwrap()
+        };
+        assert_eq!(session_start().managed_by.as_deref(), Some("session"));
+        assert!(automatic.is_file());
+        assert!(!journal.exists());
         gtk::init().unwrap();
         let app = gtk::Application::builder()
             .application_id("org.jwm.TestFolderDefaultUI")
@@ -377,7 +463,18 @@ mod tests {
             button.emit_clicked();
         };
         let dialog = open();
+        wait(&dialog, DESKTOP_ID);
+        click(&dialog, gtk::ResponseType::Apply);
         wait(&dialog, previous);
+        assert!(!automatic.exists());
+        assert_eq!(
+            invoke(Action::Inspect).unwrap().session_policy.as_deref(),
+            Some("disabled")
+        );
+        // WM restart/login invokes the helper in a new process. It must not
+        // undo the automatic-only release made in this dialog.
+        assert_eq!(session_start().effective_default.as_deref(), Some(previous));
+        assert!(!automatic.exists());
         assert_eq!(open(), dialog);
         click(&dialog, gtk::ResponseType::Close);
         assert!(!journal.exists());
@@ -398,9 +495,14 @@ mod tests {
         click(&dialog, gtk::ResponseType::Apply);
         wait(&dialog, DESKTOP_ID);
         assert!(journal.is_file());
+        assert_eq!(
+            invoke(Action::Inspect).unwrap().session_policy.as_deref(),
+            Some("automatic")
+        );
         click(&dialog, gtk::ResponseType::Apply);
         wait(&dialog, previous);
         assert!(!journal.exists());
+        assert_eq!(session_start().effective_default.as_deref(), Some(previous));
         dialog.close();
         window.close();
     }

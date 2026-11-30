@@ -87,10 +87,20 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec python3-pil desktop-file-utils libglib2.0-bin
-      - name: Check opt-in folder defaults and interrupted recovery
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin
+      - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
-        run: python3 crates/jwm_files/tests/test-default-handler.py
+        run: |
+          python3 crates/jwm_files/tests/default-handler-regression.py \
+            --json-report "$RUNNER_TEMP/files-default-handler.json"
+      - name: Upload folder choice regression results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: files-default-handler
+          path: ${{ runner.temp }}/files-default-handler.json
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Build and drive the native browser
         working-directory: crates/jwm_files
         run: |
