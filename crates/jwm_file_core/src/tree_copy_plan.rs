@@ -6,12 +6,12 @@ use crate::{
 use std::path::{Path, PathBuf};
 
 const LIMIT: WalkOptions = WalkOptions {
-    entries: 8_192,
-    directories: 1_024,
-    depth: 32,
+    entries: 160_000,
+    directories: 8_192,
+    depth: 48,
     show_hidden: true,
 };
-const PATH_BYTES: usize = 4 * 1024 * 1024;
+const PATH_BYTES: usize = 64 * 1024 * 1024;
 const ROOT_PATH_BYTES: usize = 4_095;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,7 +41,7 @@ pub struct TreeCopyPlan {
 
 /// Preflight one observed real local folder, reading metadata but not bytes.
 /// Includes hidden/empty directories. Produces no partial plan, and refuses
-/// symlinks, special files and nested mounts. Call this off the UI thread.
+/// special files and nested mounts. Symbolic links are retained without following. Call this off the UI thread.
 pub fn plan_tree_copy(
     root: &Path,
     identity: FileIdentity,
@@ -121,7 +121,10 @@ fn plan(
             return;
         };
         remaining = left;
-        if !matches!(entry.kind, FileKind::Directory | FileKind::Regular) {
+        if !matches!(
+            entry.kind,
+            FileKind::Directory | FileKind::Regular | FileKind::Symlink
+        ) {
             rejected = Some(TreeCopyPlanError::Unsupported(entry.relative.to_owned()));
             return;
         }
@@ -247,16 +250,16 @@ mod tests {
     }
 
     #[test]
-    fn tree_plan_refuses_a_link_and_returns_no_partial_plan() {
+    fn tree_plan_retains_a_link_without_following_it() {
         let root = Fixture::new();
         let outside = Fixture::new();
         fs::write(root.0.join("regular"), b"inside").unwrap();
         fs::write(outside.0.join("external"), b"outside").unwrap();
         symlink(&outside.0, root.0.join("link")).unwrap();
-        let result = plan_tree_copy(&root.0, root.identity(), &Cancellation::default());
-        assert!(
-            matches!(result, Err(TreeCopyPlanError::Unsupported(path)) if path == Path::new("link"))
-        );
+        let plan = plan_tree_copy(&root.0, root.identity(), &Cancellation::default()).unwrap();
+        assert_eq!(plan.entries.len(), 2);
+        assert!(plan.entries.iter().any(|entry| entry.relative == Path::new("link")
+            && entry.kind == FileKind::Symlink));
         assert_eq!(fs::read(outside.0.join("external")).unwrap(), b"outside");
     }
 

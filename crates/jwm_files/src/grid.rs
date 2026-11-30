@@ -16,7 +16,7 @@ fn icon(kind: FileKind) -> &'static str {
 }
 
 pub(crate) fn new(
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     targets: Option<Rc<FolderRowTargets>>,
 ) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();

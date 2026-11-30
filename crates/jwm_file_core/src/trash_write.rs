@@ -3,7 +3,7 @@ mod restore_plan;
 pub use restore_plan::{HomeTrashRestoreOutcome, HomeTrashRestorePlan};
 
 use crate::{
-    Cancellation, DirectoryHandle, FileIdentity, RegularMoveSource,
+    Cancellation, DirectoryHandle, FileIdentity, FileKind, RegularMoveSource,
     trash_info::{encode_home_trash_info, trash_storage_key},
 };
 use rustix::{
@@ -64,12 +64,54 @@ fn trash_with(
     cancel: &Cancellation,
     before_publish: impl FnOnce(),
 ) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
+    trash_item_with(
+        source,
+        FileKind::Regular,
+        data_home,
+        local_deletion_date,
+        cancel,
+        before_publish,
+    )
+}
+
+/// Move one observed ordinary file, directory, or symbolic link into Home Trash.
+/// The selected entry is renamed without following symbolic links or traversing
+/// directory contents. Source and Home Trash must be on the same mount.
+pub fn trash_item_at_home(
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    data_home: &Path,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
+    trash_item_with(source, kind, data_home, local_deletion_date, cancel, || {})
+}
+
+pub(crate) fn trash_file_type(kind: FileKind) -> io::Result<FileType> {
+    match kind {
+        FileKind::Regular => Ok(FileType::RegularFile),
+        FileKind::Directory => Ok(FileType::Directory),
+        FileKind::Symlink => Ok(FileType::Symlink),
+        FileKind::Other => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+fn trash_item_with(
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    data_home: &Path,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+    before_publish: impl FnOnce(),
+) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
     let refused = HomeTrashWriteError::Refused;
+    let expected_type = trash_file_type(kind).map_err(refused)?;
     let source_path = source.displayed_parent.join(source.name);
     let trash_path = data_home.join("Trash");
     if !crate::mkdir::single_name(source.name)
         || source.name.len() > 255
         || source_path.starts_with(&trash_path)
+        || (kind == FileKind::Directory && trash_path.starts_with(&source_path))
     {
         return Err(refused(io::ErrorKind::InvalidInput.into()));
     }
@@ -78,7 +120,7 @@ fn trash_with(
     cancel
         .check()
         .map_err(|_| refused(io::ErrorKind::Interrupted.into()))?;
-    let pin = observe_source(&source).map_err(refused)?;
+    let pin = observe_source(&source, expected_type).map_err(refused)?;
     let data = DirectoryHandle::open_without_symlinks(data_home).map_err(refused)?;
     require_user_controlled(&data).map_err(refused)?;
     require_same_mount(&data, source.parent).map_err(refused)?;
@@ -96,7 +138,7 @@ fn trash_with(
     let attempted = (|| -> io::Result<()> {
         roots.revalidate(cancel)?;
         sidecar.verify(&roots)?;
-        check_source_name(&source)?;
+        check_source_name(&source, expected_type)?;
         cancel.check().map_err(|_| io::ErrorKind::Interrupted)?;
         fs::renameat_with(
             &source.parent.fd,
@@ -123,8 +165,10 @@ fn trash_with(
     }
     let independently_verified = roots.revalidate(&Cancellation::default()).is_ok()
         && sidecar.verify(&roots).is_ok()
-        && fs::statat(&roots.files.fd, &key, AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|published| identity(&published) == source.identity);
+        && fs::statat(&roots.files.fd, &key, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|published| {
+            identity(&published) == source.identity
+                && FileType::from_raw_mode(published.st_mode) == expected_type
+        });
     drop(pin);
     Ok(if independently_verified {
         HomeTrashWriteOutcome::Moved { storage_key: key }
@@ -191,22 +235,22 @@ fn identity(stat: &fs::Stat) -> FileIdentity {
     }
 }
 
-fn check_source_name(source: &RegularMoveSource<'_>) -> io::Result<()> {
+fn check_source_name(source: &RegularMoveSource<'_>, expected_type: FileType) -> io::Result<()> {
     let parent = DirectoryHandle::open_without_symlinks(source.displayed_parent)?;
     require_user_controlled(&parent)?;
     require_same_mount(&parent, source.parent)?;
     let entry = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)?;
     if parent.identity() != source.parent.identity()
         || identity(&entry) != source.identity
-        || FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
+        || FileType::from_raw_mode(entry.st_mode) != expected_type
     {
         return Err(io::Error::other("the selected Home Trash source changed"));
     }
     Ok(())
 }
 
-fn observe_source(source: &RegularMoveSource<'_>) -> io::Result<OwnedFd> {
-    check_source_name(source)?;
+fn observe_source(source: &RegularMoveSource<'_>, expected_type: FileType) -> io::Result<OwnedFd> {
+    check_source_name(source, expected_type)?;
     let fd = fs::openat(
         &source.parent.fd,
         source.name,
@@ -215,7 +259,7 @@ fn observe_source(source: &RegularMoveSource<'_>) -> io::Result<OwnedFd> {
     )?;
     let pinned = fs::fstat(&fd)?;
     if identity(&pinned) != source.identity
-        || FileType::from_raw_mode(pinned.st_mode) != FileType::RegularFile
+        || FileType::from_raw_mode(pinned.st_mode) != expected_type
     {
         return Err(io::Error::other("the selected Home Trash source changed"));
     }
@@ -498,6 +542,49 @@ mod tests {
     }
 
     const WHEN: &str = "2026-11-27T14:40:00";
+
+    #[test]
+    fn directory_and_link_trash_refuse_a_same_kind_replacement_before_publish() {
+        for kind in [FileKind::Directory, FileKind::Symlink] {
+            let temp = Fixture::new();
+            let origin = temp.0.join("source");
+            let data = temp.0.join("data");
+            files::create_dir(&origin).unwrap();
+            files::create_dir(&data).unwrap();
+            let outside = temp.0.join("target");
+            files::write(&outside, b"target retained").unwrap();
+            let leaf = origin.join("selected");
+            let retained = origin.join("retained");
+            let make_item = || match kind {
+                FileKind::Directory => files::create_dir(&leaf).unwrap(),
+                FileKind::Symlink => symlink(&outside, &leaf).unwrap(),
+                _ => unreachable!(),
+            };
+            make_item();
+            let parent = DirectoryHandle::open_without_symlinks(&origin).unwrap();
+            let source = selected(&parent, &origin, OsStr::new("selected"));
+            let original = source.identity;
+            assert!(
+                trash_item_with(source, kind, &data, WHEN, &Cancellation::default(), || {
+                    files::rename(&leaf, &retained).unwrap();
+                    make_item();
+                },)
+                .is_err()
+            );
+            let kept = files::symlink_metadata(&retained).unwrap();
+            assert_eq!((kept.dev(), kept.ino()), (original.device, original.inode));
+            assert_ne!(
+                files::symlink_metadata(&leaf).unwrap().ino(),
+                original.inode
+            );
+            assert_eq!(files::read(&outside).unwrap(), b"target retained");
+            assert_eq!(
+                files::read_dir(data.join("Trash/files")).unwrap().count(),
+                0
+            );
+            assert_eq!(files::read_dir(data.join("Trash/info")).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn home_trash_write_initializes_fresh_home_and_keeps_distinct_raw_revisions() {

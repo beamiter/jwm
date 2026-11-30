@@ -23,6 +23,8 @@ struct Report {
     scope_file: String,
     #[serde(deserialize_with = "Option::deserialize")]
     effective_default: Option<String>,
+    #[serde(default)]
+    session_default: bool,
     query_error: Option<String>,
     pending_action: Option<String>,
     transaction: Option<String>,
@@ -45,18 +47,22 @@ impl Report {
             State::Disabled if self.query_error.is_some() => {
                 ("尚未托管。读取当前处理器后可以启用。", None)
             }
+            State::Disabled if self.session_default => (
+                "JWM 会话已将 Files 设为本地目录默认应用。这里还可为本账号启用按需文件定位服务和通用目录关联。",
+                Some((Action::Enable(DESKTOP_ID.into()), "启用文件定位设置")),
+            ),
             State::Disabled if self.effective_default.as_deref() == Some(DESKTOP_ID) => {
                 ("桌面已选择 JWM Files。此选择由桌面设置管理。", None)
             }
             State::Disabled => (
-                "尚未托管。启用后，此桌面会优先用 JWM Files 打开本地文件夹。通用关联也可能影响本账户内未指定默认值的其他桌面。",
+                "启用后，此桌面会优先用 JWM Files 打开本地文件夹。本账户中的应用也可按需启动 Files 来定位文件。通用关联可能影响本账户内未指定默认值的其他桌面。",
                 Some((
                     Action::Enable(self.effective_default.clone().unwrap_or_default()),
                     "设为默认文件管理器",
                 )),
             ),
             State::Enabled => (
-                "已启用。撤销后会重新使用原有的目录偏好。",
+                "已启用。撤销会恢复目录偏好和文件定位服务设置。",
                 managed(Action::Release, "撤销本次设置"),
             ),
             State::UserModified => (
@@ -279,6 +285,11 @@ mod tests {
         report.query_error = None;
         report.effective_default = Some(DESKTOP_ID.into());
         assert!(report.choice().1.is_none());
+        report.session_default = true;
+        assert_eq!(
+            report.choice().1.unwrap().0,
+            Action::Enable(DESKTOP_ID.into())
+        );
         report.state = State::Unverified;
         assert!(report.choice().1.is_none());
         report.transaction = Some("reviewed".into());

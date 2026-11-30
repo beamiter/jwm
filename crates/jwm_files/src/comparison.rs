@@ -1,7 +1,8 @@
 //! An independent local comparison view with an explicit copy destination.
 //! It does not share the main view's navigation history.
+use crate::selection::PrimarySelectionExt;
 use crate::{
-    copy_ui::{CopyBuffer, paste_into},
+    copy_ui::{CopyBuffer, notice, paste_into},
     navigation::{Destination, Navigation},
     row_model::{FileRowModel, RowPresentation},
     wake::Wake,
@@ -51,7 +52,7 @@ impl State {
 fn browse_widgets(
     initial: PathBuf,
     source: &crate::Shared,
-    left_selection: &gtk::SingleSelection,
+    left_selection: &gtk::MultiSelection,
     check: &Rc<content_check::Check>,
     buffer: &CopyBuffer,
     copy_status: &gtk::Label,
@@ -105,7 +106,12 @@ fn browse_widgets(
             buffer.clone(),
             copy_status.clone(),
         );
-        move |_| {
+        move |button| {
+            let clipboard = gtk::prelude::WidgetExt::display(button).clipboard();
+            if !crate::system_transfer::owns(&clipboard) {
+                notice(&copy_status, "请在主文件列表粘贴其他应用的文件。");
+                return;
+            }
             let committed = {
                 let state = state.borrow();
                 state
@@ -374,7 +380,7 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     split: &gtk::Paned,
     source: &crate::Shared,
-    left_selection: &gtk::SingleSelection,
+    left_selection: &gtk::MultiSelection,
     status: &gtk::Label,
     copy_buffer: &CopyBuffer,
     copy_status: &gtk::Label,

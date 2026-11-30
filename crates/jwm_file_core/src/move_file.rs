@@ -7,7 +7,12 @@ use rustix::{
 };
 use std::{ffi::OsStr, io, path::Path};
 
+mod cross_mount;
 mod folder;
+pub use cross_mount::{
+    MoveAcrossError, MoveAcrossOutcome, move_folder_across_mounts_no_replace,
+    move_regular_across_mounts_no_replace, move_symlink_across_mounts_no_replace,
+};
 pub use folder::{FolderMoveError, FolderMoveOutcome, FolderMoveSource, move_folder_no_replace};
 
 pub struct RegularMoveSource<'a> {
@@ -124,6 +129,41 @@ fn move_regular_with(
     cancel: &Cancellation,
     rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
 ) -> Result<RegularMoveOutcome, RegularMoveError> {
+    move_leaf_with(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        FileType::RegularFile,
+        rename,
+    )
+}
+
+/// Move the selected symbolic link itself on one mount without following it.
+pub fn move_symlink_no_replace(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+) -> Result<RegularMoveOutcome, RegularMoveError> {
+    move_leaf_with(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        FileType::Symlink,
+        rename_regular,
+    )
+}
+
+fn move_leaf_with(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    kind: FileType,
+    rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
+) -> Result<RegularMoveOutcome, RegularMoveError> {
     if !crate::mkdir::single_name(source.name) || source.name.len() > 255 {
         return Err(RegularMoveError::InvalidName);
     }
@@ -147,7 +187,7 @@ fn move_regular_with(
     if identity(&before) != source.identity {
         return Err(RegularMoveError::SourceChanged);
     }
-    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+    if FileType::from_raw_mode(before.st_mode) != kind {
         return Err(RegularMoveError::NotRegular);
     }
     verify_parent(source.parent, source.displayed_parent)?;

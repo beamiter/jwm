@@ -1,8 +1,10 @@
 //! Local staging prototype, intended to sit inside the strict Home Trash provider.
 //! Preparing the plan only opens and reads descriptors.
-use super::{TrashWriteRoots, identity, require_same_mount, require_user_controlled};
+use super::{
+    TrashWriteRoots, identity, require_same_mount, require_user_controlled, trash_file_type,
+};
 use crate::{
-    Cancellation, DirectoryHandle, FileIdentity, FileKind, HomeTrashEntry, HomeTrashInfo,
+    Cancellation, DirectoryHandle, FileIdentity, HomeTrashEntry, HomeTrashInfo,
     copy::content_observation, parse_home_trash_info,
 };
 use rustix::{
@@ -26,6 +28,7 @@ pub struct HomeTrashRestorePlan {
     source: OwnedFd,
     storage_key: OsString,
     source_identity: FileIdentity,
+    source_type: FileType,
     source_version: [i128; 5],
     sidecar: SidecarWitness,
     path: PathBuf,
@@ -104,7 +107,8 @@ impl HomeTrashRestorePlan {
         cancel: &Cancellation,
     ) -> io::Result<Self> {
         check(cancel)?;
-        if entry.kind != FileKind::Regular || !crate::mkdir::single_name(&entry.name) {
+        let source_type = trash_file_type(entry.kind)?;
+        if !crate::mkdir::single_name(&entry.name) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let expected_info = entry.info.as_ref().ok_or(io::ErrorKind::InvalidData)?;
@@ -117,8 +121,7 @@ impl HomeTrashRestorePlan {
         )?;
         let before = fs::fstat(&source)?;
         let source_version = content_observation(&before);
-        if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
-            || !entry.matches_payload(&before)
+        if FileType::from_raw_mode(before.st_mode) != source_type || !entry.matches_payload(&before)
         {
             return Err(changed());
         }
@@ -152,6 +155,7 @@ impl HomeTrashRestorePlan {
             source,
             storage_key: entry.name.clone(),
             source_identity: entry.file,
+            source_type,
             source_version,
             sidecar,
             path,
@@ -197,7 +201,7 @@ impl HomeTrashRestorePlan {
         // change ctime, so check the still-held payload identity instead.
         let published = self.verify_parent().is_ok()
             && fs::statat(&self.parent.fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
-                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                FileType::from_raw_mode(stat.st_mode) == self.source_type
                     && identity(&stat) == self.source_identity
             });
         if !published {
@@ -235,7 +239,7 @@ impl HomeTrashRestorePlan {
             AtFlags::SYMLINK_NOFOLLOW,
         )?;
         for stat in [&pinned, &named] {
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            if FileType::from_raw_mode(stat.st_mode) != self.source_type
                 || identity(stat) != self.source_identity
                 || content_observation(stat) != self.source_version
             {

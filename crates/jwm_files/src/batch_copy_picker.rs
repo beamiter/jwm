@@ -1,8 +1,9 @@
-//! Explicit multi-selection without changing ordinary single-row shortcuts.
+//! Picker for an explicit batch of regular files.
 use crate::{
     Shared,
     copy_ui::{BatchSource, CopyBuffer, StoredCopy, notice},
     row_model::FileRowModel,
+    system_transfer,
     trash_ui::display_path,
 };
 use gtk::prelude::*;
@@ -207,6 +208,7 @@ fn show(
     let status = status.downgrade();
     let panel_ref = panel.downgrade();
     let buffer = buffer.clone();
+    let clipboard = gtk::prelude::WidgetExt::display(parent_window).clipboard();
     confirm.connect_clicked(move |_| {
         let (Some(state), Some(status), Some(panel)) =
             (state_ref.upgrade(), status.upgrade(), panel_ref.upgrade())
@@ -227,6 +229,7 @@ fn show(
         };
         if !current {
             buffer.replace(None);
+            system_transfer::clear_owned(&clipboard);
             notice(&status, "源目录已变化，未选定复制项目。请重新选择。");
             panel.close();
             return;
@@ -234,6 +237,14 @@ fn show(
         let Some(files) = selected_files(&selection, &snapshot) else {
             return;
         };
+        let paths = files
+            .iter()
+            .map(|(name, _)| path.join(name))
+            .collect::<Vec<_>>();
+        if let Err(error) = system_transfer::publish(&clipboard, &paths, false) {
+            notice(&status, error);
+            return;
+        }
         let count = files.len();
         buffer.replace(Some(StoredCopy::Batch(BatchSource {
             parent: held.clone(),

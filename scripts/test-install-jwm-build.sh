@@ -6,7 +6,7 @@ TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/jwm-build-test.XXXXXXXX")
 TEST_HOST_PATH=$PATH
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 REPO="$TEST_ROOT/project space"
-mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
+mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/crates/jwm_files/data" "$REPO/crates/jwm_files/scripts" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
 cp "$ROOT/packaging/69-jwm-touchpad-gestures.rules" "$REPO/packaging/"
 cp "$ROOT/scripts/install-jwm.sh" "$ROOT/scripts/install-wallpapers.sh" "$ROOT/scripts/jwm-toggle-sidebar-mode" "$ROOT/scripts/jwm-display-preview" "$ROOT/scripts/install-eva.sh" "$REPO/scripts/"
 cp "$ROOT/scripts/set-jwm-defaults.py" "$REPO/scripts/"
@@ -32,7 +32,9 @@ touch "$REPO/bars/tao_glow_bar/Cargo.toml" "$REPO/bridge/Cargo.toml" "$REPO/brid
 touch "$REPO/bars/xilem_bar/Cargo.toml" "$REPO/bars/tao_pixels_bar/Cargo.toml" "$REPO/bars/tauri_leptos_bar/Cargo.toml" "$REPO/crates/jwm_shell/Cargo.toml"
 cp "$ROOT/bridge/dist/jwm-player.desktop" "$ROOT/bridge/dist/jwm-video.desktop" "$REPO/bridge/dist/"
 cp "$ROOT/crates/jwm_apps/dist/"*.desktop "$REPO/crates/jwm_apps/dist/"
-touch "$REPO/crates/jwm_apps/Cargo.toml"
+touch "$REPO/crates/jwm_apps/Cargo.toml" "$REPO/crates/jwm_files/Cargo.toml"
+cp "$ROOT/crates/jwm_files/data/org.jwm.Files.desktop" "$REPO/crates/jwm_files/data/"
+cp "$ROOT/crates/jwm_files/scripts/jwm-files-default" "$REPO/crates/jwm_files/scripts/"
 cat > "$TEST_ROOT/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -47,13 +49,22 @@ while (($#)); do
         --target-dir) target=$2; shift 2 ;;
         --release) profile=release; shift ;;
         -p) package=$2; shift 2 ;;
-        --manifest-path) [[ $2 != */jwm_apps/Cargo.toml ]] || package=jwm-apps; shift 2 ;;
+        --manifest-path)
+            case "$2" in
+                */jwm_apps/Cargo.toml) package=jwm-apps ;;
+                */jwm_files/Cargo.toml) package=jwm-files ;;
+            esac
+            shift 2 ;;
         *) shift ;;
     esac
 done
 [[ $command == build ]] || exit 0
 if [[ $package == jwm-apps && $SCENARIO == apps-failure ]]; then
     echo 'error: native apps compilation failure' >&2
+    exit 101
+fi
+if [[ $package == jwm-files && $SCENARIO == files-failure ]]; then
+    echo 'error: Files compilation failure' >&2
     exit 101
 fi
 if [[ $package == jwm-bridge && $SCENARIO == bridge-failure ]]; then
@@ -80,9 +91,10 @@ if [[ $package == jwm && $SCENARIO =~ ^(missing|repeated|ordinary|tee-cargo)$ ]]
     fi
 fi
 mkdir -p "$target/$profile"
-for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer; do
+for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer jwm-files; do
     [[ $SCENARIO != player-missing || $binary != jwm-player ]] || continue
     [[ $SCENARIO != apps-missing || $binary != jwm-image-viewer ]] || continue
+    [[ $SCENARIO != files-missing || $binary != jwm-files ]] || continue
     printf '#!/bin/sh\nexit 0\n' > "$target/$profile/$binary"
     chmod +x "$target/$profile/$binary"
 done
@@ -99,6 +111,9 @@ fi
 if [[ $SCENARIO == apps-install-failure && $* == *jwm-image-viewer* ]]; then
     exit 73
 fi
+if [[ $SCENARIO == files-install-failure && $* == *jwm-files* ]]; then
+    exit 73
+fi
 STUB
 cat > "$TEST_ROOT/bin/install" <<'STUB'
 #!/usr/bin/env bash
@@ -113,6 +128,7 @@ cat > "$TEST_ROOT/bin/pkg-config" <<'STUB'
 #!/usr/bin/env bash
 if [[ ( $SCENARIO == eva-deps-failure || $SCENARIO == eva-skip ) && $* == *libpulse* ]]; then exit 1; fi
 if [[ $SCENARIO == apps-deps-failure && $* == *pangocairo* ]]; then exit 1; fi
+if [[ $SCENARIO == files-deps-failure && $* == *gtk4* ]]; then exit 1; fi
 if [[ $SCENARIO == tauri-webkit-old ]]; then
     case "$*" in
         '--atleast-version=2.52.6 webkit2gtk-4.1') exit 1 ;;
@@ -209,6 +225,10 @@ run_case() {
         for desktop in org.jwm.Notes.desktop org.jwm.ImageViewer.desktop; do
             grep -Fq "install -Dm644 $REPO/crates/jwm_apps/dist/$desktop /usr/local/share/applications/$desktop" "$CASE_DIR/system.log" || fail "native app desktop entry missing: $desktop"
         done
+        grep -Fq "build <--locked> <--manifest-path> <$REPO/crates/jwm_files/Cargo.toml> <--target-dir> <$resolved/files>" "$CASE_DIR/cargo.log" || fail 'Files standalone build missing'
+        grep -Fq "install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files binary missing'
+        grep -Fq "install -m755 $REPO/crates/jwm_files/scripts/jwm-files-default /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files default helper missing'
+        grep -Fq "install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.desktop /usr/local/share/applications/org.jwm.Files.desktop" "$CASE_DIR/system.log" || fail 'Files desktop entry missing'
         grep -Fq '69-jwm-touchpad-gestures.rules /usr/lib/udev/rules.d/69-jwm-touchpad-gestures.rules' "$CASE_DIR/system.log" || fail 'touchpad access rule not installed'
         for desktop in jwm-player.desktop jwm-video.desktop; do
             grep -Fq "install -Dm644 $REPO/bridge/dist/$desktop /usr/local/share/applications/$desktop" "$CASE_DIR/system.log" || fail "player desktop entry missing: $desktop"
@@ -259,10 +279,10 @@ run_case() {
             [[ $(cat "$CASE_DIR/config/jwm/wallpapers/01-fixture.png") == "bundled fixture" ]] || fail 'bundled wallpaper install missing'
         fi
     else
-        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != eva-* ]]; then
+        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != files-* && $scenario != eva-* ]]; then
             [[ ! -e $CASE_DIR/system.log ]] || fail 'failed build installed system files'
         fi
-        if [[ $scenario == apps-* ]]; then
+        if [[ $scenario == apps-* || $scenario == files-* ]]; then
             [[ ! -e $CASE_DIR/config/jwm-mimeapps.list ]] || fail 'failed native app install changed defaults'
         fi
     fi
@@ -309,6 +329,10 @@ run_case apps-failure release 'apps failed target' 101
 run_case apps-missing debug 'apps missing target' 1
 run_case apps-install-failure release 'apps install failed target' 73
 run_case apps-deps-failure release 'apps missing Cairo target' 1
+run_case files-failure release 'Files failed target' 101
+run_case files-missing debug 'Files missing target' 1
+run_case files-install-failure release 'Files install failed target' 73
+run_case files-deps-failure release 'Files missing GTK4 target' 1
 run_case eva-no-bus release 'Eva no session target' 0
 run_case eva-no-graphical debug 'Eva no graphical session target' 0
 run_case eva-skip debug 'Eva skipped target' 0 --skip-eva

@@ -64,7 +64,7 @@ jobs:
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
             shellcheck libglib2.0-bin xdg-utils \
             libfontconfig1-dev libfreetype-dev libvulkan-dev \
-            libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev libgtk-4-dev
+            libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev libgtk-4-dev libjpeg-dev
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c  # stable

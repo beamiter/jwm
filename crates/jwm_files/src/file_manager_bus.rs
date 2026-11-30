@@ -1,4 +1,4 @@
-//! Opt-in FileManager1 local folder and item reveal requests; no bus activation or replacing an owner.
+//! Opt-in FileManager1 requests and the reversible per-user activated service.
 use crate::native_path::{BUS_URI_LIMIT, local_file_uri};
 use gtk4 as gtk;
 use gtk4::{gio, glib, prelude::*};
@@ -11,6 +11,9 @@ use std::{
 
 const NAME: &str = "org.freedesktop.FileManager1";
 const PATH: &str = "/org/freedesktop/FileManager1";
+const CONTROL_NAME: &str = "org.jwm.Files.DefaultService";
+const CONTROL_XML: &str =
+    "<node><interface name='org.jwm.Files.Service'><method name='Release'/></interface></node>";
 const MAX_STARTUP_BYTES: usize = 1024;
 const MAX_REQUEST_BYTES: usize =
     (BUS_URI_LIMIT + 16) * crate::WINDOW_LIMIT + MAX_STARTUP_BYTES + 32;
@@ -31,7 +34,7 @@ fn native_folders(values: &[String]) -> Result<Vec<PathBuf>, &'static str> {
     Ok(paths)
 }
 
-fn request_paths(parameters: &glib::Variant) -> Result<Vec<PathBuf>, &'static str> {
+fn request_paths(parameters: &glib::Variant) -> Result<(Vec<PathBuf>, String), &'static str> {
     // Bound the serialized size before copying any untrusted strings into Rust.
     if parameters.size() > MAX_REQUEST_BYTES {
         return Err("folder request exceeds the maximum size");
@@ -39,10 +42,24 @@ fn request_paths(parameters: &glib::Variant) -> Result<Vec<PathBuf>, &'static st
     let (values, startup) = parameters
         .get::<(Vec<String>, String)>()
         .ok_or("expected folder URI list and startup ID")?;
-    if startup.len() > MAX_STARTUP_BYTES {
-        return Err("startup ID is too large");
+    if startup.len() > MAX_STARTUP_BYTES || startup.chars().any(char::is_control) {
+        return Err("startup ID is too large or contains control characters");
     }
-    native_folders(&values)
+    native_folders(&values).map(|paths| (paths, startup))
+}
+
+fn present_new_windows(app: &gtk::Application, previous: &[gtk::Window], startup: &str) {
+    if startup.is_empty() {
+        return;
+    }
+    for window in app
+        .windows()
+        .into_iter()
+        .filter(|window| !previous.contains(window))
+    {
+        window.set_startup_id(startup);
+        window.present();
+    }
 }
 
 #[derive(Default)]
@@ -50,6 +67,9 @@ struct Binding {
     owns: Cell<bool>,
     object: RefCell<Option<(gio::DBusConnection, gio::RegistrationId)>>,
     owner: RefCell<Option<gio::OwnerId>>,
+    control_owner: RefCell<Option<gio::OwnerId>>,
+    control_object: RefCell<Option<(gio::DBusConnection, gio::RegistrationId)>>,
+    hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 
 impl Binding {
@@ -59,6 +79,13 @@ impl Binding {
             gio::bus_unown_name(owner);
         }
         self.remove_object();
+        if let Some(owner) = self.control_owner.take() {
+            gio::bus_unown_name(owner);
+        }
+        if let Some((connection, object)) = self.control_object.take() {
+            let _ = connection.unregister_object(object);
+        }
+        self.hold.take();
     }
 
     fn remove_object(&self) {
@@ -73,8 +100,58 @@ pub(super) fn install(
     copy_buffer: crate::copy_ui::CopyBuffer,
     home: PathBuf,
     special: [(glib::UserDirectory, Option<PathBuf>); 2],
+    activated: bool,
 ) {
     let binding = Rc::new(Binding::default());
+    if activated {
+        binding.hold.replace(Some(app.hold()));
+        let weak = Rc::downgrade(&binding);
+        let lost = weak.clone();
+        let owner = gio::bus_own_name(
+            gio::BusType::Session,
+            CONTROL_NAME,
+            gio::BusNameOwnerFlags::DO_NOT_QUEUE,
+            move |connection, _| {
+                let Some(binding) = weak.upgrade() else {
+                    return;
+                };
+                let Ok(node) = gio::DBusNodeInfo::for_xml(CONTROL_XML) else {
+                    return;
+                };
+                let Some(interface) = node.lookup_interface("org.jwm.Files.Service") else {
+                    return;
+                };
+                let weak = Rc::downgrade(&binding);
+                let registration = connection
+                    .register_object(PATH, &interface)
+                    .method_call(move |_, _, _, _, method, _, invocation| {
+                        if method == "Release" {
+                            invocation.return_value(Some(&().to_variant()));
+                            if let Some(binding) = weak.upgrade() {
+                                binding.stop();
+                            }
+                        }
+                    })
+                    .build();
+                match registration {
+                    Ok(object) => {
+                        binding.control_object.replace(Some((connection, object)));
+                    }
+                    Err(error) => {
+                        eprintln!("FileManager1 release endpoint unavailable: {error}");
+                        binding.stop();
+                    }
+                }
+            },
+            |_, _| {},
+            move |_, _| {
+                if let Some(binding) = lost.upgrade() {
+                    binding.stop();
+                }
+            },
+        );
+        binding.control_owner.replace(Some(owner));
+    }
     let app_weak = app.downgrade();
     let bus_acquired = {
         let binding = Rc::downgrade(&binding);
@@ -113,7 +190,7 @@ pub(super) fn install(
                         return;
                     }
                     let paths = request_paths(&parameters);
-                    let paths = match paths {
+                    let (paths, startup) = match paths {
                         Ok(paths) => paths,
                         Err(reason) => {
                             invocation.return_dbus_error(
@@ -123,6 +200,7 @@ pub(super) fn install(
                             return;
                         }
                     };
+                    let previous_windows = app.windows();
                     if method == "ShowItemProperties" {
                         if paths.len() != 1 {
                             invocation.return_dbus_error(
@@ -141,6 +219,7 @@ pub(super) fn install(
                             );
                             return;
                         }
+                        present_new_windows(&app, &previous_windows, &startup);
                         invocation.return_value(Some(&().to_variant()));
                         return;
                     }
@@ -201,11 +280,13 @@ pub(super) fn install(
                                 complete: Some(complete),
                             }),
                         );
+                        present_new_windows(&app, &previous_windows, &startup);
                         return;
                     }
                     for path in paths {
                         crate::open_window(&app, &path, &home, &special, &copy_buffer);
                     }
+                    present_new_windows(&app, &previous_windows, &startup);
                     invocation.return_value(Some(&().to_variant()));
                 })
                 .build();
@@ -268,6 +349,13 @@ mod tests {
                 .is_err()
         );
         assert!(request_paths(&(vec!["file:///a"],).to_variant()).is_err());
+        assert!(request_paths(&(vec!["file:///a"], "bad\nstartup").to_variant()).is_err());
+        assert_eq!(
+            request_paths(&(vec!["file:///a"], "token_TIME123").to_variant())
+                .unwrap()
+                .1,
+            "token_TIME123"
+        );
     }
 
     #[test]

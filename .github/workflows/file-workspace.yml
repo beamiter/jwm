@@ -56,6 +56,15 @@ jobs:
         working-directory: crates/jwm_file_core
         run: bash tests/move-intent-ext4.sh
 
+      - name: Install removable volume filesystem tools
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        run: bash scripts/ci-install-deps.sh dosfstools exfatprogs
+
+      - name: Verify copy and cross-volume moves on disposable FAT volumes
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: crates/jwm_file_core
+        run: bash tests/portable-volumes.sh
+
   gtk-browser:
     name: File Workspace GTK4 browser
     runs-on: ubuntu-24.04
@@ -97,6 +106,20 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+      - name: Verify clipboard and external URI drag across real processes
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 2400x1000x24 -nolisten tcp -noreset' \
+            cargo test --locked system_transfer::tests::clipboard_reads_other_process_and_tracks_ownership -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 2400x1000x24 -nolisten tcp -noreset' \
+            cargo test --locked system_transfer::tests::external_uri_drag_copies_exact_file_between_processes -- --exact --ignored --nocapture
+      - name: Verify opt-in FileManager1 activation and reversible release
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: python3 tests/default-service-smoke.py "$PWD/target/debug/jwm-files"
       - name: Verify rapid GTK bookmark reopen and worker release
         working-directory: crates/jwm_files
         timeout-minutes: 3

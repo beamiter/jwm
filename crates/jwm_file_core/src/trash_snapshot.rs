@@ -1,8 +1,9 @@
 //! Home Trash inspection and recovering a copy without modifying Trash.
 use crate::copy::content_observation;
 use crate::{
-    Cancellation, CopyDestination, CopyError, CopyReceipt, CopySource, DirectoryHandle,
-    FileIdentity, FileKind, HomeTrashInfo, TRASH_INFO_LIMIT, parse_home_trash_info,
+    Cancellation, CopyDestination, CopyError, CopyReceipt, CopySource, DirectoryChange,
+    DirectoryHandle, DirectoryWatch, FileIdentity, FileKind, HomeTrashInfo, TRASH_INFO_LIMIT,
+    parse_home_trash_info,
 };
 use rustix::{
     fd::{AsRawFd, OwnedFd},
@@ -171,6 +172,8 @@ fn directory_observation(directory: &OwnedFd) -> io::Result<(FileIdentity, [i128
 pub struct HomeTrashCursor {
     data_home: PathBuf,
     directories: TrashDirectories,
+    files_watch: DirectoryWatch,
+    info_watch: DirectoryWatch,
     files_at_start: (FileIdentity, [i128; 5]),
     info_at_start: (FileIdentity, [i128; 5]),
     iterate: Dir,
@@ -184,12 +187,18 @@ impl HomeTrashCursor {
         let Some((files, info)) = open_home_trash(data_home)? else {
             return Ok(None);
         };
+        // Several namespace changes can share one filesystem timestamp. Arm
+        // before observing either directory so queued events also expire pages.
+        let files_watch = DirectoryWatch::from_fd(&files)?;
+        let info_watch = DirectoryWatch::from_fd(&info)?;
         let files_at_start = directory_observation(&files)?;
         let info_at_start = directory_observation(&info)?;
         let iterate = Dir::read_from(&files)?;
         Ok(Some(Self {
             data_home: data_home.to_path_buf(),
             directories: TrashDirectories { files, info },
+            files_watch,
+            info_watch,
             files_at_start,
             info_at_start,
             iterate,
@@ -206,6 +215,8 @@ impl HomeTrashCursor {
             || directory_observation(&info)? != self.info_at_start
             || directory_observation(&self.directories.files)? != self.files_at_start
             || directory_observation(&self.directories.info)? != self.info_at_start
+            || self.files_watch.read_change()? != DirectoryChange::Unchanged
+            || self.info_watch.read_change()? != DirectoryChange::Unchanged
         {
             return Err(io::Error::other("home Trash changed; refresh to continue"));
         }
