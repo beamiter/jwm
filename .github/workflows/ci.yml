@@ -103,10 +103,11 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Test bounded dependency installation without network
+      - name: Test CI setup and acceptance verification without network
         run: |
           /usr/bin/python3 scripts/test-ci-install-deps.py -v
           /usr/bin/python3 scripts/test-ci-prefetch-cjk.py -v
+          /usr/bin/python3 scripts/test-rust-preflight-runs.py -v
 
       - name: Install shell test dependencies
         timeout-minutes: 10

@@ -67,6 +67,11 @@ each manifest with 1.92.0 and stable. The root repository selects stable with
 Files test helpers inherit `RUSTUP_TOOLCHAIN=1.92.0`. A toolchain installation
 banner alone does not identify the compiler used for the next command.
 
+For interactive Files smoke tests, Weston gets its input seat from a private
+Xvfb display. The GTK processes have no X11 display and use the Wayland socket.
+The fresh-process benchmarks use the headless Weston backend with Pixman. The
+separate native inter-window drag test runs inside JWM's nested compositor.
+
 For integration, push a fast-forward candidate to `ci/rust-preflight` and record
 its full commit ID. Review the checker's output before advancing master to that
 exact commit. Run the checker again for the master push. Each invocation reads

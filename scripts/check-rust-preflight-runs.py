@@ -2,11 +2,14 @@
 """Verify GitHub Actions acceptance for one full SHA on a push or manual dispatch."""
 
 import argparse
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 import json
 import os
 import re
 import sys
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -60,7 +63,58 @@ REQUIRED = {
 }
 
 
-def pages(repo, endpoint, key):
+def rate_delay(headers):
+    # GitHub may give either a relative Retry-After or an absolute reset epoch.
+    delays = []
+    retry = headers.get("Retry-After")
+    if retry:
+        try:
+            delays.append(int(retry))
+        except ValueError:
+            try:
+                delays.append(parsedate_to_datetime(retry).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    reset = headers.get("X-RateLimit-Reset", "")
+    if headers.get("X-RateLimit-Remaining") == "0" and reset.isdecimal():
+        delays.append(int(reset) - time.time())
+    return max(1, *delays) if delays else None
+
+
+def fetch_page(request, deadline):
+    backoff = 3
+    while True:
+        timeout = 30
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("Actions receipt verification deadline reached")
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            rate_limited = exc.code == 429 or (
+                exc.code == 403 and (
+                    exc.headers.get("X-RateLimit-Remaining") == "0"
+                    or exc.headers.get("Retry-After") is not None
+                )
+            )
+            exc.close()
+            if not rate_limited and not 500 <= exc.code < 600:
+                raise
+            reason = f"GitHub API rate limit (HTTP {exc.code})" if rate_limited else str(exc)
+            delay = rate_delay(exc.headers) or (60 if rate_limited else backoff)
+        except (URLError, ConnectionError, TimeoutError, IncompleteRead) as exc:
+            reason, delay = str(exc), backoff
+
+        if deadline is None or delay >= deadline - time.monotonic():
+            raise OSError(f"{reason}; next retry in {delay:.0f}s exceeds the wait budget")
+        print(f"{reason}; retrying the request in {delay:.0f}s", file=sys.stderr, flush=True)
+        time.sleep(delay)
+        backoff = min(30, backoff * 2)
+
+
+def pages(repo, endpoint, key, deadline=None):
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     base = f"https://api.github.com/repos/{repo}/actions/{endpoint}"
     rows = []
@@ -69,8 +123,7 @@ def pages(repo, endpoint, key):
         request = Request(f"{base}&page={number}", headers={"Accept": "application/vnd.github+json"})
         if token:
             request.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urlopen(request, timeout=30) as response:
-            page = json.load(response)
+        page = fetch_page(request, deadline)
         rows.extend(page[key])
         if len(rows) == page["total_count"] and len({row["id"] for row in rows}) == len(rows):
             return rows
@@ -100,10 +153,10 @@ def job_problems(jobs, required):
     return problems
 
 
-def inspect(repo, sha, ref, event, checked):
+def inspect(repo, sha, ref, event, checked, deadline=None):
     query = urlencode({"head_sha": sha, "branch": ref, "event": event, "per_page": 100})
     latest = {}
-    for run in pages(repo, f"runs?{query}", "workflow_runs"):
+    for run in pages(repo, f"runs?{query}", "workflow_runs", deadline):
         if (run["head_sha"], run["head_branch"], run["event"]) != (sha, ref, event):
             continue
         path = run["path"]
@@ -122,7 +175,7 @@ def inspect(repo, sha, ref, event, checked):
             continue
         key = (run["id"], attempt, run["conclusion"])
         if key not in checked:
-            jobs = pages(repo, f"runs/{run['id']}/attempts/{attempt}/jobs?per_page=100", "jobs")
+            jobs = pages(repo, f"runs/{run['id']}/attempts/{attempt}/jobs?per_page=100", "jobs", deadline)
             for job in jobs:
                 if (job["head_sha"], job["run_id"], job["run_attempt"]) != (sha, run["id"], attempt):
                     raise ValueError(f"job belongs to another SHA, run or attempt: {job['html_url']}")
@@ -151,17 +204,22 @@ def main():
         parser.error("--repo must be OWNER/REPO")
     sha = args.sha.lower()
     print(f"{args.repo} {args.ref} {args.event} {sha}", flush=True)
-    deadline = time.monotonic() + args.wait
+    deadline = time.monotonic() + args.wait if args.wait else None
+    interval = 30 if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") else 90
     checked, previous = {}, None
     while True:
-        status, report = inspect(args.repo, sha, args.ref, args.event, checked)
+        status, report = inspect(args.repo, sha, args.ref, args.event, checked, deadline)
         if report != previous:
             print(report, flush=True)
             previous = report
-        remaining = deadline - time.monotonic()
-        if status != 2 or remaining <= 0:
+        if status != 2 or deadline is None:
             return status
-        time.sleep(min(30, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return status
+        time.sleep(min(interval, remaining))
+        if time.monotonic() >= deadline:
+            return status
 
 
 if __name__ == "__main__":
