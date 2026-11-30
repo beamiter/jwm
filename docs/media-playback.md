@@ -114,7 +114,9 @@ Switching tracks keeps the current file, queue and playback position.
 
 Opening **Queue** brings the playing entry into view, without interrupting
 playback. Use the arrow keys to browse, Page Up/Down to change pages, and
-Home/End to jump to the first or last row. Browsing does not start another file;
+Home/End to jump to the first or last row. If the queue is reordered while open,
+keyboard focus follows the same entry, including duplicate filenames.
+Browsing does not start another file;
 press Enter to play the chosen row or Escape to close the panel.
 Settings includes hardware decoding, subtitle visibility/delay,
 always-on-top, and playback statistics. **Top bar** and **Bottom bar** each offer

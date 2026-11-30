@@ -304,7 +304,26 @@ class PlayerUI(unittest.TestCase):
         time.sleep(.12)
         self.assertEqual(self.command('get_property', 'playlist-pos'), 9)
         self.command('keypress', 'ENTER')
-        self.wait('playlist-pos', lambda value: value == 0)
+        self.wait('playlist-playing-pos', lambda value: value == 0)
+
+        # Navigate one row, then move the focused duplicate while the Queue
+        # remains open. The underlying decoder must stay on the old entry.
+        self.command('set_property', 'pause', True)
+        queue = self.command('get_property', 'playlist')
+        original = queue[0]['id']
+        focused = queue[1]['id']
+        self.assertEqual(queue[0]['filename'], queue[1]['filename'])
+        self.assertNotEqual(original, focused)
+        self.command('keypress', 'DOWN')
+        self.command('playlist-move', 1, 9)
+        live = self.wait('playlist', lambda rows: rows and rows[1]['id'] != focused)
+        focused_pos = next(i for i, row in enumerate(live) if row['id'] == focused)
+        self.assertGreater(focused_pos, 1)
+        self.assertEqual(live[self.command('get_property', 'playlist-playing-pos')]['id'], original)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.command('keypress', 'ENTER')
+        self.wait('playlist-playing-pos', lambda value: value == focused_pos)
+        self.assertEqual(self.command('get_property', 'playlist')[focused_pos]['id'], focused)
         self.command('keypress', 'ESC')
         self.assertEqual(self.command('get_property', 'playlist-count'), 10)
         self.assert_lua_healthy()
