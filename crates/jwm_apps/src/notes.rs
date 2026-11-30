@@ -548,17 +548,13 @@ impl Notes {
         Ok(true)
     }
     pub fn save(&mut self) -> Result<(), String> {
-        self.save_explicitly().map_err(SaveError::message)
+        self.save_with_refresh().map_err(SaveError::message)
     }
-    pub(crate) fn save_explicitly(&mut self) -> Result<(), SaveError> {
-        if self.persist()? && self.managed {
-            self.refresh();
-        }
-        Ok(())
-    }
-    /// Complete the write before acknowledging it, but rebuild the notebook
-    /// results off the input loop. The existing worker cancels older scans.
-    pub(crate) fn autosave(&mut self) -> Result<(), SaveError> {
+
+    /// Acknowledge the completed write immediately, but rebuild the notebook
+    /// on its existing worker. Explicit save, close and autosave share this
+    /// ordering; callers still decide how to present save failures.
+    pub(crate) fn save_with_refresh(&mut self) -> Result<(), SaveError> {
         if self.persist()? && self.managed {
             self.refresh_notebook();
         }
@@ -956,8 +952,9 @@ mod tests {
     }
 
     #[test]
-    fn save_refresh_supersedes_an_already_completed_background_query() {
-        let dir = std::env::temp_dir().join(format!("jwm-bg-save-{}", std::process::id()));
+    fn explicit_save_persists_before_refreshing_notebook_off_the_event_loop() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-explicit-async-save-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let current = dir.join("current.txt");
         let external = dir.join("external.txt");
@@ -966,6 +963,7 @@ mod tests {
         notes.managed = true;
         notes.directory = dir.clone();
         notes.refresh();
+        let synchronous_scans = notes.refreshes;
 
         let (wake, ready) = mpsc::channel();
         notes.set_search_wake(Arc::new(move || {
@@ -981,16 +979,35 @@ mod tests {
         std::fs::write(&external, "Fresh needle note").unwrap();
         notes.editor.insert("needle ");
         notes.edited();
-        notes.save().unwrap();
-        assert_eq!(notes.rows.len(), 2);
-        assert!(notes.current_rows().is_some());
-        let latest = notes.rows.clone();
-        assert!(notes.poll_search());
-        assert_eq!(notes.rows, latest);
+        notes.save_with_refresh().unwrap();
         assert_eq!(
             std::fs::read_to_string(&current).unwrap(),
             "needle source text"
         );
+        assert_eq!(notes.status, "已保存");
+        assert!(!notes.dirty && notes.due.is_none());
+        assert_eq!(
+            notes.refreshes, synchronous_scans,
+            "save scanned the notebook on the event loop"
+        );
+        assert!(notes.current_rows().is_none());
+        assert!(
+            !notes.poll_search(),
+            "pre-save results must not be published"
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(notes.poll_search());
+        assert!(notes.current_rows().is_some());
+        assert_eq!(notes.rows.len(), 2);
+        assert!(
+            notes
+                .rows
+                .iter()
+                .any(|(path, title)| path == &current && title == "needle source text")
+        );
+        assert!(notes.rows.iter().any(|(path, _)| path == &external));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1023,7 +1040,7 @@ mod tests {
 
         notes.editor = Editor::new("intermediate title".into());
         notes.edited();
-        notes.autosave().unwrap();
+        notes.save_with_refresh().unwrap();
         assert!(!notes.dirty && notes.due.is_none());
         assert_eq!(
             std::fs::read_to_string(&current).unwrap(),
@@ -1036,7 +1053,7 @@ mod tests {
         notes.update_query();
         notes.editor = Editor::new("latest title".into());
         notes.edited();
-        notes.autosave().unwrap();
+        notes.save_with_refresh().unwrap();
         assert_eq!(std::fs::read_to_string(&current).unwrap(), "latest title");
         assert!(notes.current_rows().is_none());
         assert!(!notes.poll_search()); // Discard the old result and start the newest.
@@ -1072,7 +1089,7 @@ mod tests {
 
         notes.editor = Editor::new("new title".into());
         notes.edited();
-        notes.autosave().unwrap();
+        notes.save_with_refresh().unwrap();
         assert!(notes.painted_refresh());
         assert_eq!(notes.rows, vec![(current.clone(), "old title".into())]);
         assert!(notes.current_rows().is_none());
@@ -1436,7 +1453,10 @@ mod tests {
         let replacement = directory.join("replacement");
         std::fs::write(&replacement, "outside edit").unwrap();
         std::fs::rename(replacement, &source).unwrap();
-        assert!(matches!(notes.save_explicitly(), Err(SaveError::Conflict)));
+        assert!(matches!(
+            notes.save_with_refresh(),
+            Err(SaveError::Conflict)
+        ));
 
         let occupied = directory.join(recovery_name(&source, 1).unwrap());
         std::fs::write(&occupied, "keep existing").unwrap();
@@ -1471,7 +1491,7 @@ mod tests {
         assert!(notes.status.contains(&*recovered.to_string_lossy()));
         notes.editor.text.push_str("再次保存\n");
         notes.edited();
-        notes.save_explicitly().unwrap();
+        notes.save_with_refresh().unwrap();
         assert_eq!(
             std::fs::read_to_string(recovered).unwrap(),
             "\u{feff}我的草稿\r\n第二行\r\n再次保存\r\n"
