@@ -18,3 +18,5 @@ gtk4 = "=0.11.4"
 jwm_file_core = { path = "../jwm_file_core" }
 jwm_file_index = { path = "../jwm_file_index" }
 jwm_markdown = { path = "../jwm_markdown" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"

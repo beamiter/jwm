@@ -105,6 +105,10 @@ jobs:
           cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked "$test_name" -- --exact --ignored --nocapture
+      - name: Drive the opt-in folder defaults dialog under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: python3 tests/test-default-handler.py --gtk-dialog
       - name: Detect installed GTK bookmark pilot changes
         id: gtk-bookmark-pilot
         env:

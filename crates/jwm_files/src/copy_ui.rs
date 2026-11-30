@@ -973,6 +973,8 @@ pub(super) fn install(
         window.add_action(&action);
         menu.append(Some(label), Some(&format!("win.{name}")));
     }
+    crate::default_handler_ui::install(window);
+    menu.append(Some("默认文件管理器…"), Some("win.folder-default"));
     menu_button.set_menu_model(Some(&menu));
 
     let keys = gtk::EventControllerKey::new();

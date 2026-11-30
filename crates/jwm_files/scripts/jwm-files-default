@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 APP_ID = "org.jwm.Files.desktop"
@@ -262,6 +263,10 @@ def merged(start, goal, current, keys):
     after = MimeFile(unpacked(goal))
     document = MimeFile(unpacked(current))
     for group in keys:
+        # Eligibility for an edit does not confer ownership of an untouched
+        # entry. Preserve even formatting-only changes made by another editor.
+        if before.raw(group) == after.raw(group):
+            continue
         old, new, now = before.tokens(group), after.tokens(group), document.tokens(group)
         if now == old:
             document.set_raw(group, after.raw(group))
@@ -276,17 +281,24 @@ def merged(start, goal, current, keys):
 
 def query_default():
     try:
+        # Parse stable English labels without transliterating UTF-8 desktop IDs
+        # to identical question marks in the C locale.
         result = subprocess.run(["gio", "mime", MIME], capture_output=True,
-                                env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
+                                env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C", "CHARSET": "UTF-8"},
                                 timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, str(error)
     if result.returncode:
-        return None, result.stderr.decode("utf-8", errors="replace").strip()
-    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("Default application for ") and ": " in line:
-            return line.rsplit(": ", 1)[1].strip(), None
-    return None, None
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        return None, detail or f"gio mime exited with status {result.returncode}"
+    lines = result.stdout.decode("utf-8", errors="replace").splitlines()
+    first = lines[0] if lines else ""
+    heading, _, desktop_id = first.partition(": ")
+    if heading.startswith("Default application for ") and MIME in heading and desktop_id.strip():
+        return desktop_id.strip(), None
+    if first.startswith("No default applications for ") and MIME in first:
+        return None, None
+    return None, "Unrecognized response from gio mime"
 
 
 def ensure_launcher(settings):
@@ -317,6 +329,11 @@ def ensure_launcher(settings):
 
 def journal_path(settings):
     return Path(settings["state_home"]) / "jwm-files/default-handler-v1/state.json"
+
+
+def transaction_token(state):
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @contextlib.contextmanager
@@ -354,6 +371,8 @@ def validate_record(record, settings):
 
 def validate_transaction(state, settings):
     """A syntactically valid but incomplete journal is not recovery evidence."""
+    if "generation" in state and not re.fullmatch(r"[0-9a-f]{32}", state["generation"]):
+        raise ValueError("invalid transaction generation")
     scope = Path(state["scope_file"])
     generic = Path(settings["config_home"]) / "mimeapps.list"
     if (scope.parent != generic.parent
@@ -526,7 +545,7 @@ def begin_release(settings, state, action):
             desired = remove_own_references(desired)
             keys = list(GROUPS)
         pending.append(new_record(path, current, desired, keys))
-    state = {**(state or {}), "version": VERSION, "phase": action,
+    state = {**(state or {"generation": uuid.uuid4().hex}), "version": VERSION, "phase": action,
              "profile": {key: settings[key] for key in ("config_home", "data_home")},
              "scope_file": state["scope_file"] if state else settings["scope_file"],
              "baseline": list(baseline.values()), "pending": pending}
@@ -566,7 +585,7 @@ def finish_release(settings, state):
     checkpoint("commit:" + action)
 
 
-def enable(settings, state):
+def enable(settings, state, expected_default=None):
     if state:
         if state["scope_file"] != settings["scope_file"]:
             raise SettingsError("A different desktop scope is already managed; disable it first")
@@ -574,7 +593,13 @@ def enable(settings, state):
         return "Already managed; the original backup and later preferences were kept"
     ensure_launcher(settings)
     records = make_enable_plan(settings)
-    state = {"version": VERSION, "phase": "enable",
+    if expected_default is not None:
+        effective, error = query_default()
+        if error:
+            raise SettingsError(f"Could not verify the current folder handler: {error}")
+        if (effective or "") != expected_default:
+            raise SettingsError("The default folder handler changed; refresh status and confirm again")
+    state = {"version": VERSION, "phase": "enable", "generation": uuid.uuid4().hex,
              "profile": {key: settings[key] for key in ("config_home", "data_home")},
              "scope_file": settings["scope_file"], "baseline": records, "pending": records}
     save_state(settings, state)
@@ -605,11 +630,15 @@ def status(settings, state, message=None):
                 current = MimeFile(unpacked(read_snapshot(Path(record["path"]))))
                 installed = MimeFile(unpacked(record["after"]))
                 intact &= all(current.tokens(key) == installed.tokens(key) for key in record["keys"])
-            if not intact or effective != APP_ID:
+            if not intact or (not error and effective != APP_ID):
                 phase = "user-modified"
+            elif error:
+                phase = "unverified"
     result = {"state": phase, "effective_default": effective,
               "scope_file": state["scope_file"] if state else settings["scope_file"],
               "journal": str(journal_path(settings))}
+    if state:
+        result["transaction"] = transaction_token(state)
     if state and state["phase"] != "enabled":
         result["pending_action"] = state["phase"]
     if error:
@@ -623,8 +652,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("status", "enable", "disable", "recover", "uninstall"))
     parser.add_argument("--json", action="store_true", help="emit machine-readable status")
+    parser.add_argument("--expect-default", metavar="DESKTOP_ID",
+                        help="enable only if the effective default still matches (empty means none)")
+    parser.add_argument("--expect-transaction", metavar="DIGEST",
+                        help="disable or recover only the journal contents reviewed in status")
     args = parser.parse_args(argv)
     try:
+        if args.expect_default is not None and args.action != "enable":
+            raise SettingsError("--expect-default applies only to enable")
+        if args.expect_transaction is not None and args.action not in ("disable", "recover"):
+            raise SettingsError("--expect-transaction applies only to disable and recover")
         settings = profile()
         message = None
         if args.action == "status":
@@ -632,6 +669,9 @@ def main(argv=None):
         else:
             with mutation_lock(settings):
                 state = load_state(settings)
+                if args.expect_transaction is not None and (
+                        not state or transaction_token(state) != args.expect_transaction):
+                    raise SettingsError("The saved transaction changed; refresh status and confirm again")
                 if args.action == "recover":
                     if state and state["phase"] == "enable":
                         begin_release(settings, state, "disable")
@@ -644,7 +684,7 @@ def main(argv=None):
                 elif state and state["phase"] != "enabled":
                     raise SettingsError("An interrupted transaction is pending; run recover first")
                 elif args.action == "enable":
-                    message = enable(settings, state)
+                    message = enable(settings, state, args.expect_default)
                 elif args.action == "uninstall" or state:
                     begin_release(settings, state, args.action)
                     message = "Directory defaults released; later user choices preserved"
@@ -654,7 +694,8 @@ def main(argv=None):
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:
-            print(f"State: {result['state']}\nEffective default: {result['effective_default'] or '(none)'}")
+            default = "(unknown)" if result.get("query_error") else result["effective_default"] or "(none)"
+            print(f"State: {result['state']}\nEffective default: {default}")
             print(f"Scope: {result['scope_file']}\nJournal: {result['journal']}")
             if result.get("message"):
                 print(result["message"])
