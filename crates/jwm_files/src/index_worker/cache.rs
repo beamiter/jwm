@@ -1,35 +1,24 @@
 //! All filesystem and database work for a root happens on its owning thread.
+mod mount_table;
+
 use super::{OPTIONS, ROOT_SLOT};
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, IndexChanges, IndexWatchSet, ListError, WalkSummary,
-    WatchedDirectory, check_index_root, validate_indexed_regular, visit_index_children,
+    Cancellation, FileIdentity, FileKind, IndexChanges, IndexWatchSet, ListError, WalkOptions,
+    WalkSummary, WatchedDirectory, check_index_root, validate_indexed_entry, visit_index_children,
 };
 use jwm_file_index::{
-    DirectoryDelta, IndexError, IndexScope, IndexedItem, NameIndex, SearchCursor, SearchOrder,
-    SearchPage,
+    DirectoryDelta, IndexError, IndexScope, IndexedItem, NameIndex, SearchCursor, SearchKind,
+    SearchOrder, SearchPage,
 };
 use std::ffi::OsStr;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-// inotify does not report mounting over an existing directory. Observe the
-// mount namespace on the index thread, with both a memory cap and a time gate.
-fn mount_table() -> Option<Vec<u8>> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let mut table = Vec::new();
-    let read = std::fs::File::open("/proc/self/mountinfo")
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut table)
-        .ok()?;
-    (read > 0 && read as u64 <= LIMIT).then_some(table)
-}
-
 pub(super) struct RootIndex {
     root: PathBuf,
     identity: FileIdentity,
+    options: WalkOptions,
     db: NameIndex,
     scope: IndexScope,
     summary: WalkSummary,
@@ -44,12 +33,20 @@ pub(super) struct RootIndex {
 }
 
 impl RootIndex {
-    pub fn new(root: PathBuf, identity: FileIdentity) -> Result<Self, IndexError> {
+    pub fn new(
+        root: PathBuf,
+        identity: FileIdentity,
+        show_hidden: bool,
+    ) -> Result<Self, IndexError> {
         let db = NameIndex::memory()?;
         let scope = db.register(ROOT_SLOT, &root, identity)?;
         Ok(Self {
             root,
             identity,
+            options: WalkOptions {
+                show_hidden,
+                ..OPTIONS
+            },
             db,
             scope,
             summary: WalkSummary::default(),
@@ -68,23 +65,23 @@ impl RootIndex {
         // Drop the old watch set first to avoid double-consuming the kernel's
         // quota; rebuild_due prevents the old snapshot being presented as fresh.
         self.watches = None;
-        let before = mount_table();
+        let before = mount_table::read(&self.root);
         let mut db = NameIndex::memory()?;
         let base = db.register(ROOT_SLOT, &self.root, self.identity)?;
         let mut watches = IndexWatchSet::new().ok();
         let mut result = if let Some(watch) = &mut watches {
-            db.rebuild_watched(ROOT_SLOT, base, OPTIONS, cancel, watch)
+            db.rebuild_watched(ROOT_SLOT, base, self.options, cancel, watch)
         } else {
-            db.rebuild(ROOT_SLOT, base, OPTIONS, cancel)
+            db.rebuild(ROOT_SLOT, base, self.options, cancel)
         };
         // A per-user watch limit can be below the Files directory budget.
         // Keep one complete unmonitored surface and rewalk it on the next attach.
         if result.is_err() && watches.as_ref().is_some_and(IndexWatchSet::unavailable) {
             watches = None;
-            result = db.rebuild(ROOT_SLOT, base, OPTIONS, cancel);
+            result = db.rebuild(ROOT_SLOT, base, self.options, cancel);
         }
         let (scope, summary) = result?;
-        let after = mount_table();
+        let after = mount_table::read(&self.root);
         if before != after {
             return Err(IndexError::Incomplete);
         }
@@ -121,7 +118,7 @@ impl RootIndex {
                 &self.root,
                 self.identity,
                 (&dir.relative, dir.identity),
-                OPTIONS,
+                self.options,
                 cancel,
                 |entry| {
                     path_bytes = path_bytes.saturating_add(entry.relative.as_os_str().len());
@@ -144,7 +141,7 @@ impl RootIndex {
             }
             total.observed_names += counts.observed_names;
             total.excluded_mounts += counts.excluded_mounts;
-            if counts.incomplete || total.observed_names > OPTIONS.entries {
+            if counts.incomplete || total.observed_names > self.options.entries {
                 return Err(IndexError::Incomplete);
             }
             summaries.push((dir.descriptor, counts));
@@ -155,9 +152,9 @@ impl RootIndex {
                 namespace_changed: dir.namespace_changed,
             });
         }
-        self.scope = self
-            .db
-            .update_directories(ROOT_SLOT, self.scope, &deltas, OPTIONS, cancel)?;
+        self.scope =
+            self.db
+                .update_directories(ROOT_SLOT, self.scope, &deltas, self.options, cancel)?;
         if let Some(watch) = &mut self.watches {
             for (wd, counts) in summaries {
                 watch.record_counts(wd, counts.observed_names, counts.excluded_mounts);
@@ -221,7 +218,7 @@ impl RootIndex {
             return;
         }
         self.next_mount_check = now + Duration::from_secs(2);
-        let observed = mount_table();
+        let observed = mount_table::read(&self.root);
         if observed != self.mounts
             || (self.limited_monitoring() && self.built_at.elapsed() >= Duration::from_secs(120))
         {
@@ -250,6 +247,7 @@ impl RootIndex {
         }
     }
 
+    #[cfg(test)]
     pub fn query(
         &mut self,
         literal: &str,
@@ -257,9 +255,20 @@ impl RootIndex {
         order: SearchOrder,
         cancel: &Cancellation,
     ) -> Result<SearchPage, IndexError> {
+        self.query_filtered(literal, after, order, SearchKind::Any, cancel)
+    }
+
+    pub fn query_filtered(
+        &mut self,
+        literal: &str,
+        after: Option<&SearchCursor>,
+        order: SearchOrder,
+        kind: SearchKind,
+        cancel: &Cancellation,
+    ) -> Result<SearchPage, IndexError> {
         self.sync(false, false, cancel)?;
         self.db
-            .query_page(ROOT_SLOT, self.scope, literal, after, order, cancel)
+            .query_page_filtered(ROOT_SLOT, self.scope, literal, after, order, kind, cancel)
     }
 
     pub fn reveal(
@@ -269,19 +278,21 @@ impl RootIndex {
         cancel: &Cancellation,
     ) -> Result<Option<IndexedItem>, IndexError> {
         self.sync(false, false, cancel)?;
-        let observed = self.db.observed_regular(ROOT_SLOT, shown_scope, raw)?;
-        if let Some(item) = observed {
-            validate_indexed_regular(
-                &self.root,
-                self.identity,
-                Path::new(OsStr::from_bytes(raw)),
-                item.parent_identity,
-                item.identity,
-                cancel,
-            )
-            .map_err(IndexError::Walk)?;
-        }
-        Ok(observed)
+        let Some(item) = self.db.observed_revealable(ROOT_SLOT, shown_scope, raw)? else {
+            return Ok(None);
+        };
+        let kind = item.reveal_kind().ok_or(IndexError::Incomplete)?;
+        validate_indexed_entry(
+            &self.root,
+            self.identity,
+            Path::new(OsStr::from_bytes(raw)),
+            item.parent_identity,
+            item.identity,
+            kind,
+            cancel,
+        )
+        .map_err(IndexError::Walk)?;
+        Ok(Some(item))
     }
 }
 
@@ -309,6 +320,7 @@ mod tests {
                 device: meta.dev(),
                 inode: meta.ino(),
             },
+            false,
         )
         .unwrap();
         let cancel = Cancellation::default();
@@ -327,5 +339,69 @@ mod tests {
             assert_ne!(scope, index.scope);
         }
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_mode_is_retained_in_dirty_directory_deltas_and_forced_rebuilds() {
+        let root = std::env::temp_dir().join(format!(
+            "jwm-hidden-delta-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("needle-visible"), b"visible").unwrap();
+        std::fs::write(root.join(".needle-initial"), b"hidden").unwrap();
+        let metadata = std::fs::metadata(&root).unwrap();
+        let identity = FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let mut index = RootIndex::new(root.clone(), identity, true).unwrap();
+        let cancel = Cancellation::default();
+        index.sync(false, true, &cancel).unwrap();
+        std::fs::write(root.join(".needle-added"), b"new hidden").unwrap();
+        if let Some(watches) = &mut index.watches {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let dirty = loop {
+                match watches.changes().unwrap() {
+                    IndexChanges::Directories(dirty) if !dirty.is_empty() => break dirty,
+                    IndexChanges::Directories(_) => {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    IndexChanges::Full => {
+                        panic!("one file creation should permit an incremental delta")
+                    }
+                }
+            };
+            index.apply_changes(dirty, &cancel).unwrap();
+            let page = index
+                .query("needle", None, SearchOrder::Path, &cancel)
+                .unwrap();
+            assert_eq!(
+                page.paths,
+                [
+                    b".needle-added".to_vec(),
+                    b".needle-initial".to_vec(),
+                    b"needle-visible".to_vec()
+                ]
+            );
+        }
+        index.sync(true, false, &cancel).unwrap();
+        let page = index
+            .query("needle", None, SearchOrder::Path, &cancel)
+            .unwrap();
+        assert_eq!(
+            page.paths,
+            [
+                b".needle-added".to_vec(),
+                b".needle-initial".to_vec(),
+                b"needle-visible".to_vec()
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -11,12 +11,12 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
-    DirectoryChange, DirectoryHandle, FileEntry, FileKind, ListOptions, LocalProvider, Location,
-    ScanId, ScanWorker,
+    DirectoryChange, DirectoryHandle, DirectoryOrder, FileEntry, FileKind, ListOptions,
+    LocalProvider, Location, ScanId, ScanWorker,
 };
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
 };
@@ -38,14 +38,26 @@ struct State {
 }
 
 impl State {
-    fn request(&mut self, destination: Destination) {
+    fn request(&mut self, destination: Destination) -> bool {
+        if crate::device_release::is_preparing(destination.path()) {
+            return false;
+        }
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
         self.check.invalidate();
-        let id = self.scanner.submit(
-            Location::Local(destination.path().to_path_buf()),
-            ListOptions::default(),
-        );
+        let id = match &destination {
+            Destination::Refresh { path, parent } => self.scanner.submit_refresh_ordered(
+                path.clone(),
+                parent.clone(),
+                ListOptions::default(),
+                DirectoryOrder::default(),
+            ),
+            _ => self.scanner.submit(
+                Location::Local(destination.path().to_path_buf()),
+                ListOptions::default(),
+            ),
+        };
         self.pending = Some((id, destination));
+        true
     }
 }
 
@@ -56,9 +68,10 @@ fn browse_widgets(
     check: &Rc<content_check::Check>,
     buffer: &CopyBuffer,
     copy_status: &gtk::Label,
-) -> Result<(gtk::Box, glib::JoinHandle<()>), std::io::Error> {
+) -> Result<(gtk::Box, OpenPane), std::io::Error> {
     let (wake, mut notifications) = Wake::channel();
-    let scanner = ScanWorker::start_notifying(LocalProvider, move || wake.signal())?;
+    let scan_wake = wake.clone();
+    let scanner = ScanWorker::start_notifying(LocalProvider, move || scan_wake.signal())?;
     let state = Rc::new(RefCell::new(State {
         scanner,
         pending: None,
@@ -232,9 +245,12 @@ fn browse_widgets(
                     state: &Rc<RefCell<State>>,
                     status: &gtk::Label,
                     paste: &gtk::Button| {
-        state.borrow_mut().request(destination);
-        paste.set_sensitive(false);
-        status.set_text("正在读取对照目录…");
+        if state.borrow_mut().request(destination) {
+            paste.set_sensitive(false);
+            status.set_text("正在读取对照目录…");
+        } else {
+            status.set_text(crate::device_release::PREPARING);
+        }
     };
     for (button, direction) in [(&back, 0), (&forward, 1), (&up, 2), (&reload, 3)] {
         let (state, status, paste) = (state.clone(), status.clone(), paste.clone());
@@ -258,7 +274,7 @@ fn browse_widgets(
         move |_, row| {
             let destination = {
                 let state = state.borrow();
-                if state.pending.is_some() {
+                if state.pending.is_some() || state.parent.is_none() {
                     return;
                 }
                 state.entries.get(row as usize).and_then(|entry| {
@@ -273,15 +289,15 @@ fn browse_widgets(
     });
 
     navigate(Destination::Visit(initial), &state, &status, &paste);
+    let panel_state = state.clone();
     let worker = glib::MainContext::default().spawn_local(async move {
         while notifications.recv().await.is_ok() {
             let update = {
                 let mut state = state.borrow_mut();
-                let watch = state.scanner.take_directory_change();
-                let Some(reply) = state.scanner.take_reply() else {
-                    if let Some(watch) = watch
+                let Some((reply, commit)) = state.scanner.take_reply_for_commit() else {
+                    if state.pending.is_none()
+                        && let Some(watch) = state.scanner.take_directory_change()
                         && state.watched == Some(watch.id)
-                        && (state.pending.is_none() || watch.change == DirectoryChange::Invalidated)
                     {
                         if watch.change == DirectoryChange::Invalidated {
                             state.parent = None;
@@ -289,8 +305,13 @@ fn browse_widgets(
                             state.check.invalidate();
                             paste.set_sensitive(false);
                             status.set_text("对照目录已变化，请刷新后再粘贴。");
-                        } else if watch.change == DirectoryChange::Dirty {
-                            let target = Destination::Visit(state.path.clone());
+                        } else if watch.change == DirectoryChange::Dirty
+                            && let Some(parent) = state.parent.clone()
+                        {
+                            let target = Destination::Refresh {
+                                path: state.path.clone(),
+                                parent,
+                            };
                             state.request(target);
                             paste.set_sensitive(false);
                         }
@@ -298,71 +319,145 @@ fn browse_widgets(
                     continue;
                 };
                 let Some((id, destination)) = state.pending.clone() else {
+                    wake.signal();
                     continue;
                 };
                 if id != reply.id {
+                    wake.signal();
                     continue;
                 }
                 state.pending = None;
+                let guarded_refresh = matches!(&destination, Destination::Refresh { .. });
                 match reply.result {
                     Ok(snapshot) => {
                         let committed = destination.path().to_path_buf();
                         if !state.navigation.accept(destination) {
+                            paste.set_sensitive(state.parent.is_some());
+                            wake.signal();
                             continue;
                         }
+                        commit.commit();
                         state.path = committed;
-                        let change = watch
-                            .filter(|watch| watch.id == id)
-                            .map(|watch| watch.change);
-                        let invalidated = change == Some(DirectoryChange::Invalidated);
-                        state.watched = (!invalidated).then_some(id);
-                        state.parent = if invalidated {
-                            None
-                        } else {
-                            snapshot.local_parent
-                        };
-                        if change == Some(DirectoryChange::Dirty) {
-                            let target = Destination::Visit(state.path.clone());
-                            state.request(target);
-                        }
+                        state.watched = Some(id);
+                        state.parent = snapshot.local_parent;
                         paste.set_sensitive(state.parent.is_some() && state.pending.is_none());
                         state.entries = Arc::new(snapshot.entries);
                         let unreadable = snapshot.skipped_entries;
-                        Ok((
-                            state.path.clone(),
-                            state.entries.clone(),
-                            unreadable,
-                            invalidated,
-                        ))
+                        Ok((state.path.clone(), state.entries.clone(), unreadable))
                     }
                     Err(error) => {
-                        state.parent = None;
-                        paste.set_sensitive(false);
-                        Err(error)
+                        if guarded_refresh {
+                            state.parent = None;
+                            state.watched = None;
+                            state.check.invalidate();
+                            drop(state.scanner.release_directory());
+                        }
+                        paste.set_sensitive(state.parent.is_some());
+                        wake.signal();
+                        Err((error, guarded_refresh))
                     }
                 }
             };
             match update {
-                Ok((committed, entries, unreadable, invalidated)) => {
-                    let text = committed.to_string_lossy().escape_debug().to_string();
+                Ok((committed, entries, unreadable)) => {
+                    let text = jwm_file_core::display_native_name(committed.as_os_str());
                     path.set_text(&text);
                     path.set_tooltip_text(Some(&text));
                     selection.set_selected(gtk::INVALID_LIST_POSITION);
                     let count = entries.len();
                     model.replace(entries);
-                    status.set_text(&if invalidated {
-                        "对照目录已变化，请刷新后再粘贴。".to_owned()
-                    } else if unreadable == 0 {
+                    status.set_text(&if unreadable == 0 {
                         format!("对照目录 · {count} 项")
                     } else {
                         format!("对照目录 · {count} 项 · {unreadable} 项读取失败")
                     });
                 }
-                Err(error) => status.set_text(&format!("无法读取对照目录：{error}")),
+                Err((error, guarded_refresh)) => {
+                    if guarded_refresh {
+                        selection.set_selected(gtk::INVALID_LIST_POSITION);
+                        status.set_text("对照目录已变化，请刷新后再粘贴。");
+                    } else {
+                        status.set_text(&format!("无法读取对照目录：{error}"));
+                    }
+                }
             }
         }
     });
-    Ok((pane, worker))
+    Ok((
+        pane,
+        OpenPane {
+            worker,
+            state: panel_state,
+        },
+    ))
+}
+
+struct OpenPane {
+    worker: glib::JoinHandle<()>,
+    state: Rc<RefCell<State>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Controller {
+    pane: Rc<RefCell<Option<OpenPane>>>,
+    split: glib::WeakRef<gtk::Paned>,
+    check: Rc<content_check::Check>,
+}
+
+impl Controller {
+    pub(super) fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.check.paths();
+        let pane = self.pane.borrow();
+        let Some(pane) = pane.as_ref() else {
+            return paths;
+        };
+        let state = pane.state.borrow();
+        paths.push(state.path.clone());
+        if let Some((_, destination)) = &state.pending {
+            paths.push(destination.path().to_path_buf());
+        }
+        paths
+    }
+
+    fn close(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.check.detach();
+        let pane = self.pane.take()?;
+        pane.worker.abort();
+        let released = {
+            let mut state = pane.state.borrow_mut();
+            state.pending = None;
+            state.parent = None;
+            state.entries = Arc::default();
+            state.watched = None;
+            state.scanner.release_directory()
+        };
+        if let Some(split) = self.split.upgrade() {
+            split.set_end_child(None::<&gtk::Widget>);
+        }
+        Some(released)
+    }
+
+    pub(super) fn release_on_mount(
+        &self,
+        under: &dyn Fn(&Path) -> bool,
+    ) -> Vec<std::sync::mpsc::Receiver<()>> {
+        let mut releases = Vec::new();
+        if let Some(released) = self.check.release_on_mount(under) {
+            releases.push(released);
+        }
+        let pane_affected = self.pane.borrow().as_ref().is_some_and(|pane| {
+            let state = pane.state.borrow();
+            under(&state.path)
+                || state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(_, target)| under(target.path()))
+        });
+        if pane_affected && let Some(released) = self.close() {
+            releases.push(released);
+        }
+        releases
+    }
 }
 
 pub(super) fn has_focus(window: &impl IsA<gtk::Window>) -> bool {
@@ -384,7 +479,7 @@ pub(super) fn install(
     status: &gtk::Label,
     copy_buffer: &CopyBuffer,
     copy_status: &gtk::Label,
-) {
+) -> Controller {
     let action = gio::SimpleAction::new("comparison-pane", None);
     let check = Rc::new(content_check::Check::default());
     left_selection.connect_selected_notify({
@@ -392,18 +487,20 @@ pub(super) fn install(
         move |_| check.observe_left()
     });
     let left_selection = left_selection.downgrade();
-    let worker = Rc::new(RefCell::new(None::<glib::JoinHandle<()>>));
+    let controller = Controller {
+        pane: Rc::new(RefCell::new(None)),
+        split: split.downgrade(),
+        check: check.clone(),
+    };
     let (split, status) = (split.downgrade(), status.downgrade());
     let source = source.clone();
     let (copy_buffer, copy_status) = (copy_buffer.clone(), copy_status.clone());
-    let state = worker.clone();
+    let pane_controller = controller.clone();
     let active_check = check.clone();
     action.connect_activate(move |_, _| {
         let Some(split) = split.upgrade() else { return };
-        if let Some(worker) = state.take() {
-            active_check.detach();
-            worker.abort();
-            split.set_end_child(None::<&gtk::Widget>);
+        if pane_controller.pane.borrow().is_some() {
+            pane_controller.close();
             return;
         }
         let Some(left_selection) = left_selection.upgrade() else {
@@ -418,11 +515,11 @@ pub(super) fn install(
             &copy_buffer,
             &copy_status,
         ) {
-            Ok((pane, worker)) => {
+            Ok((pane, open)) => {
                 let midpoint = (split.width() / 2).max(230);
                 split.set_end_child(Some(&pane));
                 split.set_position(midpoint);
-                state.replace(Some(worker));
+                pane_controller.pane.replace(Some(open));
             }
             Err(error) => {
                 if let Some(status) = status.upgrade() {
@@ -432,10 +529,9 @@ pub(super) fn install(
         }
     });
     window.add_action(&action);
+    let destroy_controller = controller.clone();
     window.connect_destroy(move |_| {
-        check.detach();
-        if let Some(worker) = worker.take() {
-            worker.abort();
-        }
+        destroy_controller.close();
     });
+    controller
 }

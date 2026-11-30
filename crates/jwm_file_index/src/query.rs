@@ -1,4 +1,28 @@
 use super::*;
+use jwm_file_core::{display_contains, fold_display_query};
+use rusqlite::functions::FunctionFlags;
+use std::borrow::Cow;
+
+pub(super) fn register_display_predicate(connection: &Connection) -> rusqlite::Result<()> {
+    connection.create_scalar_function(
+        "jwm_display_contains",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |context| {
+            let label = context
+                .get_raw(0)
+                .as_str()
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            let query = context
+                .get_raw(1)
+                .as_str()
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            Ok(display_contains(label, query))
+        },
+    )
+}
 
 /// Negative prefilter for the one- and two-scalar substring scan. Each bit
 /// records the low 16 bits of a scalar present in a stored folded basename.
@@ -40,9 +64,48 @@ pub enum SearchOrder {
     Relevance,
 }
 
+/// Match only the observed native entry kind. Symbolic links remain in Any.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SearchKind {
+    #[default]
+    Any,
+    Regular,
+    Directory,
+}
+
+impl SearchKind {
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::Regular => " AND regular=1",
+            Self::Directory => " AND directory=1",
+        }
+    }
+}
+
+fn filtered_sql(sql: &str, kind: SearchKind) -> Cow<'_, str> {
+    if kind == SearchKind::Any {
+        return Cow::Borrowed(sql);
+    }
+    // Keep the dense probe's inner raw-candidate budget unchanged. Filtering
+    // belongs before the outer page limit, so a sparse typed prefix can fall
+    // back to FTS from the original cursor. Any retains the original SQL.
+    let (before_order, order) = sql
+        .rsplit_once(" ORDER BY")
+        .expect("fixed page SQL includes ORDER BY");
+    Cow::Owned(format!(
+        "{before_order}{} ORDER BY{order}",
+        kind.predicate()
+    ))
+}
+
 const SHORT_PATH_SQL: &str =
     "SELECT raw_key,item_identity,parent_identity,regular,directory FROM entries WHERE root_id=?1
     AND instr(folded,?2)>0 AND raw_key>?3 ORDER BY raw_key LIMIT ?4";
+
+const SHORT_ESCAPE_PATH_SQL: &str =
+    "SELECT raw_key,item_identity,parent_identity,regular,directory FROM entries WHERE root_id=?1
+    AND instr(folded,?2)>0 AND jwm_display_contains(folded,?2) AND raw_key>?3 ORDER BY raw_key LIMIT ?4";
 
 // Stop the raw-order probe after a fixed number of *candidates*, even on a
 // miss. For dense terms it produces the exact first page without sorting the
@@ -50,6 +113,26 @@ const SHORT_PATH_SQL: &str =
 const DENSE_PROBE_SQL: &str = "WITH prefix AS MATERIALIZED (
     SELECT raw_key,folded,item_identity,parent_identity,regular,directory FROM entries WHERE root_id=?1 AND raw_key>?3 ORDER BY raw_key LIMIT 256)
     SELECT raw_key,item_identity,parent_identity,regular,directory FROM prefix WHERE instr(folded,?2)>0 ORDER BY raw_key LIMIT ?4";
+
+const DENSE_ESCAPE_PROBE_SQL: &str = "WITH prefix AS MATERIALIZED (
+    SELECT raw_key,folded,item_identity,parent_identity,regular,directory FROM entries WHERE root_id=?1 AND raw_key>?3 ORDER BY raw_key LIMIT 256)
+    SELECT raw_key,item_identity,parent_identity,regular,directory FROM prefix
+    WHERE instr(folded,?2)>0 AND jwm_display_contains(folded,?2) ORDER BY raw_key LIMIT ?4";
+
+const TRIGRAM_ESCAPE_PAGE_SQL: &str =
+    "SELECT e.raw_key,e.item_identity,e.parent_identity,e.regular,e.directory FROM names
+    CROSS JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
+    WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
+    AND jwm_display_contains(e.folded,?5) ORDER BY e.raw_key LIMIT ?4";
+
+fn path_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    Ok(Hit {
+        raw: row.get(0)?,
+        item: read_item(row)?,
+        tier: 0,
+        depth: 0,
+    })
+}
 
 struct Hit {
     raw: Vec<u8>,
@@ -70,8 +153,23 @@ impl NameIndex {
         order: SearchOrder,
         cancel: &Cancellation,
     ) -> Result<SearchPage, IndexError> {
+        self.query_page_filtered(id, scope, literal, cursor, order, SearchKind::Any, cancel)
+    }
+
+    /// Query one bounded page with its entry-kind filter bound to the cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_page_filtered(
+        &mut self,
+        id: i64,
+        scope: IndexScope,
+        literal: &str,
+        cursor: Option<&SearchCursor>,
+        order: SearchOrder,
+        kind: SearchKind,
+        cancel: &Cancellation,
+    ) -> Result<SearchPage, IndexError> {
         self.interruptible(cancel, |index| {
-            index.ordered_page(id, scope, literal, cursor, order)
+            index.ordered_page(id, scope, literal, cursor, order, kind)
         })
     }
 
@@ -97,10 +195,15 @@ impl NameIndex {
         literal: &str,
         cursor: Option<&SearchCursor>,
         order: SearchOrder,
+        kind: SearchKind,
     ) -> Result<SearchPage, IndexError> {
         self.completed_root(id, scope)?;
         if cursor.is_some_and(|c| {
-            c.root_id != id || c.scope != scope || c.literal != literal || c.order != order
+            c.root_id != id
+                || c.scope != scope
+                || c.literal != literal
+                || c.order != order
+                || c.kind != kind
         }) {
             return Err(IndexError::StaleScope);
         }
@@ -110,9 +213,9 @@ impl NameIndex {
                 ..Default::default()
             });
         }
-        let folded = literal.to_lowercase();
+        let folded = fold_display_query(literal);
         let size = folded.chars().count();
-        if size > MAX_QUERY_CHARS || (size < 3 && !self.characters.may_contain(&folded)) {
+        if size < 3 && !self.characters.may_contain(&folded) {
             return Ok(SearchPage {
                 scope: Some(scope),
                 ..Default::default()
@@ -121,8 +224,10 @@ impl NameIndex {
         let phrase = (size >= 3).then(|| format!("\"{}\"", folded.replace('"', "\"\"")));
         let after = cursor.map_or(&[][..], |c| c.after.as_slice());
         let mut hits = match order {
-            SearchOrder::Path => self.path_hits(id, after, &folded, phrase.as_deref())?,
-            SearchOrder::Relevance => self.ranked_hits(id, cursor, &folded, phrase.as_deref())?,
+            SearchOrder::Path => self.path_hits(id, after, &folded, phrase.as_deref(), kind)?,
+            SearchOrder::Relevance => {
+                self.ranked_hits(id, cursor, &folded, phrase.as_deref(), kind)?
+            }
         };
         let next = if hits.len() > PAGE_SIZE {
             hits.truncate(PAGE_SIZE);
@@ -131,6 +236,7 @@ impl NameIndex {
                 scope,
                 literal: literal.to_owned(),
                 order,
+                kind,
                 tier: last.tier,
                 depth: last.depth,
                 after: last.raw.clone(),
@@ -152,25 +258,45 @@ impl NameIndex {
         after: &[u8],
         folded: &str,
         phrase: Option<&str>,
+        kind: SearchKind,
     ) -> Result<Vec<Hit>, IndexError> {
         let query = |sql: &str, term: &str| {
-            let mut stmt = self.connection.prepare(sql)?;
-            stmt.query_map(params![id, term, after, (PAGE_SIZE + 1) as i64], |row| {
-                Ok(Hit {
-                    raw: row.get(0)?,
-                    item: read_item(row)?,
-                    tier: 0,
-                    depth: 0,
-                })
-            })?
-            .collect::<Result<Vec<_>, rusqlite::Error>>()
+            let sql = filtered_sql(sql, kind);
+            let mut stmt = self.connection.prepare(&sql)?;
+            stmt.query_map(params![id, term, after, (PAGE_SIZE + 1) as i64], path_hit)?
+                .collect::<Result<Vec<_>, rusqlite::Error>>()
         };
+        let escaped = folded.starts_with('\\');
         let Some(phrase) = phrase else {
-            return Ok(query(SHORT_PATH_SQL, folded)?);
+            return Ok(query(
+                if escaped {
+                    SHORT_ESCAPE_PATH_SQL
+                } else {
+                    SHORT_PATH_SQL
+                },
+                folded,
+            )?);
         };
-        let prefix = query(DENSE_PROBE_SQL, folded)?;
+        let prefix = query(
+            if escaped {
+                DENSE_ESCAPE_PROBE_SQL
+            } else {
+                DENSE_PROBE_SQL
+            },
+            folded,
+        )?;
         if prefix.len() > PAGE_SIZE {
             return Ok(prefix);
+        }
+        if escaped {
+            let sql = filtered_sql(TRIGRAM_ESCAPE_PAGE_SQL, kind);
+            let mut stmt = self.connection.prepare(&sql)?;
+            return Ok(stmt
+                .query_map(
+                    params![id, phrase, after, (PAGE_SIZE + 1) as i64, folded],
+                    path_hit,
+                )?
+                .collect::<Result<Vec<_>, rusqlite::Error>>()?);
         }
         Ok(query(TRIGRAM_PAGE_SQL, phrase)?)
     }
@@ -181,17 +307,24 @@ impl NameIndex {
         cursor: Option<&SearchCursor>,
         folded: &str,
         phrase: Option<&str>,
+        kind: SearchKind,
     ) -> Result<Vec<Hit>, IndexError> {
         let candidates = if phrase.is_some() {
             "FROM names CROSS JOIN entries e ON e.id=names.rowid WHERE e.root_id=?1 AND names MATCH ?3"
         } else {
             "FROM entries e WHERE e.root_id=?1 AND instr(e.folded,?3)>0"
         };
+        let exact = if folded.starts_with('\\') {
+            " AND jwm_display_contains(e.folded,?2)"
+        } else {
+            ""
+        };
         let sql = format!(
             "WITH ranked AS (SELECT e.raw_key,e.item_identity,e.parent_identity,e.regular,e.directory,e.depth, CASE WHEN e.folded=?2 THEN 0
-             WHEN instr(e.folded,?2)=1 THEN 1 ELSE 2 END AS tier {candidates})
+             WHEN instr(e.folded,?2)=1 THEN 1 ELSE 2 END AS tier {candidates}{exact}{kind_predicate})
              SELECT raw_key,item_identity,parent_identity,regular,directory,tier,depth FROM ranked WHERE (tier,depth,raw_key)>(?4,?5,?6)
-             ORDER BY tier,depth,raw_key LIMIT ?7"
+             ORDER BY tier,depth,raw_key LIMIT ?7",
+            kind_predicate = kind.predicate(),
         );
         let after = cursor.map_or(&[][..], |c| c.after.as_slice());
         let mut stmt = self.connection.prepare(&sql)?;

@@ -807,6 +807,17 @@ impl Jwm {
         self.attachstack(client_key);
 
         self.register_client_events(backend, client_key)?;
+        if backend.capabilities().supports_client_list
+            && let Some(win) = self.state.clients.get(client_key).map(|client| client.win)
+        {
+            // The first X11 title read precedes PropertyNotify subscription.
+            // Refresh the cache now so a title set during setup is published
+            // with the newly managed window.
+            let title = self.fetch_window_title(backend, win);
+            if let Some(client) = self.state.clients.get_mut(client_key) {
+                client.name = title;
+            }
+        }
         self.grabbuttons(backend, client_key, false);
 
         let requires_x11_hidden_mapping_barrier =
@@ -2405,6 +2416,7 @@ mod unmanage_minimized_tests {
 
     #[derive(Default)]
     struct ClientPropertyOps {
+        title: Arc<Mutex<String>>,
         test_struts:
             Arc<Mutex<std::collections::HashMap<WindowId, crate::backend::api::StrutPartial>>>,
         restart_properties: Mutex<Vec<(WindowId, RestartProperty, Vec<u8>)>>,
@@ -2516,7 +2528,7 @@ mod unmanage_minimized_tests {
             Ok(())
         }
         fn get_title(&self, _win: WindowId) -> String {
-            String::new()
+            self.title.lock().expect("title lock").clone()
         }
 
         fn get_class(&self, _win: WindowId) -> (String, String) {
@@ -2818,6 +2830,7 @@ mod unmanage_minimized_tests {
 
     #[derive(Default)]
     struct ClientWindowOps {
+        property_subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         hide_on_subscribe: AtomicBool,
         additive_masks: Mutex<std::collections::HashMap<WindowId, u32>>,
@@ -3101,8 +3114,14 @@ mod unmanage_minimized_tests {
             Ok(())
         }
 
-        fn change_event_mask(&self, win: WindowId, _mask: u32) -> Result<(), BackendError> {
+        fn change_event_mask(&self, win: WindowId, mask: u32) -> Result<(), BackendError> {
             self.event_masks.lock().expect("event masks lock").push(win);
+            if mask & EventMaskBits::PROPERTY_CHANGE.bits() != 0 {
+                let hook = self.property_subscribe_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             Ok(())
         }
 
@@ -6236,6 +6255,38 @@ mod unmanage_minimized_tests {
         )
         .unwrap();
         jwm.wintoclient(window).expect("window managed")
+    }
+
+    #[test]
+    fn manage_rereads_title_after_subscribing_before_initial_window_publication() {
+        let mut backend = ClientSpyBackend::new();
+        backend.supports_client_list = true;
+        *backend.property_ops.title.lock().unwrap() = "JWM Files".into();
+        let title = backend.property_ops.title.clone();
+        *backend.window_ops.property_subscribe_hook.lock().unwrap() = Some(Box::new(move || {
+            // No PropertyNotify is queued: this models a client update missed
+            // between the initial title read and event subscription.
+            assert_eq!(*title.lock().unwrap(), "JWM Files");
+            *title.lock().unwrap() = "/tmp/revealed-folder — JWM Files".into();
+        }));
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let key = manage_window(&mut jwm, &mut backend, 0x96ff);
+        let expected = "/tmp/revealed-folder — JWM Files";
+        assert!(
+            backend
+                .window_ops
+                .property_subscribe_hook
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(jwm.state.clients[key].name, expected);
+        let windows = jwm.query_windows(&backend);
+        let window = windows
+            .iter()
+            .find(|window| window.id == jwm.state.clients[key].win.raw())
+            .expect("managed window in IPC query");
+        assert_eq!(window.name, expected);
     }
 
     fn manage_with_initial_stacking(

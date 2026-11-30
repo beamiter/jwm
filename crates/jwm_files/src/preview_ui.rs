@@ -1,7 +1,8 @@
 use crate::selection::PrimarySelectionExt;
 mod images;
+pub(crate) use images::format as image_format;
 
-use super::{Browser, Shared, row_model::FileRowModel, tabs::TabId};
+use super::{Browser, Shared, row_model::FileRowModel, tabs::TabId, wake::Completion};
 use futures_channel::oneshot;
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -15,7 +16,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Instant,
 };
@@ -26,6 +27,84 @@ struct Target {
     path: PathBuf,
     name: OsString,
     identity: FileIdentity,
+}
+
+thread_local! {
+    static PREVIEWS: RefCell<Vec<Weak<PreviewState>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn paths(window: &gtk::ApplicationWindow) -> Vec<PathBuf> {
+    PREVIEWS.with_borrow_mut(|previews| {
+        previews.retain(|preview| preview.strong_count() != 0);
+        previews
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|preview| preview.owner.upgrade().as_ref() == Some(window))
+            .flat_map(|preview| preview.paths())
+            .collect()
+    })
+}
+
+pub(crate) fn release_for_mount(
+    window: &gtk::ApplicationWindow,
+    under: &dyn Fn(&Path) -> bool,
+) -> Vec<mpsc::Receiver<()>> {
+    PREVIEWS.with_borrow_mut(|previews| {
+        previews.retain(|preview| preview.strong_count() != 0);
+        let mut waiting = Vec::new();
+        for preview in previews
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|preview| preview.owner.upgrade().as_ref() == Some(window))
+        {
+            if !preview.paths().iter().any(|path| under(path)) {
+                continue;
+            }
+            let close = preview
+                .cursor
+                .borrow()
+                .as_ref()
+                .is_some_and(|cursor| under(&cursor.target.path))
+                || preview
+                    .pending
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|request| under(&request.target.path));
+            if preview
+                .running_path
+                .borrow()
+                .as_ref()
+                .is_some_and(|path| under(path))
+            {
+                if let Some(cancel) = preview.running.borrow().as_ref() {
+                    cancel.cancel();
+                }
+                if let Some(completion) = preview.running_done.borrow().as_ref() {
+                    waiting.push(completion.wait());
+                }
+            }
+            if let Some(prefetch) = preview
+                .prefetch
+                .borrow()
+                .as_ref()
+                .filter(|job| under(job.path()))
+            {
+                waiting.push(prefetch.release());
+            }
+            if close {
+                let popup = preview
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .and_then(|view| view.window.upgrade());
+                preview.reset();
+                if let Some(popup) = popup {
+                    popup.close();
+                }
+            }
+        }
+        waiting
+    })
 }
 
 struct PreviewCursor {
@@ -379,6 +458,8 @@ struct PreviewState {
     cursor: RefCell<Option<PreviewCursor>>,
     current: RefCell<Option<View>>,
     running: RefCell<Option<Cancellation>>,
+    running_path: RefCell<Option<PathBuf>>,
+    running_done: RefCell<Option<Completion>>,
     pending: RefCell<Option<Request>>,
     shown: Cell<Option<Shown>>,
     cache: RefCell<Arc<Mutex<images::Cache>>>,
@@ -390,6 +471,23 @@ struct PreviewState {
 }
 
 impl PreviewState {
+    fn paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(cursor) = self.cursor.borrow().as_ref() {
+            paths.push(cursor.target.path.clone());
+        }
+        if let Some(pending) = self.pending.borrow().as_ref() {
+            paths.push(pending.target.path.clone());
+        }
+        if let Some(path) = self.running_path.borrow().as_ref() {
+            paths.push(path.clone());
+        }
+        if let Some(prefetch) = self.prefetch.borrow().as_ref() {
+            paths.push(prefetch.path().to_owned());
+        }
+        paths
+    }
+
     fn cancel_window(&self, window: &gtk::Window) {
         let same = self
             .current
@@ -449,8 +547,7 @@ impl PreviewState {
         let Some(view) = self
             .primary_views
             .upgrade()
-            .and_then(|stack| stack.visible_child().and_downcast::<gtk::ScrolledWindow>())
-            .and_then(|scroll| scroll.child())
+            .and_then(|stack| crate::primary_list::active_view(&stack))
             .filter(|view| view.is_mapped())
         else {
             return;
@@ -494,12 +591,7 @@ impl PreviewState {
             next.set_sensitive(has_next);
         }
         self.shown.set(None);
-        let source = target
-            .path
-            .join(&target.name)
-            .to_string_lossy()
-            .escape_debug()
-            .to_string();
+        let source = jwm_file_core::display_native_name(target.path.join(&target.name).as_os_str());
         if let Some(heading) = view.heading.upgrade() {
             heading.set_text(&source);
             heading.set_tooltip_text(Some(&format!(
@@ -692,6 +784,9 @@ impl PreviewState {
             .filter(|p| p.matches(&target))
             .cloned();
         let (send, receive) = oneshot::channel();
+        let completion = Completion::default();
+        let done = completion.clone();
+        let running_path = target.path.clone();
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-preview".into())
             .spawn(move || {
@@ -739,6 +834,9 @@ impl PreviewState {
                     Err(_) => "error",
                 };
                 trace.fields("worker_end", format_args!("status={status}"));
+                drop(target);
+                drop(prefetch);
+                done.finish();
                 let _ = send.send(result);
             })
         {
@@ -746,6 +844,8 @@ impl PreviewState {
             return;
         }
         self.running.replace(Some(cancel));
+        self.running_path.replace(Some(running_path));
+        self.running_done.replace(Some(completion));
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = receive.await.unwrap_or_else(|_| {
@@ -754,6 +854,8 @@ impl PreviewState {
                 )))
             });
             state.running.take();
+            state.running_path.take();
+            state.running_done.take();
             state.finish(trace, size, result);
             state.start_pending();
         });
@@ -1134,6 +1236,7 @@ pub(super) fn install(
         primary_views: primary_views.downgrade(),
         ..PreviewState::default()
     });
+    PREVIEWS.with_borrow_mut(|previews| previews.push(Rc::downgrade(&preview)));
     // Replacing/refreshing a listing (including a tab switch) retires read-ahead
     // for the old snapshot. A plain selection move can still join the same read.
     selection.connect_items_changed({
@@ -1174,6 +1277,16 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_waiters_survive_registration_before_and_after_worker_exit() {
+        let completion = Completion::default();
+        let pending = completion.wait();
+        assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Empty));
+        completion.finish();
+        assert_eq!(pending.try_recv(), Ok(()));
+        assert_eq!(completion.wait().try_recv(), Ok(()));
+    }
 
     #[test]
     fn markdown_preview_formats_only_markdown_and_keeps_raw_source() {

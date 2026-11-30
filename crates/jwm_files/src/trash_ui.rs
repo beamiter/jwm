@@ -3,38 +3,24 @@ use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{
     Cancellation, CopyError, FileKind, HomeTrashCursor, HomeTrashEntry, HomeTrashRestoreOutcome,
-    HomeTrashRestorePlan, HomeTrashSnapshot, RecoverCopyError, recover_home_trash_copy,
+    HomeTrashRestorePlan, HomeTrashSnapshot, RecoverCopyError, TrashLocation,
+    recover_trash_copy_at,
 };
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsStr,
-    fmt::Write as _,
     io::ErrorKind,
-    os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     thread,
 };
 
 const TITLE: &str = "JWM Files · Home Trash";
+pub(super) const VOLUME_TITLE: &str = "JWM Files · Volume Trash";
 pub(super) const RESTORE_TITLE: &str = "JWM Files · Restore Original";
 const RESTORE_LABEL: &str = "恢复原件";
 
-/// Keep ordinary Unicode readable, but distinguish raw Unix bytes from a
-/// literal replacement character or a filename containing escape notation.
-pub(super) fn display_path(path: &OsStr) -> String {
-    let mut display = String::new();
-    for chunk in path.as_bytes().utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            display.extend(ch.escape_debug());
-        }
-        for byte in chunk.invalid() {
-            let _ = write!(display, "\\x{byte:02X}");
-        }
-    }
-    display
-}
+pub(super) use jwm_file_core::display_native_name as display_path;
 
 struct Rows {
     labels: Vec<String>,
@@ -42,16 +28,13 @@ struct Rows {
     status: String,
 }
 
-fn present_rows(snapshot: HomeTrashSnapshot, page: usize) -> Rows {
+fn present_rows(snapshot: HomeTrashSnapshot, page: usize, label: &str) -> Rows {
     let missing = snapshot
         .entries
         .iter()
         .filter(|row| row.info.is_none())
         .count();
-    let mut status = format!(
-        "主目录回收站 · 第 {page} 批 · {} 项",
-        snapshot.entries.len()
-    );
+    let mut status = format!("{label} · 第 {page} 批 · {} 项", snapshot.entries.len());
     if page > 1 || snapshot.incomplete {
         status.push_str(" · 仅按本批删除时间排序");
     }
@@ -104,10 +87,97 @@ struct View {
     needs_refresh: Cell<bool>,
     running: RefCell<Option<Cancellation>>,
     busy: Rc<Cell<bool>>,
-    data_home: PathBuf,
+    source: TrashSource,
+    location: RefCell<Option<TrashLocation>>,
+    storage: glib::WeakRef<gtk::DropDown>,
+}
+
+thread_local! {
+    static DEVICE_VIEWS: RefCell<Vec<(glib::WeakRef<gtk::Window>, std::rc::Weak<View>)>> =
+        const { RefCell::new(Vec::new()) };
+    static DEVICE_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn device_paths() -> Vec<PathBuf> {
+    DEVICE_VIEWS.with_borrow(|views| {
+        views
+            .iter()
+            .filter_map(|(_, view)| view.upgrade())
+            .map(|view| view.storage_path())
+            .collect()
+    })
+}
+
+pub(super) fn device_preflight() -> Result<(), String> {
+    let busy = DEVICE_LOOKUPS.get() != 0
+        || DEVICE_VIEWS.with_borrow(|views| {
+            views
+                .iter()
+                .filter_map(|(_, view)| view.upgrade())
+                .any(|view| view.busy.get() || view.confirming.get())
+        });
+    if busy {
+        return Err("请等回收站操作完成并关闭确认对话框后再试。".into());
+    }
+    Ok(())
+}
+
+pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) {
+    let panels = DEVICE_VIEWS.with_borrow(|views| {
+        views
+            .iter()
+            .filter_map(|(window, view)| Some((window.clone(), view.upgrade()?)))
+            .filter(|(_, view)| under(&view.storage_path()))
+            .collect::<Vec<_>>()
+    });
+    for (window, view) in panels {
+        view.cursor.take();
+        if let Some(window) = window.upgrade() {
+            window.close();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TrashSource {
+    Home(PathBuf),
+    Selected(TrashLocation),
+}
+
+impl TrashSource {
+    fn resolve(&self, cancel: &Cancellation) -> std::io::Result<TrashLocation> {
+        match self {
+            Self::Home(data_home) => {
+                cancel.check().map_err(|_| ErrorKind::Interrupted)?;
+                TrashLocation::home(data_home)
+            }
+            Self::Selected(location) => {
+                location.revalidate(cancel)?;
+                Ok(location.clone())
+            }
+        }
+    }
+
+    fn label(location: &TrashLocation) -> &'static str {
+        if location.is_home() {
+            "主目录回收站"
+        } else {
+            "当前卷回收站"
+        }
+    }
 }
 
 impl View {
+    fn storage_path(&self) -> PathBuf {
+        if let Some(location) = self.location.borrow().as_ref() {
+            return location.root().to_path_buf();
+        }
+        match &self.source {
+            TrashSource::Home(data_home) => data_home.clone(),
+            TrashSource::Selected(location) => location.root().to_path_buf(),
+        }
+    }
+
     fn selected(&self) -> Option<Arc<HomeTrashEntry>> {
         if self.needs_refresh.get() {
             return None;
@@ -122,6 +192,9 @@ impl View {
 
     fn update_controls(&self) {
         let available = !self.busy.get() && !self.confirming.get();
+        if let Some(storage) = self.storage.upgrade() {
+            storage.set_sensitive(available);
+        }
         if let Some(button) = self.recover.upgrade() {
             button.set_sensitive(
                 available
@@ -214,14 +287,16 @@ impl View {
         let Some(status) = self.status.upgrade() else {
             return;
         };
-        let data_home = self.data_home.clone();
+        let Some(location) = self.location.borrow().clone() else {
+            return;
+        };
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-trash-recover".into())
             .spawn(move || {
-                let _ = send.send(recover_home_trash_copy(&data_home, &entry, &worker_cancel));
+                let _ = send.send(recover_trash_copy_at(&location, &entry, &worker_cancel));
             })
         {
             status.set_text(&format!("无法启动恢复副本：{error}"));
@@ -266,14 +341,16 @@ impl View {
         };
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
-        let data_home = self.data_home.clone();
+        let Some(location) = self.location.borrow().clone() else {
+            return;
+        };
         let worker_entry = entry.clone();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
             .name("jwm-trash-prepare-restore".into())
             .spawn(move || {
-                let _ = send.send(HomeTrashRestorePlan::prepare(
-                    &data_home,
+                let _ = send.send(HomeTrashRestorePlan::prepare_at(
+                    &location,
                     &worker_entry,
                     &worker_cancel,
                 ));
@@ -438,6 +515,10 @@ impl View {
         let Some(status) = self.status.upgrade() else {
             return;
         };
+        if crate::device_release::is_preparing(&self.storage_path()) {
+            status.set_text(crate::device_release::PREPARING);
+            return;
+        }
         if self.confirming.get() {
             return;
         }
@@ -447,7 +528,8 @@ impl View {
             }
             return;
         }
-        let data_home = self.data_home.clone();
+        let source = self.source.clone();
+        let selected_location = self.location.borrow().clone();
         let previous = self.cursor.take();
         if next && previous.is_none() {
             return;
@@ -461,13 +543,20 @@ impl View {
         let worker_cancel = cancel.clone();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
-            .name("jwm-files-home-trash".into())
+            .name("jwm-files-trash-read".into())
             .spawn(move || {
                 let result = (|| {
+                    let location = match selected_location {
+                        Some(location) => {
+                            location.revalidate(&worker_cancel)?;
+                            location
+                        }
+                        None => source.resolve(&worker_cancel)?,
+                    };
                     let mut cursor = if next {
                         previous
                     } else {
-                        HomeTrashCursor::open(&data_home, &worker_cancel)?
+                        HomeTrashCursor::open_at(&location, &worker_cancel)?
                     };
                     let snapshot = cursor.as_mut().map_or_else(
                         || Ok(HomeTrashSnapshot::default()),
@@ -476,7 +565,8 @@ impl View {
                     if !snapshot.incomplete {
                         cursor = None;
                     }
-                    Ok::<_, std::io::Error>((present_rows(snapshot, page), cursor))
+                    let rows = present_rows(snapshot, page, TrashSource::label(&location));
+                    Ok::<_, std::io::Error>((rows, cursor, location))
                 })();
                 let _ = send.send(result);
             })
@@ -486,9 +576,10 @@ impl View {
             return;
         }
         self.busy.set(true);
+        self.needs_refresh.set(true);
         self.running.replace(Some(cancel));
         self.update_controls();
-        status.set_text("正在读取主目录回收站…");
+        status.set_text("正在读取回收站…");
         let view = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = receive.await;
@@ -504,7 +595,8 @@ impl View {
                 return;
             };
             match result {
-                Ok(Ok((result, cursor))) => {
+                Ok(Ok((result, cursor, location))) => {
+                    view.location.replace(Some(location));
                     view.cursor.replace(cursor);
                     view.page.set(page);
                     if let Some(selection) = view.selection.upgrade() {
@@ -524,7 +616,7 @@ impl View {
     }
 }
 
-fn restore_refusal(error: &std::io::Error) -> String {
+pub(super) fn restore_refusal(error: &std::io::Error) -> String {
     match error.kind() {
         ErrorKind::AlreadyExists => "原位置已有同名项目，未覆盖。".into(),
         ErrorKind::NotFound => "原目录或回收站记录已不存在，未恢复。请检查原位置并刷新。".into(),
@@ -533,6 +625,209 @@ fn restore_refusal(error: &std::io::Error) -> String {
         ErrorKind::Interrupted => "已取消，未恢复。".into(),
         _ => format!("未能恢复原件：{error}"),
     }
+}
+
+fn show_panel(
+    parent: &gtk::ApplicationWindow,
+    source: TrashSource,
+    title: &str,
+    busy: Rc<Cell<bool>>,
+    locations: Vec<TrashLocation>,
+) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title(title)
+        .default_width(760)
+        .default_height(440)
+        .transient_for(parent)
+        .destroy_with_parent(true)
+        .build();
+    window.set_application(parent.application().as_ref());
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.set_margin_start(12);
+    toolbar.set_margin_end(12);
+    toolbar.set_margin_top(8);
+    let status = gtk::Label::new(None);
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+    status.set_hexpand(true);
+    toolbar.append(&status);
+    let recover = gtk::Button::with_label("恢复副本");
+    recover.set_sensitive(false);
+    toolbar.append(&recover);
+    let restore = gtk::Button::with_label(RESTORE_LABEL);
+    restore.set_tooltip_text(Some("把回收站原件移回原位置，不覆盖现有文件"));
+    restore.set_sensitive(false);
+    toolbar.append(&restore);
+    let next = gtk::Button::with_label("下一批");
+    next.set_sensitive(false);
+    toolbar.append(&next);
+    let refresh = gtk::Button::with_label("刷新");
+    refresh.set_tooltip_text(Some("从第一批重新读取"));
+    toolbar.append(&refresh);
+    layout.append(&toolbar);
+
+    let rows = gtk::StringList::new(&[]);
+    let model = gtk::SingleSelection::new(Some(rows.clone()));
+    model.set_autoselect(false);
+    model.set_can_unselect(true);
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, object| {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_margin_start(12);
+        label.set_margin_end(12);
+        label.set_margin_top(5);
+        label.set_margin_bottom(5);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, object| {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(row), Some(label)) = (
+            item.item().and_downcast::<gtk::StringObject>(),
+            item.child().and_downcast::<gtk::Label>(),
+        ) {
+            let line = row.string();
+            label.set_text(&line);
+            label.set_tooltip_text(Some(&line));
+        }
+    });
+    let list = gtk::ListView::new(Some(model.clone()), Some(factory));
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&list)
+        .build();
+    layout.append(&scroll);
+    let storage = gtk::DropDown::from_strings(
+        &locations
+            .iter()
+            .map(|location| display_path(location.root().as_os_str()))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    storage.set_widget_name("jwm-files-trash-storage");
+    if locations.len() > 1 {
+        let choices = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        choices.set_margin_start(12);
+        choices.set_margin_end(12);
+        choices.append(&gtk::Label::new(Some("回收站位置")));
+        storage.set_hexpand(true);
+        choices.append(&storage);
+        layout.prepend(&choices);
+    } else if let TrashSource::Selected(location) = &source {
+        let path = gtk::Label::new(Some(&format!(
+            "回收站位置：{}",
+            display_path(location.root().as_os_str())
+        )));
+        path.set_widget_name("jwm-files-trash-root");
+        path.set_xalign(0.0);
+        path.set_selectable(true);
+        path.set_wrap(true);
+        path.set_margin_start(12);
+        path.set_margin_end(12);
+        layout.prepend(&path);
+    }
+    window.set_child(Some(&layout));
+    let view = Rc::new(View {
+        rows: rows.downgrade(),
+        selection: model.downgrade(),
+        recover: recover.downgrade(),
+        restore: restore.downgrade(),
+        next: next.downgrade(),
+        cursor: RefCell::new(None),
+        page: Cell::new(0),
+        status: status.downgrade(),
+        entries: RefCell::new(Vec::new()),
+        confirming: Cell::new(false),
+        needs_refresh: Cell::new(false),
+        running: RefCell::new(None),
+        busy,
+        source,
+        location: RefCell::new(None),
+        storage: storage.downgrade(),
+    });
+    DEVICE_VIEWS.with_borrow_mut(|views| {
+        views.retain(|(_, view)| view.strong_count() > 0);
+        views.push((window.downgrade(), Rc::downgrade(&view)));
+    });
+    storage.connect_selected_notify({
+        let view = view.clone();
+        move |selected| {
+            if view.busy.get() || view.confirming.get() {
+                return;
+            }
+            if let Some(location) = locations.get(selected.selected() as usize) {
+                view.cursor.take();
+                view.location.replace(Some(location.clone()));
+                view.entries.borrow_mut().clear();
+                view.needs_refresh.set(true);
+                if let Some(rows) = view.rows.upgrade() {
+                    rows.splice(0, rows.n_items(), &[]);
+                }
+                if let Some(selection) = view.selection.upgrade() {
+                    selection.set_selected(gtk::INVALID_LIST_POSITION);
+                }
+                view.read_page(false);
+            }
+        }
+    });
+    model.connect_selected_notify({
+        let view = view.clone();
+        move |_| view.update_controls()
+    });
+    recover.connect_clicked({
+        let (view, panel) = (view.clone(), window.downgrade());
+        move |_| {
+            if let Some(panel) = panel.upgrade() {
+                view.confirm_recover(&panel);
+            }
+        }
+    });
+    restore.connect_clicked({
+        let (view, panel) = (view.clone(), window.downgrade());
+        move |_| {
+            if let Some(panel) = panel.upgrade() {
+                view.prepare_restore(&panel);
+            }
+        }
+    });
+    refresh.connect_clicked({
+        let view = view.clone();
+        move |_| view.read_page(false)
+    });
+    next.connect_clicked({
+        let view = view.clone();
+        move |_| view.read_page(true)
+    });
+    window.connect_close_request({
+        let view = view.clone();
+        move |_| {
+            if let Some(cancel) = view.running.borrow().as_ref() {
+                cancel.cancel();
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    window.connect_destroy({
+        let view = view.clone();
+        move |_| {
+            if let Some(cancel) = view.running.borrow().as_ref() {
+                cancel.cancel();
+            }
+        }
+    });
+    window.present();
+    view.read_page(false);
+    window
 }
 
 pub(super) fn install(parent: &gtk::ApplicationWindow) {
@@ -544,153 +839,155 @@ pub(super) fn install(parent: &gtk::ApplicationWindow) {
         let Some(parent) = weak.upgrade() else {
             return;
         };
-        if let Some(existing) = popup.upgrade().filter(|w| w.is_visible()) {
+        if let Some(existing) = popup.upgrade().filter(|window| window.is_visible()) {
             existing.present();
             return;
         }
-        let window = gtk::Window::builder()
-            .title(TITLE)
-            .default_width(760)
-            .default_height(440)
-            .transient_for(&parent)
-            .destroy_with_parent(true)
-            .build();
-        window.set_application(parent.application().as_ref());
-        let layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        toolbar.set_margin_start(12);
-        toolbar.set_margin_end(12);
-        toolbar.set_margin_top(8);
-        let status = gtk::Label::new(None);
-        status.set_wrap(true);
-        status.set_xalign(0.0);
-        status.set_hexpand(true);
-        toolbar.append(&status);
-        let recover = gtk::Button::with_label("恢复副本");
-        recover.set_sensitive(false);
-        toolbar.append(&recover);
-        let restore = gtk::Button::with_label(RESTORE_LABEL);
-        restore.set_tooltip_text(Some("把回收站原件移回原位置，不覆盖现有文件"));
-        restore.set_sensitive(false);
-        toolbar.append(&restore);
-        let next = gtk::Button::with_label("下一批");
-        next.set_sensitive(false);
-        toolbar.append(&next);
-        let refresh = gtk::Button::with_label("刷新");
-        refresh.set_tooltip_text(Some("从第一批重新读取"));
-        toolbar.append(&refresh);
-        layout.append(&toolbar);
-
-        let rows = gtk::StringList::new(&[]);
-        let model = gtk::SingleSelection::new(Some(rows.clone()));
-        model.set_autoselect(false);
-        model.set_can_unselect(true);
-        let factory = gtk::SignalListItemFactory::new();
-        factory.connect_setup(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            let label = gtk::Label::new(None);
-            label.set_xalign(0.0);
-            label.set_margin_start(12);
-            label.set_margin_end(12);
-            label.set_margin_top(5);
-            label.set_margin_bottom(5);
-            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            item.set_child(Some(&label));
-        });
-        factory.connect_bind(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            if let (Some(row), Some(label)) = (
-                item.item().and_downcast::<gtk::StringObject>(),
-                item.child().and_downcast::<gtk::Label>(),
-            ) {
-                let line = row.string();
-                label.set_text(&line);
-                label.set_tooltip_text(Some(&line));
-            }
-        });
-        let list = gtk::ListView::new(Some(model.clone()), Some(factory));
-        let scroll = gtk::ScrolledWindow::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .child(&list)
-            .build();
-        layout.append(&scroll);
-        window.set_child(Some(&layout));
-        let view = Rc::new(View {
-            rows: rows.downgrade(),
-            selection: model.downgrade(),
-            recover: recover.downgrade(),
-            restore: restore.downgrade(),
-            next: next.downgrade(),
-            cursor: RefCell::new(None),
-            page: Cell::new(0),
-            status: status.downgrade(),
-            entries: RefCell::new(Vec::new()),
-            confirming: Cell::new(false),
-            needs_refresh: Cell::new(false),
-            running: RefCell::new(None),
-            busy: busy.clone(),
-            data_home: glib::user_data_dir(),
-        });
-        model.connect_selected_notify({
-            let view = view.clone();
-            move |_| view.update_controls()
-        });
-        recover.connect_clicked({
-            let (view, panel) = (view.clone(), window.downgrade());
-            move |_| {
-                if let Some(panel) = panel.upgrade() {
-                    view.confirm_recover(&panel);
-                }
-            }
-        });
-        restore.connect_clicked({
-            let (view, panel) = (view.clone(), window.downgrade());
-            move |_| {
-                if let Some(panel) = panel.upgrade() {
-                    view.prepare_restore(&panel);
-                }
-            }
-        });
-        refresh.connect_clicked({
-            let view = view.clone();
-            move |_| view.read_page(false)
-        });
-        next.connect_clicked({
-            let view = view.clone();
-            move |_| view.read_page(true)
-        });
-        window.connect_close_request({
-            let view = view.clone();
-            move |_| {
-                if let Some(cancel) = view.running.borrow().as_ref() {
-                    cancel.cancel();
-                }
-                glib::Propagation::Proceed
-            }
-        });
-        window.connect_destroy({
-            let view = view.clone();
-            move |_| {
-                if let Some(cancel) = view.running.borrow().as_ref() {
-                    cancel.cancel();
-                }
-            }
-        });
+        let window = show_panel(
+            &parent,
+            TrashSource::Home(glib::user_data_dir()),
+            TITLE,
+            busy.clone(),
+            Vec::new(),
+        );
         popup.set(Some(&window));
-        window.present();
-        view.read_page(false);
     });
     parent.add_action(&action);
+}
+
+pub(super) fn install_current_volume(
+    parent: &gtk::ApplicationWindow,
+    state: &crate::Shared,
+    status: &gtk::Label,
+) {
+    let action = gio::SimpleAction::new("volume-trash", None);
+    let parent_window = parent.clone();
+    let parent = parent.downgrade();
+    let state = Rc::downgrade(state);
+    let status = status.downgrade();
+    let popup = glib::WeakRef::<gtk::Window>::new();
+    let pending = Rc::new(Cell::new(false));
+    action.connect_activate(move |_, _| {
+        let (Some(parent), Some(state), Some(status)) =
+            (parent.upgrade(), state.upgrade(), status.upgrade())
+        else {
+            return;
+        };
+        if pending.get() {
+            status.set_text("正在定位当前卷的回收站…");
+            return;
+        }
+        let (directory, path) = {
+            let browser = state.borrow();
+            let Some(directory) = browser.parent.clone().filter(|_| browser.pending.is_none())
+            else {
+                status.set_text("请等当前目录加载完成后查看回收站。");
+                return;
+            };
+            (directory, browser.path().clone())
+        };
+        if crate::device_release::is_preparing(&path) {
+            status.set_text(crate::device_release::PREPARING);
+            return;
+        }
+        let data_home = glib::user_data_dir();
+        let cancellation = Cancellation::default();
+        let worker_cancel = cancellation.clone();
+        let parent_gone = parent.connect_destroy(move |_| cancellation.cancel());
+        let (send, receive) = oneshot::channel();
+        let worker_path = path.clone();
+        let worker_directory = directory.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("jwm-files-trash-location".into())
+            .spawn(move || {
+                let result: std::io::Result<Vec<TrashLocation>> = (|| {
+                    let available = TrashLocation::available_for_directory(
+                        &data_home,
+                        &worker_path,
+                        &worker_directory,
+                        &worker_cancel,
+                    )?;
+                    if available.is_empty() {
+                        Ok(vec![TrashLocation::resolve_for_directory(
+                            &data_home,
+                            &worker_path,
+                            &worker_directory,
+                            &worker_cancel,
+                        )?])
+                    } else {
+                        Ok(available)
+                    }
+                })();
+                let _ = send.send(result);
+            })
+        {
+            parent.disconnect(parent_gone);
+            status.set_text(&format!("无法开始定位回收站：{error}"));
+            return;
+        }
+        pending.set(true);
+        DEVICE_LOOKUPS.set(DEVICE_LOOKUPS.get() + 1);
+        status.set_text("正在定位当前卷的回收站…");
+        let (pending, popup) = (pending.clone(), popup.clone());
+        let (parent, state, status) = (
+            parent.downgrade(),
+            Rc::downgrade(&state),
+            status.downgrade(),
+        );
+        glib::MainContext::default().spawn_local(async move {
+            let result = receive.await;
+            pending.set(false);
+            DEVICE_LOOKUPS.set(DEVICE_LOOKUPS.get() - 1);
+            let Some(parent) = parent.upgrade() else {
+                return;
+            };
+            parent.disconnect(parent_gone);
+            let (Some(state), Some(status)) = (state.upgrade(), status.upgrade()) else {
+                return;
+            };
+            let current = {
+                let browser = state.borrow();
+                browser.pending.is_none()
+                    && browser.path() == &path
+                    && browser
+                        .parent
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &directory))
+            };
+            if !current || !parent.is_visible() {
+                return;
+            }
+            match result {
+                Ok(Ok(locations)) => {
+                    let Some(location) = locations.first().cloned() else {
+                        status.set_text("当前卷没有可用的回收站位置。");
+                        return;
+                    };
+                    if let Some(old) = popup.upgrade() {
+                        old.close();
+                    }
+                    let window = show_panel(
+                        &parent,
+                        TrashSource::Selected(location),
+                        VOLUME_TITLE,
+                        Rc::new(Cell::new(false)),
+                        locations,
+                    );
+                    popup.set(Some(&window));
+                    status.set_text("已打开当前卷的回收站。");
+                }
+                Ok(Err(error)) => status.set_text(&format!("无法打开当前卷回收站：{error}")),
+                Err(_) => status.set_text("回收站位置读取未返回结果。"),
+            }
+        });
+    });
+    parent_window.add_action(&action);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     #[test]
     fn trash_display_distinguishes_raw_bytes_replacement_and_literal_escape() {

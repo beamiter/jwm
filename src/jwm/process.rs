@@ -23,24 +23,45 @@ const MAX_TRANSIENT_CHILDREN: usize = 1024;
 /// bounded without making frame production the polling clock.
 const TRANSIENT_CHILD_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-fn files_session_defaults_command(
-    environment: &crate::child_environment::ChildEnvironment,
-) -> Option<Command> {
-    let desktop = environment.var("XDG_CURRENT_DESKTOP").ok()?;
+fn files_session_enabled(environment: &crate::child_environment::ChildEnvironment) -> bool {
+    let Ok(desktop) = environment.var("XDG_CURRENT_DESKTOP") else {
+        return false;
+    };
     // Nested udev sessions publish jwm to children but deliberately clear
     // the session bus to isolate them from the host desktop.
-    if !desktop
+    desktop
         .split(':')
         .find(|name| !name.is_empty())
         .is_some_and(|name| name.eq_ignore_ascii_case("jwm"))
-        || environment
+        && !environment
             .var_os("DBUS_SESSION_BUS_ADDRESS")
             .is_some_and(|address| address.is_empty())
-    {
+}
+
+fn files_session_defaults_command(
+    environment: &crate::child_environment::ChildEnvironment,
+) -> Option<Command> {
+    if !files_session_enabled(environment) {
         return None;
     }
     let mut command = Command::new("jwm-files-default");
     command.arg("enable-jwm-session");
+    environment.apply(&mut command);
+    Some(command)
+}
+
+fn files_session_service_command(
+    environment: &crate::child_environment::ChildEnvironment,
+) -> Option<Command> {
+    if !files_session_enabled(environment) {
+        return None;
+    }
+    let mut command = Command::new("jwm-files");
+    command.args([
+        "--file-manager-service",
+        "--jwm-session",
+        &std::process::id().to_string(),
+    ]);
     environment.apply(&mut command);
     Some(command)
 }
@@ -373,21 +394,33 @@ impl TransientChildSupervisor {
 
 impl Jwm {
     pub(crate) fn start_files_session_defaults(&mut self, backend: &dyn Backend) {
-        let Some(mut command) = files_session_defaults_command(&backend.child_environment()) else {
-            return;
-        };
-        Self::setup_smithay_child_env(&mut command, backend);
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit());
-        Self::apply_child_pre_exec(&mut command);
-        match command.spawn() {
-            Ok(child) => self.supervise_transient_child(child),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                debug!("JWM Files session defaults helper is unavailable");
+        let environment = backend.child_environment();
+        for (label, command) in [
+            (
+                "session defaults",
+                files_session_defaults_command(&environment),
+            ),
+            (
+                "session folder service",
+                files_session_service_command(&environment),
+            ),
+        ] {
+            let Some(mut command) = command else {
+                continue;
+            };
+            Self::setup_smithay_child_env(&mut command, backend);
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit());
+            Self::apply_child_pre_exec(&mut command);
+            match command.spawn() {
+                Ok(child) => self.supervise_transient_child(child),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    debug!("JWM Files {label} is unavailable");
+                }
+                Err(error) => warn!("Could not start JWM Files {label}: {error}"),
             }
-            Err(error) => warn!("Could not start JWM Files session defaults: {error}"),
         }
     }
 
@@ -731,16 +764,37 @@ mod tests {
             assert!(command.get_envs().any(|(name, value)| {
                 name == "WAYLAND_DISPLAY" && value == Some(OsStr::new("jwm-private-wayland"))
             }));
+            let service = super::files_session_service_command(&environment).unwrap();
+            let pid = std::process::id().to_string();
+            assert_eq!(service.get_program(), OsStr::new("jwm-files"));
+            assert_eq!(
+                service.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new("--file-manager-service"),
+                    OsStr::new("--jwm-session"),
+                    OsStr::new(&pid),
+                ]
+            );
+            assert!(service.get_envs().any(|(name, value)| {
+                name == "DBUS_SESSION_BUS_ADDRESS"
+                    && value == Some(OsStr::new("unix:path=/private/session-bus"))
+            }));
+            assert!(service.get_envs().any(|(name, value)| {
+                name == "WAYLAND_DISPLAY" && value == Some(OsStr::new("jwm-private-wayland"))
+            }));
         }
         for desktop in ["", "GNOME", "GNOME:JWM", "jwm-other", "other-jwm"] {
             environment.set("XDG_CURRENT_DESKTOP", desktop);
             assert!(super::files_session_defaults_command(&environment).is_none());
+            assert!(super::files_session_service_command(&environment).is_none());
         }
         environment.set("XDG_CURRENT_DESKTOP", "jwm");
         environment.set("DBUS_SESSION_BUS_ADDRESS", "");
         assert!(super::files_session_defaults_command(&environment).is_none());
+        assert!(super::files_session_service_command(&environment).is_none());
         environment.remove("XDG_CURRENT_DESKTOP");
         assert!(super::files_session_defaults_command(&environment).is_none());
+        assert!(super::files_session_service_command(&environment).is_none());
     }
 
     #[test]

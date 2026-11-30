@@ -1,0 +1,691 @@
+use crate::{copy_ui, row_model::FileRowModel};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::{ffi::OsStringExt, fs::DirBuilderExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("jwm-folder-menu-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut found = vec![widget.clone()];
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        found.extend(descendants(&widget));
+    }
+    found
+}
+
+#[track_caller]
+fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "folder context timed out: {reason}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn xdo(arguments: &[&str]) -> String {
+    let output = Command::new("xdotool").args(arguments).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn context_key(key: &str) {
+    xdo(&["key", "--clearmodifiers", key]);
+}
+
+fn primary(window: &gtk::Window) -> (gtk::MultiSelection, FileRowModel) {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let view = widget.downcast::<gtk::ListView>().ok()?;
+            let selection = view.model().and_downcast::<gtk::MultiSelection>()?;
+            let model = selection.model().and_downcast::<FileRowModel>()?;
+            Some((selection, model))
+        })
+        .unwrap()
+}
+
+fn current_view(window: &gtk::Window) -> gtk::Widget {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| {
+            let model = if let Some(view) = widget.downcast_ref::<gtk::ListView>() {
+                view.model()
+            } else if let Some(view) = widget.downcast_ref::<gtk::GridView>() {
+                view.model()
+            } else {
+                None
+            };
+            widget.is_mapped() && model.is_some_and(|model| model.is::<gtk::MultiSelection>())
+        })
+        .unwrap()
+}
+
+fn mapped_menu(window: &gtk::Window, name: &str) -> Option<gtk::PopoverMenu> {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let menu = widget.downcast::<gtk::PopoverMenu>().ok()?;
+            (menu.widget_name() == name && menu.is_mapped()).then_some(menu)
+        })
+}
+
+fn secondary_click(
+    window: &gtk::Window,
+    id: &str,
+    widget: &gtk::Widget,
+    point: gtk::graphene::Point,
+) {
+    let point = widget.compute_point(window, &point).unwrap();
+    xdo(&["windowraise", id]);
+    xdo(&["windowfocus", "--sync", id]);
+    xdo(&[
+        "mousemove",
+        "--window",
+        id,
+        &(point.x().round() as i32).to_string(),
+        &(point.y().round() as i32).to_string(),
+    ]);
+    xdo(&["click", "3"]);
+}
+
+fn blank_menu(window: &gtk::Window, id: &str) -> gtk::PopoverMenu {
+    let view = current_view(window);
+    until(
+        || view.allocated_width() > 48 && view.allocated_height() > 48,
+        "primary view has usable blank space",
+    );
+    let point = gtk::graphene::Point::new(
+        view.allocated_width() as f32 / 2.0,
+        view.allocated_height() as f32 - 20.0,
+    );
+    assert!(
+        view.pick(point.x() as f64, point.y() as f64, gtk::PickFlags::DEFAULT)
+            .as_ref()
+            == Some(&view),
+        "the physical click must land on blank primary space"
+    );
+    secondary_click(window, id, &view, point);
+    until(
+        || mapped_menu(window, "jwm-files-folder-menu").is_some(),
+        "blank-area context menu is mapped",
+    );
+    assert!(mapped_menu(window, "jwm-files-row-menu").is_none());
+    mapped_menu(window, "jwm-files-folder-menu").unwrap()
+}
+
+fn row_menu(window: &gtk::Window, id: &str, name: &str) {
+    let mut label = None;
+    until(
+        || {
+            label = descendants(window.upcast_ref())
+                .into_iter()
+                .find_map(|widget| {
+                    let label = widget.downcast::<gtk::Label>().ok()?;
+                    (label.is_mapped()
+                        && label.text() == name
+                        && label.allocated_width() > 8
+                        && label.allocated_height() > 8)
+                        .then_some(label)
+                });
+            label.is_some()
+        },
+        "the actual row label is mapped and allocated",
+    );
+    let label = label.unwrap();
+    secondary_click(
+        window,
+        id,
+        label.upcast_ref(),
+        gtk::graphene::Point::new(4.0, 4.0),
+    );
+    until(
+        || mapped_menu(window, "jwm-files-row-menu").is_some(),
+        "row context menu owns its click",
+    );
+    assert!(mapped_menu(window, "jwm-files-folder-menu").is_none());
+    mapped_menu(window, "jwm-files-row-menu").unwrap().popdown();
+    until(
+        || mapped_menu(window, "jwm-files-row-menu").is_none(),
+        "row popup closed",
+    );
+}
+
+fn activate_menu_item(menu: &gtk::PopoverMenu, label: &str) {
+    let mut item = descendants(menu.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let text = widget.downcast::<gtk::Label>().ok()?;
+            (text.is_mapped() && text.text() == label).then(|| text.upcast::<gtk::Widget>())
+        })
+        .unwrap();
+    while !item.is_focusable() {
+        item = item
+            .parent()
+            .expect("menu label belongs to a focusable action");
+    }
+    assert!(item.grab_focus());
+    context_key("Return");
+}
+
+fn navigate(window: &gtk::Window, path: &Path) {
+    gtk::prelude::WidgetExt::activate_action(window, "win.location", None).unwrap();
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(path).0);
+    address.emit_activate();
+}
+
+fn has_name(model: &FileRowModel, name: &OsStr) -> bool {
+    (0..model.n_items()).any(|position| model.native_name_at(position).as_deref() == Some(name))
+}
+
+fn primary_stack(window: &gtk::Window) -> gtk::Widget {
+    let mut widget = current_view(window);
+    while !widget.is::<gtk::Stack>() {
+        widget = widget.parent().expect("primary view belongs to a stack");
+    }
+    widget
+}
+
+fn primary_has_focus(window: &gtk::Window) -> bool {
+    let stack = primary_stack(window);
+    gtk::prelude::GtkWindowExt::focus(window)
+        .is_some_and(|focus| focus == stack || focus.is_ancestor(&stack))
+}
+
+fn assert_no_primary_popup(window: &gtk::Window, context: &str) {
+    let deadline = Instant::now() + Duration::from_millis(140);
+    while Instant::now() < deadline {
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        assert!(
+            mapped_menu(window, "jwm-files-row-menu").is_none(),
+            "{context}"
+        );
+        assert!(
+            mapped_menu(window, "jwm-files-folder-menu").is_none(),
+            "{context}"
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool"]
+fn native_keyboard_context_uses_the_primary_selection_and_empty_folder() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let filled = fixture.0.join("keyboard source");
+    let empty = fixture.0.join("keyboard empty");
+    for path in [&filled, &empty] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let raw = OsString::from_vec(b"raw-%\x80.txt".to_vec());
+    let peer = OsStr::new("raw-%�.txt");
+    fs::write(filled.join(&raw), b"raw selected payload").unwrap();
+    fs::write(filled.join(peer), b"unselected replacement-character name").unwrap();
+    fs::write(filled.join("second.txt"), b"second selected payload").unwrap();
+    fs::create_dir(filled.join("folder")).unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KeyboardContextAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &filled, &fixture.0, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let (selection, model) = primary(&window);
+    until(
+        || window.is_mapped() && model.n_items() == 4 && has_name(&model, &raw),
+        "keyboard source snapshot committed",
+    );
+    let id = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ])
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    xdo(&["windowraise", &id]);
+    xdo(&["windowfocus", "--sync", &id]);
+    let rank = |name: &OsStr| {
+        (0..model.n_items())
+            .find(|position| model.native_name_at(*position).as_deref() == Some(name))
+            .unwrap()
+    };
+    let toggle = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let toggle = widget.downcast::<gtk::ToggleButton>().ok()?;
+            (toggle.label().as_deref() == Some("图标")).then_some(toggle)
+        })
+        .unwrap();
+    for mode in 0..3 {
+        if mode == 1 {
+            gtk::prelude::WidgetExt::activate_action(&window, "win.listing-details", None).unwrap();
+        } else if mode == 2 {
+            toggle.set_active(true);
+            until(
+                || current_view(&window).is::<gtk::GridView>(),
+                "keyboard grid view mapped",
+            );
+        }
+        for (key, grouped) in [("Menu", false), ("shift+F10", true)] {
+            assert!(current_view(&window).grab_focus());
+            selection.select_item(rank(&raw), true);
+            if grouped {
+                selection.select_item(rank(OsStr::new("second.txt")), false);
+            }
+            let expected = selection.selection().copy();
+            context_key(key);
+            until(
+                || mapped_menu(&window, "jwm-files-row-menu").is_some(),
+                "physical primary keyboard context mapped",
+            );
+            assert!(mapped_menu(&window, "jwm-files-folder-menu").is_none());
+            assert!(selection.selection().equals(&expected));
+            let menu = mapped_menu(&window, "jwm-files-row-menu").unwrap();
+            activate_menu_item(&menu, "复制");
+            until(
+                || {
+                    mapped_menu(&window, "jwm-files-row-menu").is_none()
+                        && primary_has_focus(&window)
+                },
+                "keyboard Copy returned primary focus",
+            );
+            let paths = copy_ui::clipboard_source_paths(&buffer);
+            assert!(paths.contains(&filled.join(&raw)));
+            assert!(!paths.contains(&filled.join(peer)));
+            assert_eq!(paths.contains(&filled.join("second.txt")), grouped);
+            assert!(selection.selection().equals(&expected));
+            context_key(key);
+            until(
+                || mapped_menu(&window, "jwm-files-row-menu").is_some(),
+                "keyboard popup reopened for Escape",
+            );
+            context_key("Escape");
+            until(
+                || {
+                    mapped_menu(&window, "jwm-files-row-menu").is_none()
+                        && primary_has_focus(&window)
+                },
+                "Escape restored primary focus",
+            );
+            assert!(selection.selection().equals(&expected));
+        }
+        for excluded in ["ctrl+Menu", "ctrl+shift+F10", "alt+Menu"] {
+            context_key(excluded);
+            assert_no_primary_popup(&window, &format!("mode {mode}, excluded {excluded}"));
+            context_key("Escape");
+            assert_no_primary_popup(
+                &window,
+                "excluded-key Escape fully dispatched before changing focus",
+            );
+        }
+    }
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.location", None).unwrap();
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    let before = address.text();
+    assert!(address.grab_focus());
+    context_key("Menu");
+    assert_no_primary_popup(&window, "Menu while the address editor owns focus");
+    context_key("Escape");
+    assert_no_primary_popup(
+        &window,
+        "address Escape fully dispatched before opening search",
+    );
+    assert_eq!(address.text(), before);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.find-in-folder", None).unwrap();
+    let search = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let entry = widget.downcast::<gtk::SearchEntry>().ok()?;
+            (entry.widget_name() == "jwm-files-folder-find-input").then_some(entry)
+        })
+        .unwrap();
+    until(|| search.is_mapped(), "search entry is mapped");
+    search.set_text("editable query");
+    assert!(search.grab_focus());
+    context_key("shift+F10");
+    assert_no_primary_popup(&window, "Shift+F10 while the search entry owns focus");
+    context_key("Escape");
+    assert_no_primary_popup(
+        &window,
+        "search Escape fully dispatched before changing focus",
+    );
+    assert_eq!(search.text(), "editable query");
+    gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    let mut comparison = None;
+    until(
+        || {
+            comparison = descendants(window.upcast_ref())
+                .into_iter()
+                .find(|widget| widget.has_css_class(crate::comparison::FOCUS_CLASS));
+            comparison.as_ref().is_some_and(|pane| pane.is_mapped())
+        },
+        "comparison pane mapped",
+    );
+    let refresh = descendants(comparison.as_ref().unwrap())
+        .into_iter()
+        .find_map(|widget| {
+            let button = widget.downcast::<gtk::Button>().ok()?;
+            (button.label().as_deref() == Some("刷新")).then_some(button)
+        })
+        .unwrap();
+    assert!(refresh.grab_focus());
+    assert!(crate::comparison::has_focus(&window));
+    context_key("Menu");
+    assert_no_primary_popup(&window, "Menu while comparison pane owns focus");
+    context_key("Escape");
+    assert_no_primary_popup(
+        &window,
+        "comparison Escape fully dispatched before closing pane",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+
+    navigate(&window, &empty);
+    let empty_title = crate::browser_title(empty.as_os_str());
+    until(
+        || window.title().as_deref() == Some(empty_title.as_str()) && model.n_items() == 0,
+        "empty keyboard directory committed",
+    );
+    for grid in [true, false] {
+        toggle.set_active(grid);
+        until(
+            || current_view(&window).is::<gtk::GridView>() == grid,
+            "empty primary mode mapped",
+        );
+        for key in ["Menu", "shift+F10"] {
+            let stack = primary_stack(&window);
+            assert!(stack.grab_focus());
+            assert!(selection.selection().is_empty());
+            context_key(key);
+            until(
+                || mapped_menu(&window, "jwm-files-folder-menu").is_some(),
+                "empty stack keyboard context mapped",
+            );
+            assert!(mapped_menu(&window, "jwm-files-row-menu").is_none());
+            assert!(selection.selection().is_empty());
+            context_key("Escape");
+            until(
+                || {
+                    mapped_menu(&window, "jwm-files-folder-menu").is_none()
+                        && primary_has_focus(&window)
+                },
+                "empty Escape restored primary focus",
+            );
+        }
+    }
+    assert!(primary_stack(&window).grab_focus());
+    context_key("Menu");
+    until(
+        || mapped_menu(&window, "jwm-files-folder-menu").is_some(),
+        "keyboard folder menu ready for Paste",
+    );
+    activate_menu_item(
+        &mapped_menu(&window, "jwm-files-folder-menu").unwrap(),
+        "粘贴",
+    );
+    until(
+        || model.n_items() == 2 && empty.join(&raw).is_file() && empty.join("second.txt").is_file(),
+        "keyboard Paste copied exact selected native group",
+    );
+    assert_eq!(fs::read(empty.join(&raw)).unwrap(), b"raw selected payload");
+    assert_eq!(
+        fs::read(empty.join("second.txt")).unwrap(),
+        b"second selected payload"
+    );
+    assert!(!empty.join(peer).exists());
+    window.close();
+    println!(
+        "GTK4 keyboard context: Menu/Shift+F10 kept exact list/grid selections and empty-stack actions while text and comparison stayed native"
+    );
+}
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool"]
+fn native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    let destination = fixture.0.join("empty list");
+    let other = fixture.0.join("empty grid");
+    for path in [&source, &destination, &other] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let raw = OsString::from_vec(b"copied-%\x80.txt".to_vec());
+    let peer = OsStr::new("copied-%�.txt");
+    fs::write(source.join(&raw), b"exact native clipboard source").unwrap();
+    fs::write(source.join(peer), b"unselected lookalike").unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.FolderContextAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &fixture.0, &[], &buffer);
+    let from = app.active_window().unwrap();
+    let (source_selection, source_model) = primary(&from);
+    until(
+        || from.is_mapped() && has_name(&source_model, &raw),
+        "source snapshot committed",
+    );
+    let position = (0..source_model.n_items())
+        .find(|position| source_model.native_name_at(*position).as_deref() == Some(raw.as_os_str()))
+        .unwrap();
+    source_selection.select_item(position, true);
+    current_view(&from).grab_focus();
+    gtk::prelude::WidgetExt::activate_action(&from, "win.copy-file", None).unwrap();
+    assert!(!copy_ui::clipboard_source_paths(&buffer).is_empty());
+
+    crate::open_window(&app, &destination, &fixture.0, &[], &buffer);
+    let window = app
+        .windows()
+        .into_iter()
+        .find(|window| window != &from)
+        .unwrap();
+    let (selection, model) = primary(&window);
+    let destination_title = crate::browser_title(destination.as_os_str());
+    until(
+        || {
+            window.is_mapped()
+                && window.title().as_deref() == Some(destination_title.as_str())
+                && model.n_items() == 0
+        },
+        "empty list committed",
+    );
+    let id = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ])
+    .lines()
+    .find(|id| xdo(&["getwindowname", id]).trim_end() == destination_title)
+    .unwrap()
+    .to_owned();
+    let menu = blank_menu(&window, &id);
+    activate_menu_item(&menu, "粘贴");
+    until(
+        || has_name(&model, &raw) && destination.join(&raw).is_file(),
+        "blank-list paste committed its exact native source",
+    );
+    assert_eq!(
+        fs::read(destination.join(&raw)).unwrap(),
+        b"exact native clipboard source"
+    );
+    assert!(!destination.join(peer).exists());
+    let shown = crate::trash_ui::display_path(&raw);
+    row_menu(&window, &id, &shown);
+
+    let menu = blank_menu(&window, &id);
+    assert!(menu.activate_action("folder.new-folder", None).is_ok());
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| {
+                let dialog = widget.downcast::<gtk::Dialog>().ok()?;
+                (dialog.is_mapped()
+                    && dialog.title().as_deref() == Some("JWM Files · New Folder")
+                    && dialog.transient_for().as_ref() == Some(&window))
+                .then_some(dialog)
+            })
+    };
+    until(|| dialog().is_some(), "blank-area New Folder dialog opened");
+    let dialog_window = dialog().unwrap();
+    let entry = descendants(dialog_window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    entry.set_text("created from blank area");
+    dialog_window.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            has_name(&model, OsStr::new("created from blank area"))
+                && destination.join("created from blank area").is_dir()
+        },
+        "New Folder created only in its observed directory",
+    );
+    let before = model.item(0).unwrap();
+    let menu = blank_menu(&window, &id);
+    assert!(menu.activate_action("folder.refresh", None).is_ok());
+    until(
+        || model.n_items() == 2 && model.item(0).as_ref() != Some(&before),
+        "blank-area Refresh replaced the snapshot",
+    );
+
+    selection.select_all();
+    let group = selection.selection().copy();
+    let menu = blank_menu(&window, &id);
+    assert!(selection.selection().equals(&group));
+    menu.popdown();
+    let toggle = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let toggle = widget.downcast::<gtk::ToggleButton>().ok()?;
+            (toggle.label().as_deref() == Some("图标")).then_some(toggle)
+        })
+        .unwrap();
+    toggle.set_active(true);
+    until(
+        || current_view(&window).is::<gtk::GridView>(),
+        "grid view mapped",
+    );
+    selection.select_all();
+    let group = selection.selection().copy();
+    let stale = blank_menu(&window, &id);
+    assert!(selection.selection().equals(&group));
+    stale.popdown();
+    row_menu(&window, &id, &shown);
+    let stale = blank_menu(&window, &id);
+    navigate(&window, &other);
+    let _ = stale.activate_action("folder.new-folder", None);
+    let other_title = crate::browser_title(other.as_os_str());
+    until(
+        || window.title().as_deref() == Some(other_title.as_str()) && model.n_items() == 0,
+        "navigation committed another empty grid directory",
+    );
+    assert!(
+        dialog().is_none(),
+        "an old directory popup cannot create a dialog for the new directory"
+    );
+    let operation_status = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let label = widget.downcast::<gtk::Label>().ok()?;
+            (label.widget_name() == "jwm-files-operation-status").then_some(label)
+        })
+        .unwrap();
+    let previous_status = operation_status.text();
+    let _ = stale.activate_action("folder.paste-file", None);
+    let settle = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < settle {
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(
+            operation_status.text(),
+            previous_status,
+            "stale paste must not enqueue a transfer"
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let menu = blank_menu(&window, &id);
+    assert!(menu.activate_action("folder.paste-file", None).is_ok());
+    until(
+        || has_name(&model, &raw) && other.join(&raw).is_file(),
+        "blank-grid paste committed the exact native file",
+    );
+    assert_eq!(
+        fs::read(other.join(&raw)).unwrap(),
+        b"exact native clipboard source"
+    );
+    assert!(!other.join(peer).exists());
+    assert_eq!(
+        fs::read(source.join(&raw)).unwrap(),
+        b"exact native clipboard source"
+    );
+    from.close();
+    window.close();
+    println!(
+        "GTK4 folder context: empty list/grid paste, group preservation, exact actions and stale-popup rejection passed"
+    );
+}

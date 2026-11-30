@@ -68,7 +68,7 @@ fn show(
     };
     let (path, held, snapshot) = {
         let mut browser = state.borrow_mut();
-        if browser.pending.is_some() || browser.mutation.is_some() || browser.dialog_open {
+        if browser.pending.is_some() || browser.dialog_open {
             return;
         }
         let Some(held) = browser.parent.clone() else {
@@ -219,7 +219,6 @@ fn show(
             let browser = state.borrow();
             browser.dialog_open
                 && browser.pending.is_none()
-                && browser.mutation.is_none()
                 && browser.path() == &path
                 && Arc::ptr_eq(&browser.entries, &snapshot)
                 && browser

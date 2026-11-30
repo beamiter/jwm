@@ -21,10 +21,14 @@
 | --- | --- | --- |
 | 在支持 XDG MIME 的应用中打开一个本地目录 | 用 `inode/directory` 查已安装且关联的 desktop ID，再按各级默认候选顺序选择 | [产品 entry](../crates/jwm_files/data/org.jwm.Files.desktop) 使用 `Exec=jwm-files -- %f`，接受一个本地路径。`--` 终止选项解析。启用只涉及此 MIME。 |
 | 查询默认或从 GIO 打开目录 | 当前 helper 用新进程 `gio mime inode/directory` 查询实际解析结果。`gio open` 涉及真正的应用启动 | 前者用于启用后核查与状态展示。后者用于验收，应观察窗口进程和目标目录。 |
-| 一个应用请求“打开文件夹”“在文件夹中显示”或“属性” | 会话总线的 `org.freedesktop.FileManager1`，对象 `/org/freedesktop/FileManager1` | [服务](../crates/jwm_files/src/file_manager_bus.rs) 在用户启用默认后，由用户级 D-Bus 激活文件按需以 `--file-manager-service --dbus-activated` 启动。该模式等到请求提供目标才打开窗口。手动 `--file-manager-service` 入口也可用于测试。两种模式均以 `DO_NOT_QUEUE` 请求名称，已有 owner 保持所有权。`ShowFolders` 展示目录内容，受每进程 8 个浏览窗上限约束。`ShowItems` 在父目录选中一个非根的本地项，可为普通文件、隐藏文件或文件夹，最多等 6 秒。`ShowItemProperties` 对一个本地项展示属性，最多 4 个属性窗。 |
+| 一个应用请求“打开文件夹”“在文件夹中显示”或“属性” | 会话总线的 `org.freedesktop.FileManager1`，对象 `/org/freedesktop/FileManager1` | [服务](../crates/jwm_files/src/file_manager_bus.rs) 由 JWM 会话自动启动，并与同一显示上的普通 Files 窗口共享进程。会话模式排队等待 FileManager1 名称，已有 owner 保持所有权；JWM 进程结束后释放名称，已有 Files 窗口继续使用。显式启用后的 `--file-manager-service --dbus-activated` 按需模式和手动 `--file-manager-service` 模式仍使用 `DO_NOT_QUEUE`。`ShowFolders` 展示目录内容，可复用当前活动标签已在目标目录的空闲窗口，受每进程 8 个浏览窗上限约束。`ShowItems` 接受最多 128 个非根的本地项，按最多 8 个父目录分组选择，整次请求最多等待 6 秒。`ShowItemProperties` 读取最多 8 个本地 URI，去重后在同一属性窗口逐项展示。最多可打开 4 个属性窗口。 |
 | 沙盒应用的“显示所在位置” | `org.freedesktop.portal.OpenURI.OpenDirectory`（v3）接收本地文件或目录的 Unix FD，返回异步请求句柄 | 目标是 FD 所指对象的**父目录**，该对象可被选中。参考实现优先调用 `ShowItems`，服务不存在时可退回打开父目录。沙盒应用若需要打开目录本身，以目录 FD 调用 `OpenFile`（v2）。客户端先订阅 `Request::Response`，再调用方法。 |
 
-`MimeType` 声明桌面入口能处理本地目录，默认项指定优先顺序。JWM 会话启动后运行 `enable-jwm-session`，先检查持久关闭记录、用户已有目录偏好和其他事务。符合首次自动关联条件时，才把 Files 写入 `jwm-mimeapps.list` 的目录默认项首位，用 GIO 验证结果并记录独立的恢复事务。显式启用仍可配置用户级 FileManager1 按需激活。两种机制可并行生效，例如 `gio open ~/Downloads` 打开 JWM，而持有总线名称的 Nautilus 处理浏览器的“在文件夹中显示”。portal 的 bus name、后端选择及 FileChooser 由桌面管理。JWM 服务校验 StartupId 长度和控制字符，再对请求新建的窗口调用 `set_startup_id` 并展示。前台激活、焦点与 Wayland token 传播仍应在桌面会话实测。[MIME Apps 1.0.1](https://specifications.freedesktop.org/mime-apps/latest-single/) · [GIO AppInfo](https://docs.gtk.org/gio/iface.AppInfo.html) · [FileManager1](https://wiki.freedesktop.org/Specifications/file-manager-interface/) · [OpenDirectory 与 OpenFile](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) · [portal 异步请求](https://flatpak.github.io/xdg-desktop-portal/docs/requests.html)
+`MimeType` 声明桌面入口能处理本地目录，默认项指定优先顺序。JWM 会话启动后运行 `enable-jwm-session`，先检查持久关闭记录、用户已有目录偏好和其他事务。符合首次自动关联条件时，才把 Files 写入 `jwm-mimeapps.list` 的目录默认项首位，用 GIO 验证结果并记录独立的恢复事务。WM 另启动与 JWM 进程存续期绑定的 FileManager1 服务。显式启用仍可配置用户级按需激活文件，两者的事务和生命周期分别管理。名称仍由 Nautilus 等其他程序持有时，它继续处理浏览器的“在文件夹中显示”，JWM 会话服务等待名称释放后接手。portal 的 bus name、后端选择及 FileChooser 由桌面管理。服务校验 StartupId 长度和控制字符，并将其传给对应的新建或复用窗口；后台标签页只在验证提交后才展示。前台激活、焦点与 Wayland token 传播仍应在桌面会话实测。[MIME Apps 1.0.1](https://specifications.freedesktop.org/mime-apps/latest-single/) · [GIO AppInfo](https://docs.gtk.org/gio/iface.AppInfo.html) · [FileManager1](https://wiki.freedesktop.org/Specifications/file-manager-interface/) · [OpenDirectory 与 OpenFile](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) · [portal 异步请求](https://flatpak.github.io/xdg-desktop-portal/docs/requests.html)
+
+`ShowItems` 先校验整次请求的本地 URI、分组、设备释放状态和所需窗口容量，再派发各组。选择保留原生文件名字节，支持普通文件、文件夹、符号链接及隐藏项。所有父目录先匹配活动标签，再为其余组分配带有目录身份或首次打开凭据的后台标签；每个已有窗口最多处理一组，其余组按原有方式新建窗口。正在导航、编辑对话框、文件操作或有待处理 reveal 的窗口不参与复用。`ShowFolders` 保持仅复用活动标签的语义。
+
+后台标签请求在工作线程核对记录中的目录及全部请求项，提交前再次检查原标签页、选区和目录凭据。验证失败时保持当前标签页、选区和隐藏项设置；组内缺失或变化的项目不会产生部分选择。不同父目录的组可分别完成，不提供跨窗口回滚；只有全部组确认精确选择且各组首个请求项已滚动可见，整次调用才返回成功。
 
 ## 会话自动关联与持久关闭
 
@@ -89,6 +93,8 @@ python3 crates/jwm_files/tests/default-handler-regression.py \
 5. **处理并发。** 另一个 JWM 进程未取得锁时提示稍后再试。桌面设置工具可能不参与同一锁协议，写前再次比较可发现许多冲突。比较与 rename 之间仍有窗口。v1 提供单文件原子替换、应用侧互斥和跨文件崩溃恢复，无法保证所有外部写入器间的线性一致性。冲突时保留状态供检查或恢复。
 
 例如原候选为 `A;B;`，启用后为 `JWM;A;B;`。用户在桌面设置中改成 `C;JWM;B;`，恢复结果应为 `C;B;`。用户删除了覆盖文件时应尊重删除。启用前已有的 JWM 候选按其原始归属处理。相同的值无法区分写入者，自动合并只能依据可观察的值做决定。重新安装其他程序或切换会话后，GIO 返回值可能改变，应同时记录当前桌面与日志所管理的 scope。整类调用 `reset_type_associations` 会连用户对同一类型做的其他修改一起撤销。[GLib 对 reset 的定义](https://docs.gtk.org/gio/type_func.AppInfo.reset_type_associations.html)
+
+JWM 自动会话服务不依赖上述用户激活文件；它使用当前会话总线排队，并在对应 JWM 进程结束后释放服务驻留。显式配置的释放通知与此生命周期分别处理，均不要求关闭已有浏览窗口。
 
 释放配置后，helper 在当前会话通过私有名称 `org.jwm.Files.DefaultService` 调用 `org.jwm.Files.Service.Release`。被激活的 Files 进程据此释放 FileManager1 名称与服务驻留，已有浏览窗继续使用。该通知在 `gdbus` 和会话总线可用时执行。原先只有 MIME 记录的 v1 journal 仍可撤销和恢复，重新启用新周期时才增加激活记录。
 

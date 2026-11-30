@@ -308,6 +308,39 @@ def query_default():
     return None, "Unrecognized response from gio mime"
 
 
+def read_launcher_snapshot(desktop, system_data):
+    if not system_data or not desktop.is_symlink():
+        return read_snapshot(desktop)
+
+    share = desktop.parent.parent
+    prefix = share.parent
+    if share.name != "share" or prefix.name != "local" or prefix.parent.name != "usr":
+        raise SettingsError(f"Refusing unmanaged launcher link: {desktop}")
+
+    # The release installer places two relative links in /usr/local. Read
+    # their exact versioned regular file without following any other links.
+    stable_target = f"../../lib/jwm/current/share/applications/{APP_ID}"
+    current = prefix / "lib/jwm/current"
+    check_parents(desktop)
+    check_parents(current)
+    try:
+        if os.readlink(desktop) != stable_target:
+            raise SettingsError(f"Refusing unmanaged launcher link: {desktop}")
+        version_target = os.readlink(current)
+        match = re.fullmatch(r"versions/([0-9A-Za-z][0-9A-Za-z._+-]{0,127})", version_target)
+        if not match or ".." in match[1]:
+            raise SettingsError(f"Refusing invalid managed release link: {current}")
+        target = current.parent / version_target / "share/applications" / APP_ID
+        snapshot = read_snapshot(target)
+        if snapshot["data"] is None:
+            raise SettingsError(f"Managed Files launcher is missing: {target}")
+        if os.readlink(desktop) != stable_target or os.readlink(current) != version_target:
+            raise SettingsError(f"Managed Files launcher changed while being read: {desktop}")
+        return snapshot
+    except OSError as error:
+        raise SettingsError(f"Cannot verify managed Files launcher {desktop}: {error}") from error
+
+
 def ensure_launcher(settings):
     if not shutil.which("gio") or not shutil.which("jwm-files"):
         raise LauncherUnavailable("Enabling requires gio and an installed jwm-files on PATH")
@@ -318,9 +351,9 @@ def ensure_launcher(settings):
         if not os.path.isabs(directory):
             raise SettingsError("XDG_DATA_DIRS must contain absolute paths")
         paths.append(Path(directory))
-    for directory in paths:
+    for index, directory in enumerate(paths):
         desktop = directory / "applications" / APP_ID
-        snapshot = read_snapshot(desktop)
+        snapshot = read_launcher_snapshot(desktop, system_data=index != 0)
         if snapshot["data"] is None:
             continue
         config = configparser.ConfigParser(interpolation=None, delimiters=("=",))

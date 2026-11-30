@@ -1,0 +1,209 @@
+//! Folder actions and keyboard routing for the primary view's context menus.
+use crate::{
+    Browser, Shared, context_scope::Scope, primary_list, row_context, row_model::FileRowModel,
+};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
+
+fn create_menu(
+    view: &gtk::Widget,
+    views: &glib::WeakRef<gtk::Stack>,
+    state: &Weak<RefCell<Browser>>,
+    model: &FileRowModel,
+    scope: &Rc<Cell<Option<Scope>>>,
+) -> gtk::PopoverMenu {
+    let menu = gio::Menu::new();
+    let actions = gio::SimpleActionGroup::new();
+    let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+    popup.set_widget_name("jwm-files-folder-menu");
+    popup.set_parent(view);
+    for (name, label) in [
+        ("paste-file", "粘贴"),
+        ("new-folder", "新建文件夹"),
+        ("refresh", "刷新"),
+    ] {
+        menu.append(Some(label), Some(&format!("folder.{name}")));
+        let action = gio::SimpleAction::new(name, None);
+        let (popup, view, views, state, model, scope) = (
+            popup.downgrade(),
+            view.downgrade(),
+            views.clone(),
+            state.clone(),
+            model.downgrade(),
+            scope.clone(),
+        );
+        action.connect_activate(move |_, _| {
+            let Some(expected) = scope.take() else { return };
+            if let Some(popup) = popup.upgrade() {
+                popup.popdown();
+            }
+            let (Some(view), Some(state), Some(model)) =
+                (view.upgrade(), state.upgrade(), model.upgrade())
+            else {
+                return;
+            };
+            if !view.is_mapped() {
+                return;
+            }
+            crate::focus_current_view(&views);
+            let current = Scope::observe(&state.borrow(), &model);
+            if current.is_some_and(|current| expected.matches(&current)) {
+                let _ = view.activate_action(&format!("win.{name}"), None);
+            }
+        });
+        actions.add_action(&action);
+    }
+    popup.insert_action_group("folder", Some(&actions));
+    popup.set_menu_model(Some(&menu));
+    popup.connect_closed({
+        let scope = Rc::downgrade(scope);
+        move |popup| {
+            let (popup, scope) = (popup.downgrade(), scope.clone());
+            // GTK can close the menu during its button activation signal.
+            glib::idle_add_local_once(move || {
+                if let (Some(popup), Some(scope)) = (popup.upgrade(), scope.upgrade())
+                    && !popup.is_visible()
+                {
+                    scope.take();
+                }
+            });
+        }
+    });
+    popup
+}
+
+fn folder_opener(
+    view: &gtk::Widget,
+    views: &gtk::Stack,
+    state: &Shared,
+    model: &FileRowModel,
+) -> impl Fn(gdk::Rectangle, Option<&gtk::GestureClick>) + Clone + 'static {
+    let popup = Rc::new(RefCell::new(None::<gtk::PopoverMenu>));
+    let scope = Rc::new(Cell::new(None));
+    let dismiss = {
+        let (popup, scope) = (Rc::downgrade(&popup), scope.clone());
+        move || {
+            scope.take();
+            if let Some(popup) = popup.upgrade().and_then(|popup| popup.borrow().clone()) {
+                popup.popdown();
+            }
+        }
+    };
+    view.connect_unmap({
+        let dismiss = dismiss.clone();
+        move |_| dismiss()
+    });
+    model.connect_items_changed(move |_, _, _, _| dismiss());
+    view.connect_destroy({
+        let (popup, scope) = (popup.clone(), scope.clone());
+        move |_| {
+            scope.take();
+            if let Some(popup) = popup.take() {
+                popup.unparent();
+            }
+        }
+    });
+    let open = {
+        let (view, views, state, model) = (
+            view.downgrade(),
+            views.downgrade(),
+            Rc::downgrade(state),
+            model.downgrade(),
+        );
+        move |point: gdk::Rectangle, gesture: Option<&gtk::GestureClick>| {
+            let (Some(view), Some(browser), Some(model)) =
+                (view.upgrade(), state.upgrade(), model.upgrade())
+            else {
+                return;
+            };
+            let Some(folder) = Scope::observe(&browser.borrow(), &model) else {
+                return;
+            };
+            if let Some(gesture) = gesture {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+            if popup.borrow().as_ref().is_some_and(WidgetExt::is_visible) {
+                return;
+            }
+            crate::focus_current_view(&views);
+            let popup = popup
+                .borrow_mut()
+                .get_or_insert_with(|| create_menu(&view, &views, &state, &model, &scope))
+                .clone();
+            scope.set(Some(folder));
+            popup.set_pointing_to(Some(&point));
+            popup.popup();
+        }
+    };
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed({
+        let (view, open) = (view.downgrade(), open.clone());
+        move |gesture, _, x, y| {
+            let Some(view) = view.upgrade() else { return };
+            // A row or tile (including its margins) belongs to the row menu.
+            if view.pick(x, y, gtk::PickFlags::DEFAULT).as_ref() == Some(&view) {
+                open(gdk::Rectangle::new(x as i32, y as i32, 1, 1), Some(gesture));
+            }
+        }
+    });
+    view.add_controller(click);
+    open
+}
+
+pub(super) fn install(
+    views: &gtk::Stack,
+    primary: [&gtk::Widget; 2],
+    state: &Shared,
+    model: &FileRowModel,
+    selection: &gtk::MultiSelection,
+) {
+    let menus = primary.map(|view| {
+        (
+            view.downgrade(),
+            folder_opener(view, views, state, model),
+            row_context::keyboard_opener(view, state, model, selection),
+        )
+    });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (stack, selection) = (views.downgrade(), selection.downgrade());
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        if !((key == gdk::Key::Menu && modifiers.is_empty())
+            || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK))
+        {
+            return glib::Propagation::Proceed;
+        }
+        let (Some(stack), Some(selection)) = (stack.upgrade(), selection.upgrade()) else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(view) = primary_list::focused_view(&stack) else {
+            return glib::Propagation::Proceed;
+        };
+        let Some((_, folder, rows)) = menus
+            .iter()
+            .find(|(primary, ..)| primary.upgrade().as_ref() == Some(&view))
+        else {
+            return glib::Propagation::Proceed;
+        };
+        // Anchor inside the viewport even if the selected rows are virtualized.
+        let origin = gtk::graphene::Point::new(8.0, 8.0);
+        let point = view
+            .parent()
+            .and_then(|viewport| viewport.compute_point(&view, &origin))
+            .unwrap_or(origin);
+        let anchor = gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1);
+        if selection.selection().is_empty() {
+            folder(anchor, None);
+        } else {
+            rows(anchor);
+        }
+        glib::Propagation::Stop
+    });
+    views.add_controller(keys);
+}

@@ -18,11 +18,27 @@ pub(super) struct SidecarWitness {
     bytes: Vec<u8>,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct SidecarStamp {
     dev: u64,
     ino: u64,
     version: [i128; 5],
+}
+
+/// Descriptor-free evidence retained for a verified move's one-shot undo.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct SidecarObservation {
+    stamp: SidecarStamp,
+    bytes: Vec<u8>,
+}
+
+impl SidecarObservation {
+    pub(super) fn from_reserved(stat: &fs::Stat, bytes: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            stamp: SidecarStamp::validate(stat)?,
+            bytes: bytes.to_vec(),
+        })
+    }
 }
 
 impl SidecarStamp {
@@ -73,6 +89,10 @@ impl SidecarWitness {
 
     pub(super) fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(super) fn matches(&self, expected: &SidecarObservation) -> bool {
+        self.stamp == expected.stamp && self.bytes == expected.bytes
     }
 
     pub(super) fn name(&self) -> &OsStr {

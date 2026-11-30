@@ -1,4 +1,5 @@
 //! Bounded, non-transactional batches of no-replace regular-file copies.
+use crate::copy::CopyProgress;
 use crate::{Cancellation, CopyDestination, CopyError, CopyReceipt, CopySource, DirectoryHandle};
 use std::{collections::HashSet, path::Path};
 
@@ -64,6 +65,28 @@ impl DirectoryHandle {
         destination: &Path,
         cancel: &Cancellation,
     ) -> Result<Vec<CopyBatchItem>, CopyBatchInputError> {
+        self.copy_regular_batch_progress(sources, destination, cancel, None)
+    }
+
+    /// Observe each source's byte progress on the calling worker. The source
+    /// index is zero-based and the total is the validated batch length.
+    pub fn copy_regular_batch_no_replace_with_progress(
+        &self,
+        sources: &[CopySource<'_>],
+        destination: &Path,
+        cancel: &Cancellation,
+        progress: &dyn Fn(usize, usize, CopyProgress),
+    ) -> Result<Vec<CopyBatchItem>, CopyBatchInputError> {
+        self.copy_regular_batch_progress(sources, destination, cancel, Some(progress))
+    }
+
+    fn copy_regular_batch_progress(
+        &self,
+        sources: &[CopySource<'_>],
+        destination: &Path,
+        cancel: &Cancellation,
+        progress: Option<&dyn Fn(usize, usize, CopyProgress)>,
+    ) -> Result<Vec<CopyBatchItem>, CopyBatchInputError> {
         if sources.is_empty() || sources.len() > COPY_BATCH_LIMIT {
             return Err(CopyBatchInputError::InvalidCount);
         }
@@ -78,7 +101,12 @@ impl DirectoryHandle {
         }
         Ok(run_batch(sources.len(), cancel, |i| {
             let source = &sources[i];
-            self.copy_regular_no_replace(
+            let report = |event| {
+                if let Some(progress) = progress {
+                    progress(i, sources.len(), event);
+                }
+            };
+            self.copy_with_observation_progress(
                 CopySource {
                     parent: source.parent,
                     displayed_parent: source.displayed_parent,
@@ -90,6 +118,8 @@ impl DirectoryHandle {
                     name: source.name,
                 },
                 cancel,
+                None,
+                progress.map(|_| &report as &dyn Fn(CopyProgress)),
             )
         }))
     }
@@ -174,15 +204,35 @@ mod tests {
             Err(CopyBatchInputError::DuplicateName)
         ));
         assert!(!to.join(first).exists());
+        let updates = std::cell::RefCell::new(Vec::new());
         let result = target
-            .copy_regular_batch_no_replace(&names.map(make_source), &to, &cancel)
+            .copy_regular_batch_no_replace_with_progress(
+                &names.map(make_source),
+                &to,
+                &cancel,
+                &|index, count, event| {
+                    assert_eq!(count, names.len());
+                    updates.borrow_mut().push((index, event));
+                },
+            )
             .unwrap();
+        let updates = updates.into_inner();
+        assert_eq!(
+            updates
+                .iter()
+                .filter_map(|(index, event)| {
+                    (*event == CopyProgress::Preparing).then_some(*index)
+                })
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(updates.windows(2).all(|pair| pair[0].0 <= pair[1].0));
         assert!(matches!(
             result.as_slice(),
             [
-                CopyBatchItem::Published(CopyReceipt { bytes: 3 }),
+                CopyBatchItem::Published(CopyReceipt { bytes: 3, .. }),
                 CopyBatchItem::ExistingTarget,
-                CopyBatchItem::Published(CopyReceipt { bytes: 3 }),
+                CopyBatchItem::Published(CopyReceipt { bytes: 3, .. }),
             ]
         ));
         assert_eq!(fs::read(to.join(first)).unwrap(), b"one");
@@ -262,7 +312,13 @@ mod tests {
     fn batch_distinguishes_conflicts_cancelled_and_not_started() {
         let cancel = Cancellation::default();
         let result = run_batch(4, &cancel, |i| match i {
-            0 => Ok(CopyReceipt { bytes: 5 }),
+            0 => Ok(CopyReceipt {
+                bytes: 5,
+                identity: FileIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            }),
             1 => Err(CopyError::DestinationExists),
             2 => {
                 cancel.cancel();
@@ -273,7 +329,7 @@ mod tests {
         assert!(matches!(
             result.as_slice(),
             [
-                CopyBatchItem::Published(CopyReceipt { bytes: 5 }),
+                CopyBatchItem::Published(CopyReceipt { bytes: 5, .. }),
                 CopyBatchItem::ExistingTarget,
                 CopyBatchItem::CancelledBeforePublication,
                 CopyBatchItem::NotStarted,
@@ -287,12 +343,18 @@ mod tests {
         let result = run_batch(2, &cancel, |i| {
             assert_eq!(i, 0);
             cancel.cancel();
-            Ok(CopyReceipt { bytes: 9 })
+            Ok(CopyReceipt {
+                bytes: 9,
+                identity: FileIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            })
         });
         assert!(matches!(
             result.as_slice(),
             [
-                CopyBatchItem::Published(CopyReceipt { bytes: 9 }),
+                CopyBatchItem::Published(CopyReceipt { bytes: 9, .. }),
                 CopyBatchItem::NotStarted,
             ]
         ));

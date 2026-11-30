@@ -42,6 +42,10 @@ for filesystem in vfat exfat; do
     timeout 90s cargo test --locked --manifest-path "$manifest" \
       copy::portable::tests::portable_volume_copies_files_and_folders_without_overwrite \
       -- --exact --ignored --nocapture
+  JWM_FILE_PORTABLE_DESTINATION="$fixture/mount" \
+    timeout 90s cargo test --locked --manifest-path "$manifest" --test trash_volume \
+      portable_volume_trash_moves_lists_and_restores_exact_unicode_name \
+      -- --exact --ignored --nocapture
   sudo -n umount -- "$fixture/mount"
-  printf 'JWM Files %s: copied and moved files and folders, preserved conflicts and unsupported-link source\n' "$filesystem"
+  printf 'JWM Files %s: verified copy, move, Trash and restore on a disposable volume\n' "$filesystem"
 done

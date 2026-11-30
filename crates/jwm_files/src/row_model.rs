@@ -1,12 +1,15 @@
 //! A snapshot-backed GListModel that only constructs row objects on demand.
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
-use jwm_file_core::{FileEntry, FileKind};
+use jwm_file_core::{FileEntry, FileKind, display_native_name};
+use std::time::SystemTime;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 pub(crate) struct RowPresentation {
     pub(crate) name: String,
     pub(crate) kind: FileKind,
+    pub(crate) bytes: Option<u64>,
+    pub(crate) modified: Option<SystemTime>,
 }
 
 impl RowPresentation {
@@ -66,8 +69,10 @@ mod imp {
             }
             let entry = state.entries.get(position as usize)?;
             let item = glib::BoxedAnyObject::new(RowPresentation {
-                name: entry.name.to_string_lossy().escape_debug().to_string(),
+                name: display_native_name(&entry.name),
                 kind: entry.kind,
+                bytes: entry.bytes,
+                modified: entry.modified,
             });
             // GListModel requires stable objects while anyone still owns
             // them. Dead weak slots are pruned; we never own unused rows.
@@ -206,5 +211,41 @@ mod tests {
             .unwrap();
         assert_ne!(old, next);
         assert_eq!(next.borrow::<RowPresentation>().kind, FileKind::Directory);
+    }
+
+    #[test]
+    fn row_labels_distinguish_native_bytes_replacement_and_literal_escape() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let names = [
+            OsString::from_vec(b"raw-\x80.txt".to_vec()),
+            OsString::from("raw-�.txt"),
+            OsString::from(r"raw-\x80.txt"),
+        ];
+        let model = FileRowModel::new();
+        model.replace(Arc::new(
+            names
+                .iter()
+                .map(|name| {
+                    let mut row = entry("placeholder".into(), FileKind::Regular);
+                    row.name = name.clone();
+                    row.location = Location::Local(name.into());
+                    row
+                })
+                .collect(),
+        ));
+        let labels = (0..3)
+            .map(|index| {
+                let row = model
+                    .item(index)
+                    .and_downcast::<glib::BoxedAnyObject>()
+                    .unwrap();
+                assert_eq!(
+                    model.native_name_at(index).as_ref(),
+                    Some(&names[index as usize])
+                );
+                row.borrow::<RowPresentation>().list_label()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [r"raw-\x80.txt", "raw-�.txt", r"raw-\\x80.txt"]);
     }
 }

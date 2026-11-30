@@ -1,0 +1,321 @@
+//! Address completion runs one directory lookup at a time, outside GTK.
+use crate::{
+    Browser, Shared, TabId, device_release,
+    path_completion::{self, Matches, Query},
+};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_file_core::{Cancellation, ScanId};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Scope {
+    tab: TabId,
+    scan: Option<ScanId>,
+    epoch: u64,
+    base: PathBuf,
+}
+
+#[derive(PartialEq, Eq)]
+struct Input {
+    text: String,
+    scope: Scope,
+}
+
+struct Request {
+    input: Input,
+    query: Query,
+}
+
+struct Active {
+    input: Rc<Input>,
+    cancellation: Cancellation,
+}
+
+struct Cycle {
+    scope: Scope,
+    matches: Matches,
+    index: usize,
+}
+
+struct Feedback {
+    previous: glib::GString,
+    shown: String,
+}
+
+#[derive(Default)]
+struct State {
+    active: Option<Active>,
+    waiting: Option<Request>,
+    cycle: Option<Cycle>,
+    feedback: Option<Feedback>,
+}
+
+struct Completion {
+    entry: glib::WeakRef<gtk::Entry>,
+    status: glib::WeakRef<gtk::Label>,
+    browser: Weak<RefCell<Browser>>,
+    home: PathBuf,
+    state: RefCell<State>,
+    applying: Cell<bool>,
+}
+
+impl Completion {
+    fn input(&self) -> Option<Input> {
+        let (entry, browser) = (self.entry.upgrade()?, self.browser.upgrade()?);
+        let focus =
+            gtk::prelude::GtkWindowExt::focus(&entry.root().and_downcast::<gtk::Window>()?)?;
+        if !entry.is_mapped()
+            || (focus != *entry.upcast_ref::<gtk::Widget>() && !focus.is_ancestor(&entry))
+            || entry.selection_bounds().is_some()
+        {
+            return None;
+        }
+        let text = entry.text();
+        if text.is_empty() || entry.position() as usize != text.chars().count() {
+            return None;
+        }
+        let browser = browser.borrow();
+        Some(Input {
+            text: text.into(),
+            scope: Scope {
+                tab: browser.tabs.active_id(),
+                scan: browser.pending.as_ref().map(|(scan, _)| *scan),
+                epoch: browser.comparison_scan_epoch,
+                base: browser.requested_destination().path().to_path_buf(),
+            },
+        })
+    }
+
+    fn invalidate(&self) {
+        if self.applying.get() {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(active) = &state.active {
+                active.cancellation.cancel();
+            }
+            state.waiting = None;
+            state.cycle = None;
+        }
+        self.clear_feedback();
+    }
+
+    fn feedback(&self, text: String) {
+        let Some(status) = self.status.upgrade() else {
+            return;
+        };
+        let current = status.text();
+        let previous = self
+            .state
+            .borrow_mut()
+            .feedback
+            .take()
+            .filter(|feedback| feedback.shown == current)
+            .map_or(current, |feedback| feedback.previous);
+        status.set_text(&text);
+        self.state.borrow_mut().feedback = Some(Feedback {
+            previous,
+            shown: text,
+        });
+    }
+
+    fn clear_feedback(&self) {
+        let feedback = self.state.borrow_mut().feedback.take();
+        if let (Some(feedback), Some(status)) = (feedback, self.status.upgrade())
+            && feedback.shown == status.text()
+        {
+            status.set_text(&feedback.previous);
+        }
+    }
+
+    fn fill(&self, text: &str) {
+        if let Some(entry) = self.entry.upgrade() {
+            self.applying.set(true);
+            entry.set_text(text);
+            entry.set_position(-1);
+            self.applying.set(false);
+        }
+    }
+
+    fn apply_cycle(&self, cycle: Cycle) {
+        self.fill(&cycle.matches.choices[cycle.index]);
+        let count = cycle.matches.choices.len();
+        let count = if cycle.matches.has_more {
+            format!("{count}+")
+        } else {
+            count.to_string()
+        };
+        self.feedback(format!(
+            "匹配目录 {}/{} · 再按 Tab 切换。",
+            cycle.index + 1,
+            count
+        ));
+        self.state.borrow_mut().cycle = Some(cycle);
+    }
+
+    fn tab(self: &Rc<Self>) -> bool {
+        let Some(input) = self.input() else {
+            return false;
+        };
+        let cycle = self.state.borrow_mut().cycle.take();
+        if let Some(mut cycle) = cycle
+            && cycle.scope == input.scope
+            && cycle.matches.choices[cycle.index] == input.text
+        {
+            cycle.index = (cycle.index + 1) % cycle.matches.choices.len();
+            self.apply_cycle(cycle);
+            return true;
+        }
+        {
+            let state = self.state.borrow();
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| *active.input == input && active.cancellation.check().is_ok())
+                || state
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.input == input)
+            {
+                return true;
+            }
+        }
+        let query = match path_completion::query(&input.text, &input.scope.base, &self.home) {
+            Ok(Some(query)) => query,
+            Ok(None) => return false,
+            Err(error) => {
+                self.feedback(error.to_owned());
+                return true;
+            }
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(active) = &state.active {
+                active.cancellation.cancel();
+            }
+            state.waiting = Some(Request { input, query });
+        }
+        self.feedback("正在匹配目录…".into());
+        self.start();
+        true
+    }
+
+    fn start(self: &Rc<Self>) {
+        let request = {
+            let mut state = self.state.borrow_mut();
+            if state.active.is_some() {
+                return;
+            }
+            state.waiting.take()
+        };
+        let Some(Request { input, query }) = request else {
+            return;
+        };
+        if self.input().as_ref() != Some(&input) {
+            self.clear_feedback();
+            return;
+        }
+        let parent = query.parent().to_path_buf();
+        if device_release::is_preparing(&parent) {
+            self.feedback(device_release::PREPARING.into());
+            return;
+        }
+        let input = Rc::new(input);
+        let cancellation = Cancellation::default();
+        self.state.borrow_mut().active = Some(Active {
+            input: input.clone(),
+            cancellation: cancellation.clone(),
+        });
+        let worker = {
+            let cancellation = cancellation.clone();
+            gio::spawn_blocking(move || path_completion::find(query, &cancellation))
+        };
+        let current = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = worker.await;
+            let Some(current) = current.upgrade() else {
+                return;
+            };
+            current.state.borrow_mut().active.take();
+            if cancellation.check().is_ok() {
+                if current.input().as_ref() != Some(input.as_ref()) {
+                    current.clear_feedback();
+                } else if device_release::is_preparing(&parent) {
+                    current.feedback(device_release::PREPARING.into());
+                } else {
+                    match result {
+                        Ok(Ok(matches)) => match matches.choices.as_slice() {
+                            [] => current.feedback("未找到匹配的目录。".into()),
+                            [only] => {
+                                current.fill(only);
+                                current.clear_feedback();
+                            }
+                            _ => current.apply_cycle(Cycle {
+                                scope: input.scope.clone(),
+                                matches,
+                                index: 0,
+                            }),
+                        },
+                        Ok(Err(error)) => current.feedback(error),
+                        Err(_) => current.feedback("无法完成目录补全。".into()),
+                    }
+                }
+            }
+            current.start();
+        });
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some(active) = &self.state.get_mut().active {
+            active.cancellation.cancel();
+        }
+    }
+}
+
+pub(super) fn install(entry: &gtk::Entry, browser: &Shared, home: &Path, status: &gtk::Label) {
+    let completion = Rc::new(Completion {
+        entry: entry.downgrade(),
+        status: status.downgrade(),
+        browser: Rc::downgrade(browser),
+        home: home.to_path_buf(),
+        state: RefCell::new(State::default()),
+        applying: Cell::new(false),
+    });
+    let invalidate = {
+        let completion = completion.clone();
+        move |_: &gtk::Entry| completion.invalidate()
+    };
+    entry.connect_changed(invalidate.clone());
+    entry.connect_cursor_position_notify(invalidate.clone());
+    entry.connect_selection_bound_notify(invalidate.clone());
+    entry.connect_unmap(invalidate.clone());
+    entry.connect_activate(invalidate);
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave({
+        let completion = completion.clone();
+        move |_| completion.invalidate()
+    });
+    entry.add_controller(focus);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    #[cfg(test)]
+    keys.set_property("name", "jwm-files-location-completion-keys");
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        if key == gdk::Key::Tab
+            && (modifiers & gtk::accelerator_get_default_mod_mask()).is_empty()
+            && completion.tab()
+        {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    entry.add_controller(keys);
+}
