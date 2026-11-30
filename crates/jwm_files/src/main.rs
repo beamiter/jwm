@@ -3346,13 +3346,49 @@ mod wayland_acceptance {
         assert!(!target.join(cross_name).exists());
         assert_eq!(source_id(&moving), moving_id);
         assert!(!system_transfer::has_files(&display.clipboard()));
+        let move_snapshot = |phase: &str| {
+            let labels: Vec<_> = descendants(cross.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .filter(|label| label.is_mapped() && !label.label().is_empty())
+                .take(40)
+                .map(|label| label.label().to_string())
+                .collect();
+            println!(
+                "cross-volume synthetic move: phase={phase} target_rows={} cut_buffer={} source_exact={} target_exact={} target_exists={} labels={labels:?}",
+                cross_model.n_items(),
+                buffer.borrow().is_some(),
+                fs::read(&moving).is_ok_and(|bytes| bytes == b"preserve original bytes"),
+                fs::read(&blocked).is_ok_and(|bytes| bytes == b"preserve original bytes"),
+                blocked.exists(),
+            );
+        };
         fs::remove_file(&blocked).unwrap();
         cut();
+        move_snapshot("before-ordinary-paste");
         act(&cross, "win.paste-file");
+        move_snapshot("after-ordinary-paste");
+        let last_state = std::cell::Cell::new(None);
         until(
-            || cross_status(&|message| message.starts_with("已移动：")),
+            || {
+                let state = (
+                    cross_model.n_items(),
+                    buffer.borrow().is_some(),
+                    moving.exists(),
+                    blocked.exists(),
+                    cross_status(&|message| message.starts_with("请先打开目标目录")),
+                    cross_status(&|message| message.starts_with("有文件操作正在进行")),
+                    cross_status(&|message| message.contains("无法") || message.contains("未移动")),
+                );
+                if last_state.get() != Some(state) {
+                    move_snapshot("observe");
+                    last_state.set(Some(state));
+                }
+                cross_status(&|message| message.starts_with("已移动："))
+            },
             "ordinary paste published the exact file on the other volume before retiring the source",
         );
+        move_snapshot("complete");
         assert_eq!(fs::read(&blocked).unwrap(), b"preserve original bytes");
         assert!(!moving.exists());
         assert_eq!(source_id(&blocked).0, source_id(&mount).0);
