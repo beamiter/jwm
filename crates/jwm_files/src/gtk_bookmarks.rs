@@ -1,4 +1,7 @@
-//! Read-only compatibility with GTK's local folder bookmarks.
+//! Compatibility with GTK's shared local folder bookmarks.
+mod edit;
+mod manage;
+pub(crate) use manage::install_actions;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -93,16 +96,15 @@ fn parse(text: &str) -> Vec<Bookmark> {
             }
             let label = label.trim();
             let label = if label.is_empty() {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
+                jwm_file_core::display_native_name(path.file_name().unwrap_or(path.as_os_str()))
+            } else {
+                label
                     .chars()
                     .take(LABEL_LIMIT)
                     .collect::<String>()
-            } else {
-                label.chars().take(LABEL_LIMIT).collect::<String>()
+                    .escape_debug()
+                    .to_string()
             };
-            let label = label.escape_debug().to_string();
             Some(Bookmark { path, label })
         })
         .take(VISIBLE_LIMIT)
@@ -272,7 +274,9 @@ fn install_notifying(
 
     let expander = gtk::Expander::new(Some("GTK 书签"));
     expander.set_widget_name("jwm-files-gtk-bookmarks");
-    expander.set_tooltip_text(Some("只读本地文件夹书签，不会修改 GTK 设置"));
+    expander.set_tooltip_text(Some(
+        "本地文件夹书签；右键可重命名或移除，Ctrl+D 添加当前目录",
+    ));
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let scroll = gtk::ScrolledWindow::builder()
         .min_content_height(72)
@@ -323,7 +327,12 @@ fn install_notifying(
             cancel: cancel.clone(),
             _stop: stop,
         }));
-        let (list, open, pane) = (list.clone(), open.clone(), expander.downgrade());
+        let (list, open, pane, config) = (
+            list.clone(),
+            open.clone(),
+            expander.downgrade(),
+            config.clone(),
+        );
         glib::MainContext::default().spawn_local(async move {
             let mut rendered = None;
             let mut rows = HashMap::new();
@@ -342,7 +351,7 @@ fn install_notifying(
                     let Some(pane) = pane.upgrade() else {
                         break;
                     };
-                    render(&pane, &list, &open, &mut rows, data);
+                    render(&pane, &list, &open, &mut rows, data, &config);
                 }
             }
         });
@@ -362,6 +371,7 @@ fn render(
     open: &std::rc::Rc<impl Fn(PathBuf) + 'static>,
     rows: &mut HashMap<PathBuf, BookmarkRow>,
     result: Snapshot,
+    config: &Path,
 ) {
     use gtk4 as gtk;
     use gtk4::prelude::*;
@@ -410,6 +420,7 @@ fn render(
             let button = gtk::Button::new();
             button.set_widget_name("jwm-files-gtk-bookmark-row");
             update_row(&button, &path, &label, show_location);
+            manage::install_row(&button, config.to_path_buf(), path.clone());
             let (open, destination) = (open.clone(), path.clone());
             let pane = pane.downgrade();
             button.connect_clicked(move |button| {
@@ -684,6 +695,7 @@ mod tests {
         assert_eq!(bookmarks[0].path, Path::new("/tmp/space name"));
         assert_eq!(bookmarks[0].label, "中文 名称");
         assert_eq!(bookmarks[1].path.as_os_str().as_bytes(), b"/tmp/raw-\xff");
+        assert_eq!(bookmarks[1].label, r"raw-\xFF");
     }
 }
 

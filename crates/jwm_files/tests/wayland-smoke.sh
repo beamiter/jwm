@@ -121,9 +121,11 @@ grep -Fx 'GTK4 Wayland batch copy: native picker, exact path bytes, conflict kep
 grep -Fx 'GTK4 Wayland folder copy: raw leaf and empty directory, descendant and conflict refused' "$client_log"
 grep -Fx 'GTK4 Wayland cut focus: a focused sidebar could neither arm nor consume a cut' "$client_log"
 grep -Fx 'GTK4 Wayland cut and paste: native identity retained, no overwrite, cancel, no replay' "$client_log"
+grep -Fx 'GTK4 Wayland transfer progress: visible across navigation and cancellable before publication' "$client_log"
 grep -Fx 'GTK4 Wayland folder cut: descendant and conflict refused, held destination got the exact folder once' "$client_log"
 grep -Fx 'GTK4 Wayland multi-selection: copied, cut and trashed the exact mixed selection' "$client_log"
 grep -Fx 'GTK4 Wayland clipboard: external KDE cut moved the exact raw filename' "$client_log"
+grep -Fx 'GTK4 Wayland listing order: sizes and dates, rapid changes and exact selected paths after refresh' "$client_log"
 grep -Fx 'GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only' "$client_log"
 grep -Fx 'GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged' "$client_log"
 grep -Fx 'GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons' "$client_log"
@@ -137,3 +139,22 @@ grep -Fx 'GTK4 Wayland managed journal retirement: cancel, stale selection and e
 grep -Fx 'GTK4 Wayland managed copy: only explicit paste recorded; same-name target never replaced' "$client_log"
 grep -F 'GTK4 Wayland find: exact selected row and stale snapshot rejection verified' "$client_log"
 grep -F 'GTK4 Wayland find: one early Enter applied once and an edited query discarded it' "$client_log"
+for test_name in \
+  thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
+  transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
+  transfer_queue_acceptance::queued_batch_history_keeps_exact_reports_after_later_completion \
+  tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
+  tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
+  navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
+  navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows \
+  tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \
+  recent_tabs_acceptance::native_reopens_an_exact_closed_tab_from_the_operations_menu \
+  reveal_tab_acceptance::native_reveal_checks_never_displayed_background_tabs_before_switching \
+  tab_switcher_acceptance::native_switcher_filters_exact_tabs_and_rejects_stale_rows \
+  tab_switcher_acceptance::native_tab_strip_reveals_active_tab_without_stealing_focus \
+  tab_transfer_acceptance::native_moves_exact_tab_to_ready_window_without_losing_source \
+  tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
+  tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
+  cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+  timeout 30s cargo test --locked "$test_name" -- --exact --ignored --nocapture
+done

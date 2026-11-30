@@ -5,6 +5,16 @@ provider and operation layer with a GTK4 desktop client. JWM sessions select
 Files for local folders at startup. Applications continue to use the system
 file chooser.
 
+In a desktop session, ordinary launches from the menu, folder association, and
+terminal use the running Files process on the same display. Each launch opens
+its requested directory in a new window, up to eight browsing windows.
+Relative arguments resolve against the caller's working directory, and native
+Unix filename bytes are preserved. These windows share the Files copy and cut
+selection and coordinate release of local devices. The JWM session's
+FileManager1 service joins that same process on the matching display, so it
+can reuse a window opened from the menu or terminal. A launcher on a different
+display sharing the same session bus opens a separate instance on that display.
+
 ## Milestones and ship gates
 
 | Stage | Work | Acceptance before claiming completion |
@@ -162,8 +172,12 @@ the saved automatic-association policy and existing user directory defaults
 or exclusions. When an initial automatic choice is eligible, it puts Files
 first for `inode/directory` in `$XDG_CONFIG_HOME/jwm-mimeapps.list`, keeps the
 existing candidates as fallbacks, and verifies the effective handler with GIO.
-Shared MIME preferences and the account's D-Bus activation settings are
-outside this startup action.
+The WM also starts a held FileManager1 service for requests
+such as a browser's Show in Folder. It waits in the session bus queue when
+another file manager owns the name, then accepts requests once that owner
+exits. The service releases the name when the JWM process exits. The association
+helper leaves shared MIME preferences and the account's D-Bus activation files
+to the explicit setting; the session service uses the live bus.
 
 The helper keeps separate automatic and explicit transaction journals, with
 one shared lock and a persistent session policy. `jwm-files-default disable`
@@ -408,10 +422,15 @@ association. The companion Python regression suite exercises ownership,
 priority, later edits, uninstall and interrupted transactions using private
 profiles. Neither test changes the current desktop configuration.
 
-### Opt-in FileManager1 folder requests
+### FileManager1 folder requests
 
-The explicit default-file-manager enable action installs the user activation
-file described above. A request can then start
+The JWM session service handles FileManager1 requests while its window
+manager is running. Session startup can attach the service to an open Files
+process on the same display or start the process in the background. Closing
+the session releases the bus name and leaves already-open Files windows.
+An existing owner can keep routing requests until it releases the name.
+The explicit default-file-manager enable action also offers the user
+activation file described above. A request can then start
 `jwm-files --file-manager-service --dbus-activated`. That mode holds the
 application for service requests and opens a browser window only when a
 request supplies a target.
@@ -420,48 +439,69 @@ For manual integration testing, `jwm-files --file-manager-service` opens its
 ordinary initial browser and offers `ShowFolders`, `ShowItems` and
 `ShowItemProperties` on the existing session bus using the
 [freedesktop FileManager1 interface](https://wiki.freedesktop.org/Specifications/file-manager-interface/).
-Both service modes request the name with `DO_NOT_QUEUE`, so an existing
-owner keeps it. An ordinary Files launch uses its browser entry point.
+Both explicit modes request the name with `DO_NOT_QUEUE`. The JWM session
+mode queues for a handover. An ordinary Files launch uses its browser entry point.
 The helper's activation file and MIME state share the same reversible journal.
 
 `ShowFolders` opens only local `file://` folders, with up to eight
-browser windows per process. `ShowItems` accepts one distinct local item
-and reveals it in its parent without activating the item. It returns
-success only after the exact selected row is visible in the list; a
-missing item returns an error. A request is rejected in full if any URI
-is invalid or remote. The service validates the startup ID and passes it to
-newly created request windows with `set_startup_id`, then presents them.
+browser windows per process. An already open and idle window at the
+requested directory can be reused at that limit. `ShowItems` accepts up to
+128 local items in up to eight parent directories. For each parent it
+refreshes one window, selects all requested items, and scrolls the first
+requested item into view. Matches in active tabs take priority. Files can
+also reuse a matching background tab with a recorded directory identity
+or first-open check. It switches tabs after verifying the directory and
+all requested items. A changed directory or missing item leaves the
+current tab and selection in place. Each existing window serves at most
+one parent group per request. An editing dialog, transfer, or pending
+navigation makes a window ineligible for reuse. Invalid and remote URIs
+are rejected before opening windows. A missing item fails selection in
+its parent, while other parents can still finish. The call succeeds once
+every parent confirms its exact selection. The service passes the validated
+startup ID to the window it presents.
 Actual foreground focus and Wayland token behavior need desktop-session
 acceptance. Requests currently accept local locations; remote GVFS URI support
 remains a separate provider capability.
 
 The native Linux integration test starts the packaged XDG Desktop Portal
 on a private X11 session bus and sends a real `OpenDirectory` descriptor
-for both a regular and a hidden file. It verifies that JWM Files selects
-the exact item rather than falling back to opening only its folder.
+for both a regular and a hidden file in the same directory. It verifies
+the same JWM Files window selects each exact item.
 This does not configure the system’s default file manager or test a
 particular browser build.
 
 ### Read-only file properties
 
-Select a main-pane item and choose **属性** or **Alt+Enter**. The native
-panel queries the exact item's available type, size, modification time,
-permissions, and numeric owner and group off the UI thread. Symbolic
-links show their recorded target without following it. A replaced
-selection is rejected. This does not calculate recursive directory size,
-change permissions, or execute/open the item.
+Select one to eight items in the main pane and choose **属性** or press
+**Alt+Enter**. The panel shows each item's available type, size, modification
+time, permissions, and numeric owner and group. Symbolic links show their
+recorded targets. For a group, Files reads and checks every selected item's
+identity before opening one panel. Changing the selection or leaving the
+current view cancels the pending group.
 
-The optional FileManager1 `ShowItemProperties` call also opens this
-panel for one distinct native item. Up to four properties panels can be
-open per process.
+For a folder, choose **计算大小** to see recursive file counts, logical size,
+and allocated regular-file blocks. The walk includes hidden names, counts
+hard-link names individually, and counts their bytes once per inode.
+Symbolic links in the folder are counted as links. Nested mounts are counted
+as skipped. Read failures, detected directory changes, and traversal limits
+mark the totals as partial. You can cancel or run the calculation again.
+Closing the panel or detaching its device cancels an active calculation.
+
+The FileManager1 `ShowItemProperties` call opens one panel for up to eight
+local file URIs, with a separate section for each distinct item. Files reads
+all requested metadata before opening the panel and reports unreadable paths
+to the caller. Up to four properties panels can be open per process.
 
 ### GTK folder bookmarks
 
 Expand **GTK 书签** to read local folder bookmarks from the shared
 `gtk-3.0/bookmarks` file under the active XDG configuration directory.
-Select a bookmark to open its exact native path. It does not edit or create
-bookmark files, fall back to legacy files, mount anything, or show remote
-URI schemes. The panel shows up to 64 distinct local paths in source order.
+Select a bookmark to open its exact native path. **Ctrl+D** adds the current
+folder to the shared list. Right-click a bookmark or use **Shift+F10**
+to change its label or remove it. Edits preserve unrelated entries, including remote bookmarks
+from other apps. If the target bookmark changes while its dialog is open,
+refresh the panel before retrying. The panel shows up to 64 distinct local
+paths in source order.
 If multiple bookmarks have the same label, their paths appear below the label
 so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.
@@ -483,13 +523,23 @@ returns, and the pilot checks that the shared bookmark bytes did not change.
 This is a local bookmark migration check, not a performance comparison or a
 test of remote locations. It does not change any file associations.
 
-### Already-mounted locations
+### Local devices
 
-Expand **已挂载设备** to see mounted locations that GIO exposes as native
-paths. A click opens the exact local mount folder. The list updates when
-mounts are added, changed, or removed while expanded. It excludes hidden
-shadowed mount aliases and remote URI-only locations. It does not mount,
-unmount, eject, or request credentials.
+Expand **设备** to see local mounted folders and mountable volumes reported
+by GIO. Clicking a mounted folder opens it. Choose **挂载并打开** on an
+unmounted volume, and **卸载** or **弹出** where the device offers that action.
+Before a mounted device is detached, the current Files process releases its
+handles to that mount, including directories opened through symbolic links.
+Affected windows go to Home, or to the filesystem root when Home is on the
+device. Idle previews, comparison panes, searches, and Trash views on the
+device close. The Files copy or cut selection for that device is cleared.
+Wait for transfers, writes, or open confirmation dialogs to finish before
+retrying. GTK displays authentication requests and any operation errors.
+Other processes, such as a terminal with its working directory on the device,
+can still keep the mount busy.
+Collapsing the panel cancels its in-flight operation and keeps late replies
+from changing the current folder. Remote URI-only locations and shadowed
+mount aliases stay out of the list.
 
 ### Copy full path
 
@@ -508,28 +558,83 @@ Remote file URIs are rejected without changing the current view.
 ### Find in the current directory
 
 **Ctrl+F** searches the current loaded directory by a literal, case-insensitive
-filename substring. Press Enter or **下一个** to select the next match, and
-**上一个** to go back. The search never opens a file or walks other folders.
+substring of the displayed filename. Invalid UTF-8 bytes appear as
+`\xNN`, a literal backslash as `\\`, and a genuine `�` stays visible.
+For example, search for `\x80` to match an escaped byte and `\\x80` to
+match its literal spelling. File operations use the original names.
+Press Enter or **下一个** to select the next match, and
+**上一个** to go back. Choose **全选匹配项** or press **Ctrl+Shift+A** in the
+search box to select every match in the current snapshot, including rows
+outside the viewport. Files moves focus to the file view so you can run the
+next operation. The search never opens a file or walks other folders.
 It does no filesystem I/O or indexing and stores no search history on disk.
 
 A result from a previous directory or an older snapshot is never applied.
-If a search hasn't finished when you press Enter, Files remembers one
-explicit step for that query. Editing the query, changing directories, or
-closing search discards that request.
+If a search is still running, Files remembers the latest explicit search
+action for that query. Editing the query, changing directories, or closing
+search discards it. Selecting all matches uses the full result; each file
+operation still applies its own item limit.
 
 ### Select and operate on multiple items
 
 In the main list or icon view, Ctrl-click adds individual items, Shift-click
-selects a range, and **Ctrl+A** selects the displayed rows. **Ctrl+C** and
+selects a range, and **Ctrl+A** selects the displayed rows. **Ctrl+I** inverts
+the selection among those rows. **Ctrl+Shift+A** clears the selection.
+These commands are also under **操作 → 选择**. **Ctrl+C** and
 **Ctrl+X** capture up to 128 selected local items, including files, folders
 and symbolic links. Open the destination and press **Ctrl+V**. Each item is
 processed separately. A same-name destination is skipped and its source is
 kept. **Ctrl+Shift+V** chooses a new sibling name for one regular file.
 
+The status bar counts every selected entry and sums the listed logical
+sizes of selected regular files. An unknown regular-file size is shown as
+an incomplete total. Large selections show their count while the size is
+being calculated from the displayed listing.
+
+Right-click empty space in the main list or icon view for **粘贴**,
+**新建文件夹**, and **刷新**. The menu targets the directory visible when
+it opened and leaves the current selection in place.
+With the file view focused, press **Shift+F10** or the **Menu** key to open
+the item menu for the current selection. With no selection, the same
+keys open the folder menu.
+
 Open **操作 → 查看批量操作结果** in the destination window to see which items
 completed, conflicted, failed, were cancelled, or need inspection. Cancellation
 preserves completed items. The report stays in the window. The separate
 **选择多个文件复制** picker is also available for batches of regular files.
+
+The destination window shows transfer progress and **取消** while work is
+active, including after you open another folder. Copies show logical bytes
+staged and the current item in a batch. Cross-volume moves also show the
+verification and source-cleanup phases. The final status reports publication
+or the reason the operation stopped.
+
+Copy, paste, and drop requests can wait in the destination window's transfer
+queue. Each window runs one mutation at a time and holds up to eight waiting
+transfers in request order. Each admitted task retains its source observation
+and destination directory. Changing the clipboard or browsing another folder
+does not redirect it. If an item or directory has been replaced by the time
+the task runs, the operation reports the conflict. Waiting cuts hold the
+verified source inodes. In a queued batch cut, a source that fails verification
+gets its own result and the remaining verified items can still move. Incoming
+clipboard or drag items are checked in the background before their tasks start.
+
+Open the transfer button in the toolbar to see the active task, remove waiting
+items, or inspect the eight most recent records for this window. For a completed
+batch, use **查看明细** on its record to see its own destination and per-item
+results even after another batch finishes. For transfers from multiple folders,
+the report shows each item's full source path so identical names can be told
+apart. **打开目标文件夹** opens the recorded directory in the current tab after
+checking its device and inode, plus creation time when the filesystem provides
+it. For a copy batch, **定位副本** also selects the verified outputs of that
+batch and scrolls the first into view. For a move batch, **定位已移动项目**
+selects the destinations of confirmed completed moves. When a batch contains
+multiple verified results, **定位单项** lets you choose just one. A failed
+location request leaves the current view and the report open, with an
+explanation in the report.
+Removing a waiting item leaves the source and destination untouched.
+**取消** requests cancellation of the active transfer. Closing the window
+clears its pending queue.
 
 ### Copy a folder
 
@@ -548,7 +653,8 @@ support refuses a tree containing links.
 
 Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 取消正在进行的复制或移动**
 to cancel before publication. A process interruption can leave staging for
-inspection.
+inspection. A completed copy with a destination staging directory still counts
+as successful in a batch, with the staging path in its details.
 
 ### Move files and folders
 
@@ -560,13 +666,19 @@ is consumed once. Use **Ctrl+Shift+V** to keep the original and copy a single
 cut regular file under a new sibling name.
 
 The provider uses a no-replace rename on the same mount. Across mounts it
-publishes the destination, verifies it against the source and syncs the
-destination before retiring the source. The source and destination parents
-must be owned by the effective user and unwritable by other users or groups.
+publishes the destination, verifies the published object's identity and
+contents, and syncs the destination before retiring the source. The source
+and destination parents must be owned by the effective user and unwritable
+by other users or groups.
 A conflict leaves the source and existing destination intact. If publication
 succeeds and verification or cleanup is interrupted, the status reports that
-the source or its private recovery path needs inspection. Copy, verification,
-and retirement are separate filesystem steps. Move undo is unavailable.
+the destination copy was published. The status and batch details identify
+the original source path or the source-side private recovery path to inspect.
+Paths use the same native-byte escapes as the file list. A recovery folder may
+contain a partial tree. Copy, verification, and retirement are separate
+filesystem steps. If the destination-side staging directory could not be
+removed, the status or batch details show its path. A completed move counts
+as successful and the batch can continue. Move undo is unavailable.
 
 The local provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
@@ -720,9 +832,14 @@ or a global transaction guarantee.
 ### Find filenames in subdirectories
 
 **操作 → 查找子目录文件名** (**Ctrl+Shift+F**) searches literal substrings of
-filenames below the loaded local directory. **Ctrl+F** stays in the current
+displayed basenames below the loaded local directory. It accepts the same
+raw-byte escapes as **Ctrl+F**, including `\x80`, `\\x80` and a genuine
+`�`. The query limit is 1,024 UTF-8 bytes. **Ctrl+F** stays in the current
 folder. Recursive search uses a process-local SQLite index and reads
-directory entries and metadata only. Hidden names are excluded. Traversal
+directory entries and metadata only. Choose **包含隐藏项** to include hidden
+files and directories in this search panel. Switching the option clears the
+old selection and runs the query from page one in the matching index.
+The option starts off when the panel opens. Traversal
 stays on the selected mount and does not follow symlinks. The traversal budget
 is 160,000 observed names (including directory and hidden names), 8,192
 directories, and depth 48. A failed or over-budget scan is reported explicitly.
@@ -731,19 +848,30 @@ Press Enter or **查找** to start at the first page. Path order compares the
 original relative path bytes. The optional relevance order puts exact names
 first, followed by prefixes and other substrings, with depth and raw path
 as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
-the query or order starts a new search. Escape can cancel a running query.
-The most recent root is retained briefly after closing the panel. Changes to
-watched directories are reconciled into complete index generations. A new
-generation invalidates previous cursors. Use **刷新此目录** to refresh the
-results while retaining the query. A change to the directory topology can
-require a new full walk.
+the query or order starts a new search. Choose **普通文件** or **文件夹** to
+filter by type. The filter applies before pagination and uses the current
+index. Switching it starts from page one and clears the old selection.
+Escape can cancel a running query. The most recent root retains separate
+indexes for the two hidden-item settings briefly after use.
+
+When the search index updates, old pages become inactive. Press Enter or
+**查找** to run the same query on the updated index. If the change happens
+while turning a page, Files returns to page one. Search text, order, type
+and hidden-item settings carry over. A selection on the new first page is
+restored only if its original name, type and identity still match. Use
+**刷新此目录** to refresh the search folder explicitly.
+
+The index observes mounts at or below the search root and mounts enclosing
+it. Mounting an unrelated volume leaves the active search usable. In a
+local test with repeated unrelated tmpfs mounts, the previous implementation
+passed 8 of 16 runs and the root-scoped implementation passed all 16.
 
 Select **复制完整路径** to copy the path as text, or as a lossless local
-file URI for names unsuitable for single-line UTF-8. For a regular file,
-**在所在目录中显示** checks the root, parent and item against the selected
-generation, enumerates the verified containing directory, and selects the
-matching native name in the Files list. Selection does not open the file.
-If the item was replaced, refresh and select the new result explicitly.
+file URI for names unsuitable for single-line UTF-8. For a regular file or
+folder, **在所在目录中显示** opens its containing folder and selects the
+original entry. Files checks the root, parent, entry type and identity against
+the selected search generation. If the item was replaced, search again and
+select the current result.
 
 The [filename-search benchmark](file-workspace-search-benchmark.md) includes
 both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.
@@ -751,7 +879,7 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current
-window's open directory tabs and active tab. In a later Files window, use
+window's directory tabs, pins, and active tab. In a later Files window, use
 **操作 → 恢复已保存标签页** (**Ctrl+Alt+R**) to open them in a separate
 window. A normal launch and exit neither read nor update the saved state.
 This does not save selection, closed tabs, clipboard, navigation history,
@@ -795,6 +923,17 @@ power-loss recovery.
 The Back and Forward toolbar controls and Alt+Left/Alt+Right revisit
 successfully loaded directories. Failed or cancelled loads leave the current
 directory and history intact, and refresh preserves the forward branch.
+Open **历史** in the toolbar or press **Alt+Down** with the file view focused
+to jump directly to a visit in the current tab. The menu marks the current
+visit and shows earlier and later visits in order. Type parts of a folder
+name or path to filter the list. Repeated visits to the same directory are
+numbered within the retained history. Use **↑/↓** to choose a visit,
+**Enter** to open it, or **Esc** to dismiss. A jump restores the recorded
+selection and scroll position when the directory and entries still match.
+The **上一级** button and **Alt+Up** open the parent directory and bring the
+folder you just left into view when its original identity still matches a
+visible folder entry. The current list or icon layout and hidden-item setting
+stay in use. **F5** reloads the current directory.
 History is in memory and bounded to 128 entries.
 
 ### Open a local document
@@ -806,6 +945,13 @@ native path rather than the visible label. Broken links report an error;
 special files and desktop launchers are not run. The app does not change MIME
 associations. Moving to another directory cancels an unresolved activation.
 
+For a one-time choice, right-click a document in the list or icon view and
+choose **打开方式…**, or press **Ctrl+Alt+O**. Files lists installed apps for
+the document's type, then rechecks the selected file before handing its native
+path to the chosen app. The choice leaves the MIME preference in place.
+Right-clicking an already selected item keeps the whole selection for copy,
+cut, and Trash.
+
 ### Rename
 
 F2 renames the selected item in place on Linux. The worker validates the
@@ -815,29 +961,88 @@ and filesystem changes are not one atomic action across processes, so the
 source check rejects changes it observes rather than promising exclusive
 access to a directory.
 
+With multiple items selected, **F2**, the right-click menu, or **操作 → 批量重命名**
+opens the batch preview. You can combine a prefix, a suffix, and literal
+case-sensitive replacement. Replacement runs first. A suffix precedes the
+last extension of a file or link and goes at the end of a folder name.
+Enable **添加序号** to number the selection in current list order, using a
+starting value and a minimum digit count. For example, start at 7 with
+three digits to produce `007-report.txt`. A text prefix goes before the
+number. Dependencies can change the execution order while the previewed
+numbers stay with their items.
+The preview preserves native filename bytes. If a selected item will vacate
+a target name, Files runs that rename first. Duplicate names, invalid names,
+cycles, and targets that will stay occupied are flagged in the preview.
+A name occupied after confirmation is skipped without overwriting it.
+Items waiting on a skipped rename are also skipped, and independent items
+can finish. Cancellation leaves completed renames in place.
+**查看批量操作结果** shows each outcome. The most recent published batch offers
+**Ctrl+Z** for its verified renames in reverse execution order.
+
 ### Undo the last rename
 
 **Ctrl+Z** from the file view, or **撤销重命名** in the operation menu,
-reverses the most recent successful F2 rename in this window. Return to
-the original directory first. If the original name is occupied or the
-renamed item no longer matches, nothing is overwritten. The undo is
-in-memory only; it is not a journal, does not add redo, and does not
-change text-entry undo.
+reverses the latest verified single rename or batch in this window. For a
+single rename, return to the original directory first. A batch uses its
+recorded original directory even if you have navigated elsewhere. Occupied
+original names are skipped, and other eligible items can still be restored.
+After resolving a conflict, run Undo again for the remaining items.
+Batch rename and batch undo reports offer **定位重命名结果** for their
+verified results. It selects the items under the names written by that
+operation.
+Undo history is kept in memory for the window and released before its
+device is detached. Text-entry undo remains available.
 
 ### Tabs
 
 Open a tab at the current directory with **Ctrl+T** or the operation
-menu. Switch with the tab strip or **Ctrl+Page Up/Down**, and close the
-current tab with **Ctrl+W** without closing the last tab. Each tab keeps
-its own back/forward history. Switching rescans the target and clears old
-selection before allowing file actions. List/grid and hidden-item settings
-are shared across the window. Up to 16 tabs can be open at once.
+menu. Select one or more folders and use **Ctrl+Enter** in the file list or
+**在新标签页打开** in the context menu. Files checks the selection and remaining
+tab capacity before inserting adjacent tabs in listing order. The first
+folder becomes active and the source tab keeps its view. Each background
+tab checks the original folder again on its first load.
+Drag a tab onto the left or right half of another tab to move it before or
+after that tab in the same window. Middle-click a tab to close it, or press
+**Ctrl+W** to close the active tab. The last tab stays open. Switch with the
+tab strip or **Ctrl+Page Up/Down**. Each tab keeps
+its own back/forward history. Switching and returning through history reload
+the directory and restore the saved scroll position under the same ordering.
+When the tab strip overflows, switching scrolls it just enough to reveal
+the active tab.
+For saved selections of up to 128 items, Files reselects entries whose native
+name, kind, identity, size and modification time still match. List/grid and
+hidden-item settings are shared across the window. Up to 16 tabs can be open
+at once.
+
+Use the tab-list button or **Ctrl+Shift+L** to find another tab in the
+current window. Type parts of its folder name or full path. The list shows
+the full path and marks the current and pinned tabs. Use **↑/↓** to choose,
+**Enter** to switch, or **Esc** to dismiss the list.
+
+Right-click a tab or press **Menu** or **Shift+F10** while it is focused to
+close that tab, the other tabs, or the tabs to its right. Use the reopen
+command repeatedly to restore a closed group from left to right.
+
+Choose **固定标签页** from a tab's menu or **操作 → 固定当前标签页** to
+keep the tab at the start of the strip. Pinned tabs stay open during
+individual and group close commands. Choose **取消固定** to move one back
+to the ordinary group. You can reorder tabs within either group.
+
+Choose **复制标签页** from a tab's menu or **操作 → 复制当前标签页**. The copy
+opens in the ordinary group with its own history and restores the recorded
+selection and scroll position when the view still matches.
+
+Choose **移到新窗口** from a tab's menu to move it to a separate window. Its
+history, remembered selection and scroll position follow it. Files removes
+the source tab after the new window reads the directory successfully. For
+previously visited tabs, Files checks that the path still identifies the
+recorded directory before and after the new window's scan. The original
+window keeps at least one tab, and moved tabs stay out of closed-tab history.
 
 **Ctrl+Shift+T** or **恢复关闭的标签页** reopens the most recently closed
-tab in that window, keeping both Back and Forward history. The last 16
-closed tabs are retained in memory only; another window or application
-restart does not inherit them. Reopening reloads the directory rather than
-restoring stale rows or open file handles.
+tab in that window. To choose a specific tab, open **操作 → 最近关闭的标签页**.
+Both commands restore the tab's history and remembered view. The window
+keeps up to 16 closed tabs in memory. Reopening loads the directory afresh.
 
 ### Directory comparison and explicit copy
 
@@ -871,11 +1076,12 @@ Linux watches only the displayed local directory, non-recursively. The scan
 worker coalesces notifications and rescans after a short delay; GTK does no
 directory I/O. The main browser waits for a bounded wake from its workers
 instead of polling at 16 ms, and uses a one-shot timer to debounce refresh.
-The separate watcher and tree workers keep their existing behavior. A
-same-directory refresh restores the selected item only if its path and
-physical identity still match; deletion and replacement leave selection empty. Moving or unmounting the current directory invalidates old
-actions until the directory is reopened. Manual refresh is still available
-when a filesystem cannot supply notifications.
+A same-directory refresh restores the selected item when its path and identity
+still match. Background refreshes in the main view and comparison pane check
+that the displayed path still leads to the open directory. If that check fails,
+Files keeps the previous listing visible, clears the selection and prompts for
+an explicit refresh or reopening. Manual refresh is also available when a
+filesystem cannot supply notifications.
 
 ### Folder tree
 
@@ -893,9 +1099,14 @@ watchers remain independent; expanded tree branches are not live-watched.
 
 The confirmed directory is shown as clickable path segments. The ellipsis
 opens older ancestors when the path is deep. Labels may be shortened, but
-clicks use the underlying native path. Ctrl+L opens the address editor and
-Escape leaves it without navigating. A failed address load leaves the
-breadcrumb and the existing file list intact. Documents and Downloads use
+clicks use the underlying native path. **Ctrl+L** opens the address editor.
+With the cursor at the end of the path, **Tab** completes a matching local
+directory. Press it again to cycle through up to 32 matches. Relative
+paths, `~/`, and local file URIs are supported. Type a leading dot in
+the last component to include hidden directories. Native names that
+require escaping are filled in as lossless file URIs. **Enter** opens the
+completed directory and **Esc** closes the editor. A failed address load
+leaves the breadcrumb and existing file list intact. Documents and Downloads use
 the desktop's XDG user directories rather than assumed English names;
 missing or duplicate configuration entries are omitted.
 
@@ -923,10 +1134,29 @@ measure filesystem latency or the time to present a frame.
 ### List and icon views
 
 Switch with the toolbar button or Ctrl+1 (list) and Ctrl+2 (icons). Both
-views share the same selected item and exact action paths. Folders,
-documents, symbolic links and other file kinds have distinct generic
-icons. Icon mode does not request thumbnails; previews are a later
-milestone.
+views share the selection and exact action paths. **操作 → 显示大小和修改时间**
+adds details columns to the list. File size is shown for regular files.
+
+The icon view loads thumbnails for visible regular PNG and JPEG files on
+a background worker. Each result is checked against the current row before
+painting. A replaced file or invalid image returns to its generic icon.
+**操作 → 显示图片缩略图** controls the current window. Each window keeps up to
+128 pending requests and a 16 MiB in-memory cache. Thumbnail loading pauses
+when the icon view is hidden, and thumbnails are kept in memory only.
+
+**操作 → 排序方式** changes the current window's order by name, size or
+modification time. In the detailed list, select a column heading to sort by
+that column, then select it again to reverse the direction. The active
+heading displays the direction. Folders stay first. Rows with missing
+metadata go after known values, and equal values are ordered by native filename bytes. The
+background scan keeps the selected paths and identities across reordering
+and watched refreshes. Default name order retains the staged first paint.
+
+New windows open with the last layout and sorting choices made through the
+view controls. Switching back from icons restores the last compact or
+detailed list layout. These preferences also load when Files starts again.
+They are stored in `$XDG_STATE_HOME/jwm-files/view-preferences-v1` (the default
+state root is `~/.local/state`). A file reveal opens its target in the list.
 
 ### Staged regular-file copy primitive
 
@@ -944,6 +1174,14 @@ For one regular file, **Ctrl+Shift+V** chooses a sibling name such as
 `report (copy).txt` or `report (copy 2).txt`. Each candidate uses
 no-replace publication. At most one filesystem mutation runs per window.
 The operation status remains visible while you browse elsewhere.
+Select up to 128 regular files, folders, or symbolic links and choose
+**创建副本** in the context menu or press **Ctrl+Shift+D** to create siblings
+in the same directory. Files selects available names and shows the actual
+paths and per-item results under **操作 → 查看批量操作结果** for a batch.
+Symbolic link copies retain their recorded link targets.
+A folder such as `project.2026` becomes `project.2026 (copy)`, with the
+whole tree staged before publication. You can continue using the clipboard's
+current contents for your next paste.
 
 ### Measuring local provider latency
 
@@ -1048,14 +1286,17 @@ PNG data, never uses an external viewer and does not process embedded text
 or ICC profiles.
 JPEG uses the primary EXIF orientation tag when valid, without reading
 thumbnail directories or loading external resources. Progressive JPEGs
-are limited to 36 scans. Other image formats and icon-grid thumbnails
-are not included.
+are limited to 36 scans. Quick Preview and icon-grid thumbnails share the
+PNG and JPEG decoding limits.
 
-### Home Trash
+### Home and volume Trash
 
 **操作 → 主目录回收站** displays the home Trash in your XDG data
-directory. Entries include their original path and deletion time when
-metadata is available, plus the unique storage name so repeated deletes
+directory. Open **操作 → 当前卷回收站** while browsing another mounted volume
+to see its Trash. If both supported storage directories are available, use
+the storage selector to switch between them. Entries include their original
+path and deletion time when metadata is available, plus the unique storage
+name so repeated deletes
 at the same path and second remain distinguishable. Missing metadata is
 shown explicitly. Non-UTF-8 bytes are displayed as distinct `\xNN`
 escapes, also in the recovery confirmation. **下一批** continues the same directory scan without
@@ -1064,9 +1305,8 @@ and is sorted on its own. **刷新** starts again at the first batch, and
 is required if the directory changes during a scan. Select an ordinary
 file with an intact original path and choose **恢复副本** to preview the destination and confirm.
 The action creates a no-overwrite copy at the original path, leaving
-the Trash entry and metadata in place. It refuses a missing or
-symlinked parent. The application does not enumerate other mounts or
-offer Trash undo.
+the Trash entry and metadata in place. A missing or symlinked original
+parent makes recovery unavailable.
 
 **恢复原件** moves a selected regular file, directory or symbolic link back to
 its recorded original path after confirmation. The original parent must
@@ -1074,11 +1314,25 @@ exist on the same mount and be user-controlled. An existing name is kept.
 If the status reports unverified completion, inspect both paths before
 retrying.
 
-To move items into Home Trash, select them in the main pane, press **Delete**
-or choose **操作 → 移到主目录回收站**, then review the exact paths. Cancel is
-the default. Files, folders and symbolic links are supported, including
-mixed selections. **恢复副本** is available for regular files. The source and
-Home Trash must share a mount, and the operation checks their ownership and
-permissions. The provider reserves the original-path metadata before the
-no-replace rename. Refresh an open Trash window to see new entries. Changes
-to the payload or metadata directory invalidate unfinished page scans.
+Select items in the main pane, press **Delete** or choose **操作 → 移到回收站**,
+then review the exact paths. Cancel is the default. Files on the Home
+Trash mount go to Home Trash. Other local mounts use the user's directory
+under a valid sticky `.Trash`, or their private `.Trash-$uid` on the same
+volume. The sidecar for volume Trash records a relative original path.
+Files, folders and symbolic links are supported where the filesystem
+supports them. A missing safe Trash directory or an unmounted device
+produces an error and leaves the source in place. [Trash Specification](https://specifications.freedesktop.org/trash/latest/)
+
+**操作 → 撤销上次移到回收站** restores the latest verified Trash items from this
+window, including after you navigate to another folder. Files uses their
+recorded original paths and reports each result in **查看批量操作结果**. If an
+original name is occupied, the other eligible items can still be restored.
+**定位已恢复项目** opens the recorded original directory and selects the
+verified restorations from that report.
+After resolving the conflict, invoke Undo again for the remaining items.
+The history is kept in memory for the window.
+
+The provider reserves the sidecar before a no-replace rename. Refresh an
+open Trash window to see new entries. Changes to the payload or metadata
+directory invalidate unfinished page scans. The reader and restore action
+recheck the mount and the selected Trash directory before using a saved row.

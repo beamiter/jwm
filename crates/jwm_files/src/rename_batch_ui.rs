@@ -1,0 +1,632 @@
+//! Live names and a worker-side conflict check for the captured selection.
+use crate::{
+    Browser, MutationOutcome, MutationWork, Shared, SignalOnDrop,
+    batch_copy_result::{BatchCopyReport, BatchStatus},
+    comparison, copy_ui, device_release,
+    navigation::PublishedEntry,
+    rename_undo_ui::UndoBatch,
+    row_model::FileRowModel,
+    selection::{self, ObservedSelection},
+    transfer_progress::Transfer,
+    trash_ui::display_path,
+};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_file_core::{
+    Cancellation, CopyProgress, RenameBatchItem, RenameBatchNumbering, RenameBatchPlan,
+    RenameBatchPreview, RenameBatchRule, RenameBatchSource, RenameError, plan_rename_batch,
+};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsString,
+    rc::{Rc, Weak},
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+pub(super) const OPERATION: &str = "批量重命名";
+
+struct Preview {
+    browser: Weak<RefCell<Browser>>,
+    selection: glib::WeakRef<gtk::MultiSelection>,
+    selected: gtk::Bitset,
+    picked: RefCell<Option<ObservedSelection>>,
+    sources: Vec<RenameBatchSource>,
+    fields: [gtk::Entry; 4],
+    numbering: gtk::CheckButton,
+    number_start: gtk::SpinButton,
+    number_digits: gtk::SpinButton,
+    rule: RefCell<Option<RenameBatchRule>>,
+    rows: gtk::StringList,
+    summary: gtk::Label,
+    confirm: gtk::Widget,
+    generation: Cell<u64>,
+    check: RefCell<Option<Cancellation>>,
+    ready: RefCell<Option<Arc<RenameBatchPlan>>>,
+}
+
+impl Preview {
+    fn numbering(&self) -> Result<Option<RenameBatchNumbering>, &'static str> {
+        if !self.numbering.is_active() {
+            return Ok(None);
+        }
+        let start = self
+            .number_start
+            .text()
+            .parse::<u32>()
+            .map_err(|_| "起始值须为 0 到 4294967295 的整数。")?;
+        let digits = self
+            .number_digits
+            .text()
+            .parse::<usize>()
+            .ok()
+            .filter(|digits| (1..=10).contains(digits))
+            .ok_or("位数须为 1 到 10 的整数。")?;
+        // Edited text is previewed before the spin button commits on focus-out.
+        Ok(Some(RenameBatchNumbering { start, digits }))
+    }
+
+    fn render(&self, plan: &RenameBatchPlan, occupied: &[OsString]) {
+        let rows: Vec<_> = plan
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let note = match entry.status {
+                    RenameBatchPreview::Ready if occupied.contains(&entry.target) => {
+                        " · 同名目标已存在"
+                    }
+                    RenameBatchPreview::Ready if plan.dependency_for(index).is_some() => {
+                        " · 同批项目将先腾空目标名"
+                    }
+                    RenameBatchPreview::Ready => "",
+                    RenameBatchPreview::Unchanged => " · 名称未变",
+                    RenameBatchPreview::InvalidName => " · 名称无效",
+                    RenameBatchPreview::DuplicateTarget => " · 新名称重复",
+                    RenameBatchPreview::OccupiedBySelection => " · 同批目标名会保持占用",
+                    RenameBatchPreview::DependencyCycle => " · 名称变更构成循环",
+                };
+                let before = display_path(&entry.source.name);
+                let after = display_path(&entry.target);
+                format!("{before} → {after}{note}")
+            })
+            .collect();
+        let texts: Vec<_> = rows.iter().map(String::as_str).collect();
+        self.rows.splice(0, self.rows.n_items(), &texts);
+    }
+
+    fn invalidate(&self) -> u64 {
+        self.ready.take();
+        self.confirm.set_sensitive(false);
+        if let Some(check) = self.check.take() {
+            check.cancel();
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        generation
+    }
+
+    fn update(self: &Rc<Self>) {
+        if self.picked.borrow().is_none() {
+            return;
+        }
+        let numbering = match self.numbering() {
+            Ok(numbering) => numbering,
+            Err(error) => {
+                self.rule.take();
+                self.invalidate();
+                self.rows.splice(0, self.rows.n_items(), &[]);
+                self.summary.set_text(error);
+                return;
+            }
+        };
+        let [prefix, suffix, find, replace] = self
+            .fields
+            .each_ref()
+            .map(|field| OsString::from(field.text().as_str()));
+        let rule = RenameBatchRule {
+            prefix,
+            suffix,
+            find,
+            replace,
+            numbering,
+        };
+        if self.rule.borrow().as_ref() == Some(&rule) {
+            return;
+        }
+        self.rule.replace(Some(rule.clone()));
+        let generation = self.invalidate();
+        let plan = match plan_rename_batch(&self.sources, &rule) {
+            Ok(plan) => Arc::new(plan),
+            Err(error) => {
+                self.rows.splice(0, self.rows.n_items(), &[]);
+                self.summary.set_text(&format!("重命名规则无效：{error}"));
+                return;
+            }
+        };
+        self.render(&plan, &[]);
+        if !plan.can_execute() {
+            self.summary.set_text(if plan.changed_count() == 0 {
+                "输入规则后将预览新名称。"
+            } else {
+                "请修正预览中的无效名称或名称冲突。"
+            });
+            return;
+        }
+        self.summary.set_text("正在核对目标名称…");
+        let preview = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(100), move || {
+            if let Some(preview) = preview.upgrade()
+                && preview.generation.get() == generation
+            {
+                preview.check_targets(generation, plan);
+            }
+        });
+    }
+
+    fn check_targets(self: &Rc<Self>, generation: u64, plan: Arc<RenameBatchPlan>) {
+        let (path, parent) = {
+            let picked = self.picked.borrow();
+            let Some(picked) = picked.as_ref() else {
+                return;
+            };
+            (picked.path.clone(), picked.parent.clone())
+        };
+        let cancel = Cancellation::default();
+        self.check.replace(Some(cancel.clone()));
+        let worker_plan = plan.clone();
+        let preview = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let checked = gio::spawn_blocking(move || {
+                parent.rename_batch_existing_targets(&path, &worker_plan, &cancel)
+            })
+            .await;
+            let Some(preview) = preview.upgrade() else {
+                return;
+            };
+            if preview.generation.get() != generation {
+                return;
+            }
+            preview.check.take();
+            match checked {
+                Ok(Ok(occupied)) if occupied.is_empty() => {
+                    preview.summary.set_text(&format!(
+                        "{} 项将重命名，{} 项名称未变。",
+                        plan.changed_count(),
+                        plan.entries().len() - plan.changed_count(),
+                    ));
+                    preview.ready.replace(Some(plan));
+                    preview.confirm.set_sensitive(true);
+                }
+                Ok(Ok(occupied)) => {
+                    preview.render(&plan, &occupied);
+                    preview
+                        .summary
+                        .set_text(&format!("有 {} 个同名目标，请调整规则。", occupied.len()));
+                }
+                Ok(Err(error)) => preview.summary.set_text(&format!("无法核对名称：{error}")),
+                Err(_) => preview.summary.set_text("目标名称核对未返回结果。"),
+            }
+        });
+    }
+
+    fn close(&self) -> Option<ObservedSelection> {
+        let picked = self.picked.take();
+        if picked.is_some() {
+            self.invalidate();
+            if let Some(state) = self.browser.upgrade() {
+                let mut browser = state.borrow_mut();
+                browser.dialog_open = false;
+                browser.wake.signal();
+            }
+        }
+        picked
+    }
+
+    fn has_same_selection(&self, browser: &Browser) -> bool {
+        let Some(selection) = self.selection.upgrade() else {
+            return false;
+        };
+        selection.selection().equals(&self.selected)
+            && selection
+                .model()
+                .and_downcast::<FileRowModel>()
+                .is_some_and(|model| model.represents(&browser.entries))
+    }
+}
+
+pub(super) fn install(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    selection: &gtk::MultiSelection,
+    status: &gtk::Label,
+) {
+    let action = gio::SimpleAction::new("batch-rename", None);
+    let (window_ref, state_ref, selection, status) = (
+        window.downgrade(),
+        Rc::downgrade(state),
+        selection.downgrade(),
+        status.downgrade(),
+    );
+    action.connect_activate(move |_, _| {
+        if let (Some(window), Some(state), Some(selection), Some(status)) = (
+            window_ref.upgrade(),
+            state_ref.upgrade(),
+            selection.upgrade(),
+            status.upgrade(),
+        ) {
+            show(&window, &state, &selection, &status);
+        }
+    });
+    window.add_action(&action);
+}
+
+pub(super) fn show(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    selection: &gtk::MultiSelection,
+    status: &gtk::Label,
+) {
+    if comparison::has_focus(window) {
+        return;
+    }
+    let selected = selection.selection().copy();
+    if selected.size() < 2 {
+        copy_ui::notice(status, "请选择至少两个项目进行批量重命名。");
+        return;
+    }
+    let picked = {
+        let mut browser = state.borrow_mut();
+        if browser.mutation.is_some() || browser.dialog_open || browser.transfer_queue.has_work() {
+            copy_ui::notice(status, "请等当前文件操作和传输队列完成。");
+            return;
+        }
+        if device_release::is_preparing(browser.path()) {
+            copy_ui::notice(status, device_release::PREPARING);
+            return;
+        }
+        if !selection
+            .model()
+            .and_downcast::<FileRowModel>()
+            .is_some_and(|model| model.represents(&browser.entries))
+        {
+            copy_ui::notice(status, "请等目录加载完成。");
+            return;
+        }
+        let picked = match selection::observe(&browser, selection) {
+            Ok(picked) => picked,
+            Err(error) => {
+                copy_ui::notice(status, &error);
+                return;
+            }
+        };
+        if let Some(activation) = browser.activation.take() {
+            activation.cancel.cancel();
+        }
+        browser.dialog_open = true;
+        picked
+    };
+    let sources = picked
+        .rows
+        .iter()
+        .map(|row| RenameBatchSource {
+            name: row.name.clone(),
+            identity: row.identity,
+            kind: row.kind,
+        })
+        .collect();
+
+    let dialog = gtk::Dialog::builder()
+        .title("JWM Files · Batch Rename")
+        .transient_for(window)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(620)
+        .default_height(400)
+        .build();
+    dialog.add_button("取消", gtk::ResponseType::Cancel);
+    let confirm = dialog.add_button("执行重命名", gtk::ResponseType::Accept);
+    confirm.set_sensitive(false);
+    let layout = dialog.content_area();
+    layout.set_spacing(10);
+    layout.set_margin_top(12);
+    layout.set_margin_start(16);
+    layout.set_margin_end(16);
+    let fields = gtk::Grid::builder()
+        .column_spacing(12)
+        .row_spacing(6)
+        .build();
+    let entries = [
+        ("前缀", "jwm-files-batch-rename-prefix"),
+        ("后缀", "jwm-files-batch-rename-suffix"),
+        ("查找", "jwm-files-batch-rename-find"),
+        ("替换为", "jwm-files-batch-rename-replacement"),
+    ]
+    .map(|(label, name)| {
+        let entry = gtk::Entry::builder().hexpand(true).max_length(255).build();
+        entry.set_widget_name(name);
+        let label = gtk::Label::new(Some(label));
+        label.set_xalign(0.0);
+        label.set_mnemonic_widget(Some(&entry));
+        (label, entry)
+    });
+    for (row, (label, entry)) in entries.iter().enumerate() {
+        fields.attach(label, 0, row as i32, 1, 1);
+        fields.attach(entry, 1, row as i32, 1, 1);
+    }
+    entries[1].1.set_tooltip_text(Some(
+        "文件和链接在最后一个扩展名前添加后缀。文件夹在名称末尾添加。",
+    ));
+    entries[2]
+        .1
+        .set_tooltip_text(Some("区分大小写，替换所有匹配的文字。"));
+    let numbering = gtk::CheckButton::with_label("添加序号");
+    numbering.set_widget_name("jwm-files-batch-rename-numbering");
+    numbering.set_tooltip_text(Some("按当前列表顺序，在前缀后加入序号和短横线。"));
+    let number_start = gtk::SpinButton::with_range(0.0, f64::from(u32::MAX), 1.0);
+    number_start.set_widget_name("jwm-files-batch-rename-number-start");
+    number_start.set_value(1.0);
+    number_start.set_width_chars(10);
+    let number_digits = gtk::SpinButton::with_range(1.0, 10.0, 1.0);
+    number_digits.set_widget_name("jwm-files-batch-rename-number-digits");
+    number_digits.set_value(2.0);
+    number_digits.set_width_chars(2);
+    for number in [&number_start, &number_digits] {
+        number.set_digits(0);
+        number.set_numeric(true);
+        number.set_snap_to_ticks(true);
+        number.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
+        number.set_sensitive(false);
+    }
+    let numbers = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for (text, number) in [("起始值", &number_start), ("位数", &number_digits)] {
+        let label = gtk::Label::new(Some(text));
+        label.set_mnemonic_widget(Some(number));
+        numbers.append(&label);
+        numbers.append(number);
+    }
+    fields.attach(&numbering, 0, 4, 1, 1);
+    fields.attach(&numbers, 1, 4, 1, 1);
+    layout.append(&fields);
+    let rows = gtk::StringList::new(&[]);
+    let view = gtk::ListView::new(
+        Some(gtk::NoSelection::new(Some(rows.clone()))),
+        Some(row_factory()),
+    );
+    view.set_widget_name("jwm-files-batch-rename-preview");
+    layout.append(
+        &gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .min_content_height(140)
+            .child(&view)
+            .build(),
+    );
+    let summary = gtk::Label::new(None);
+    summary.set_widget_name("jwm-files-batch-rename-summary");
+    summary.set_xalign(0.0);
+    summary.set_wrap(true);
+    layout.append(&summary);
+    let preview = Rc::new(Preview {
+        browser: Rc::downgrade(state),
+        selection: selection.downgrade(),
+        selected,
+        picked: RefCell::new(Some(picked)),
+        sources,
+        fields: entries.map(|(_, entry)| entry),
+        numbering,
+        number_start,
+        number_digits,
+        rule: RefCell::new(None),
+        rows,
+        summary,
+        confirm,
+        generation: Cell::new(0),
+        check: RefCell::new(None),
+        ready: RefCell::new(None),
+    });
+    for field in &preview.fields {
+        field.connect_changed({
+            let preview = Rc::downgrade(&preview);
+            move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    preview.update();
+                }
+            }
+        });
+    }
+    preview.numbering.connect_toggled({
+        let preview = Rc::downgrade(&preview);
+        move |numbering| {
+            if let Some(preview) = preview.upgrade() {
+                preview.number_start.set_sensitive(numbering.is_active());
+                preview.number_digits.set_sensitive(numbering.is_active());
+                preview.update();
+            }
+        }
+    });
+    for number in [&preview.number_start, &preview.number_digits] {
+        number.connect_changed({
+            let preview = Rc::downgrade(&preview);
+            move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    preview.update();
+                }
+            }
+        });
+    }
+    dialog.connect_destroy({
+        let preview = Rc::downgrade(&preview);
+        move |_| {
+            if let Some(preview) = preview.upgrade() {
+                preview.close();
+            }
+        }
+    });
+    dialog.connect_response({
+        let (preview, status) = (preview.clone(), status.downgrade());
+        move |dialog, response| {
+            if response == gtk::ResponseType::Accept {
+                if preview.numbering.is_active() {
+                    preview.number_start.update();
+                    preview.number_digits.update();
+                }
+                preview.update();
+                if preview.ready.borrow().is_none() {
+                    return;
+                }
+            }
+            let plan = preview.ready.take();
+            let picked = preview.close();
+            dialog.destroy();
+            if response == gtk::ResponseType::Accept
+                && let (Some(plan), Some(picked), Some(state), Some(status)) =
+                    (plan, picked, preview.browser.upgrade(), status.upgrade())
+            {
+                dispatch(&preview, &state, &status, picked, plan);
+            }
+        }
+    });
+    preview.update();
+    dialog.present();
+    preview.fields[0].grab_focus();
+}
+
+fn row_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .selectable(true)
+                .build();
+            label.set_margin_top(3);
+            label.set_margin_bottom(3);
+            item.set_child(Some(&label));
+        }
+    });
+    factory.connect_bind(|_, item| {
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>()
+            && let (Some(row), Some(label)) = (
+                item.item().and_downcast::<gtk::StringObject>(),
+                item.child().and_downcast::<gtk::Label>(),
+            )
+        {
+            label.set_text(&row.string());
+        }
+    });
+    factory
+}
+
+fn dispatch(
+    preview: &Preview,
+    state: &Shared,
+    status: &gtk::Label,
+    picked: ObservedSelection,
+    plan: Arc<RenameBatchPlan>,
+) {
+    let mut browser = state.borrow_mut();
+    if browser.mutation.is_some()
+        || browser.transfer_queue.has_work()
+        || browser.pending.is_some()
+        || browser.path() != &picked.path
+        || browser
+            .parent
+            .as_ref()
+            .is_none_or(|parent| !Arc::ptr_eq(parent, &picked.parent))
+        || !preview.has_same_selection(&browser)
+    {
+        copy_ui::notice(status, "目录、选区或操作状态已变化，请重新预览。");
+        return;
+    }
+    if device_release::is_preparing(&picked.path) {
+        copy_ui::notice(status, device_release::PREPARING);
+        return;
+    }
+    let directory_identity = picked.parent.identity();
+    let path = picked.path.clone();
+    let detail = format!("{} 个项目", plan.changed_count());
+    let wake = browser.wake.clone();
+    let transfer = Transfer::new(wake.clone(), detail.clone());
+    let (cancel, progress) = (transfer.cancel.clone(), transfer.progress.clone());
+    let (send, reply) = mpsc::sync_channel(1);
+    let result = thread::Builder::new()
+        .name("jwm-files-batch-rename".into())
+        .spawn(move || {
+            let _notify = SignalOnDrop(wake);
+            progress.update(CopyProgress::Finalizing);
+            let result = picked
+                .parent
+                .rename_batch_recorded(&picked.path, &plan, &cancel)
+                .map(|items| {
+                    let mut receipts = Vec::with_capacity(items.len());
+                    let mut rows = Vec::with_capacity(items.len());
+                    for (entry, item) in plan.entries().iter().zip(items) {
+                        let status = match item.outcome {
+                            RenameBatchItem::Renamed => match item.receipt.as_ref() {
+                                Some(receipt) => BatchStatus::PublishedRename {
+                                    entry: PublishedEntry {
+                                        name: entry.target.clone(),
+                                        identity: receipt.item_identity(),
+                                        kind: receipt.item_kind(),
+                                    },
+                                },
+                                None => {
+                                    BatchStatus::Uncertain("已执行重命名，未能核实新名称。".into())
+                                }
+                            },
+                            RenameBatchItem::Unchanged => BatchStatus::Unchanged,
+                            RenameBatchItem::ExistingTarget => BatchStatus::ExistingTarget,
+                            RenameBatchItem::DependencyBlocked => {
+                                BatchStatus::Failed("依赖的重命名未完成，此项未改名。".into())
+                            }
+                            RenameBatchItem::NotStarted => BatchStatus::NotStarted,
+                            RenameBatchItem::Failed(RenameError::ParentChanged) => {
+                                BatchStatus::Failed("原目录已变化。".into())
+                            }
+                            RenameBatchItem::Failed(RenameError::SourceChanged) => {
+                                BatchStatus::Failed("原项目已变化。".into())
+                            }
+                            RenameBatchItem::Failed(error) => {
+                                BatchStatus::Failed(error.to_string())
+                            }
+                        };
+                        rows.push((entry.source.name.clone(), status));
+                        receipts.push(item.receipt);
+                    }
+                    // Undo walks the actual execution order in reverse;
+                    // the displayed result remains aligned to the preview.
+                    let receipts = plan
+                        .execution_order()
+                        .iter()
+                        .filter_map(|&index| {
+                            receipts[index]
+                                .take()
+                                .map(|receipt| (plan.entries()[index].source.name.clone(), receipt))
+                        })
+                        .collect();
+                    let mut report = BatchCopyReport::from_operations(&picked.path, "重命名", rows)
+                        .with_transfer_destination(&picked.parent);
+                    let undo = UndoBatch::new(&picked.path, directory_identity, receipts);
+                    if undo.is_some() {
+                        report.summary.push_str(" 可按 Ctrl+Z 撤销已核实的项目。");
+                    }
+                    MutationOutcome::BatchRename { report, undo }
+                })
+                .map_err(|error| format!("无法批量重命名：{error}"));
+            let _ = send.send(result);
+        });
+    match result {
+        Ok(_) => {
+            browser.mutation = Some(MutationWork {
+                directory_identity,
+                path,
+                operation: OPERATION,
+                reply,
+                copy: Some(transfer),
+            });
+            copy_ui::notice(status, &format!("正在批量重命名：{detail}"));
+        }
+        Err(error) => copy_ui::notice(status, &format!("无法开始批量重命名：{error}")),
+    }
+}

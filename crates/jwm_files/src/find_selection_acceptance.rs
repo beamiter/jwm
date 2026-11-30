@@ -1,0 +1,351 @@
+use crate::{copy_ui, find_in_folder, row_model::FileRowModel, selection};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("jwm-find-selection-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut found = vec![widget.clone()];
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        found.extend(descendants(&widget));
+    }
+    found
+}
+
+fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "find selection timed out: {reason}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn named<T: IsA<gtk::Widget>>(window: &gtk::Window, name: &str) -> T {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == name)
+        .unwrap()
+        .downcast()
+        .unwrap_or_else(|_| panic!("unexpected finder control type {name}"))
+}
+
+fn primary(window: &gtk::Window) -> (gtk::ListView, gtk::MultiSelection, FileRowModel) {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let list = widget.downcast::<gtk::ListView>().ok()?;
+            let selection = list.model().and_downcast::<gtk::MultiSelection>()?;
+            let model = selection.model().and_downcast::<FileRowModel>()?;
+            Some((list, selection, model))
+        })
+        .unwrap()
+}
+
+fn selected(selection: &gtk::MultiSelection, model: &FileRowModel) -> Vec<OsString> {
+    let mut names = selection::positions(&selection.selection())
+        .map(|row| model.native_name_at(row).unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn action(window: &gtk::Window, name: &str) {
+    gtk::prelude::WidgetExt::activate_action(window, name, None).unwrap();
+}
+
+#[test]
+#[ignore = "requires a private X11 display; run this native test in its own process"]
+fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    let destination = fixture.0.join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let raw = OsStr::from_bytes(b"zz needle%\x80");
+    let hidden = OsStr::from_bytes(b".needle-hidden%\x81");
+    let lookalike = OsStr::new("zz needle%\u{fffd}");
+    let ordinary = OsStr::new("zz needle ordinary.txt");
+    for (name, bytes) in [
+        (raw, &b"raw"[..]),
+        (hidden, &b"hidden"[..]),
+        (lookalike, &b"lookalike"[..]),
+        (ordinary, &b"ordinary"[..]),
+    ] {
+        fs::write(source.join(name), bytes).unwrap();
+    }
+    fs::write(source.join("guard.txt"), b"unselected guard").unwrap();
+    let many = jwm_file_core::COPY_BATCH_LIMIT + 1;
+    for index in 0..many {
+        fs::write(source.join(format!("a-many-{index:03}.txt")), b"many").unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.FindSelectionAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &fixture.0, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let (list, selection, model) = primary(&window);
+    until(
+        || model.n_items() == u32::try_from(many + 4).unwrap(),
+        "the complete visible directory committed",
+    );
+    let rank = |name: &OsStr| {
+        (0..model.n_items())
+            .find(|row| model.native_name_at(*row).as_deref() == Some(name))
+            .unwrap()
+    };
+    selection.select_item(rank(OsStr::new("guard.txt")), true);
+    action(&window, "win.find-in-folder");
+    let entry: gtk::SearchEntry = named(&window, "jwm-files-folder-find-input");
+    let all: gtk::Button = named(&window, "jwm-files-folder-find-select-matches");
+    until(|| entry.is_mapped(), "the native finder controls mapped");
+    let begin = |query: &str| {
+        let paused = find_in_folder::pause_next_query();
+        entry.set_text(query);
+        entry.emit_by_name::<()>("search-changed", &[]);
+        action(&window, "win.select-find-matches");
+        assert!(!all.is_sensitive());
+        paused
+    };
+
+    let (release, finished) = begin("NEEDLE");
+    assert_eq!(selected(&selection, &model), [OsString::from("guard.txt")]);
+    selection.select_item(rank(ordinary), true);
+    release.send(()).unwrap();
+    until(
+        || finished.try_recv().is_ok(),
+        "the held query worker completed",
+    );
+    until(
+        || all.is_sensitive(),
+        "the result arrived after a manual selection change",
+    );
+    assert_eq!(selected(&selection, &model), [ordinary.to_owned()]);
+
+    let (release, finished) = begin(" needle ");
+    assert_eq!(selected(&selection, &model), [ordinary.to_owned()]);
+    release.send(()).unwrap();
+    until(
+        || finished.try_recv().is_ok(),
+        "the queued selection's query worker completed",
+    );
+    until(
+        || selection.selection().size() == 3,
+        "one queued intent selected all complete visible matches",
+    );
+    let mut visible = vec![raw.to_owned(), lookalike.to_owned(), ordinary.to_owned()];
+    visible.sort();
+    assert_eq!(selected(&selection, &model), visible);
+    assert!(selection::positions(&selection.selection()).all(|row| row >= many as u32));
+
+    let row_label = |name: &OsStr| {
+        model
+            .item(rank(name))
+            .and_downcast::<glib::BoxedAnyObject>()
+            .unwrap()
+            .borrow::<crate::row_model::RowPresentation>()
+            .name
+            .clone()
+    };
+    assert_eq!(row_label(raw), r"zz needle%\x80");
+    assert_eq!(row_label(lookalike), "zz needle%\u{fffd}");
+    for (query, expected) in [(r"\x80", raw), ("\u{fffd}", lookalike)] {
+        entry.set_text(query);
+        entry.emit_by_name::<()>("search-changed", &[]);
+        action(&window, "win.select-find-matches");
+        until(
+            || selected(&selection, &model) == [expected.to_owned()],
+            "native byte escapes and a genuine replacement character selected distinct exact rows",
+        );
+    }
+    entry.set_text("needle");
+    entry.emit_by_name::<()>("search-changed", &[]);
+    action(&window, "win.select-find-matches");
+    until(
+        || selected(&selection, &model) == visible,
+        "the ordinary query restored all three visible exact matches",
+    );
+
+    let (release, finished) = begin("Needle");
+    let hidden_toggle = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let toggle = widget.downcast::<gtk::ToggleButton>().ok()?;
+            (toggle.label().as_deref() == Some("隐藏项")).then_some(toggle)
+        })
+        .unwrap();
+    hidden_toggle.set_active(true);
+    until(
+        || (0..model.n_items()).any(|row| model.native_name_at(row).as_deref() == Some(hidden)),
+        "the hidden-file toggle committed a new directory snapshot",
+    );
+    release.send(()).unwrap();
+    until(
+        || finished.try_recv().is_ok(),
+        "the old query finished after snapshot replacement",
+    );
+    until(
+        || all.is_sensitive(),
+        "the new snapshot's complete query became available",
+    );
+    assert!(
+        !selected(&selection, &model).contains(&hidden.to_owned()),
+        "a stale queued intent selected a new snapshot's hidden row"
+    );
+    entry.grab_focus();
+    let controllers = entry.observe_controllers();
+    let shortcuts = (0..controllers.n_items())
+        .find_map(|index| {
+            let keys = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?;
+            (keys.name().as_deref() == Some("jwm-files-folder-find-shortcuts")).then_some(keys)
+        })
+        .unwrap();
+    {
+        use glib::translate::IntoGlib;
+        assert!(shortcuts.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::a.into_glib(),
+                &0u32,
+                &(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK),
+            ]
+        ));
+    }
+    let mut exact = visible;
+    exact.push(hidden.to_owned());
+    exact.sort();
+    until(
+        || selected(&selection, &model) == exact,
+        "an explicit fresh action selected all four exact native names",
+    );
+    assert!(
+        entry.is_mapped(),
+        "selecting matches keeps the search bar open"
+    );
+
+    let focused = gtk::prelude::GtkWindowExt::focus(&window)
+        .expect("selecting search matches restores primary-list keyboard focus");
+    assert!(focused == *list.upcast_ref::<gtk::Widget>() || focused.is_ancestor(&list));
+    action(&window, "win.copy-file");
+    let previous = app.windows();
+    crate::open_window(&app, &destination, &fixture.0, &[], &buffer);
+    let target = app
+        .windows()
+        .into_iter()
+        .find(|candidate| !previous.contains(candidate))
+        .unwrap();
+    let title = crate::browser_title(destination.as_os_str());
+    until(
+        || target.title().as_deref() == Some(title.as_str()),
+        "the paste destination committed",
+    );
+    action(&target, "win.paste-file");
+    let copied: gtk::Label = named(&target, "jwm-files-operation-status");
+    until(
+        || copied.text().starts_with("批量复制：已复制 4"),
+        "native Copy/Paste published all selected matches",
+    );
+    let mut found = fs::read_dir(&destination)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, exact);
+    for name in &exact {
+        assert_eq!(
+            fs::read(destination.join(name)).unwrap(),
+            fs::read(source.join(name)).unwrap()
+        );
+    }
+
+    let (release, finished) = begin("many");
+    entry.set_text("no such fixture");
+    entry.emit_by_name::<()>("search-changed", &[]);
+    release.send(()).unwrap();
+    until(
+        || finished.try_recv().is_ok(),
+        "a changed query retired its queued select-all intent",
+    );
+    assert_eq!(selected(&selection, &model), exact);
+    entry.set_text("many");
+    entry.emit_by_name::<()>("search-changed", &[]);
+    until(
+        || all.is_sensitive(),
+        "the oversized complete match set became ready",
+    );
+    action(&window, "win.select-find-matches");
+    assert_eq!(selection.selection().size(), many as u64);
+    assert!(
+        selected(&selection, &model)
+            .iter()
+            .all(|name| name.as_bytes().starts_with(b"a-many-"))
+    );
+    buffer.take();
+    let clipboard = gtk::prelude::WidgetExt::display(&window).clipboard();
+    clipboard.set_text("oversized find selection guard");
+    list.grab_focus();
+    action(&window, "win.copy-file");
+    assert!(buffer.borrow().is_none());
+    assert!(!crate::system_transfer::has_files(&clipboard));
+    let operation: gtk::Label = named(&window, "jwm-files-operation-status");
+    assert!(operation.text().contains(&format!(
+        "最多操作 {} 个项目",
+        jwm_file_core::COPY_BATCH_LIMIT
+    )));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), exact.len());
+    target.close();
+    window.close();
+    println!(
+        "GTK4 find selection: complete virtual rows retained exact raw and hidden names through native Copy/Paste"
+    );
+    println!(
+        "GTK4 find selection: a native byte escape and genuine Unicode replacement character displayed and selected distinct exact names"
+    );
+    println!(
+        "GTK4 find selection: pending query, user selection and snapshot changes retired stale queued intents without partial results"
+    );
+    println!(
+        "GTK4 find selection: all 129 matches selected and an oversized transfer refused without truncating its selection"
+    );
+}

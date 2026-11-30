@@ -10,8 +10,13 @@ use std::{ffi::OsStr, io, path::Path};
 mod cross_mount;
 mod folder;
 pub use cross_mount::{
-    MoveAcrossError, MoveAcrossOutcome, move_folder_across_mounts_no_replace,
-    move_regular_across_mounts_no_replace, move_symlink_across_mounts_no_replace,
+    MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt, MoveSourceLocation,
+    move_folder_across_mounts_no_replace, move_folder_across_mounts_no_replace_with_progress,
+    move_folder_across_mounts_no_replace_with_receipt, move_regular_across_mounts_no_replace,
+    move_regular_across_mounts_no_replace_with_progress,
+    move_regular_across_mounts_no_replace_with_receipt, move_symlink_across_mounts_no_replace,
+    move_symlink_across_mounts_no_replace_with_progress,
+    move_symlink_across_mounts_no_replace_with_receipt,
 };
 pub use folder::{FolderMoveError, FolderMoveOutcome, FolderMoveSource, move_folder_no_replace};
 

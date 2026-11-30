@@ -13,6 +13,9 @@ mod copy_journal;
 mod copy_journal_storage;
 #[cfg(target_os = "linux")]
 mod copy_names;
+mod directory_order;
+#[cfg(target_os = "linux")]
+mod directory_usage;
 #[cfg(target_os = "linux")]
 mod index_walk;
 mod local;
@@ -23,10 +26,13 @@ mod move_file;
 #[cfg(target_os = "linux")]
 mod move_intent;
 mod name_find;
+mod native_display;
 #[cfg(target_os = "linux")]
 mod preview;
 #[cfg(target_os = "linux")]
 mod rename;
+#[cfg(target_os = "linux")]
+mod rename_batch;
 mod scan_worker;
 #[cfg(target_os = "linux")]
 mod session_state_file;
@@ -34,6 +40,8 @@ mod session_state_file;
 mod terminal_handoff;
 #[cfg(target_os = "linux")]
 mod trash_info;
+#[cfg(target_os = "linux")]
+mod trash_location;
 #[cfg(target_os = "linux")]
 mod trash_snapshot;
 #[cfg(target_os = "linux")]
@@ -55,8 +63,8 @@ pub use content_verify::{
 };
 #[cfg(target_os = "linux")]
 pub use copy::{
-    CopyDestination, CopyError, CopyEvidence, CopyReceipt, CopySiblingReceipt, CopySource,
-    TrackedCopyError, TrackedCopyReceipt,
+    CopyDestination, CopyError, CopyEvidence, CopyProgress, CopyReceipt, CopySiblingReceipt,
+    CopySource, TrackedCopyError, TrackedCopyReceipt,
 };
 #[cfg(target_os = "linux")]
 pub use copy_batch::{COPY_BATCH_LIMIT, CopyBatchInputError, CopyBatchItem};
@@ -74,22 +82,29 @@ pub use copy_journal_storage::{
     prepare_managed_copy_journal, read_copy_journal, retire_managed_copy_journal,
     select_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
+pub use directory_order::DirectoryOrder;
+#[cfg(target_os = "linux")]
+pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
 #[cfg(target_os = "linux")]
 pub use index_walk::{
-    IndexEntry, WalkOptions, WalkSummary, check_index_root, validate_indexed_regular,
-    visit_index_children, visit_local_index, visit_watched_local_index,
+    IndexEntry, WalkOptions, WalkSummary, check_index_root, validate_indexed_entry,
+    validate_indexed_regular, visit_index_children, visit_local_index, visit_watched_local_index,
 };
-#[cfg(target_os = "linux")]
-pub use local::IndexedLocation;
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
-pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome};
+pub use local::{IndexedLocation, ListedDirectory, ObservedDirectory, ObservedListedDirectory};
+#[cfg(target_os = "linux")]
+pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome, PinnedDocument};
 #[cfg(target_os = "linux")]
 pub use move_file::{
     FolderMoveError, FolderMoveOutcome, FolderMoveSource, MoveAcrossError, MoveAcrossOutcome,
-    RegularMoveError, RegularMoveOutcome, RegularMoveSource, move_folder_across_mounts_no_replace,
-    move_folder_no_replace, move_regular_across_mounts_no_replace, move_regular_no_replace,
-    move_symlink_across_mounts_no_replace, move_symlink_no_replace,
+    MoveAcrossReceipt, MoveSourceLocation, RegularMoveError, RegularMoveOutcome, RegularMoveSource,
+    move_folder_across_mounts_no_replace, move_folder_across_mounts_no_replace_with_progress,
+    move_folder_across_mounts_no_replace_with_receipt, move_folder_no_replace,
+    move_regular_across_mounts_no_replace, move_regular_across_mounts_no_replace_with_progress,
+    move_regular_across_mounts_no_replace_with_receipt, move_regular_no_replace,
+    move_symlink_across_mounts_no_replace, move_symlink_across_mounts_no_replace_with_progress,
+    move_symlink_across_mounts_no_replace_with_receipt, move_symlink_no_replace,
 };
 #[cfg(target_os = "linux")]
 pub use move_intent::{
@@ -97,6 +112,7 @@ pub use move_intent::{
     prepare_move_intent, read_move_intent, review_move_intent_contents,
 };
 pub use name_find::NameQuery;
+pub use native_display::{display_contains, display_native_name, fold_display_query};
 #[cfg(target_os = "linux")]
 pub use preview::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewDecodeTimings, PreviewError, PreviewFormat,
@@ -106,28 +122,42 @@ pub use preview::{
 #[cfg(target_os = "linux")]
 pub use rename::{RenameError, RenameReceipt};
 #[cfg(target_os = "linux")]
+pub use rename_batch::{
+    RenameBatchEntry, RenameBatchInputError, RenameBatchItem, RenameBatchNumbering,
+    RenameBatchPlan, RenameBatchPreview, RenameBatchRecordedItem, RenameBatchRule,
+    RenameBatchSource, plan_rename_batch,
+};
+#[cfg(target_os = "linux")]
 pub use scan_worker::WatchNotice;
-pub use scan_worker::{ScanId, ScanPreview, ScanReply, ScanWorker};
+pub use scan_worker::{ScanCommit, ScanId, ScanPreview, ScanReply, ScanWorker};
 #[cfg(target_os = "linux")]
 pub use session_state_file::{
-    FILES_TAB_STATE_CAP, open_files_state_root, read_files_tab_state, write_files_tab_state,
+    FILES_TAB_STATE_CAP, FilesViewPreferencePatch, FilesViewPreferences, open_files_state_root,
+    read_files_tab_state, read_files_view_preferences, update_files_view_preferences,
+    write_files_tab_state,
 };
 #[cfg(target_os = "linux")]
 pub use terminal_handoff::{TerminalChildSetup, TerminalHandoff, TerminalLocator};
 #[cfg(target_os = "linux")]
-pub use trash_info::{HomeTrashInfo, TRASH_INFO_LIMIT, parse_home_trash_info};
+pub use trash_info::{HomeTrashInfo, TRASH_INFO_LIMIT, parse_home_trash_info, parse_trash_info};
+#[cfg(target_os = "linux")]
+pub use trash_location::TrashLocation;
 #[cfg(target_os = "linux")]
 pub use trash_snapshot::{
     HOME_TRASH_INSPECT_LIMIT, HomeTrashCursor, HomeTrashEntry, HomeTrashSnapshot, RecoverCopyError,
-    list_home_trash, recover_home_trash_copy,
+    list_home_trash, list_trash_at, recover_home_trash_copy, recover_trash_copy_at,
 };
 #[cfg(target_os = "linux")]
 pub use trash_write::{
     HomeTrashRestoreOutcome, HomeTrashRestorePlan, HomeTrashWriteError, HomeTrashWriteOutcome,
-    trash_item_at_home, trash_regular_at_home,
+    TrashRestoredItem, TrashUndoReceipt, trash_item_at, trash_item_at_home,
+    trash_item_at_with_undo, trash_regular_at_home,
 };
 #[cfg(target_os = "linux")]
-pub use tree_copy::{TreeCopyError, TreeCopyReceipt, copy_tree_no_replace};
+pub use tree_copy::{
+    TreeCopyError, TreeCopyReceipt, copy_tree_keep_both_with_progress, copy_tree_no_replace,
+    copy_tree_no_replace_with_progress,
+};
 #[cfg(target_os = "linux")]
 pub use tree_copy_plan::{
     TreeCopyEntry, TreeCopyPlan, TreeCopyPlanError, TreeCopyTargetError, check_tree_copy_target,
@@ -269,5 +299,16 @@ pub trait FileProvider: Send + Sync {
         cancellation: &Cancellation,
     ) -> Result<DirectorySnapshot, ListError> {
         self.list(location, options, cancellation)
+    }
+
+    /// Enumerate a complete watched snapshot for a consumer that will apply its
+    /// own order. Providers may skip their usual name sort on this path.
+    fn list_unordered_with_watch(
+        &self,
+        location: &Location,
+        options: ListOptions,
+        cancellation: &Cancellation,
+    ) -> Result<DirectorySnapshot, ListError> {
+        self.list_with_watch(location, options, cancellation)
     }
 }

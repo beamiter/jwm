@@ -1,5 +1,5 @@
-//! Private, bounded atomic storage for an explicit Files tab snapshot.
-use crate::DirectoryHandle;
+//! Private, bounded atomic storage for Files tabs and presentation preferences.
+use crate::{DirectoryHandle, DirectoryOrder};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, FileType, Mode, OFlags},
@@ -16,8 +16,41 @@ use std::{
 
 const DIRECTORY: &str = "jwm-files";
 const RECORD: &str = "tabs-v1";
-pub const FILES_TAB_STATE_CAP: usize = 8 + 2 + 16 * (2 + 4096);
+const VIEW_RECORD: &str = "view-preferences-v1";
+pub const FILES_TAB_STATE_CAP: usize = 8 + 3 + 16 * (2 + 4096);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilesViewPreferences {
+    pub icons: bool,
+    pub details: bool,
+    pub order: DirectoryOrder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilesViewPreferencePatch {
+    pub icons: Option<bool>,
+    pub details: Option<bool>,
+    pub order: Option<DirectoryOrder>,
+}
+
+impl FilesViewPreferencePatch {
+    pub fn apply(self, base: FilesViewPreferences) -> FilesViewPreferences {
+        FilesViewPreferences {
+            icons: self.icons.unwrap_or(base.icons),
+            details: self.details.unwrap_or(base.details),
+            order: self.order.unwrap_or(base.order),
+        }
+    }
+
+    pub fn merge(self, newer: Self) -> Self {
+        Self {
+            icons: newer.icons.or(self.icons),
+            details: newer.details.or(self.details),
+            order: newer.order.or(self.order),
+        }
+    }
+}
 
 fn unsafe_state() -> io::Error {
     io::Error::new(
@@ -88,11 +121,15 @@ fn open_private(base: &DirectoryHandle, ensure: bool) -> io::Result<OwnedFd> {
 }
 
 fn validate_record(dir: &OwnedFd) -> io::Result<OwnedFd> {
+    validate_named_record(dir, RECORD)
+}
+
+fn validate_named_record(dir: &OwnedFd, record: &str) -> io::Result<OwnedFd> {
     // O_PATH establishes type before any data open. It cannot block on a FIFO
     // and doesn't run a device open hook. NOFOLLOW pins, but rejects, a link.
     let pinned = fs::openat(
         dir,
-        RECORD,
+        record,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
@@ -110,10 +147,13 @@ fn validate_record(dir: &OwnedFd) -> io::Result<OwnedFd> {
 /// Read from the app-owned namespace under an already pinned XDG state root.
 /// This never creates state. Call on a worker and decode the framed record.
 pub fn read_files_tab_state(base: &DirectoryHandle) -> io::Result<Vec<u8>> {
-    use rustix::fd::AsRawFd;
-
     let dir = open_private(base, false)?;
-    let pinned = validate_record(&dir)?;
+    read_record(&dir, RECORD, FILES_TAB_STATE_CAP)
+}
+
+fn read_record(dir: &OwnedFd, record: &str, cap: usize) -> io::Result<Vec<u8>> {
+    use rustix::fd::AsRawFd;
+    let pinned = validate_named_record(dir, record)?;
     let read = fs::open(
         format!("/proc/self/fd/{}", pinned.as_raw_fd()),
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -121,15 +161,93 @@ pub fn read_files_tab_state(base: &DirectoryHandle) -> io::Result<Vec<u8>> {
     )?;
     let mut bytes = Vec::new();
     File::from(read)
-        .take(FILES_TAB_STATE_CAP as u64 + 1)
+        .take(cap as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > FILES_TAB_STATE_CAP {
+    if bytes.len() > cap {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "Files session state is too large",
+            "Files state record is too large",
         ));
     }
     Ok(bytes)
+}
+
+const VIEW_MAGIC: &[u8; 8] = b"JWMVIEW1";
+const VIEW_CAP: usize = 11;
+
+fn decode_view(bytes: &[u8]) -> io::Result<FilesViewPreferences> {
+    if bytes.len() != VIEW_CAP || &bytes[..8] != VIEW_MAGIC || bytes[8] > 1 || bytes[9] > 1 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid Files view preferences",
+        ));
+    }
+    let order = match bytes[10] {
+        0 => DirectoryOrder::NameAscending,
+        1 => DirectoryOrder::NameDescending,
+        2 => DirectoryOrder::SizeAscending,
+        3 => DirectoryOrder::SizeDescending,
+        4 => DirectoryOrder::ModifiedAscending,
+        5 => DirectoryOrder::ModifiedDescending,
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Invalid Files view order",
+            ));
+        }
+    };
+    Ok(FilesViewPreferences {
+        icons: bytes[8] == 1,
+        details: bytes[9] == 1,
+        order,
+    })
+}
+
+fn encode_view(value: FilesViewPreferences) -> [u8; VIEW_CAP] {
+    let mut bytes = [0; VIEW_CAP];
+    bytes[..8].copy_from_slice(VIEW_MAGIC);
+    bytes[8] = u8::from(value.icons);
+    bytes[9] = u8::from(value.details);
+    bytes[10] = match value.order {
+        DirectoryOrder::NameAscending => 0,
+        DirectoryOrder::NameDescending => 1,
+        DirectoryOrder::SizeAscending => 2,
+        DirectoryOrder::SizeDescending => 3,
+        DirectoryOrder::ModifiedAscending => 4,
+        DirectoryOrder::ModifiedDescending => 5,
+    };
+    bytes
+}
+
+/// Read a private typed view record without creating state. Missing records
+/// return NotFound; malformed owned records return InvalidData.
+pub fn read_files_view_preferences(base: &DirectoryHandle) -> io::Result<FilesViewPreferences> {
+    let dir = open_private(base, false)?;
+    decode_view(&read_record(&dir, VIEW_RECORD, VIEW_CAP)?)
+}
+
+/// Merge only explicitly changed fields under a cross-process directory lock.
+/// A malformed but safely owned record may be replaced by this explicit save.
+/// Call on a worker: acquiring the advisory lock can block behind another save.
+pub fn update_files_view_preferences(
+    base: &DirectoryHandle,
+    patch: FilesViewPreferencePatch,
+) -> io::Result<FilesViewPreferences> {
+    let dir = open_private(base, true)?;
+    // Every operation opens a fresh description of the pinned private directory.
+    // Locking that directory avoids a replaceable lock-file identity entirely.
+    fs::flock(&dir, fs::FlockOperation::LockExclusive)?;
+    let existing =
+        match read_record(&dir, VIEW_RECORD, VIEW_CAP).and_then(|bytes| decode_view(&bytes)) {
+            Ok(value) => value,
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                FilesViewPreferences::default()
+            }
+            Err(error) => return Err(error),
+        };
+    let updated = patch.apply(existing);
+    write_record(&dir, VIEW_RECORD, &encode_view(updated))?;
+    Ok(updated)
 }
 
 struct TempFile<'a> {
@@ -161,6 +279,10 @@ pub fn write_files_tab_state(base: &DirectoryHandle, bytes: &[u8]) -> io::Result
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    write_record(&dir, RECORD, bytes)
+}
+
+fn write_record(dir: &OwnedFd, record: &str, bytes: &[u8]) -> io::Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -171,13 +293,13 @@ pub fn write_files_tab_state(base: &DirectoryHandle, bytes: &[u8]) -> io::Result
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let fd = fs::openat(
-        &dir,
+        dir,
         name.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?;
     let mut guard = TempFile {
-        dir: &dir,
+        dir,
         name,
         published: false,
     };
@@ -185,9 +307,9 @@ pub fn write_files_tab_state(base: &DirectoryHandle, bytes: &[u8]) -> io::Result
     fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::renameat(&dir, guard.name.as_str(), &dir, RECORD)?;
+    fs::renameat(dir, guard.name.as_str(), dir, record)?;
     guard.published = true;
-    fs::fsync(&dir)?;
+    fs::fsync(dir)?;
     Ok(())
 }
 
@@ -224,6 +346,171 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn view_preferences_roundtrip_patch_merge_and_tabs_are_independent() {
+        let root = Fixture::new();
+        let base = root.base();
+        assert_eq!(
+            read_files_view_preferences(&base).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!root.0.join(DIRECTORY).exists());
+        write_files_tab_state(&base, b"exact tab record").unwrap();
+        let first = FilesViewPreferencePatch {
+            icons: Some(true),
+            order: Some(DirectoryOrder::SizeDescending),
+            ..Default::default()
+        };
+        let newer = FilesViewPreferencePatch {
+            icons: Some(false),
+            details: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            first.merge(newer).apply(FilesViewPreferences::default()),
+            FilesViewPreferences {
+                icons: false,
+                details: true,
+                order: DirectoryOrder::SizeDescending
+            }
+        );
+        update_files_view_preferences(&base, first).unwrap();
+        let updated = update_files_view_preferences(&base, newer).unwrap();
+        assert_eq!(
+            updated,
+            first.merge(newer).apply(FilesViewPreferences::default())
+        );
+        assert_eq!(read_files_view_preferences(&base).unwrap(), updated);
+        assert_eq!(read_files_tab_state(&base).unwrap(), b"exact tab record");
+        for order in [
+            DirectoryOrder::NameAscending,
+            DirectoryOrder::NameDescending,
+            DirectoryOrder::SizeAscending,
+            DirectoryOrder::SizeDescending,
+            DirectoryOrder::ModifiedAscending,
+            DirectoryOrder::ModifiedDescending,
+        ] {
+            let value = FilesViewPreferences {
+                icons: true,
+                details: false,
+                order,
+            };
+            assert_eq!(decode_view(&encode_view(value)).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn view_preferences_only_repair_owned_malformed_records() {
+        let root = Fixture::new();
+        let base = root.base();
+        update_files_view_preferences(&base, FilesViewPreferencePatch::default()).unwrap();
+        let record = root.0.join(DIRECTORY).join(VIEW_RECORD);
+        for bytes in [
+            b"broken".as_slice(),
+            &[0; VIEW_CAP + 1],
+            b"JWMVIEW1\x02\x00\x00",
+            b"JWMVIEW1\x00\x00\xff",
+        ] {
+            std::fs::write(&record, bytes).unwrap();
+            assert_eq!(
+                read_files_view_preferences(&base).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            let updated = update_files_view_preferences(
+                &base,
+                FilesViewPreferencePatch {
+                    details: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                updated,
+                FilesViewPreferences {
+                    details: true,
+                    ..Default::default()
+                }
+            );
+        }
+        let before = std::fs::read(&record).unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            update_files_view_preferences(&base, FilesViewPreferencePatch::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let foreign = root.0.join("foreign");
+        std::fs::hard_link(&record, &foreign).unwrap();
+        assert_eq!(
+            update_files_view_preferences(&base, FilesViewPreferencePatch::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        std::fs::remove_file(&record).unwrap();
+        symlink(&foreign, &record).unwrap();
+        assert_eq!(
+            update_files_view_preferences(&base, FilesViewPreferencePatch::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&foreign).unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_view_patches_merge_with_separately_opened_descriptors() {
+        use std::sync::{Arc, Barrier};
+        let root = Fixture::new();
+        for _ in 0..12 {
+            update_files_view_preferences(
+                &root.base(),
+                FilesViewPreferencePatch {
+                    icons: Some(false),
+                    details: Some(false),
+                    order: Some(DirectoryOrder::NameAscending),
+                },
+            )
+            .unwrap();
+            let barrier = Arc::new(Barrier::new(3));
+            let threads: Vec<_> = [
+                FilesViewPreferencePatch {
+                    icons: Some(true),
+                    ..Default::default()
+                },
+                FilesViewPreferencePatch {
+                    order: Some(DirectoryOrder::ModifiedDescending),
+                    ..Default::default()
+                },
+            ]
+            .into_iter()
+            .map(|patch| {
+                let (barrier, path) = (barrier.clone(), root.0.clone());
+                std::thread::spawn(move || {
+                    let base = DirectoryHandle::open_without_symlinks(&path).unwrap();
+                    barrier.wait();
+                    update_files_view_preferences(&base, patch).unwrap();
+                })
+            })
+            .collect();
+            barrier.wait();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(
+                read_files_view_preferences(&root.base()).unwrap(),
+                FilesViewPreferences {
+                    icons: true,
+                    details: false,
+                    order: DirectoryOrder::ModifiedDescending
+                }
+            );
         }
     }
 

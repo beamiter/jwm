@@ -200,6 +200,10 @@ pub(super) struct StagedLink<'a> {
 }
 
 impl<'a> StagedLink<'a> {
+    pub(super) fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
     pub(super) fn create(
         parent: &'a DirectoryHandle,
         target: &std::ffi::CStr,

@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 5822bad46767bc3f02b15088b016f9bda5133ab4
+          ref: 51ecd0129bc0e0884a87eeed26e3b1dea3342889
       - name: Install compiler and private X11 dependencies
         timeout-minutes: 10
         run: |

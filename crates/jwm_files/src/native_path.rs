@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) const BUS_URI_LIMIT: usize = 4096;
 // The address field also accepts the escaped form of a full native path.
-const ADDRESS_URI_LIMIT: usize = 16 * 1024;
+pub(super) const ADDRESS_URI_LIMIT: usize = 16 * 1024;
 
 pub(super) fn local_file_uri(value: &str, limit: usize) -> Result<PathBuf, &'static str> {
     let native_form = value.starts_with("file://") && !value.contains(['?', '#', '\0']);

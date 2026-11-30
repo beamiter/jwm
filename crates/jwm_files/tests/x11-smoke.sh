@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ ${JWM_FILE_X11_SMOKE_PRIVATE_BUS:-} != 1 ]]; then
+  exec dbus-run-session -- env JWM_FILE_X11_SMOKE_PRIVATE_BUS=1 bash "$0" "$@"
+fi
+
 binary=$1
 root=$(mktemp -d)
 child=
 desktop_child=
-session_child=
 cleanup() {
   if [[ -n "$desktop_child" && $(readlink "/proc/$desktop_child/exe" || true) == "$binary" ]]; then
     kill "$desktop_child" 2>/dev/null || true
-  fi
-  if [[ -n "$session_child" ]]; then
-    kill "$session_child" 2>/dev/null || true
-    wait "$session_child" 2>/dev/null || true
   fi
   if [[ -n "$child" ]]; then
     kill "$child" 2>/dev/null || true
@@ -464,6 +463,21 @@ printf 'GTK4 X11 tabs: Ctrl+Shift+T restored the exact closed tab and its forwar
 
 # Explicit session state is private, and a new Files process never consumes
 # it unless the user asks. Keep the X server and fixture paths disposable.
+dbus-run-session -- bash -s -- "$binary" "$root" <<'SESSION_BUS'
+set -euo pipefail
+binary=$1
+root=$2
+session_child=
+cleanup() {
+  if [[ -n "$session_child" ]]; then
+    kill "$session_child" 2>/dev/null || true
+    wait "$session_child" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+title_id() {
+  timeout 15s xdotool search --sync --onlyvisible --name "$1" | sed -n '1p'
+}
 session_raw="$root/"$'session-raw-%20-\x80'
 session_lookalike="$root/"$'session-raw-%20-\xef\xbf\xbd'
 session_record="$XDG_STATE_HOME/jwm-files/tabs-v1"
@@ -505,7 +519,10 @@ GDK_BACKEND=x11 GSK_RENDERER=cairo "$binary" "$root/session-launch" &
 session_child=$!
 fresh_session_window=$(title_id '^JWM Files · .*/session-launch$')
 [[ $(xdotool getwindowpid "$fresh_session_window") == "$session_child" ]]
-! xdotool search --onlyvisible --name '^JWM Files · .*/session-raw-%20-.*$'
+if xdotool search --onlyvisible --name '^JWM Files · .*/session-raw-%20-.*$'; then
+  echo 'a fresh launch unexpectedly restored saved tabs' >&2
+  exit 1
+fi
 [[ $(sha256sum "$session_record") == "$old_state" ]]
 xdotool windowfocus --sync "$fresh_session_window"
 xdotool key --clearmodifiers ctrl+alt+r
@@ -528,6 +545,7 @@ kill "$session_child"
 wait "$session_child" 2>/dev/null || true
 session_child=
 printf 'GTK4 X11 session: explicit restore reopened ordered tabs and exact native bytes after restart\n'
+SESSION_BUS
 
 # Launch through the shipped desktop entry in a disposable XDG profile.
 desktop_entry="$(dirname "$0")/../data/org.jwm.Files.desktop"
@@ -542,7 +560,7 @@ PATH="$(dirname "$binary"):$PATH" GDK_BACKEND=x11 GSK_RENDERER=cairo \
 desktop_window=$(title_id '^JWM Files · .*/desktop fixture % 你好$')
 [[ -n "$desktop_window" && "$desktop_window" != "$window" ]]
 desktop_child=$(xdotool getwindowpid "$desktop_window")
-[[ "$desktop_child" =~ ^[0-9]+$ && $(readlink "/proc/$desktop_child/exe") == "$binary" ]]
+[[ "$desktop_child" == "$child" && $(readlink "/proc/$desktop_child/exe") == "$binary" ]]
 [[ $(xdotool getwindowname "$desktop_window") == "JWM Files · $desktop_folder" ]]
 [[ "$before_mime" == "$(sha256sum "$XDG_CONFIG_HOME/mimeapps.list")" ]]
 [[ "$before_default" == "$(gio mime inode/directory | sed -n '1p')" ]]
@@ -552,7 +570,7 @@ if command -v update-desktop-database >/dev/null; then
   update-desktop-database "$XDG_DATA_HOME/applications"
 fi
 [[ "$before_default" == "$(gio mime inode/directory | sed -n '1p')" ]]
-printf 'GTK4 X11 launcher: shipped desktop entry opened the exact local folder without changing defaults\n'
+printf 'GTK4 X11 launcher: shipped desktop entry opened the exact local folder in the existing Files process\n'
 
 # Opt-in service runs only in an isolated session bus, never an existing desktop bus.
 GDK_BACKEND=x11 GSK_RENDERER=cairo timeout 35s dbus-run-session -- bash -s -- "$binary" "$root" <<'BUS'
@@ -678,7 +696,16 @@ mkdir -m700 "$root/dnd"
 
 # Exercise the shipped opt-in helper, real GIO dispatch and rollback in a
 # disposable XDG profile.
-(
+default_helper="$(dirname "$0")/../scripts/jwm-files-default"
+dbus-run-session -- bash -s -- "$binary" "$root" "$desktop_entry" "$default_helper" <<'DEFAULT_BUS'
+  set -euo pipefail
+  binary=$1
+  root=$2
+  desktop_entry=$3
+  default_helper=$4
+  title_id() {
+    timeout 15s xdotool search --sync --onlyvisible --name "$1" | sed -n '1p'
+  }
   trial="$root/folder-default-pilot"
   trial_child=
   trap 'if [[ -n "$trial_child" && $(readlink "/proc/$trial_child/exe" || true) == "$binary" ]]; then kill "$trial_child" 2>/dev/null || true; fi' EXIT
@@ -687,7 +714,8 @@ mkdir -m700 "$root/dnd"
   export XDG_DATA_HOME="$trial/data" XDG_DATA_DIRS="$trial/system-data"
   export XDG_CACHE_HOME="$trial/cache" XDG_STATE_HOME="$trial/state"
   export XDG_CURRENT_DESKTOP=JWM GIO_USE_VFS=local GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
-  export PATH="$(dirname "$binary"):$PATH"
+  PATH="$(dirname "$binary"):$PATH"
+  export PATH
   apps="$XDG_DATA_HOME/applications"
   target="$trial/- supplied folder % 资料 #"
   mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CONFIG_DIRS" "$apps" "$XDG_DATA_DIRS" \
@@ -713,7 +741,6 @@ DESKTOP
   inherited="$XDG_CONFIG_DIRS/mimeapps.list"
   generic="$XDG_CONFIG_HOME/mimeapps.list"
   override="$XDG_CONFIG_HOME/jwm-mimeapps.list"
-  default_helper="$(dirname "$0")/../scripts/jwm-files-default"
   printf '%s\n' '[Default Applications]' 'inode/directory=org.jwm.TestPreviousFolder.desktop;' > "$inherited"
   printf '%s\n' '# unchanged user preference' '[Default Applications]' 'text/plain=org.jwm.TestPreviousFolder.desktop;' > "$generic"
   old_bytes=$(sha256sum "$inherited" "$generic")
@@ -757,4 +784,4 @@ DESKTOP
   [[ ! -e "$override" ]]
   [[ $(gio mime text/plain | sed -n '1p') == *org.jwm.TestPreviousFolder.desktop ]]
   echo 'GTK4 X11 folder default pilot: rollback dispatched to the previous handler and preserved unrelated preferences'
-)
+DEFAULT_BUS

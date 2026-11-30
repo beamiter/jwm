@@ -4,7 +4,9 @@ mod cache;
 
 use futures_channel::oneshot;
 use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary};
-use jwm_file_index::{IndexError, IndexScope, IndexedItem, SearchCursor, SearchOrder, SearchPage};
+use jwm_file_index::{
+    IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
+};
 use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
@@ -29,6 +31,7 @@ enum Request {
         literal: String,
         after: Option<SearchCursor>,
         order: SearchOrder,
+        kind: SearchKind,
         cancel: Cancellation,
         reply: oneshot::Sender<SearchReply>,
     },
@@ -55,18 +58,19 @@ struct Published {
 struct Service {
     root: PathBuf,
     identity: FileIdentity,
+    show_hidden: bool,
     requests: SyncSender<Request>,
     published: Arc<Mutex<Published>>,
 }
 
-// Keep just the most recently attached root for fast reopen. Other roots
-// live only while a surface owns them. Idle connections and watches expire.
+// Retain both hidden-name modes for the most recently attached exact root.
+// Other roots live while a surface owns them. Idle services still expire.
 struct Services {
-    recent: Option<Arc<Service>>,
+    recent: Vec<Arc<Service>>,
     live: Vec<Weak<Service>>,
 }
 static SERVICES: Mutex<Services> = Mutex::new(Services {
-    recent: None,
+    recent: Vec::new(),
     live: Vec::new(),
 });
 const MAX_ACTIVE_ROOTS: usize = 4;
@@ -90,17 +94,40 @@ impl IndexWorker {
         selected_root: PathBuf,
         expected_identity: FileIdentity,
     ) -> io::Result<(Self, Ready)> {
+        Self::start_with_hidden(selected_root, expected_identity, false)
+    }
+
+    /// Attach only to an index with the same explicit hidden-name scope.
+    pub(crate) fn start_with_hidden(
+        selected_root: PathBuf,
+        expected_identity: FileIdentity,
+        show_hidden: bool,
+    ) -> io::Result<(Self, Ready)> {
         let mut services = SERVICES.lock().unwrap_or_else(|poison| poison.into_inner());
+        services.recent.retain(|service| {
+            service.root == selected_root && service.identity == expected_identity
+        });
+        services.live.retain(|service| service.strong_count() > 0);
         let existing = services
             .live
             .iter()
             .filter_map(Weak::upgrade)
-            .find(|service| service.root == selected_root && service.identity == expected_identity);
+            .find(|service| {
+                service.root == selected_root
+                    && service.identity == expected_identity
+                    && service.show_hidden == show_hidden
+            });
         let service = match existing {
             Some(service) => service,
             None => {
-                services.recent.take();
-                services.live.retain(|service| service.strong_count() > 0);
+                if services.live.len() >= MAX_ACTIVE_ROOTS {
+                    // Cached-only modes yield their slot to an active user
+                    // request when other windows already occupy the budget.
+                    services
+                        .recent
+                        .retain(|service| Arc::strong_count(service) > 1);
+                    services.live.retain(|service| service.strong_count() > 0);
+                }
                 if services.live.len() >= MAX_ACTIVE_ROOTS {
                     return Err(io::Error::other("too many active search roots"));
                 }
@@ -109,6 +136,7 @@ impl IndexWorker {
                 let service = Arc::new(Service {
                     root: selected_root.clone(),
                     identity: expected_identity,
+                    show_hidden,
                     requests: send,
                     published: published.clone(),
                 });
@@ -116,13 +144,23 @@ impl IndexWorker {
                 thread::Builder::new()
                     .name("jwm-file-index".to_owned())
                     .spawn(move || {
-                        serve(selected_root, expected_identity, requests, token, published);
+                        serve(
+                            selected_root,
+                            expected_identity,
+                            show_hidden,
+                            requests,
+                            token,
+                            published,
+                        );
                     })?;
                 services.live.push(Arc::downgrade(&service));
                 service
             }
         };
-        services.recent = Some(service.clone());
+        services
+            .recent
+            .retain(|recent| !Arc::ptr_eq(recent, &service));
+        services.recent.push(service.clone());
         drop(services);
         let worker = Self {
             service,
@@ -178,11 +216,22 @@ impl IndexWorker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn query(
         &self,
         literal: String,
         after: Option<SearchCursor>,
         order: SearchOrder,
+    ) -> Result<oneshot::Receiver<SearchReply>, Busy> {
+        self.query_filtered(literal, after, order, SearchKind::Any)
+    }
+
+    pub(crate) fn query_filtered(
+        &self,
+        literal: String,
+        after: Option<SearchCursor>,
+        order: SearchOrder,
+        kind: SearchKind,
     ) -> Result<oneshot::Receiver<SearchReply>, Busy> {
         self.cancel_query();
         let cancel = Cancellation::default();
@@ -191,6 +240,7 @@ impl IndexWorker {
             literal,
             after,
             order,
+            kind,
             cancel: cancel.clone(),
             reply,
         })?;
@@ -234,6 +284,7 @@ impl Drop for IndexWorker {
 fn serve(
     root: PathBuf,
     identity: FileIdentity,
+    show_hidden: bool,
     requests: mpsc::Receiver<Request>,
     token: Weak<Service>,
     published: Arc<Mutex<Published>>,
@@ -252,11 +303,11 @@ fn serve(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut services = SERVICES.lock().unwrap_or_else(|poison| poison.into_inner());
-                if services.recent.as_ref().is_some_and(|hot| {
+                if let Some(position) = services.recent.iter().position(|hot| {
                     Weak::ptr_eq(&token, &Arc::downgrade(hot)) && Arc::strong_count(hot) == 1
                 }) {
                     if last_request.elapsed() >= IDLE {
-                        services.recent = None;
+                        services.recent.remove(position);
                         return;
                     }
                 } else {
@@ -271,7 +322,7 @@ fn serve(
         };
         last_request = Instant::now();
         if index.is_none() {
-            match cache::RootIndex::new(root.clone(), identity) {
+            match cache::RootIndex::new(root.clone(), identity, show_hidden) {
                 Ok(new) => index = Some(new),
                 Err(error) => {
                     match request {
@@ -304,10 +355,11 @@ fn serve(
                 literal,
                 after,
                 order,
+                kind,
                 cancel,
                 reply,
             } => {
-                let result = index.query(&literal, after.as_ref(), order, &cancel);
+                let result = index.query_filtered(&literal, after.as_ref(), order, kind, &cancel);
                 publish(index);
                 let _ = reply.send(result);
             }
@@ -332,6 +384,9 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    // These tests intentionally exercise the one-recent-root process cache.
+    static CACHE_TEST: Mutex<()> = Mutex::new(());
+
     struct Fixture(PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -352,6 +407,7 @@ mod tests {
 
     #[test]
     fn reuse_reconciles_dirty_parents_and_never_rebinds_a_displayed_result() {
+        let _cache = CACHE_TEST.lock().unwrap();
         let root = Fixture(std::env::temp_dir().join(format!(
                 "jwm-watched-search-{}-{}",
                 std::process::id(),
@@ -423,6 +479,165 @@ mod tests {
         // A manual rewalk invalidates earlier pages, even when contents match.
         receive(second.refresh(None).unwrap()).unwrap();
         assert_ne!(query(&second).scope, moved.scope);
+    }
+
+    #[test]
+    fn hidden_scope_services_are_separate_and_reconcile_their_own_names() {
+        let _cache = CACHE_TEST.lock().unwrap();
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "jwm-hidden-search-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        fs::create_dir(root.0.join(".vault")).unwrap();
+        fs::write(root.0.join(".vault/needle-secret"), b"hidden descendant").unwrap();
+        fs::write(root.0.join(".needle-root"), b"hidden root file").unwrap();
+        for index in 0..55 {
+            fs::write(root.0.join(format!("needle-{index:02}")), b"visible").unwrap();
+        }
+        let metadata = fs::metadata(&root.0).unwrap();
+        let identity = FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let query = |worker: &IndexWorker, literal: &str| {
+            receive(
+                worker
+                    .query(literal.into(), None, SearchOrder::Path)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let (plain, ready) = IndexWorker::start(root.0.clone(), identity).unwrap();
+        receive(ready).unwrap();
+        let cached_plain = query(&plain, "needle").scope;
+        drop(plain);
+        let (hidden, ready) =
+            IndexWorker::start_with_hidden(root.0.clone(), identity, true).unwrap();
+        receive(ready).unwrap();
+        let cached_hidden = query(&hidden, "needle").scope;
+        drop(hidden);
+        let (plain, ready) = IndexWorker::start(root.0.clone(), identity).unwrap();
+        receive(ready).unwrap();
+        assert_eq!(query(&plain, "needle").scope, cached_plain);
+        let (hidden, ready) =
+            IndexWorker::start_with_hidden(root.0.clone(), identity, true).unwrap();
+        receive(ready).unwrap();
+        assert_eq!(query(&hidden, "needle").scope, cached_hidden);
+        let folders = receive(
+            hidden
+                .query_filtered(
+                    "vault".into(),
+                    None,
+                    SearchOrder::Path,
+                    SearchKind::Directory,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(folders.scope, cached_hidden);
+        assert_eq!(folders.paths, [b".vault".to_vec()]);
+        assert_eq!(
+            receive(
+                hidden
+                    .reveal(folders.paths[0].clone(), folders.scope.unwrap())
+                    .unwrap()
+            )
+            .unwrap(),
+            folders.items.first().copied()
+        );
+        let files = receive(
+            hidden
+                .query_filtered("vault".into(), None, SearchOrder::Path, SearchKind::Regular)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(files.scope, cached_hidden);
+        assert!(files.paths.is_empty());
+        let (same_plain, ready) =
+            IndexWorker::start_with_hidden(root.0.clone(), identity, false).unwrap();
+        receive(ready).unwrap();
+        assert!(Arc::ptr_eq(&plain.service, &same_plain.service));
+        assert!(!Arc::ptr_eq(&plain.service, &hidden.service));
+        let visible = query(&plain, "needle");
+        let inclusive = query(&hidden, "needle");
+        assert_ne!(visible.scope, inclusive.scope);
+        assert_eq!(visible.paths.len(), 50);
+        assert!(visible.paths.iter().all(|path| !path.starts_with(b".")));
+        assert!(inclusive.paths.contains(&b".needle-root".to_vec()));
+        assert!(inclusive.paths.contains(&b".vault/needle-secret".to_vec()));
+        assert!(matches!(
+            receive(
+                plain
+                    .query("needle".into(), inclusive.next.clone(), SearchOrder::Path)
+                    .unwrap()
+            ),
+            Err(IndexError::StaleScope)
+        ));
+        assert!(matches!(
+            receive(
+                hidden
+                    .query("needle".into(), visible.next.clone(), SearchOrder::Path)
+                    .unwrap()
+            ),
+            Err(IndexError::StaleScope)
+        ));
+        assert_eq!(query(&same_plain, "needle").scope, visible.scope);
+
+        fs::write(root.0.join(".new-needle"), b"new hidden file").unwrap();
+        assert!(query(&plain, ".new-needle").paths.is_empty());
+        assert_eq!(
+            query(&hidden, ".new-needle").paths,
+            [b".new-needle".to_vec()]
+        );
+        fs::rename(root.0.join("needle-00"), root.0.join(".renamed-needle")).unwrap();
+        assert!(query(&plain, "renamed-needle").paths.is_empty());
+        assert_eq!(
+            query(&hidden, "renamed-needle").paths,
+            [b".renamed-needle".to_vec()]
+        );
+        receive(hidden.refresh(None).unwrap()).unwrap();
+        assert_eq!(
+            query(&hidden, "needle-secret").paths,
+            [b".vault/needle-secret".to_vec()]
+        );
+        let current_plain = query(&plain, "needle-secret");
+        assert!(current_plain.paths.is_empty());
+        assert!(
+            receive(
+                plain
+                    .reveal(
+                        b".vault/needle-secret".to_vec(),
+                        current_plain.scope.unwrap()
+                    )
+                    .unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let current_hidden = query(&hidden, "needle-secret");
+        assert!(
+            receive(
+                hidden
+                    .reveal(
+                        b".vault/needle-secret".to_vec(),
+                        current_hidden.scope.unwrap()
+                    )
+                    .unwrap()
+            )
+            .unwrap()
+            .is_some()
+        );
+        let scope_before_hidden_branch_change = query(&plain, "needle").scope;
+        fs::write(root.0.join(".vault/.new-needle-inside"), b"hidden child").unwrap();
+        assert_eq!(
+            query(&hidden, "new-needle-inside").paths,
+            [b".vault/.new-needle-inside".to_vec()]
+        );
+        assert_eq!(
+            query(&plain, "needle").scope,
+            scope_before_hidden_branch_change
+        );
     }
 
     #[test]

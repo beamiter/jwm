@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -71,20 +72,97 @@ def verify_installation(bundle, version, destination):
     return {"sha256": hashes, "elf": elf, "stable_paths": stable_paths}
 
 
+def verify_files_default(destination, stable_paths, work, run):
+    app_id = "org.jwm.Files.desktop"
+    previous = "org.jwm.ReleaseTestFolder.desktop"
+    files_paths = {
+        "usr/local/bin/jwm-files",
+        "usr/local/bin/jwm-files-default",
+        f"usr/local/share/applications/{app_id}",
+    }
+    installed = files_paths.intersection(stable_paths)
+    if not installed:
+        return {"status": "not packaged"}
+    assert installed == files_paths, f"incomplete Files payload: {files_paths - installed}"
+
+    prefix = destination / "usr/local"
+    profile = work / "files-default"
+    for name in ("config", "data/applications", "system-config", "system-data", "state", "cache", "runtime"):
+        (profile / name).mkdir(mode=0o700, parents=True)
+    system_mime = Path("/usr/share/mime")
+    if system_mime.is_dir():
+        (profile / "system-data/mime").symlink_to(system_mime, target_is_directory=True)
+    (profile / "data/applications" / previous).write_text(
+        "[Desktop Entry]\nType=Application\nName=Release test folder handler\n"
+        "Exec=/bin/true %f\nMimeType=inode/directory;\n",
+        encoding="utf-8",
+    )
+    generic = profile / "config/mimeapps.list"
+    generic_before = f"[Default Applications]\ninode/directory={previous};\n".encode()
+    generic.write_bytes(generic_before)
+    scope = profile / "config/jwm-mimeapps.list"
+    scope_before = b"# Before installation smoke\n\n" + generic_before
+    scope.write_bytes(scope_before)
+    scope.chmod(0o640)
+    env = {
+        "HOME": str(profile),
+        "PATH": os.pathsep.join((str(prefix / "bin"), os.defpath)),
+        "XDG_CONFIG_HOME": str(profile / "config"),
+        "XDG_CONFIG_DIRS": str(profile / "system-config"),
+        "XDG_DATA_HOME": str(profile / "data"),
+        "XDG_DATA_DIRS": os.pathsep.join((str(prefix / "share"), str(profile / "system-data"))),
+        "XDG_STATE_HOME": str(profile / "state"),
+        "XDG_CACHE_HOME": str(profile / "cache"),
+        "XDG_RUNTIME_DIR": str(profile / "runtime"),
+        "XDG_CURRENT_DESKTOP": "JWM",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={profile / 'no-session-bus'}",
+        "GIO_USE_VFS": "local",
+        "LC_ALL": "C.UTF-8",
+    }
+    helper = prefix / "bin/jwm-files-default"
+
+    def assert_default(expected, desktop="JWM"):
+        output = run("gio", "mime", "inode/directory", env={**env, "XDG_CURRENT_DESKTOP": desktop}, timeout=15)
+        assert output.partition("\n")[0].endswith(": " + expected), output
+
+    assert_default(previous)
+    enabled = json.loads(run(helper, "enable-jwm-session", "--json", env=env, timeout=15))
+    assert enabled.get("session_default") is True and enabled["effective_default"] == app_id, enabled
+    assert scope.read_bytes() == scope_before.replace(
+        f"inode/directory={previous};".encode(), f"inode/directory={app_id};{previous};".encode()
+    )
+    assert generic.read_bytes() == generic_before
+    assert not (profile / "data/dbus-1/services/org.freedesktop.FileManager1.service").exists()
+    assert_default(app_id)
+    assert_default(previous, desktop="GNOME")
+
+    disabled = json.loads(run(helper, "disable", "--json", env=env, timeout=15))
+    assert disabled["effective_default"] == previous, disabled
+    assert scope.read_bytes() == scope_before and scope.stat().st_mode & 0o777 == 0o640
+    assert generic.read_bytes() == generic_before
+    assert_default(previous)
+    print("PASS: staged Files launcher enabled and restored the JWM-only folder default", flush=True)
+    return {"status": "passed", "enabled": app_id, "restored": previous}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--require-files-default", action="store_true",
+                        help="require JWM Files in the newest archive")
+    parser.add_argument("--require-files-session", action="store_true",
+                        help="also start the newest archive in a private JWM X11 session")
     args = parser.parse_args()
     report = {"status": "running", "installations": [], "commands": []}
 
-    def run(*argv, cwd=None, timeout=None):
+    def run(*argv, cwd=None, env=None, timeout=None):
         print("+", *map(str, argv), flush=True)
         # File operations can wait on the host filesystem journal. Do not kill
         # an in-progress installer transaction merely because storage is slow;
         # runtime smoke commands below have their own bounded timeout.
         started = time.monotonic()
-        result = subprocess.run(list(map(str, argv)), cwd=cwd, text=True,
+        result = subprocess.run(list(map(str, argv)), cwd=cwd, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         report["commands"].append({"argv": list(map(str, argv)),
                                    "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -132,6 +210,16 @@ def main():
             assert "protocol 1" in run(destination / "usr/local/bin/jwm-shell", "--version", timeout=15)
             report["installations"].append({"archive": str(archive), "archive_sha256": digest(archive),
                                              "version": version, **verified})
+        # The newest archive is the release under test. Older inputs can be
+        # used as installation and rollback baselines without running their helpers.
+        latest = report["installations"][-1]
+        latest["files_default"] = verify_files_default(destination, latest["stable_paths"], work, run)
+        if (args.require_files_default or args.require_files_session) and latest["files_default"]["status"] != "passed":
+            raise RuntimeError("The newest archive must package JWM Files")
+        if args.require_files_session:
+            session_smoke = Path(__file__).resolve().with_name("test-files-jwm-session-x11.py")
+            run(sys.executable, session_smoke, "--prefix", destination / "usr/local")
+            latest["files_session"] = {"status": "passed", "backend": "x11rb"}
         if len(bundles) > 1:
             run("bash", bundles[-1][0] / "install-release.sh", "rollback", "--destdir", destination)
             report["rollback"] = {"version": bundles[-2][1],

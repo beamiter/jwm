@@ -1,4 +1,4 @@
-use crate::{DirectoryHandle, FileIdentity};
+use crate::{DirectoryHandle, FileIdentity, FileKind};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Mode, OFlags, RenameFlags},
@@ -38,15 +38,29 @@ impl std::error::Error for RenameError {
 
 /// An in-memory, same-directory rename result. Keep the original inode
 /// alive so its device/inode pair cannot be recycled while undo is offered.
+#[derive(Debug)]
 pub struct RenameReceipt {
     pin: OwnedFd,
     directory: FileIdentity,
     previous: OsString,
     current: OsString,
     file: FileIdentity,
+    kind: FileKind,
 }
 
 impl RenameReceipt {
+    pub fn previous_name(&self) -> &OsStr {
+        &self.previous
+    }
+
+    pub fn item_identity(&self) -> FileIdentity {
+        self.file
+    }
+
+    pub fn item_kind(&self) -> FileKind {
+        self.kind
+    }
+
     pub fn directory_identity(&self) -> FileIdentity {
         self.directory
     }
@@ -60,6 +74,18 @@ impl RenameReceipt {
         directory: &DirectoryHandle,
         displayed_path: &Path,
     ) -> Result<(), RenameError> {
+        self.undo_verified(directory, displayed_path).map(|_| ())
+    }
+
+    /// Reverse the rename and verify the original name still denotes the
+    /// pinned item afterward. False means the rename happened but its output
+    /// could not be verified, so callers must retire the receipt. An error
+    /// means this call did not perform the reverse rename.
+    pub fn undo_verified(
+        &self,
+        directory: &DirectoryHandle,
+        displayed_path: &Path,
+    ) -> Result<bool, RenameError> {
         if directory.identity() != self.directory {
             return Err(RenameError::ParentChanged);
         }
@@ -67,7 +93,17 @@ impl RenameReceipt {
         if stat.st_ino != self.file.inode || stat.st_dev != self.file.device {
             return Err(RenameError::SourceChanged);
         }
-        directory.rename_child_no_replace(displayed_path, &self.current, self.file, &self.previous)
+        directory.rename_child_no_replace(
+            displayed_path,
+            &self.current,
+            self.file,
+            &self.previous,
+        )?;
+        Ok(
+            fs::statat(&directory.fd, &self.previous, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                |stat| stat.st_ino == self.file.inode && stat.st_dev == self.file.device,
+            ),
+        )
     }
 }
 
@@ -102,17 +138,41 @@ impl DirectoryHandle {
             return Err(RenameError::SourceChanged);
         }
         self.rename_child_no_replace(displayed_path, old, expected, new)?;
+        Ok(self.completed_rename_receipt(old, expected, new, pin))
+    }
+
+    /// Reuse the caller's original O_PATH pin after a successful rename.
+    /// A missing or replaced output removes undo authority without changing
+    /// the successful mutation's outcome.
+    pub(crate) fn completed_rename_receipt(
+        &self,
+        old: &OsStr,
+        expected: FileIdentity,
+        new: &OsStr,
+        pin: OwnedFd,
+    ) -> Option<RenameReceipt> {
+        let pinned = fs::fstat(&pin).ok()?;
+        if pinned.st_ino != expected.inode || pinned.st_dev != expected.device {
+            return None;
+        }
+        let kind = match fs::FileType::from_raw_mode(pinned.st_mode) {
+            fs::FileType::RegularFile => FileKind::Regular,
+            fs::FileType::Directory => FileKind::Directory,
+            fs::FileType::Symlink => FileKind::Symlink,
+            _ => FileKind::Other,
+        };
         let unchanged = fs::statat(&self.fd, new, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|after| after.st_ino == expected.inode && after.st_dev == expected.device);
         // An unprovable receipt is not a rollback; the initial operation above
         // did succeed, so never report a rename failure simply for missing undo.
-        Ok(unchanged.then(|| RenameReceipt {
+        unchanged.then(|| RenameReceipt {
             pin,
             directory: self.identity(),
             previous: old.to_owned(),
             current: new.to_owned(),
             file: expected,
-        }))
+            kind,
+        })
     }
 
     /// Rename a selected child in place, with atomic no-replace on Linux.
@@ -144,5 +204,85 @@ impl DirectoryHandle {
         }
         fs::renameat_with(&self.fd, old, &self.fd, new, RenameFlags::NOREPLACE)
             .map_err(|error| RenameError::Io(error.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{
+        ffi::OsStringExt,
+        fs::{DirBuilderExt, MetadataExt, symlink},
+        net::UnixListener,
+    };
+
+    #[test]
+    fn receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds() {
+        let root = std::env::temp_dir().join(format!(
+            "jwm-rename-receipt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let directory = DirectoryHandle::open_without_symlinks(&root).unwrap();
+        for (index, kind) in [
+            FileKind::Regular,
+            FileKind::Directory,
+            FileKind::Symlink,
+            FileKind::Other,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bytes = format!("raw-{index}-").into_bytes();
+            bytes.push(0x80);
+            let old = OsString::from_vec(bytes);
+            let new = OsString::from(format!("renamed-{index}"));
+            let path = root.join(&old);
+            let _socket = match kind {
+                FileKind::Regular => {
+                    std::fs::write(&path, b"payload").unwrap();
+                    None
+                }
+                FileKind::Directory => {
+                    std::fs::create_dir(&path).unwrap();
+                    None
+                }
+                FileKind::Symlink => {
+                    symlink("missing", &path).unwrap();
+                    None
+                }
+                FileKind::Other => Some(UnixListener::bind(&path).unwrap()),
+            };
+            let before = std::fs::symlink_metadata(&path).unwrap();
+            let identity = FileIdentity {
+                device: before.dev(),
+                inode: before.ino(),
+            };
+            let receipt = directory
+                .rename_child_recorded(&root, &old, identity, &new)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.previous_name(), old);
+            assert_eq!(receipt.item_identity(), identity);
+            assert_eq!(receipt.item_kind(), kind);
+            assert!(receipt.undo_verified(&directory, &root).unwrap());
+            let restored = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(restored.ino(), identity.inode);
+            assert_eq!(restored.dev(), identity.device);
+        }
     }
 }
