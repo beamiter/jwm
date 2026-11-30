@@ -149,10 +149,10 @@ pub(super) fn find(query: Query, cancel: &Cancellation) -> Result<Matches, Strin
             Ok(kind) => kind,
             Err(_) => continue,
         };
-        if !kind.is_dir()
-            && !(kind.is_symlink()
-                && std::fs::metadata(entry.path()).is_ok_and(|info| info.is_dir()))
-        {
+        let is_directory = kind.is_dir()
+            || (kind.is_symlink()
+                && std::fs::metadata(entry.path()).is_ok_and(|info| info.is_dir()));
+        if !is_directory {
             continue;
         }
         check()?;
