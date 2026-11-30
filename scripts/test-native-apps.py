@@ -187,6 +187,57 @@ def main():
                 wait(lambda: notebook.poll() is not None, "Reopened notebook did not close")
                 print("Notebook autosave, independent notes and restart persistence: PASS", flush=True)
 
+                # Managed notes offer the same guarded recovery automatically
+                # after a debounce; no explicit Ctrl+S is sent in this case.
+                primary = next(path for path in notes_dir.glob("*.txt") if path.read_text() == "Second note")
+                existing = primary.with_name(f"{primary.stem} (恢复副本){primary.suffix}")
+                # Launch before putting any other note into the notebook: the
+                # notebook opens the newest available note by default.
+                notebook = launch("jwm-notes")
+                notes_window = window("Second note.*JWM 备忘录")
+                focus(notes_window)
+                outside = work / "notebook-replacement.tmp"
+                outside.write_bytes(b"Notebook changed externally")
+                outside.replace(primary)
+                existing.write_bytes(b"Reserved recovery stays unchanged")
+                prior_paths = set(notes_dir.iterdir())
+                initial_frame = screenshot(notes_window, timeout=2)
+                shade_at = (initial_frame.width - 16, 10)
+                normal_shade = initial_frame.getpixel(shade_at)
+
+                def conflict_overlay():
+                    color = screenshot(notes_window, timeout=2).getpixel(shade_at)
+                    # The dialog paints a 65% black overlay on this static
+                    # title-bar area, outside the centered modal itself.
+                    return sum(color) < sum(normal_shade) * .60
+
+                key("ctrl+End")
+                type_text(" draft")
+                wait(conflict_overlay, "Managed autosave did not show conflict overlay")
+                assert prior_paths == set(notes_dir.iterdir()), "Autosave created a copy before Keep Both"
+                assert primary.read_bytes() == b"Notebook changed externally"
+                key("Escape")
+                wait(lambda: not conflict_overlay(), "Cancel did not dismiss the managed conflict")
+                window("• Second note draft.*JWM 备忘录")
+                # A dismissed conflict must not reappear on later idle ticks.
+                time.sleep(1.)
+                assert not conflict_overlay()
+                assert prior_paths == set(notes_dir.iterdir()), "Cancel created a recovery copy"
+                assert primary.read_bytes() == b"Notebook changed externally"
+
+                type_text(" retained")
+                wait(conflict_overlay, "A new edit did not offer managed conflict recovery")
+                key("Tab", "Tab", "Tab", "Return")
+                recovered = primary.with_name(f"{primary.stem} (恢复副本 2){primary.suffix}")
+                wait(lambda: recovered.is_file() and recovered.read_bytes() == b"Second note draft retained",
+                     "Keep Both did not save the exact managed draft to a new recovery file")
+                assert primary.read_bytes() == b"Notebook changed externally"
+                assert existing.read_bytes() == b"Reserved recovery stays unchanged"
+                wait(lambda: not conflict_overlay(), "Managed recovery did not return to the editor")
+                key("ctrl+w")
+                wait(lambda: notebook.poll() is not None, "Recovered notebook did not close")
+                print("Managed autosave conflict, Cancel, and no-clobber Keep Both: PASS", flush=True)
+
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"
                 mixed.write_bytes(b"\xef\xbb\xbfa\r\nb\nc")

@@ -28,7 +28,7 @@ fn read_limited(reader: impl Read) -> Result<Vec<u8>, String> {
 
 // GIO's local etag can collide when two files have the same timestamp. Keep
 // inode/change metadata too, so atomic replacements are still detected.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp(u64, u64, u64, i64, i64, i64, i64);
 impl FileStamp {
     fn from(metadata: &std::fs::Metadata) -> Self {
@@ -57,11 +57,31 @@ pub(crate) enum SaveError {
 }
 
 impl SaveError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::Conflict => "文件已被其他程序修改，请另存为以保留当前内容。".into(),
             Self::Other(message) => message,
         }
+    }
+}
+
+/// Identity of the dirty buffer shown in a conflict prompt. Use the loaded
+/// stamp, not the changed on-disk stamp: recovery must still work after a
+/// second external edit without overwriting either version.
+pub(crate) struct ConflictTarget {
+    file: gio::File,
+    stamp: FileStamp,
+    revision: u64,
+}
+
+impl ConflictTarget {
+    pub(crate) fn matches(&self, notes: &Notes) -> bool {
+        notes.dirty
+            && notes.editor.revision == self.revision
+            && notes
+                .document
+                .as_ref()
+                .is_some_and(|document| document.file == self.file && document.stamp == self.stamp)
     }
 }
 
@@ -538,8 +558,8 @@ impl Notes {
     }
     /// Complete the write before acknowledging it, but rebuild the notebook
     /// results off the input loop. The existing worker cancels older scans.
-    pub fn autosave(&mut self) -> Result<(), String> {
-        if self.persist().map_err(SaveError::message)? && self.managed {
+    pub(crate) fn autosave(&mut self) -> Result<(), SaveError> {
+        if self.persist()? && self.managed {
             self.refresh_notebook();
         }
         Ok(())
@@ -565,6 +585,18 @@ impl Notes {
         }
         opened
     }
+    pub(crate) fn conflict_target(&self) -> Option<ConflictTarget> {
+        if !self.dirty {
+            return None;
+        }
+        let document = self.document.as_ref()?;
+        Some(ConflictTarget {
+            file: document.file.clone(),
+            stamp: document.stamp,
+            revision: self.editor.revision,
+        })
+    }
+
     pub(crate) fn keep_conflict_copy(
         &mut self,
         reserved: impl Fn(&Path) -> bool,

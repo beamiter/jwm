@@ -1,8 +1,6 @@
 //! A small semantic tree for Notes. Document values and destructive actions are
 //! intentionally not exposed by this adapter.
-use super::{
-    Action, App, CONFLICT_ACTIONS, CONFLICT_DESCRIPTION, CONFLICT_TITLE, Dialog, Document, Focus,
-};
+use super::{Action, App, CONFLICT_ACTIONS, CONFLICT_DESCRIPTION, CONFLICT_TITLE, Document, Focus};
 use accesskit::{Action as Request, ActionRequest, Node, NodeId, Role, Tree, TreeId, TreeUpdate};
 use std::{collections::HashMap, path::PathBuf};
 
@@ -53,8 +51,7 @@ impl Semantics {
         let mut children = Vec::new();
         let mut nodes = Vec::new();
         let mut focus = ROOT;
-        let conflict =
-            matches!(app.dialog, Some(Dialog::SaveConflict)).then_some(app.conflict_revision);
+        let conflict = app.conflict_is_current().then_some(app.conflict_revision);
         if self
             .conflict_controls
             .is_some_and(|(revision, _)| Some(revision) != conflict)
@@ -202,8 +199,8 @@ impl Semantics {
         {
             return false;
         }
-        if let Some(dialog) = &app.dialog {
-            if !matches!(dialog, Dialog::SaveConflict) {
+        if app.dialog.is_some() {
+            if !app.conflict_is_current() {
                 return false;
             }
             let Some((published_revision, ids)) = &self.conflict_controls else {
@@ -293,7 +290,12 @@ mod tests {
         }
         assert!(!semantics.action(&mut app, request(EDITOR, Request::Focus)));
         assert!(semantics.action(&mut app, request(ids[0], Request::Click)));
-        app.action(Action::Save);
+        let Document::Notes(notes) = &mut app.document else {
+            panic!("expected notes");
+        };
+        notes.managed = true;
+        notes.due = Some(std::time::Instant::now());
+        assert!(app.tick());
         assert!(!semantics.action(&mut app, request(ids[2], Request::Click)));
         semantics.update(&app, 1.);
         let (_, new_ids) = semantics.conflict_controls.unwrap();
@@ -302,7 +304,7 @@ mod tests {
         assert!(semantics.action(&mut app, request(new_ids[2], Request::Click)));
         assert!(matches!(
             app.effects.as_slice(),
-            [super::super::Effect::KeepConflictCopy]
+            [super::super::Effect::KeepConflictCopy(revision)] if *revision == app.conflict_revision
         ));
         fs::remove_file(path).unwrap();
     }
