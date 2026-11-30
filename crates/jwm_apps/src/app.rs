@@ -3,7 +3,7 @@ pub(crate) mod accessibility;
 
 use crate::{
     editor::Editor,
-    notes::{Notes, SaveError},
+    notes::{ConflictTarget, Notes, SaveError},
     ui::{self, Icon, Rect},
     viewer::Viewer,
 };
@@ -69,7 +69,7 @@ enum Action {
 pub(crate) enum Effect {
     OpenNote(PathBuf),
     SaveAs(PathBuf, bool),
-    KeepConflictCopy,
+    KeepConflictCopy(u64),
     Notebook,
     Close,
     Minimize,
@@ -113,7 +113,7 @@ const CONFLICT_ACTIONS: [(&str, Action); 3] = [
 enum Dialog {
     Picker(Box<Picker>),
     Error(String),
-    SaveConflict,
+    SaveConflict(ConflictTarget),
     Unsaved,
     Trash,
     Overwrite(PathBuf, bool),
@@ -194,13 +194,39 @@ impl App {
         self.dialog_focus = None;
         self.dialog = Some(Dialog::Error(error));
     }
+    fn show_save_error(&mut self, error: SaveError) {
+        self.dragging = false;
+        // A timer can open the prompt before the next redraw.
+        self.hits.clear();
+        if let SaveError::Conflict = error
+            && let Document::Notes(notes) = &self.document
+            && let Some(target) = notes.conflict_target()
+        {
+            self.conflict_revision = self.conflict_revision.wrapping_add(1);
+            self.dialog_focus = None;
+            self.dialog = Some(Dialog::SaveConflict(target));
+        } else {
+            self.error(error.message());
+        }
+    }
+
+    fn conflict_is_current(&self) -> bool {
+        matches!((&self.dialog, &self.document),
+            (Some(Dialog::SaveConflict(target)), Document::Notes(notes)) if target.matches(notes))
+    }
+
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.poll_search();
         match &mut self.document {
-            Document::Notes(n) if n.due.is_some_and(|due| Instant::now() >= due) => {
+            // The host already polls at a fixed bounded interval. Defer a
+            // due write during an active dialog instead of replacing it or
+            // retrying on every tick. persist() disarms the deadline on exit.
+            Document::Notes(n)
+                if self.dialog.is_none() && n.due.is_some_and(|due| Instant::now() >= due) =>
+            {
                 if let Err(error) = n.autosave() {
                     n.status = "保存失败；内容仍在编辑器中，请重试或另存为".into();
-                    self.error(error);
+                    self.show_save_error(error);
                 }
                 dirty = true;
             }
@@ -866,7 +892,7 @@ impl App {
             dialog => {
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
-                    Dialog::SaveConflict => (CONFLICT_TITLE, CONFLICT_DESCRIPTION),
+                    Dialog::SaveConflict(_) => (CONFLICT_TITLE, CONFLICT_DESCRIPTION),
                     Dialog::Unsaved => (
                         "保存当前修改？",
                         "当前内容尚未保存。可以保存、另存为，或放弃修改。",
@@ -891,7 +917,7 @@ impl App {
                 cr.move_to(r.x + 24., r.y + 72.);
                 pangocairo::functions::show_layout(cr, &layout);
                 let buttons = match &dialog {
-                    Dialog::SaveConflict => CONFLICT_ACTIONS.to_vec(),
+                    Dialog::SaveConflict(_) => CONFLICT_ACTIONS.to_vec(),
                     Dialog::Unsaved => vec![
                         ("取消", Action::Cancel),
                         ("放弃修改", Action::Discard),
@@ -949,7 +975,7 @@ impl App {
                 vec![Action::Cancel, Action::Overwrite(path.clone(), *close)]
             }
             Some(Dialog::Error(_)) => vec![Action::Cancel],
-            Some(Dialog::SaveConflict) => CONFLICT_ACTIONS
+            Some(Dialog::SaveConflict(_)) => CONFLICT_ACTIONS
                 .iter()
                 .map(|(_, action)| action.clone())
                 .collect(),
@@ -1042,8 +1068,8 @@ impl App {
         self.dialog = None;
         close
     }
-    pub(crate) fn write_conflict_copy(&mut self, reserved: impl Fn(&Path) -> bool) {
-        if !matches!(self.dialog, Some(Dialog::SaveConflict)) {
+    pub(crate) fn write_conflict_copy(&mut self, revision: u64, reserved: impl Fn(&Path) -> bool) {
+        if revision != self.conflict_revision || !self.conflict_is_current() {
             return;
         }
         if let Document::Notes(n) = &mut self.document {
@@ -1086,20 +1112,16 @@ impl App {
                 PickerMode::Images
             }),
             Action::Save => {
-                if let Document::Notes(n) = &mut self.document {
-                    match n.save_explicitly() {
-                        Ok(()) => (),
-                        Err(SaveError::Conflict) => {
-                            self.conflict_revision = self.conflict_revision.wrapping_add(1);
-                            self.dialog = Some(Dialog::SaveConflict);
-                        }
-                        Err(SaveError::Other(error)) => self.error(error),
-                    }
+                if let Document::Notes(n) = &mut self.document
+                    && let Err(error) = n.save_explicitly()
+                {
+                    self.show_save_error(error);
                 }
             }
             Action::KeepConflictCopy => {
-                if matches!(self.dialog, Some(Dialog::SaveConflict)) {
-                    self.effects.push(Effect::KeepConflictCopy);
+                if self.conflict_is_current() {
+                    self.effects
+                        .push(Effect::KeepConflictCopy(self.conflict_revision));
                 }
             }
             Action::SaveAs(close) => self.picker(PickerMode::Save(close)),
@@ -3253,6 +3275,136 @@ mod tests {
     }
 
     #[test]
+    fn managed_autosave_conflict_defers_modal_and_recovers_only_current_dirty_buffer() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-autosave-conflict-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.txt");
+        let occupied = dir.join("source (恢复副本).txt");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::write(&occupied, "keep existing recovery").unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        if let Document::Notes(notes) = &mut app.document {
+            notes.managed = true;
+            notes.directory = dir.clone();
+        }
+
+        let make_due = |app: &mut App| {
+            let Document::Notes(notes) = &mut app.document else {
+                panic!("expected notes")
+            };
+            notes.due = Some(Instant::now());
+        };
+        app.ime("draft ".into(), true);
+        let replacement = dir.join("external.tmp");
+        std::fs::write(&replacement, "outside edit").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        app.action(Action::Open);
+        make_due(&mut app);
+        app.tick();
+        assert!(matches!(app.dialog, Some(Dialog::Picker(_))));
+        assert_eq!(app.ime_target(), 3);
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes")
+        };
+        assert!(notes.due.is_some());
+        app.action(Action::Cancel);
+        assert!(app.tick());
+        assert!(app.conflict_is_current());
+        assert_eq!(app.ime_target(), 0);
+        let old_prompt = app.conflict_revision;
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes")
+        };
+        assert!(notes.dirty && notes.due.is_none());
+        assert_eq!(notes.editor.text, "draft original");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside edit");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        app.action(Action::KeepConflictCopy);
+        assert!(
+            matches!(app.effects.pop(), Some(Effect::KeepConflictCopy(id)) if id == old_prompt)
+        );
+        app.action(Action::Cancel);
+        app.write_conflict_copy(old_prompt, |_| false);
+        app.tick();
+        assert!(app.dialog.is_none());
+        assert_eq!(app.ime_target(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        app.ime("later ".into(), true);
+        make_due(&mut app);
+        app.tick();
+        assert_ne!(app.conflict_revision, old_prompt);
+        app.write_conflict_copy(old_prompt, |_| false);
+        assert!(app.conflict_is_current());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        // Even a current dialog token cannot authorize a different revision.
+        let Document::Notes(notes) = &mut app.document else {
+            panic!("expected notes")
+        };
+        notes.editor.insert("new revision ");
+        notes.edited();
+        app.write_conflict_copy(app.conflict_revision, |_| false);
+        assert!(!app.conflict_is_current());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        app.action(Action::Cancel);
+        make_due(&mut app);
+        app.tick();
+        app.action(Action::KeepConflictCopy);
+        let Some(Effect::KeepConflictCopy(current)) = app.effects.pop() else {
+            panic!("missing recovery action")
+        };
+        app.write_conflict_copy(current, |_| false);
+        assert!(app.dialog.is_none());
+        assert!(app.focus == Focus::Editor);
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes")
+        };
+        assert!(!notes.dirty && notes.due.is_none());
+        let copy = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_eq!(copy, dir.join("source (恢复副本 2).txt"));
+        assert_eq!(
+            std::fs::read_to_string(copy).unwrap(),
+            "draft later new revision original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupied).unwrap(),
+            "keep existing recovery"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "outside edit");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_autosave_io_error_is_not_a_conflict() {
+        let dir = std::env::temp_dir().join(format!("jwm-autosave-io-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("removed.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!("expected notes")
+        };
+        notes.managed = true;
+        notes.editor.insert("draft ");
+        notes.edited();
+        notes.due = Some(Instant::now());
+        std::fs::remove_file(path).unwrap();
+        assert!(app.tick());
+        assert!(matches!(app.dialog, Some(Dialog::Error(_))));
+        assert!(!app.dialog_actions().contains(&Action::KeepConflictCopy));
+        let Document::Notes(notes) = &app.document else {
+            panic!("expected notes")
+        };
+        assert!(notes.dirty && notes.due.is_none());
+        assert_eq!(notes.editor.text, "draft original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn explicit_save_conflict_offers_a_copy_without_automatic_writes() {
         let directory =
             std::env::temp_dir().join(format!("jwm-app-recovery-{}", std::process::id()));
@@ -3266,7 +3418,7 @@ mod tests {
         std::fs::rename(external, &path).unwrap();
 
         app.action(Action::Save);
-        assert!(matches!(app.dialog, Some(Dialog::SaveConflict)));
+        assert!(matches!(app.dialog, Some(Dialog::SaveConflict(_))));
         assert!(app.dialog_actions().contains(&Action::KeepConflictCopy));
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         app.action(Action::Cancel);
@@ -3275,8 +3427,10 @@ mod tests {
 
         app.action(Action::Save);
         app.action(Action::KeepConflictCopy);
-        assert!(matches!(app.effects.as_slice(), [Effect::KeepConflictCopy]));
-        app.write_conflict_copy(|_| false);
+        assert!(
+            matches!(app.effects.as_slice(), [Effect::KeepConflictCopy(revision)] if *revision == app.conflict_revision)
+        );
+        app.write_conflict_copy(app.conflict_revision, |_| false);
         assert!(app.dialog.is_none());
         assert!(app.focus == Focus::Editor);
         let Document::Notes(notes) = &app.document else {

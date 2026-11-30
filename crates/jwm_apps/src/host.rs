@@ -179,7 +179,7 @@ impl Host {
         }
     }
 
-    fn keep_conflict_copy(&mut self, id: WindowId) {
+    fn keep_conflict_copy(&mut self, id: WindowId, revision: u64) {
         let reserved: std::collections::HashSet<_> = self
             .windows
             .iter()
@@ -191,9 +191,9 @@ impl Host {
             return;
         };
         let ime_target = native.app.ime_target();
-        native
-            .app
-            .write_conflict_copy(|path| reserved.contains(&recovery_owner_path(path)));
+        native.app.write_conflict_copy(revision, |path| {
+            reserved.contains(&recovery_owner_path(path))
+        });
         native.sync_ime_target(ime_target);
         native.window.set_title(&native.app.title());
         native.window.request_redraw();
@@ -279,7 +279,7 @@ impl Host {
                     }
                 }
                 Effect::SaveAs(path, close) => self.save_as(id, &path, close),
-                Effect::KeepConflictCopy => self.keep_conflict_copy(id),
+                Effect::KeepConflictCopy(revision) => self.keep_conflict_copy(id, revision),
                 Effect::Notebook => {
                     if let Err(error) = self.open(event_loop, true, vec![]) {
                         eprintln!("new notebook: {error}");
@@ -522,7 +522,9 @@ impl ApplicationHandler<UserEvent> for Host {
         }
         let mut loading = false;
         for native in self.windows.values_mut() {
+            let ime_target = native.app.ime_target();
             if native.app.tick() {
+                native.sync_ime_target(ime_target);
                 native.window.set_title(&native.app.title());
                 native.window.request_redraw();
             }
