@@ -227,3 +227,58 @@ the cache's accounting integer. They cover 64-entry LRU, oversized single
 rasters, Original bypass, cancelled cache hits, stale completion release,
 shared display/cache lifetime, and increasing viewport sizes that must not
 evict an unrelated image because of redundant old sizes.
+
+### Diagnosing an intermittent X11 close/reopen failure
+
+On master `9bcb0babad394fc22776b4bc4dc9bfb4de5fd134` two attempts of the same File Workspace run timed out at different boundaries. The first reached dispatch of Escape and timed out waiting for the request's `closed` receipt. The second timed out looking for the first preview window after the session's initial Space. The first failure's close-decode_end-2 trace shows request 3 finished and bound, then request 4 queued, closed, finished cancelled and was rejected as stale. The original check correctly kept waiting for request 3. The second failure's close-read_end-2 stderr had no preview request. A third attempt passed. A timeout identifies the last condition the pilot could verify. [Escape attempt](https://github.com/beamiter/jwm/actions/runs/46361136080/job/141656321958) · [initial Space attempt](https://github.com/beamiter/jwm/actions/runs/46361136080/job/141660027378) · [successful attempt](https://github.com/beamiter/jwm/actions/runs/46361136080/job/141706411398).
+
+Two diagnostic branches were closed without merging. #438 ran additional synchronous xdotool focus/ownership queries around input; consecutive replies can describe different instants. In its four close cases, 3.95–4.15 ms elapsed between the original close-gesture timestamp and the added before-Escape receipt, with the Escape command still to be issued. [#438 measurement artifact](https://github.com/beamiter/jwm/actions/runs/46364484176/artifacts/15352067019). #440 checked focus just before dispatch, acknowledged the anchor selection and row after navigation, and polled GTK action and Escape receipts. GTK can handle model updates, focus changes or a worker message during those intervals. Checking focus before XTEST still leaves time for it to move. The additional logging also adds writes on the GTK thread. Neither experiment isolates a product fix. [#438](https://github.com/beamiter/jwm/pull/438) · [#440](https://github.com/beamiter/jwm/pull/440).
+
+The #440 paired job used **one** Ubuntu 24.04 runner, one release executable, and one corpus. Six alternating pairs used a new private D-Bus session and Xvfb display per arm. Each arm invocation ran the full pilot with two trials, four reverse loops, and four close scenarios. Both scripts returned 0 on all six invocations and completed 24 close cases each. In each arm, the 12 read-end cases recorded a stale completion after close; the 12 decode-end cases recorded worker completion and binding before close. These counts describe that job and both gate orderings. [Paired job](https://github.com/beamiter/jwm/actions/runs/46374437186/job/141698536621) · [paired artifact](https://github.com/beamiter/jwm/actions/runs/46374437186/artifacts/15356551538).
+
+#### Capture one trial
+
+With the same release binary, corpus and private-display wrapper used above, set `JWM_PREVIEW_RACE_TRACE=1` on the regression pilot. Use the distro Python with python3-xlib, an Xvfb build with RECORD, x11-utils and x11-apps. The report directory must be new. From `crates/jwm_files`:
+
+```sh
+dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+  export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY" JWM_PREVIEW_RACE_TRACE=1
+  exec /usr/bin/python3 tests/preview-regression-pilot.py "$@"
+' preview-race "$PWD/target/release/jwm-files" "$fixture/corpus" \
+  --report "$fixture/race-run" --trials 2 --loops 4
+```
+
+The observer starts before the application. The driver retains the pilot's original XTEST commands, sleeps, focus calls, phase gates and polling deadlines. There is no focus query between click and Space or between the three Down keys. On the traced arm, the driver stamps the **existing** calls into a shared memory map before and after xdotool. GTK and the worker reserve fixed slots in a second mapping. They publish a complete record with one final sequence store. Each application process has 4,096 GTK/worker slots and 1,024 driver slots. There are no per-event file flushes or new acknowledgments on the gesture path; the observer writes from a separate process. The extra controller, callbacks, memory writes and server-side RECORD stream still consume CPU. The original arm leaves the new recorder disabled and uses the same executable and the pilot's pre-existing phase trace.
+
+#### Reading a failure
+
+Start with `outcomes.tsv` and the failing arm's `events.jsonl`, console and `<session>.stderr`. For example, `close-read_end-1` names the first trial that dispatches Escape after observing read_end. The failure hook captures focus, the X window tree and a private-display XWD image while GTK is still alive, after the failing assertion. The JSON records command errors if the app/display has disappeared. On a hard timeout, raw records can be the only available evidence. An observed assertion keeps its original exception and exit status even when collection also reports an error.
+
+| Evidence | What to match |
+| --- | --- |
+| Driver and native X11 | The current session's successful getwindowpid calls identify the observed listing, old preview and reopened XIDs in order. Match click, Down, Space or Escape in the driver to server device events, core delivery records where available, FocusIn/Out and existing clients' SetInputFocus/GetInputFocus traffic. A device event has no recipient. GTK may use XI2, so a missing core delivery record alone is inconclusive. |
+| GTK input and selection | Match window key events by hardware keycode, event time and modifiers. The GTK window cookie is process-local; role 1 denotes the browser, role 2 the preview. Use map/focus/destroy and XID observations to associate lifetimes. GTK focus kind is 0 none, 1 list, 2 grid, 3 editable, 4 button and 5 other. Look for primary-list or popup controller dispatch. Selection changes carry epoch, affected range, a six-row bitmask and model length. On Space, inspect the original committed-model predicate, pending scan, selected row, entry count, and the cursor's device/inode. Row 4294967295 denotes no unique selected row. |
+| Window close | Follow popup Escape, the handler's dismiss decision, close request, generation reset, GTK unmap/destroy and native visibility/destruction. The old window can become invisible before the object is destroyed. A destroy event can also arrive after the pilot's failure during cleanup. |
+| Decoder and pixels | Follow request_cause from previous active generation to successor: 1 open, 2 previous, 3 next, 4 viewport Fit upgrade, 5 size toggle. The historical successor's cause was unrecorded. Match request, worker start/end (0 success, 1 cancelled, 2 error), accepted/stale and image binding by generation within a single process. Read the original phase trace and five-point painted-pixel/retention assertions alongside this timeline. A worker ending after close may be safely rejected. Binding an old generation or an old sampled marker after reopening is actionable evidence. |
+
+The merged `<session>.timeline.jsonl` uses local monotonic nanoseconds. Driver timestamps bracket a command, GLib timestamps have microsecond resolution, and X11 observer timestamps mark receipt of a batch. Use the X server's wrapping 32-bit millisecond timestamps, sequence numbers, window identity and request generations for within-stream ordering. Matching clock units cannot turn batch arrival into exact dispatch time. Read `<session>.counts.json` and the X11 completion footer before interpreting an absent event. Distinguish a recorder error, a pilot assertion, and an interrupted run in the results. Runner teardown may prevent the final upload.
+
+Retain the original binary maps, X11 JSONL and per-session stderr even when decoding fails. After the writers stop, regenerate an available partial timeline with:
+
+```sh
+/usr/bin/python3 tests/preview_race.py "$fixture/race-run" close-read_end-1
+```
+
+A hole, overflow, incomplete X11 stream or missing GTK data is marked in the exported counts. A normal assertion failure never schedules extra synthetic input. Post-failure screenshots and focus snapshots describe the later state and should be read against the preceding timeline.
+
+#### Cross-runner paired experiment
+
+Dispatch **Quick Preview X11 race diagnostic** for the complete commit under study. With GitHub CLI, run from the repository root:
+
+```sh
+gh workflow run quick-preview-race.yml --ref master -f source_sha="$(git rev-parse HEAD)"
+```
+
+One job builds the locked Rust 1.92.0 release executable and creates the corpus. Three independent Ubuntu 24.04 VMs check the source, binary and corpus hashes. Each executes six original/traced pairs, alternating order between pairs and reversing the initial arm on replica 2. Each arm uses a fresh private display/session bus and runs errors, reverse and close scenarios in their existing order. A completed matrix schedules 72 close cases per arm (36 per phase per arm). Preserve the OS image version, boot identity, CPU, package versions, lockfile and binary hashes in each replica artifact; a different image, GTK version, architecture or self-hosted machine is a separate cohort.
+
+Each runner records every arm's exit code and separately checks the expected four successful close receipts and final status. The job fails after collecting its other pairs if any arm failed or was incomplete. Count failed and incomplete *invocations* as well as completed close cases. Keep aborted subsequent scenarios out of the success denominator. Compare breakpoints and observed worker/close order by runner, gate and pair order. If only the original arm fails, retain its raw phase trace and failure snapshot and report possible observer influence. A failure confined to the traced arm needs a check for an observer error first. Zero failures across this matrix bounds the observations to these runs; the four scenarios per invocation share runner state and do not constitute independent estimates of a population failure rate.

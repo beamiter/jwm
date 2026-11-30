@@ -90,6 +90,10 @@ fn popup(window: &gtk::Window, anchor: &gtk::Button) -> gtk::PopoverMenu {
     } else {
         use glib::translate::IntoGlib;
         assert!(anchor.grab_focus());
+        until(
+            || anchor.has_focus(),
+            "tab anchor has native keyboard focus",
+        );
         let controllers = anchor.observe_controllers();
         let mut consumed = false;
         for i in 0..controllers.n_items() {
