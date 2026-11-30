@@ -1056,6 +1056,7 @@ impl PreviewState {
             next.upcast_ref::<gtk::Widget>().downgrade(),
         ];
         let preview = Rc::downgrade(self);
+        let trace_input = input_trace();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             if matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
                 && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
@@ -1077,10 +1078,18 @@ impl PreviewState {
             // Let GTK activate the focused control instead of closing the preview.
             let dismiss =
                 key == gtk::gdk::Key::Escape || (key == gtk::gdk::Key::space && !focused_control);
+            let blocked = modifiers.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
+            );
+            if trace_input && key == gtk::gdk::Key::Escape {
+                let id = preview
+                    .upgrade()
+                    .and_then(|preview| preview.active_trace.get())
+                    .map_or(0, |trace| trace.id);
+                eprintln!("JWM preview input escape id={id} blocked={blocked}");
+            }
             if dismiss
-                && !modifiers.intersects(
-                    gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
-                )
+                && !blocked
                 && let Some(window) = weak.upgrade()
             {
                 window.close();
@@ -1117,6 +1126,11 @@ impl PreviewState {
     }
 }
 
+// Optional fixture diagnostics: only indices and activation state, never paths.
+fn input_trace() -> bool {
+    std::env::var_os("JWM_FILE_PREVIEW_INPUT_TRACE").is_some_and(|value| value == "1")
+}
+
 pub(super) fn install(
     parent: &gtk::ApplicationWindow,
     state: &Shared,
@@ -1125,6 +1139,22 @@ pub(super) fn install(
     status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("quick-preview", None);
+    let trace_input = input_trace();
+    if trace_input {
+        let weak_state = Rc::downgrade(state);
+        selection.connect_selection_changed(move |selection, _, _| {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            let Ok(state) = state.try_borrow() else {
+                return;
+            };
+            let row = selection.selected() as usize;
+            if committed(selection, &state) && PreviewCursor::at(&state, row).is_some() {
+                eprintln!("JWM preview input anchor row={row}");
+            }
+        });
+    }
     let weak_parent = parent.downgrade();
     let (state, selection, status) = (state.clone(), selection.clone(), status.clone());
     let preview = Rc::new(PreviewState {
@@ -1156,10 +1186,17 @@ pub(super) fn install(
         };
         let cursor = {
             let browser = state.borrow();
-            if !committed(&selection, &browser) {
+            let ready = committed(&selection, &browser);
+            let row = selection.selected() as usize;
+            let cursor = ready.then(|| PreviewCursor::at(&browser, row)).flatten();
+            if trace_input {
+                let valid = cursor.is_some();
+                eprintln!("JWM preview input action row={row} ready={ready} valid={valid}");
+            }
+            if !ready {
                 return;
             }
-            PreviewCursor::at(&browser, selection.selected() as usize)
+            cursor
         };
         let Some(cursor) = cursor else {
             status.set_text("请选择一个可预览的普通文件。");

@@ -7,6 +7,7 @@ read/decode phase does not guarantee that the worker is still running when GTK
 handles Escape; the receipt reports the actual trace ordering instead.
 """
 import argparse
+import ctypes as c
 import hashlib
 import importlib.util
 import json
@@ -164,20 +165,55 @@ def rss(pid):
     return {key: int(value) for key, value in re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", text, re.M)}
 
 
+def wait_input_receipt(trace, offset, receipt):
+    def observed():
+        with trace.open('rb') as readable:
+            readable.seek(offset)
+            lines = readable.read().split(b"\n")[:-1]
+        return True if receipt in lines else None
+
+    pixels.poll(observed, receipt.decode("ascii"))
+
+
+def checked_key(exposure, window, name, scenario, emit):
+    # XTEST (no --window) delivers the real key to the current client. Ask
+    # Xlib on the existing private connection without refocusing or retrying.
+    lib, display = exposure
+    focus = c.c_ulong()
+    revert = c.c_int()
+    lib.XGetInputFocus.argtypes = [c.c_void_p, c.POINTER(c.c_ulong), c.POINTER(c.c_int)]
+    lib.XGetInputFocus.restype = c.c_int
+    if not lib.XGetInputFocus(display, c.byref(focus), c.byref(revert)):
+        raise RuntimeError("Cannot inspect the private X11 input focus")
+    emit("key_focus", scenario=scenario, key=name, expected=window, actual=focus.value)
+    if focus.value != window:
+        raise RuntimeError(f"Wrong X11 focus for {name}: expected {window}, got {focus.value}")
+    pixels.key(name)
+
+
+def open_from_listing(exposure, listing, pid, trace, row, name, emit):
+    offset = trace.stat().st_size
+    checked_key(exposure, listing, "space", name, emit)
+    wait_input_receipt(trace, offset, f"JWM preview input action row={row} ready=true valid=true".encode())
+    return owned_window(r"^JWM Files · Preview$", pid)
+
+
 @contextmanager
-def session(binary, images, report, name, emit, prefetch="1"):
+def session(binary, images, report, name, emit, exposure, prefetch="1"):
     trace = report / f"{name}.stderr"
     with trace.open("xb") as stderr, pixels.running(
         binary, images, stderr,
-        extra_env={"JWM_FILE_PREVIEW_TRACE": "1", "JWM_FILE_PREVIEW_PREFETCH": prefetch},
+        extra_env={"JWM_FILE_PREVIEW_TRACE": "1", "JWM_FILE_PREVIEW_PREFETCH": prefetch,
+                   "JWM_FILE_PREVIEW_INPUT_TRACE": "1"},
     ) as pid:
         emit("process", scenario=name, pid=pid, prefetch=prefetch, trace=trace.name, rss_kib=rss(pid))
         listing = owned_window(r"^JWM Files · .*/images$", pid)
         pixels.xdo("windowfocus", "--sync", str(listing))
         time.sleep(0.25)
+        offset = trace.stat().st_size
         pixels.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
-        pixels.key("space")
-        preview = owned_window(r"^JWM Files · Preview$", pid)
+        wait_input_receipt(trace, offset, b"JWM preview input anchor row=0")
+        preview = open_from_listing(exposure, listing, pid, trace, 0, name, emit)
         pixels.xdo("windowfocus", "--sync", str(preview))
         yield pid, listing, preview, trace
 
@@ -200,7 +236,7 @@ def error_frames(binary, source, entries, report, trial, emit, exposure):
         (report / f"{name}-mutations.json").write_text(
             json.dumps(corruptions, indent=2) + "\n", encoding="utf-8"
         )
-        with session(binary, images, report, name, emit) as (_, _, preview, trace):
+        with session(binary, images, report, name, emit, exposure) as (_, _, preview, trace):
             wait_bound(exposure, preview, entries, 0, trace, 0)
             for invalid, recovery in [(1, 2), (3, 4)]:
                 offset = len(trace_events(trace))
@@ -228,7 +264,7 @@ def error_frames(binary, source, entries, report, trial, emit, exposure):
 
 def reverse_navigation(binary, images, entries, report, trial, loops, emit, exposure):
     name = f"reverse-{trial}"
-    with session(binary, images, report, name, emit) as (pid, _, preview, trace):
+    with session(binary, images, report, name, emit, exposure) as (pid, _, preview, trace):
         wait_bound(exposure, preview, entries, 0, trace, 0)
         initial = rss(pid)
         directions = REVERSE_STEPS
@@ -268,7 +304,7 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
 
 def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
     name = f"close-{gate}-{trial}"
-    with session(binary, images, report, name, emit, prefetch="0") as (pid, listing, preview, trace):
+    with session(binary, images, report, name, emit, exposure, prefetch="0") as (pid, listing, preview, trace):
         wait_bound(exposure, preview, entries, 0, trace, 0)
         offset = len(trace_events(trace))
         pixels.key("ctrl+Page_Down")
@@ -279,7 +315,9 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
                               f"large JPEG {gate}")
         emit("close_gesture", scenario=name, request_id=request, observed_gate=gate,
              dispatch_monotonic_ns=time.monotonic_ns())
-        pixels.key("Escape")
+        escape_offset = trace.stat().st_size
+        checked_key(exposure, preview, "Escape", name, emit)
+        wait_input_receipt(trace, escape_offset, f"JWM preview input escape id={request} blocked=false".encode())
         pixels.poll(lambda: True if any(event["id"] == request and event["phase"] == "closed"
                                       for event in trace_events(trace)) else None,
                     "closed request receipt")
@@ -290,12 +328,15 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
         # pilot, then select yellow explicitly in the listing before reopening.
         # A late blue completion must not bind into this new window.
         pixels.xdo("windowfocus", "--sync", str(listing))
+        click_offset = trace.stat().st_size
         pixels.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
+        wait_input_receipt(trace, click_offset, b"JWM preview input anchor row=0")
+        selection_offset = trace.stat().st_size
         for _ in range(3):
             pixels.key("Down")
+        wait_input_receipt(trace, selection_offset, b"JWM preview input anchor row=3")
         offset = len(trace_events(trace))
-        pixels.key("space")
-        reopened = owned_window(r"^JWM Files · Preview$", pid)
+        reopened = open_from_listing(exposure, listing, pid, trace, 3, name, emit)
         new_request = wait_bound(exposure, reopened, entries, 3, trace, offset)
         if new_request <= request:
             raise RuntimeError("Reopening did not advance the preview request generation")

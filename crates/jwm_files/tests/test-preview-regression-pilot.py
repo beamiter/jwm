@@ -112,6 +112,35 @@ class RegressionOracle(unittest.TestCase):
                               b"JWM preview trace id=1 phase=bound elapsed_us=10")
             self.assertEqual([e["phase"] for e in pilot.trace_events(trace)], ["queued"])
 
+    def test_input_receipt_requires_fresh_complete_exact_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            trace = Path(temporary) / "trace"
+            exact = b"JWM preview input action row=3 ready=true valid=true"
+            old = exact + b"\n"
+            trace.write_bytes(old + exact + b"0\n" + exact)
+            with patch.object(pilot.pixels, "poll", side_effect=lambda probe, _: self.assertIsNone(probe())):
+                pilot.wait_input_receipt(trace, len(old), exact)
+            with trace.open("ab") as log:
+                log.write(b"\n")
+            with patch.object(pilot.pixels, "poll", side_effect=lambda probe, _: self.assertIs(probe(), True)):
+                pilot.wait_input_receipt(trace, len(old), exact)
+
+    def test_wrong_x11_focus_cannot_dispatch_input(self):
+        class Focus:
+            def __call__(self, display, window, revert):
+                window._obj.value = 77
+                return 1
+
+        class Xlib:
+            XGetInputFocus = Focus()
+
+        with patch.object(pilot.pixels, "key") as key:
+            with self.assertRaisesRegex(RuntimeError, "Wrong X11 focus"):
+                pilot.checked_key((Xlib(), None), 88, "Escape", "close", lambda *a, **k: None)
+            key.assert_not_called()
+            pilot.checked_key((Xlib(), None), 77, "Escape", "close", lambda *a, **k: None)
+            key.assert_called_once_with("Escape")
+
     def test_remote_or_unproven_loopback_display_is_rejected(self):
         with patch.dict(os.environ, {"DISPLAY": ":41", "JWM_FILE_PREVIEW_PRIVATE_DISPLAY": ":41"}, clear=True):
             self.assertEqual(pilot.pixels.private_display(), ":41")
