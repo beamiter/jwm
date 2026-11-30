@@ -100,7 +100,11 @@ def main():
 
             def image_ratio(name, numerator, denominator):
                 bounds = image_bounds(name)
-                return bounds and abs(bounds[0] * denominator - bounds[1] * numerator) <= 3
+                # Fit-mode extents can round by up to two physical pixels
+                # per dimension. Exact actual-size assertions still follow.
+                return bounds and abs(bounds[0] * denominator - bounds[1] * numerator) <= (
+                    2 * (numerator + denominator)
+                )
 
             try:
                 launch("sway", "--unsupported-gpu", "-c", config)
