@@ -178,7 +178,10 @@ Choosing another manager after automatic activation, or removing the managed
 directory override, suspends automatic association. A later startup preserves
 that choice. A later default written to the generic `mimeapps.list` is detected
 even while the JWM-specific override masks it; the helper releases its owned
-directory override to expose the user's new choice. Changing unrelated MIME
+directory override to expose the user's new choice. This also applies when
+JWM is still first but its fallback candidates have changed: retaining those
+fallbacks as a scoped default would continue masking the newer generic choice.
+Changing unrelated MIME
 entries, comments or formatting does not
 replace the original backup. A temporary GIO query failure does not authorize
 the helper to reassert JWM. An explicit transaction for the same JWM scope
@@ -350,7 +353,13 @@ jwm-files-default recover
 Recovery uses the saved transactions and pending compound action rather than
 guessing the original default. It rolls back an interrupted enable or finishes
 an interrupted release, including a stop between the two journals. A pending
-disable keeps automatic association off throughout recovery. The helper remains
+disable keeps automatic association off throughout recovery. During automatic
+relinquishment, recovery preserves a newly chosen non-JWM scoped default
+byte-for-byte, including any JWM fallback retained by the user.
+Before discarding the automatic journal, it checks once more for
+a generic choice arriving while an old scoped default was being restored.
+These checks do not make independent external editors participate in its lock.
+The helper remains
 usable after the JWM Files executable has
 been removed. Do not delete its state to resolve an interruption.
 Recovery retains the recorded desktop scope even if the current desktop

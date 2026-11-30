@@ -28,12 +28,14 @@
 
 ## 会话自动关联与持久关闭
 
-本次以 `75430d5bc56a249d45a526199aea8c7f70ea6eaa` 为基线的冻结源码验收：两套 Python 回归共 **105/105** 项通过，另记录 **48** 个通过的子场景，无跳过、无加载错误，运行期间源文件摘要未变化。实际结果、工具版本、用例明细和源文件 SHA-256 见[验收 JSON](validation/jwm-files-session-defaults-2026-11-30.json)。使用临时 HOME/XDG 和独立 helper 进程模拟重启、重新登录与升级，并执行真实 GIO、xdg-mime 和媒体默认更新脚本；不将这些模拟等同于物理重启或完整桌面登录验证。复现命令：
+首次持久关闭实现以 `75430d5bc56a249d45a526199aea8c7f70ea6eaa` 为基线，两套 Python 回归共 **105/105** 项通过，另记录 **48** 个通过的子场景，无跳过、无加载错误，运行期间源文件摘要未变化。历史结果、工具版本、用例明细和源文件 SHA-256 见[首次验收 JSON](validation/jwm-files-session-defaults-2026-11-30.json)。使用临时 HOME/XDG 和独立 helper 进程模拟重启、重新登录与升级，并执行真实 GIO、xdg-mime 和媒体默认更新脚本；不将这些模拟等同于物理重启或完整桌面登录验证。复现命令：
 
 ```sh
 python3 crates/jwm_files/tests/default-handler-regression.py \
   --json-report /tmp/jwm-files-session-defaults.json
 ```
+
+2026-11-30 在最新 master `4169644dd9313304b1d0c2517afc686ec430d7a5` 上复核时，原 105 项全部通过，但组合场景复现了下述三处释放缺口。修复后完整冻结源码回归为 **111/111** 项通过，另记录 **76** 个通过的子场景，耗时约 **54.6 秒**；无跳过、无加载错误、无测试期间源码变化。新增 6 个测试方法覆盖 30 个场景，包含真实 GIO/xdg-mime、显式事务共存及各持久化边界的恢复。工具为 Python 3.12.14、GIO 2.84.4、xdg-mime 1.2.1、desktop-file-utils 0.28。逐项结果和精确源码摘要见[释放与恢复补充验收 JSON](validation/jwm-files-session-release-2026-11-30.json)。本轮改动只涉及 helper、Python 回归和文档，未将历史 GTK/D-Bus 验收冒充本轮重新运行的结果。
 
 自动关联与显式启用保留各自的 v1 日志：`jwm-session-default-v1/state.json` 只记录 JWM 桌面的目录默认项，`default-handler-v1/state.json` 另外记录通用关联和 FileManager1 激活文件。两者都位于 `$XDG_STATE_HOME/jwm-files/`，共用已有的 `default-handler-v1/lock`。`session-policy-v1.json` 保存持久关闭选择，并在联合释放期间保存待完成动作。策略绑定原 XDG config/data 根；升级保留这些文件。
 
@@ -52,6 +54,12 @@ python3 crates/jwm_files/tests/default-handler-regression.py \
 [75430d5b](https://github.com/beamiter/jwm/commit/75430d5bc56a249d45a526199aea8c7f70ea6eaa) 曾把外部修改当作新一轮自动启用的备份，并在每次启动重新把 JWM 放到首位；其 `disable` 也没有留下关闭记录。新策略不再把外部改动视为重新启用授权。旧 v1 日志继续作为恢复依据，不能删除日志来“修复”关闭状态。旧版关闭操作未留下记录、或状态文件被用户删除时，helper 无法推断已经丢失的历史意图；首次运行仍按当前可见的用户偏好决定是否符合自动关联条件。
 
 自动让步仅处理自动事务拥有的 JWM 目录项。只有显式事务时，用户主动设置的桌面专用覆盖保持其作用域，后写入的通用 MIME 默认仍可能被它遮住；应先通过设置窗口的撤销入口或 `disable` 释放显式设置，再依赖较低优先级的选择。会话启动探测不会据此暗中撤销显式事务及其 FileManager1 服务。
+
+### 候选列表变化与恢复期间的外部选择
+
+自动目录项仍以 JWM 为首选时，即使用户修改了备用候选，后来通过 `gio mime` 或 `xdg-mime` 写入的通用选择也应能生效。例如当前作用域列表为 `JWM;A;`，随后通用默认改为 `B;`，自动让步应移除这一个作用域目录键。只删除 JWM 而留下 `A;`，或因为候选列表不再等于原快照而完全保留该键，都会继续遮住 B。其他 MIME 项、注释、文件模式和显式事务的 FileManager1 服务仍按原归属保留。
+
+自动让步的 `target=session` 与 `drop_session_override` 意图已存入持久策略，首次执行与中断恢复均使用同一判断。恢复期间若作用域首选已明确变为其他管理器，例如 `C;JWM;`，自动让步保留整条用户选择及格式；显式 `disable` / `uninstall` 仍按既定三方合并规则清理本事务贡献。最后一个作用域文件写入后、删除恢复日志前再检查一次：若刚恢复的旧候选遮住了期间到达的新通用选择，就先持久化修正计划、释放该键，再完成事务。该检查有界，仍不对未参与同一锁协议的外部编辑器承诺线性一致性。
 
 ## 启用与恢复的交互
 
