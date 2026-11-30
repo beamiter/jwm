@@ -7239,21 +7239,16 @@ mod parity_tests {
         atom.trim_start_matches('_').to_ascii_lowercase()
     }
 
-    fn assert_same_methods(
-        x11rb_needle: &str,
-        xcb_needle: &str,
-        label: &str,
-        allow_xcb_extra: bool,
-    ) {
+    fn assert_same_methods(x11rb_needle: &str, xcb_needle: &str, label: &str, x11rb_only: &[&str]) {
         let x11rb = method_names(impl_body_after(X11RB_BACKEND_SRC, x11rb_needle));
         let xcb = method_names(impl_body_after(XCB_BACKEND_SRC, xcb_needle));
 
-        let missing: Vec<_> = x11rb.difference(&xcb).cloned().collect();
+        let missing: Vec<_> = x11rb.difference(&xcb).map(String::as_str).collect();
         let extra: Vec<_> = xcb.difference(&x11rb).cloned().collect();
 
         assert!(
-            missing.is_empty() && (allow_xcb_extra || extra.is_empty()),
-            "{label} impl drift between x11rb and xcb; missing={missing:?}, extra={extra:?}"
+            missing == x11rb_only && extra.is_empty(),
+            "{label} impl drift between x11rb and xcb; missing={missing:?} (expected {x11rb_only:?}), extra={extra:?}"
         );
     }
 
@@ -7263,7 +7258,9 @@ mod parity_tests {
             "impl Backend for X11rbBackend",
             "impl Backend for XcbBackend",
             "Backend",
-            false,
+            // Only x11rb has the authenticated native-loss observer. XCB
+            // must keep the trait default that rejects enrollment.
+            &["native_x11_loss_tick"],
         );
     }
 
@@ -8152,7 +8149,7 @@ mod parity_tests {
                 "CursorProvider for XcbCursorProvider",
             ),
         ] {
-            assert_same_methods(x11rb_needle, xcb_needle, label, false);
+            assert_same_methods(x11rb_needle, xcb_needle, label, &[]);
         }
     }
 
