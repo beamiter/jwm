@@ -653,7 +653,11 @@ if gdbus call --session --dest "$name" --object-path /org/freedesktop/FileManage
   echo 'ShowItems returned success without selecting an item' >&2
   exit 1
 fi
-grep -Fq 'The requested native item was not found in its parent folder' "$root/reveal-missing.log"
+if ! grep -Fq 'GDBus.Error:org.freedesktop.DBus.Error.Failed:' "$root/reveal-missing.log" ||
+   ! grep -Fq 'requested native item was not found in its parent folder' "$root/reveal-missing.log"; then
+  cat "$root/reveal-missing.log" >&2
+  exit 1
+fi
 printf 'GTK4 X11 FileManager1: ShowItems refused to acknowledge a missing item\n'
 reveal_path="$root/bus-reveal"
 paste_path="$root/bus-copy"
