@@ -196,7 +196,7 @@ impl Controls {
     }
 }
 
-fn show(parent: &gtk::ApplicationWindow, open: &gio::SimpleAction) {
+fn show(parent: &gtk::ApplicationWindow) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .transient_for(parent)
         .destroy_with_parent(true)
@@ -205,9 +205,6 @@ fn show(parent: &gtk::ApplicationWindow, open: &gio::SimpleAction) {
         .default_width(520)
         .build();
     dialog.set_application(parent.application().as_ref());
-    open.set_enabled(false);
-    let action = open.clone();
-    dialog.connect_hide(move |_| action.set_enabled(true));
     let text = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -244,14 +241,18 @@ fn show(parent: &gtk::ApplicationWindow, open: &gio::SimpleAction) {
         REFRESH => {}
         _ => dialog.destroy(),
     });
+    dialog
 }
 
 pub(super) fn install(window: &gtk::ApplicationWindow) {
     let open = gio::SimpleAction::new("folder-default", None);
     let parent = window.downgrade();
-    open.connect_activate(move |open, _| {
-        if let Some(parent) = parent.upgrade() {
-            show(&parent, open);
+    let current = glib::WeakRef::<gtk::Dialog>::new();
+    open.connect_activate(move |_, _| {
+        if let Some(dialog) = current.upgrade().filter(|d| d.is_visible()) {
+            dialog.present();
+        } else if let Some(parent) = parent.upgrade() {
+            current.set(Some(&show(&parent)));
         }
     });
     window.add_action(&open);
@@ -366,6 +367,7 @@ mod tests {
         };
         let dialog = open();
         wait(&dialog, previous);
+        assert_eq!(open(), dialog);
         click(&dialog, gtk::ResponseType::Close);
         assert!(!journal.exists());
         let dialog = open();
