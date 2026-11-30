@@ -6,6 +6,7 @@ The decoder wrapper records options and disables sound, then execs real mpv.
 """
 import argparse
 import ast
+import ctypes as c
 import json
 import os
 from pathlib import Path
@@ -83,19 +84,37 @@ def player_window(env):
     return int(window), int(pid), *map(int, geometry)
 
 
-def clip_center_is_green(env, window):
-    # Capture this actual movie window (not the entire screen). One 2×2
-    # sample avoids relying on position, desktop background, or codecs' exact
-    # RGB rounding. The fixture never contains a different green frame.
-    run = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'x11grab',
-                          '-window_id', str(window), '-framerate', '10',
-                          '-i', env['DISPLAY'], '-frames:v', '1',
-                          '-vf', 'crop=2:2:(iw-2)/2:(ih-2)/2,format=rgb24',
-                          '-f', 'rawvideo', '-'], env=env, capture_output=True, timeout=4)
-    return run.returncode == 0 and len(run.stdout) == 12 and all(
-        abs(sample - expected) <= 16
-        for sample, expected in zip(run.stdout, [31, 154, 90] * 4)
-    )
+def center_pixels(env, surface):
+    # Read the actual X11 backing pixels of the private 24-bit window.
+    # XGetImage excludes the hardware pointer and avoids ffmpeg's RGB path.
+    window, _, width, height = surface
+    args = {
+        'XOpenDisplay': ([c.c_char_p], c.c_void_p),
+        'XCloseDisplay': ([c.c_void_p], c.c_int),
+        'XGetImage': ([c.c_void_p, c.c_ulong, c.c_int, c.c_int, c.c_uint, c.c_uint,
+                       c.c_ulong, c.c_int], c.c_void_p),
+        'XGetPixel': ([c.c_void_p, c.c_int, c.c_int], c.c_ulong),
+        'XDestroyImage': ([c.c_void_p], c.c_int),
+    }
+    x11 = c.CDLL('libX11.so.6')
+    for name, (inputs, result) in args.items():
+        call = getattr(x11, name)
+        call.argtypes, call.restype = inputs, result
+    display = x11.XOpenDisplay(os.fsencode(env['DISPLAY']))
+    if not display:
+        raise RuntimeError('cannot read the private Xvfb display')
+    try:
+        image = x11.XGetImage(display, window, (width - 2) // 2, (height - 2) // 2,
+                              2, 2, c.c_ulong(-1).value, 2)
+        if not image:
+            raise RuntimeError('XGetImage cannot read the player window')
+        try:
+            pixels = [x11.XGetPixel(image, x, y) for y in range(2) for x in range(2)]
+            return tuple(tuple((rgb >> shift) & 255 for shift in (16, 8, 0)) for rgb in pixels)
+        finally:
+            x11.XDestroyImage(image)
+    finally:
+        x11.XCloseDisplay(display)
 
 
 def check_warm_video(env, work, logfile):
@@ -115,9 +134,19 @@ def check_warm_video(env, work, logfile):
     assert unique_owner(env) == before_owner, 'warm launch replaced the Music player D-Bus owner'
     after_surface = wait('mapped X11 Video surface', lambda: player_window(env))
     assert after_surface == before_surface, (before_surface, after_surface)
-    wait('unique video pixels in the reused decoder window',
-         lambda: clip_center_is_green(env, after_surface[0]))
-    print('Music to Video: same native window, decoder and geometry; exact clip queue verified')
+    last = ()
+
+    def movie_pixels():
+        nonlocal last
+        last = center_pixels(env, after_surface)
+        return all(abs(sample - expected) <= 16 for pixel in last
+                   for sample, expected in zip(pixel, (31, 154, 90)))
+
+    try:
+        wait('unique video pixels in the reused decoder window', movie_pixels)
+    except RuntimeError as error:
+        raise RuntimeError(f'{error}; surface={after_surface}; center RGB={last}') from error
+    print(f'Music to Video: same native window, decoder and geometry; clip RGB {last[0]}')
 
 
 def check_desktop(binary, work, mode, real_mpv):
