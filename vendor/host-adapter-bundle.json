@@ -1,0 +1,23 @@
+{
+  "bundle": "desktop-native-loss-v1",
+  "files_sha256": {
+    "tools/check-host-bundle.py": "0ac4ee89726ddf68fb09642913a9d7684d825dbcafdbfff24efb13b0f2699ee2",
+    "vendor/companion-client/Cargo.toml": "ff89400987a917d5d7d9d8bc5ba5f1c52ebee44f10848476815f67caa8a701a8",
+    "vendor/companion-client/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
+    "vendor/companion-client/src/lib.rs": "34f40de0624be5b3253710868365685fc9e7e00ef9bb74512f1a18cd866ff0d2",
+    "vendor/companion-client/upstream-Cargo.toml": "922f7858b1e1714394db43e171c10418c630c6c5f2650cfa4f9c6f1dd7df6bc3",
+    "vendor/companion-protocol/Cargo.toml": "3c577f5143a2f8cc3ccb514bba17440c2bdcf37dcc4668d16cd788990767f01b",
+    "vendor/companion-protocol/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
+    "vendor/companion-protocol/src/history.rs": "24ca55278873aa35e1c57125da4eb166dc33fb25913985f00ee8c7c4d1a4b746",
+    "vendor/companion-protocol/src/lib.rs": "b0cfa3cc26fc70273aae2da690d449b8677717c300d585f148cf13c07a72cff3",
+    "vendor/companion-protocol/src/proactivity.rs": "26c157edee95a4f1afb23ce0f61ae8dbb51ff528a83afacde14aefc2dcdf99d9",
+    "vendor/companion-protocol/src/provider.rs": "c7f974a0f437a59fe982450ca458754029187902f18a55de6a6b237878810f78",
+    "vendor/companion-protocol/src/strict_json.rs": "164ee7f85ea1922492afb845f2ec56311511a8950985546ed2785be8f98504a1",
+    "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
+    "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
+  },
+  "public_companion_base": "9aa569540091524d637a7115b64c587b9177a55b",
+  "schema": 1,
+  "scope": "Exact desktop client/protocol source overlay. Public companion Git pins stay immutable.",
+  "version": "0.1.0"
+}

@@ -10,6 +10,7 @@ pub mod compositor;
 pub mod compositor_common;
 mod gesture_fallback;
 pub(crate) mod gesture_input;
+pub(crate) mod native_loss;
 pub(crate) mod root_wallpaper;
 pub(crate) mod scheduling;
 pub mod wm;

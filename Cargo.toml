@@ -274,6 +274,10 @@ strip = "none"
 
 # Fixed upstream base revision plus verbatim upstream bug-fix backports and the
 # local touch cancellation correctness patch; see vendor/smithay/JWM_BACKPORT.md.
+[patch."https://github.com/beamiter/jcompanion.git"]
+companion-client = { path = "vendor/companion-client" }
+companion-protocol = { path = "vendor/companion-protocol" }
+
 [patch."https://github.com/Smithay/smithay.git"]
 smithay = { path = "vendor/smithay" }
 

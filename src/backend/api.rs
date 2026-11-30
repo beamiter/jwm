@@ -4186,6 +4186,17 @@ pub trait Backend:
     fn as_any(&self) -> &dyn Any;
     fn check_existing_wm(&self) -> Result<(), BackendError>;
 
+    /// Service private native recovery commands on the compositor thread.
+    /// Only the authenticated x11rb observer implements a real enrollment.
+    fn native_x11_loss_tick(&mut self, _managed: &[WindowId]) {
+        use crate::backend::compositor_common::companion_desktop;
+        for command in companion_desktop::native_loss_commands() {
+            if let companion_desktop::NativeLossCommand::Enroll(offer) = command {
+                companion_desktop::complete_native_enrollment(offer.challenge, None);
+            }
+        }
+    }
+
     /// Export a backend-native identity for a managed window.
     ///
     /// The default is deliberately unavailable: a backend-local raw
@@ -4294,7 +4305,7 @@ pub trait Backend:
     fn cursor_provider(&mut self) -> &mut dyn CursorProvider;
     fn color_allocator(&mut self) -> &mut dyn ColorAllocator;
 
-    fn register_wm(&self, _name: &str) -> Result<(), BackendError> {
+    fn register_wm(&mut self, _name: &str) -> Result<(), BackendError> {
         Ok(())
     }
 

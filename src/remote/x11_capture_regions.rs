@@ -233,6 +233,16 @@ mod tests {
     ))]
     #[test]
     fn owned_x11_overlay_accumulates_partial_updates_without_overwriting_older_frames() {
+        check_overlay_updates(ScalingPolicy::Cpu, |_| false);
+        check_overlay_updates(ScalingPolicy::Auto, |_| true);
+    }
+
+    #[cfg(any(
+        feature = "backend-x11rb",
+        feature = "backend-xcb",
+        feature = "wayland-backends"
+    ))]
+    fn check_overlay_updates(policy: ScalingPolicy, probe: fn(&RustConnection) -> bool) {
         let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
         let (conn, screen) = open_display(Some(x11.name())).unwrap();
         let root = conn.setup().roots[screen].root;
@@ -264,12 +274,13 @@ mod tests {
             width: 96,
             height: 64,
         });
-        let mut capture = X11Capture::connect(
+        let mut capture = X11Capture::connect_with_driver_probe(
             Some(x11.name()),
             CaptureSource::Overlay,
             0,
             area,
-            ScalingPolicy::Cpu,
+            policy,
+            probe,
         )
         .unwrap();
         assert!(capture.enable_cursor_plane());

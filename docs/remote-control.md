@@ -2273,24 +2273,29 @@ or shows blocky black-and-white noise, most often across the top of the
 screen where the clock and status bar redraw every second. The host machine's
 own screen shows nothing of the kind.
 
-One previously measured cause: on NVIDIA's proprietary driver, XRender and CopyArea reads of the
-GL-composited screen can return a frame the compositor is still drawing —
-its blurred backdrop before any window, or a partial blur pass. The host
-reads right after every Damage notification, so it lands in that window far
-more often than a periodic screen grab would. Measured on an RTX 4090 D
-(driver 570) over 45 seconds of a jwm session: 20 such frames through
-XRender; 0 through a core `GetImage`, which the driver synchronizes with GL
-rendering; 0 in 2,700 frames of ffmpeg recording the host's screen directly.
+The host samples the GL-composited desktop after XDamage notifications. On
+NVIDIA's proprietary driver a read can pick up an intermediate frame, such
+as the blurred backdrop before any windows are drawn. An earlier 45-second
+test on an RTX 4090 D (driver 570) found 20 such frames with XRender scaling.
+Direct core `GetImage` and a separate 2,700-frame ffmpeg recording showed
+none during that test.
 
-`--scaling auto`, the default on `host`, `connect`, and `ssh`, uses direct
-readback and CPU scaling on X servers with `NV-GLX` or `NV-CONTROL`.
-The host reads the source drawable through MIT-SHM 1.2 when supported.
-If SHM is unavailable or fails and core readback succeeds, it uses core
-`GetImage`. The CPU path averages each output
-pixel's source area across threads; it took the place of a generic filter
-that cost about 90 ms per 2560x1440 frame. On the same loaded desktop the
-corrected path captured at about 152 ms per frame against 117 ms through
-XRender, both dominated by waiting for the GPU. On the viewer, `--scaling auto`
+`jwm-remote host --scaling auto` copies the selected desktop rectangle into a
+private X11 pixmap on servers with `NV-GLX` or `NV-CONTROL`. This keeps the
+source stable during transfer to CPU memory. In a 95-second comparison on an
+RTX 4090 D, 10 of 697 direct overlay reads showed black stripes across the top
+of a 2560×1440 monitor. The same check found none in 1,394 pixmap reads.
+Both paths used MIT-SHM after XDamage notifications. In a separate run,
+direct core `GetImage` also picked up the stripes in 2 of 604 reads.
+
+The host reads the pixmap with MIT-SHM 1.2 or core `GetImage`, then scales on
+the CPU if needed. If staging fails, including when the selected area exceeds
+the 64 MiB pixmap budget, the host retries the same area with direct core
+`GetImage`. The CPU scaler averages each output pixel's source area across
+threads. It replaced a generic filter that cost about 90 ms per 2560×1440
+frame. In the earlier scaling test, direct readback with CPU scaling took
+about 152 ms per frame against 117 ms through XRender on the same loaded
+desktop. Both spent most of that time waiting for the GPU. On the viewer, `--scaling auto`
 disables XRender upscaling on NVIDIA systems, performing high-quality multi-threaded
 CPU upscaling instead. This does not disable viewer SHM uploads or the cursor renderer,
 and is not a guarantee against every source of top-edge noise. `--scaling gpu` restores

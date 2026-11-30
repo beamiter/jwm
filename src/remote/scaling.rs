@@ -18,7 +18,7 @@ pub enum ScalingPolicy {
 
 impl ScalingPolicy {
     /// Explicit compatibility mode also forces the host's core GetImage.
-    /// Automatic CPU scaling can still use direct MIT-SHM readback.
+    /// NVIDIA Auto can use MIT-SHM to read its private snapshot pixmap.
     #[must_use]
     pub(crate) fn requires_core_readback(self) -> bool {
         self == Self::Cpu

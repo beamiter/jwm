@@ -1,7 +1,8 @@
 # Extended X11 frame feedback
 
-`JWM_X11_FRAME_SYNC=1` enables experimental extended X11 frame feedback in the
-X11 compositor. It is off by default. It supports GTK clients advertising
+The X11 compositor enables extended frame feedback with shared Eva.
+`JWM_X11_FRAME_SYNC=1` explicitly enables it and `JWM_X11_FRAME_SYNC=0`
+explicitly disables it. It supports GTK clients advertising
 `_NET_WM_SYNC_REQUEST` and the two-counter `_NET_WM_SYNC_REQUEST_COUNTER` property.
 Patched Vulkan Ember/Frost clients also use these counters after separately
 confirming producer publication. It does not change companion residency policy
@@ -44,6 +45,11 @@ capability remains unchanged.
   owner, preserving unrelated `_NET_SUPPORTED` hints. A replacement worker's
   advertisement cannot be removed by an old owner. Queue overflow or connection
   failure retires this worker instead of silently accepting lost controls.
+- At initial registration and re-exec, the new supporting WM window is
+  published after the feedback worker advertises its verified XSync capability.
+  An existing GTK client refreshes its cached `_NET_SUPPORTED` list when it
+  discovers that new window. The worker attaches its render-loop wake once
+  the backend starts dispatching. [GTK 4.20.3 hint cache](https://github.com/GNOME/gtk/blob/4.20.3/gdk/x11/gdkscreen-x11.c#L1071-L1195)
 
 This is a local-session X11 path. Full odd-frame image freezing, remote-X clock
 calibration, multi-monitor presentation timing and physical scanout validation
@@ -65,8 +71,38 @@ env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-native-test \
 This runs private Xvfb, DBus, home/XDG directories and executable snapshots. It
 does not replace the user's window manager. It requires Xvfb, GLX software
 rendering, dbus-daemon, xdotool, ImageMagick and Pillow. Repeat without
-`--frame-sync`, and without the two fault flags, for the identical-binary
+`--frame-sync` and without the two fault flags for the identical-binary
 negative control.
+
+Verify default startup and JWM re-exec with a single native client from the
+sibling `jcompanion` checkout.
+
+```sh
+XDG_SESSION_ID=eva-native-test python3 -B tests/native_jwm_startup.py \
+  --restart-only --daemon /absolute/jcompaniond --wm /absolute/jwm \
+  --shell /absolute/jsh --host forge=/absolute/forge
+```
+
+Forge and Anvil both recovered in isolated X11 with JWM release SHA-256
+`132f44309f1a1468234c1f53b1414f86b6fd3e214cbcd3d035b703f095886eb2`.
+Both runs observed a new WM IPC listener and WM instance, the same coordinator
+PID, a positive native presentation receipt for clearing the old token, and
+the same companion and host presented under a new epoch. They ran alongside
+other desktop activity. The raw reports are
+`/tmp/eva-native-mmnogx72/default-startup-report.json` and
+`/tmp/eva-native-t0fovola/default-startup-report.json`.
+
+The same JWM release passed the four-host `--restart` probe. Forge → Anvil →
+Ember → Frost → Ember → Anvil → Forge retained one companion identity, and
+Ember submitted one real PTY command through its native composer. The probe
+rearranged the four private windows after re-exec to attribute root pixels
+to separate bounds. It verified the exact previous Forge token in the
+retired set and the same host presented under a new epoch. The report and
+24 sampled frames are at `/tmp/eva-native-7ugc94v5/default-startup-report.json`.
+The case archive at
+`/tmp/eva-family-candidate-2026-11-30-initial/evidence/diagnostics/native-jwm-reexec-four-hosts/`
+includes verified binary paths and SHA-256 values in `binary-inputs.json`,
+native logs, the task marker and the evidence checksums.
 
 The 2026-10-30 source build passed Forge↔Anvil, Ember↔Forge and Frost↔Forge
 round trips, four-second stopped-owner blocking and coordinator SIGKILL/restart

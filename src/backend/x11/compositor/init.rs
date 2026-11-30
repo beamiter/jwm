@@ -1088,6 +1088,7 @@ impl<C: CompositorConnection> Compositor<C> {
             companion_node: None,
             companion_drawn_this_frame: false,
             companion_pending_presentation: None,
+            native_loss_guard: None,
             companion_texture: None,
             eva_texture: None,
             eva_output_probe: crate::backend::eva_x11_output::EvaX11OutputProbe::new(),
