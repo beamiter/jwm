@@ -175,7 +175,7 @@ impl fmt::Display for PreviewError {
             Self::NotText => out.write_str("not a supported plain UTF-8 text file"),
             Self::NotStaticPng => out.write_str("not a supported static PNG"),
             Self::NotJpeg => out.write_str("not a supported JPEG"),
-            Self::NotPcmWave => out.write_str("not a supported 16-bit PCM WAVE file"),
+            Self::NotPcmWave => out.write_str("not a supported 16- or 24-bit PCM WAVE file"),
             Self::WaveLimit => out.write_str("WAVE exceeds quick preview size limits"),
             Self::ImageLimit => out.write_str("image exceeds quick preview size limits"),
             Self::Cancelled => out.write_str("preview cancelled"),

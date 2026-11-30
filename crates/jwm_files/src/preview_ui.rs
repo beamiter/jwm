@@ -149,10 +149,11 @@ enum PreviewPayload {
 
 fn wave_summary(wave: &WavePreview) -> String {
     format!(
-        "WAV · {:.2} 秒 · {} Hz · {} 声道 · 16 位 PCM",
+        "WAV · {:.2} 秒 · {} Hz · {} 声道 · {} 位 PCM",
         wave.frames as f64 / f64::from(wave.sample_rate),
         wave.sample_rate,
-        wave.channels
+        wave.channels,
+        wave.bits_per_sample
     )
 }
 
@@ -828,7 +829,9 @@ impl PreviewState {
                 let message = match error {
                     PreviewError::NotStaticPng => "不是有效的静态 PNG，无法预览。".into(),
                     PreviewError::NotJpeg => "不是受支持的 JPEG，无法预览。".into(),
-                    PreviewError::NotPcmWave => "只支持 16 位单声道或双声道 PCM WAV 预览。".into(),
+                    PreviewError::NotPcmWave => {
+                        "只支持 16 或 24 位单声道或双声道 PCM WAV 预览。".into()
+                    }
                     PreviewError::WaveLimit => "WAV 文件超过快速预览的 8 MiB 限制。".into(),
                     PreviewError::ImageLimit => "图片超过快速预览的大小限制。".into(),
                     PreviewError::NotText | PreviewError::NotRegular => {

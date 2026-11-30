@@ -99,6 +99,7 @@ grep -F 'GTK4 Wayland PNG: native texture appeared and cleared when returning to
 grep -F 'GTK4 Wayland JPEG: native texture honored the selected photo orientation' "$client_log"
 grep -Fx 'GTK4 Wayland WAV preview: exact PCM peaks shown, malformed file refused and old waveform cleared' "$client_log"
 grep -Fx 'GTK4 Wayland WAV preview: FFmpeg extensible PCM mapped at 96000 Hz without playback' "$client_log"
+grep -Fx 'GTK4 Wayland WAV preview: FFmpeg 24-bit stereo PCM showed exact normalized peaks' "$client_log"
 grep -Fx 'GTK4 Wayland move to Trash: default Enter action cancelled without any write' "$client_log"
 grep -Fx 'GTK4 Wayland move to Trash: read and cancel unchanged, fresh write and exact readback' "$client_log"
 grep -Fx 'GTK4 Wayland Trash confirmation: stale Copy disposal kept Restore guarded' "$client_log"

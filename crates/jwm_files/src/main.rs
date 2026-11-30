@@ -4624,7 +4624,12 @@ mod wayland_acceptance {
             include_bytes!("../../jwm_file_core/tests/fixtures/wav-ffmpeg-96000-16frames.wav"),
         )
         .unwrap();
-        fs::write(wavs.join("03-broken.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        fs::write(
+            wavs.join("03-ffmpeg-24.wav"),
+            include_bytes!("../../jwm_file_core/tests/fixtures/wav-ffmpeg-48000-s24-16frames.wav"),
+        )
+        .unwrap();
+        fs::write(wavs.join("04-broken.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
         navigate(&wavs);
         at(&wavs, "01-tone.WAV");
         grid_selection.set_selected(0);
@@ -4672,7 +4677,23 @@ mod wayland_acceptance {
         grid_selection.set_selected(2);
         action("win.quick-preview");
         until(
-            || label("只支持 16 位单声道或双声道 PCM WAV 预览。") && preview_text().is_empty(),
+            || {
+                label("WAV · 0.00 秒 · 48000 Hz · 2 声道 · 24 位 PCM")
+                    && preview_text().as_str()
+                        == "峰值波形（从左到右）\n██▁▁▁···▄▁▁▁█▁▁▁\n\n此预览不播放声音。"
+            },
+            "valid packed FFmpeg 24-bit PCM waveform and metadata",
+        );
+        println!(
+            "GTK4 Wayland WAV preview: FFmpeg 24-bit stereo PCM showed exact normalized peaks"
+        );
+        grid_selection.set_selected(3);
+        action("win.quick-preview");
+        until(
+            || {
+                label("只支持 16 或 24 位单声道或双声道 PCM WAV 预览。")
+                    && preview_text().is_empty()
+            },
             "malformed WAV hidden, no previous waveform",
         );
         println!(
