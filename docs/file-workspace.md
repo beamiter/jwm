@@ -595,8 +595,9 @@ or a global transaction guarantee.
 
 ### Find filenames in subdirectories
 
-**操作 → 查找子目录文件名** searches literal substrings of filenames below
-the loaded local directory. It uses a process-local SQLite index and reads
+**操作 → 查找子目录文件名** (**Ctrl+Shift+F**) searches literal substrings of
+filenames below the loaded local directory. **Ctrl+F** stays in the current
+folder. Recursive search uses a process-local SQLite index and reads
 directory entries and metadata only. Hidden names are excluded. Traversal
 stays on the selected mount and does not follow symlinks. The traversal budget
 is 160,000 observed names (including directory and hidden names), 8,192
