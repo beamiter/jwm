@@ -15,7 +15,7 @@ The output directory must not already exist. Open its `search-root` as the searc
 ## Trial
 
 1. Start at the root with the file manager focused. The trial target is the file under `projects/beta/records`; use `projects/alpha/records` on alternating trials.
-2. Start the clock when invoking the file manager's scoped search. Search for the exact query from the manifest as a **filename substring**, limited to the selected directory and descendants. In JWM Files use **操作 → 查找子目录文件名**. Do not start from a terminal, a known full path, or a preselected result.
+2. Start the clock when invoking the file manager's scoped search. Search for the exact query from the manifest as a **filename substring**, limited to the selected directory and descendants. In JWM Files use **Ctrl+Shift+F** or **操作 → 查找子目录文件名**. Do not start from a terminal, a known full path, or a preselected result.
 3. Record when both intended rows are first visible and distinguishable by path. Also record any in-scope content-only or out-of-scope results; those are incorrect for this mode. If filename filtering or scoped search cannot be configured, report the limitation rather than substituting a different task silently.
 4. Use the app's own reveal/open flow. If none exists, copy the selected result path (or URI) and open it with the file manager or a text viewer; in JWM Files the copy action is **复制完整路径**; include every extra user action. Stop the end-to-end clock once the target's content is visibly open. Check the distinct payload against the manifest. A wrong duplicate, missing row, timeout, or unverified payload is not a successful trial.
 
@@ -35,8 +35,10 @@ export JWM_FILE_SEARCH_PILOT_ROOT=/tmp/jwm-search-100k/search-root
 cd crates/jwm_files
 cargo test --locked --release bench_ui::search_worker_100k -- --exact --ignored --nocapture
 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
-  dbus-run-session -- xvfb-run -a cargo test --locked --release \
-  bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+  bash -eu -c 'export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+    exec cargo test --locked --release \
+      bench_ui::scoped_duplicate_search_pilot -- --exact --ignored --nocapture'
 ```
 
 The tree has 100,000 regular files and 6,007 directories including the root.
@@ -48,9 +50,13 @@ scalar and a missing pair of individually present scalars. It also reports
 process peak RSS growth when procfs provides it. Time per request includes dispatch and reconciliation.
 The worker pilot runs without displaying a GTK window.
 
-The private X11 pilot measures client after-paint for the two distinct
-matching paths and for the controlled viewer. Its first panel in a fresh
-process builds the index. Subsequent newly opened panels may reuse the
-recent root. Preserve the individual trials and distinguish those states
-when reporting performance. Debug CI verifies completeness and behavior;
-calibrate performance thresholds on a fixed release reference machine.
+The private X11 pilot needs `xdotool`. Its first search in a fresh process
+uses XTEST for Ctrl+Shift+F, paste of the exact Unicode query, and Return.
+It measures from Return to client after-paint of both distinct paths;
+the setup and paste are outside that interval. This first panel builds the
+index, but the build starts when the panel opens, before Return. Later
+samples use GTK signals and can reuse the recent index for the same root.
+Keep these measurements separate; the controlled viewer is not an OS
+handler, and GTK client paint does not measure presentation to a monitor.
+Debug CI verifies correctness. Measure comparative performance on a fixed
+release reference machine using the task protocol above.

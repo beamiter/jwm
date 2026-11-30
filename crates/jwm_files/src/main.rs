@@ -992,6 +992,7 @@ fn open_window_with_tabs(
             }
         }
     });
+    app.set_accels_for_action("win.search-subdirectories", &["<Control><Shift>f"]);
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);

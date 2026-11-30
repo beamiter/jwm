@@ -480,7 +480,8 @@ fn keyboard_navigation_benchmark() {
     println!("{samples},0,{median:.3},{max:.3}");
 }
 
-// Controlled signal-to-client-paint probe; neither human input nor a desktop handler.
+// First search uses XTEST keys; remaining samples use controlled GTK signals.
+// These probes measure client paint, not the display or the OS file handler.
 #[test]
 #[ignore = "opt-in search task pilot requiring an owned X11 session and corpus"]
 fn scoped_duplicate_search_pilot() {
@@ -512,6 +513,34 @@ fn scoped_duplicate_search_pilot() {
                         .is_some_and(|label| label.text().as_str() == "▸ projects")
             })
     });
+    let private_display = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY")
+        .expect("run only inside the private Xvfb validation command");
+    assert_eq!(std::env::var_os("DISPLAY"), Some(private_display));
+    assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some());
+    let xdo = |args: &[&str]| {
+        let output = std::process::Command::new("timeout")
+            .args(["5s", "xdotool"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "xdotool {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let focus = |title: &str| {
+        let pid = std::process::id().to_string();
+        let windows = xdo(&["search", "--onlyvisible", "--pid", &pid]);
+        let id = windows
+            .lines()
+            .find(|id| xdo(&["getwindowname", id]) == title)
+            .expect("mapped X11 test window with the exact title and PID");
+        assert_eq!(xdo(&["getwindowpid", id]), pid);
+        xdo(&["windowfocus", "--sync", id]);
+        assert_eq!(xdo(&["getwindowfocus"]), id);
+    };
     let clipboard = display.clipboard();
     let painted = |surface: &gtk::Window| {
         until(|| surface.frame_clock().is_some());
@@ -527,13 +556,21 @@ fn scoped_duplicate_search_pilot() {
     };
     for cycle in 0..3 {
         let first = Instant::now();
-        gtk::prelude::WidgetExt::activate_action(&window, "win.search-subdirectories", None)
-            .unwrap();
-        let panel = app
-            .windows()
-            .into_iter()
-            .find(|w| w.title().as_deref() == Some("JWM Files · 查找子目录文件名"))
-            .expect("native scoped search panel");
+        let panel_title = "JWM Files · 查找子目录文件名";
+        let find_panel = || {
+            app.windows()
+                .into_iter()
+                .find(|w| w.is_mapped() && w.title().as_deref() == Some(panel_title))
+        };
+        if cycle == 0 {
+            focus(&title);
+            xdo(&["key", "--clearmodifiers", "ctrl+shift+f"]);
+        } else {
+            gtk::prelude::WidgetExt::activate_action(&window, "win.search-subdirectories", None)
+                .unwrap();
+        }
+        until(|| find_panel().is_some());
+        let panel = find_panel().expect("mapped native scoped search panel");
         let field = |name: &str| {
             let mut result = None;
             assert!(visit(panel.upcast_ref(), &mut |widget| {
@@ -556,13 +593,25 @@ fn scoped_duplicate_search_pilot() {
             .downcast::<gtk::Button>()
             .unwrap();
         for iteration in 0..2 {
-            let start = if iteration == 0 {
-                first
+            let keyboard = cycle == 0 && iteration == 0;
+            let start = if keyboard {
+                focus(panel_title);
+                clipboard.set_text("机房交接");
+                xdo(&["key", "--clearmodifiers", "ctrl+v"]);
+                until(|| query.text().as_str() == "机房交接");
+                let submitted = Instant::now();
+                xdo(&["key", "--clearmodifiers", "Return"]);
+                submitted
             } else {
-                Instant::now()
+                let start = if iteration == 0 {
+                    first
+                } else {
+                    Instant::now()
+                };
+                query.set_text("机房交接");
+                query.emit_activate();
+                start
             };
-            query.set_text("机房交接");
-            query.emit_activate();
             let names = || {
                 (0..3)
                     .filter_map(|i| results.row_at_index(i))
@@ -586,6 +635,12 @@ fn scoped_duplicate_search_pilot() {
             assert!(results.row_at_index(2).is_none());
             painted(&panel);
             let hits = start.elapsed();
+            if keyboard {
+                println!(
+                    "GTK4 X11 recursive search keyboard: Ctrl+Shift+F and Return painted two exact Unicode paths; submit-to-rows-ms={:.3}",
+                    display_ms(hits)
+                );
+            }
             let want = (cycle + iteration) % expected.len();
             let (relative, expected_body) = expected[want];
             results.select_row(results.row_at_index(want as i32).as_ref());
@@ -617,13 +672,16 @@ fn scoped_duplicate_search_pilot() {
             until(|| label.is_mapped() && label.width() > 0 && label.height() > 0);
             painted(&viewer);
             println!(
-                "JWM Files search pilot: {} {}; signal-to-rows-ms={:.3}; controlled-open-ms={:.3}",
-                if iteration == 0 {
+                "JWM Files search pilot: {} {}; {}-to-rows-ms={:.3}; controlled-open-ms={:.3}",
+                if keyboard {
+                    "keyboard-new-panel"
+                } else if iteration == 0 {
                     "new-panel"
                 } else {
                     "reused-panel"
                 },
                 relative,
+                if keyboard { "submit" } else { "signal" },
                 display_ms(hits),
                 display_ms(start.elapsed()),
             );
