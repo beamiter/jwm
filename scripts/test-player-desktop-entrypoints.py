@@ -5,9 +5,11 @@ Each mode gets a new private D-Bus and Xvfb. Only synthetic fixtures are read.
 The decoder wrapper records options and disables sound, then execs real mpv.
 """
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -32,9 +34,9 @@ def wait(description, probe, timeout=12):
     raise RuntimeError(f'Timed out waiting for {description}: {last!r}')
 
 
-def gdbus(env, method, *args):
+def gdbus(env, method, *args, destination=NAME, object_path=OBJECT):
     result = subprocess.run(['gdbus', 'call', '--session', '--timeout', '2',
-                             '--dest', NAME, '--object-path', OBJECT,
+                             '--dest', destination, '--object-path', object_path,
                              '--method', method, *args], env=env, text=True,
                             capture_output=True, timeout=4)
     if result.returncode:
@@ -44,6 +46,78 @@ def gdbus(env, method, *args):
 
 def property_get(env, interface, name):
     return gdbus(env, 'org.freedesktop.DBus.Properties.Get', interface, name)
+
+
+
+def unique_owner(env):
+    result = gdbus(env, 'org.freedesktop.DBus.GetNameOwner', NAME,
+                   destination='org.freedesktop.DBus', object_path='/org/freedesktop/DBus')
+    return ast.literal_eval(result.strip())[0] if result else None
+
+
+def exact_queue(env):
+    # gdbus prints one variant wrapping the array: (<['file:///...']>,).
+    # Fixtures use ASCII URIs, including percent-escaped spaces.
+    result = property_get(env, 'org.jwm.Player', 'QueuedUrls').strip()
+    if result == '(<@as []>,)':
+        return []
+    if result.startswith('(<[') and result.endswith(']>,)'):
+        return ast.literal_eval(result[2:-3])
+    return None
+
+
+def player_window(env):
+    search = subprocess.run(['xdotool', 'search', '--onlyvisible', '--classname', '^jwm-player$'],
+                            env=env, text=True, capture_output=True, timeout=3)
+    ids = search.stdout.splitlines()
+    if search.returncode or len(ids) != 1 or not ids[0].isdecimal():
+        return None
+    window = ids[0]
+    pid = subprocess.check_output(['xdotool', 'getwindowpid', window],
+                                  env=env, text=True, timeout=3).strip()
+    stats = subprocess.check_output(['xwininfo', '-id', window],
+                                    env=env, text=True, timeout=3)
+    geometry = re.findall(r'^  (?:Width|Height): (\d+)$', stats, re.MULTILINE)
+    if not pid.isdecimal() or len(geometry) != 2:
+        return None
+    return int(window), int(pid), *map(int, geometry)
+
+
+def clip_center_is_green(env, window):
+    # Capture this actual movie window (not the entire screen). One 2×2
+    # sample avoids relying on position, desktop background, or codecs' exact
+    # RGB rounding. The fixture never contains a different green frame.
+    run = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'x11grab',
+                          '-window_id', str(window), '-framerate', '10',
+                          '-i', env['DISPLAY'], '-frames:v', '1',
+                          '-vf', 'crop=2:2:(iw-2)/2:(ih-2)/2,format=rgb24',
+                          '-f', 'rawvideo', '-'], env=env, capture_output=True, timeout=4)
+    return run.returncode == 0 and len(run.stdout) == 12 and all(
+        abs(sample - expected) <= 16
+        for sample, expected in zip(run.stdout, [31, 154, 90] * 4)
+    )
+
+
+def check_warm_video(env, work, logfile):
+    before_owner = wait('unique Music service owner', lambda: unique_owner(env))
+    before_surface = wait('mapped X11 Music surface', lambda: player_window(env))
+    clip = work / 'clip one.mp4'
+    desktop = ROOT / 'bridge/dist/jwm-video.desktop'
+    with logfile.open('a') as log:
+        subprocess.run(['gio', 'launch', str(desktop), str(clip)], env=env,
+                       stdout=log, stderr=log, timeout=5, check=True)
+    wait('ordinary Video launch replaces Music queue exactly',
+         lambda: exact_queue(env) == [clip.as_uri()])
+    wait('now-playing clip metadata',
+         lambda: clip.as_uri() in property_get(env, PLAYER, 'Metadata'))
+    wait('seekable video in the same decoder',
+         lambda: '<true>' in property_get(env, PLAYER, 'CanSeek'))
+    assert unique_owner(env) == before_owner, 'warm launch replaced the Music player D-Bus owner'
+    after_surface = wait('mapped X11 Video surface', lambda: player_window(env))
+    assert after_surface == before_surface, (before_surface, after_surface)
+    wait('unique video pixels in the reused decoder window',
+         lambda: clip_center_is_green(env, after_surface[0]))
+    print('Music to Video: same native window, decoder and geometry; exact clip queue verified')
 
 
 def check_desktop(binary, work, mode, real_mpv):
@@ -113,6 +187,7 @@ def check_desktop(binary, work, mode, real_mpv):
             wait('second track after MPRIS Next',
                  lambda: expected[1] in property_get(env, PLAYER, 'Metadata'))
             assert queue(), 'Next unexpectedly changed queue order'
+            check_warm_video(env, work, output)
         print(f'{desktop.name}: actual {mode} route, decoded synthetic media, queue verified')
     except Exception:
         if output.is_file():
@@ -127,7 +202,7 @@ def make_media(work):
     for source, name, opts in [
         ('sine=frequency=440:duration=30', 'track one.wav', ['-c:a', 'pcm_s16le']),
         ('sine=frequency=880:duration=30', 'track two.wav', ['-c:a', 'pcm_s16le']),
-        ('color=c=0x14242e:s=320x180:r=15:d=30', 'clip one.mp4', ['-c:v', 'mpeg4']),
+        ('color=c=0x1f9a5a:s=320x180:r=15:d=30', 'clip one.mp4', ['-c:v', 'mpeg4']),
     ]:
         subprocess.run([*ffmpeg, source, *opts, str(work / name)], timeout=10, check=True)
 
