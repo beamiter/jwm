@@ -97,17 +97,53 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+      - name: Verify rapid GTK bookmark reopen and worker release
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          test_name=gtk_bookmarks::native_tests::rapid_reopen_discards_pending_snapshots_and_releases_workers
+          cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Detect installed GTK bookmark pilot changes
         id: gtk-bookmark-pilot
+        env:
+          PUSH_BASE: ${{ github.event.before }}
         run: |
-          git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
-          if git diff --quiet HEAD^1 HEAD -- crates/jwm_files/tests/nemo-bookmark-pilot.py crates/jwm_files/src/gtk_bookmarks.rs; then
+          base=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$PUSH_BASE"
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo 'run=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          git rev-parse --verify "${base}^{commit}" >/dev/null
+          if git diff --quiet "$base" HEAD -- \
+            .github/workflows/file-workspace.yml \
+            crates/jwm_files/{Cargo.toml,Cargo.lock} crates/jwm_file_core/{Cargo.toml,Cargo.lock} \
+            crates/jwm_files/tests/nemo-bookmark-pilot.py \
+            crates/jwm_files/src/{gtk_bookmarks.rs,gtk_bookmarks,main.rs,native_path.rs,wake.rs} \
+            crates/jwm_file_core/src/{lib.rs,mkdir.rs,preview.rs,watch.rs}; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
             test "$rc" -eq 1
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
+      - name: Verify bookmark reload after real kernel queue overflow
+        if: steps.gtk-bookmark-pilot.outputs.run == 'true'
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          limit=$(cat /proc/sys/fs/inotify/max_queued_events)
+          if (( limit > 65536 )); then
+            echo "::notice::Skipping real inotify overflow fixture (max_queued_events=$limit exceeds 65536)."
+            exit 0
+          fi
+          test_name=gtk_bookmarks::resource_tests::real_queue_overflow_reloads_snapshot_after_target_event_is_lost
+          cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+          cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Install the private Nemo and Nautilus bookmark writers
         if: steps.gtk-bookmark-pilot.outputs.run == 'true'
         run: bash scripts/ci-install-deps.sh nemo nautilus

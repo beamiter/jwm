@@ -3746,6 +3746,60 @@ mod wayland_acceptance {
         assert!(opened.borrow().is_none());
         assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
 
+        // Split a real XTEST stroke across deletion. The earlier checks press
+        // Space only after the refreshed widgets and their focus have settled.
+        write_bookmarks(&[&left, &sibling]);
+        pane.set_expanded(true);
+        until(|| row_for(&left).is_some(), "reopened held-key fixture");
+        let held = row_for(&left).unwrap();
+        assert!(held.grab_focus());
+        let armed = Rc::new(Cell::new(false));
+        held.connect_activate({
+            let armed = armed.clone();
+            move |button| armed.set(button.has_css_class("keyboard-activating"))
+        });
+        let invalid_click = Rc::new(Cell::new(false));
+        held.connect_clicked({
+            let invalid_click = invalid_click.clone();
+            move |button| {
+                if button.parent().is_none() {
+                    invalid_click.set(true);
+                }
+            }
+        });
+        row_for(&sibling).unwrap().connect_clicked({
+            let invalid_click = invalid_click.clone();
+            move |_| invalid_click.set(true)
+        });
+        let released = Rc::new(Cell::new(false));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_released({
+            let released = released.clone();
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::space {
+                    released.set(true);
+                }
+            }
+        });
+        live.add_controller(keys);
+        xdo(&["keydown", "space"]);
+        until(|| armed.get(), "real Space down reached the focused button");
+        write_bookmarks(&[&sibling]);
+        until(
+            || held.parent().is_none() && pane.is_focus(),
+            "focused row removed with Space still down",
+        );
+        // GTK can complete a long press before the watcher delivers removal.
+        // The original target was valid then. Start the release assertion at
+        // detachment; the signal observers also catch any earlier wrong click.
+        assert!(opened.borrow().as_deref().is_none_or(|path| path == left));
+        *opened.borrow_mut() = None;
+        xdo(&["keyup", "space"]);
+        until(|| released.get(), "Space release reached the window");
+        assert!(opened.borrow().is_none());
+        assert!(!invalid_click.get());
+
         live.close();
         println!(
             "GTK4 X11 live bookmarks keyboard: Space preserved exact same-name focus and never opened a sibling after deletion"

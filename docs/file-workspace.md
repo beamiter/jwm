@@ -312,9 +312,12 @@ so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
 While the section is expanded, changes to the shared bookmark file refresh
-it automatically, including an atomically replaced file or the first creation
-of `gtk-3.0` under an existing config directory. It stops watching when
-collapsed. If the configuration cannot be watched, expand it again to reload.
+it automatically. If part of the configuration path is missing, the worker
+watches for the next component to appear. While idle it checks the watched
+directory’s identity every two seconds, so replacing an ancestor or retargeting
+a directory symlink also refreshes the list. This check does not reread the
+bookmark file when the directory is unchanged. Collapsing the section stops
+the worker. If watch setup fails, expand the section again to reload.
 
 The optional installed-file-manager pilot gives Nemo and Nautilus separate
 Xvfb displays, D-Bus sessions, and temporary profiles. Each application writes
