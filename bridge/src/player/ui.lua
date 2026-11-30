@@ -107,10 +107,23 @@ local function audio_tracks()
     end
     return tracks
 end
+local function active_queue_row(entries)
+    -- mpv's current entry can point at the next selection while a
+    -- different occurrence (even of the same path) is still playing.
+    local fallback
+    for row, entry in ipairs(entries) do
+        if entry.playing then return row end
+        if entry.current then fallback = row end
+    end
+    return fallback
+end
 local function toggle(name)
     panel = panel ~= name and name or nil
     offset, selected = 0, 1
-    if panel == 'Audio tracks' then
+    if panel == 'Queue' then
+        local row = active_queue_row(mp.get_property_native('playlist', {}))
+        if row then selected, offset = row, math.max(0, row - PAGE_ROWS) end
+    elseif panel == 'Audio tracks' then
         for row, track in ipairs(audio_tracks()) do
             if track.selected then
                 selected, offset = row, math.max(0, row - PAGE_ROWS)
@@ -233,10 +246,12 @@ local function items()
         }
     elseif panel == 'Queue' then
         local list = {}
-        for i, entry in ipairs(mp.get_property_native('playlist', {})) do
+        local entries = mp.get_property_native('playlist', {})
+        local active_row = active_queue_row(entries)
+        for i, entry in ipairs(entries) do
             local index = i - 1
             local _, name = utils.split_path(entry.filename or '')
-            list[#list+1] = {label=entry.title or name, current=entry.current,
+            list[#list+1] = {label=entry.title or name, current=i==active_row,
                 action=function()
                     mp.set_property_number('playlist-pos', index)
                     mp.set_property('pause', 'no')
@@ -620,14 +635,15 @@ end
 -- add_key_binding API's complex flag). Keep capture local to our hit regions.
 mp.set_key_bindings({{'MBTN_LEFT',function() mouse_down(); mouse_up() end,mouse_down,mouse_up}},
     'jwm-panel-mouse','force')
-local function move(delta)
-    selected=clamp(selected+delta,1,math.max(1,#items()))
+local function focus_row(row)
+    selected=clamp(row,1,math.max(1,#items()))
     if selected<=offset then offset=selected-1 end
     if selected>offset+PAGE_ROWS then offset=selected-PAGE_ROWS end
     draw()
 end
 mp.set_key_bindings({
-    {'UP',function() move(-1) end}, {'DOWN',function() move(1) end},
+    {'UP',function() focus_row(selected-1) end}, {'DOWN',function() focus_row(selected+1) end},
+    {'HOME',function() focus_row(1) end}, {'END',function() focus_row(math.huge) end},
     {'PGUP',function() page(-1) end}, {'PGDWN',function() page(1) end},
     {'ENTER',function() local item=items()[selected]; if item then item.action(); draw() end end},
     {'ESC',function() panel=nil; draw() end},

@@ -55,9 +55,10 @@ jobs:
       - name: Launch the Music and Video desktop entries with real GIO, player and mpv
         timeout-minutes: 2
         run: /usr/bin/python3 scripts/test-player-desktop-entrypoints.py target/player-desktop/debug/jwm-player
-      - name: Drive the native audio-track picker and verify pause, position and queue
+      - name: Drive native audio-track and queue keyboard interactions
         timeout-minutes: 2
         run: |
           /usr/bin/python3 scripts/test_player_ui.py -v \
             PlayerUI.test_choose_audio_tracks_without_replacing_playback \
+            PlayerUI.test_queue_keyboard_focus_and_endpoints_do_not_start_playback \
             PlayerUI.test_queue_subtitles_mouse_keyboard_and_decoder_fallback

@@ -101,6 +101,29 @@ local ok,err=pcall(function()
     for _=1,10 do key('jwm-panel-keys','DOWN') end
     key('jwm-panel-keys','ENTER'); assert(props['playlist-pos']==11)
     key('jwm-panel-keys','ESC'); assert(not groups['jwm-panel-keys'].enabled)
+    -- A current entry beyond the first page is focused without writing to
+    -- playback. Duplicate display names still represent distinct entries.
+    props.playlist[246].playing=true
+    props.playlist[246].filename=props.playlist[1].filename
+    assert(props.playlist[1].current and props.playlist[1].id~=props.playlist[246].id)
+    props['playlist-pos']=0
+    props.pause=true
+    messages['jwm-queue']()
+    assert(overlay.data:find('240–246 / 300',1,true),'opening reveals the active page')
+    assert(props.pause and props['time-pos']==30 and props['playlist-pos']==0)
+    assert(props.playlist[246].playing,'view must not interrupt the active occurrence')
+    key('jwm-panel-keys','ENTER'); assert(props.playlist[props['playlist-pos']+1].id==246)
+    props.pause=true
+    key('jwm-panel-keys','END')
+    assert(overlay.data:find('294–300 / 300',1,true),'End reveals the final queue rows')
+    assert(props.pause and props['playlist-pos']==245 and props['time-pos']==30)
+    key('jwm-panel-keys','ENTER'); assert(props['playlist-pos']==299)
+    key('jwm-panel-keys','HOME')
+    assert(overlay.data:find('1–7 / 300',1,true),'Home reveals the first queue rows')
+    assert(props['playlist-pos']==299)
+    key('jwm-panel-keys','ENTER'); assert(props['playlist-pos']==0)
+    key('jwm-panel-keys','ESC'); assert(not groups['jwm-panel-keys'].enabled)
+    props.playlist[246].playing=false
     click(682,28); click(700,128); assert(props['playlist-pos']==0)
     props['track-list']={{type='sub',id=7,title='中文 {\\an9}\n字幕'}}
     click(750,28)

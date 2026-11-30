@@ -112,9 +112,11 @@ or press **Ctrl+Alt+A**. The picker identifies tracks by number and shows
 their language and title when present, so duplicate titles can be distinguished.
 Switching tracks keeps the current file, queue and playback position.
 
-Queue entries can be selected directly, with paging for large queues; arrow
-keys and Enter work while a panel is open, Page Up/Down change pages, and Escape
-closes it. Settings includes hardware decoding, subtitle visibility/delay,
+Opening **Queue** brings the playing entry into view, without interrupting
+playback. Use the arrow keys to browse, Page Up/Down to change pages, and
+Home/End to jump to the first or last row. Browsing does not start another file;
+press Enter to play the chosen row or Escape to close the panel.
+Settings includes hardware decoding, subtitle visibility/delay,
 always-on-top, and playback statistics. **Top bar** and **Bottom bar** each offer
 **Auto**, **Always**, and **Hidden** modes in Settings. Auto is the default in
 both windowed and fullscreen playback: after three seconds the bars hide
