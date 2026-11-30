@@ -109,7 +109,7 @@ Animated formats display their first frame. Rotation changes only the view.
 | Home / End | First / last image in the current order (no reload at the endpoint) |
 | Space | Next image |
 | + / - or Ctrl+wheel | Zoom (5%–1600%) |
-| 1 | Original size |
+| 1 | Original size (one image pixel per backing pixel, including HiDPI) |
 | F / 0 | Fit to window |
 | R | Rotate clockwise |
 | F11 / Escape | Toggle / leave fullscreen |

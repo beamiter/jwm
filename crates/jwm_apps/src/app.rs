@@ -697,6 +697,7 @@ impl App {
                 }
             }
             Document::Image(v) => {
+                v.set_device_scale(cr.target().device_scale().0);
                 v.clamp_pan(body.w, body.h);
                 if let Some(image) = &v.image {
                     let (w, h) = v.dimensions();
@@ -704,12 +705,18 @@ impl App {
                     let _ = cr.save();
                     cr.rectangle(body.x, body.y, body.w, body.h);
                     cr.clip();
-                    cr.translate(body.w / 2. + v.pan.0, body.y + body.h / 2. + v.pan.1);
+                    let center =
+                        v.paint_center((body.w / 2. + v.pan.0, body.y + body.h / 2. + v.pan.1));
+                    cr.translate(center.0, center.1);
                     cr.scale(scale, scale);
                     cr.rotate(v.rotation as f64 * std::f64::consts::FRAC_PI_2);
                     cr.translate(-(image.width() as f64) / 2., -(image.height() as f64) / 2.);
                     let _ = cr.set_source_surface(image, 0., 0.);
-                    cr.source().set_filter(cairo::Filter::Bilinear);
+                    cr.source().set_filter(if v.actual_pixels() {
+                        cairo::Filter::Nearest
+                    } else {
+                        cairo::Filter::Bilinear
+                    });
                     let _ = cr.paint();
                     let _ = cr.restore();
                     v.status = format!(
