@@ -54,9 +54,9 @@ mod popup_list;
 mod preview_ui;
 mod primary_list;
 mod properties_ui;
-mod recently_closed_menu;
 #[cfg(all(test, target_os = "linux"))]
 mod recent_tabs_acceptance;
+mod recently_closed_menu;
 #[cfg(all(test, target_os = "linux"))]
 mod rename_batch_acceptance;
 mod rename_batch_ui;
@@ -179,9 +179,7 @@ impl Browser {
                 Destination::Refresh { path, .. } => Destination::Visit(path.clone()),
                 Destination::NewTab { .. }
                 | Destination::NewTabs { .. }
-                | Destination::RevealTab { .. } => {
-                    self.current_tab_destination()
-                }
+                | Destination::RevealTab { .. } => self.current_tab_destination(),
                 destination => destination.clone(),
             },
         )
@@ -699,7 +697,10 @@ fn request_directory_scan(
     };
     let target = guarded.map_or(target, Destination::FirstOpen);
     let path = target.path().to_path_buf();
-    let new_tab = matches!(&target, Destination::NewTab { .. } | Destination::NewTabs { .. });
+    let new_tab = matches!(
+        &target,
+        Destination::NewTab { .. } | Destination::NewTabs { .. }
+    );
     let background_reveal = matches!(&target, Destination::RevealTab { .. });
     if device_release::is_preparing(&path) {
         status.set_text(device_release::PREPARING);
@@ -713,54 +714,56 @@ fn request_directory_scan(
         let options = ListOptions {
             show_hidden: browser.show_hidden || target.includes_hidden_outputs(),
         };
-        let id = match &target {
-            Destination::Observed(directory) | Destination::ObservedOutputs { directory, .. } => {
-                browser.worker.submit_observed_ordered(directory.clone(), options, browser.order)
-            }
-            Destination::RevealTab { directory, .. } => match directory {
-                TabRevealDirectory::Visited(directory) => {
-                    browser.worker.submit_observed_ordered(directory.clone(), options, browser.order)
-                }
-                TabRevealDirectory::Deferred(directory) => {
-                    browser.worker.submit_observed_listed_ordered(
-                        directory.clone(),
-                        Vec::new(),
-                        options,
-                        browser.order,
-                    )
-                }
-            },
-            Destination::Refresh { parent, .. } => browser.worker.submit_refresh_ordered(
-                path.clone(),
-                parent.clone(),
-                options,
-                browser.order,
-            ),
-            Destination::NewTab { directory, .. } => browser.worker.submit_listed_directory_ordered(
-                directory.clone(),
-                options,
-                browser.order,
-            ),
-            Destination::NewTabs { first, following, .. } => browser.worker.submit_observed_listed_ordered(
-                first.clone(),
-                following.clone(),
-                options,
-                browser.order,
-            ),
-            Destination::FirstOpen(directory) => browser.worker.submit_observed_listed_ordered(
-                directory.clone(),
-                Vec::new(),
-                options,
-                browser.order,
-            ),
-            _ => submit_directory(
-                &browser.worker,
-                &path,
-                browser.show_hidden,
-                browser.order,
-                observed,
-            ),
-        };
+        let id =
+            match &target {
+                Destination::Observed(directory)
+                | Destination::ObservedOutputs { directory, .. } => browser
+                    .worker
+                    .submit_observed_ordered(directory.clone(), options, browser.order),
+                Destination::RevealTab { directory, .. } => match directory {
+                    TabRevealDirectory::Visited(directory) => browser
+                        .worker
+                        .submit_observed_ordered(directory.clone(), options, browser.order),
+                    TabRevealDirectory::Deferred(directory) => {
+                        browser.worker.submit_observed_listed_ordered(
+                            directory.clone(),
+                            Vec::new(),
+                            options,
+                            browser.order,
+                        )
+                    }
+                },
+                Destination::Refresh { parent, .. } => browser.worker.submit_refresh_ordered(
+                    path.clone(),
+                    parent.clone(),
+                    options,
+                    browser.order,
+                ),
+                Destination::NewTab { directory, .. } => browser
+                    .worker
+                    .submit_listed_directory_ordered(directory.clone(), options, browser.order),
+                Destination::NewTabs {
+                    first, following, ..
+                } => browser.worker.submit_observed_listed_ordered(
+                    first.clone(),
+                    following.clone(),
+                    options,
+                    browser.order,
+                ),
+                Destination::FirstOpen(directory) => browser.worker.submit_observed_listed_ordered(
+                    directory.clone(),
+                    Vec::new(),
+                    options,
+                    browser.order,
+                ),
+                _ => submit_directory(
+                    &browser.worker,
+                    &path,
+                    browser.show_hidden,
+                    browser.order,
+                    observed,
+                ),
+            };
         if let Some(activation) = browser.activation.take() {
             activation.cancel.cancel();
         }
@@ -944,15 +947,7 @@ fn open_window_with_tabs(
     copy_buffer: &copy_ui::CopyBuffer,
     reveal: Option<RevealRequest>,
 ) {
-    open_window_for_tabs(
-        app,
-        initial_tabs,
-        home,
-        special,
-        copy_buffer,
-        reveal,
-        None,
-    );
+    open_window_for_tabs(app, initial_tabs, home, special, copy_buffer, reveal, None);
 }
 
 fn open_window_for_tabs(
@@ -988,7 +983,10 @@ fn open_window_for_tabs(
     let initial_icons = initial_view.icons && reveal.is_none();
     let initial_destination = if let Some(directory) = &initial_tabs.active().first_open {
         Destination::FirstOpen(directory.clone())
-    } else if let Some(parent) = transfer.as_mut().and_then(|transfer| transfer.parent.take()) {
+    } else if let Some(parent) = transfer
+        .as_mut()
+        .and_then(|transfer| transfer.parent.take())
+    {
         Destination::Refresh {
             path: initial.clone(),
             parent,
@@ -1013,16 +1011,17 @@ fn open_window_for_tabs(
             show_hidden: initial_show_hidden,
         };
         let id = match &initial_destination {
-            Destination::FirstOpen(directory) => {
-                worker.submit_observed_listed_ordered(
-                    directory.clone(),
-                    Vec::new(),
-                    options,
-                    initial_view.order,
-                )
-            }
+            Destination::FirstOpen(directory) => worker.submit_observed_listed_ordered(
+                directory.clone(),
+                Vec::new(),
+                options,
+                initial_view.order,
+            ),
             Destination::Refresh { path, parent } => worker.submit_refresh_ordered(
-                path.clone(), parent.clone(), options, initial_view.order,
+                path.clone(),
+                parent.clone(),
+                options,
+                initial_view.order,
             ),
             Destination::Observed(directory) => {
                 worker.submit_observed_ordered(directory.clone(), options, initial_view.order)
@@ -1399,8 +1398,7 @@ fn open_window_for_tabs(
         &copy_status,
         open_report_destination.clone(),
     );
-    let queue_panel =
-        transfer_queue::Panel::new(&header, &state, &window, open_report_destination);
+    let queue_panel = transfer_queue::Panel::new(&header, &state, &window, open_report_destination);
     row_drag_view.replace(Rc::downgrade(&state));
     folder_context::install(
         &views,
@@ -1557,7 +1555,8 @@ fn open_window_for_tabs(
                 &status,
                 request.indexed.clone(),
                 preserve_current,
-            ) && let Some((id, _)) = state.borrow().pending.as_ref() {
+            ) && let Some((id, _)) = state.borrow().pending.as_ref()
+            {
                 pending.replace(Some((*id, request.tracked(&in_flight))));
             }
         }
@@ -1800,7 +1799,9 @@ fn open_window_for_tabs(
         });
         window.add_action(&open);
     }
-    tabs_batch_ui::install(&window, &views, &state, &selection, &model, &address, &status);
+    tabs_batch_ui::install(
+        &window, &views, &state, &selection, &model, &address, &status,
+    );
     open_with::install(&window, &state, &selection, &status);
     app.set_accels_for_action("win.open-with", &["<Control><Alt>o"]);
     let action = gtk::gio::SimpleAction::new("location", None);
@@ -2015,8 +2016,9 @@ fn open_window_for_tabs(
                 let changed = match name {
                     "new-tab" => browser.tabs.new_next(),
                     "duplicate-current-tab" => browser.tabs.duplicate_after(active),
-                    "duplicate-tab-by-id" => tab_id
-                        .is_some_and(|id| browser.tabs.duplicate_after(id)),
+                    "duplicate-tab-by-id" => {
+                        tab_id.is_some_and(|id| browser.tabs.duplicate_after(id))
+                    }
                     "pin-current-tab" => {
                         let pinned = parameter
                             .and_then(glib::Variant::get::<bool>)
@@ -2024,9 +2026,11 @@ fn open_window_for_tabs(
                         browser.tabs.set_pinned(active, pinned)
                     }
                     "toggle-pin-tab" => tab_id.is_some_and(|id| {
-                        browser.tabs.tab(id).map(|tab| !tab.pinned).is_some_and(
-                            |pinned| browser.tabs.set_pinned(id, pinned),
-                        )
+                        browser
+                            .tabs
+                            .tab(id)
+                            .map(|tab| !tab.pinned)
+                            .is_some_and(|pinned| browser.tabs.set_pinned(id, pinned))
                     }),
                     "close-tab" => browser.tabs.close_active(),
                     "close-tab-by-id" => tab_id.is_some_and(|id| browser.tabs.close(id)),
@@ -2060,7 +2064,10 @@ fn open_window_for_tabs(
                         "reopen-tab" => status.set_text("此窗口没有可恢复的标签页。"),
                         "reopen-closed-tab" => status.set_text("这条关闭记录已失效。"),
                         "close-tab" | "close-tab-by-id"
-                            if browser.tabs.tab(tab_id.unwrap_or(active)).is_some_and(|tab| tab.pinned) =>
+                            if browser
+                                .tabs
+                                .tab(tab_id.unwrap_or(active))
+                                .is_some_and(|tab| tab.pinned) =>
                         {
                             copy_ui::notice(&tab_notice, PINNED_CLOSE);
                         }
@@ -2116,10 +2123,13 @@ fn open_window_for_tabs(
             ("move-tab", ""),
         ] {
             let parameter = match name {
-                "activate-tab" | "close-tab-by-id" | "close-other-tabs" | "close-tabs-to-right"
-                | "duplicate-tab-by-id" | "toggle-pin-tab" | "reopen-closed-tab" => {
-                    Some(glib::VariantTy::UINT64)
-                }
+                "activate-tab"
+                | "close-tab-by-id"
+                | "close-other-tabs"
+                | "close-tabs-to-right"
+                | "duplicate-tab-by-id"
+                | "toggle-pin-tab"
+                | "reopen-closed-tab" => Some(glib::VariantTy::UINT64),
                 "move-tab" => Some(glib::VariantTy::new("(ttb)").expect("tab move parameter")),
                 _ => None,
             };
@@ -2149,7 +2159,10 @@ fn open_window_for_tabs(
         });
         window.add_action(&pin_current);
         let detach = move |id: TabId| {
-            open_tab("detach-tab-by-id", Some(&id.action_parameter().to_variant()));
+            open_tab(
+                "detach-tab-by-id",
+                Some(&id.action_parameter().to_variant()),
+            );
         };
         let (home, special, copy_buffer) =
             (home.to_path_buf(), special.to_vec(), copy_buffer.clone());
@@ -2161,7 +2174,15 @@ fn open_window_for_tabs(
             &view_toggle,
             detach,
             move |app, tabs, transfer| {
-                open_window_for_tabs(app, tabs, &home, &special, &copy_buffer, None, Some(transfer));
+                open_window_for_tabs(
+                    app,
+                    tabs,
+                    &home,
+                    &special,
+                    &copy_buffer,
+                    None,
+                    Some(transfer),
+                );
             },
         );
     }
@@ -2199,7 +2220,10 @@ fn open_window_for_tabs(
             return glib::ControlFlow::Break;
         };
         let mut browser = state.borrow_mut();
-        if browser.pending.as_ref().is_none_or(|(id, _)| *id != initial_scan)
+        if browser
+            .pending
+            .as_ref()
+            .is_none_or(|(id, _)| *id != initial_scan)
             && let Some(transfer) = transfer_pending.take()
         {
             drop(browser);
@@ -2244,9 +2268,10 @@ fn open_window_for_tabs(
             let output_feedback = requested.location_feedback();
             match reply.result {
                 Ok(snapshot) => {
-                    let wrong_transfer_directory = transfer_pending.borrow().as_ref().is_some_and(
-                        |transfer| !transfer.matches_directory(snapshot.local_parent.as_deref()),
-                    );
+                    let wrong_transfer_directory =
+                        transfer_pending.borrow().as_ref().is_some_and(|transfer| {
+                            !transfer.matches_directory(snapshot.local_parent.as_deref())
+                        });
                     if wrong_transfer_directory && let Some(transfer) = transfer_pending.take() {
                         drop(browser);
                         transfer.finish(Err(tab_transfer::DIRECTORY_CHANGED));
@@ -2290,21 +2315,27 @@ fn open_window_for_tabs(
                         browser.wake.signal();
                         return glib::ControlFlow::Continue;
                     }
-                    let output_rows = if let Destination::ObservedOutputs { entries, kind, .. } =
-                        &requested
+                    let output_rows = if let Destination::ObservedOutputs {
+                        entries, kind, ..
+                    } = &requested
                     {
                         let names = entries
                             .iter()
                             .map(|output| output.name.clone())
                             .collect::<Vec<_>>();
                         let rows = snapshot.local_parent.as_ref().and_then(|_| {
-                            selection::reveal_rows(&snapshot.entries, browser.order, &names, |entry| {
-                                entries.iter().any(|output| {
-                                    entry.name == output.name
-                                        && entry.kind == output.kind
-                                        && entry.identity == Some(output.identity)
-                                })
-                            })
+                            selection::reveal_rows(
+                                &snapshot.entries,
+                                browser.order,
+                                &names,
+                                |entry| {
+                                    entries.iter().any(|output| {
+                                        entry.name == output.name
+                                            && entry.kind == output.kind
+                                            && entry.identity == Some(output.identity)
+                                    })
+                                },
+                            )
                         });
                         if rows.is_none() {
                             address.set_text(&native_path::path_text(browser.path()).0);
@@ -2360,23 +2391,35 @@ fn open_window_for_tabs(
                     let includes_hidden_outputs = requested.includes_hidden_outputs();
                     let requested = match requested {
                         Destination::RevealTab {
-                            directory, tab, origin, selection_epoch, startup, ..
+                            directory,
+                            tab,
+                            origin,
+                            selection_epoch,
+                            startup,
+                            ..
                         } => {
                             let current = browser.tabs.active_id() == origin
                                 && browser.selection_epoch.get() == selection_epoch
                                 && !browser.dialog_open
                                 && !device_release::is_preparing(&path)
-                                && browser.tabs.tab(tab).is_some_and(|record| directory.matches(record));
+                                && browser
+                                    .tabs
+                                    .tab(tab)
+                                    .is_some_and(|record| directory.matches(record));
                             if !current
-                                || requested_item.as_ref().is_none_or(|(_, request)| request.expired())
+                                || requested_item
+                                    .as_ref()
+                                    .is_none_or(|(_, request)| request.expired())
                                 || reveal_rows.is_none()
                                 || snapshot.local_parent.is_none()
                             {
-                                let message = if current && requested_item.is_some() && reveal_rows.is_none() {
-                                    "A requested native item was not found in its parent folder"
-                                } else {
-                                    "The background tab reveal was cancelled"
-                                };
+                                let message =
+                                    if current && requested_item.is_some() && reveal_rows.is_none()
+                                    {
+                                        "A requested native item was not found in its parent folder"
+                                    } else {
+                                        "The background tab reveal was cancelled"
+                                    };
                                 status.set_text("无法定位该文件，当前标签页已保留。");
                                 browser.wake.signal();
                                 drop(browser);
@@ -2394,7 +2437,11 @@ fn open_window_for_tabs(
                             background_startup = Some(startup);
                             Destination::Visit(path.clone())
                         }
-                        Destination::NewTab { origin, selection: expected, .. } => {
+                        Destination::NewTab {
+                            origin,
+                            selection: expected,
+                            ..
+                        } => {
                             if browser.tabs.active_id() != origin
                                 || !expected.equals(&selection.selection())
                             {
@@ -2426,7 +2473,9 @@ fn open_window_for_tabs(
                                 return glib::ControlFlow::Continue;
                             }
                             if device_release::is_preparing(&path)
-                                || following.iter().any(|folder| device_release::is_preparing(folder.path()))
+                                || following
+                                    .iter()
+                                    .any(|folder| device_release::is_preparing(folder.path()))
                             {
                                 status.set_text(device_release::PREPARING);
                                 browser.wake.signal();
@@ -2676,9 +2725,9 @@ fn open_window_for_tabs(
                                 item.is_some_and(|item| {
                                     item.position() == anchor
                                         && item.item() == selection.item(anchor)
-                                        && item.child().is_some_and(|child| {
-                                            visible_in_file_view(&child, view)
-                                        })
+                                        && item
+                                            .child()
+                                            .is_some_and(|child| visible_in_file_view(&child, view))
                                 })
                             },
                         );
@@ -2724,12 +2773,9 @@ fn open_window_for_tabs(
             return glib::ControlFlow::Continue;
         }
         if let Some(prefix) = browser.worker.take_preview()
-            && browser
-                .pending
-                .as_ref()
-                .is_some_and(|(id, requested)| {
-                    *id == prefix.id && !matches!(requested, Destination::ObservedOutputs { .. })
-                })
+            && browser.pending.as_ref().is_some_and(|(id, requested)| {
+                *id == prefix.id && !matches!(requested, Destination::ObservedOutputs { .. })
+            })
             && browser.automatic_scan.is_none()
             && reveal_pending
                 .borrow()
@@ -2943,10 +2989,9 @@ fn open_window_for_tabs(
             } else if let Some(transfer) = &work.copy {
                 let detail = &transfer.detail;
                 let text = match &result {
-                    Ok(Some(name)) if work.operation == copy_ui::DUPLICATE_OPERATION => format!(
-                        "已复制为副本：{}",
-                        trash_ui::display_path(name.as_os_str())
-                    ),
+                    Ok(Some(name)) if work.operation == copy_ui::DUPLICATE_OPERATION => {
+                        format!("已复制为副本：{}", trash_ui::display_path(name.as_os_str()))
+                    }
                     Ok(Some(name)) => format!("已复制为副本：{name:?}"),
                     Ok(None) => format!("已复制：{detail}"),
                     Err(error) => error.to_string(),
@@ -3762,8 +3807,15 @@ mod wayland_acceptance {
         }
 
         fn widget_center(window: &gtk::Window, label: &gtk::Label) -> (i32, i32) {
-            hit_center(window, label)
-                .expect("the pointer must hit the actual allocated drag control")
+            hit_center(window, label).unwrap_or_else(|| {
+                panic!(
+                    "pointer cannot hit drag control {:?} in {:?}: mapped={}, bounds={:?}",
+                    label.label(),
+                    window.title(),
+                    label.is_mapped(),
+                    label.compute_bounds(window),
+                )
+            })
         }
 
         let backend = if wayland { "wayland" } else { "x11" };
@@ -4122,17 +4174,22 @@ mod wayland_acceptance {
                     label.is_mapped()
                         && label.label().as_str() == display_name
                         && drag_controller(label).is_some()
+                        && hit_center(&from, label).is_some()
                 })
         };
         until(
-            || row_label(first).is_some() && row_label(second).is_some(),
-            "both distinguishable native rows are realized",
+            || model_position(first).is_some() && model_position(second).is_some(),
+            "both distinguishable native rows are committed",
+        );
+        selection.set_selected(model_position(first).unwrap());
+        until(
+            || row_label(second).is_some(),
+            "source twin has an allocated, hittable drag control after selection",
         );
         let stale_index = model_position(second).unwrap();
         let stale_object = from_model.item(stale_index).unwrap();
         let stale_label = row_label(second).unwrap();
         let stale_drag = drag_controller(&stale_label).unwrap();
-        selection.set_selected(model_position(first).unwrap());
         hover_from(&stale_label, &stale_drag);
         fs::write(
             source.join("00-rebind.txt"),
@@ -4154,10 +4211,13 @@ mod wayland_acceptance {
         assert!(!target.join(first).exists());
         assert!(!target.join(second).exists());
 
-        until(|| row_label(second).is_some(), "newly bound twin rows");
+        selection.set_selected(model_position(first).unwrap());
+        until(
+            || row_label(second).is_some(),
+            "rebound source twin has an allocated, hittable drag control",
+        );
         let fresh_label = row_label(second).unwrap();
         let fresh_drag = drag_controller(&fresh_label).unwrap();
-        selection.set_selected(model_position(first).unwrap());
         hover_from(&fresh_label, &fresh_drag);
         xd(&["mouseup", "1"]);
         until(
@@ -5843,9 +5903,7 @@ mod wayland_acceptance {
             "comparison watcher observed the directory before its removal",
         );
         let removed_row = (0..right_model.n_items())
-            .find(|&row| {
-                right_model.native_name_at(row).as_deref() == removed_child.file_name()
-            })
+            .find(|&row| right_model.native_name_at(row).as_deref() == removed_child.file_name())
             .unwrap();
         fs::remove_dir(&removed_child).unwrap();
         right.emit_by_name::<()>("activate", &[&removed_row]);
@@ -5903,8 +5961,16 @@ mod wayland_acceptance {
         let held_parent = root.join("held-comparison-refresh-parent");
         fs::rename(&refresh_parent, &held_parent).unwrap();
         fs::create_dir_all(&refresh_child).unwrap();
-        fs::write(refresh_child.join("replacement.txt"), b"replacement comparison").unwrap();
-        fs::write(held_parent.join("watched-child/dirty"), b"old directory event").unwrap();
+        fs::write(
+            refresh_child.join("replacement.txt"),
+            b"replacement comparison",
+        )
+        .unwrap();
+        fs::write(
+            held_parent.join("watched-child/dirty"),
+            b"old directory event",
+        )
+        .unwrap();
         until(
             || !paste_right.is_sensitive() && copy_noticed("对照目录已变化，请刷新后再粘贴"),
             "comparison automatic refresh refused an ancestor replacement",
@@ -5919,7 +5985,9 @@ mod wayland_acceptance {
             },
             "explicit comparison refresh opened the replacement",
         );
-        println!("GTK4 Wayland comparison: automatic refresh refused ancestor replacement until explicit refresh");
+        println!(
+            "GTK4 Wayland comparison: automatic refresh refused ancestor replacement until explicit refresh"
+        );
         button("后退").emit_clicked();
         until(
             || {
@@ -5936,7 +6004,10 @@ mod wayland_acceptance {
         fs::remove_dir_all(&refresh_parent).unwrap();
         fs::remove_dir_all(&held_parent).unwrap();
         until(
-            || first_label(&right_model).as_deref() == Some("after.txt") && paste_right.is_sensitive(),
+            || {
+                first_label(&right_model).as_deref() == Some("after.txt")
+                    && paste_right.is_sensitive()
+            },
             "the comparison ancestor fixtures were removed",
         );
         let moved_directory = root.join("moved-right");
