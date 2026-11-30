@@ -62,8 +62,9 @@ done
 [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
 if [[ "$benchmark" == true ]]; then
   # Isolate the timed clients from the smoke compositor and its prior sessions.
-  GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
-    dbus-run-session -- timeout 60s cargo test --locked bench_ui::fresh_window_benchmark -- \
+  GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES="${JWM_FILE_FRESH_WINDOW_SAMPLES:-5}" \
+    JWM_FILE_FRESH_WINDOW_ENTRIES="${JWM_FILE_FRESH_WINDOW_ENTRIES:-10000}" \
+    dbus-run-session -- timeout 150s cargo test --locked bench_ui::fresh_window_benchmark -- \
     --exact --ignored --nocapture
   kill -0 "$weston_pid"
   exit 0

@@ -60,6 +60,10 @@ fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
     }
 }
 
+pub(crate) fn listing_trace_start() -> Option<Instant> {
+    (std::env::var("JWM_FILE_LIST_TRACE").as_deref() == Ok("1")).then(Instant::now)
+}
+
 fn display_ms(value: Duration) -> f64 {
     value.as_secs_f64() * 1_000.0
 }
@@ -96,6 +100,7 @@ fn native_listing_benchmark() {
         address.is_some()
     }));
     let address = address.unwrap();
+    let primary = primary_list(&window);
 
     let navigate = |target: &Path| {
         gtk::prelude::WidgetExt::activate_action(&window, "win.location", None).unwrap();
@@ -103,7 +108,9 @@ fn native_listing_benchmark() {
         address.emit_activate();
     };
     let first_row = |name: &str| {
-        visit(window.upcast_ref(), &mut |widget| {
+        committed_rows(&primary).is_some_and(|model| {
+            model.native_name_at(0).as_deref() == Some(std::ffi::OsStr::new(name))
+        }) && visit(primary.upcast_ref(), &mut |widget| {
             widget.is_mapped()
                 && widget
                     .downcast_ref::<gtk::Label>()
@@ -160,13 +167,90 @@ fn native_listing_benchmark() {
             ranked(95),
             display_ms(results[samples - 1])
         );
-        navigate(&base);
-        until(|| at(&base) && !first_row(&marker));
+        if entries == 100_000 {
+            let model = committed_rows(&primary).unwrap();
+            assert_eq!(model.n_items(), entries as u32);
+            assert_eq!(model.native_name_at(0), Some(marker.as_str().into()));
+            for position in 1..model.n_items() {
+                assert_eq!(
+                    model.native_name_at(position),
+                    Some(format!("entry-{position:06}").into())
+                );
+            }
+            navigate(&base);
+            until(|| at(&base) && model.n_items() == 0);
+            // Keep the GTK main thread in a single input turn. The worker can
+            // run concurrently, but none of the superseded requests may commit.
+            let intermediate = fixture.0.join("middle");
+            let target = fixture.0.join("final");
+            fs::create_dir(&intermediate).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::File::create_new(intermediate.join("middle-only")).unwrap();
+            fs::File::create_new(target.join("final-only")).unwrap();
+            let published = Rc::new(RefCell::new(Vec::new()));
+            let changed = model.connect_items_changed({
+                let published = published.clone();
+                move |model, _, _, _| {
+                    if let Some(name) = model.native_name_at(0) {
+                        published.borrow_mut().push(name);
+                    }
+                }
+            });
+            for destination in [&path, &intermediate, &path, &target] {
+                navigate(destination);
+            }
+            confirm_native_listing(&window, &target, "final-only");
+            assert_eq!(committed_rows(&primary).unwrap(), model);
+            assert_eq!(model.n_items(), 1);
+            assert_eq!(model.native_name_at(0), Some("final-only".into()));
+            let published = published.borrow();
+            assert!(!published.is_empty());
+            assert!(published.iter().all(|name| name == "final-only"));
+            model.disconnect(changed);
+            gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+            until(|| at(&base) && model.n_items() == 0);
+            println!(
+                "files-list-burst 100000/middle/100000/final committed only final; Back returned to baseline"
+            );
+        } else {
+            navigate(&base);
+            until(|| at(&base) && !first_row(&marker));
+        }
         fs::remove_dir_all(path).unwrap();
     }
     window.close();
 }
 
+// The directory tree has its own ListView. Restrict receipts to the main pane's
+// file model so titles, sidebars and stale labels cannot satisfy a row check.
+fn primary_list(window: &gtk::Window) -> gtk::ListView {
+    let mut found = None;
+    visit(window.upcast_ref(), &mut |widget| {
+        let Some(list) = widget.downcast_ref::<gtk::ListView>() else {
+            return false;
+        };
+        let provisional = list
+            .model()
+            .and_downcast::<gtk::NoSelection>()
+            .and_then(|selection| selection.model())
+            .is_some_and(|model| model.is::<row_model::FileRowModel>());
+        if provisional || committed_rows(list).is_some() {
+            found = Some(list.clone());
+            return true;
+        }
+        false
+    });
+    found.expect("primary file pane")
+}
+
+fn committed_rows(list: &gtk::ListView) -> Option<row_model::FileRowModel> {
+    list.model()
+        .and_downcast::<gtk::SingleSelection>()
+        .and_then(|selection| selection.model())
+        .and_downcast::<row_model::FileRowModel>()
+}
+
+const FRESH_FIRST_ROW: &str = "JWM_FILES_FIRST_CORRECT_ROW_PAINTED";
 const FRESH_WINDOW_MARKER: &str = "JWM_FILES_FRESH_WINDOW_PAINTED";
 const FRESH_FILE: &str = "00-fresh-window-probe";
 
@@ -175,8 +259,11 @@ const FRESH_FILE: &str = "00-fresh-window-probe";
 fn fresh_window_child() {
     let fixture = PathBuf::from(std::env::var_os("JWM_FILE_FRESH_WINDOW_ROOT").unwrap());
     assert!(fixture.is_absolute());
+    let child_start = Instant::now();
+    let trace = std::env::var("JWM_FILE_LIST_TRACE").as_deref() == Ok("1");
     eprintln!("fresh-window child: initializing GTK");
     gtk::init().unwrap();
+    let gtk_ready = Instant::now();
     eprintln!("fresh-window child: GTK initialized");
     if let Ok(backend) = std::env::var("GDK_BACKEND") {
         let display = gtk::gdk::Display::default().expect("initialized display");
@@ -191,6 +278,7 @@ fn fresh_window_child() {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gio::Cancellable>).unwrap();
+    let registered = Instant::now();
     eprintln!("fresh-window child: application registered");
     open_window(
         &app,
@@ -199,21 +287,57 @@ fn fresh_window_child() {
         &[],
         &copy_ui::CopyBuffer::default(),
     );
+    let opened = Instant::now();
     eprintln!("fresh-window child: open_window returned");
     let window = app.active_window().unwrap();
     let expected_title = format!("JWM Files · {}", fixture.display());
+    let list = primary_list(&window);
+    let expected: u32 = std::env::var("JWM_FILE_FRESH_WINDOW_ENTRIES")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let first_paint = trace.then(|| {
+        until(|| window.frame_clock().is_some());
+        let clock = window.frame_clock().unwrap();
+        let observed = Rc::new(Cell::new(None));
+        let handler = clock.connect_after_paint({
+            let observed = observed.clone();
+            let list = list.clone();
+            move |_| {
+                if observed.get().is_none()
+                    && visit(list.upcast_ref(), &mut |widget| {
+                        widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                            label.text().as_str() == FRESH_FILE
+                                && widget.width() > 0
+                                && visible_in_file_list(widget, &list)
+                        })
+                    })
+                {
+                    let selection = list.model().expect("visible file model");
+                    observed.set(Some((
+                        selection.n_items(),
+                        selection.is::<gtk::NoSelection>(),
+                    )));
+                    println!("{FRESH_FIRST_ROW}");
+                    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+                }
+            }
+        });
+        (clock, handler, observed)
+    });
     until(|| {
         window.is_mapped()
             && window.title().as_deref() == Some(&expected_title)
-            && visit(window.upcast_ref(), &mut |widget| {
-                widget.is_mapped()
-                    && widget.width() > 0
-                    && widget.height() > 0
-                    && widget
-                        .downcast_ref::<gtk::Label>()
-                        .is_some_and(|label| label.text().as_str() == FRESH_FILE)
+            && committed_rows(&list).is_some_and(|model| model.n_items() == expected)
+            && visit(list.upcast_ref(), &mut |widget| {
+                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                    label.text().as_str() == FRESH_FILE
+                        && widget.width() > 0
+                        && visible_in_file_list(widget, &list)
+                })
             })
     });
+    let allocated = Instant::now();
     eprintln!("fresh-window child: known row allocated");
     let clock = window.frame_clock().expect("mapped Files frame clock");
     let painted = Rc::new(Cell::new(false));
@@ -225,8 +349,44 @@ fn fresh_window_child() {
     until(|| painted.get());
     eprintln!("fresh-window child: confirmed after-paint");
     clock.disconnect(handler);
+    let confirmed = Instant::now();
     println!("{FRESH_WINDOW_MARKER}");
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    if let Some((clock, handler, observed)) = first_paint {
+        clock.disconnect(handler);
+        let (first_rows, provisional) = observed
+            .get()
+            .expect("no correct first row in a painted viewport");
+        let model = committed_rows(&list).unwrap();
+        assert_eq!(model.n_items(), expected);
+        assert_eq!(
+            model.native_name_at(0).as_deref(),
+            Some(std::ffi::OsStr::new(FRESH_FILE))
+        );
+        assert_eq!(
+            model.native_name_at(expected - 1),
+            Some(format!("entry-{:06}", expected - 1).into())
+        );
+        let mut labels = 0usize;
+        visit(list.upcast_ref(), &mut |widget| {
+            labels += usize::from(widget.is::<gtk::Label>());
+            false
+        });
+        if expected >= 10_000 {
+            assert!(
+                (1..2048).contains(&labels),
+                "expected viewport-sized label allocation, got {labels}"
+            );
+        }
+        eprintln!(
+            "files-list-gtk gtk_init_ms={:.3} app_register_ms={:.3} open_window_ms={:.3} open_return_to_committed_row_ms={:.3} committed_row_to_confirmed_paint_ms={:.3} model_rows={expected} realized_labels={labels} first_painted_rows={first_rows} provisional={provisional}",
+            display_ms(gtk_ready - child_start),
+            display_ms(registered - gtk_ready),
+            display_ms(opened - registered),
+            display_ms(allocated - opened),
+            display_ms(confirmed - allocated)
+        );
+    }
     window.close();
 }
 
@@ -251,7 +411,8 @@ fn fresh_window_benchmark() {
     // fixture is reused; this does not flush kernel disk caches.
     let executable = std::env::current_exe().unwrap();
     let mut result = Vec::with_capacity(samples);
-    for _ in 0..samples {
+    let mut first_rows = Vec::new();
+    for sample in 1..=samples {
         let mut command = Command::new(&executable);
         command
             .args([
@@ -262,17 +423,19 @@ fn fresh_window_benchmark() {
                 "--test-threads=1",
             ])
             .env("JWM_FILE_FRESH_WINDOW_ROOT", &fixture.0)
+            .env("JWM_FILE_FRESH_WINDOW_ENTRIES", entries.to_string())
             .stdout(Stdio::piped());
         let (send, receive) = mpsc::sync_channel(1);
         let start = Instant::now();
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let read = thread::spawn(move || {
-            let mut sent = false;
+            let mut first_row = None;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if !sent && line.contains(FRESH_WINDOW_MARKER) {
-                    sent = true;
-                    let _ = send.send(start.elapsed());
+                if line.ends_with(FRESH_FIRST_ROW) {
+                    first_row = Some(start.elapsed());
+                } else if line.ends_with(FRESH_WINDOW_MARKER) {
+                    let _ = send.send((start.elapsed(), first_row));
                 }
             }
         });
@@ -289,9 +452,33 @@ fn fresh_window_benchmark() {
             thread::sleep(Duration::from_millis(2));
         };
         read.join().unwrap();
-        let latency = measurement.expect("fresh Files never confirmed a painted listing");
+        let (latency, first) = measurement.expect("fresh Files never confirmed a painted listing");
         assert!(status.success(), "fresh Files child exited with {status}");
+        println!(
+            "files-list-sample sample={sample} entries={entries} committed_paint_ms={:.3}",
+            display_ms(latency)
+        );
+        if let Some(first) = first {
+            first_rows.push(first);
+            println!(
+                "files-list-sample sample={sample} entries={entries} first_correct_paint_ms={:.3}",
+                display_ms(first)
+            );
+        }
         result.push(latency);
+    }
+    if std::env::var("JWM_FILE_LIST_TRACE").as_deref() == Ok("1") {
+        assert_eq!(
+            first_rows.len(),
+            samples,
+            "missing traced first-row paint receipt"
+        );
+        first_rows.sort_unstable();
+        println!(
+            "files-list-first-correct samples={samples} p50_ms={:.3} p95_ms={:.3}",
+            display_ms(first_rows[samples.div_ceil(2) - 1]),
+            display_ms(first_rows[(samples * 95).div_ceil(100) - 1]),
+        );
     }
     result.sort_unstable();
     let ranked = |rank: usize| display_ms(result[(samples * rank).div_ceil(100) - 1]);

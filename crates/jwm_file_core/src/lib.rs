@@ -105,7 +105,7 @@ pub use preview::{
 pub use rename::{RenameError, RenameReceipt};
 #[cfg(target_os = "linux")]
 pub use scan_worker::WatchNotice;
-pub use scan_worker::{ScanId, ScanReply, ScanWorker};
+pub use scan_worker::{ScanId, ScanPreview, ScanReply, ScanWorker};
 #[cfg(target_os = "linux")]
 pub use session_state_file::{
     FILES_TAB_STATE_CAP, open_files_state_root, read_files_tab_state, write_files_tab_state,
@@ -245,6 +245,19 @@ pub trait FileProvider: Send + Sync {
         options: ListOptions,
         cancellation: &Cancellation,
     ) -> Result<DirectorySnapshot, ListError>;
+
+    /// Opt-in presentation hint for the primary list. A provider may publish one
+    /// fully observed, globally sorted prefix before returning the complete result.
+    /// Providers without this capability simply return the usual watched snapshot.
+    fn list_with_preview(
+        &self,
+        location: &Location,
+        options: ListOptions,
+        cancellation: &Cancellation,
+        _publish: &mut dyn FnMut(Vec<FileEntry>),
+    ) -> Result<DirectorySnapshot, ListError> {
+        self.list_with_watch(location, options, cancellation)
+    }
 
     /// Providers that can watch may arm a watch before reading a snapshot.
     fn list_with_watch(

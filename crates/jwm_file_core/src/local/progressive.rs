@@ -1,0 +1,291 @@
+//! Ordered presentation prefix for the primary browser. Names must all be known
+//! before publishing: a directory added at the end of readdir can sort first.
+use super::read_entry;
+use crate::{Cancellation, DirectoryHandle, FileEntry, FileKind, ListError};
+use rustix::fs::FileType;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::ffi::{CStr, CString};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use std::vec::IntoIter;
+
+const PREFIX_ROWS: usize = 64;
+const PREVIEW_THRESHOLD: usize = 512;
+const SORT_RUN: usize = 1024;
+
+// Directory group, native name, optional index into DT_UNKNOWN observations.
+// CString compares native bytes and can be passed directly to fstatat.
+type SortKey = (bool, CString, Option<usize>);
+
+pub(super) struct Names {
+    runs: Vec<Vec<SortKey>>,
+    count: usize,
+    fallback: Vec<Option<FileEntry>>,
+    fallback_stats: usize,
+    trace_start: Option<Instant>,
+}
+
+impl Names {
+    pub(super) fn new() -> Self {
+        Self {
+            runs: Vec::new(),
+            count: 0,
+            fallback: Vec::new(),
+            fallback_stats: 0,
+            trace_start: (std::env::var_os("JWM_FILE_LIST_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Instant::now),
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        parent: &DirectoryHandle,
+        path: &Path,
+        name: &CStr,
+        dtype: FileType,
+    ) -> bool {
+        let (is_dir, observed) = if dtype == FileType::Unknown {
+            self.fallback_stats += 1;
+            let Some(entry) = read_entry(parent, path, name) else {
+                return false;
+            };
+            let is_dir = entry.kind == FileKind::Directory;
+            let index = self.fallback.len();
+            self.fallback.push(Some(entry));
+            (is_dir, Some(index))
+        } else {
+            (dtype == FileType::Directory, None)
+        };
+        if self.count.is_multiple_of(SORT_RUN) {
+            self.runs.push(Vec::new());
+        }
+        self.runs
+            .last_mut()
+            .unwrap()
+            .push((!is_dir, name.to_owned(), observed));
+        self.count += 1;
+        true
+    }
+
+    pub(super) fn hydrate(
+        mut self,
+        parent: &DirectoryHandle,
+        path: &Path,
+        cancel: &Cancellation,
+        skipped: &mut usize,
+        publish: &mut dyn FnMut(Vec<FileEntry>),
+    ) -> Result<Vec<FileEntry>, ListError> {
+        let enumerated = self.count;
+        let enumeration_end = self.trace_start.map(|_| Instant::now());
+        let mut sorted = OrderedNames::new(self.runs, cancel)?;
+        let sort_end = self.trace_start.map(|_| Instant::now());
+        let mut merge_time = Duration::ZERO;
+        let mut prefix_time = Duration::ZERO;
+        let mut tail_time = Duration::ZERO;
+        let mut prefix_rows = 0;
+        let mut entries = Vec::with_capacity(enumerated);
+        let mut batch = Vec::new();
+        loop {
+            cancel.check()?;
+            // Pull only enough keys to fill the publishable prefix. After that
+            // it is safe to amortize the merge and timing overhead in larger batches.
+            let awaiting_prefix = prefix_rows == 0 && enumerated >= PREVIEW_THRESHOLD;
+            let quota = if awaiting_prefix {
+                PREFIX_ROWS - entries.len()
+            } else {
+                256
+            };
+            let started = self.trace_start.map(|_| Instant::now());
+            batch.extend(sorted.by_ref().take(quota));
+            let merged = self.trace_start.map(|_| Instant::now());
+            if let (Some(start), Some(end)) = (started, merged) {
+                merge_time += end - start;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            for (non_directory, name, observed) in batch.drain(..) {
+                cancel.check()?;
+                let entry = match observed {
+                    Some(index) => self.fallback[index].take(),
+                    None => read_entry(parent, path, &name),
+                };
+                // A concurrent rename may change the directory group after readdir.
+                // Count the race, never publish a misordered row. A pre-armed watch
+                // schedules a fresh scan on change.
+                let Some(entry) =
+                    entry.filter(|e| (e.kind != FileKind::Directory) == non_directory)
+                else {
+                    *skipped += 1;
+                    continue;
+                };
+                entries.push(entry);
+            }
+            if let Some(merged) = merged {
+                if awaiting_prefix {
+                    prefix_time += merged.elapsed();
+                } else {
+                    tail_time += merged.elapsed();
+                }
+            }
+            if awaiting_prefix && entries.len() == PREFIX_ROWS {
+                prefix_rows = entries.len();
+                check_route(parent, path)?;
+                publish(entries.clone());
+            }
+        }
+        cancel.check()?;
+        check_route(parent, path)?;
+        if let (Some(start), Some(enumerated_at), Some(sorted_at)) =
+            (self.trace_start, enumeration_end, sort_end)
+        {
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+            eprintln!(
+                "files-list-scan enumerated={enumerated} fallback_stats={} enumerate_ms={:.3} sort_ms={:.3} merge_ms={:.3} prefix_metadata_ms={:.3} tail_metadata_ms={:.3} prefix_rows={prefix_rows} complete_rows={} skipped={}",
+                self.fallback_stats,
+                ms(start, enumerated_at),
+                ms(enumerated_at, sorted_at),
+                merge_time.as_secs_f64() * 1000.0,
+                prefix_time.as_secs_f64() * 1000.0,
+                tail_time.as_secs_f64() * 1000.0,
+                entries.len(),
+                *skipped,
+            );
+        }
+        Ok(entries)
+    }
+}
+
+// Listing is descriptor-relative, but opening a visible ordinary file may later
+// use its displayed path. Refuse to publish a snapshot from a replaced parent.
+fn check_route(parent: &DirectoryHandle, path: &Path) -> Result<(), ListError> {
+    let source = match DirectoryHandle::open(path) {
+        Ok(current) if current.identity() == parent.identity() => return Ok(()),
+        Ok(_) => std::io::Error::other("directory changed during listing"),
+        Err(source) => source,
+    };
+    Err(ListError::ReadDirectory {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+// Bound the longest uninterrupted sort even on a directory with millions of
+// names. Merge runs using the same (directory, raw bytes) key as each run.
+enum OrderedNames {
+    Single(IntoIter<SortKey>),
+    Merge {
+        runs: Vec<IntoIter<SortKey>>,
+        heads: BinaryHeap<Reverse<(SortKey, usize)>>,
+    },
+}
+
+impl OrderedNames {
+    fn new(mut chunks: Vec<Vec<SortKey>>, cancel: &Cancellation) -> Result<Self, ListError> {
+        cancel.check()?;
+        if chunks.len() <= 1 {
+            let mut names = chunks.pop().unwrap_or_default();
+            names.sort_unstable();
+            return Ok(Self::Single(names.into_iter()));
+        }
+        let mut runs = Vec::with_capacity(chunks.len());
+        let mut heads = BinaryHeap::with_capacity(chunks.len());
+        for mut run in chunks {
+            cancel.check()?;
+            run.sort_unstable();
+            let mut run = run.into_iter();
+            heads.push(Reverse((run.next().unwrap(), runs.len())));
+            runs.push(run);
+        }
+        Ok(Self::Merge { runs, heads })
+    }
+}
+
+impl Iterator for OrderedNames {
+    type Item = SortKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(names) => names.next(),
+            Self::Merge { runs, heads } => {
+                let Reverse((name, index)) = heads.pop()?;
+                if let Some(next) = runs[index].next() {
+                    heads.push(Reverse((next, index)));
+                }
+                Some(name)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_one_hundred_thousand_native_names_without_missing_any_row() {
+        // A complete oracle for a reverse-created directory with multiple runs
+        // and interleaved directory/file groups.
+        let mut chunks = Vec::new();
+        let mut keys = (0..100_000)
+            .rev()
+            .map(|n| (n % 17 != 0, CString::new(format!("{n:06}")).unwrap(), None));
+        while keys.len() != 0 {
+            chunks.push(keys.by_ref().take(SORT_RUN).collect());
+        }
+        let sorted: Vec<_> = OrderedNames::new(chunks, &Cancellation::default())
+            .unwrap()
+            .collect();
+        let expected = (0..100_000)
+            .step_by(17)
+            .chain((0..100_000).filter(|n| n % 17 != 0));
+        assert_eq!(sorted.len(), 100_000);
+        for ((group, name, _), n) in sorted.into_iter().zip(expected) {
+            assert_eq!(group, n % 17 != 0);
+            assert_eq!(name.as_bytes(), format!("{n:06}").as_bytes());
+        }
+    }
+
+    #[test]
+    fn unknown_dirent_type_uses_the_nofollow_observation_for_sort_and_metadata() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("jwm-unknown-dirent-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let parent = DirectoryHandle::open(&path).unwrap();
+        fs::create_dir(path.join("z")).unwrap();
+        symlink("z", path.join("a")).unwrap();
+        let mut names = Names::new();
+        assert!(names.push(&parent, &path, c"a", FileType::Unknown));
+        assert!(names.push(&parent, &path, c"z", FileType::Unknown));
+        fs::remove_dir(path.join("z")).unwrap();
+        fs::remove_file(path.join("a")).unwrap();
+        let mut skipped = 0;
+        let entries = names
+            .hydrate(
+                &parent,
+                &path,
+                &Cancellation::default(),
+                &mut skipped,
+                &mut |_| {
+                    panic!("small directory unexpectedly emitted a provisional frame");
+                },
+            )
+            .unwrap();
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(entries[0].name, "z");
+        assert_eq!(entries[0].kind, FileKind::Directory);
+        assert_eq!(entries[1].name, "a");
+        assert_eq!(entries[1].kind, FileKind::Symlink);
+        assert!(entries.iter().all(|entry| entry.identity.is_some()));
+    }
+}

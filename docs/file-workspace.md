@@ -34,7 +34,7 @@ entries. It reuses a fixture with warm OS caches and includes test
 harness startup. The CI run uses five samples for coverage, not a
 release latency gate. This is not a production cold-disk or hardware result.
 
-CI also runs five fresh clients per backend against the same shape of
+The original CI pilot ran five fresh clients per backend against the same shape of
 10,000-entry directory: one distinctive first file and 9,999 other files.
 It verifies the actual GTK backend (X11 under Xvfb, native Wayland under a
 private Weston compositor) and waits for the known row to be allocated and
@@ -42,6 +42,38 @@ the client frame to paint. This measures time to first useful client paint
 with warm OS caches, not all rows being laid out, cold storage I/O, physical
 presentation, or an X11-versus-Wayland ranking. Set
 `JWM_FILE_FRESH_WINDOW_ENTRIES=10000` to select the larger fixture locally.
+
+For a 100,000-entry startup run, set `JWM_FILE_FRESH_WINDOW_ENTRIES=100000`.
+Set `JWM_FILE_LIST_TRACE=1` for the diagnostic arm. It records two
+spawn-to-client acknowledgements for each process. The first requires the
+known file label inside the primary viewport during GTK after-paint. The
+second uses the original committed title, allocated label and requested
+after-paint. The same frame can satisfy both. The diagnostic log records
+whether the first frame showed a provisional prefix, how many model rows
+were available then, and how many label widgets exist at full commit.
+It checks the final count and both end names. Diagnostic logs time the
+model swap and synchronous `items_changed` notification, the synchronous
+list/grid attachment, and the GTK intervals up to the confirmed paint.
+GTK may realize rows and lay them out later in the frame. Startup opens the
+scan before constructing the window, so worker stage durations overlap
+with GTK setup. Interpret each clock within its own sample. Compare the
+untraced 10,000-entry committed-paint arms directly with #417.
+
+From `crates/jwm_files`, run either backend on its own private display:
+
+```sh
+JWM_FILE_LIST_TRACE=1 JWM_FILE_FRESH_WINDOW_ENTRIES=100000 JWM_FILE_FRESH_WINDOW_SAMPLES=20 \
+  bash tests/wayland-smoke.sh --fresh-benchmark
+GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_LIST_TRACE=1 \
+  JWM_FILE_FRESH_WINDOW_ENTRIES=100000 JWM_FILE_FRESH_WINDOW_SAMPLES=20 \
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+  cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+```
+
+The warm X11 navigation benchmark separately checks every sorted native
+name at 100,000 entries, submits a burst of four address changes before
+the UI consumes scan replies, and verifies the only committed destination
+and the Back target. These checks run outside the timing samples.
 
 A separate keyboard measurement in private X11 starts a fresh Files test
 window, waits for a confirmed ready listing, then sends one **Ctrl+L** and
@@ -788,12 +820,15 @@ This is not a hardware performance or JWM compositor acceptance test.
 
 ### Large-directory row model
 
-A directory snapshot publishes its complete row count in one GTK model
+The primary Linux browser can first display a read-only sorted prefix. The
+completed directory snapshot publishes its full row count in one GTK model
 change. Label objects are created when the view requests them, rather than
 prebuilding one object per item. The model retains only weak references to
 live row objects and does not obtain any filesystem metadata on the UI
 thread. Ordering and action paths still come from the provider snapshot.
-The large-fixture test covers 100,000 rows and the last item. It does not
+The [large directory design, paired provider results and regression matrix](benchmarks/files-listing-2026-11-30/README.md)
+describe generation checks and the two paint endpoints. The large-fixture model
+test covers 100,000 rows and the last item. It does not
 measure filesystem latency or the time to present a frame.
 
 ### List and icon views

@@ -203,6 +203,32 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+      - name: Trace first useful and committed listing paints at 10k and 100k
+        working-directory: crates/jwm_files
+        timeout-minutes: 6
+        env:
+          JWM_FILE_FRESH_WINDOW_SAMPLES: '5'
+          JWM_FILE_LIST_TRACE: '1'
+        run: |
+          git rev-parse HEAD
+          rustc -V
+          uname -srmo
+          pkg-config --modversion gtk4
+          findmnt -n -o FSTYPE -T "${TMPDIR:-/tmp}"
+          for entries in 10000 100000; do
+            export JWM_FILE_FRESH_WINDOW_ENTRIES="$entries"
+            bash tests/wayland-smoke.sh --fresh-benchmark
+            GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+          done
+      - name: Verify provisional list and grid selection boundaries under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            cargo test --locked listing_preview::tests::preview_preserves_committed_models_and_selection -- --exact --ignored --nocapture
       - name: Measure real keyboard directory navigation in private X11
         working-directory: crates/jwm_files
         timeout-minutes: 3
