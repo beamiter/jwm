@@ -207,3 +207,122 @@ fn indexed_scan_keeps_the_original_route_as_well_as_parent_and_item_identity() {
     symlink(&relocated, &branch).unwrap();
     assert!(scan().is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn progressive_prefix_matches_full_native_order_and_tail_counts_races() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let root = Fixture::new();
+    // Created last, but this native directory and the invalid-UTF8 name both
+    // sort in the prefix. A dangling link keeps its own identity.
+    for n in (0..1100).rev() {
+        fs::File::create(root.0.join(format!("m{n:04}"))).unwrap();
+    }
+    fs::create_dir(root.0.join("z-dir")).unwrap();
+    fs::write(root.0.join(OsStr::from_bytes(b"a\xff")), b"raw").unwrap();
+    fs::hard_link(
+        root.0.join(OsStr::from_bytes(b"a\xff")),
+        root.0.join("alias"),
+    )
+    .unwrap();
+    fs::write(root.0.join(".hidden"), b"hidden").unwrap();
+    symlink("missing-target", root.0.join("b-link")).unwrap();
+    let reference = LocalProvider
+        .list(
+            &root.location(),
+            ListOptions::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+    let mut published = None;
+    let changed = root.0.join("m1099");
+    let absent = root.0.join("m1098");
+    let final_snapshot = LocalProvider
+        .list_with_preview(
+            &root.location(),
+            ListOptions::default(),
+            &Cancellation::default(),
+            &mut |prefix| {
+                assert!(published.is_none());
+                assert_eq!(prefix.len(), 64);
+                assert_eq!(prefix, reference.entries[..64]);
+                published = Some(prefix);
+                fs::remove_file(&changed).unwrap();
+                fs::create_dir(&changed).unwrap();
+                fs::remove_file(&absent).unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(published.unwrap(), final_snapshot.entries[..64]);
+    // DT_UNKNOWN filesystems need to observe entries while classifying. Those
+    // snapshots already observed these two names; d_type filesystems see the
+    // replacement and removal while hydrating the tail.
+    assert!(final_snapshot.skipped_entries <= 2);
+    let expected: Vec<_> = reference
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            final_snapshot
+                .entries
+                .binary_search_by(|candidate| {
+                    (candidate.kind != FileKind::Directory, &candidate.name)
+                        .cmp(&(entry.kind != FileKind::Directory, &entry.name))
+                })
+                .is_ok()
+        })
+        .collect();
+    assert_eq!(final_snapshot.entries, expected);
+    assert_eq!(
+        final_snapshot.entries.len() + final_snapshot.skipped_entries,
+        1104
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelling_from_sorted_prefix_stops_tail_publication() {
+    let root = Fixture::new();
+    for n in 0..600 {
+        fs::File::create(root.0.join(n.to_string())).unwrap();
+    }
+    let cancel = Cancellation::default();
+    let mut prefixes = 0;
+    let result = LocalProvider.list_with_preview(
+        &root.location(),
+        ListOptions::default(),
+        &cancel,
+        &mut |_| {
+            prefixes += 1;
+            cancel.cancel();
+        },
+    );
+    assert!(matches!(result, Err(ListError::Cancelled)));
+    assert_eq!(prefixes, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaces_displayed_parent_between_prefix_and_completion() {
+    let root = Fixture::new();
+    let displayed = root.0.join("displayed");
+    fs::create_dir(&displayed).unwrap();
+    for n in 0..600 {
+        fs::File::create(displayed.join(n.to_string())).unwrap();
+    }
+    let mut prefixes = 0;
+    let result = LocalProvider.list_with_preview(
+        &Location::Local(displayed.clone()),
+        ListOptions::default(),
+        &Cancellation::default(),
+        &mut |_| {
+            prefixes += 1;
+            fs::rename(&displayed, root.0.join("relocated")).unwrap();
+            fs::create_dir(&displayed).unwrap();
+        },
+    );
+    assert_eq!(prefixes, 1);
+    assert!(matches!(result, Err(ListError::ReadDirectory {path, ..}) if path == displayed));
+}

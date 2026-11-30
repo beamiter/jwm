@@ -114,6 +114,8 @@ impl FileRowModel {
     pub(crate) fn replace(&self, entries: Arc<Vec<FileEntry>>) {
         use glib::subclass::prelude::ObjectSubclassIsExt;
 
+        #[cfg(all(test, target_os = "linux"))]
+        let started = crate::bench_ui::listing_trace_start();
         let old_count = self.n_items();
         {
             let mut state = self.imp().state.borrow_mut();
@@ -124,6 +126,13 @@ impl FileRowModel {
         let new_count = self.n_items();
         if old_count != 0 || new_count != 0 {
             self.items_changed(0, old_count, new_count);
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(start) = started {
+            eprintln!(
+                "files-list-model old_rows={old_count} new_rows={new_count} replace_notify_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
     }
 }

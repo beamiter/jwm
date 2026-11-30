@@ -1,4 +1,6 @@
-use crate::{Cancellation, DirectorySnapshot, FileProvider, ListError, ListOptions, Location};
+use crate::{
+    Cancellation, DirectorySnapshot, FileEntry, FileProvider, ListError, ListOptions, Location,
+};
 #[cfg(target_os = "linux")]
 use crate::{DirectoryChange, DirectoryWatch};
 use std::io;
@@ -7,6 +9,12 @@ use std::thread;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanId(u64);
+
+/// A transient rendering hint. Only the final ScanReply commits navigation.
+pub struct ScanPreview {
+    pub id: ScanId,
+    pub entries: Vec<FileEntry>,
+}
 
 pub struct ScanReply {
     pub id: ScanId,
@@ -39,6 +47,7 @@ struct State {
     pending: Option<Request>,
     active: Option<Cancellation>,
     ready: Option<ScanReply>,
+    preview: Option<ScanPreview>,
     #[cfg(target_os = "linux")]
     notice: Option<WatchNotice>,
     stopping: bool,
@@ -62,11 +71,26 @@ impl ScanWorker {
         provider: impl FileProvider + 'static,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::spawn(provider, notify, false)
+    }
+
+    pub fn start_progressive_notifying(
+        provider: impl FileProvider + 'static,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn(provider, notify, true)
+    }
+
+    fn spawn(
+        provider: impl FileProvider + 'static,
+        notify: impl Fn() + Send + 'static,
+        progressive: bool,
+    ) -> io::Result<Self> {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let inner = Arc::clone(&shared);
         thread::Builder::new()
             .name("jwm-file-scan".into())
-            .spawn(move || run(&inner, provider, notify))?;
+            .spawn(move || run(&inner, provider, notify, progressive))?;
         Ok(Self { shared })
     }
 
@@ -91,7 +115,9 @@ impl ScanWorker {
         if let Some(active) = &state.active {
             active.cancel();
         }
-        state.ready = None;
+        // A ready result can own 100k rows. Invalidate it by generation now;
+        // the worker reclaims it when it takes the next request.
+        state.preview = None;
         state.pending = Some(Request {
             id,
             target,
@@ -112,13 +138,21 @@ impl ScanWorker {
             .take()
     }
 
-    pub fn take_reply(&self) -> Option<ScanReply> {
+    pub fn take_preview(&self) -> Option<ScanPreview> {
         self.shared
             .0
             .lock()
             .expect("scan mailbox poisoned")
-            .ready
+            .preview
             .take()
+    }
+
+    pub fn take_reply(&self) -> Option<ScanReply> {
+        let mut state = self.shared.0.lock().expect("scan mailbox poisoned");
+        if state.ready.as_ref()?.id.0 != state.latest {
+            return None;
+        }
+        state.ready.take()
     }
 }
 
@@ -136,12 +170,17 @@ impl Drop for ScanWorker {
     }
 }
 
-fn run(shared: &(Mutex<State>, Condvar), provider: impl FileProvider, notify: impl Fn()) {
+fn run(
+    shared: &(Mutex<State>, Condvar),
+    provider: impl FileProvider,
+    notify: impl Fn(),
+    progressive: bool,
+) {
     let (mailbox, wake) = shared;
     #[cfg(target_os = "linux")]
     let mut watch = None::<(ScanId, DirectoryWatch)>;
     loop {
-        let request = {
+        let (request, superseded) = {
             let state = mailbox.lock().expect("scan mailbox poisoned");
             #[cfg(target_os = "linux")]
             let watched = watch.is_some();
@@ -162,8 +201,10 @@ fn run(shared: &(Mutex<State>, Condvar), provider: impl FileProvider, notify: im
             }
             let request = state.pending.take();
             state.active = request.as_ref().map(|req| req.cancel.clone());
-            request
+            let superseded = request.as_ref().and_then(|_| state.ready.take());
+            (request, superseded)
         };
+        drop(superseded);
         let Some(request) = request else {
             #[cfg(target_os = "linux")]
             if let Some((id, directory_watch)) = &watch {
@@ -189,6 +230,22 @@ fn run(shared: &(Mutex<State>, Condvar), provider: impl FileProvider, notify: im
             continue;
         };
         let result = match request.target {
+            ScanTarget::Location(location) if progressive => provider.list_with_preview(
+                &location,
+                request.options,
+                &request.cancel,
+                &mut |entries| {
+                    let mut state = mailbox.lock().expect("scan mailbox poisoned");
+                    if !state.stopping && request.id.0 == state.latest {
+                        state.preview = Some(ScanPreview {
+                            id: request.id,
+                            entries,
+                        });
+                        drop(state);
+                        notify();
+                    }
+                },
+            ),
             ScanTarget::Location(location) => {
                 provider.list_with_watch(&location, request.options, &request.cancel)
             }
@@ -206,6 +263,7 @@ fn run(shared: &(Mutex<State>, Condvar), provider: impl FileProvider, notify: im
                 state.notice = None;
                 snapshot
             });
+            state.preview = None;
             state.ready = Some(ScanReply {
                 id: request.id,
                 result,
@@ -278,6 +336,105 @@ mod tests {
         readable.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(worker.take_reply().unwrap().id, id);
         assert!(readable.try_recv().is_err());
+    }
+
+    #[test]
+    fn rapid_revisits_reject_queued_preview_late_preview_and_final_from_first_visit() {
+        struct Publishing {
+            resume: Mutex<Receiver<()>>,
+        }
+        impl FileProvider for Publishing {
+            fn list(
+                &self,
+                _: &Location,
+                _: ListOptions,
+                _: &Cancellation,
+            ) -> Result<DirectorySnapshot, ListError> {
+                unreachable!()
+            }
+
+            fn list_with_preview(
+                &self,
+                location: &Location,
+                _: ListOptions,
+                cancel: &Cancellation,
+                publish: &mut dyn FnMut(Vec<FileEntry>),
+            ) -> Result<DirectorySnapshot, ListError> {
+                publish(Vec::new());
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                if cancel.check().is_err() {
+                    // A slow provider can produce both callbacks after cancellation.
+                    publish(Vec::new());
+                }
+                Ok(DirectorySnapshot {
+                    location: location.clone(),
+                    entries: Vec::new(),
+                    skipped_entries: 0,
+                    #[cfg(target_os = "linux")]
+                    local_parent: None,
+                    #[cfg(target_os = "linux")]
+                    local_watch: None,
+                })
+            }
+        }
+        let (resume, wait) = mpsc::channel();
+        let (signal, wake) = mpsc::channel();
+        let worker = ScanWorker::start_progressive_notifying(
+            Publishing {
+                resume: Mutex::new(wait),
+            },
+            move || {
+                let _ = signal.send(());
+            },
+        )
+        .unwrap();
+        let directory = Location::Local("same-directory".into());
+        let first = worker.submit(directory.clone(), ListOptions::default());
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.submit(Location::Local("elsewhere".into()), ListOptions::default());
+        let last = worker.submit(directory, ListOptions { show_hidden: true });
+        assert_ne!(first, last);
+        assert!(worker.take_preview().is_none());
+        resume.send(()).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(worker.take_preview().unwrap().id, last);
+        assert!(worker.take_reply().is_none());
+        resume.send(()).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(worker.take_reply().unwrap().id, last);
+        assert!(wake.try_recv().is_err());
+    }
+
+    #[test]
+    fn new_generation_invalidates_an_unread_full_snapshot() {
+        let (started, watching) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (signal, wake) = mpsc::channel();
+        let worker = ScanWorker::start_notifying(
+            Controlled {
+                started,
+                unblock_first: Mutex::new(wait),
+            },
+            move || {
+                let _ = signal.send(());
+            },
+        )
+        .unwrap();
+        worker.submit(Location::Local("completed".into()), ListOptions::default());
+        watching.recv_timeout(Duration::from_secs(5)).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        // "first" is the mock's blocking mount. Keep its result in flight while
+        // checking for the undrained snapshot from the previous directory.
+        let id = worker.submit(Location::Local("first".into()), ListOptions::default());
+        assert!(worker.take_reply().is_none());
+        watching.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(worker.take_reply().unwrap().id, id);
     }
 
     #[test]

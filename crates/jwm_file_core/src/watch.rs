@@ -1,8 +1,8 @@
 use crate::DirectoryHandle;
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
-use std::{ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+use std::{ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, time::Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectoryChange {
@@ -11,6 +11,21 @@ pub enum DirectoryChange {
     Dirty,
     /// The watched directory moved, was deleted, or became unavailable.
     Invalidated,
+}
+
+impl DirectoryChange {
+    fn observe(&mut self, flags: ReadFlags, event_name: Option<&OsStr>, target: Option<&OsStr>) {
+        if flags.intersects(
+            ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::UNMOUNT | ReadFlags::IGNORED,
+        ) {
+            *self = Self::Invalidated;
+        } else if *self == Self::Unchanged
+            && (flags.contains(ReadFlags::QUEUE_OVERFLOW)
+                || target.is_none_or(|target| event_name == Some(target)))
+        {
+            *self = Self::Dirty;
+        }
+    }
 }
 
 /// One non-recursive Linux watch anchored to an already-selected directory.
@@ -47,12 +62,28 @@ impl DirectoryWatch {
         stop: &impl AsFd,
         name: &OsStr,
     ) -> io::Result<Option<DirectoryChange>> {
+        self.wait_for_child_change_until(stop, name, None)
+    }
+
+    /// As above, but return `Some(Unchanged)` at the deadline so callers can
+    /// revalidate ancestors that a watch on a single inode cannot observe.
+    pub fn wait_for_child_change_until(
+        &self,
+        stop: &impl AsFd,
+        name: &OsStr,
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<DirectoryChange>> {
         let mut fds = [
             PollFd::new(stop, PollFlags::IN),
             PollFd::new(&self.0, PollFlags::IN),
         ];
         loop {
-            match poll(&mut fds, None) {
+            let timeout = deadline
+                .map(|end| Timespec::try_from(end.saturating_duration_since(Instant::now())))
+                .transpose()
+                .map_err(io::Error::other)?;
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(0) => return Ok(Some(DirectoryChange::Unchanged)),
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
@@ -66,7 +97,9 @@ impl DirectoryWatch {
             }
             if ready.contains(PollFlags::IN) {
                 let changed = self.read_change_matching(Some(name))?;
-                if changed != DirectoryChange::Unchanged {
+                if changed != DirectoryChange::Unchanged
+                    || deadline.is_some_and(|end| Instant::now() >= end)
+                {
                     return Ok(Some(changed));
                 }
             }
@@ -89,25 +122,15 @@ impl DirectoryWatch {
             match reader.next() {
                 Ok(event) => {
                     seen += 1;
-                    let flags = event.events();
-                    if flags.intersects(
-                        ReadFlags::DELETE_SELF
-                            | ReadFlags::MOVE_SELF
-                            | ReadFlags::UNMOUNT
-                            | ReadFlags::IGNORED,
-                    ) {
-                        change = DirectoryChange::Invalidated;
-                    } else if change == DirectoryChange::Unchanged
-                        && (flags.contains(ReadFlags::QUEUE_OVERFLOW)
-                            || name.is_none_or(|name| {
-                                event.file_name().is_some_and(|event_name| {
-                                    event_name.to_bytes() == name.as_bytes()
-                                })
-                            }))
-                    {
-                        change = DirectoryChange::Dirty;
-                    }
+                    change.observe(
+                        event.events(),
+                        event
+                            .file_name()
+                            .map(|name| OsStr::from_bytes(name.to_bytes())),
+                        name,
+                    );
                 }
+                Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::WOULDBLOCK) => return Ok(change),
                 Err(error) => return Err(error.into()),
             }
@@ -241,5 +264,57 @@ impl IndexWatchSet {
             }
         }
         Ok(IndexChanges::Full)
+    }
+}
+
+#[cfg(test)]
+mod child_watch_tests {
+    use super::*;
+    use std::{fs, os::unix::net::UnixStream};
+
+    #[test]
+    fn overflow_without_a_name_rescans_and_never_masks_invalidation() {
+        let target = Some(OsStr::new("bookmarks"));
+        let mut change = DirectoryChange::Unchanged;
+        change.observe(ReadFlags::CLOSE_WRITE, Some(OsStr::new("other")), target);
+        assert_eq!(change, DirectoryChange::Unchanged);
+        change.observe(ReadFlags::QUEUE_OVERFLOW, None, target);
+        assert_eq!(change, DirectoryChange::Dirty);
+        for flags in [
+            ReadFlags::MOVE_SELF,
+            ReadFlags::DELETE_SELF,
+            ReadFlags::UNMOUNT,
+            ReadFlags::IGNORED,
+        ] {
+            let mut batch = change;
+            batch.observe(flags, None, target);
+            batch.observe(ReadFlags::QUEUE_OVERFLOW, None, target);
+            batch.observe(ReadFlags::CREATE, target, target);
+            assert_eq!(batch, DirectoryChange::Invalidated);
+        }
+    }
+
+    #[test]
+    fn unrelated_child_respects_deadline_and_stop_wins_over_queued_change() {
+        let root = std::env::temp_dir().join(format!("jwm-child-watch-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let watch = DirectoryWatch::new(&DirectoryHandle::open(&root).unwrap()).unwrap();
+        let target = OsStr::new("bookmarks");
+        let (stop, peer) = UnixStream::pair().unwrap();
+        fs::write(root.join("other"), b"unrelated").unwrap();
+        assert_eq!(
+            watch
+                .wait_for_child_change_until(&stop, target, Some(Instant::now()))
+                .unwrap(),
+            Some(DirectoryChange::Unchanged)
+        );
+        fs::write(root.join(target), b"new").unwrap();
+        drop(peer);
+        assert_eq!(watch.wait_for_child_change(&stop, target).unwrap(), None);
+        assert_eq!(
+            watch.read_change_matching(Some(target)).unwrap(),
+            DirectoryChange::Dirty
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

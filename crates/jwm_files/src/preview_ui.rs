@@ -92,6 +92,21 @@ struct Trace {
     start: Option<Instant>,
 }
 
+// One pending frame observation per preview. Disconnect when superseded or
+// closed: an unmapped window need not emit another after-paint signal.
+struct PaintTrace {
+    clock: gtk::gdk::FrameClock,
+    handlers: Vec<glib::SignalHandlerId>,
+}
+
+impl Drop for PaintTrace {
+    fn drop(&mut self) {
+        for handler in self.handlers.drain(..) {
+            self.clock.disconnect(handler);
+        }
+    }
+}
+
 impl Trace {
     fn new(id: u64) -> Self {
         Self {
@@ -369,6 +384,8 @@ struct PreviewState {
     prefetch: RefCell<Option<Arc<images::Prefetch>>>,
     reverse: Cell<bool>,
     layout_queued: Cell<bool>,
+    paint_trace: RefCell<Option<PaintTrace>>,
+    active_trace: Cell<Option<Trace>>,
 }
 
 impl PreviewState {
@@ -386,6 +403,10 @@ impl PreviewState {
     }
 
     fn reset(&self) {
+        if let Some(trace) = self.active_trace.take() {
+            trace.mark("closed");
+        }
+        self.paint_trace.take();
         self.current.take();
         self.cursor.take();
         self.generation.clear();
@@ -508,6 +529,8 @@ impl PreviewState {
             return;
         };
         let trace = Trace::new(self.generation.next());
+        self.active_trace.set(Some(trace));
+        self.paint_trace.take();
         trace.fields(
             "queued",
             format_args!("mode={}", if original { "original" } else { "fit" }),
@@ -709,7 +732,12 @@ impl PreviewState {
                         )
                         .map(|source| PreviewPayload::Text(PreviewBody::from_text(source, path)))
                 };
-                trace.mark("worker_end");
+                let status = match &result {
+                    Ok(_) => "ok",
+                    Err(PreviewError::Cancelled) => "cancelled",
+                    Err(_) => "error",
+                };
+                trace.fields("worker_end", format_args!("status={status}"));
                 let _ = send.send(result);
             })
         {
@@ -776,6 +804,7 @@ impl PreviewState {
                     "{name} 图片 · {} × {}",
                     image.source_width, image.source_height
                 );
+                let texture_start = Instant::now();
                 let texture = gtk::gdk::MemoryTexture::new(
                     image.width as i32,
                     image.height as i32,
@@ -783,7 +812,16 @@ impl PreviewState {
                     &image.bytes,
                     image.width as usize * 4,
                 );
-                trace.mark("texture_ready");
+                // MemoryTexture wraps CPU bytes. This is not a GPU upload or
+                // a completion fence; Cairo has no GPU upload stage at all.
+                trace.fields(
+                    "texture_ready",
+                    format_args!(
+                        "construct_us={} rgba_bytes={}",
+                        texture_start.elapsed().as_micros(),
+                        image.bytes.len()
+                    ),
+                );
                 if !original {
                     self.shown.set(Some(Shown {
                         version: image.version,
@@ -797,27 +835,13 @@ impl PreviewState {
                 if let Some(scroll) = view.text_scroll.upgrade() {
                     scroll.set_visible(false);
                 }
+                let bind_start = Instant::now();
                 view.image.show(&image, &texture, &description, original);
-                trace.mark("bound");
-                if trace.start.is_some()
-                    && let Some(clock) = view.window.upgrade().and_then(|w| w.frame_clock())
-                {
-                    let handler = Rc::new(RefCell::new(None));
-                    let disconnect = handler.clone();
-                    let weak = Rc::downgrade(self);
-                    let id = clock.connect_after_paint(move |clock| {
-                        if weak
-                            .upgrade()
-                            .is_some_and(|s| s.generation.accepts(trace.id))
-                        {
-                            trace.mark("after_paint");
-                        }
-                        if let Some(id) = disconnect.take() {
-                            clock.disconnect(id);
-                        }
-                    });
-                    handler.replace(Some(id));
-                }
+                trace.fields(
+                    "bound",
+                    format_args!("bind_us={}", bind_start.elapsed().as_micros()),
+                );
+                self.observe_paint(&view, trace);
                 if !original {
                     self.read_ahead(trace);
                     self.viewport_changed();
@@ -840,8 +864,46 @@ impl PreviewState {
                     other => format!("无法预览：{other}"),
                 };
                 notice.set_text(&message);
+                trace.mark("error");
             }
         }
+    }
+
+    fn observe_paint(self: &Rc<Self>, view: &View, trace: Trace) {
+        self.paint_trace.take();
+        if trace.start.is_none() {
+            return;
+        }
+        let Some(clock) = view.window.upgrade().and_then(|w| w.frame_clock()) else {
+            return;
+        };
+        let begin = Rc::new(Cell::new(None::<Instant>));
+        let begin_frame = begin.clone();
+        let before = clock.connect_before_paint(move |clock| {
+            begin_frame.set(Some(Instant::now()));
+            trace.fields(
+                "before_paint",
+                format_args!("frame={}", clock.frame_counter()),
+            );
+        });
+        let weak = Rc::downgrade(self);
+        let after = clock.connect_after_paint(move |clock| {
+            let Some(state) = weak.upgrade() else { return };
+            if state.generation.accepts(trace.id) {
+                // Includes GTK frame updates/layout/paint, not physical present
+                // or isolated GPU work. -1 means binding happened mid-frame.
+                let frame_us = begin.get().map_or(-1, |t| t.elapsed().as_micros() as i64);
+                trace.fields(
+                    "after_paint",
+                    format_args!("frame={} gtk_frame_us={frame_us}", clock.frame_counter()),
+                );
+            }
+            state.paint_trace.take();
+        });
+        self.paint_trace.replace(Some(PaintTrace {
+            clock,
+            handlers: vec![before, after],
+        }));
     }
 
     fn build_view(self: &Rc<Self>, parent: &gtk::ApplicationWindow) -> (View, gtk::Window) {
@@ -1178,5 +1240,135 @@ mod tests {
         let reopened = generation.next();
         assert!(!generation.accepts(latest));
         assert!(generation.accepts(reopened));
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display; run separately from other GTK tests"]
+    fn native_preview_held_completions_cannot_paint_after_replace_or_reopen() {
+        use std::{fs, os::unix::fs::MetadataExt, sync::mpsc, time::Duration};
+
+        gtk::init().expect("private GTK display");
+        let directory = std::env::temp_dir().join(format!(
+            "jwm-preview-held-completion-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let bytes =
+            include_bytes!("../../jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg");
+        fs::write(directory.join("frame.jpg"), bytes).unwrap();
+        let metadata = fs::metadata(directory.join("frame.jpg")).unwrap();
+        let target = Target {
+            parent: Arc::new(DirectoryHandle::open(&directory).unwrap()),
+            path: directory,
+            name: "frame.jpg".into(),
+            identity: FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        };
+        let size = PreviewSize::Fit {
+            width: 16,
+            height: 16,
+        };
+        let parent = gtk::ApplicationWindow::builder().build();
+        let state = Rc::new(PreviewState::default());
+        let (mut view, mut window) = state.build_view(&parent);
+
+        // Hold a real decoded worker result at the UI boundary. This guarantees
+        // an overlap even on machines where the fixture decodes before a key.
+        for reopen in [false, true] {
+            let trace = Trace::new(state.generation.next());
+            let cancel = Cancellation::default();
+            state.running.replace(Some(cancel.clone()));
+            let (ready_send, ready) = mpsc::sync_channel(0);
+            let (release, released) = mpsc::sync_channel(0);
+            let (send, receive) = mpsc::sync_channel(1);
+            let worker_target = target.clone();
+            let cache = state.cache.borrow().clone();
+            let worker = thread::spawn(move || {
+                let result = images::Load {
+                    target: &worker_target,
+                    size,
+                    expected: None,
+                    cancel: &cancel,
+                    cache: &cache,
+                    prefetch: None,
+                    trace,
+                }
+                .run(PreviewFormat::Jpeg)
+                .unwrap();
+                ready_send.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Cancellation can race a completed decode and channel send.
+                send.send(PreviewPayload::Image(result, PreviewFormat::Jpeg))
+                    .unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if reopen {
+                state.cancel_window(&window);
+                window.close();
+                (view, window) = state.build_view(&parent);
+            } else {
+                state.running.borrow().as_ref().unwrap().cancel();
+            }
+            let current = state.generation.next();
+            view.notice
+                .upgrade()
+                .unwrap()
+                .set_text("new request pending");
+            release.send(()).unwrap();
+            let result = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            state.running.take();
+            state.finish(trace, size, Ok(result));
+            assert!(state.generation.accepts(current));
+            assert!(view.image.fit.upgrade().unwrap().paintable().is_none());
+            assert!(view.image.original.upgrade().unwrap().paintable().is_none());
+            assert!(state.shown.get().is_none());
+            assert_eq!(view.notice.upgrade().unwrap().text(), "new request pending");
+        }
+
+        // The current generation can display pixels, and an error then retires
+        // both Fit and Original paintables rather than leaving an old frame.
+        for size in [size, PreviewSize::Original] {
+            let trace = Trace::new(state.generation.next());
+            let cancel = Cancellation::default();
+            let cache = state.cache.borrow().clone();
+            let loaded = images::Load {
+                target: &target,
+                size,
+                expected: None,
+                cancel: &cancel,
+                cache: &cache,
+                prefetch: None,
+                trace,
+            }
+            .run(PreviewFormat::Jpeg)
+            .unwrap();
+            state.finish(
+                trace,
+                size,
+                Ok(PreviewPayload::Image(loaded, PreviewFormat::Jpeg)),
+            );
+        }
+        assert!(view.image.fit.upgrade().unwrap().paintable().is_some());
+        assert!(view.image.original.upgrade().unwrap().paintable().is_some());
+        let trace = Trace::new(state.generation.next());
+        state.finish(trace, size, Err(PreviewError::NotJpeg));
+        assert!(view.image.fit.upgrade().unwrap().paintable().is_none());
+        assert!(view.image.original.upgrade().unwrap().paintable().is_none());
+        assert!(state.shown.get().is_none());
+        assert!(view.notice.upgrade().unwrap().text().contains("JPEG"));
+        state.reset();
+        assert!(state.paint_trace.borrow().is_none());
+        window.close();
+        parent.close();
     }
 }

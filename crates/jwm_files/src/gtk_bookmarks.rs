@@ -6,15 +6,17 @@ use std::{
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use jwm_file_core::{Cancellation, DirectoryHandle, DirectoryWatch, FileIdentity};
+use jwm_file_core::{Cancellation, DirectoryChange, DirectoryHandle, DirectoryWatch, FileIdentity};
 
 use crate::wake::Wake;
 
 const VISIBLE_LIMIT: usize = 64;
 const URI_LIMIT: usize = 4096;
 const LABEL_LIMIT: usize = 128;
+const IDENTITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bookmark {
@@ -77,49 +79,48 @@ fn parse(text: &str) -> Vec<Bookmark> {
         .collect()
 }
 
-struct Armed {
+struct Armed<'a> {
     watch: DirectoryWatch,
     identity: FileIdentity,
-    child: &'static str,
+    child: &'a OsStr,
 }
 
-fn watch_target(config: &Path, parent: &Path) -> io::Result<(DirectoryHandle, &'static str)> {
-    match DirectoryHandle::open(parent) {
-        Ok(handle) => Ok((handle, "bookmarks")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Ok((DirectoryHandle::open(config)?, "gtk-3.0"))
+fn watch_target(mut parent: &Path) -> io::Result<(DirectoryHandle, &OsStr)> {
+    let mut child = OsStr::new("bookmarks");
+    loop {
+        match DirectoryHandle::open(parent) {
+            Ok(handle) => return Ok((handle, child)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let (Some(name), Some(ancestor)) = (parent.file_name(), parent.parent()) else {
+                    return Err(error);
+                };
+                child = name;
+                parent = ancestor;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
-fn snapshot(config: &Path, parent: &Path, cancel: &Cancellation) -> (Snapshot, Option<Armed>) {
-    for _ in 0..4 {
-        let Some(watched) = watch_target(config, parent)
-            .and_then(|(handle, child)| {
-                Ok(Armed {
-                    watch: DirectoryWatch::new(&handle)?,
-                    identity: handle.identity(),
-                    child,
-                })
-            })
-            .ok()
-        else {
-            return (load(config, cancel), None);
-        };
-        let data = load(config, cancel);
-        if cancel.check().is_err() {
-            return (data, None);
-        }
-        // Arm before reading and verify we watched the current generation
-        // of the right directory. A queued inotify event covers later moves.
-        if watch_target(config, parent).is_ok_and(|(handle, child)| {
-            child == watched.child && handle.identity() == watched.identity
-        }) {
-            return (data, Some(watched));
-        }
+impl<'a> Armed<'a> {
+    fn new(parent: &'a Path) -> io::Result<Self> {
+        let (handle, child) = watch_target(parent)?;
+        Ok(Self {
+            watch: DirectoryWatch::new(&handle)?,
+            identity: handle.identity(),
+            child,
+        })
     }
-    (Err("bookmark directory changed repeatedly".into()), None)
+
+    fn is_current(&self, parent: &Path) -> bool {
+        watch_target(parent)
+            .is_ok_and(|(handle, child)| child == self.child && handle.identity() == self.identity)
+    }
 }
 
 fn run_worker(
@@ -131,24 +132,31 @@ fn run_worker(
     let parent = config.join("gtk-3.0");
     let mut previous = None;
     while cancel.check().is_ok() {
-        let (data, armed) = snapshot(config, &parent, cancel);
+        let armed = Armed::new(&parent).ok();
+        let data = load(config, cancel);
         if cancel.check().is_err() {
             return;
         }
-        if previous.as_ref() != Some(&data) {
+        // Arm before reading. If the path changed while loading, discard
+        // this generation and retry on the next event or identity deadline.
+        let current = armed.as_ref().is_none_or(|watch| watch.is_current(&parent));
+        if current && previous.as_ref() != Some(&data) {
             previous = Some(data.clone());
             publish(data);
         }
         let Some(armed) = armed else {
             return;
         };
-        if !matches!(
-            armed
+        loop {
+            let deadline = Instant::now() + IDENTITY_CHECK_INTERVAL;
+            match armed
                 .watch
-                .wait_for_child_change(stop, OsStr::new(armed.child)),
-            Ok(Some(_))
-        ) {
-            return;
+                .wait_for_child_change_until(stop, armed.child, Some(deadline))
+            {
+                Ok(Some(DirectoryChange::Unchanged)) if current && armed.is_current(&parent) => {}
+                Ok(Some(_)) => break,
+                Ok(None) | Err(_) => return,
+            }
         }
     }
 }
@@ -165,6 +173,14 @@ impl Drop for Subscription {
 }
 
 pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4::Expander {
+    install_notifying(config, open, || {})
+}
+
+fn install_notifying(
+    config: PathBuf,
+    open: impl Fn(PathBuf) + 'static,
+    published: impl Fn() + Clone + Send + 'static,
+) -> gtk4::Expander {
     use gtk4 as gtk;
     use gtk4::{glib, prelude::*};
     use std::{cell::RefCell, rc::Rc, thread};
@@ -204,12 +220,14 @@ pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4
         let latest = Arc::new(Mutex::new(None));
         let cancel = Cancellation::default();
         let (path, worker_cancel, worker_latest) = (config.clone(), cancel.clone(), latest.clone());
+        let published = published.clone();
         let started = thread::Builder::new()
             .name("jwm-files-bookmarks".into())
             .spawn(move || {
                 run_worker(&path, &worker_stop, &worker_cancel, |data| {
                     *worker_latest.lock().expect("bookmark snapshot poisoned") = Some(data);
                     wake.signal();
+                    published();
                 });
             });
         if started.is_err() {
@@ -425,9 +443,69 @@ pub(super) fn assert_accessible(button: &gtk4::Button, label: &str, location: &s
 }
 
 #[cfg(test)]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn live_worker_recovers_after_directory_and_ancestor_replacement() {
+        use std::{os::unix::fs::symlink, sync::mpsc, thread};
+
+        let root = std::env::temp_dir().join(format!("jwm-bookmark-rearm-{}", std::process::id()));
+        let config = root.join("config");
+        let gtk = config.join("gtk-3.0");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&gtk).unwrap();
+        fs::write(gtk.join("bookmarks"), b"file:///before").unwrap();
+        let (peer, stop) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker_config = config.clone();
+        let worker = thread::spawn(move || {
+            run_worker(&worker_config, &stop, &Cancellation::default(), |data| {
+                tx.send(data).unwrap();
+            });
+        });
+        // The first publication acknowledges that the real inotify fd is armed.
+        let expect = |source: &str| {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+                parse(source)
+            );
+        };
+        expect("file:///before");
+        fs::rename(&gtk, root.join("retired-gtk")).unwrap();
+        expect("");
+        let staged = root.join("staged-gtk");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("bookmarks"), b"file:///direct").unwrap();
+        fs::rename(staged, &gtk).unwrap();
+        expect("file:///direct");
+
+        // Moving an ancestor emits no MOVE_SELF on the watched gtk-3.0.
+        // Leave the old tree untouched and wait through a missing-root gap.
+        fs::rename(&config, root.join("retired-config")).unwrap();
+        expect("");
+        let staged = root.join("staged-config");
+        fs::create_dir_all(staged.join("gtk-3.0")).unwrap();
+        fs::write(staged.join("gtk-3.0/bookmarks"), b"file:///ancestor").unwrap();
+        symlink(&staged, &config).unwrap();
+        expect("file:///ancestor");
+
+        // A symlink can be replaced without moving either target directory.
+        let alternate = root.join("alternate-config");
+        fs::create_dir_all(alternate.join("gtk-3.0")).unwrap();
+        fs::write(alternate.join("gtk-3.0/bookmarks"), b"file:///retargeted").unwrap();
+        let next = root.join("next-link");
+        symlink(&alternate, &next).unwrap();
+        fs::rename(next, &config).unwrap();
+        expect("file:///retargeted");
+        drop(peer);
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn imports_native_bookmarks_in_order_without_remote_or_duplicates() {
@@ -446,3 +524,6 @@ mod tests {
         assert_eq!(bookmarks[1].path.as_os_str().as_bytes(), b"/tmp/raw-\xff");
     }
 }
+
+#[cfg(test)]
+mod resource_tests;

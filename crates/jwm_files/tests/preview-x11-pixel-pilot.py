@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess as sp
 import tempfile
@@ -47,7 +48,7 @@ def key(name):
 
 
 @contextmanager
-def running(binary, root, stderr=None):
+def running(binary, root, stderr=None, extra_env=None):
     with tempfile.TemporaryDirectory(prefix="jwm-preview-xdg-") as xdg:
         env = os.environ | {
             "HOME": xdg,
@@ -58,6 +59,7 @@ def running(binary, root, stderr=None):
             "GSK_RENDERER": "cairo",
             "GTK_A11Y": "none",
         }
+        env.update(extra_env or {})
         player = sp.Popen([binary, "--", root], env=env, stderr=stderr)
         try:
             yield player.pid
@@ -69,6 +71,62 @@ def running(binary, root, stderr=None):
                 except sp.TimeoutExpired:
                     player.kill()
                     player.wait(timeout=3)
+
+
+def private_display():
+    """Require an explicit private display; TCP also needs a live owned Xvfb.
+
+    Linux sandboxes can give different tools different Unix socket namespaces.
+    The loopback route is accepted only with the wrapper's process and private
+    authority receipts, never merely because DISPLAY happens to use loopback.
+    """
+    display = os.environ.get("DISPLAY", "")
+    if os.environ.get("JWM_FILE_PREVIEW_PRIVATE_DISPLAY") != display or not display:
+        raise RuntimeError("Run only on an explicitly owned private Xvfb display")
+    if re.fullmatch(r":\d+(?:\.\d+)?", display):
+        return display
+    match = re.fullmatch(r"127\.0\.0\.1:(\d+)(?:\.\d+)?", display)
+    pid = os.environ.get("JWM_FILE_PREVIEW_PRIVATE_XVFB_PID", "")
+    authority = os.environ.get("JWM_FILE_PREVIEW_PRIVATE_XAUTHORITY", "")
+    if (match is None or not pid.isdecimal() or int(pid) <= 0
+            or not authority or authority != os.environ.get("XAUTHORITY")):
+        raise RuntimeError("Loopback X11 requires the private Xvfb process and authority receipts")
+    auth = Path(authority)
+    info = auth.lstat()
+    process = Path("/proc") / pid
+    if (not auth.is_absolute() or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size > 4096 or process.stat().st_uid != os.getuid()
+            or Path(os.readlink(process / "exe")).name != "Xvfb"):
+        raise RuntimeError("The claimed Xvfb or its authority file is not privately owned")
+    command = os.fsdecode((process / "cmdline").read_bytes()).rstrip("\0").split("\0")
+    pairs = set(zip(command, command[1:]))
+    required = {("-auth", authority), ("-listen", "tcp"),
+                ("-nolisten", "local"), ("-nolisten", "unix")}
+    if (f":{match[1]}" not in command or "-ac" in command
+            or not required.issubset(pairs)):
+        raise RuntimeError("The claimed Xvfb does not match this private display and cookie")
+    if not private_cookie(auth.read_bytes(), match[1]):
+        raise RuntimeError("The private authority receipt has no matching MIT cookie")
+    return display
+
+
+def private_cookie(raw, number):
+    """The TCP wrapper writes one FamilyWild record; never log its cookie."""
+    if len(raw) < 2 or int.from_bytes(raw[:2], "big") != 65535:
+        return False
+    offset, fields = 2, []
+    for _ in range(4):
+        if offset + 2 > len(raw):
+            return False
+        size = int.from_bytes(raw[offset:offset + 2], "big")
+        offset += 2
+        if offset + size > len(raw):
+            return False
+        fields.append(raw[offset:offset + size])
+        offset += size
+    return (offset == len(raw) and fields[0] == b"" and fields[1] == number.encode("ascii")
+            and fields[2] == b"MIT-MAGIC-COOKIE-1" and len(fields[3]) == 16)
 
 
 def xlib():
@@ -425,9 +483,7 @@ def main():
                 print(json.dumps({"event": event, **fields}, ensure_ascii=False), file=log, flush=True)
 
         try:
-            owned = os.environ.get("JWM_FILE_PREVIEW_PRIVATE_DISPLAY")
-            if not owned or not owned.startswith(":") or owned != os.environ.get("DISPLAY"):
-                raise RuntimeError("Run only under a dedicated xvfb-run; see the protocol")
+            private_display()
             binary = args.binary.resolve(strict=True)
             fixture = args.fixture.resolve(strict=True)
             if args.report:

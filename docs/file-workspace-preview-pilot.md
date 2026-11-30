@@ -118,3 +118,112 @@ target/release/examples/preview-stages "$fixture/corpus/images/03-large-blue.jpg
 
 The example reports the selected decoder, output dimensions and elapsed
 time for each trial, alternating the order of Fit and Original.
+
+## Stage attribution and cancellation regressions
+
+The production trace distinguishes these intervals. All times are monotonic
+wall-clock measurements, not CPU instruction counts:
+
+| Field / interval | Meaning |
+| --- | --- |
+| `opened open_us` | Validate the parent/child and open a readable, pinned regular file |
+| `read_end read_us` | Read the bounded compressed bytes, or verify a prefetched source |
+| `prefetch_wait_us` | Time joining a matching speculative read; separate from the read itself |
+| `header_us`, `alloc_us`, `decode_us` | Decoder header checks, explicit output allocation, codec execution |
+| `orient_us`, `resize_us` | EXIF orientation and final area-average filtering |
+| `texture_ready construct_us` | CPU-side `GdkMemoryTexture` construction only |
+| `bound bind_us` | Assign the texture and image-view state on the GTK main thread |
+| `bound` → `before_paint` | Wait until GTK starts a frame |
+| `after_paint gtk_frame_us` | GTK frame service, including update/layout/paint; `-1` if binding occurred after that frame had started |
+| External pixel sample | Input dispatch through the first observed correct X11 backing pixels |
+
+`GdkMemoryTexture::new()` wraps CPU bytes; it does **not** prove GPU upload.
+Cairo/Xvfb has no GPU-upload stage. A hardware renderer needs its own upload
+and GPU-fence measurements. `after_paint` is not a physical presentation
+receipt, and its frame interval includes work other than drawing this image.
+Never subtract independent control-run medians to manufacture an upload time.
+Only one frame observation is retained, and its handlers are disconnected on
+completion, superseding requests or close, including windows that stop painting.
+
+For a GTK-free reader/decoder profile, use the production core example:
+
+```sh
+cargo run --release --locked --manifest-path crates/jwm_file_core/Cargo.toml \
+  --example preview_profile -- /absolute/path/image.jpg 20 640 480
+```
+
+It alternates Fit and Original, reopening through the same pinned-file reader
+for every sample. Output includes byte counts, all decoder stages, and an RGBA
+fingerprint computed **after** the timed interval. The fingerprint is a
+same-toolchain diagnostic, not a cryptographic file-identity check. The corpus
+manifest's SHA-256 checks remain mandatory. Add an EXIF-rotated input when
+measuring orientation: the ordinary blue JPEG has orientation 1 and does not
+exercise a nontrivial transform. No disk-cache eviction is attempted.
+
+The JPEG filter uses known-opaque alpha and reuses horizontal source intervals;
+PNG still averages premultiplied alpha. Rounding and pixel values are unchanged.
+The extra interval table is at most 16 bytes per output column (128 KiB under
+the existing 8192-axis limit). A larger accepted Fit raster retires smaller
+rasters of the same file version before enforcing LRU, preserving room for
+other files. The cache remains limited to 32 MiB / 64 entries. Those are cache
+limits, **not** a total-process RSS limit: current textures, Original mode,
+compressed input, decoder temporaries, GTK and the allocator also use memory.
+
+### Native error, rapid reverse and close/reopen pilot
+
+The regression runner keeps these checks separate from latency samples. From
+`crates/jwm_files`, with an existing verified corpus:
+
+```sh
+python3 tests/test-preview-pixel-receipts.py
+python3 tests/test-preview-regression-pilot.py
+dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+  export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+  exec python3 tests/preview-regression-pilot.py "$@"
+' preview-regression "$PWD/target/release/jwm-files" "$fixture/corpus" \
+  --report /new/receipt/directory --trials 2 --loops 4
+```
+
+The runner makes disposable copies for truncated JPEG/PNG cases, requires
+`error` for the current request, verifies old image pixels disappear, and
+then verifies a subsequent valid image. Rapid reverse navigation checks the
+latest bound generation plus actual final pixels. Close/reopen cases observe
+`read_end` and `decode_end` before sending Escape and retain the actual
+`closed`/`worker_end`/`stale` order; a worker that finished before close is not
+reported as an in-flight cancellation. Each terminal state is sampled for
+at least 350 ms. Sampling cannot exclude a shorter frame between observations.
+RSS/HWM are observations only; they are not asserted to return immediately
+to the starting value after freeing a buffer.
+
+Unix-domain Xvfb is the normal CI path. An executor using Xvfb's supported TCP
+transport may use `127.0.0.1:N` only with matching
+`JWM_FILE_PREVIEW_PRIVATE_DISPLAY`, `JWM_FILE_PREVIEW_PRIVATE_XVFB_PID` and
+`JWM_FILE_PREVIEW_PRIVATE_XAUTHORITY` receipts. The harness checks the owned
+live Xvfb process, exact server arguments and a single private 0600 MIT cookie;
+an arbitrary DISPLAY or existing desktop is refused.
+
+The deterministic GTK test holds a real decoded worker result behind a channel
+barrier, supersedes or closes/reopens its preview, and then delivers the old
+result through the production `finish()` path. It asserts that neither Fit
+nor Original receives the stale texture. It also exercises current-image
+success followed by an error clearing both paintables. Run it in its own test
+process under the private display:
+
+```sh
+GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a \
+  cargo test --locked --manifest-path crates/jwm_files/Cargo.toml \
+  native_preview_held_completions_cannot_paint_after_replace_or_reopen \
+  -- --ignored --nocapture
+```
+
+This barrier tests delivery/generation handling rather than pretending that
+every real-time key trial overlaps a codec call. The existing native JPEG
+scanline-cancellation test separately proves early termination. Full PNG and
+pure-Rust JPEG codec calls still have non-preemptible sections; cancellation
+is checked around them, and their obsolete results are rejected.
+
+Memory regressions use actual RGBA allocations with drop counters, not only
+the cache's accounting integer. They cover 64-entry LRU, oversized single
+rasters, Original bypass, cancelled cache hits, stale completion release,
+shared display/cache lifetime, and increasing viewport sizes that must not
+evict an unrelated image because of redundant old sizes.

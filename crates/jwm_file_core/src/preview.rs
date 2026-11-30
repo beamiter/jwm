@@ -6,7 +6,7 @@ mod wave;
 pub use wave::{WAVE_PREVIEW_BYTE_LIMIT, WavePreview};
 
 use crate::{Cancellation, DirectoryHandle, FileIdentity};
-use fit::fit_image;
+use fit::{fit_image, fit_opaque_image};
 #[cfg(jwm_scaled_jpeg)]
 use native_jpeg::reduced_jpeg;
 use rustix::{
@@ -511,6 +511,10 @@ fn decode_sized_jpeg(
     };
     #[cfg(not(jwm_scaled_jpeg))]
     let reduced: Option<ImagePreview> = None;
+    // The native bridge writes opaque RGBA. The locked Rust decoder also
+    // guarantees alpha for YCbCr/Luma, but not every unusual colour mapping
+    // (notably CMYK/YCCK). Preserve those fallback pixels and alpha semantics.
+    let native_opaque = reduced.is_some();
     let image = match reduced {
         Some(image) => {
             timings.backend = "libjpeg-reduced-idct";
@@ -530,12 +534,23 @@ fn decode_sized_jpeg(
             }
         }
     };
+    // A multi-scan fallback may update its colour metadata during decoding.
+    // Decide from the completed decoder, not only the initial header.
+    let opaque = native_opaque
+        || matches!(
+            decoder.input_colorspace(),
+            Some(ColorSpace::YCbCr | ColorSpace::Luma)
+        );
     ensure_active(cancel)?;
     let start = Instant::now();
     let image = orient_image(image, orientation, cancel)?;
     timings.orient = start.elapsed();
     let start = Instant::now();
-    let image = fit_image(image, fit_w, fit_h, cancel)?;
+    let image = if opaque {
+        fit_opaque_image(image, fit_w, fit_h, cancel)?
+    } else {
+        fit_image(image, fit_w, fit_h, cancel)?
+    };
     timings.resize = start.elapsed();
     Ok(SizedImagePreview {
         source_width,
@@ -837,5 +852,28 @@ mod tests {
             decode("Markdown # title".into()).unwrap().text,
             "Markdown # title"
         );
+    }
+
+    #[test]
+    fn unusual_jpeg_colour_fallback_keeps_reference_alpha_filtering() {
+        // Synthetic 16x8 CMYK gradient, Pillow 13.0.0, quality=85, baseline.
+        // The locked zune decoder does not fill every alpha in this mapping;
+        // optimization must not silently turn those pixels opaque.
+        let bytes = include_bytes!("../tests/fixtures/preview-cmyk.jpg");
+        let cancel = Cancellation::default();
+        let original = decode_jpeg(bytes, &cancel).unwrap();
+        let expected = fit_image(original, 6, 3, &cancel).unwrap();
+        let fitted = decode_preview_image(
+            bytes,
+            PreviewFormat::Jpeg,
+            PreviewSize::Fit {
+                width: 6,
+                height: 3,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fitted.timings.backend, "zune-jpeg");
+        assert_eq!(fitted.image, expected);
     }
 }

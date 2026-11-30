@@ -14,6 +14,7 @@ mod grid;
 mod gtk_bookmarks;
 mod index_search_ui;
 mod index_worker;
+mod listing_preview;
 mod move_intent_ui;
 mod native_path;
 mod navigation;
@@ -55,6 +56,7 @@ const WINDOW_LIMIT: usize = 8;
 
 struct Browser {
     worker: ScanWorker,
+    listing_preview: Rc<listing_preview::ListingPreview>,
     wake: Wake,
     tabs: Tabs,
     pending: Option<(ScanId, Destination)>,
@@ -471,6 +473,19 @@ fn request_scan(state: &Shared, target: Destination, address: &gtk::Entry, statu
     request_scan_with_observation(state, target, address, status, None);
 }
 
+fn submit_directory(
+    worker: &ScanWorker,
+    path: &Path,
+    show_hidden: bool,
+    observed: Option<IndexedReveal>,
+) -> ScanId {
+    let options = ListOptions { show_hidden };
+    match observed {
+        Some(observed) => worker.submit_indexed(observed, options),
+        None => worker.submit(Location::Local(path.to_path_buf()), options),
+    }
+}
+
 fn request_scan_with_observation(
     state: &Shared,
     target: Destination,
@@ -479,24 +494,18 @@ fn request_scan_with_observation(
     observed: Option<IndexedReveal>,
 ) {
     let path = target.path().to_path_buf();
-    {
+    let preview = {
         let mut browser = state.borrow_mut();
-        let options = ListOptions {
-            show_hidden: browser.show_hidden,
-        };
-        let id = match observed {
-            Some(observed) => browser.worker.submit_indexed(observed, options),
-            None => browser
-                .worker
-                .submit(Location::Local(path.clone()), options),
-        };
+        let id = submit_directory(&browser.worker, &path, browser.show_hidden, observed);
         if let Some(activation) = browser.activation.take() {
             activation.cancel.cancel();
         }
         browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
         browser.pending = Some((id, target));
         browser.automatic_scan = None;
-    }
+        browser.listing_preview.clone()
+    };
+    preview.restore();
     address.set_text(&native_path::path_text(&path).0);
     status.set_text("正在读取目录…");
 }
@@ -635,6 +644,17 @@ fn open_window_with_tabs(
     let initial_show_hidden = reveal
         .as_ref()
         .is_some_and(|request| request.name.as_encoded_bytes().first() == Some(&b'.'));
+    // Build the GTK window and enumerate its initial directory concurrently.
+    // The bounded mailbox keeps the latest result until the UI pump attaches.
+    let (wake, mut notifications) = Wake::channel();
+    let scan_wake = wake.clone();
+    let scanner =
+        ScanWorker::start_progressive_notifying(LocalProvider, move || scan_wake.signal());
+    let initial_worker = scanner.map(|worker| {
+        let observed = reveal.as_ref().and_then(|request| request.indexed.clone());
+        let id = submit_directory(&worker, &initial, initial_show_hidden, observed);
+        (worker, id)
+    });
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Files")
@@ -897,21 +917,23 @@ fn open_window_with_tabs(
         layout.append(&drop_strip);
     }
     window.set_child(Some(&layout));
-    let (wake, mut notifications) = Wake::channel();
-    let scan_wake = wake.clone();
-    let worker = match ScanWorker::start_notifying(LocalProvider, move || scan_wake.signal()) {
-        Ok(worker) => worker,
+    let (worker, initial_scan) = match initial_worker {
+        Ok(started) => started,
         Err(e) => {
             status.set_text(&format!("无法启动目录读取：{e}"));
             window.present();
             return;
         }
     };
+    let listing_preview = Rc::new(listing_preview::ListingPreview::new(
+        &list, &grid, &selection,
+    ));
     let state = Rc::new(RefCell::new(Browser {
         worker,
+        listing_preview: listing_preview.clone(),
         wake,
         tabs: initial_tabs,
-        pending: None,
+        pending: Some((initial_scan, Destination::Visit(initial.clone()))),
         show_hidden: initial_show_hidden,
         entries: Arc::default(),
         parent: None,
@@ -920,7 +942,7 @@ fn open_window_with_tabs(
         rename_undo: None,
         activation: None,
         active_scan: None,
-        comparison_scan_epoch: 0,
+        comparison_scan_epoch: 1,
         automatic_scan: None,
         reload_due: None,
         dialog_open: false,
@@ -1390,14 +1412,13 @@ fn open_window_with_tabs(
             glib::Propagation::Proceed
         });
     }
-    start_scan(&state, initial, &address, &status);
+    address.set_text(&native_path::path_text(&initial).0);
+    status.set_text("正在读取目录…");
     let weak_window = window.downgrade();
     let reveal_list = list.downgrade();
     let weak_primary = views.downgrade();
     // Associate each reveal only with its own scan, never a later visit.
-    reveal_pending.replace(
-        reveal.and_then(|name| state.borrow().pending.as_ref().map(|(id, _)| (*id, name))),
-    );
+    reveal_pending.replace(reveal.map(|name| (initial_scan, name)));
     let process = move || {
         let Some(window) = weak_window.upgrade() else {
             return glib::ControlFlow::Break;
@@ -1408,8 +1429,11 @@ fn open_window_with_tabs(
         let mut scroll_revealed_row = false;
         let mut reveal_reply = None;
         if let Some(reply) = browser.worker.take_reply()
+            && browser
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == reply.id)
             && let Some((id, requested)) = browser.pending.take()
-            && id == reply.id
         {
             let automatic = browser.automatic_scan.take() == Some(id);
             let requested_item = reveal_pending.take().filter(|(initial, _)| *initial == id);
@@ -1429,14 +1453,11 @@ fn open_window_with_tabs(
                             .map(|row| (row, id));
                     }
                     if let Some((_, request)) = requested_item.as_ref() {
-                        restore_row = snapshot
-                            .entries
-                            .iter()
-                            .position(|entry| {
-                                entry.name == request.name
-                                    && request.indexed.as_ref().is_none_or(|indexed| {
-                                        indexed.matches(snapshot.local_parent.as_deref(), entry)
-                                    })
+                        restore_row =
+                            selection::find_named_row(&snapshot.entries, &request.name, |entry| {
+                                request.indexed.as_ref().is_none_or(|indexed| {
+                                    indexed.matches(snapshot.local_parent.as_deref(), entry)
+                                })
                             })
                             .map(|row| (row, id));
                         scroll_revealed_row = restore_row.is_some();
@@ -1450,14 +1471,16 @@ fn open_window_with_tabs(
                         status.set_text("文件已变化或不能定位，请重新搜索。");
                         return glib::ControlFlow::Continue;
                     }
-                    browser.active_scan = Some(id);
-                    browser.reload_due = None;
                     let path = requested.path().to_path_buf();
                     let tab = browser.tabs.active_mut();
                     if !tab.navigation.accept(requested) {
+                        drop(browser);
+                        listing_preview.restore();
                         return glib::ControlFlow::Continue;
                     }
                     tab.path = path;
+                    browser.active_scan = Some(id);
+                    browser.reload_due = None;
                     browser.entries = Arc::new(snapshot.entries);
                     browser.parent = snapshot.local_parent;
                     replaced = true;
@@ -1486,6 +1509,10 @@ fn open_window_with_tabs(
                     address.set_text(&native_path::path_text(browser.path()).0);
                     status.set_text(&format!("无法读取目录：{error}"));
                     window.set_title(Some(&format!("JWM Files · {}", browser.path().display())));
+                    browser.wake.signal();
+                    drop(browser);
+                    listing_preview.restore();
+                    return glib::ControlFlow::Continue;
                 }
             }
         }
@@ -1510,6 +1537,7 @@ fn open_window_with_tabs(
             reveal_widget.position.set(position);
             reveal_widget.item.set(None);
             model.replace(entries);
+            listing_preview.restore();
             finder.snapshot_changed();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
@@ -1581,6 +1609,24 @@ fn open_window_with_tabs(
                     });
                 }
             }
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(prefix) = browser.worker.take_preview()
+            && browser
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == prefix.id)
+            && browser.automatic_scan.is_none()
+            && reveal_pending
+                .borrow()
+                .as_ref()
+                .is_none_or(|(id, _)| *id != prefix.id)
+        {
+            // A prefix has no operation context. History, parent FD, selection,
+            // reveal completion and the item count change only on a full reply.
+            browser.wake.signal();
+            drop(browser);
+            listing_preview.show(prefix.entries);
             return glib::ControlFlow::Continue;
         }
         let completed = browser
@@ -3745,6 +3791,60 @@ mod wayland_acceptance {
         );
         assert!(opened.borrow().is_none());
         assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
+
+        // Split a real XTEST stroke across deletion. The earlier checks press
+        // Space only after the refreshed widgets and their focus have settled.
+        write_bookmarks(&[&left, &sibling]);
+        pane.set_expanded(true);
+        until(|| row_for(&left).is_some(), "reopened held-key fixture");
+        let held = row_for(&left).unwrap();
+        assert!(held.grab_focus());
+        let armed = Rc::new(Cell::new(false));
+        held.connect_activate({
+            let armed = armed.clone();
+            move |button| armed.set(button.has_css_class("keyboard-activating"))
+        });
+        let invalid_click = Rc::new(Cell::new(false));
+        held.connect_clicked({
+            let invalid_click = invalid_click.clone();
+            move |button| {
+                if button.parent().is_none() {
+                    invalid_click.set(true);
+                }
+            }
+        });
+        row_for(&sibling).unwrap().connect_clicked({
+            let invalid_click = invalid_click.clone();
+            move |_| invalid_click.set(true)
+        });
+        let released = Rc::new(Cell::new(false));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_released({
+            let released = released.clone();
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::space {
+                    released.set(true);
+                }
+            }
+        });
+        live.add_controller(keys);
+        xdo(&["keydown", "space"]);
+        until(|| armed.get(), "real Space down reached the focused button");
+        write_bookmarks(&[&sibling]);
+        until(
+            || held.parent().is_none() && pane.is_focus(),
+            "focused row removed with Space still down",
+        );
+        // GTK can complete a long press before the watcher delivers removal.
+        // The original target was valid then. Start the release assertion at
+        // detachment; the signal observers also catch any earlier wrong click.
+        assert!(opened.borrow().as_deref().is_none_or(|path| path == left));
+        *opened.borrow_mut() = None;
+        xdo(&["keyup", "space"]);
+        until(|| released.get(), "Space release reached the window");
+        assert!(opened.borrow().is_none());
+        assert!(!invalid_click.get());
 
         live.close();
         println!(

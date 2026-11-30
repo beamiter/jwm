@@ -451,7 +451,7 @@ mod tests {
             "projects/beta/records/机房交接.txt",
         ]
         .map(|path| path.as_bytes().to_vec());
-        let context = glib::MainContext::new();
+        let context = gtk4::glib::MainContext::new();
         let mut visited_files = 0;
         let mut visit = |entry: jwm_file_core::IndexEntry<'_>| {
             if entry.kind == FileKind::Regular {

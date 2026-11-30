@@ -95,17 +95,55 @@ jobs:
             cargo test --locked native_tree_reads_independent_branches_and_activates_exact_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+      - name: Verify rapid GTK bookmark reopen and worker release
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          test_name=gtk_bookmarks::native_tests::rapid_reopen_discards_pending_snapshots_and_releases_workers
+          cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Detect installed GTK bookmark pilot changes
         id: gtk-bookmark-pilot
+        env:
+          PUSH_BASE: ${{ github.event.before }}
         run: |
-          git rev-parse --verify 'HEAD^1^{commit}' >/dev/null
-          if git diff --quiet HEAD^1 HEAD -- crates/jwm_files/tests/nemo-bookmark-pilot.py crates/jwm_files/src/gtk_bookmarks.rs; then
+          base=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$PUSH_BASE"
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              echo 'run=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          git rev-parse --verify "${base}^{commit}" >/dev/null
+          if git diff --quiet "$base" HEAD -- \
+            .github/workflows/file-workspace.yml \
+            crates/jwm_files/{Cargo.toml,Cargo.lock} crates/jwm_file_core/{Cargo.toml,Cargo.lock} \
+            crates/jwm_files/tests/nemo-bookmark-pilot.py \
+            crates/jwm_files/src/{gtk_bookmarks.rs,gtk_bookmarks,main.rs,native_path.rs,wake.rs} \
+            crates/jwm_file_core/src/{lib.rs,mkdir.rs,preview.rs,watch.rs}; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
             test "$rc" -eq 1
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
+      - name: Verify bookmark reload after real kernel queue overflow
+        if: steps.gtk-bookmark-pilot.outputs.run == 'true'
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          limit=$(cat /proc/sys/fs/inotify/max_queued_events)
+          if (( limit > 65536 )); then
+            echo "::notice::Skipping real inotify overflow fixture (max_queued_events=$limit exceeds 65536)."
+            exit 0
+          fi
+          test_name=gtk_bookmarks::resource_tests::real_queue_overflow_reloads_snapshot_after_target_event_is_lost
+          cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+          cargo test --locked "$test_name" -- --exact --ignored --nocapture
       - name: Install the private Nemo and Nautilus bookmark writers
         if: steps.gtk-bookmark-pilot.outputs.run == 'true'
         run: bash scripts/ci-install-deps.sh nemo nautilus
@@ -165,6 +203,32 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+      - name: Trace first useful and committed listing paints at 10k and 100k
+        working-directory: crates/jwm_files
+        timeout-minutes: 6
+        env:
+          JWM_FILE_FRESH_WINDOW_SAMPLES: '5'
+          JWM_FILE_LIST_TRACE: '1'
+        run: |
+          git rev-parse HEAD
+          rustc -V
+          uname -srmo
+          pkg-config --modversion gtk4
+          findmnt -n -o FSTYPE -T "${TMPDIR:-/tmp}"
+          for entries in 10000 100000; do
+            export JWM_FILE_FRESH_WINDOW_ENTRIES="$entries"
+            bash tests/wayland-smoke.sh --fresh-benchmark
+            GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
+          done
+      - name: Verify provisional list and grid selection boundaries under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            cargo test --locked listing_preview::tests::preview_preserves_committed_models_and_selection -- --exact --ignored --nocapture
       - name: Measure real keyboard directory navigation in private X11
         working-directory: crates/jwm_files
         timeout-minutes: 3
@@ -224,9 +288,8 @@ jobs:
             crates/jwm_files/Cargo.toml crates/jwm_files/Cargo.lock \
             crates/jwm_file_core \
             crates/jwm_files/src/main.rs ':(glob)crates/jwm_files/src/preview*' ':(glob)crates/jwm_files/src/preview*/**' \
-            crates/jwm_files/examples/preview-stages.rs crates/jwm_files/tests/preview-stage-pilot.py \
-            crates/jwm_files/tests/make-preview-benchmark-corpus.py \
-            crates/jwm_files/tests/preview-x11-pixel-pilot.py crates/jwm_files/tests/test-preview-pixel-receipts.py; then
+            crates/jwm_files/examples/preview-stages.rs \
+            ':(glob)crates/jwm_files/tests/*preview*'; then
             echo 'compare=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
@@ -240,13 +303,14 @@ jobs:
         run: cargo build --release --locked --bin jwm-files --example preview-stages
       - name: Validate painted image content in the private X11 Quick Preview pilot
         working-directory: crates/jwm_files
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           COMPARE_OPTIMIZED: ${{ steps.preview-changes.outputs.compare }}
         run: |
           fixture="$(mktemp -d)"
           trap 'rm -rf -- "$fixture"' EXIT
           /usr/bin/python3 tests/test-preview-pixel-receipts.py
+          /usr/bin/python3 tests/test-preview-regression-pilot.py
           /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
           run_pilot() {
             local profile="$1" arm="$2"
@@ -267,10 +331,19 @@ jobs:
             JWM_FILE_PREVIEW_TRACE=1 run_pilot release rewrite --rewrite --trials 1
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
               export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+              exec /usr/bin/python3 tests/preview-regression-pilot.py "$@"
+            ' regression-pilot "$PWD/target/release/jwm-files" "$fixture/corpus" \
+              --report "$RUNNER_TEMP/preview-receipts/regressions" --trials 2 --loops 4
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+              export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
               exec /usr/bin/python3 tests/preview-stage-pilot.py "$@"
             ' stage-pilot "$PWD/target/release/examples/preview-stages" "$fixture/corpus" \
               > "$RUNNER_TEMP/preview-receipts/stages.log" 2>&1
             cat "$RUNNER_TEMP/preview-receipts/stages.log"
+            cargo run --release --locked --manifest-path ../jwm_file_core/Cargo.toml \
+              --example preview_profile -- "$fixture/corpus/images/03-large-blue.jpg" 5 \
+              > "$RUNNER_TEMP/preview-receipts/core-stages.log"
+            cat "$RUNNER_TEMP/preview-receipts/core-stages.log"
           fi
       - name: Save Quick Preview measurement receipts
         if: always() && !cancelled()

@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod progressive;
+
 use crate::FileIdentity;
 use crate::{
     Cancellation, DirectorySnapshot, FileEntry, FileKind, FileProvider, ListError, ListOptions,
@@ -18,6 +21,24 @@ impl FileProvider for LocalProvider {
     ) -> Result<DirectorySnapshot, ListError> {
         cancellation.check()?;
         list_local(location, options, cancellation, ScanMode::Plain)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn list_with_preview(
+        &self,
+        location: &Location,
+        options: ListOptions,
+        cancellation: &Cancellation,
+        publish: &mut dyn FnMut(Vec<FileEntry>),
+    ) -> Result<DirectorySnapshot, ListError> {
+        cancellation.check()?;
+        list_linux(
+            location,
+            options,
+            cancellation,
+            ScanMode::Watched,
+            Some(publish),
+        )
     }
 
     fn list_with_watch(
@@ -190,10 +211,19 @@ fn list_local(
     cancellation: &Cancellation,
     mode: ScanMode,
 ) -> Result<DirectorySnapshot, ListError> {
+    list_linux(location, options, cancellation, mode, None)
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux(
+    location: &Location,
+    options: ListOptions,
+    cancellation: &Cancellation,
+    mode: ScanMode,
+    publish: Option<&mut dyn FnMut(Vec<FileEntry>)>,
+) -> Result<DirectorySnapshot, ListError> {
     use crate::{DirectoryHandle, DirectoryWatch};
-    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{self, Dir, FileType, Mode, OFlags};
     use std::sync::Arc;
 
     let Location::Local(path) = location;
@@ -225,6 +255,7 @@ fn list_local(
     .map_err(|e| open_error(e.into()))?;
     let dir = Dir::new(fd).map_err(|e| open_error(e.into()))?;
     let mut entries = Vec::new();
+    let mut staged = publish.map(|publish| (progressive::Names::new(), publish));
     let mut skipped_entries = 0;
     for next in dir {
         cancellation.check()?;
@@ -240,37 +271,25 @@ fn list_local(
         if tree && !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
             continue;
         }
-        let Ok(stat) = fs::statat(&parent.fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) else {
+        if let Some((names, _)) = staged.as_mut() {
+            if !names.push(&parent, path, raw_name, entry.file_type()) {
+                skipped_entries += 1;
+            }
+            continue;
+        }
+        let Some(entry) = read_entry(&parent, path, raw_name) else {
             skipped_entries += 1;
             continue;
         };
-        let kind = match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => FileKind::Directory,
-            FileType::RegularFile => FileKind::Regular,
-            FileType::Symlink => FileKind::Symlink,
-            _ => FileKind::Other,
-        };
-        if tree && kind != FileKind::Directory {
-            continue;
+        if !tree || entry.kind == FileKind::Directory {
+            entries.push(entry);
         }
-        let name = OsStr::from_bytes(bytes);
-        entries.push(FileEntry {
-            location: Location::Local(path.join(name)),
-            name: name.to_owned(),
-            kind,
-            identity: Some(FileIdentity {
-                device: stat.st_dev,
-                inode: stat.st_ino,
-            }),
-            bytes: if kind == FileKind::Regular {
-                u64::try_from(stat.st_size).ok()
-            } else {
-                None
-            },
-            modified: timestamp(stat.st_mtime, stat.st_mtime_nsec),
-        });
     }
-    sort_entries(&mut entries, cancellation)?;
+    if let Some((names, publish)) = staged {
+        entries = names.hydrate(&parent, path, cancellation, &mut skipped_entries, publish)?;
+    } else {
+        sort_entries(&mut entries, cancellation)?;
+    }
     // Enumeration used the pinned parent. Recheck the displayed route and leaf
     // after enumeration before publishing the snapshot to the UI.
     if let ScanMode::Indexed(observed) = &mode {
@@ -282,6 +301,41 @@ fn list_local(
         skipped_entries,
         local_parent: Some(Arc::new(parent)),
         local_watch,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_entry(
+    parent: &crate::DirectoryHandle,
+    path: &std::path::Path,
+    raw_name: &std::ffi::CStr,
+) -> Option<FileEntry> {
+    use rustix::fs::{self, AtFlags, FileType};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let stat = fs::statat(&parent.fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let kind = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => FileKind::Directory,
+        FileType::RegularFile => FileKind::Regular,
+        FileType::Symlink => FileKind::Symlink,
+        _ => FileKind::Other,
+    };
+    let name = OsStr::from_bytes(raw_name.to_bytes());
+    Some(FileEntry {
+        location: Location::Local(path.join(name)),
+        name: name.to_owned(),
+        kind,
+        identity: Some(FileIdentity {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        }),
+        bytes: if kind == FileKind::Regular {
+            u64::try_from(stat.st_size).ok()
+        } else {
+            None
+        },
+        modified: timestamp(stat.st_mtime, stat.st_mtime_nsec),
     })
 }
 
