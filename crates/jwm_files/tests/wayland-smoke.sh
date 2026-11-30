@@ -10,10 +10,16 @@ esac
 
 fixture=$(mktemp -d)
 weston_pid=
+focused_pid=
 client_log="$fixture/client.log"
 weston_log="$fixture/weston.log"
+focused_log="$fixture/sway.log"
 cleanup() {
   local result=$?
+  if [[ -n "$focused_pid" ]]; then
+    kill "$focused_pid" 2>/dev/null || true
+    wait "$focused_pid" 2>/dev/null || true
+  fi
   if [[ -n "$weston_pid" ]]; then
     kill "$weston_pid" 2>/dev/null || true
     wait "$weston_pid" 2>/dev/null || true
@@ -21,6 +27,7 @@ cleanup() {
   if [[ "$result" != 0 ]]; then
     if [[ -f "$weston_log" ]]; then tail -n 80 "$weston_log" >&2; fi
     if [[ -f "$client_log" ]]; then tail -n 120 "$client_log" >&2; fi
+    if [[ -f "$focused_log" ]]; then tail -n 80 "$focused_log" >&2; fi
   fi
   # The private D-Bus session may stop before its document portal releases
   # the FUSE mount. Do not traverse it or count teardown in the measurements.
@@ -147,6 +154,38 @@ if ! kill -0 "$weston_pid" 2>/dev/null; then
   echo "Weston exited after the main native Wayland test" >&2
   exit 1
 fi
+
+# Use a separate native compositor with a real seat for the focused widget
+# suite. Weston's headless backend has no seat to keep grabbed GTK popups open.
+kill "$weston_pid"
+wait "$weston_pid" || true
+weston_pid=
+mkdir -m 700 "$fixture/focused-run" "$fixture/focused-state"
+export XDG_RUNTIME_DIR="$fixture/focused-run" XDG_STATE_HOME="$fixture/focused-state"
+unset WAYLAND_DISPLAY SWAYSOCK
+cat >"$fixture/sway.conf" <<'SWAY_CONFIG'
+xwayland disable
+output HEADLESS-1 resolution 1280x800
+default_border none
+focus_follows_mouse no
+SWAY_CONFIG
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+  sway -c "$fixture/sway.conf" >"$focused_log" 2>&1 &
+focused_pid=$!
+for _ in {1..80}; do
+  for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+    if [[ -S "$socket" ]]; then
+      export WAYLAND_DISPLAY="${socket##*/}"
+      break 2
+    fi
+  done
+  if ! kill -0 "$focused_pid" 2>/dev/null; then
+    echo 'Sway exited before its private socket became available' >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+[[ -n "${WAYLAND_DISPLAY:-}" && -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
@@ -165,8 +204,8 @@ for test_name in \
   tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
   cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
   timeout 30s cargo test --locked "$test_name" -- --exact --ignored --nocapture
-  if ! kill -0 "$weston_pid" 2>/dev/null; then
-    echo "Weston exited after $test_name" >&2
+  if ! kill -0 "$focused_pid" 2>/dev/null; then
+    echo "Sway exited after $test_name" >&2
     exit 1
   fi
 done
