@@ -293,8 +293,8 @@ enum Command {
         ///
         /// gpu uses XRender in the X server and reads back only what is sent.
         /// auto does that except on NVIDIA's proprietary driver, where such
-        /// reads can return a half-drawn frame. There the host copies the
-        /// selected area to a private pixmap before readback and scales on the CPU.
+        /// reads can return a half-drawn frame. There the host checks a private
+        /// pixmap readback against core GetImage and scales on the CPU.
         #[arg(long, default_value = "auto", value_parser = parse_scaling)]
         scaling: ScalingPolicy,
 

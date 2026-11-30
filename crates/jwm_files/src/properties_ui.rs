@@ -1,20 +1,34 @@
-//! Read-only metadata for one native item. Never follows the last symlink.
-use crate::selection::PrimarySelectionExt;
+//! Read-only metadata for native items. Never follows the last symlink.
+use crate::{device_release, directory_usage_ui, row_model::FileRowModel, selection};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
-use jwm_file_core::{FileIdentity, Location};
-use std::path::{Path, PathBuf};
+use jwm_file_core::{FileEntry, FileIdentity, Location};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 const TITLE: &str = "JWM Files · Properties";
 const MAX_PANELS: usize = 4;
+const NO_ROOM: &str = "最多同时打开四个属性窗口。";
+const CHANGED: &str = "选中的项目已改变，请重新选择。";
 const ATTRS: &str = "standard::type,standard::size,standard::symlink-target,time::modified,unix::device,unix::inode,unix::mode,unix::uid,unix::gid";
 
-fn identity_matches(info: &gio::FileInfo, expected: FileIdentity) -> bool {
-    info.has_attribute("unix::device")
-        && info.has_attribute("unix::inode")
-        && u64::from(info.attribute_uint32("unix::device")) == expected.device
-        && info.attribute_uint64("unix::inode") == expected.inode
+pub(super) fn identity_matches(info: &gio::FileInfo, expected: FileIdentity) -> bool {
+    native_identity(info) == Some(expected)
+}
+
+fn native_identity(info: &gio::FileInfo) -> Option<FileIdentity> {
+    (info.has_attribute("unix::device") && info.has_attribute("unix::inode")).then(|| {
+        FileIdentity {
+            device: u64::from(info.attribute_uint32("unix::device")),
+            inode: info.attribute_uint64("unix::inode"),
+        }
+    })
 }
 
 fn render(info: &gio::FileInfo) -> String {
@@ -56,22 +70,51 @@ fn render(info: &gio::FileInfo) -> String {
     text.join("\n")
 }
 
-pub(super) fn show(
-    app: &gtk::Application,
-    parent: Option<&gtk::Window>,
-    path: &Path,
-    expected: Option<FileIdentity>,
-) -> bool {
-    if !path.is_absolute()
-        || app
-            .windows()
-            .iter()
-            .filter(|window| window.title().as_deref() == Some(TITLE))
-            .count()
-            >= MAX_PANELS
+pub(super) fn has_room(app: &gtk::Application, new_panels: usize) -> bool {
+    app.windows()
+        .iter()
+        .filter(|window| window.title().as_deref() == Some(TITLE))
+        .count()
+        .checked_add(new_panels)
+        .is_some_and(|count| count <= MAX_PANELS)
+}
+
+pub(super) async fn read_properties(
+    paths: Vec<PathBuf>,
+) -> Result<Vec<(PathBuf, gio::FileInfo)>, (PathBuf, glib::Error)> {
+    if paths.is_empty()
+        || paths.len() > crate::WINDOW_LIMIT
+        || paths.iter().any(|path| !path.is_absolute())
     {
-        return false;
+        return Err((
+            paths
+                .iter()
+                .find(|path| !path.is_absolute())
+                .or(paths.first())
+                .cloned()
+                .unwrap_or_default(),
+            glib::Error::new(
+                gio::IOErrorEnum::InvalidArgument,
+                "Expected a bounded nonempty list of absolute native paths",
+            ),
+        ));
     }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let info = gio::File::for_path(&path)
+            .query_info_future(
+                ATTRS,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                glib::Priority::DEFAULT,
+            )
+            .await
+            .map_err(|error| (path.clone(), error))?;
+        items.push((path, info));
+    }
+    Ok(items)
+}
+
+fn panel(app: &gtk::Application, parent: Option<&gtk::Window>) -> (gtk::Window, gtk::Box) {
     let panel = gtk::Window::builder()
         .application(app)
         .title(TITLE)
@@ -83,18 +126,35 @@ pub(super) fn show(
         panel.set_destroy_with_parent(true);
     }
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    for label in ["路径", "文件属性"] {
+    (panel, layout)
+}
+
+fn append_item(
+    panel: &gtk::Window,
+    layout: &gtk::Box,
+    path: &Path,
+    grouped: bool,
+) -> (gtk::Label, std::rc::Rc<directory_usage_ui::Section>) {
+    let add_heading = |label| {
         let heading = gtk::Label::new(Some(label));
         heading.set_xalign(0.0);
         heading.add_css_class("heading");
         layout.append(&heading);
-        if label == "路径" {
-            let name = gtk::Label::new(Some(&crate::trash_ui::display_path(path.as_os_str())));
-            name.set_xalign(0.0);
-            name.set_wrap(true);
-            name.set_selectable(true);
-            layout.append(&name);
-        }
+    };
+    if !grouped {
+        add_heading("路径");
+    }
+    let name = gtk::Label::new(Some(&crate::trash_ui::display_path(path.as_os_str())));
+    name.set_widget_name("jwm-files-property-path");
+    name.set_xalign(0.0);
+    name.set_wrap(true);
+    name.set_selectable(true);
+    if grouped {
+        name.add_css_class("heading");
+    }
+    layout.append(&name);
+    if !grouped {
+        add_heading("文件属性");
     }
     let detail = gtk::Label::new(Some("正在读取属性…"));
     detail.set_xalign(0.0);
@@ -102,6 +162,11 @@ pub(super) fn show(
     detail.set_selectable(true);
     detail.set_widget_name("jwm-files-property-detail");
     layout.append(&detail);
+    let usage = directory_usage_ui::Section::attach(panel, layout, path);
+    (detail, usage)
+}
+
+fn finish_panel(panel: &gtk::Window, layout: &gtk::Box) {
     let close = gtk::Button::with_label("关闭");
     close.set_halign(gtk::Align::End);
     close.connect_clicked({
@@ -117,9 +182,56 @@ pub(super) fn show(
     layout.set_margin_end(16);
     layout.set_margin_top(14);
     layout.set_margin_bottom(14);
-    let scroll = gtk::ScrolledWindow::builder().child(&layout).build();
+    let scroll = gtk::ScrolledWindow::builder().child(layout).build();
     panel.set_child(Some(&scroll));
+}
 
+pub(super) fn show_resolved(
+    app: &gtk::Application,
+    parent: Option<&gtk::Window>,
+    items: Vec<(PathBuf, gio::FileInfo)>,
+) -> bool {
+    if items.is_empty()
+        || items.len() > crate::WINDOW_LIMIT
+        || !has_room(app, 1)
+        || items.iter().any(|(path, _)| !path.is_absolute())
+    {
+        return false;
+    }
+    let (panel, layout) = panel(app, parent);
+    let grouped = items.len() > 1;
+    if grouped {
+        panel.set_default_size(560, 440);
+    }
+    for (index, (path, info)) in items.into_iter().enumerate() {
+        if index != 0 {
+            layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let (detail, usage) = append_item(&panel, &layout, &path, grouped);
+        detail.set_text(&render(&info));
+        if info.file_type() == gio::FileType::Directory
+            && let Some(identity) = native_identity(&info)
+        {
+            usage.enable(identity);
+        }
+    }
+    finish_panel(&panel, &layout);
+    panel.present();
+    true
+}
+
+pub(super) fn show(
+    app: &gtk::Application,
+    parent: Option<&gtk::Window>,
+    path: &Path,
+    expected: Option<FileIdentity>,
+) -> bool {
+    if !path.is_absolute() || !has_room(app, 1) {
+        return false;
+    }
+    let (panel, layout) = panel(app, parent);
+    let (detail, usage) = append_item(&panel, &layout, path, false);
+    finish_panel(&panel, &layout);
     let cancel = gio::Cancellable::new();
     panel.connect_close_request({
         let cancel = cancel.clone();
@@ -148,9 +260,14 @@ pub(super) fn show(
                     Ok(info)
                         if expected.is_none_or(|expected| identity_matches(&info, expected)) =>
                     {
+                        if info.file_type() == gio::FileType::Directory
+                            && let Some(identity) = native_identity(&info)
+                        {
+                            usage.enable(identity);
+                        }
                         render(&info)
                     }
-                    Ok(_) => "选中的项目已改变，请重新选择。".to_owned(),
+                    Ok(_) => CHANGED.to_owned(),
                     Err(error) => format!("无法读取属性：{error}"),
                 };
                 detail.set_text(&text);
@@ -161,6 +278,37 @@ pub(super) fn show(
     true
 }
 
+struct GroupScope {
+    entries: Weak<Vec<FileEntry>>,
+    tab: crate::TabId,
+    scan_epoch: u64,
+    selected: gtk::Bitset,
+}
+
+impl GroupScope {
+    fn current(&self, browser: &crate::Browser, selection: &gtk::MultiSelection) -> bool {
+        browser.pending.is_none()
+            && browser.parent.is_some()
+            && browser.tabs.active_id() == self.tab
+            && browser.comparison_scan_epoch == self.scan_epoch
+            && self
+                .entries
+                .upgrade()
+                .is_some_and(|entries| Arc::ptr_eq(&entries, &browser.entries))
+            && selection.selection().equals(&self.selected)
+            && selection
+                .model()
+                .and_downcast::<FileRowModel>()
+                .is_some_and(|model| model.represents(&browser.entries))
+    }
+}
+
+fn cancel_read(read: &RefCell<Option<glib::JoinHandle<()>>>) {
+    if let Some(task) = read.take() {
+        task.abort();
+    }
+}
+
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &crate::Shared,
@@ -168,6 +316,15 @@ pub(super) fn install(
     status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("item-properties", None);
+    let read = Rc::new(RefCell::new(None));
+    selection.connect_selection_changed({
+        let read = read.clone();
+        move |_, _, _| cancel_read(&read)
+    });
+    window.connect_destroy({
+        let read = read.clone();
+        move |_| cancel_read(&read)
+    });
     let (weak, state, selection, status) = (
         window.downgrade(),
         state.clone(),
@@ -176,31 +333,132 @@ pub(super) fn install(
     );
     action.connect_activate(move |_, _| {
         let Some(window) = weak.upgrade() else { return };
+        let Some(app) = window.application() else {
+            return;
+        };
         if crate::comparison::has_focus(&window) {
             return;
         }
-        let target: Option<(PathBuf, FileIdentity)> = {
-            let state = state.borrow();
-            if state.pending.is_some() || state.parent.is_none() {
+        cancel_read(&read);
+        let selected = selection.selection();
+        if selected.is_empty() {
+            status.set_text("请选择要查看属性的项目。");
+            return;
+        }
+        if selected.size() > crate::WINDOW_LIMIT as u64 {
+            status.set_text(&format!(
+                "最多同时查看 {} 个项目的属性。",
+                crate::WINDOW_LIMIT
+            ));
+            return;
+        }
+        let (scope, items) = {
+            let browser = state.borrow();
+            if browser.pending.is_some()
+                || browser.parent.is_none()
+                || !selection
+                    .model()
+                    .and_downcast::<FileRowModel>()
+                    .is_some_and(|model| model.represents(&browser.entries))
+            {
                 return;
             }
-            state
-                .entries
-                .get(selection.selected() as usize)
-                .and_then(|entry| {
+            let items = selection::positions(&selected)
+                .map(|position| {
+                    let entry = browser.entries.get(position as usize)?;
                     let Location::Local(path) = &entry.location;
                     Some((path.clone(), entry.identity?))
                 })
+                .collect::<Option<Vec<_>>>();
+            (
+                GroupScope {
+                    entries: Arc::downgrade(&browser.entries),
+                    tab: browser.tabs.active_id(),
+                    scan_epoch: browser.comparison_scan_epoch,
+                    selected,
+                },
+                items,
+            )
         };
-        let Some((path, identity)) = target else {
-            status.set_text("请选择要查看属性的项目。");
+        let Some(items) = items else {
+            status.set_text("无法核对所选项目的身份，请刷新后重试。");
             return;
         };
-        if let Some(app) = window.application()
-            && !show(&app, Some(window.upcast_ref()), &path, Some(identity))
+        if items
+            .iter()
+            .any(|(path, _)| device_release::is_preparing(path))
         {
-            status.set_text("最多同时打开四个属性窗口。");
+            status.set_text(device_release::PREPARING);
+            return;
         }
+        if let [(path, identity)] = items.as_slice() {
+            if !show(&app, Some(window.upcast_ref()), path, Some(*identity)) {
+                status.set_text(NO_ROOM);
+            }
+            return;
+        }
+        if !has_room(&app, 1) {
+            status.set_text(NO_ROOM);
+            return;
+        }
+
+        let (paths, identities): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let (window, status, selection, state, current_read) = (
+            window.downgrade(),
+            status.downgrade(),
+            selection.downgrade(),
+            Rc::downgrade(&state),
+            Rc::downgrade(&read),
+        );
+        read.replace(Some(glib::spawn_future_local(async move {
+            let result =
+                glib::future_with_timeout(Duration::from_secs(6), read_properties(paths)).await;
+            if let Some(read) = current_read.upgrade() {
+                read.take();
+            }
+            let (Some(window), Some(status), Some(selection), Some(state)) = (
+                window.upgrade(),
+                status.upgrade(),
+                selection.upgrade(),
+                state.upgrade(),
+            ) else {
+                return;
+            };
+            if !window.is_visible()
+                || crate::comparison::has_focus(&window)
+                || !scope.current(&state.borrow(), &selection)
+            {
+                return;
+            }
+            let items = match result {
+                Ok(Ok(items)) => items,
+                Ok(Err((path, error))) => {
+                    let path = crate::trash_ui::display_path(path.as_os_str());
+                    status.set_text(&format!("无法读取属性：{path}\n{error}"));
+                    return;
+                }
+                Err(_) => {
+                    status.set_text("读取所选项目的属性超时。");
+                    return;
+                }
+            };
+            if items
+                .iter()
+                .any(|(path, _)| device_release::is_preparing(path))
+            {
+                status.set_text(device_release::PREPARING);
+            } else if items
+                .iter()
+                .zip(identities)
+                .any(|((_, info), expected)| !identity_matches(info, expected))
+            {
+                status.set_text(CHANGED);
+            } else if let Some(app) = window.application()
+                && !show_resolved(&app, Some(window.upcast_ref()), items)
+            {
+                status.set_text(NO_ROOM);
+            }
+        })));
     });
     window.add_action(&action);
     if let Some(app) = window.application() {
@@ -211,6 +469,112 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn grouped_properties_keep_native_paths_paired_with_their_details() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        fn labels(widget: &gtk::Widget, found: &mut Vec<(String, String)>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                let name = label.widget_name();
+                if matches!(
+                    name.as_str(),
+                    "jwm-files-property-path" | "jwm-files-property-detail"
+                ) {
+                    found.push((name.to_string(), label.text().to_string()));
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                labels(&widget, found);
+            }
+        }
+
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.GroupedPropertiesTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let regular = gio::FileInfo::new();
+        regular.set_file_type(gio::FileType::Regular);
+        regular.set_size(73);
+        let link = gio::FileInfo::new();
+        link.set_file_type(gio::FileType::SymbolicLink);
+        link.set_symlink_target(OsStr::from_bytes(b"missing-\x81"));
+        assert!(show_resolved(
+            &app,
+            None,
+            vec![
+                (PathBuf::from(OsStr::from_bytes(b"/tmp/raw-\x80")), regular),
+                (PathBuf::from("/tmp/raw-�"), link),
+            ],
+        ));
+        assert_eq!(app.windows().len(), 1);
+        let panel = app.windows().pop().unwrap();
+        let mut rows = Vec::new();
+        labels(panel.upcast_ref(), &mut rows);
+        assert_eq!(
+            rows.iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "jwm-files-property-path",
+                "jwm-files-property-detail",
+                "jwm-files-property-path",
+                "jwm-files-property-detail",
+            ]
+        );
+        assert_eq!(rows[0].1, r"/tmp/raw-\x80");
+        assert!(rows[1].1.contains("大小：73 字节"));
+        assert_eq!(rows[2].1, "/tmp/raw-�");
+        assert_eq!(rows[3].1, "类型：符号链接\n链接指向：missing-\\x81");
+        panel.close();
+    }
+
+    #[test]
+    fn resolved_properties_preserve_native_order_and_do_not_follow_dangling_links() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!(
+            "jwm-properties-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let raw = root.join(OsStr::from_bytes(b"raw-\x80"));
+        let link = root.join("dangling");
+        std::fs::write(&raw, b"payload").unwrap();
+        std::os::unix::fs::symlink(OsStr::from_bytes(b"missing-\x81"), &link).unwrap();
+        let context = glib::MainContext::new();
+        let items = context
+            .block_on(read_properties(vec![link.clone(), raw.clone()]))
+            .unwrap();
+        assert_eq!(items[0].0, link);
+        assert_eq!(items[1].0, raw);
+        assert_eq!(items[0].1.file_type(), gio::FileType::SymbolicLink);
+        assert!(render(&items[0].1).contains("missing-\\x81"));
+        assert!(crate::trash_ui::display_path(items[1].0.as_os_str()).ends_with("raw-\\x80"));
+        assert_eq!(items[1].1.file_type(), gio::FileType::Regular);
+        assert!(render(&items[1].1).contains("大小：7 字节"));
+        let missing = root.join(OsStr::from_bytes(b"absent-\x82"));
+        let (failed_path, _) = context
+            .block_on(read_properties(vec![raw, missing.clone()]))
+            .unwrap_err();
+        assert_eq!(failed_path, missing);
+    }
 
     #[test]
     fn metadata_rendering_distinguishes_link_kind_and_mismatched_identity() {

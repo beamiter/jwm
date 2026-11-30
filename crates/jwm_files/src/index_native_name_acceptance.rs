@@ -1,0 +1,836 @@
+use crate::{copy_ui, row_model::FileRowModel, selection};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{
+    cell::RefCell,
+    ffi::OsStr,
+    fs,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("jwm-index-native-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut found = vec![widget.clone()];
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        found.extend(descendants(&widget));
+    }
+    found
+}
+
+fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "native index timed out: {reason}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn named<T: IsA<gtk::Widget>>(window: &gtk::Window, name: &str) -> T {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == name)
+        .unwrap()
+        .downcast()
+        .unwrap_or_else(|_| panic!("unexpected index control {name}"))
+}
+
+fn primary(window: &gtk::Window) -> (gtk::ListView, gtk::MultiSelection, FileRowModel) {
+    descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let list = widget.downcast::<gtk::ListView>().ok()?;
+            let selection = list.model().and_downcast::<gtk::MultiSelection>()?;
+            let model = selection.model().and_downcast::<FileRowModel>()?;
+            Some((list, selection, model))
+        })
+        .unwrap()
+}
+
+fn action(window: &gtk::Window, name: &str) {
+    gtk::prelude::WidgetExt::activate_action(window, name, None).unwrap();
+}
+
+fn panel(app: &gtk::Application) -> Option<gtk::Window> {
+    app.windows().into_iter().find(|window| {
+        window.is_visible() && window.title().as_deref() == Some("JWM Files · 查找子目录文件名")
+    })
+}
+
+fn row_text(list: &gtk::ListBox) -> Option<glib::GString> {
+    Some(
+        list.row_at_index(0)?
+            .child()?
+            .downcast::<gtk::Label>()
+            .ok()?
+            .text(),
+    )
+}
+
+fn row_names(list: &gtk::ListBox) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        names.push(
+            row.child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .text()
+                .to_string(),
+        );
+        index += 1;
+    }
+    names.sort();
+    names
+}
+
+fn clipboard_text(clipboard: &gtk::gdk::Clipboard) -> String {
+    let answer = Rc::new(RefCell::new(None));
+    let received = answer.clone();
+    clipboard.read_text_async(gio::Cancellable::NONE, move |result| {
+        received.replace(Some(result));
+    });
+    until(
+        || answer.borrow().is_some(),
+        "the native clipboard returned the indexed path",
+    );
+    answer.take().unwrap().unwrap().unwrap().to_string()
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display and session bus; run in its own process"]
+fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode() {
+    let backend = std::env::var("GDK_BACKEND").unwrap();
+    assert!(matches!(backend.as_str(), "x11" | "wayland"));
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let root = fixture.0.join("search-root");
+    let sub = root.join("sub");
+    let destination = fixture.0.join("copied");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let raw = sub.join(OsStr::from_bytes(b"hit-\x80.txt"));
+    let unicode = sub.join("hit-\u{fffd}.txt");
+    let literal = sub.join(r"hit-\x80.txt");
+    let hidden = sub.join(OsStr::from_bytes(b".hit-\x80.txt"));
+    let hidden_parent = root.join(OsStr::from_bytes(b".hidden-dir%\x82"));
+    fs::create_dir(&hidden_parent).unwrap();
+    let hidden_child = hidden_parent.join("hit-plain.txt");
+    fs::write(&hidden_child, b"hidden parent payload").unwrap();
+    let regular_kind = sub.join("kind-item-file");
+    let directory_name = OsStr::from_bytes(b"kind-item-folder%\x84");
+    let directory_kind = sub.join(directory_name);
+    let link_kind = sub.join("kind-item-link");
+    fs::write(&regular_kind, b"regular kind payload").unwrap();
+    fs::create_dir(&directory_kind).unwrap();
+    let original_directory = fs::metadata(&directory_kind).unwrap();
+    fs::write(directory_kind.join("payload"), b"directory payload").unwrap();
+    std::os::unix::fs::symlink("kind-item-file", &link_kind).unwrap();
+    fs::write(&raw, b"native raw payload").unwrap();
+    fs::write(&unicode, b"genuine Unicode payload").unwrap();
+    fs::write(&literal, b"literal backslash payload").unwrap();
+    fs::write(&hidden, b"hidden payload stays outside the search scope").unwrap();
+    let original = fs::metadata(&raw).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.IndexNativeNameAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &root, &fixture.0, &[], &buffer);
+    let browser = app.active_window().unwrap();
+    let (list, selected, model) = primary(&browser);
+    until(
+        || model.native_name_at(0).as_deref() == Some(OsStr::new("sub")),
+        "the recursive search root committed",
+    );
+    let open = || {
+        action(&browser, "win.search-subdirectories");
+        until(
+            || panel(&app).is_some_and(|window| window.is_mapped()),
+            "the native recursive search panel mapped",
+        );
+        let window = panel(&app).unwrap();
+        let status: gtk::Label = named(&window, "jwm-files-index-status");
+        until(
+            || status.text().starts_with("目录已读取"),
+            "the complete recursive index became ready",
+        );
+        window
+    };
+    let first = open();
+    let query: gtk::Entry = named(&first, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&first, "jwm-files-index-results");
+    let copy: gtk::Button = named(&first, "jwm-files-index-copy-path");
+    let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
+    let relevance: gtk::CheckButton = named(&first, "jwm-files-index-relevance");
+    for ranked in [false, true] {
+        relevance.set_active(ranked);
+        for (term, expected, path) in [
+            (r"\x80", r"sub/hit-\x80.txt", &raw),
+            ("\u{fffd}", "sub/hit-\u{fffd}.txt", &unicode),
+            (r"\\x80", r"sub/hit-\\x80.txt", &literal),
+        ] {
+            query.set_text(term);
+            query.emit_activate();
+            until(
+                || {
+                    row_text(&results).as_deref() == Some(expected)
+                        && results.row_at_index(1).is_none()
+                },
+                "one exact native name matched its distinct displayed query",
+            );
+            results.select_row(results.row_at_index(0).as_ref());
+            assert!(copy.is_sensitive());
+            copy.emit_clicked();
+            let text = clipboard_text(&clipboard);
+            if path == &raw {
+                assert!(text.starts_with("file://"));
+                assert_eq!(gio::File::for_uri(&text).path().as_ref(), Some(path));
+            } else {
+                assert_eq!(text, path.to_str().unwrap());
+            }
+        }
+    }
+    let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
+    query.set_text(&overlong);
+    query.emit_activate();
+    assert_eq!(query.text().as_str(), overlong);
+    let status: gtk::Label = named(&first, "jwm-files-index-status");
+    assert!(status.text().contains("UTF-8 字节"));
+    assert!(!copy.is_sensitive());
+    assert!(results.row_at_index(0).is_none());
+    first.close();
+    until(
+        || !first.is_visible(),
+        "the first indexed view closed while its watched root remained cached",
+    );
+    let renamed_name = OsStr::from_bytes(b"hit-\x81.txt");
+    let renamed = sub.join(renamed_name);
+    fs::rename(&raw, &renamed).unwrap();
+    let second = open();
+    let query: gtk::Entry = named(&second, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&second, "jwm-files-index-results");
+    let status: gtk::Label = named(&second, "jwm-files-index-status");
+    query.set_text(r"\x80");
+    query.emit_activate();
+    until(
+        || status.text() == "没有匹配的文件名。",
+        "the reopened watched index removed the old native spelling",
+    );
+    assert!(results.row_at_index(0).is_none());
+    query.set_text(r"\x81");
+    query.emit_activate();
+    until(
+        || {
+            row_text(&results).as_deref() == Some(r"sub/hit-\x81.txt")
+                && results.row_at_index(1).is_none()
+        },
+        "the reopened watched index found the renamed native bytes",
+    );
+    results.select_row(results.row_at_index(0).as_ref());
+    let reveal: gtk::Button = named(&second, "jwm-files-index-reveal");
+    assert!(reveal.is_sensitive());
+    reveal.emit_clicked();
+    until(
+        || {
+            !second.is_visible()
+                && selection::positions(&selected.selection())
+                    .map(|row| model.native_name_at(row).unwrap())
+                    .collect::<Vec<_>>()
+                    == [renamed_name.to_owned()]
+        },
+        "the indexed result revealed and selected the exact renamed native row",
+    );
+    assert_eq!(
+        browser.title().as_deref(),
+        Some(crate::browser_title(sub.as_os_str()).as_str())
+    );
+    let renamed_meta = fs::metadata(&renamed).unwrap();
+    assert_eq!(
+        (renamed_meta.dev(), renamed_meta.ino()),
+        (original.dev(), original.ino())
+    );
+    list.grab_focus();
+    action(&browser, "win.copy-file");
+    let previous = app.windows();
+    crate::open_window(&app, &destination, &fixture.0, &[], &buffer);
+    let target = app
+        .windows()
+        .into_iter()
+        .find(|window| !previous.contains(window))
+        .unwrap();
+    until(
+        || {
+            target.title().as_deref()
+                == Some(crate::browser_title(destination.as_os_str()).as_str())
+        },
+        "the exact indexed selection's paste destination committed",
+    );
+    action(&target, "win.paste-file");
+    until(
+        || {
+            fs::read(destination.join(renamed_name))
+                .is_ok_and(|bytes| bytes == b"native raw payload")
+        },
+        "native Copy/Paste copied only the revealed renamed payload",
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
+    assert_eq!(fs::read(&literal).unwrap(), b"literal backslash payload");
+    assert_eq!(
+        fs::read(&hidden).unwrap(),
+        b"hidden payload stays outside the search scope"
+    );
+    action(&browser, "win.location");
+    let address = descendants(browser.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(&root).0);
+    address.emit_activate();
+    until(
+        || browser.title().as_deref() == Some(crate::browser_title(root.as_os_str()).as_str()),
+        "the original search root reopened for the hidden opt-in",
+    );
+    let hidden_panel = open();
+    let query: gtk::Entry = named(&hidden_panel, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&hidden_panel, "jwm-files-index-results");
+    let show_hidden: gtk::CheckButton = named(&hidden_panel, "jwm-files-index-show-hidden");
+    let copy: gtk::Button = named(&hidden_panel, "jwm-files-index-copy-path");
+    assert!(!show_hidden.is_active());
+    let rows = || row_names(&results);
+    let mut visible = [
+        r"sub/hit-\x81.txt",
+        "sub/hit-\u{fffd}.txt",
+        r"sub/hit-\\x80.txt",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    visible.sort();
+    let hidden_child_label = r".hidden-dir%\x82/hit-plain.txt";
+    let mut complete = visible.clone();
+    complete.extend([
+        r"sub/.hit-\x80.txt".to_owned(),
+        hidden_child_label.to_owned(),
+    ]);
+    complete.sort();
+    query.set_text("hit-");
+    query.emit_activate();
+    until(
+        || rows() == visible,
+        "the default query excluded the hidden file and directory",
+    );
+    results.select_row(results.row_at_index(0).as_ref());
+    assert!(copy.is_sensitive());
+    show_hidden.set_active(true);
+    assert!(
+        show_hidden.is_sensitive(),
+        "hidden scope remains adjustable while its read is pending"
+    );
+    assert!(results.selected_row().is_none() && !copy.is_sensitive());
+    show_hidden.set_active(false);
+    show_hidden.set_active(true);
+    until(
+        || rows() == complete,
+        "the latest rapid toggle rebuilt the same query with hidden items",
+    );
+    assert_eq!(query.text().as_str(), "hit-");
+    assert!(results.selected_row().is_none() && !copy.is_sensitive());
+    let choose_hidden_parent = || {
+        let row = (0..5)
+            .find_map(|index| {
+                let row = results.row_at_index(index)?;
+                let label = row.child().and_downcast::<gtk::Label>()?;
+                (label.text() == hidden_child_label).then_some(row)
+            })
+            .unwrap();
+        results.select_row(Some(&row));
+    };
+    choose_hidden_parent();
+    show_hidden.set_active(false);
+    assert!(results.selected_row().is_none() && !copy.is_sensitive());
+    until(
+        || rows() == visible,
+        "turning hidden items off left no rows from the opted-in cache",
+    );
+    assert_eq!(query.text().as_str(), "hit-");
+    show_hidden.set_active(true);
+    until(
+        || rows() == complete,
+        "hidden results returned only after an explicit fresh opt-in",
+    );
+    assert!(results.selected_row().is_none());
+    choose_hidden_parent();
+    copy.emit_clicked();
+    let hidden_uri = clipboard_text(&clipboard);
+    assert!(hidden_uri.starts_with("file://"));
+    assert_eq!(
+        gio::File::for_uri(&hidden_uri).path().as_ref(),
+        Some(&hidden_child)
+    );
+    let reveal: gtk::Button = named(&hidden_panel, "jwm-files-index-reveal");
+    reveal.emit_clicked();
+    until(
+        || {
+            !hidden_panel.is_visible()
+                && browser.title().as_deref()
+                    == Some(crate::browser_title(hidden_parent.as_os_str()).as_str())
+                && selection::positions(&selected.selection())
+                    .map(|row| model.native_name_at(row).unwrap())
+                    .collect::<Vec<_>>()
+                    == [OsStr::new("hit-plain.txt").to_owned()]
+        },
+        "a plain file beneath the hidden native parent was revealed exactly",
+    );
+    let hidden_toggle = descendants(browser.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let toggle = widget.downcast::<gtk::ToggleButton>().ok()?;
+            (toggle.label().as_deref() == Some("隐藏项")).then_some(toggle)
+        })
+        .unwrap();
+    assert!(
+        hidden_toggle.is_active(),
+        "an opted-in hidden parent reveal enables the primary hidden view"
+    );
+    list.grab_focus();
+    action(&browser, "win.copy-file");
+    action(&target, "win.paste-file");
+    until(
+        || {
+            fs::read(destination.join("hit-plain.txt"))
+                .is_ok_and(|bytes| bytes == b"hidden parent payload")
+        },
+        "the hidden-parent reveal copied its exact payload through the normal action",
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    assert_eq!(fs::read(&hidden_child).unwrap(), b"hidden parent payload");
+    action(&browser, "win.location");
+    address.set_text(&crate::native_path::path_text(&root).0);
+    address.emit_activate();
+    until(
+        || browser.title().as_deref() == Some(crate::browser_title(root.as_os_str()).as_str()),
+        "the opted-in panel's original root reopened again",
+    );
+    let default_panel = open();
+    let default_hidden: gtk::CheckButton = named(&default_panel, "jwm-files-index-show-hidden");
+    assert!(!default_hidden.is_active());
+    let default_query: gtk::Entry = named(&default_panel, "jwm-files-index-query");
+    let default_results: gtk::ListBox = named(&default_panel, "jwm-files-index-results");
+    default_query.set_text("hit-");
+    default_query.emit_activate();
+    until(
+        || row_names(&default_results) == visible,
+        "a fresh default panel reused no hidden results from the last opted-in cache",
+    );
+    let kind: gtk::DropDown = named(&default_panel, "jwm-files-index-kind");
+    let relevance: gtk::CheckButton = named(&default_panel, "jwm-files-index-relevance");
+    let copy: gtk::Button = named(&default_panel, "jwm-files-index-copy-path");
+    let reveal: gtk::Button = named(&default_panel, "jwm-files-index-reveal");
+    assert_eq!(kind.selected(), 0);
+    default_query.set_text("kind-item");
+    default_query.emit_activate();
+    let all_kinds = [
+        "sub/kind-item-file",
+        r"sub/kind-item-folder%\x84",
+        "sub/kind-item-link",
+    ]
+    .map(str::to_owned);
+    for ranked in [false, true] {
+        relevance.set_active(ranked);
+        kind.set_selected(0);
+        until(
+            || row_names(&default_results) == all_kinds,
+            "Any included the regular file, directory and named symlink",
+        );
+        let symlink_row = (0..3)
+            .find_map(|index| {
+                let row = default_results.row_at_index(index)?;
+                let label = row.child().and_downcast::<gtk::Label>()?;
+                (label.text() == "sub/kind-item-link").then_some(row)
+            })
+            .unwrap();
+        default_results.select_row(Some(&symlink_row));
+        assert!(copy.is_sensitive() && !reveal.is_sensitive());
+        kind.set_selected(1);
+        assert!(default_results.selected_row().is_none() && !copy.is_sensitive());
+        until(
+            || row_names(&default_results) == ["sub/kind-item-file"],
+            "the Regular filter reran the same query without following the symlink",
+        );
+        assert_eq!(default_query.text().as_str(), "kind-item");
+        default_results.select_row(default_results.row_at_index(0).as_ref());
+        assert!(copy.is_sensitive() && reveal.is_sensitive());
+        kind.set_selected(2);
+        assert!(default_results.selected_row().is_none() && !copy.is_sensitive());
+        until(
+            || row_names(&default_results) == [r"sub/kind-item-folder%\x84"],
+            "the Directory filter reran the same query without another Enter",
+        );
+        assert_eq!(default_query.text().as_str(), "kind-item");
+        default_results.select_row(default_results.row_at_index(0).as_ref());
+        assert!(copy.is_sensitive() && reveal.is_sensitive());
+        copy.emit_clicked();
+        let uri = clipboard_text(&clipboard);
+        assert!(uri.starts_with("file://"));
+        assert_eq!(
+            gio::File::for_uri(&uri).path().as_ref(),
+            Some(&directory_kind)
+        );
+    }
+    reveal.emit_clicked();
+    until(
+        || {
+            !default_panel.is_visible()
+                && browser.title().as_deref()
+                    == Some(crate::browser_title(sub.as_os_str()).as_str())
+                && selection::positions(&selected.selection())
+                    .map(|row| model.native_name_at(row).unwrap())
+                    .collect::<Vec<_>>()
+                    == [directory_name.to_owned()]
+        },
+        "the indexed directory revealed its actual parent and selected the exact native folder",
+    );
+    let directory_row = selection::positions(&selected.selection()).next().unwrap();
+    let item = model
+        .item(directory_row)
+        .and_downcast::<glib::BoxedAnyObject>()
+        .unwrap();
+    assert_eq!(
+        item.borrow::<crate::row_model::RowPresentation>().kind,
+        jwm_file_core::FileKind::Directory
+    );
+    let revealed_directory = fs::metadata(&directory_kind).unwrap();
+    assert_eq!(
+        (revealed_directory.dev(), revealed_directory.ino()),
+        (original_directory.dev(), original_directory.ino())
+    );
+
+    let regular_panel = open();
+    let query: gtk::Entry = named(&regular_panel, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&regular_panel, "jwm-files-index-results");
+    let kind: gtk::DropDown = named(&regular_panel, "jwm-files-index-kind");
+    let reveal: gtk::Button = named(&regular_panel, "jwm-files-index-reveal");
+    kind.set_selected(1);
+    query.set_text("kind-item");
+    query.emit_activate();
+    until(
+        || row_names(&results) == ["kind-item-file"],
+        "the final Regular result retained its reveal capability",
+    );
+    results.select_row(results.row_at_index(0).as_ref());
+    reveal.emit_clicked();
+    until(
+        || {
+            !regular_panel.is_visible()
+                && selection::positions(&selected.selection())
+                    .map(|row| model.native_name_at(row).unwrap())
+                    .collect::<Vec<_>>()
+                    == [OsStr::new("kind-item-file").to_owned()]
+        },
+        "the filtered regular result revealed the exact native item",
+    );
+    list.grab_focus();
+    action(&browser, "win.copy-file");
+    action(&target, "win.paste-file");
+    until(
+        || {
+            fs::read(destination.join("kind-item-file"))
+                .is_ok_and(|bytes| bytes == b"regular kind payload")
+        },
+        "the filtered regular reveal copied its exact payload",
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
+    assert_eq!(
+        fs::read(directory_kind.join("payload")).unwrap(),
+        b"directory payload"
+    );
+    assert_eq!(
+        fs::read_link(&link_kind).unwrap(),
+        PathBuf::from("kind-item-file")
+    );
+    target.close();
+    browser.close();
+    println!(
+        "GTK4 recursive index: raw bytes, genuine Unicode and a literal backslash displayed and queried as distinct names"
+    );
+    println!(
+        "GTK4 recursive index: watched reopen observed a native rename and revealed/copied its exact original inode"
+    );
+    println!(
+        "GTK4 recursive index: hidden opt-in reran the same query, cleared selections and revealed an exact hidden parent without cache leakage"
+    );
+    println!(
+        "GTK4 recursive index: type changes reran both sort modes and exact directory and regular reveals preserved their native kinds"
+    );
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display and session bus; run in its own process"]
+fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
+    assert!(matches!(
+        std::env::var("GDK_BACKEND").unwrap().as_str(),
+        "x11" | "wayland"
+    ));
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let root = fixture.0.join("paged-root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    for index in 0..61 {
+        fs::write(
+            sub.join(format!("page-{index:03}.txt")),
+            format!("payload {index}"),
+        )
+        .unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.StalePaginationAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(
+        || model.native_name_at(0).as_deref() == Some(OsStr::new("sub")),
+        "the pagination root committed",
+    );
+    action(&browser, "win.search-subdirectories");
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "the paginated search panel mapped",
+    );
+    let panel = panel(&app).unwrap();
+    let query: gtk::Entry = named(&panel, "jwm-files-index-query");
+    let status: gtk::Label = named(&panel, "jwm-files-index-status");
+    let results: gtk::ListBox = named(&panel, "jwm-files-index-results");
+    let search: gtk::Button = named(&panel, "jwm-files-index-search");
+    let next: gtk::Button = named(&panel, "jwm-files-index-next-page");
+    let previous: gtk::Button = named(&panel, "jwm-files-index-previous-page");
+    let copy: gtk::Button = named(&panel, "jwm-files-index-copy-path");
+    let reveal: gtk::Button = named(&panel, "jwm-files-index-reveal");
+    let hidden: gtk::CheckButton = named(&panel, "jwm-files-index-show-hidden");
+    let relevance: gtk::CheckButton = named(&panel, "jwm-files-index-relevance");
+    let kind: gtk::DropDown = named(&panel, "jwm-files-index-kind");
+    until(
+        || status.text().starts_with("目录已读取"),
+        "the initial index completed",
+    );
+    hidden.set_active(true);
+    relevance.set_active(true);
+    kind.set_selected(1);
+    query.set_text("page-");
+    query.emit_activate();
+    let first_page = || {
+        status.text().starts_with("第 1–50 项")
+            && next.is_sensitive()
+            && !previous.is_sensitive()
+            && results.row_at_index(49).is_some()
+            && results.row_at_index(50).is_none()
+    };
+    until(
+        first_page,
+        "the first bounded page became ready with the chosen filters",
+    );
+    let choose = |name: &str| {
+        let row = (0..50)
+            .find_map(|index| {
+                let row = results.row_at_index(index)?;
+                let label = row.child().and_downcast::<gtk::Label>()?;
+                (label.text() == name).then_some(row)
+            })
+            .unwrap();
+        results.select_row(Some(&row));
+    };
+    let selected_text = || {
+        results
+            .selected_row()?
+            .child()?
+            .downcast::<gtk::Label>()
+            .ok()
+            .map(|label| label.text())
+    };
+    let same_options = || {
+        assert!(hidden.is_active() && relevance.is_active());
+        assert_eq!(kind.selected(), 1);
+    };
+    let wait_stale = || {
+        until(
+            || status.text() == "目录已更新。按 Enter 或点击「查找」重新查找。",
+            "the timer marked the old generation stale",
+        );
+        assert!(search.is_sensitive());
+        assert!(!next.is_sensitive() && !previous.is_sensitive());
+        assert!(!copy.is_sensitive() && !reveal.is_sensitive());
+    };
+    choose("sub/page-005.txt");
+    let original = fs::metadata(sub.join("page-005.txt")).unwrap();
+    fs::rename(sub.join("page-060.txt"), sub.join("retired-060.txt")).unwrap();
+    wait_stale();
+    let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
+    clipboard.set_text("stale pagination guard");
+    copy.emit_clicked();
+    reveal.emit_clicked();
+    assert_eq!(clipboard_text(&clipboard), "stale pagination guard");
+    assert!(panel.is_visible());
+    query.emit_activate();
+    until(
+        || first_page() && selected_text().as_deref() == Some("sub/page-005.txt"),
+        "Enter recovered the first page and the unchanged exact selected inode",
+    );
+    same_options();
+    copy.emit_clicked();
+    assert_eq!(
+        clipboard_text(&clipboard),
+        sub.join("page-005.txt").to_str().unwrap()
+    );
+    let held = fixture.0.join("held-original-005");
+    fs::rename(sub.join("page-005.txt"), &held).unwrap();
+    fs::write(
+        sub.join("page-005.txt"),
+        b"replacement must not be reselected",
+    )
+    .unwrap();
+    assert_ne!(
+        fs::metadata(sub.join("page-005.txt")).unwrap().ino(),
+        original.ino()
+    );
+    wait_stale();
+    search.emit_clicked();
+    until(
+        first_page,
+        "the Search button recovered the current literal after inode replacement",
+    );
+    assert!(results.selected_row().is_none() && !copy.is_sensitive() && !reveal.is_sensitive());
+    same_options();
+
+    choose("sub/page-006.txt");
+    assert!(next.is_sensitive());
+    // Do not dispatch GTK between the mutation and click: this reaches the
+    // worker's old-cursor rejection before the UI's stale timer can run.
+    fs::rename(sub.join("page-059.txt"), sub.join("retired-059.txt")).unwrap();
+    next.emit_clicked();
+    assert!(!next.is_sensitive());
+    until(
+        first_page,
+        "an immediate Next click retried the latest first page after rejecting its old cursor",
+    );
+    assert_eq!(selected_text().as_deref(), Some("sub/page-006.txt"));
+    same_options();
+    next.emit_clicked();
+    until(
+        || {
+            status.text().starts_with("第 51–59 项")
+                && previous.is_sensitive()
+                && results.row_at_index(8).is_some()
+                && results.row_at_index(9).is_none()
+        },
+        "the refreshed second page committed",
+    );
+    choose("sub/page-055.txt");
+    assert!(results.selected_row().unwrap().grab_focus());
+    fs::rename(sub.join("page-001.txt"), sub.join("retired-001.txt")).unwrap();
+    previous.emit_clicked();
+    assert!(!previous.is_sensitive());
+    until(
+        first_page,
+        "an immediate Previous click recovered the latest first page",
+    );
+    assert!(
+        results.selected_row().is_none(),
+        "recovery must not resurrect an older page bookmark's selection, got {:?}; removed page-001 still listed = {}",
+        selected_text(),
+        row_names(&results)
+            .iter()
+            .any(|name| name == "sub/page-001.txt"),
+    );
+    assert!(!copy.is_sensitive() && !reveal.is_sensitive());
+    same_options();
+    assert_eq!(query.text().as_str(), "page-");
+
+    fs::rename(sub.join("page-058.txt"), root.join("changed-literal.txt")).unwrap();
+    wait_stale();
+    query.set_text("changed-literal");
+    query.emit_activate();
+    until(
+        || row_names(&results) == ["changed-literal.txt"],
+        "a different literal ran immediately from a stale view",
+    );
+    assert!(!next.is_sensitive() && !previous.is_sensitive());
+    until(
+        || {
+            (0..model.n_items()).any(|row| {
+                model.native_name_at(row).as_deref() == Some(OsStr::new("changed-literal.txt"))
+            })
+        },
+        "the main same-root listing refreshed while the search remained usable",
+    );
+    choose("changed-literal.txt");
+    assert!(copy.is_sensitive() && reveal.is_sensitive());
+    copy.emit_clicked();
+    assert_eq!(
+        clipboard_text(&clipboard),
+        root.join("changed-literal.txt").to_str().unwrap()
+    );
+    same_options();
+    assert_eq!(fs::metadata(&held).unwrap().ino(), original.ino());
+    assert_eq!(fs::read(&held).unwrap(), b"payload 5");
+    assert_eq!(
+        fs::read(sub.join("page-005.txt")).unwrap(),
+        b"replacement must not be reselected"
+    );
+    panel.close();
+    browser.close();
+    println!(
+        "GTK4 recursive pagination: stale Enter/Search recovered exact selections while replacement inodes stayed unselected"
+    );
+    println!(
+        "GTK4 recursive pagination: immediate Next/Previous discarded old pagination and recovered the latest first page with the same filters"
+    );
+    println!(
+        "GTK4 recursive pagination: a changed literal ran from a stale view without manual refresh"
+    );
+}

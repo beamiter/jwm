@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-shell_args=(--shell=kiosk)
 benchmark=false
+parent_display=
 case "${1:-}" in
-  "") ;;
-  --fresh-benchmark) shell_args=(); benchmark=true ;;
+  "")
+    # Weston 13's headless backend has no seat for GTK's grabbing popovers.
+    # Only the compositor connects to this private X server.
+    exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+      bash "$0" --private-input-seat
+    ;;
+  --private-input-seat)
+    parent_display=${DISPLAY:?missing Xvfb display}
+    weston_command=(env "DISPLAY=$parent_display" weston --backend=x11)
+    ;;
+  --fresh-benchmark)
+    benchmark=true
+    weston_command=(weston --backend=headless)
+    ;;
   *) echo "Usage: $0 [--fresh-benchmark]" >&2; exit 2 ;;
 esac
 
@@ -49,7 +61,12 @@ export XDG_RUNTIME_DIR="$fixture/run" XDG_CONFIG_HOME="$fixture/config" XDG_DATA
 export WAYLAND_DISPLAY=jwm-files-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=test
 export JWM_FILE_SMOKE_FIXTURE="$fixture/files"
 unset DISPLAY WAYLAND_SOCKET
-weston --backend=headless --renderer=pixman "${shell_args[@]}" --no-config   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0   --log="$weston_log" &
+# The desktop shell (also used by the fresh benchmark) must stay up across
+# the separate clients. Ubuntu's Weston 13 kiosk shell crashed after the
+# first client's successful multi-window run, before the next could connect.
+"${weston_command[@]}" --renderer=pixman --no-config \
+  --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
+  --log="$weston_log" &
 weston_pid=$!
 for _ in {1..80}; do
   [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
@@ -69,8 +86,12 @@ if [[ "$benchmark" == true ]]; then
   kill -0 "$weston_pid"
   exit 0
 fi
+DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
+  --class '^Weston Compositor$' windowfocus --sync
 WAYLAND_DEBUG=client timeout 45s cargo test --locked native_wayland_window_maps_and_navigates --   --ignored --nocapture >"$client_log" 2>&1
 grep -F 'GTK4 Wayland smoke: native window mapped and navigation replaced the listing' "$client_log"
+grep -Eq 'wl_seat[@#][0-9]+\.get_pointer\(' "$client_log"
+grep -Eq 'wl_seat[@#][0-9]+\.get_keyboard\(' "$client_log"
 grep -Eq 'xdg_surface[@#][0-9]+\.configure\(' "$client_log"
 grep -Eq 'wl_surface[@#][0-9]+\.attach\(wl_buffer' "$client_log"
 printf 'GTK4 Wayland smoke: compositor configured a native surface and the client attached a buffer\n'
@@ -121,9 +142,11 @@ grep -Fx 'GTK4 Wayland batch copy: native picker, exact path bytes, conflict kep
 grep -Fx 'GTK4 Wayland folder copy: raw leaf and empty directory, descendant and conflict refused' "$client_log"
 grep -Fx 'GTK4 Wayland cut focus: a focused sidebar could neither arm nor consume a cut' "$client_log"
 grep -Fx 'GTK4 Wayland cut and paste: native identity retained, no overwrite, cancel, no replay' "$client_log"
+grep -Fx 'GTK4 Wayland transfer progress: visible across navigation and cancellable before publication' "$client_log"
 grep -Fx 'GTK4 Wayland folder cut: descendant and conflict refused, held destination got the exact folder once' "$client_log"
 grep -Fx 'GTK4 Wayland multi-selection: copied, cut and trashed the exact mixed selection' "$client_log"
 grep -Fx 'GTK4 Wayland clipboard: external KDE cut moved the exact raw filename' "$client_log"
+grep -Fx 'GTK4 Wayland listing order: sizes and dates, rapid changes and exact selected paths after refresh' "$client_log"
 grep -Fx 'GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only' "$client_log"
 grep -Fx 'GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged' "$client_log"
 grep -Fx 'GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons' "$client_log"
@@ -137,3 +160,30 @@ grep -Fx 'GTK4 Wayland managed journal retirement: cancel, stale selection and e
 grep -Fx 'GTK4 Wayland managed copy: only explicit paste recorded; same-name target never replaced' "$client_log"
 grep -F 'GTK4 Wayland find: exact selected row and stale snapshot rejection verified' "$client_log"
 grep -F 'GTK4 Wayland find: one early Enter applied once and an edited query discarded it' "$client_log"
+if ! kill -0 "$weston_pid" 2>/dev/null; then
+  echo "Weston exited after the main native Wayland test" >&2
+  exit 1
+fi
+for test_name in \
+  thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
+  transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
+  transfer_queue_acceptance::queued_batch_history_keeps_exact_reports_after_later_completion \
+  tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
+  tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
+  navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
+  navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows \
+  tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \
+  recent_tabs_acceptance::native_reopens_an_exact_closed_tab_from_the_operations_menu \
+  reveal_tab_acceptance::native_reveal_checks_never_displayed_background_tabs_before_switching \
+  tab_switcher_acceptance::native_switcher_filters_exact_tabs_and_rejects_stale_rows \
+  tab_switcher_acceptance::native_tab_strip_reveals_active_tab_without_stealing_focus \
+  tab_transfer_acceptance::native_moves_exact_tab_to_ready_window_without_losing_source \
+  tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
+  tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
+  cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+  timeout 30s cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  if ! kill -0 "$weston_pid" 2>/dev/null; then
+    echo "Weston exited after $test_name" >&2
+    exit 1
+  fi
+done

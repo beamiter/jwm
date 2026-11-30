@@ -65,53 +65,78 @@ pub(super) fn has_files(clipboard: &gdk::Clipboard) -> bool {
         .any(|mime| clipboard.formats().contain_mime_type(mime))
 }
 
-pub(super) async fn read(clipboard: &gdk::Clipboard) -> Result<Transfer, String> {
-    let clipboard = clipboard.clone();
+struct ClipboardObservation {
+    clipboard: gdk::Clipboard,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl Drop for ClipboardObservation {
+    fn drop(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            self.clipboard.disconnect(handler);
+        }
+    }
+}
+
+pub(super) fn read(
+    clipboard: &gdk::Clipboard,
+) -> impl std::future::Future<Output = Result<Transfer, String>> + use<> {
+    const CHANGED: &str = "文件剪贴板已变化，请重新粘贴。";
     let changed = std::rc::Rc::new(std::cell::Cell::new(false));
     let handler = clipboard.connect_changed({
         let changed = changed.clone();
         move |_| changed.set(true)
     });
-    let result = glib::future_with_timeout(Duration::from_secs(5), async {
-        let (stream, mime) = clipboard
-            .read_future(&MIME_TYPES, glib::Priority::DEFAULT)
-            .await
-            .map_err(|error| format!("无法读取文件剪贴板：{error}"))?;
-        let mut transfer = read_stream(&stream, &mime).await?;
-        if mime == URI_LIST && clipboard.formats().contain_mime_type(KDE_CUT) {
-            let (stream, _) = clipboard
-                .read_future(&[KDE_CUT], glib::Priority::DEFAULT)
+    let observation = ClipboardObservation {
+        clipboard: clipboard.clone(),
+        handler: Some(handler),
+    };
+    async move {
+        let observation = observation;
+        if changed.get() {
+            return Err(CHANGED.into());
+        }
+        let clipboard = &observation.clipboard;
+        let result = glib::future_with_timeout(Duration::from_secs(5), async {
+            let (stream, mime) = clipboard
+                .read_future(&MIME_TYPES, glib::Priority::DEFAULT)
                 .await
-                .map_err(|error| format!("无法读取剪切标记：{error}"))?;
-            let mut flag = Vec::new();
-            loop {
-                let chunk = stream
-                    .read_bytes_future(2, glib::Priority::DEFAULT)
+                .map_err(|error| format!("无法读取文件剪贴板：{error}"))?;
+            let mut transfer = read_stream(&stream, &mime).await?;
+            if mime == URI_LIST && clipboard.formats().contain_mime_type(KDE_CUT) {
+                let (stream, _) = clipboard
+                    .read_future(&[KDE_CUT], glib::Priority::DEFAULT)
                     .await
                     .map_err(|error| format!("无法读取剪切标记：{error}"))?;
-                if chunk.is_empty() {
-                    break;
+                let mut flag = Vec::new();
+                loop {
+                    let chunk = stream
+                        .read_bytes_future(2, glib::Priority::DEFAULT)
+                        .await
+                        .map_err(|error| format!("无法读取剪切标记：{error}"))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    flag.extend_from_slice(&chunk);
+                    if flag.len() > 1 {
+                        return Err("文件剪切标记无效，请重新复制项目。".into());
+                    }
                 }
-                flag.extend_from_slice(&chunk);
-                if flag.len() > 1 {
-                    return Err("文件剪切标记无效，请重新复制项目。".into());
-                }
+                transfer.cut = match flag.as_slice() {
+                    b"1" => true,
+                    b"0" => false,
+                    _ => return Err("文件剪切标记无效，请重新复制项目。".into()),
+                };
             }
-            transfer.cut = match flag.as_slice() {
-                b"1" => true,
-                b"0" => false,
-                _ => return Err("文件剪切标记无效，请重新复制项目。".into()),
-            };
+            Ok(transfer)
+        })
+        .await
+        .map_err(|_| "读取文件剪贴板超时，请重新复制项目。".to_owned());
+        if changed.get() {
+            return Err(CHANGED.into());
         }
-        Ok(transfer)
-    })
-    .await
-    .map_err(|_| "读取文件剪贴板超时，请重新复制项目。".to_owned());
-    clipboard.disconnect(handler);
-    if changed.get() {
-        return Err("文件剪贴板已变化，请重新粘贴。".into());
+        result?
     }
-    result?
 }
 
 async fn read_stream(stream: &gio::InputStream, mime: &str) -> Result<Transfer, String> {
@@ -212,7 +237,7 @@ pub(super) fn install_drop(
             };
             let destination = {
                 let browser = state.borrow();
-                if browser.pending.is_some() || browser.dialog_open || browser.mutation.is_some() {
+                if browser.pending.is_some() || browser.dialog_open {
                     return false;
                 }
                 browser
@@ -221,6 +246,10 @@ pub(super) fn install_drop(
                     .map(|parent| (parent, browser.path().clone()))
             };
             let Some((parent, path)) = destination else {
+                return false;
+            };
+            let detail = format!("拖放 → {}", crate::trash_ui::display_path(path.as_os_str()));
+            let Some(reserved) = crate::transfer_queue::reserve(&state, &status, detail) else {
                 return false;
             };
             let drop = drop.clone();
@@ -236,16 +265,15 @@ pub(super) fn install_drop(
                 .map_err(|_| "读取拖放项目超时，请重试。".to_owned())
                 .and_then(|result| result);
                 let accepted = match result {
-                    Ok(transfer) => crate::copy_ui::dispatch_external(
-                        &state,
-                        &status,
+                    Ok(transfer) => crate::copy_ui::prepare_external(
+                        reserved,
                         parent,
                         path,
                         transfer.paths,
                         false,
                     ),
                     Err(error) => {
-                        crate::copy_ui::notice(&status, &error);
+                        reserved.0.complete(Err(error));
                         false
                     }
                 };
@@ -373,6 +401,12 @@ mod tests {
             );
             publish(&clipboard, &[PathBuf::from("/tmp/own")], false).unwrap();
             assert!(owns(&clipboard));
+            let requested = read(&clipboard);
+            publish(&clipboard, &[PathBuf::from("/tmp/replaced")], true).unwrap();
+            assert!(matches!(requested.await, Err(message) if message.contains("剪贴板已变化")));
+            let current = read(&clipboard).await?;
+            assert!(current.cut);
+            assert_eq!(current.paths, [PathBuf::from("/tmp/replaced")]);
             clear_owned(&clipboard);
             assert!(!owns(&clipboard));
             Ok::<_, String>(())

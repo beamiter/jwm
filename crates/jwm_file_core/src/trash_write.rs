@@ -1,10 +1,12 @@
 //! Private Home Trash write preparation; opening these handles changes no files.
 mod restore_plan;
-pub use restore_plan::{HomeTrashRestoreOutcome, HomeTrashRestorePlan};
+pub use restore_plan::{
+    HomeTrashRestoreOutcome, HomeTrashRestorePlan, TrashRestoredItem, TrashUndoReceipt,
+};
 
 use crate::{
-    Cancellation, DirectoryHandle, FileIdentity, FileKind, RegularMoveSource,
-    trash_info::{encode_home_trash_info, trash_storage_key},
+    Cancellation, DirectoryHandle, FileIdentity, FileKind, RegularMoveSource, TrashLocation,
+    trash_info::{encode_home_trash_info, encode_volume_trash_info, trash_storage_key},
 };
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags},
@@ -16,7 +18,7 @@ use std::{
     fs::File,
     io::{self, Write},
     os::{fd::OwnedFd, unix::fs::FileExt},
-    path::{Component, Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -104,34 +106,107 @@ fn trash_item_with(
     cancel: &Cancellation,
     before_publish: impl FnOnce(),
 ) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
+    let location = TrashLocation::home(data_home).map_err(HomeTrashWriteError::Refused)?;
+    trash_item_at_with(
+        source,
+        kind,
+        &location,
+        local_deletion_date,
+        cancel,
+        before_publish,
+    )
+}
+
+/// Move an observed item into one previously resolved exact Trash location.
+pub fn trash_item_at(
+    location: &TrashLocation,
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
+    trash_item_at_with(source, kind, location, local_deletion_date, cancel, || {})
+}
+
+/// Move one item and, when the committed move can be independently witnessed,
+/// return a descriptor-free receipt for an explicit later undo. Failure to
+/// capture optional undo evidence does not change the committed move outcome.
+pub fn trash_item_at_with_undo(
+    location: &TrashLocation,
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+) -> Result<(HomeTrashWriteOutcome, Option<TrashUndoReceipt>), HomeTrashWriteError> {
+    trash_item_at_with_receipt(
+        source,
+        kind,
+        location,
+        local_deletion_date,
+        cancel,
+        || {},
+        true,
+    )
+}
+
+fn trash_item_at_with(
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    location: &TrashLocation,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+    before_publish: impl FnOnce(),
+) -> Result<HomeTrashWriteOutcome, HomeTrashWriteError> {
+    trash_item_at_with_receipt(
+        source,
+        kind,
+        location,
+        local_deletion_date,
+        cancel,
+        before_publish,
+        false,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+fn trash_item_at_with_receipt(
+    source: RegularMoveSource<'_>,
+    kind: FileKind,
+    location: &TrashLocation,
+    local_deletion_date: &str,
+    cancel: &Cancellation,
+    before_publish: impl FnOnce(),
+    capture_undo: bool,
+) -> Result<(HomeTrashWriteOutcome, Option<TrashUndoReceipt>), HomeTrashWriteError> {
     let refused = HomeTrashWriteError::Refused;
     let expected_type = trash_file_type(kind).map_err(refused)?;
     let source_path = source.displayed_parent.join(source.name);
-    let trash_path = data_home.join("Trash");
+    let trash_path = location.root();
     if !crate::mkdir::single_name(source.name)
         || source.name.len() > 255
-        || source_path.starts_with(&trash_path)
+        || location.is_trash_path(&source_path)
         || (kind == FileKind::Directory && trash_path.starts_with(&source_path))
     {
         return Err(refused(io::ErrorKind::InvalidInput.into()));
     }
-    let encoded = encode_home_trash_info(&source_path, local_deletion_date)
-        .ok_or_else(|| refused(io::ErrorKind::InvalidInput.into()))?;
+    let encoded = if location.is_home() {
+        encode_home_trash_info(&source_path, local_deletion_date)
+    } else {
+        encode_volume_trash_info(&source_path, location.path_base(), local_deletion_date)
+    }
+    .ok_or_else(|| refused(io::ErrorKind::InvalidInput.into()))?;
     cancel
         .check()
         .map_err(|_| refused(io::ErrorKind::Interrupted.into()))?;
     let pin = observe_source(&source, expected_type).map_err(refused)?;
-    let data = DirectoryHandle::open_without_symlinks(data_home).map_err(refused)?;
-    require_user_controlled(&data).map_err(refused)?;
-    require_same_mount(&data, source.parent).map_err(refused)?;
-    let roots =
-        TrashWriteRoots::initialize_existing_data_home(data_home, cancel).map_err(refused)?;
-    if roots.data_home.identity() != data.identity() {
-        return Err(refused(io::Error::other(
-            "the displayed data directory changed",
-        )));
+    let parent = location.parent_for_write(cancel).map_err(refused)?;
+    require_same_mount(&parent, source.parent).map_err(refused)?;
+    let roots = if location.is_home() {
+        TrashWriteRoots::initialize_existing_data_home(location.path_base(), cancel)
+    } else {
+        TrashWriteRoots::initialize_at(location, cancel)
     }
-    require_same_mount(&roots.data_home, &data).map_err(refused)?;
+    .map_err(refused)?;
     require_same_mount(&roots.files, source.parent).map_err(refused)?;
     let (key, sidecar) = reserve_unique(&roots, source.name, encoded, cancel)?;
     before_publish();
@@ -169,12 +244,18 @@ fn trash_item_with(
             identity(&published) == source.identity
                 && FileType::from_raw_mode(published.st_mode) == expected_type
         });
+    let receipt = if independently_verified && capture_undo {
+        TrashUndoReceipt::capture(&roots, &pin, &source, expected_type, &key, &sidecar).ok()
+    } else {
+        None
+    };
     drop(pin);
-    Ok(if independently_verified {
+    let outcome = if independently_verified {
         HomeTrashWriteOutcome::Moved { storage_key: key }
     } else {
         HomeTrashWriteOutcome::MovedUnverified { storage_key: key }
-    })
+    };
+    Ok((outcome, receipt))
 }
 
 fn reserve_unique(
@@ -268,7 +349,7 @@ fn observe_source(source: &RegularMoveSource<'_>, expected_type: FileType) -> io
 
 pub(crate) struct TrashWriteRoots {
     data_home: DirectoryHandle,
-    displayed_home: PathBuf,
+    location: TrashLocation,
     trash: DirectoryHandle,
     files: DirectoryHandle,
     info: DirectoryHandle,
@@ -278,17 +359,20 @@ impl TrashWriteRoots {
     /// Open a previously initialized Home Trash. Never create its directories
     /// implicitly on this path. The reader has different compatibility rules.
     pub(crate) fn open(data_home: &Path, cancel: &Cancellation) -> io::Result<Self> {
-        cancel.check().map_err(|_| io::ErrorKind::Interrupted)?;
-        if !data_home.is_absolute()
-            || data_home
-                .components()
-                .any(|part| part == Component::ParentDir)
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
+        Self::open_at(&TrashLocation::home(data_home)?, cancel)
+    }
+
+    pub(crate) fn open_at(location: &TrashLocation, cancel: &Cancellation) -> io::Result<Self> {
+        location.revalidate(cancel)?;
+        let parent_path = location
+            .root()
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let held = DirectoryHandle::open_without_symlinks(parent_path)?;
+        if location.is_home() {
+            require_user_controlled(&held)?;
         }
-        let held = DirectoryHandle::open_without_symlinks(data_home)?;
-        require_user_controlled(&held)?;
-        let trash = child(&held, "Trash")?;
+        let trash = location.open_existing_root(cancel)?;
         let files = child(&trash, "files")?;
         let info = child(&trash, "info")?;
         cancel.check().map_err(|_| io::ErrorKind::Interrupted)?;
@@ -300,7 +384,7 @@ impl TrashWriteRoots {
         require_same_mount(&trash, &info)?;
         Ok(Self {
             data_home: held,
-            displayed_home: data_home.to_path_buf(),
+            location: location.clone(),
             trash,
             files,
             info,
@@ -315,20 +399,23 @@ impl TrashWriteRoots {
         data_home: &Path,
         cancel: &Cancellation,
     ) -> io::Result<Self> {
-        cancel.check().map_err(|_| io::ErrorKind::Interrupted)?;
-        if !data_home.is_absolute()
-            || data_home
-                .components()
-                .any(|part| part == Component::ParentDir)
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let held = DirectoryHandle::open_without_symlinks(data_home)?;
-        require_user_controlled(&held)?;
-        let trash = initialize_child(&held, "Trash", cancel)?;
+        Self::initialize_at(&TrashLocation::home(data_home)?, cancel)
+    }
+
+    pub(crate) fn initialize_at(
+        location: &TrashLocation,
+        cancel: &Cancellation,
+    ) -> io::Result<Self> {
+        let held = location.parent_for_write(cancel)?;
+        let name = location
+            .root()
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let trash = match fs::mkdirat(&held.fd, name, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => location.open_existing_root(cancel)?,
+            Err(error) => return Err(error.into()),
+        };
         require_same_mount(&held, &trash)?;
-        // Inspect both before creating either missing child. A symlink,
-        // shared directory, or file is not treated as "missing."
         let existing_files = optional_child(&trash, "files")?;
         let existing_info = optional_child(&trash, "info")?;
         for dir in [&existing_files, &existing_info].into_iter().flatten() {
@@ -344,7 +431,7 @@ impl TrashWriteRoots {
         };
         let roots = Self {
             data_home: held,
-            displayed_home: data_home.to_path_buf(),
+            location: location.clone(),
             trash,
             files,
             info,
@@ -354,7 +441,11 @@ impl TrashWriteRoots {
     }
 
     pub(crate) fn revalidate(&self, cancel: &Cancellation) -> io::Result<()> {
-        let current = Self::open(&self.displayed_home, cancel)?;
+        let current = if self.location.is_home() {
+            Self::open(self.location.path_base(), cancel)?
+        } else {
+            Self::open_at(&self.location, cancel)?
+        };
         if self.data_home.identity() != current.data_home.identity()
             || self.trash.identity() != current.trash.identity()
             || self.files.identity() != current.files.identity()
@@ -487,6 +578,7 @@ fn require_user_controlled(dir: &DirectoryHandle) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::{
         fs as files,
         os::unix::{

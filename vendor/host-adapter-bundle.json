@@ -1,7 +1,7 @@
 {
   "bundle": "desktop-native-loss-v1",
   "files_sha256": {
-    "tools/check-host-bundle.py": "0ac4ee89726ddf68fb09642913a9d7684d825dbcafdbfff24efb13b0f2699ee2",
+    "tools/check-host-bundle.py": "b4a57cfdd0fc96e6b470fa8a056464f6c762a26545d6cacd349783d42a41b8eb",
     "vendor/companion-client/Cargo.toml": "ff89400987a917d5d7d9d8bc5ba5f1c52ebee44f10848476815f67caa8a701a8",
     "vendor/companion-client/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-client/src/lib.rs": "34f40de0624be5b3253710868365685fc9e7e00ef9bb74512f1a18cd866ff0d2",

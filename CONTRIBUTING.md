@@ -47,6 +47,54 @@ cargo clippy --locked --lib --bins --tests --no-deps -- -D warnings
 cargo test --locked --lib --bins --tests
 ```
 
+### Cross-toolchain Rust preflight
+
+On a Linux build host with the system packages from the CI and File Workspace
+workflows, run the same static gates used by those jobs from the repository root:
+
+```bash
+rustup toolchain install stable 1.92.0 --profile minimal --component rustfmt,clippy
+rustup toolchain install 1.89.0 --profile minimal
+scripts/rust-preflight.sh
+```
+
+For a shorter iteration, use `scripts/rust-preflight.sh profile xcb-remote` or
+`scripts/files-rust-preflight.sh stable jwm_files`. The root package builds on
+1.89.0. The four independent Files workspaces each use their own lockfile and
+declare 1.92. File Workspace runs their tests on 1.92.0 and formats and lints
+each manifest with 1.92.0 and stable. The root repository selects stable with
+`rust-toolchain.toml`, so the scripts select Cargo explicitly and the native
+Files test helpers inherit `RUSTUP_TOOLCHAIN=1.92.0`. A toolchain installation
+banner alone does not identify the compiler used for the next command.
+
+For interactive Files smoke tests, Weston gets its input seat from a private
+Xvfb display. The GTK processes have no X11 display and use the Wayland socket.
+The fresh-process benchmarks use the headless Weston backend with Pixman. The
+separate native inter-window drag test runs inside JWM's nested compositor.
+
+For integration, push a fast-forward candidate to `ci/rust-preflight` and record
+its full commit ID. Review the checker's output before advancing master to that
+exact commit. Run the checker again for the master push. Each invocation reads
+GitHub Actions and verifies the run event, branch, commit, jobs and critical
+native acceptance steps. Set a read-only GitHub token in `GH_TOKEN` or `GITHUB_TOKEN` for sustained
+polling. Allow sufficient time for hosted runner queues.
+
+```bash
+candidate=$(git rev-parse HEAD)
+git push origin "$candidate:refs/heads/ci/rust-preflight"
+scripts/check-rust-preflight-runs.py "$candidate" --ref ci/rust-preflight --wait 7200 &&
+  git push origin "$candidate:refs/heads/master" &&
+  scripts/check-rust-preflight-runs.py "$candidate" --wait 7200
+```
+
+CI, File Workspace, Native Wayland terminal exit acceptance, Remote window
+safety and Remote Wayland source safety must all pass. The checker also
+reports failures from additional workflows triggered on the same event.
+A missing path-filtered workflow leaves the check pending. A complete manual
+validation can dispatch all five workflows against a branch held at the
+candidate and use `--event workflow_dispatch --ref BRANCH`. Pull-request runs
+may check a synthetic merge commit and are reported separately by GitHub.
+
 Prefer `scripts/test.sh` (same arguments as `cargo test`) when running the
 suite from an agent or an interruptible terminal: it runs cargo in its own
 process group and kills that group on exit, including interrupted runs. Cleanup

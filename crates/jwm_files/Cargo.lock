@@ -505,6 +505,7 @@ dependencies = [
  "jwm_file_core",
  "jwm_file_index",
  "jwm_markdown",
+ "libc",
  "serde",
  "serde_json",
 ]

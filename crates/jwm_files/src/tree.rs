@@ -201,6 +201,10 @@ impl TreeSidebar {
                 return None;
             }
             let target = gio::ListStore::new::<glib::BoxedAnyObject>();
+            if crate::device_release::is_preparing(&folder.path) {
+                replace_message(&target, crate::device_release::PREPARING);
+                return Some(target.upcast());
+            }
             let mut requests = pending.borrow_mut();
             requests.retain(|work| work.target.upgrade().is_some());
             if requests.len() >= MAX_PENDING {
@@ -267,8 +271,10 @@ impl TreeSidebar {
             match &*value.borrow::<Row>() {
                 Row::Folder(folder) => {
                     let name = folder.path.file_name().unwrap_or(folder.path.as_os_str());
-                    label.set_text(&name.to_string_lossy());
-                    label.set_tooltip_text(Some(&folder.path.to_string_lossy()));
+                    label.set_text(&jwm_file_core::display_native_name(name));
+                    label.set_tooltip_text(Some(&jwm_file_core::display_native_name(
+                        folder.path.as_os_str(),
+                    )));
                 }
                 Row::Message(message) => {
                     label.set_text(message);

@@ -41,6 +41,7 @@ mod snapshot;
 
 const COMPOSITE_CLIENT_VERSION: (u32, u32) = (0, 4);
 const COMPOSITE_OVERLAY_VERSION: (u32, u32) = (0, 3);
+const SNAPSHOT_VERIFICATION_LIMIT: Duration = Duration::from_secs(1);
 const XFIXES_CLIENT_VERSION: (u32, u32) = (5, 0);
 const RANDR_CLIENT_VERSION: (u32, u32) = (1, 6);
 const RENDER_CLIENT_VERSION: (u32, u32) = (0, 11);
@@ -301,7 +302,7 @@ pub struct CapturedFrame {
 pub enum CaptureOutcome {
     /// A fresh drawable readback, ready for the host mailbox.
     Frame(CapturedFrame),
-    /// The overlay, geometry and software-composited cursor are unchanged.
+    /// No usable fresh frame is available for this capture attempt.
     NoChange,
     /// Only a retained native proof was serviced; no readback was started.
     /// Unlike NoChange this must not consume a new capture-start rate slot.
@@ -323,6 +324,7 @@ struct CaptureFailure {
 enum CaptureDrawableOutcome {
     Frame(CapturedDrawable),
     RootGeometryChanged,
+    InconsistentReadback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1252,6 +1254,7 @@ pub struct X11Capture {
     gpu_scaling: bool,
     event_attribution: EventAttribution,
     readback: snapshot::DesktopReadback,
+    snapshot_disagreement_since: Option<Instant>,
     cpu_scaler: super::downscale::CpuScaler,
     rgb_buffers: CaptureImageRecycler,
     capture_metrics: Option<X11CaptureMetrics>,
@@ -1444,7 +1447,7 @@ impl X11Capture {
         let snapshot = nvidia && scaling == ScalingPolicy::Auto;
         if snapshot {
             eprintln!(
-                "jwm-remote: NVIDIA driver: capturing desktop pixels through a private X11 pixmap with CPU scaling"
+                "jwm-remote: NVIDIA driver: verifying private X11 pixmap readback against core GetImage with CPU scaling"
             );
         }
         let readback = snapshot::DesktopReadback::new(shm_readback, snapshot);
@@ -1503,6 +1506,7 @@ impl X11Capture {
             gpu_scaling,
             event_attribution,
             readback,
+            snapshot_disagreement_since: None,
             cpu_scaler: super::downscale::CpuScaler::default(),
             rgb_buffers: CaptureImageRecycler::default(),
             capture_metrics: None,
@@ -1768,7 +1772,19 @@ impl X11Capture {
                         (source_width, source_height),
                         captured.cursor,
                     );
+                    self.snapshot_disagreement_since = None;
                     return Ok(CaptureOutcome::Frame(captured.frame));
+                }
+                Ok(CaptureDrawableOutcome::InconsistentReadback) => {
+                    self.snapshot_disagreement_since
+                        .get_or_insert_with(Instant::now);
+                    // Damage was already subtracted, so an existing regional
+                    // baseline cannot be patched safely on the next attempt.
+                    if let Some(regions) = &mut self.damage_regions {
+                        regions.invalidate();
+                    }
+                    self.damage.capture_failed();
+                    return Ok(CaptureOutcome::NoChange);
                 }
                 Ok(CaptureDrawableOutcome::RootGeometryChanged) => {
                     self.damage.capture_failed();
@@ -1913,7 +1929,7 @@ impl X11Capture {
                 &mut self.rgb_buffers,
                 self.capture_metrics.as_mut(),
             );
-            let Ok(patch) = patch else {
+            let Ok(Some(patch)) = patch else {
                 return Ok(None);
             };
             self.damage_regions
@@ -2062,18 +2078,29 @@ impl X11Capture {
         } else {
             prepare_cursor_for_frame(&self.conn, self.root, &mut self.cursor)?
         };
+        // Sustained motion can put a different valid scene in each readback.
+        // Allow one direct frame after the wait, then rearm verification.
+        let verify_snapshot = allow_render
+            && self
+                .snapshot_disagreement_since
+                .is_none_or(|since| since.elapsed() < SNAPSHOT_VERIFICATION_LIMIT);
         let image_result = self.readback.capture(
             &self.conn,
             self.screen_num,
             drawable,
             origin,
             (source_width, source_height),
-            allow_render,
+            verify_snapshot,
             &mut self.rgb_buffers,
             self.capture_metrics.as_mut(),
         );
         let mut image = match image_result {
-            Ok(image) => image,
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                pending_cursor.discard();
+                self.drain_dynamic_events().map_err(CaptureFailure::fatal)?;
+                return Ok(CaptureDrawableOutcome::InconsistentReadback);
+            }
             Err(error) => {
                 pending_cursor.discard();
                 return Err(CaptureFailure::readback(error));
@@ -2087,7 +2114,7 @@ impl X11Capture {
             .map_err(CaptureFailure::fatal)?;
         // CopyArea can clip on a concurrent root resize. Apply the same
         // post-copy epoch check as the XRender root snapshot before publishing.
-        if allow_render
+        if verify_snapshot
             && self.readback.uses_snapshot()
             && !self
                 .root_geometry
@@ -5455,7 +5482,7 @@ mod tests {
                     assert!(frame.image.pixels().all(|pixel| pixel.0 == expected));
                     let metrics = capture.take_capture_metrics().unwrap();
                     assert!(metrics.monitor_geometry.is_none());
-                    assert_eq!(metrics.core_readback.is_some(), core);
+                    assert!(metrics.core_readback.is_some());
                     assert_ne!(metrics.shm_readback.is_some(), core);
                     assert!(metrics.pixel_conversion.is_some());
                     assert_eq!(
@@ -5473,9 +5500,27 @@ mod tests {
                             "no SHM image or segment requests"
                         );
                     } else {
-                        assert_eq!(after.0, 0, "NVIDIA Auto reads its snapshot with MIT-SHM");
+                        assert!(
+                            after.0 > before.0,
+                            "NVIDIA Auto verifies with core GetImage"
+                        );
                         assert!(after.1 > before.1 && after.2 > 0);
                     }
+                }
+                if !core {
+                    // Continuous disagreement must make progress, then resume
+                    // verification instead of disabling it for the session.
+                    capture.snapshot_disagreement_since =
+                        Some(Instant::now() - SNAPSHOT_VERIFICATION_LIMIT);
+                    let before = READBACK_REQUESTS.with(Cell::get);
+                    assert!(matches!(capture.frame().unwrap(), CaptureOutcome::Frame(_)));
+                    let after = READBACK_REQUESTS.with(Cell::get);
+                    assert!(after.0 > before.0);
+                    assert_eq!(after.1, before.1);
+                    assert!(capture.snapshot_disagreement_since.is_none());
+                    assert!(matches!(capture.frame().unwrap(), CaptureOutcome::Frame(_)));
+                    let verified = READBACK_REQUESTS.with(Cell::get);
+                    assert!(verified.0 > after.0 && verified.1 > after.1);
                 }
             }
         }

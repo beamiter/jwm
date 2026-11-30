@@ -3,14 +3,217 @@ use glib::translate::ToGlibPtr;
 use gtk::{glib, prelude::*};
 use gtk4 as gtk;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
 };
 
-type Presentation = (TabId, Vec<(TabId, PathBuf)>);
+pub(super) const PINNED_CLASS: &str = "jwm-files-tab-pinned";
+type Presentation = (TabId, Vec<(TabId, PathBuf)>, Vec<bool>, bool);
+
+struct ActiveReveal {
+    scroll: glib::WeakRef<gtk::ScrolledWindow>,
+    buttons: glib::WeakRef<gtk::Box>,
+    target: RefCell<Option<(u64, glib::WeakRef<gtk::Button>)>>,
+    version: Cell<u64>,
+    pending: Cell<Option<u64>>,
+}
+
+impl ActiveReveal {
+    fn request(self: &Rc<Self>) {
+        const LAYOUT_FRAMES: u8 = 24;
+        let ticket = self.version.get().wrapping_add(1);
+        self.version.set(ticket);
+        let Some(scroll) = self.scroll.upgrade().filter(|scroll| scroll.is_mapped()) else {
+            return;
+        };
+        if self.pending.get().is_some() || self.target.borrow().is_none() {
+            return;
+        }
+        self.pending.set(Some(ticket));
+        let weak = Rc::downgrade(self);
+        let version = Cell::new(ticket);
+        let first_frame = Cell::new(true);
+        let remaining = Cell::new(LAYOUT_FRAMES);
+        scroll.add_tick_callback(move |scroll, _| {
+            let Some(reveal) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if reveal.pending.get() != Some(ticket) {
+                return glib::ControlFlow::Break;
+            }
+            let stop = || {
+                reveal.pending.set(None);
+                glib::ControlFlow::Break
+            };
+            let current_version = reveal.version.get();
+            if version.replace(current_version) != current_version {
+                first_frame.set(true);
+                remaining.set(LAYOUT_FRAMES);
+            }
+            if !scroll.is_mapped() || remaining.get() == 0 {
+                return stop();
+            }
+            remaining.set(remaining.get() - 1);
+            if first_frame.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            let (Some(buttons), Some((id, button))) = (
+                reveal.buttons.upgrade(),
+                reveal
+                    .target
+                    .borrow()
+                    .as_ref()
+                    .map(|(id, button)| (*id, button.upgrade())),
+            ) else {
+                return stop();
+            };
+            let Some(button) = button else { return stop() };
+            if !button.is_mapped()
+                || button.parent().as_ref() != Some(buttons.upcast_ref())
+                || tab_id(&button) != Some(id)
+            {
+                return stop();
+            }
+            let Some(bounds) = button.compute_bounds(&buttons) else {
+                return glib::ControlFlow::Continue;
+            };
+            let adjustment = scroll.hadjustment();
+            let page = adjustment.page_size();
+            let left = f64::from(bounds.x());
+            let width = f64::from(bounds.width());
+            let right = left + width;
+            if page <= 0.0 || width <= 0.0 || right > adjustment.upper() + 1.0 {
+                return glib::ControlFlow::Continue;
+            }
+            let current = adjustment.value();
+            let target = if width >= page {
+                current.clamp(left, right - page)
+            } else if left < current {
+                left
+            } else if right > current + page {
+                right - page
+            } else {
+                current
+            };
+            let maximum = (adjustment.upper() - page).max(adjustment.lower());
+            if target > maximum + 1.0 {
+                return glib::ControlFlow::Continue;
+            }
+            adjustment.set_value(target.clamp(adjustment.lower(), maximum));
+            stop()
+        });
+    }
+}
+
+struct TabDrag {
+    owner: Weak<()>,
+    tab: TabId,
+}
+
+fn dragged_tab(value: &glib::Value, owner: &Weak<()>, target: TabId) -> Option<TabId> {
+    owner.upgrade()?;
+    let boxed = value.get::<glib::BoxedAnyObject>().ok()?;
+    let token = boxed.try_borrow::<TabDrag>().ok()?;
+    (Weak::ptr_eq(owner, &token.owner) && token.tab != target).then_some(token.tab)
+}
+
+fn tab_id(button: &gtk::Button) -> Option<u64> {
+    button.action_target_value()?.get()
+}
+
+fn schedule_tab_action(button: &gtk::Button, name: &'static str, parameter: glib::Variant) {
+    let button = button.downgrade();
+    // A reorder or close can move the button delivering the input event.
+    // Let GTK finish that event before changing its widget hierarchy.
+    glib::idle_add_local_once(move || {
+        if let Some(button) = button.upgrade().filter(|button| button.is_mapped()) {
+            let _ = button.activate_action(name, Some(&parameter));
+        }
+    });
+}
+
+fn install_tab_input(button: &gtk::Button, id: TabId, owner: &Rc<()>) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gtk::gdk::DragAction::MOVE);
+    source.connect_prepare({
+        let (owner, button) = (Rc::downgrade(owner), button.downgrade());
+        move |_, _, _| {
+            owner.upgrade()?;
+            let button = button.upgrade()?;
+            if !button.is_mapped() || button.parent().is_none() {
+                return None;
+            }
+            let token = glib::BoxedAnyObject::new(TabDrag {
+                owner: owner.clone(),
+                tab: id,
+            });
+            Some(gtk::gdk::ContentProvider::for_value(&token.to_value()))
+        }
+    });
+    button.add_controller(source);
+    let target = gtk::DropTarget::new(
+        glib::BoxedAnyObject::static_type(),
+        gtk::gdk::DragAction::MOVE,
+    );
+    target.connect_drop({
+        let (owner, button) = (Rc::downgrade(owner), button.downgrade());
+        move |_, value, x, _| {
+            let Some(source) = dragged_tab(value, &owner, id) else {
+                return false;
+            };
+            let Some(button) = button.upgrade().filter(|button| button.is_mapped()) else {
+                return false;
+            };
+            let Some(parent) = button.parent() else {
+                return false;
+            };
+            let mut child = parent.first_child();
+            let mut source_pinned = None;
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if let Some(source_button) = widget
+                    .downcast_ref::<gtk::Button>()
+                    .filter(|candidate| tab_id(candidate) == Some(source.action_parameter()))
+                {
+                    source_pinned = Some(source_button.has_css_class(PINNED_CLASS));
+                }
+            }
+            if source_pinned != Some(button.has_css_class(PINNED_CLASS)) {
+                return false;
+            }
+            let after = x >= f64::from(button.width()) / 2.0;
+            let action = (source.action_parameter(), id.action_parameter(), after).to_variant();
+            schedule_tab_action(&button, "win.move-tab", action);
+            true
+        }
+    });
+    button.add_controller(target);
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    middle.set_propagation_phase(gtk::PropagationPhase::Capture);
+    middle.connect_pressed({
+        let button = button.downgrade();
+        move |gesture, _, _, _| {
+            let Some(button) = button.upgrade().filter(|button| button.is_mapped()) else {
+                return;
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if button.has_css_class(PINNED_CLASS) {
+                return;
+            }
+            schedule_tab_action(
+                &button,
+                "win.close-tab-by-id",
+                id.action_parameter().to_variant(),
+            );
+        }
+    });
+    button.add_controller(middle);
+}
 
 fn display_path(path: &Path) -> String {
-    path.to_string_lossy().escape_debug().to_string()
+    jwm_file_core::display_native_name(path.as_os_str())
 }
 
 fn suffix(path: &Path, depth: usize) -> String {
@@ -26,7 +229,7 @@ fn suffix(path: &Path, depth: usize) -> String {
     display_path(&tail)
 }
 
-fn tab_labels(paths: &[(TabId, PathBuf)]) -> Vec<String> {
+pub(super) fn tab_labels(paths: &[(TabId, PathBuf)]) -> Vec<String> {
     let mut labels: Vec<_> = paths.iter().map(|(_, path)| suffix(path, 1)).collect();
     let counts: Vec<_> = paths
         .iter()
@@ -50,9 +253,8 @@ fn tab_labels(paths: &[(TabId, PathBuf)]) -> Vec<String> {
             break;
         }
     }
-    // Repeated paths can represent distinct navigation histories. Lossy
-    // display names can also collide for different raw bytes. Give them a
-    // stable numeric marker without deriving any actions from the label.
+    // Repeated paths can represent distinct navigation histories. Give them
+    // a stable numeric marker without deriving any actions from the label.
     let previous = labels.clone();
     for (index, label) in labels.iter_mut().enumerate() {
         if previous
@@ -124,8 +326,15 @@ pub(super) fn assert_selected(button: &gtk::Button, selected: bool) {
 
 pub(super) struct TabStrip {
     pub(super) container: gtk::Box,
+    pub(super) pin_current: gtk::gio::SimpleAction,
+    pub(super) switcher: crate::tab_switcher::Switcher,
+    close: gtk::Button,
+    close_guard: gtk::Box,
     buttons: gtk::Box,
     shown: RefCell<Option<Presentation>>,
+    owner: Rc<()>,
+    context: Rc<crate::tab_context::Context>,
+    reveal: Rc<ActiveReveal>,
 }
 
 impl TabStrip {
@@ -146,7 +355,33 @@ impl TabStrip {
             .propagate_natural_height(true)
             .child(&buttons)
             .build();
+        scroll.set_widget_name("jwm-files-tab-strip-scroll");
+        let reveal = Rc::new(ActiveReveal {
+            scroll: scroll.downgrade(),
+            buttons: buttons.downgrade(),
+            target: RefCell::new(None),
+            version: Cell::new(0),
+            pending: Cell::new(None),
+        });
+        scroll.connect_map({
+            let reveal = reveal.clone();
+            move |_| reveal.request()
+        });
+        scroll.connect_unmap({
+            let reveal = reveal.clone();
+            move |_| reveal.pending.set(None)
+        });
+        scroll.hadjustment().connect_page_size_notify({
+            let reveal = Rc::downgrade(&reveal);
+            move |_| {
+                if let Some(reveal) = reveal.upgrade() {
+                    reveal.request();
+                }
+            }
+        });
         container.append(&scroll);
+        let switcher = crate::tab_switcher::Switcher::new();
+        container.append(&switcher.button);
         let add = gtk::Button::from_icon_name("list-add-symbolic");
         add.set_action_name(Some("win.new-tab"));
         add.set_tooltip_text(Some("新建标签页（Ctrl+T）"));
@@ -154,59 +389,285 @@ impl TabStrip {
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.set_action_name(Some("win.close-tab"));
         close.set_tooltip_text(Some("关闭当前标签页（Ctrl+W）"));
-        container.append(&close);
+        // GtkActionHelper may update the button's own sensitivity when the
+        // window action is installed. A non-action parent keeps model policy
+        // authoritative even across action-group changes.
+        let close_guard = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        close_guard.append(&close);
+        container.append(&close_guard);
+        let pin_current =
+            gtk::gio::SimpleAction::new_stateful("pin-current-tab", None, &false.to_variant());
+        let owner = Rc::new(());
+        let context = crate::tab_context::Context::new(&owner);
         Self {
             container,
+            pin_current,
+            switcher,
+            close,
+            close_guard,
             buttons,
             shown: RefCell::new(None),
+            owner,
+            context,
+            reveal,
         }
     }
 
     pub(super) fn sync(&self, tabs: &Tabs) {
+        self.context.update(tabs);
         let active = tabs.active_id();
         let paths: Vec<_> = tabs
             .iter()
             .map(|(id, path)| (id, path.to_path_buf()))
             .collect();
-        let next = (active, paths);
+        let pinned = paths
+            .iter()
+            .map(|(id, _)| tabs.tab(*id).is_some_and(|tab| tab.pinned))
+            .collect::<Vec<_>>();
+        let active_pinned = tabs.tab(active).is_some_and(|tab| tab.pinned);
+        if self
+            .pin_current
+            .state()
+            .and_then(|state| state.get::<bool>())
+            != Some(active_pinned)
+        {
+            self.pin_current.set_state(&active_pinned.to_variant());
+        }
+        let next = (active, paths, pinned, tabs.can_close(active));
         if self.shown.borrow().as_ref() == Some(&next) {
             return;
         }
-        while let Some(child) = self.buttons.first_child() {
-            self.buttons.remove(&child);
+        self.switcher.update(tabs);
+        let mut existing = Vec::new();
+        let mut child = self.buttons.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Ok(button) = widget.downcast::<gtk::Button>() {
+                if let Some(id) = tab_id(&button)
+                    && next
+                        .1
+                        .iter()
+                        .any(|(wanted, _)| wanted.action_parameter() == id)
+                {
+                    existing.push((id, button));
+                } else {
+                    self.buttons.remove(&button);
+                }
+            }
         }
-        for ((id, path), name) in next.1.iter().zip(tab_labels(&next.1)) {
-            let label = gtk::Label::new(Some(&name));
-            label.set_max_width_chars(22);
-            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let mut previous = None::<gtk::Button>;
+        for (((id, path), pinned), name) in next.1.iter().zip(&next.2).zip(tab_labels(&next.1)) {
+            let button = existing
+                .iter()
+                .find(|(existing, _)| *existing == id.action_parameter())
+                .map(|(_, button)| button.clone())
+                .unwrap_or_else(|| {
+                    let label = gtk::Label::new(None);
+                    label.set_max_width_chars(22);
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    let button = gtk::Button::builder()
+                        .child(&label)
+                        .accessible_role(gtk::AccessibleRole::Tab)
+                        .build();
+                    button.set_action_target_value(Some(&id.action_parameter().to_variant()));
+                    button.set_action_name(Some("win.activate-tab"));
+                    install_tab_input(&button, *id, &self.owner);
+                    crate::tab_context::install(&button, *id, &self.context);
+                    self.buttons.append(&button);
+                    button
+                });
+            if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                let title = if *pinned {
+                    format!("固定 · {name}")
+                } else {
+                    name
+                };
+                // Long names keep enough room to read before the strip scrolls.
+                label.set_width_chars(title.chars().count().min(12) as i32);
+                label.set_text(&title);
+            }
             let current = *id == active;
             let path_text = display_path(path);
-            let tooltip = if current {
-                format!("当前标签页：{path_text}")
-            } else {
-                path_text
+            let tooltip = match (current, *pinned) {
+                (true, true) => format!("当前固定标签页：{path_text}"),
+                (false, true) => format!("固定标签页：{path_text}"),
+                (true, false) => format!("当前标签页：{path_text}"),
+                (false, false) => path_text,
             };
-            let button = gtk::Button::builder()
-                .child(&label)
-                .accessible_role(gtk::AccessibleRole::Tab)
-                .tooltip_text(tooltip)
-                .build();
-            button.set_action_target_value(Some(&id.action_parameter().to_variant()));
-            button.set_action_name(Some("win.activate-tab"));
+            if *pinned {
+                button.add_css_class(PINNED_CLASS);
+            } else {
+                button.remove_css_class(PINNED_CLASS);
+            }
+            button.set_tooltip_text(Some(&tooltip));
             set_selected(&button, current);
             if current {
                 button.add_css_class("suggested-action");
+                self.reveal
+                    .target
+                    .replace(Some((id.action_parameter(), button.downgrade())));
+            } else {
+                button.remove_css_class("suggested-action");
             }
-            self.buttons.append(&button);
+            self.buttons.reorder_child_after(&button, previous.as_ref());
+            previous = Some(button);
         }
-        self.container.set_visible(next.1.len() > 1);
+        self.close_guard.set_sensitive(next.3);
+        self.close.set_sensitive(next.3);
+        self.container
+            .set_visible(next.1.len() > 1 || next.2.iter().any(|pinned| *pinned));
         self.shown.replace(Some(next));
+        self.reveal.request();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_token_rejects_foreign_owner_type_self_and_retired_strip() {
+        let owner = Rc::new(());
+        let weak = Rc::downgrade(&owner);
+        let source = TabId::from_action_parameter(1);
+        let target = TabId::from_action_parameter(2);
+        let foreign_owner = Rc::new(());
+        let value = glib::BoxedAnyObject::new(TabDrag {
+            owner: weak.clone(),
+            tab: source,
+        })
+        .to_value();
+        assert_eq!(dragged_tab(&value, &weak, target), Some(source));
+        assert_eq!(dragged_tab(&value, &weak, source), None);
+        assert_eq!(
+            dragged_tab(&value, &Rc::downgrade(&foreign_owner), target),
+            None
+        );
+        assert_eq!(dragged_tab(&"foreign text".to_value(), &weak, target), None);
+        assert_eq!(
+            dragged_tab(
+                &glib::BoxedAnyObject::new("foreign boxed data").to_value(),
+                &weak,
+                target
+            ),
+            None
+        );
+        drop(owner);
+        assert_eq!(dragged_tab(&value, &weak, target), None);
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display for tab widgets"]
+    fn reorder_activation_and_background_close_keep_surviving_tab_widgets() {
+        gtk::init().unwrap();
+        let mut tabs = Tabs::new("/first".into());
+        let first = tabs.active_id();
+        assert!(tabs.new_next());
+        let second = tabs.active_id();
+        assert!(tabs.new_next());
+        let third = tabs.active_id();
+        let strip = TabStrip::new();
+        strip.sync(&tabs);
+        let widgets = || {
+            let mut buttons = Vec::new();
+            let mut child = strip.buttons.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                let button = widget.downcast::<gtk::Button>().unwrap();
+                buttons.push((tab_id(&button).unwrap(), button));
+            }
+            buttons
+        };
+        let original = widgets();
+        assert!(tabs.move_tab(first, third, true));
+        strip.sync(&tabs);
+        assert_eq!(
+            widgets().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [
+                second.action_parameter(),
+                third.action_parameter(),
+                first.action_parameter()
+            ]
+        );
+        assert!(tabs.activate(second));
+        strip.sync(&tabs);
+        assert!(tabs.close(first));
+        strip.sync(&tabs);
+        for (id, button) in widgets() {
+            assert_eq!(
+                original.iter().find(|(old, _)| *old == id).unwrap().1,
+                button
+            );
+            assert_eq!(
+                button.has_css_class("suggested-action"),
+                id == second.action_parameter()
+            );
+        }
+        assert!(
+            original
+                .iter()
+                .find(|(id, _)| *id == first.action_parameter())
+                .unwrap()
+                .1
+                .parent()
+                .is_none()
+        );
+        assert_eq!(tabs.active_id(), second);
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display for tab widgets"]
+    fn pinned_strip_marks_a11y_name_and_keeps_the_only_tab_visible() {
+        gtk::init().unwrap();
+        let mut tabs = Tabs::new("/pinned".into());
+        let pinned = tabs.active_id();
+        let strip = TabStrip::new();
+        strip.sync(&tabs);
+        assert!(!strip.container.is_visible());
+        assert!(tabs.set_pinned(pinned, true));
+        strip.sync(&tabs);
+        assert!(strip.container.is_visible());
+        assert_eq!(strip.pin_current.state().unwrap().get::<bool>(), Some(true));
+        assert!(!strip.close.is_sensitive());
+        let button = strip
+            .buttons
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(button.has_css_class(PINNED_CLASS));
+        assert_eq!(
+            button.child().and_downcast::<gtk::Label>().unwrap().text(),
+            "固定 · pinned"
+        );
+        assert_eq!(
+            button.tooltip_text().as_deref(),
+            Some("当前固定标签页：/pinned")
+        );
+        assert_selected(&button, true);
+        assert!(tabs.new_next_at("/ordinary".into()));
+        strip.sync(&tabs);
+        assert_eq!(
+            strip.pin_current.state().unwrap().get::<bool>(),
+            Some(false)
+        );
+        assert!(strip.close.is_sensitive());
+        assert_eq!(
+            button.tooltip_text().as_deref(),
+            Some("固定标签页：/pinned")
+        );
+        assert!(tabs.activate(pinned));
+        strip.sync(&tabs);
+        assert!(!strip.close.is_sensitive());
+        assert!(tabs.set_pinned(pinned, false));
+        strip.sync(&tabs);
+        assert!(!button.has_css_class(PINNED_CLASS));
+        assert_eq!(
+            button.child().and_downcast::<gtk::Label>().unwrap().text(),
+            "pinned"
+        );
+        assert!(strip.close.is_sensitive());
+    }
 
     #[test]
     fn colliding_basenames_gain_only_the_context_they_need() {
@@ -231,5 +692,20 @@ mod tests {
         assert!(names[0].starts_with("〔1〕"));
         assert!(names[1].starts_with("〔2〕"));
         assert_eq!(names[2], "other/src");
+    }
+
+    #[test]
+    fn native_basename_labels_remain_distinct_without_numeric_markers() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let paths = [
+            PathBuf::from(OsStr::from_bytes(b"/work/raw-\x80")),
+            PathBuf::from("/work/raw-�"),
+            PathBuf::from(r"/work/raw-\x80"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| (TabId::from_action_parameter(index as u64 + 1), path))
+        .collect::<Vec<_>>();
+        assert_eq!(tab_labels(&paths), [r"raw-\x80", "raw-�", r"raw-\\x80"]);
     }
 }

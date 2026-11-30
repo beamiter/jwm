@@ -1,0 +1,549 @@
+//! Bounded CPU thumbnail decoding. The owner presents accepted replies on GTK.
+use jwm_file_core::{
+    Cancellation, DirectoryHandle, FileIdentity, PreviewError, PreviewFormat, PreviewSize,
+    PreviewVersion, decode_preview_image,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
+    io,
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+};
+
+pub(crate) const VISIBLE_LIMIT: usize = 128;
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    pub(crate) token: u64,
+    pub(crate) parent: Arc<DirectoryHandle>,
+    pub(crate) path: PathBuf,
+    pub(crate) name: OsString,
+    pub(crate) identity: FileIdentity,
+    pub(crate) format: PreviewFormat,
+    pub(crate) size: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Target {
+    parent: FileIdentity,
+    path: PathBuf,
+    name: OsString,
+    identity: FileIdentity,
+    format: PreviewFormat,
+    size: u32,
+}
+
+impl Request {
+    fn target(&self) -> Target {
+        Target {
+            parent: self.parent.identity(),
+            path: self.path.clone(),
+            name: self.name.clone(),
+            identity: self.identity,
+            format: self.format,
+            size: self.size.clamp(32, 256),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Raster {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Arc<[u8]>,
+}
+
+pub(crate) struct Reply {
+    pub(crate) token: u64,
+    pub(crate) result: Result<Raster, PreviewError>,
+}
+
+struct Active {
+    token: u64,
+    target: Target,
+    cancel: Cancellation,
+}
+
+#[derive(Default)]
+struct State {
+    requested: HashMap<u64, Target>,
+    pending: VecDeque<Request>,
+    ready: VecDeque<Reply>,
+    active: Option<Active>,
+    releases: Vec<mpsc::Sender<()>>,
+    stopping: bool,
+}
+
+pub(crate) struct Loader {
+    shared: Arc<(Mutex<State>, Condvar)>,
+}
+
+impl Loader {
+    pub(crate) fn start(notify: impl Fn() + Send + 'static) -> io::Result<Self> {
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let worker = shared.clone();
+        thread::Builder::new()
+            .name("jwm-files-thumbnails".into())
+            .spawn(move || run(worker, notify))?;
+        Ok(Self { shared })
+    }
+
+    /// Replace the wanted viewport. Tokens identify one exact row binding.
+    /// Retained tokens are not decoded again until they leave and re-enter.
+    pub(crate) fn replace_visible(&self, requests: Vec<Request>) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().expect("thumbnail mailbox poisoned");
+        if state.stopping {
+            return;
+        }
+        let mut wanted = HashMap::new();
+        let mut additions = VecDeque::new();
+        for request in requests.into_iter().take(VISIBLE_LIMIT) {
+            let target = request.target();
+            if wanted.contains_key(&request.token) {
+                continue;
+            }
+            if state.requested.get(&request.token) != Some(&target) {
+                additions.push_back(request.clone());
+            }
+            wanted.insert(request.token, target);
+        }
+        state
+            .pending
+            .retain(|request| wanted.get(&request.token) == Some(&request.target()));
+        state.pending.extend(additions);
+        if let Some(active) = &state.active
+            && wanted.get(&active.token) != Some(&active.target)
+        {
+            active.cancel.cancel();
+        }
+        // A retained token whose target changed must not consume the old result.
+        let previous = std::mem::take(&mut state.requested);
+        state.ready.retain(|reply| {
+            wanted
+                .get(&reply.token)
+                .is_some_and(|target| previous.get(&reply.token) == Some(target))
+        });
+        state.requested = wanted;
+        drop(state);
+        wake.notify_one();
+    }
+
+    pub(crate) fn take_ready(&self) -> Vec<Reply> {
+        self.shared
+            .0
+            .lock()
+            .expect("thumbnail mailbox poisoned")
+            .ready
+            .drain(..)
+            .collect()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.replace_visible(Vec::new());
+    }
+
+    pub(crate) fn release_directory(&self) -> mpsc::Receiver<()> {
+        let (send, receive) = mpsc::channel();
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().expect("thumbnail mailbox poisoned");
+        state.pending.clear();
+        state.requested.clear();
+        state.ready.clear();
+        if let Some(active) = &state.active {
+            active.cancel.cancel();
+        }
+        state.releases.push(send);
+        drop(state);
+        wake.notify_one();
+        receive
+    }
+
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        let state = self.shared.0.lock().expect("thumbnail mailbox poisoned");
+        state
+            .pending
+            .iter()
+            .map(|request| request.path.clone())
+            .chain(state.active.iter().map(|active| active.target.path.clone()))
+            .collect()
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().expect("thumbnail mailbox poisoned");
+        state.stopping = true;
+        state.pending.clear();
+        state.requested.clear();
+        state.ready.clear();
+        if let Some(active) = &state.active {
+            active.cancel.cancel();
+        }
+        drop(state);
+        // OS reads may remain blocked on detached devices. Never join on GTK.
+        wake.notify_one();
+    }
+}
+
+struct Cached {
+    target: Target,
+    version: PreviewVersion,
+    raster: Raster,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: VecDeque<Cached>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn get(&mut self, target: &Target, version: PreviewVersion) -> Option<Raster> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| &entry.target == target && entry.version == version)?;
+        let cached = self.entries.remove(index)?;
+        let raster = cached.raster.clone();
+        self.entries.push_back(cached);
+        Some(raster)
+    }
+
+    fn insert(&mut self, target: Target, version: PreviewVersion, raster: Raster) {
+        let weight = raster.rgba.len();
+        if weight > CACHE_BYTES {
+            return;
+        }
+        self.entries.retain(|entry| {
+            let same_file = entry.target.parent == target.parent
+                && entry.target.path == target.path
+                && entry.target.name == target.name;
+            if same_file {
+                self.bytes -= entry.raster.rgba.len();
+            }
+            !same_file
+        });
+        while self.bytes + weight > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= entry.raster.rgba.len();
+        }
+        self.bytes += weight;
+        self.entries.push_back(Cached {
+            target,
+            version,
+            raster,
+        });
+    }
+}
+
+fn load(
+    request: &Request,
+    cancel: &Cancellation,
+    cache: &mut Cache,
+) -> Result<Raster, PreviewError> {
+    let target = request.target();
+    let source = request.parent.open_preview_source(
+        &request.path,
+        &request.name,
+        request.identity,
+        cancel,
+    )?;
+    let version = source.version();
+    let raster = if let Some(raster) = cache.get(&target, version) {
+        source.verify(cancel)?;
+        raster
+    } else {
+        let bytes = source.read_image_bytes(cancel)?;
+        let decoded = decode_preview_image(
+            &bytes,
+            request.format,
+            PreviewSize::Fit {
+                width: target.size,
+                height: target.size,
+            },
+            cancel,
+        )?;
+        Raster {
+            width: decoded.image.width,
+            height: decoded.image.height,
+            rgba: decoded.image.rgba.into(),
+        }
+    };
+    // Decode and cache lookup can overlap a leaf replacement. Reopen the exact
+    // displayed child before returning any pixels, including cached rasters.
+    let current = request.parent.open_preview_source(
+        &request.path,
+        &request.name,
+        request.identity,
+        cancel,
+    )?;
+    if current.version() != version {
+        return Err(PreviewError::Changed);
+    }
+    current.verify(cancel)?;
+    cache.insert(target, version, raster.clone());
+    Ok(raster)
+}
+
+fn run(shared: Arc<(Mutex<State>, Condvar)>, notify: impl Fn()) {
+    let (lock, wake) = &*shared;
+    let mut cache = Cache::default();
+    loop {
+        let (request, cancel) = {
+            let state = lock.lock().expect("thumbnail mailbox poisoned");
+            let mut state = wake
+                .wait_while(state, |s| {
+                    !s.stopping && s.pending.is_empty() && s.releases.is_empty()
+                })
+                .expect("thumbnail mailbox poisoned");
+            if state.stopping || !state.releases.is_empty() {
+                let releases = std::mem::take(&mut state.releases);
+                let stopping = state.stopping;
+                drop(state);
+                cache = Cache::default();
+                for release in releases {
+                    let _ = release.send(());
+                }
+                if !stopping {
+                    continue;
+                }
+                return;
+            }
+            let request = state.pending.pop_front().expect("pending thumbnail");
+            let cancel = Cancellation::default();
+            state.active = Some(Active {
+                token: request.token,
+                target: request.target(),
+                cancel: cancel.clone(),
+            });
+            (request, cancel)
+        };
+        let result = load(&request, &cancel, &mut cache);
+        let mut state = lock.lock().expect("thumbnail mailbox poisoned");
+        state.active = None;
+        if !state.stopping
+            && cancel.check().is_ok()
+            && state.requested.get(&request.token) == Some(&request.target())
+        {
+            state.ready.push_back(Reply {
+                token: request.token,
+                result,
+            });
+            drop(state);
+            notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, symlink},
+        },
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, Instant},
+    };
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01\x08\x02\0\0\0\x7b\x40\xe8\xdd\0\0\0\x0dIDAT\x78\x9c\x63\xf8\xcf\0\x04\xff\x01\x07\0\x01\xff\xe2\x23\x9e\x59\0\0\0\0IEND\xae\x42\x60\x82";
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "jwm-thumbnail-loader-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn request(&self, token: u64) -> Request {
+            let name = OsString::from_vec(b"raw image %\x80.png".to_vec());
+            let path = self.0.join(&name);
+            if !path.exists() {
+                fs::write(&path, PNG).unwrap();
+            }
+            let meta = fs::metadata(path).unwrap();
+            Request {
+                token,
+                parent: Arc::new(DirectoryHandle::open(&self.0).unwrap()),
+                path: self.0.clone(),
+                name,
+                identity: FileIdentity {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                },
+                format: PreviewFormat::Png,
+                size: 128,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reply(loader: &Loader) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut replies = loader.take_ready();
+            if !replies.is_empty() {
+                assert_eq!(replies.len(), 1);
+                return replies.remove(0);
+            }
+            assert!(Instant::now() < deadline, "thumbnail worker did not reply");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn cached_pixels_require_the_current_version_and_exact_native_leaf() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let mut cache = Cache::default();
+        let first = load(&request, &Cancellation::default(), &mut cache).unwrap();
+        assert_eq!((first.width, first.height), (2, 1));
+        let cached = load(&request, &Cancellation::default(), &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first.rgba, &cached.rgba));
+        fs::write(fixture.0.join(&request.name), b"changed contents").unwrap();
+        assert!(load(&request, &Cancellation::default(), &mut cache).is_err());
+        fs::remove_file(fixture.0.join(&request.name)).unwrap();
+        symlink("missing", fixture.0.join(&request.name)).unwrap();
+        assert!(matches!(
+            load(&request, &Cancellation::default(), &mut cache),
+            Err(PreviewError::NotRegular)
+        ));
+    }
+
+    #[test]
+    fn retained_demands_complete_once_and_retired_replies_are_discarded() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let loader = Loader::start(|| {}).unwrap();
+        loader.replace_visible(vec![request.clone()]);
+        let ready = reply(&loader);
+        assert_eq!(ready.token, 1);
+        assert_eq!(ready.result.unwrap().rgba.len(), 8);
+        loader.replace_visible(vec![request.clone()]);
+        {
+            let state = loader.shared.0.lock().unwrap();
+            assert!(state.pending.is_empty());
+            assert!(state.active.is_none());
+            assert!(state.ready.is_empty());
+        }
+        loader.clear();
+        loader.replace_visible(vec![request]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while loader.shared.0.lock().unwrap().ready.is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        loader.clear();
+        assert!(loader.take_ready().is_empty());
+    }
+
+    #[test]
+    fn release_acknowledges_after_pending_parent_handles_are_gone() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let parent = Arc::downgrade(&request.parent);
+        let loader = Loader::start(|| {}).unwrap();
+        loader.replace_visible(
+            (1..=VISIBLE_LIMIT)
+                .map(|token| Request {
+                    token: token as u64,
+                    ..request.clone()
+                })
+                .collect(),
+        );
+        drop(request);
+        let released = loader.release_directory();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(parent.upgrade().is_none());
+        assert!(loader.paths().is_empty());
+        assert!(loader.take_ready().is_empty());
+    }
+
+    #[test]
+    fn viewport_churn_bounds_work_and_cancels_removed_active_requests() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let loader = Loader { shared };
+        let cancel = Cancellation::default();
+        loader.shared.0.lock().unwrap().active = Some(Active {
+            token: request.token,
+            target: request.target(),
+            cancel: cancel.clone(),
+        });
+        loader.replace_visible(
+            (2..1000)
+                .map(|token| Request {
+                    token,
+                    ..request.clone()
+                })
+                .collect(),
+        );
+        let state = loader.shared.0.lock().unwrap();
+        assert!(cancel.check().is_err());
+        assert_eq!(state.pending.len(), VISIBLE_LIMIT);
+        assert_eq!(state.requested.len(), VISIBLE_LIMIT);
+    }
+
+    #[test]
+    fn raster_cache_evicts_old_pixels_by_memory_and_entry_limits() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let source = request
+            .parent
+            .open_preview_source(
+                &request.path,
+                &request.name,
+                request.identity,
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let mut cache = Cache::default();
+        for index in 0..300 {
+            let mut target = request.target();
+            target.name = format!("image-{index}.png").into();
+            cache.insert(
+                target,
+                source.version(),
+                Raster {
+                    width: 256,
+                    height: 256,
+                    rgba: vec![0; 256 * 256 * 4].into(),
+                },
+            );
+        }
+        assert!(cache.bytes <= CACHE_BYTES);
+        assert!(cache.entries.len() <= CACHE_ENTRIES);
+        assert_eq!(
+            cache.bytes,
+            cache
+                .entries
+                .iter()
+                .map(|entry| entry.raster.rgba.len())
+                .sum::<usize>()
+        );
+        assert!(cache.get(&request.target(), source.version()).is_none());
+    }
+}

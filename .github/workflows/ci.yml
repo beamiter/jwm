@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - ci/rust-preflight
       - dot/remote-window-plan
       - dot/task-workspace-atomic
       - dot/remote-readback-snapshot
@@ -62,8 +63,7 @@ jobs:
           workspaces: crates/jwm_apps -> ../../target/native-apps
       - name: Format, lint and test
         run: |
-          cargo fmt --manifest-path crates/jwm_apps/Cargo.toml -- --check
-          cargo clippy --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps --all-targets -- -D warnings
+          bash scripts/rust-preflight.sh native-apps
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
       - name: Exercise native Cairo windows on a private display
@@ -103,10 +103,11 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Test bounded dependency installation without network
+      - name: Test CI setup and acceptance verification without network
         run: |
           /usr/bin/python3 scripts/test-ci-install-deps.py -v
           /usr/bin/python3 scripts/test-ci-prefetch-cjk.py -v
+          /usr/bin/python3 scripts/test-rust-preflight-runs.py -v
 
       - name: Install shell test dependencies
         timeout-minutes: 10
@@ -114,7 +115,7 @@ jobs:
           bash scripts/ci-install-deps.sh jq shellcheck libglib2.0-bin xdg-utils pkg-config
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: bash scripts/rust-preflight.sh fmt
 
       - name: Lint executable Bash scripts
         run: bash scripts/lint-shell.sh
@@ -235,11 +236,8 @@ jobs:
       - name: Cache Cargo build data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Check all targets
-        run: cargo check --locked --all-targets
-
-      - name: Run Clippy
-        run: cargo clippy --locked --lib --bins --tests --no-deps -- -D warnings
+      - name: Check all targets and run Clippy
+        run: bash scripts/rust-preflight.sh root
 
       - name: Run tests
         run: cargo test --locked --lib --bins --tests
@@ -317,30 +315,30 @@ jobs:
           path: artifacts/native-lifecycle-*
           if-no-files-found: ignore
 
+  profile-matrix:
+    name: Enumerate Rust feature profiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      profiles: ${{ steps.profiles.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: profiles
+        run: |
+          profiles=$(bash scripts/rust-preflight.sh profile-matrix)
+          echo "matrix=$profiles" >> "$GITHUB_OUTPUT"
+
   feature-profiles:
-    name: Feature profile (${{ matrix.profile.name }})
+    name: Feature profile (${{ matrix.profile }})
+    needs: profile-matrix
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        profile:
-          - name: x11rb
-            features: backend-x11rb
-          - name: xcb
-            features: backend-xcb
-          - name: remote-x11
-            features: remote-x11
-          - name: xcb-remote
-            features: backend-xcb,remote-x11
-          - name: wayland-udev
-            features: backend-wayland-udev
-          - name: wayland-nested
-            features: backend-wayland-nested
-          - name: no-backends
-            features: ""
-          - name: all-backends-no-media
-            features: backend-x11rb,backend-xcb,backend-wayland-udev,backend-wayland-nested,alloc-counter
+        profile: ${{ fromJSON(needs.profile-matrix.outputs.profiles) }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -390,18 +388,15 @@ jobs:
       - name: Cache Cargo build data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          key: profile-${{ matrix.profile.name }}
+          key: profile-${{ matrix.profile }}
 
       - name: Check all targets without default backends
         env:
-          RUSTFLAGS: -D warnings
-        run: >
-          cargo check --locked --all-targets --no-default-features
-          ${{ matrix.profile.features != '' && format('--features {0}', matrix.profile.features) || '' }}
-
+          PROFILE: ${{ matrix.profile }}
+        run: bash scripts/rust-preflight.sh profile "$PROFILE"
 
       - name: Test remote protocol and viewer state machines
-        if: matrix.profile.name == 'remote-x11'
+        if: matrix.profile == 'remote-x11'
         env:
           RUSTFLAGS: -D warnings
         run: |
@@ -411,12 +406,12 @@ jobs:
           cargo test --locked --no-default-features --features remote-x11 --bin jwm-remote
 
       - name: Install isolated X11 runtime test dependencies
-        if: matrix.profile.name == 'remote-x11'
+        if: matrix.profile == 'remote-x11'
         timeout-minutes: 10
         run: bash scripts/ci-install-deps.sh xvfb xauth
 
       - name: Test remote presentation and capture on isolated X servers
-        if: matrix.profile.name == 'remote-x11'
+        if: matrix.profile == 'remote-x11'
         env:
           RUSTFLAGS: -D warnings
         run: |
@@ -483,13 +478,8 @@ jobs:
       - name: Ensure PipeWire >= 1.2 development metadata
         run: bash scripts/ensure_pipewire.sh --env >> "$GITHUB_ENV"
 
-      - name: Check the portal crate
-        working-directory: portal
-        run: cargo check --locked --all-targets
-
-      - name: Lint the portal crate
-        working-directory: portal
-        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+      - name: Check and lint the portal crate
+        run: bash scripts/rust-preflight.sh portal
 
       # The root job tests only the root package; without this step the
       # portal's restore-token, picker and option-parsing tests type-check
@@ -540,13 +530,8 @@ jobs:
       # Keep an explicit bridge gate because this service has a much smaller
       # dependency and runtime surface than the compositor, even though it is
       # now also a root-workspace member.
-      - name: Check formatting
-        working-directory: bridge
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        working-directory: bridge
-        run: cargo clippy --locked --all-targets --no-deps
+      - name: Format and lint the bridge crate
+        run: bash scripts/rust-preflight.sh bridge
 
       - name: Player Lua modern and legacy theme contracts
         run: timeout 20s mpv --no-config --vo=null --ao=null --idle=yes --script=bridge/src/player/ui_test.lua
@@ -594,15 +579,8 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh shellcheck
 
-      - name: Check demo-client formatting
-        run: >-
-          cargo fmt --manifest-path video-demo/demo-client/Cargo.toml
-          --all -- --check
-
-      - name: Lint demo-client
-        run: >-
-          cargo clippy --manifest-path video-demo/demo-client/Cargo.toml
-          --all-targets --locked -- -D warnings
+      - name: Format and lint demo-client
+        run: bash scripts/rust-preflight.sh demo-client
 
       - name: Test demo-client
         run: >-
@@ -677,7 +655,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
       - name: Check all targets on the MSRV
-        run: cargo +1.89.0 check --locked --all-targets
+        run: bash scripts/rust-preflight.sh msrv
 
   standalone-softbuffer-bar:
     name: Standalone tao_softbuffer_bar
@@ -702,5 +680,5 @@ jobs:
         with:
           workspaces: bars/tao_softbuffer_bar -> target
       - name: Check the independent installer dependency graph
-        run: cargo check --locked --manifest-path bars/tao_softbuffer_bar/Cargo.toml
+        run: bash scripts/rust-preflight.sh softbuffer
 

@@ -11,12 +11,20 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 const MAX_PURGE_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn next_serial() -> Option<u64> {
-    SERIAL
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-            old.checked_add(1)
-        })
-        .ok()
-        .map(|old| old + 1)
+    next_serial_for(&SERIAL)
+}
+
+fn next_serial_for(serial: &AtomicU64) -> Option<u64> {
+    // Preserve fetch-and-update semantics on the project's MSRV without
+    // using the deprecated fetch_update or its more recent replacement.
+    let mut old = serial.load(Ordering::Relaxed);
+    loop {
+        let next = old.checked_add(1)?;
+        match serial.compare_exchange_weak(old, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(current) => old = current,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +224,20 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_loss_sequence_is_unique_and_fails_closed_at_exhaustion() {
+        let serial = AtomicU64::new(u64::MAX - 2);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| next_serial_for(&serial));
+            let b = s.spawn(|| next_serial_for(&serial));
+            let mut values = [a.join().unwrap(), b.join().unwrap()];
+            values.sort_unstable();
+            assert_eq!(values, [Some(u64::MAX - 1), Some(u64::MAX)]);
+        });
+        assert_eq!(next_serial_for(&serial), None);
+        assert_eq!(serial.load(Ordering::Relaxed), u64::MAX);
+    }
 
     fn guard() -> Guard {
         Guard::new(Binding {

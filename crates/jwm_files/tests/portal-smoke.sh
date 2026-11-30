@@ -6,13 +6,15 @@ broker=$2
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
+read -r -a portal_cflags <<< "$(pkg-config --cflags --libs gio-unix-2.0)"
 cc -std=c11 -Wall -Wextra -Werror -O2 "$here/portal-open-directory.c" \
-  -o "$root/open-directory" $(pkg-config --cflags --libs gio-unix-2.0)
+  -o "$root/open-directory" "${portal_cflags[@]}"
 
 export HOME="$root/home"
 export XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
 export XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/run"
-export XDG_CURRENT_DESKTOP=JwmFileWorkspaceTest GDK_BACKEND=x11 GSK_RENDERER=cairo
+export XDG_CURRENT_DESKTOP=jwm GDK_BACKEND=x11 GSK_RENDERER=cairo
+export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
 mkdir -p "$HOME" "$XDG_DATA_HOME/applications" "$XDG_CONFIG_HOME/xdg-desktop-portal"
 mkdir -m 0700 "$XDG_RUNTIME_DIR"
 cat > "$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf" <<'CONF'
@@ -64,7 +66,7 @@ cleanup() {
   exit "$code"
 }
 trap cleanup EXIT
-mkdir -p "$root/start" "$root/portal hidden" "$root/portal regular" "$root/paste-hidden" "$root/paste-regular"
+mkdir -p "$root/portal reveal" "$root/paste"
 owner_pid() {
   timeout 2s gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
     --method org.freedesktop.DBus.GetConnectionUnixProcessID "$1" 2>/dev/null || true
@@ -99,39 +101,49 @@ wait_ready() {
 # its name. Wait for the chosen broker's exported interface before GTK starts.
 "$broker" --verbose > "$root/portal.log" 2>&1 & portal=$!
 wait_ready broker_ready 'the selected portal PID did not export OpenURI'
-"$binary" --file-manager-service -- "$root/start" > "$root/files.log" 2>&1 & service=$!
+"$binary" --file-manager-service --jwm-session "$$" > "$root/files.log" 2>&1 & service=$!
 wait_ready files_ready 'the selected JWM Files PID did not export FileManager1.ShowItems'
 broker_ready
 wait_window() {
   timeout 8s xdotool search --sync --onlyvisible --name "$1" | sed -n '1p'
 }
 reveal_and_prove() {
-  local tag=$1 name=$2
-  local fixture="$root/portal $tag" destination="$root/paste-$tag" file win
-  file="$fixture/$name"
+  local tag=$1 name=$2 expected_count=$3
+  local file="$root/portal reveal/$name" win
   printf 'exact portal item: %s\n' "$tag" > "$file"
-  for i in {1..100}; do
-    printf 'not the requested item\n' > "$fixture/a-$i.txt"
-  done
   "$root/open-directory" "$file"
-  win=$(wait_window "^JWM Files · .*/portal $tag\$")
+  win=$(wait_window '^JWM Files · .*/portal reveal$')
   [[ $(xdotool getwindowpid "$win") == "$service" ]]
+  [[ $(xdotool search --onlyvisible --name '^JWM Files · .*/portal reveal$' | wc -l) == 1 ]]
+  if [[ -z $reveal_win ]]; then
+    reveal_win=$win
+  else
+    [[ "$reveal_win" == "$win" ]]
+  fi
   xdotool windowfocus --sync "$win"
-  xdotool key --clearmodifiers ctrl+c ctrl+l
-  xdotool type --clearmodifiers "$destination"
-  xdotool key --clearmodifiers Return
-  [[ $(wait_window "^JWM Files · .*/paste-$tag\$") == "$win" ]]
+  xdotool key --clearmodifiers ctrl+c
+  xdotool windowfocus --sync "$paste_win"
+  xdotool mousemove --window "$paste_win" 400 110 click 1
   xdotool key --clearmodifiers ctrl+v
   for i in {1..80}; do
-    [[ ! -f "$destination/$name" ]] || break
+    [[ ! -f "$root/paste/$name" ]] || break
     sleep 0.1
   done
-  cmp "$file" "$destination/$name"
-  [[ $(find "$destination" -maxdepth 1 -type f -printf '.' | wc -c) == 1 ]]
+  cmp "$file" "$root/paste/$name"
+  [[ $(find "$root/paste" -maxdepth 1 -type f -printf '.' | wc -c) == "$expected_count" ]]
   [[ ! -e "$root/fallback.receipt" ]]
 }
-reveal_and_prove regular 'zz sent through FD % 你好.txt'
+for i in {1..100}; do
+  printf 'not the requested item\n' > "$root/portal reveal/a-$i.txt"
+done
+gdbus call --session --dest org.freedesktop.FileManager1 \
+  --object-path /org/freedesktop/FileManager1 --method org.freedesktop.FileManager1.ShowFolders \
+  "['file://$root/paste']" '' >/dev/null
+paste_win=$(wait_window '^JWM Files · .*/paste$')
+[[ $(xdotool getwindowpid "$paste_win") == "$service" ]]
+reveal_win=
+reveal_and_prove regular 'zz sent through FD % 你好.txt' 1
 echo 'GTK4 X11 portal OpenDirectory: Unix FD selected the exact file without fallback'
-reveal_and_prove hidden '.hidden sent through FD % 你好.txt'
-echo 'GTK4 X11 portal OpenDirectory: hidden Unix FD selected the exact hidden file without fallback'
+reveal_and_prove hidden '.hidden sent through FD % 你好.txt' 2
+echo 'GTK4 X11 portal OpenDirectory: hidden Unix FD selected the exact hidden file in the same window'
 SESSION

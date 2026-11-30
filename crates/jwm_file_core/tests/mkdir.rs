@@ -237,6 +237,94 @@ fn scan_worker_reports_changes_only_for_its_installed_directory_watch() {
 }
 
 #[test]
+fn failed_superseded_and_rejected_scans_keep_the_committed_watch() {
+    use jwm_file_core::{DirectoryChange, ScanWorker};
+    use std::{
+        path::Path,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    fn wait<T>(mut get: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(value) = get() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "committed watch response timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let root = Fixture::new();
+    let first = root.0.join("committed");
+    let second = root.0.join("candidate");
+    let missing = root.0.join("missing");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let (notify, received) = mpsc::channel();
+    let worker = ScanWorker::start_notifying(LocalProvider, move || {
+        let _ = notify.send(());
+    })
+    .unwrap();
+    let submit = |path: &Path| worker.submit(Location::Local(path.into()), ListOptions::default());
+    let first_id = submit(&first);
+    let (reply, commit) = wait(|| worker.take_reply_for_commit());
+    assert_eq!(reply.id, first_id);
+    assert!(reply.result.is_ok());
+    commit.commit();
+    let fail = || {
+        let id = submit(&missing);
+        let reply = wait(|| worker.take_reply());
+        assert_eq!(reply.id, id);
+        assert!(reply.result.is_err());
+    };
+    let expect_first_change = |name: &str| {
+        fs::create_dir(first.join(name)).unwrap();
+        let notice = wait(|| worker.take_directory_change());
+        assert_eq!(
+            (notice.id, notice.change),
+            (first_id, DirectoryChange::Dirty)
+        );
+    };
+
+    fail();
+    expect_first_change("after-failure");
+
+    // The first directory is quiet. This notification is the complete,
+    // deliberately unread second listing, which the failed request supersedes.
+    received.try_iter().for_each(drop);
+    submit(&second);
+    received.recv_timeout(Duration::from_secs(3)).unwrap();
+    fail();
+    expect_first_change("after-unread-supersession");
+
+    let rejected_id = submit(&second);
+    let (reply, commit) = wait(|| worker.take_reply_for_commit());
+    assert_eq!(reply.id, rejected_id);
+    assert!(reply.result.is_ok());
+    drop(commit);
+    fs::create_dir(second.join("ignore-rejected-directory")).unwrap();
+    expect_first_change("after-rejection");
+
+    let accepted_id = submit(&second);
+    let (reply, commit) = wait(|| worker.take_reply_for_commit());
+    assert_eq!(reply.id, accepted_id);
+    assert!(reply.result.is_ok());
+    commit.commit();
+    fs::create_dir(first.join("ignore-retired-watch")).unwrap();
+    fs::create_dir(second.join("accepted-change")).unwrap();
+    let notice = wait(|| worker.take_directory_change());
+    assert_eq!(
+        (notice.id, notice.change),
+        (accepted_id, DirectoryChange::Dirty)
+    );
+}
+
+#[test]
 fn tree_returns_native_directories_without_following_child_links() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;

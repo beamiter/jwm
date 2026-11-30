@@ -62,7 +62,7 @@ jobs:
             libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
-            shellcheck libglib2.0-bin xdg-utils \
+            shellcheck libglib2.0-bin xdg-utils xvfb dbus-daemon \
             libfontconfig1-dev libfreetype-dev libvulkan-dev \
             libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev libgtk-4-dev libjpeg-dev
 
@@ -149,8 +149,10 @@ jobs:
       - name: Build release bundle
         run: bash scripts/package-release.sh --output-dir dist
 
-      - name: Install and uninstall the actual ELF release archive
-        run: python3 scripts/test-release-archives.py dist/jwm-*-linux-*.tar.gz --output dist/install-acceptance.json
+      - name: Verify the actual release archive in a private JWM Files session
+        run: >-
+          python3 scripts/test-release-archives.py dist/jwm-*-linux-*.tar.gz
+          --require-files-default --require-files-session --output dist/install-acceptance.json
 
       - name: Build and verify optional Portal descriptor Debian package
         id: portal_deb

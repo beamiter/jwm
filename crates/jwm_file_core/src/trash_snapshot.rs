@@ -1,13 +1,13 @@
-//! Home Trash inspection and recovering a copy without modifying Trash.
+//! Scoped Trash inspection and recovering a copy without modifying Trash.
 use crate::copy::content_observation;
 use crate::{
     Cancellation, CopyDestination, CopyError, CopyReceipt, CopySource, DirectoryChange,
     DirectoryHandle, DirectoryWatch, FileIdentity, FileKind, HomeTrashInfo, TRASH_INFO_LIMIT,
-    parse_home_trash_info,
+    TrashLocation, parse_trash_info,
 };
 use rustix::{
     fd::{AsRawFd, OwnedFd},
-    fs::{self, AtFlags, Dir, DirEntry, FileType, Mode, OFlags},
+    fs::{self, AtFlags, Dir, DirEntry, FileType, Mode, OFlags, StatxFlags},
     io::Errno,
 };
 use std::{
@@ -31,6 +31,7 @@ pub struct HomeTrashEntry {
     pub info: Option<HomeTrashInfo>,
     // An inode by itself can be recycled between the listing and the action.
     version: [i128; 5],
+    scope: TrashScope,
 }
 
 impl HomeTrashEntry {
@@ -38,6 +39,35 @@ impl HomeTrashEntry {
         stat.st_dev == self.file.device
             && stat.st_ino == self.file.inode
             && content_observation(stat) == self.version
+    }
+
+    pub(crate) fn matches_location(
+        &self,
+        location: &TrashLocation,
+        root: &DirectoryHandle,
+    ) -> io::Result<bool> {
+        Ok(self.scope == TrashScope::capture(location.root(), &root.fd)?)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrashScope {
+    path: PathBuf,
+    root: FileIdentity,
+    mount: u64,
+}
+
+impl TrashScope {
+    fn capture(path: &Path, root: &OwnedFd) -> io::Result<Self> {
+        let stat = fs::fstat(root)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            root: FileIdentity {
+                device: stat.st_dev,
+                inode: stat.st_ino,
+            },
+            mount: mount_id(root)?,
+        })
     }
 }
 
@@ -72,7 +102,7 @@ fn private_child(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn read_info(info_dir: &OwnedFd, name: &OsStr, data_home: &Path) -> Option<HomeTrashInfo> {
+fn read_info(info_dir: &OwnedFd, name: &OsStr, location: &TrashLocation) -> Option<HomeTrashInfo> {
     let mut basename = name.to_owned();
     basename.push(".trashinfo");
     let pin = fs::openat(
@@ -117,7 +147,7 @@ fn read_info(info_dir: &OwnedFd, name: &OsStr, data_home: &Path) -> Option<HomeT
     ) {
         return None;
     }
-    parse_home_trash_info(&bytes, data_home)
+    parse_trash_info(&bytes, location)
 }
 
 fn check(cancel: &Cancellation) -> io::Result<()> {
@@ -126,7 +156,7 @@ fn check(cancel: &Cancellation) -> io::Result<()> {
         .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error))
 }
 
-fn open_home_trash(data_home: &Path) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
+fn open_home_trash(data_home: &Path) -> io::Result<Option<(OwnedFd, OwnedFd, OwnedFd)>> {
     if !data_home.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -147,10 +177,42 @@ fn open_home_trash(data_home: &Path) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
     };
     let files = private_child(&trash, "files")?;
     let info_dir = private_child(&trash, "info")?;
-    Ok(Some((files, info_dir)))
+    Ok(Some((trash, files, info_dir)))
+}
+
+fn mount_id(directory: &OwnedFd) -> io::Result<u64> {
+    let info = fs::statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+    if info.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(info.stx_mnt_id)
+}
+
+fn open_trash_at(
+    location: &TrashLocation,
+    cancel: &Cancellation,
+) -> io::Result<Option<(OwnedFd, OwnedFd, OwnedFd)>> {
+    location.revalidate(cancel)?;
+    if location.is_home() {
+        return open_home_trash(location.path_base());
+    }
+    let root = match location.open_existing_root(cancel) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let files = private_child(&root.fd, "files")?;
+    let info = private_child(&root.fd, "info")?;
+    let mount = mount_id(&root.fd)?;
+    if mount_id(&files)? != mount || mount_id(&info)? != mount {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    location.revalidate(cancel)?;
+    Ok(Some((root.fd, files, info)))
 }
 
 struct TrashDirectories {
+    scope: TrashScope,
     files: OwnedFd,
     info: OwnedFd,
 }
@@ -170,7 +232,7 @@ fn directory_observation(directory: &OwnedFd) -> io::Result<(FileIdentity, [i128
 /// batch. Keep this object between worker requests; do not resume by skipping
 /// directory offsets in a new iterator.
 pub struct HomeTrashCursor {
-    data_home: PathBuf,
+    location: TrashLocation,
     directories: TrashDirectories,
     files_watch: DirectoryWatch,
     info_watch: DirectoryWatch,
@@ -183,8 +245,14 @@ pub struct HomeTrashCursor {
 
 impl HomeTrashCursor {
     pub fn open(data_home: &Path, cancel: &Cancellation) -> io::Result<Option<Self>> {
+        Self::open_at(&TrashLocation::home(data_home)?, cancel)
+    }
+
+    /// Open one previously resolved home or volume Trash without creating it.
+    /// The location is retained so continuation revalidates the original mount.
+    pub fn open_at(location: &TrashLocation, cancel: &Cancellation) -> io::Result<Option<Self>> {
         check(cancel)?;
-        let Some((files, info)) = open_home_trash(data_home)? else {
+        let Some((trash, files, info)) = open_trash_at(location, cancel)? else {
             return Ok(None);
         };
         // Several namespace changes can share one filesystem timestamp. Arm
@@ -195,8 +263,12 @@ impl HomeTrashCursor {
         let info_at_start = directory_observation(&info)?;
         let iterate = Dir::read_from(&files)?;
         Ok(Some(Self {
-            data_home: data_home.to_path_buf(),
-            directories: TrashDirectories { files, info },
+            location: location.clone(),
+            directories: TrashDirectories {
+                scope: TrashScope::capture(location.root(), &trash)?,
+                files,
+                info,
+            },
             files_watch,
             info_watch,
             files_at_start,
@@ -208,17 +280,19 @@ impl HomeTrashCursor {
     }
 
     fn check_dirs(&self) -> io::Result<()> {
-        let Some((files, info)) = open_home_trash(&self.data_home)? else {
-            return Err(io::Error::other("home Trash changed; refresh to continue"));
+        let Some((trash, files, info)) = open_trash_at(&self.location, &Cancellation::default())?
+        else {
+            return Err(io::Error::other("Trash changed; refresh to continue"));
         };
-        if directory_observation(&files)? != self.files_at_start
+        if TrashScope::capture(self.location.root(), &trash)? != self.directories.scope
+            || directory_observation(&files)? != self.files_at_start
             || directory_observation(&info)? != self.info_at_start
             || directory_observation(&self.directories.files)? != self.files_at_start
             || directory_observation(&self.directories.info)? != self.info_at_start
             || self.files_watch.read_change()? != DirectoryChange::Unchanged
             || self.info_watch.read_change()? != DirectoryChange::Unchanged
         {
-            return Err(io::Error::other("home Trash changed; refresh to continue"));
+            return Err(io::Error::other("Trash changed; refresh to continue"));
         }
         Ok(())
     }
@@ -242,9 +316,7 @@ impl HomeTrashCursor {
     /// of presenting unverified continuation results to the user.
     pub fn next_page(&mut self, cancel: &Cancellation) -> io::Result<HomeTrashSnapshot> {
         if !self.valid {
-            return Err(io::Error::other(
-                "home Trash scan expired; refresh to continue",
-            ));
+            return Err(io::Error::other("Trash scan expired; refresh to continue"));
         }
         let result = self.page(cancel);
         if result.is_err() {
@@ -280,7 +352,7 @@ impl HomeTrashCursor {
                 FileType::Symlink => FileKind::Symlink,
                 _ => FileKind::Other,
             };
-            let info = read_info(&self.directories.info, name, &self.data_home);
+            let info = read_info(&self.directories.info, name, &self.location);
             snapshot.entries.push(HomeTrashEntry {
                 name: name.to_owned(),
                 file: FileIdentity {
@@ -290,6 +362,7 @@ impl HomeTrashCursor {
                 kind,
                 info,
                 version: content_observation(&observed),
+                scope: self.directories.scope.clone(),
             });
         }
         let date = |row: &HomeTrashEntry| {
@@ -309,6 +382,16 @@ impl HomeTrashCursor {
 
 pub fn list_home_trash(data_home: &Path, cancel: &Cancellation) -> io::Result<HomeTrashSnapshot> {
     let Some(mut cursor) = HomeTrashCursor::open(data_home, cancel)? else {
+        return Ok(HomeTrashSnapshot::default());
+    };
+    cursor.next_page(cancel)
+}
+
+pub fn list_trash_at(
+    location: &TrashLocation,
+    cancel: &Cancellation,
+) -> io::Result<HomeTrashSnapshot> {
+    let Some(mut cursor) = HomeTrashCursor::open_at(location, cancel)? else {
         return Ok(HomeTrashSnapshot::default());
     };
     cursor.next_page(cancel)
@@ -358,6 +441,16 @@ pub fn recover_home_trash_copy(
     entry: &HomeTrashEntry,
     cancel: &Cancellation,
 ) -> Result<CopyReceipt, RecoverCopyError> {
+    let location = TrashLocation::home(data_home).map_err(RecoverCopyError::Io)?;
+    recover_trash_copy_at(&location, entry, cancel)
+}
+
+/// Recover a listed entry in one resolved home or volume Trash as a copy.
+pub fn recover_trash_copy_at(
+    location: &TrashLocation,
+    entry: &HomeTrashEntry,
+    cancel: &Cancellation,
+) -> Result<CopyReceipt, RecoverCopyError> {
     check(cancel).map_err(RecoverCopyError::Io)?;
     if entry.kind != FileKind::Regular {
         return Err(RecoverCopyError::NotRegular);
@@ -366,9 +459,14 @@ pub fn recover_home_trash_copy(
         return Err(RecoverCopyError::EntryChanged);
     }
     let expected = entry.info.as_ref().ok_or(RecoverCopyError::NoOriginal)?;
-    let Some((files, info_dir)) = open_home_trash(data_home).map_err(RecoverCopyError::Io)? else {
+    let Some((trash, files, info_dir)) =
+        open_trash_at(location, cancel).map_err(RecoverCopyError::Io)?
+    else {
         return Err(RecoverCopyError::EntryChanged);
     };
+    if TrashScope::capture(location.root(), &trash).map_err(RecoverCopyError::Io)? != entry.scope {
+        return Err(RecoverCopyError::EntryChanged);
+    }
     let pin = fs::openat(
         &files,
         &entry.name,
@@ -384,12 +482,12 @@ pub fn recover_home_trash_copy(
         || observed.st_dev != entry.file.device
         || observed.st_ino != entry.file.inode
         || content_observation(&observed) != entry.version
-        || read_info(&info_dir, &entry.name, data_home).as_ref() != Some(expected)
+        || read_info(&info_dir, &entry.name, location).as_ref() != Some(expected)
     {
         return Err(RecoverCopyError::EntryChanged);
     }
-    let trash = data_home.join("Trash");
-    if expected.original.starts_with(&trash) {
+    let trash = location.root();
+    if location.is_trash_path(&expected.original) {
         return Err(RecoverCopyError::InvalidTarget);
     }
     let (Some(parent_path), Some(name)) =
@@ -403,6 +501,7 @@ pub fn recover_home_trash_copy(
     if parent.identity() == from.identity() {
         return Err(RecoverCopyError::InvalidTarget);
     }
+    location.revalidate(cancel).map_err(RecoverCopyError::Io)?;
     let result = parent.copy_with_observation(
         CopySource {
             parent: &from,

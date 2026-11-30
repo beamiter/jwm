@@ -120,7 +120,7 @@ fn native_listing_benchmark() {
     let at = |path: &Path| {
         window
             .title()
-            .is_some_and(|value| value.as_str() == format!("JWM Files · {}", path.display()))
+            .is_some_and(|value| value.as_str() == crate::browser_title(path.as_os_str()))
     };
     println!(
         "measure: warm directory switch to confirmed client paint; {}; GTK {}.{}.{}; fixture: {}",
@@ -290,7 +290,7 @@ fn fresh_window_child() {
     let opened = Instant::now();
     eprintln!("fresh-window child: open_window returned");
     let window = app.active_window().unwrap();
-    let expected_title = format!("JWM Files · {}", fixture.display());
+    let expected_title = crate::browser_title(fixture.as_os_str());
     let list = primary_list(&window);
     let expected: u32 = std::env::var("JWM_FILE_FRESH_WINDOW_ENTRIES")
         .unwrap()
@@ -309,7 +309,7 @@ fn fresh_window_child() {
                         widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
                             label.text().as_str() == FRESH_FILE
                                 && widget.width() > 0
-                                && visible_in_file_list(widget, &list)
+                                && visible_in_file_view(widget, &list)
                         })
                     })
                 {
@@ -333,7 +333,7 @@ fn fresh_window_child() {
                 widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
                     label.text().as_str() == FRESH_FILE
                         && widget.width() > 0
-                        && visible_in_file_list(widget, &list)
+                        && visible_in_file_view(widget, &list)
                 })
             })
     });
@@ -502,7 +502,7 @@ const NAV_BASE_ROW: &str = "00-start-visible";
 const NAV_TARGET_ROW: &str = "00-target-visible";
 
 fn confirm_native_listing(window: &gtk::Window, path: &Path, marker: &str) {
-    let title = format!("JWM Files · {}", path.display());
+    let title = crate::browser_title(path.as_os_str());
     until(|| {
         window.is_mapped()
             && window.title().as_deref() == Some(title.as_str())
@@ -575,7 +575,7 @@ fn keyboard_navigation_benchmark() {
     fs::File::create_new(initial.join(NAV_BASE_ROW)).unwrap();
     fs::File::create_new(target.join(NAV_TARGET_ROW)).unwrap();
     let uri = gio::File::for_path(&target).uri();
-    let opening = format!("JWM Files · {}", initial.display());
+    let opening = crate::browser_title(initial.as_os_str());
     let exe = std::env::current_exe().unwrap();
     let mut timings = Vec::with_capacity(samples);
 
@@ -690,7 +690,7 @@ fn scoped_duplicate_search_pilot() {
     app.register(None::<&gio::Cancellable>).unwrap();
     open_window(&app, &root, &root, &[], &copy_ui::CopyBuffer::default());
     let window = app.active_window().unwrap();
-    let title = format!("JWM Files · {}", root.display());
+    let title = crate::browser_title(root.as_os_str());
     until(|| {
         window.is_mapped()
             && window.title().as_deref() == Some(title.as_str())

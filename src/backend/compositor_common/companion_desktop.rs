@@ -2,12 +2,15 @@
 //! Same-UID is not a hostile-process sandbox; the daemon additionally binds
 //! this role to its explicitly configured JWM executable and kernel peer PID.
 use companion_client::Client;
-use companion_protocol::{Reply, Request};
 use companion_protocol::x11_loss::{X11Enrollment, X11LossReceipt, X11SurfaceBinding};
+use companion_protocol::{Reply, Request};
 use std::{
     collections::VecDeque,
     io::Read,
-    sync::{Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -29,20 +32,36 @@ static NATIVE_LOSS: OnceLock<NativeLoss> = OnceLock::new();
 
 fn native_loss_generation() -> Option<String> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let ticks = stat.rsplit_once(") ")?.1.split_whitespace().nth(19)?.parse::<u64>().ok()?;
-    if ticks == 0 { return None }
+    let ticks = stat
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?;
+    if ticks == 0 {
+        return None;
+    }
     let mut random = [0; 16];
-    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut random).ok()?;
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut random)
+        .ok()?;
     let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     Some(format!("{}:{ticks}:{nonce}", std::process::id()))
 }
 
 pub(crate) fn native_loss_commands_pending() -> bool {
-    NATIVE_LOSS.get().is_some_and(|native| !native.commands.lock().unwrap().is_empty())
+    NATIVE_LOSS
+        .get()
+        .is_some_and(|native| !native.commands.lock().unwrap().is_empty())
 }
 
 pub(crate) fn native_loss_commands() -> Vec<NativeLossCommand> {
-    NATIVE_LOSS.get().map(|native| native.commands.lock().unwrap().drain(..).collect()).unwrap_or_default()
+    NATIVE_LOSS
+        .get()
+        .map(|native| native.commands.lock().unwrap().drain(..).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn observer_generation() -> Option<&'static str> {
@@ -72,13 +91,19 @@ impl NativeLoss {
         match &command {
             NativeLossCommand::Retain(binding) => {
                 let mut receipt = self.receipt.lock().unwrap();
-                if receipt.as_ref().is_some_and(|r| binding.as_ref() != Some(&r.binding.binding_id)) {
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| binding.as_ref() != Some(&r.binding.binding_id))
+                {
                     *receipt = None;
                 }
             }
             NativeLossCommand::Disarm(binding) => {
                 let mut receipt = self.receipt.lock().unwrap();
-                if receipt.as_ref().is_some_and(|r| &r.binding.binding_id == binding) {
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| &r.binding.binding_id == binding)
+                {
                     *receipt = None;
                 }
             }
@@ -151,9 +176,13 @@ mod native_handshake_tests {
     }
 }
 
-pub(crate) fn start(default_enabled: bool, notifier: Option<crate::backend::update_notifier::AsyncUpdateNotifier>) {
+pub(crate) fn start(
+    default_enabled: bool,
+    notifier: Option<crate::backend::update_notifier::AsyncUpdateNotifier>,
+) {
     let native_requested = std::env::var("JWM_COMPANION_X11_LOSS").as_deref() == Ok("1");
-    if !(default_enabled || native_requested
+    if !(default_enabled
+        || native_requested
         || [
             "JWM_COMPANION_OBSERVER",
             "JWM_COMPANION_SCENE",
@@ -177,11 +206,16 @@ pub(crate) fn start(default_enabled: bool, notifier: Option<crate::backend::upda
     if native_requested {
         if let (Some(generation), Some(notify)) = (native_loss_generation(), notifier) {
             let _ = NATIVE_LOSS.set(NativeLoss {
-                generation, notify, commands: Default::default(), enrollments: Default::default(),
+                generation,
+                notify,
+                commands: Default::default(),
+                enrollments: Default::default(),
                 receipt: Default::default(),
             });
         } else {
-            log::warn!("Native X11 loss observer unavailable: process identity or event readiness missing");
+            log::warn!(
+                "Native X11 loss observer unavailable: process identity or event readiness missing"
+            );
         }
     }
     let path = std::env::var_os("EVA_COMPANION_SOCKET")
@@ -230,17 +264,24 @@ pub(crate) fn start(default_enabled: bool, notifier: Option<crate::backend::upda
                                     }
                                     Reply::Rejected { .. } => lost = true,
                                     Reply::X11LossEnroll { offer } => {
-                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| native_handshake == NativeHandshake::Registered) {
+                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| {
+                                            native_handshake == NativeHandshake::Registered
+                                        }) {
                                             native.queue(NativeLossCommand::Enroll(offer));
                                         }
                                     }
                                     Reply::X11LossRetain { binding_id } => {
-                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| native_handshake.retain(&binding_id)) {
+                                        if let Some(native) = NATIVE_LOSS
+                                            .get()
+                                            .filter(|_| native_handshake.retain(&binding_id))
+                                        {
                                             native.queue(NativeLossCommand::Retain(binding_id));
                                         }
                                     }
                                     Reply::X11LossDisarm { binding_id } => {
-                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| native_handshake == NativeHandshake::Registered) {
+                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| {
+                                            native_handshake == NativeHandshake::Registered
+                                        }) {
                                             native.queue(NativeLossCommand::Disarm(binding_id));
                                         }
                                     }
@@ -275,12 +316,15 @@ pub(crate) fn start(default_enabled: bool, notifier: Option<crate::backend::upda
                             // and gives no offer. Keep ordinary lock/resume on that
                             // connection without sending a newer request.
                             if native_handshake == NativeHandshake::Offered {
-                                let registration = Request::X11LossObserver { observer_generation: native.generation.clone() };
+                                let registration = Request::X11LossObserver {
+                                    observer_generation: native.generation.clone(),
+                                };
                                 lost = client.send(registration).is_err();
                                 native_handshake = NativeHandshake::Registering;
                             }
                             if !lost && native_handshake == NativeHandshake::Registered {
-                                let enrollment: Vec<_> = native.enrollments.lock().unwrap().drain(..).collect();
+                                let enrollment: Vec<_> =
+                                    native.enrollments.lock().unwrap().drain(..).collect();
                                 for message in enrollment {
                                     if client.send(message).is_err() {
                                         lost = true;
@@ -288,12 +332,15 @@ pub(crate) fn start(default_enabled: bool, notifier: Option<crate::backend::upda
                                     }
                                 }
                             }
-                            if !lost && native_handshake == NativeHandshake::Registered
+                            if !lost
+                                && native_handshake == NativeHandshake::Registered
                                 && Instant::now() >= native_resend_at
                             {
                                 let receipt = native.receipt.lock().unwrap().clone();
                                 if let Some(receipt) = receipt {
-                                    lost = client.send(Request::X11LossConfirmation { receipt }).is_err();
+                                    lost = client
+                                        .send(Request::X11LossConfirmation { receipt })
+                                        .is_err();
                                     native_resend_at = Instant::now() + Duration::from_millis(500);
                                 }
                             }

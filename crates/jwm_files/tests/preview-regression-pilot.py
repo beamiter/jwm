@@ -18,6 +18,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import preview_race
+
 
 spec = importlib.util.spec_from_file_location(
     "preview_pixels", Path(__file__).with_name("preview-x11-pixel-pilot.py")
@@ -28,6 +30,15 @@ TRACE = re.compile(rb"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=(\d+)(.*
 # Cyan is reached only by the last gesture. An earlier yellow frame must never
 # satisfy the final pixel oracle while a later input is still being processed.
 REVERSE_STEPS = (1, 1, 1, -1, -1, 1, 1, 1, 1)
+# Both points select the first list row. A fast reopen must not turn the
+# second selection into a GTK double-click that launches the image handler.
+FIRST_ROW_OPEN = (350, 72)
+FIRST_ROW_REOPEN = (390, 72)
+
+
+def click_first_row(inputs, listing, point):
+    x, y = point
+    inputs.xdo("mousemove", "--window", str(listing), str(x), str(y), "click", "1")
 
 
 def trace_events(path):
@@ -149,11 +160,36 @@ def wait_bound(exposure, window, entries, index, trace, offset, minimum=1):
     return pixels.poll(ready, f"latest bound request and pixels for {entries[index]['name']}")
 
 
-def owned_window(pattern, pid):
-    window = pixels.poll(lambda: pixels.find_window(pattern), "owned native window")
-    if int(pixels.xdo("getwindowpid", str(window))) != pid:
+def check_owner(window, pid, inputs):
+    if int(inputs.xdo("getwindowpid", str(window))) != pid:
         raise RuntimeError("The regression window belongs to a different process")
     return window
+
+
+def initial_listing(process, inputs):
+    def find():
+        status = process.poll()
+        if status is not None:
+            raise RuntimeError(f"Files process {process.pid} exited with status {status} before mapping its listing")
+        return pixels.find_window(r"^JWM Files · .*/images$")
+
+    try:
+        window = pixels.poll(find, "first owned Files listing", time_limit=30)
+    except RuntimeError as error:
+        proc = Path("/proc") / str(process.pid)
+        try:
+            details = [line.strip() for line in (proc / "status").read_text().splitlines()
+                       if line.startswith(("State:", "Threads:", "VmRSS:"))]
+            details.append(f"wchan: {(proc / 'wchan').read_text().strip()}")
+        except OSError as missing:
+            details = [f"process details unavailable ({missing})"]
+        raise RuntimeError(f"{error}; pid={process.pid}, returncode={process.poll()}, {', '.join(details)}") from error
+    return check_owner(window, process.pid, inputs)
+
+
+def owned_window(pattern, pid, inputs):
+    window = pixels.poll(lambda: pixels.find_window(pattern), "owned native window")
+    return check_owner(window, pid, inputs)
 
 
 def rss(pid):
@@ -167,19 +203,27 @@ def rss(pid):
 @contextmanager
 def session(binary, images, report, name, emit, prefetch="1"):
     trace = report / f"{name}.stderr"
-    with trace.open("xb") as stderr, pixels.running(
+    with preview_race.recorder(pixels, report, name) as (inputs, race_env), trace.open("xb") as stderr, pixels.running(
         binary, images, stderr,
-        extra_env={"JWM_FILE_PREVIEW_TRACE": "1", "JWM_FILE_PREVIEW_PREFETCH": prefetch},
-    ) as pid:
-        emit("process", scenario=name, pid=pid, prefetch=prefetch, trace=trace.name, rss_kib=rss(pid))
-        listing = owned_window(r"^JWM Files · .*/images$", pid)
-        pixels.xdo("windowfocus", "--sync", str(listing))
-        time.sleep(0.25)
-        pixels.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
-        pixels.key("space")
-        preview = owned_window(r"^JWM Files · Preview$", pid)
-        pixels.xdo("windowfocus", "--sync", str(preview))
-        yield pid, listing, preview, trace
+        extra_env={"JWM_FILE_PREVIEW_TRACE": "1", "JWM_FILE_PREVIEW_PREFETCH": prefetch, **race_env},
+    ) as process:
+        pid = process.pid
+        try:
+            emit("process", scenario=name, pid=pid, prefetch=prefetch, trace=trace.name, rss_kib=rss(pid))
+            listing = initial_listing(process, inputs)
+            inputs.xdo("windowfocus", "--sync", str(listing))
+            time.sleep(0.25)
+            click_first_row(inputs, listing, FIRST_ROW_OPEN)
+            inputs.key("space")
+            preview = owned_window(r"^JWM Files · Preview$", pid, inputs)
+            inputs.xdo("windowfocus", "--sync", str(preview))
+            yield pid, listing, preview, trace, inputs
+        except Exception as error:
+            try:
+                preview_race.failure_snapshot(report, name, pid, error)
+            except Exception as secondary:
+                error.add_note(f"Failure snapshot incomplete: {secondary!r}")
+            raise
 
 
 def error_frames(binary, source, entries, report, trial, emit, exposure):
@@ -200,12 +244,12 @@ def error_frames(binary, source, entries, report, trial, emit, exposure):
         (report / f"{name}-mutations.json").write_text(
             json.dumps(corruptions, indent=2) + "\n", encoding="utf-8"
         )
-        with session(binary, images, report, name, emit) as (_, _, preview, trace):
+        with session(binary, images, report, name, emit) as (_, _, preview, trace, inputs):
             wait_bound(exposure, preview, entries, 0, trace, 0)
             for invalid, recovery in [(1, 2), (3, 4)]:
                 offset = len(trace_events(trace))
                 emit("gesture", scenario=name, body=entries[invalid]["name"], action="next-to-error")
-                pixels.key("ctrl+Page_Down")
+                inputs.key("ctrl+Page_Down")
                 request = pixels.poll(
                     lambda: latest_phase(trace_events(trace), offset, "error"), "image error receipt"
                 )
@@ -217,7 +261,7 @@ def error_frames(binary, source, entries, report, trial, emit, exposure):
                 emit("error_cleared", scenario=name, request_id=request,
                      body=entries[invalid]["name"], **observation)
                 offset = len(trace_events(trace))
-                pixels.key("ctrl+Page_Down")
+                inputs.key("ctrl+Page_Down")
                 request = wait_bound(exposure, preview, entries, recovery, trace, offset)
                 if recovery == 2:
                     pixels.check_window_bars(exposure, preview, entries[recovery])
@@ -228,7 +272,7 @@ def error_frames(binary, source, entries, report, trial, emit, exposure):
 
 def reverse_navigation(binary, images, entries, report, trial, loops, emit, exposure):
     name = f"reverse-{trial}"
-    with session(binary, images, report, name, emit) as (pid, _, preview, trace):
+    with session(binary, images, report, name, emit) as (pid, _, preview, trace, inputs):
         wait_bound(exposure, preview, entries, 0, trace, 0)
         initial = rss(pid)
         directions = REVERSE_STEPS
@@ -236,7 +280,7 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
             if loop:
                 offset = len(trace_events(trace))
                 for _ in range(5):
-                    pixels.key("ctrl+Page_Up")
+                    inputs.key("ctrl+Page_Up")
                 wait_bound(exposure, preview, entries, 0, trace, offset, 5)
             offset = len(trace_events(trace))
             origin = time.monotonic_ns()
@@ -251,7 +295,7 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
                     time.sleep(0.002)
                 position += direction
                 dispatch.append([(time.monotonic_ns() - origin) / 1e6, position])
-                pixels.key("ctrl+Page_Down" if direction > 0 else "ctrl+Page_Up")
+                inputs.key("ctrl+Page_Down" if direction > 0 else "ctrl+Page_Up")
             # Viewport upgrades can add requests, so the count is only a lower
             # bound, not a correspondence between request IDs and gestures.
             # A unique final color and the same painted generation before and
@@ -268,18 +312,18 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
 
 def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
     name = f"close-{gate}-{trial}"
-    with session(binary, images, report, name, emit, prefetch="0") as (pid, listing, preview, trace):
+    with session(binary, images, report, name, emit, prefetch="0") as (pid, listing, preview, trace, inputs):
         wait_bound(exposure, preview, entries, 0, trace, 0)
         offset = len(trace_events(trace))
-        pixels.key("ctrl+Page_Down")
+        inputs.key("ctrl+Page_Down")
         wait_bound(exposure, preview, entries, 1, trace, offset)
         offset = len(trace_events(trace))
-        pixels.key("ctrl+Page_Down")
+        inputs.key("ctrl+Page_Down")
         request = pixels.poll(lambda: latest_phase(trace_events(trace), offset, gate),
                               f"large JPEG {gate}")
         emit("close_gesture", scenario=name, request_id=request, observed_gate=gate,
              dispatch_monotonic_ns=time.monotonic_ns())
-        pixels.key("Escape")
+        inputs.key("Escape")
         pixels.poll(lambda: True if any(event["id"] == request and event["phase"] == "closed"
                                       for event in trace_events(trace)) else None,
                     "closed request receipt")
@@ -289,13 +333,13 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
         # focus row. Re-establish the same first-row anchor used by the latency
         # pilot, then select yellow explicitly in the listing before reopening.
         # A late blue completion must not bind into this new window.
-        pixels.xdo("windowfocus", "--sync", str(listing))
-        pixels.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
+        inputs.xdo("windowfocus", "--sync", str(listing))
+        click_first_row(inputs, listing, FIRST_ROW_REOPEN)
         for _ in range(3):
-            pixels.key("Down")
+            inputs.key("Down")
         offset = len(trace_events(trace))
-        pixels.key("space")
-        reopened = owned_window(r"^JWM Files · Preview$", pid)
+        inputs.key("space")
+        reopened = owned_window(r"^JWM Files · Preview$", pid, inputs)
         new_request = wait_bound(exposure, reopened, entries, 3, trace, offset)
         if new_request <= request:
             raise RuntimeError("Reopening did not advance the preview request generation")
@@ -334,7 +378,9 @@ def main():
                  binary_sha256=digest, git_sha=os.environ.get("GITHUB_SHA"),
                  renderer="cairo", backend="x11", geometry=pixels.xdo("getdisplaygeometry"),
                  trials=args.trials, loops=args.loops, scenario=args.scenario,
-                 sampled_center_points=5, physical_presentation=False)
+                 first_row_open_xy=FIRST_ROW_OPEN, first_row_reopen_xy=FIRST_ROW_REOPEN,
+                 sampled_center_points=5, physical_presentation=False,
+                 race_recording=os.environ.get("JWM_PREVIEW_RACE_TRACE") == "1")
             with pixels.capture() as exposure:
                 for trial in range(1, args.trials + 1):
                     if args.scenario in ("all", "errors"):
@@ -346,7 +392,8 @@ def main():
                         for gate in ("read_end", "decode_end"):
                             close_reopen(binary, images, entries, args.report, trial, gate, emit, exposure)
         except Exception as error:
-            emit("status", status="failed", error=str(error))
+            kind = "recorder" if isinstance(error, preview_race.RecorderError) else "pilot"
+            emit("status", status="failed", kind=kind, error=str(error))
             raise
         emit("status", status="passed")
     print(f"JWM Files preview regression: {args.scenario} passed; receipts={args.report}")

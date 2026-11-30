@@ -24,7 +24,7 @@ pub(super) fn insert_entry(
 ) -> Result<(), IndexError> {
     let name = path.file_name().ok_or(IndexError::Incomplete)?;
     let parent = path.parent().ok_or(IndexError::Incomplete)?;
-    let folded = name.to_string_lossy().to_lowercase();
+    let folded = jwm_file_core::display_native_name(name).to_lowercase();
     stmt.execute(params![
         id,
         path.as_os_str().as_bytes(),

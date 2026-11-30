@@ -58,17 +58,43 @@ pub fn parse_home_trash_info(bytes: &[u8], data_home: &Path) -> Option<HomeTrash
     })
 }
 
+/// Resolve volume-relative Trash metadata against its pinned filesystem root.
+pub fn parse_trash_info(bytes: &[u8], location: &crate::TrashLocation) -> Option<HomeTrashInfo> {
+    let parsed = parse_home_trash_info(bytes, location.path_base())?;
+    if !location.is_home()
+        && (!parsed.original.starts_with(location.path_base())
+            || parsed.original == location.path_base()
+            || location.is_trash_path(&parsed.original))
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Encode bounded home-Trash metadata for an already chosen exact native
 /// absolute path. This function writes nothing and does not choose a storage
 /// name or authorize moving the original file.
 pub(crate) fn encode_home_trash_info(original: &Path, local_date: &str) -> Option<Vec<u8>> {
+    encode_trash_info(original, local_date, true)
+}
+
+pub(crate) fn encode_volume_trash_info(
+    original: &Path,
+    mount_root: &Path,
+    local_date: &str,
+) -> Option<Vec<u8>> {
+    let relative = original.strip_prefix(mount_root).ok()?;
+    encode_trash_info(relative, local_date, false)
+}
+
+fn encode_trash_info(original: &Path, local_date: &str, absolute: bool) -> Option<Vec<u8>> {
     const HEADER: &[u8] = b"[Trash Info]\nPath=";
     const DATE_FIELD: &[u8] = b"\nDeletionDate=";
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
     let raw = original.as_os_str().as_bytes();
     if raw.len() > TRASH_INFO_LIMIT
-        || !original.is_absolute()
+        || original.is_absolute() != absolute
         || original.file_name().is_none()
         || raw.contains(&0)
         || raw.ends_with(b"/")
@@ -115,7 +141,12 @@ pub(crate) fn trash_storage_key(leaf: &OsStr, token: &str) -> Option<OsString> {
     {
         return None;
     }
-    let prefix = raw.len().min(SAFE_LEAF_BYTES - TAG.len() - token.len());
+    let mut prefix = raw.len().min(SAFE_LEAF_BYTES - TAG.len() - token.len());
+    if let Some(name) = leaf.to_str() {
+        while !name.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+    }
     let mut key = raw[..prefix].to_vec();
     key.extend_from_slice(TAG);
     key.extend_from_slice(token.as_bytes());
@@ -283,6 +314,10 @@ mod tests {
         let raw = vec![b'a'; 255];
         let key = trash_storage_key(OsStr::from_bytes(&raw), &"F".repeat(64)).unwrap();
         assert_eq!(key.as_bytes().len() + b".trashinfo".len(), 255);
+        let unicode = "界".repeat(85);
+        let key = trash_storage_key(OsStr::new(&unicode), &"F".repeat(64)).unwrap();
+        assert!(key.to_str().is_some());
+        assert!(key.as_bytes().len() + b".trashinfo".len() <= 255);
         assert!(trash_storage_key(OsStr::new(".."), "1").is_none());
         assert!(trash_storage_key(OsStr::new("nested/path"), "1").is_none());
         assert!(trash_storage_key(OsStr::new("valid"), "../").is_none());
