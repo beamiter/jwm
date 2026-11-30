@@ -42,6 +42,10 @@ fn open_image_file(path: &Path) -> Result<File, String> {
 /// Decoding and directory scanning run off the UI thread. Cap allocations so
 /// a malformed image cannot exhaust the desktop's memory.
 pub fn decode(path: &Path) -> Result<DecodedImage, String> {
+    decode_image(path).map(decoded_rgba)
+}
+
+fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
     let mut reader = image::ImageReader::new(BufReader::new(open_image_file(path)?));
     if let Ok(format) = image::ImageFormat::from_path(path) {
@@ -64,11 +68,34 @@ pub fn decode(path: &Path) -> Result<DecodedImage, String> {
     let mut image =
         image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
     image.apply_orientation(orientation);
+    Ok(image)
+}
+
+fn decoded_rgba(image: image::DynamicImage) -> DecodedImage {
     let rgba = image.into_rgba8();
-    Ok(DecodedImage {
+    DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
         pixels: rgba.into_raw(),
+    }
+}
+
+fn prepare_image(image: image::DynamicImage) -> PreparedImage {
+    let image::DynamicImage::ImageRgb8(rgb) = image else {
+        return prepare_surface_pixels(decoded_rgba(image));
+    };
+    // Opaque RGB needs no premultiplication. Emit Cairo's native-endian
+    // ARGB32 directly, avoiding a second traversal of the full RGBA buffer.
+    let (width, height) = rgb.dimensions();
+    let mut pixels = Vec::with_capacity(rgb.as_raw().len() / 3 * 4);
+    for &[r, g, b] in rgb.as_raw().as_chunks::<3>().0 {
+        let value = u32::from_be_bytes([255, r, g, b]);
+        pixels.extend_from_slice(&value.to_ne_bytes());
+    }
+    PreparedImage(DecodedImage {
+        pixels,
+        width,
+        height,
     })
 }
 
@@ -188,7 +215,7 @@ impl Viewer {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         std::thread::spawn(move || {
-            let image = decode(&path).map(prepare_surface_pixels);
+            let image = decode_image(&path).map(prepare_image);
             let _ = tx.send((image, scan.then_some(path), generation));
         });
     }
@@ -430,6 +457,28 @@ fn surface(PreparedImage(decoded): PreparedImage) -> Result<ImageSurface, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_rgb_and_alpha_match_the_reference_rgba_conversion() {
+        let rgb = image::RgbImage::from_fn(19, 7, |x, y| {
+            image::Rgb([x as u8 * 13, y as u8 * 31, (x ^ y) as u8 * 11])
+        });
+        let rgba = image::RgbaImage::from_fn(7, 4, |x, y| {
+            image::Rgba([x as u8 * 37, y as u8 * 85, 211, x as u8 * 42])
+        });
+        for source in [
+            image::DynamicImage::ImageRgb8(rgb),
+            image::DynamicImage::ImageRgba8(rgba),
+        ] {
+            let expected = prepare_surface_pixels(decoded_rgba(source.clone())).0;
+            let actual = prepare_image(source).0;
+            assert_eq!(
+                (actual.width, actual.height),
+                (expected.width, expected.height)
+            );
+            assert_eq!(actual.pixels, expected.pixels);
+        }
+    }
 
     fn deliver_decoded(viewer: &mut Viewer, width: u32, scan: Option<PathBuf>) {
         let (tx, rx) = mpsc::channel();

@@ -887,6 +887,26 @@ def main():
                 wait(lambda: explicit.poll() is not None, "Explicit file list viewer did not close")
                 print("Image viewer preserves explicitly opened file order and endpoints: PASS", flush=True)
 
+                jpeg = images / "oriented.jpg"
+                exif = Image.Exif()
+                exif[274] = 6  # Rotate the stored landscape 90° clockwise.
+                Image.new("RGB", (260, 160), (241, 18, 30)).save(jpeg, quality=95, exif=exif)
+                oriented = launch("jwm-image-viewer", jpeg)
+                oriented_window = window("oriented.jpg.*JWM 图片查看器")
+                focus(oriented_window)
+
+                def jpeg_color_drawn():
+                    return max(abs(a - b) for a, b in
+                               zip(center_color(oriented_window), (241, 18, 30))) <= 4
+
+                wait(jpeg_color_drawn, "Opaque JPEG channels did not render accurately")
+                key("1")
+                wait(lambda: color_bounds(oriented_window) == (160, 260),
+                     "EXIF orientation did not set the actual-size JPEG bounds")
+                close_button(oriented_window)
+                wait(lambda: oriented.poll() is not None, "JPEG viewer did not close")
+                print("Viewer opaque JPEG color and EXIF orientation at actual size: PASS", flush=True)
+
                 log.flush()
                 contents = (work / "apps.log").read_text()
                 assert all(error not in contents for error in
