@@ -25,6 +25,9 @@ spec = importlib.util.spec_from_file_location(
 pixels = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pixels)
 TRACE = re.compile(rb"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=(\d+)(.*)")
+# Cyan is reached only by the last gesture. An earlier yellow frame must never
+# satisfy the final pixel oracle while a later input is still being processed.
+REVERSE_STEPS = (1, 1, 1, -1, -1, 1, 1, 1, 1)
 
 
 def trace_events(path):
@@ -48,6 +51,23 @@ def latest_phase(events, offset, phase, minimum=1):
     request = queued[-1]
     return request if any(event["id"] == request and event["phase"] == phase
                           for event in events[offset:]) else None
+
+
+def painted_request(events, offset, minimum=1):
+    request = latest_phase(events, offset, "bound", minimum)
+    if request is None:
+        return None
+    phases = [event["phase"] for event in events[offset:] if event["id"] == request]
+    if "after_paint" not in phases or phases.index("after_paint") < phases.index("bound"):
+        return None
+    return request
+
+
+def sampled_request(before, frame, after, entries, expected, offset=0, minimum=1):
+    request = painted_request(before, offset, minimum)
+    if request is None or marker(frame, entries) != expected:
+        return None
+    return request if painted_request(after, offset, minimum) == request else None
 
 
 def assert_error(events, request):
@@ -120,10 +140,12 @@ def observe(exposure, window, entries, expected, seconds=0.35):
 
 def wait_bound(exposure, window, entries, index, trace, offset, minimum=1):
     def ready():
-        request = latest_phase(trace_events(trace), offset, "bound", minimum)
-        if request is not None and marker(pixels.colors(exposure, window), entries) == index:
-            return request
-        return None
+        before = trace_events(trace)
+        if painted_request(before, offset, minimum) is None:
+            return None
+        frame = pixels.colors(exposure, window)
+        after = trace_events(trace)
+        return sampled_request(before, frame, after, entries, index, offset, minimum)
     return pixels.poll(ready, f"latest bound request and pixels for {entries[index]['name']}")
 
 
@@ -209,13 +231,13 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
     with session(binary, images, report, name, emit) as (pid, _, preview, trace):
         wait_bound(exposure, preview, entries, 0, trace, 0)
         initial = rss(pid)
-        directions = [1, 1, 1, -1, -1, 1, 1, 1, -1]
+        directions = REVERSE_STEPS
         for loop in range(loops):
             if loop:
                 offset = len(trace_events(trace))
-                for _ in range(3):
+                for _ in range(5):
                     pixels.key("ctrl+Page_Up")
-                wait_bound(exposure, preview, entries, 0, trace, offset, 3)
+                wait_bound(exposure, preview, entries, 0, trace, offset, 5)
             offset = len(trace_events(trace))
             origin = time.monotonic_ns()
             dispatch, frames, position = [], [], 0
@@ -230,6 +252,10 @@ def reverse_navigation(binary, images, entries, report, trial, loops, emit, expo
                 position += direction
                 dispatch.append([(time.monotonic_ns() - origin) / 1e6, position])
                 pixels.key("ctrl+Page_Down" if direction > 0 else "ctrl+Page_Up")
+            # Viewport upgrades can add requests, so the count is only a lower
+            # bound, not a correspondence between request IDs and gestures.
+            # A unique final color and the same painted generation before and
+            # after XGetImage prevent a prior intermediate frame from passing.
             request = wait_bound(exposure, preview, entries, position, trace, offset, len(directions))
             observation = observe(exposure, preview, entries, position)
             emit("reverse_final_pixels", scenario=name, loop=loop + 1, request_id=request,

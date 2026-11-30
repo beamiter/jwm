@@ -55,6 +55,41 @@ class RegressionOracle(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unbound"):
             pilot.assert_error(events + [event(2, "bound")], 2)
 
+    def test_viewport_request_and_old_yellow_cannot_fake_the_unique_final_cyan(self):
+        entries = [{"name": "yellow.png", "center_rgb": [235, 201, 25]},
+                   {"name": "magenta.jpg", "center_rgb": [200, 42, 176]},
+                   {"name": "cyan.png", "center_rgb": [26, 190, 203]}]
+        yellow, cyan = [entries[0]["center_rgb"]] * 5, [entries[2]["center_rgb"]] * 5
+        # An extra viewport request means nine queued IDs do not acknowledge
+        # nine keys. The old yellow pixels may coexist with magenta's binding.
+        before = [event(request, "queued") for request in range(2, 11)]
+        before += [event(9, "bound"), event(9, "after_paint"), event(10, "bound")]
+        self.assertIsNone(pilot.sampled_request(before, yellow, before, entries, 2, minimum=9))
+        before += [event(10, "after_paint")]
+        self.assertIsNone(pilot.sampled_request(before, yellow, before, entries, 2, minimum=9))
+        final = before + [event(11, "queued"), event(11, "bound"), event(11, "after_paint")]
+        self.assertEqual(pilot.sampled_request(final, cyan, final, entries, 2, minimum=9), 11)
+        position, visited = 0, []
+        for direction in pilot.REVERSE_STEPS:
+            position += direction
+            visited.append(position)
+        self.assertEqual(position, 5)
+        self.assertNotIn(5, visited[:-1])
+
+    def test_bound_without_after_paint_is_not_a_pixel_receipt(self):
+        before = [event(2, "queued"), event(2, "bound")]
+        self.assertIsNone(pilot.sampled_request(before, self.new, before, self.entries, 1))
+        after = before + [event(2, "after_paint")]
+        self.assertIsNone(pilot.sampled_request(before, self.new, after, self.entries, 1))
+        self.assertEqual(pilot.sampled_request(after, self.new, after, self.entries, 1), 2)
+
+    def test_latest_generation_must_not_change_during_pixel_sampling(self):
+        before = [event(2, "queued"), event(2, "bound"), event(2, "after_paint")]
+        after = before + [event(3, "queued")]
+        self.assertIsNone(pilot.sampled_request(before, self.new, after, self.entries, 1))
+        after += [event(3, "bound"), event(3, "after_paint")]
+        self.assertIsNone(pilot.sampled_request(before, self.new, after, self.entries, 1))
+
     def test_close_receipt_distinguishes_completed_work_from_late_binding(self):
         events = [event(1, "queued"), event(1, "worker_end"), event(1, "bound"),
                   event(1, "closed"), event(2, "queued"), event(2, "bound")]
