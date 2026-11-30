@@ -272,6 +272,43 @@ class PlayerUI(unittest.TestCase):
         self.assertNotIn('stack traceback', log)
         self.assertEqual(self.mpv.returncode, 0)
 
+    def test_queue_keyboard_focus_and_endpoints_do_not_start_playback(self):
+        # Use repeated filenames: opening and choosing work by the exact
+        # playlist position, not by whether the displayed filename matches.
+        for _ in range(8):
+            self.command('loadfile', str(self.path / 'one.mp4'), 'append')
+        self.wait('playlist-count', lambda value: value == 10)
+        self.command('set_property', 'pause', True)
+        self.command('set_property', 'playlist-pos', 8)
+        self.wait('playlist-playing-pos', lambda value: value == 8)
+        entry = self.command('get_property', 'playlist')[8]['id']
+        self.command('set_property', 'playlist-current-pos', 0)
+        self.wait('playlist', lambda value: value and value[0].get('current') and value[8].get('playing'))
+        self.command('script-message', 'jwm-queue')
+        time.sleep(.15)
+        self.assertEqual(self.command('get_property', 'playlist-pos'), 0)
+        self.assertEqual(self.command('get_property', 'playlist-playing-pos'), 8)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.command('keypress', 'ENTER')
+        self.wait('playlist-pos', lambda value: value == 8)
+        self.wait('pause', lambda value: value is False)
+        self.assertEqual(self.command('get_property', 'playlist')[8]['id'], entry)
+        self.command('set_property', 'pause', True)
+        self.command('keypress', 'END')
+        time.sleep(.12)
+        self.assertEqual(self.command('get_property', 'playlist-pos'), 8)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.command('keypress', 'ENTER')
+        self.wait('playlist-pos', lambda value: value == 9)
+        self.command('keypress', 'HOME')
+        time.sleep(.12)
+        self.assertEqual(self.command('get_property', 'playlist-pos'), 9)
+        self.command('keypress', 'ENTER')
+        self.wait('playlist-pos', lambda value: value == 0)
+        self.command('keypress', 'ESC')
+        self.assertEqual(self.command('get_property', 'playlist-count'), 10)
+        self.assert_lua_healthy()
+
     def test_choose_audio_tracks_without_replacing_playback(self):
         path = self.path / 'dual.mkv'
         subprocess.run(['ffmpeg', '-v', 'error', '-i', str(self.path / 'one.mp4'),
