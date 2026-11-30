@@ -202,6 +202,87 @@ class DefaultHandlerTests(unittest.TestCase):
         self.assertEqual(self.profile_snapshot(), before)
         self.assertFalse(self.state.exists())
 
+    def test_file_manager_activation_service_is_user_scoped_and_reversible(self):
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        self.assertFalse(service.exists())
+        self.control("enable")
+        self.assertIn("Name=org.freedesktop.FileManager1\n", service.read_text())
+        self.assertIn(str(self.stub), service.read_text())
+        self.assertIn("--file-manager-service --dbus-activated", service.read_text())
+        self.assertEqual(stat.S_IMODE(service.stat().st_mode), 0o600)
+        self.control("disable")
+        self.assertFalse(service.exists())
+
+        service.parent.mkdir(parents=True, exist_ok=True)
+        original = b"# original file manager\n[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/previous\n"
+        service.write_bytes(original)
+        service.chmod(0o640)
+        self.control("enable")
+        self.control("disable")
+        self.assertEqual(service.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(service.stat().st_mode), 0o640)
+
+    def test_activation_service_preserves_later_user_choice_and_refuses_aliases(self):
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        self.control("enable")
+        later = b"[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/later\n"
+        service.write_bytes(later)
+        self.assertEqual(json.loads(self.control("status").stdout)["state"], "user-modified")
+        self.control("disable")
+        self.assertEqual(service.read_bytes(), later)
+        service.unlink()
+        external = self.root / "external-service"
+        external.write_bytes(later)
+        service.symlink_to(external)
+        before = self.generic.read_bytes()
+        failed = self.control("enable", check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertEqual(external.read_bytes(), later)
+
+    def test_interrupted_activation_and_uninstall_restore_service_record(self):
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        self.interrupted_control("enable", "file:enable:2")
+        self.assertTrue(service.exists())
+        self.control("recover")
+        self.assertFalse(service.exists())
+        self.control("enable")
+        self.interrupted_control("uninstall", "file:uninstall:2")
+        self.control("recover")
+        self.assertFalse(service.exists())
+
+    def test_uninstall_cleans_orphaned_own_activation_service(self):
+        self.control("enable")
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        (self.state / "jwm-files/default-handler-v1/state.json").unlink()
+        self.assertTrue(service.exists())
+        self.control("uninstall")
+        self.assertFalse(service.exists())
+
+    def test_uninstall_recovery_discovers_activation_service_added_while_interrupted(self):
+        self.control("enable")
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        saved = service.read_bytes()
+        state_file = self.state / "jwm-files/default-handler-v1/state.json"
+        state = json.loads(state_file.read_bytes())
+        state["baseline"] = [record for record in state["baseline"] if record.get("kind") != "file-manager-service"]
+        state_file.write_text(json.dumps(state))
+        service.unlink()
+        self.interrupted_control("uninstall", "journal:uninstall")
+        service.write_bytes(saved)
+        service.chmod(0o600)
+        self.control("recover")
+        self.assertFalse(service.exists())
+
+    def test_interrupted_activation_release_keeps_later_user_service(self):
+        self.control("enable")
+        self.interrupted_control("disable", "journal:disable")
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        later = b"[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/later\n"
+        service.write_bytes(later)
+        self.control("recover")
+        self.assertEqual(service.read_bytes(), later)
+
     def test_confirmed_enable_detects_changed_default_before_writing_preferences(self):
         observed = json.loads(self.control("status").stdout)["effective_default"]
         self.assertEqual(observed, PREVIOUS)
@@ -221,6 +302,9 @@ class DefaultHandlerTests(unittest.TestCase):
     def test_confirmed_enable_with_explicit_absent_default(self):
         for desktop in (PREVIOUS, LATER):
             (self.apps / desktop).unlink()
+        launcher = self.apps / JWM
+        launcher.write_text(launcher.read_text().replace("MimeType=inode/directory;\n", ""))
+        self.command(["update-desktop-database", str(self.apps)])
         observed = json.loads(self.control("status").stdout)
         self.assertIsNone(observed["effective_default"])
         self.assertNotIn("query_error", observed)
@@ -385,6 +469,137 @@ class DefaultHandlerTests(unittest.TestCase):
         self.assertEqual(self.generic.read_bytes(), original_generic)
         self.assertEqual(stat.S_IMODE(self.override.stat().st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(self.generic.stat().st_mode), 0o600)
+
+    def test_jwm_session_only_sets_desktop_default_and_preserves_fallbacks(self):
+        before = self.generic.read_bytes()
+        self.override.write_bytes(
+            b"# JWM custom settings\r\n[Default Applications]\r\n"
+            + f"{MIME}={PREVIOUS};{LATER};\r\ntext/plain={LATER};\r\n".encode())
+        original = self.override.read_bytes()
+        self.override.chmod(0o640)
+        self.control("enable-jwm-session")
+        self.assert_default(JWM)
+        result = self.control("status")
+        self.assertTrue(json.loads(result.stdout)["session_default"])
+        self.assertEqual(values(self.override, "Default Applications"), [JWM, PREVIOUS, LATER])
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.assertFalse((self.data / "dbus-1/services/org.freedesktop.FileManager1.service").exists())
+        self.assertFalse((self.state / "jwm-files/default-handler-v1/state.json").exists())
+        self.control("disable")
+        self.assertEqual(self.override.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(self.override.stat().st_mode), 0o640)
+
+    def test_jwm_session_skip_other_desktop_and_missing_installation(self):
+        for desktop in ("GNOME", "GNOME:JWM", ""):
+            env = {**self.env, "XDG_CURRENT_DESKTOP": desktop}
+            result = self.control("enable-jwm-session", env)
+            self.assertIn("Skipped", json.loads(result.stdout)["message"])
+            self.assertFalse(self.override.exists())
+        self.assertFalse((self.state / "jwm-files").exists())
+        self.stub.unlink()
+        self.control("enable-jwm-session")
+        self.assertFalse(self.override.exists())
+
+    def test_jwm_session_accepts_first_mixed_desktop_and_skips_missing_launcher(self):
+        (self.apps / JWM).unlink()
+        self.control("enable-jwm-session")
+        self.assertFalse(self.override.exists())
+        shutil.copyfile(DESKTOP, self.apps / JWM)
+        self.command(["update-desktop-database", str(self.apps)])
+        self.control("enable-jwm-session", {**self.env, "XDG_CURRENT_DESKTOP": ":JWM:GNOME"})
+        self.assert_default(JWM)
+        self.assertFalse((self.config / "gnome-mimeapps.list").exists())
+        self.assert_default(PREVIOUS, env={**self.env, "XDG_CURRENT_DESKTOP": "GNOME"})
+
+    def test_jwm_session_repeated_start_preserves_original_backup_and_later_fallback(self):
+        self.override.write_text(f"[Default Applications]\n{MIME}={PREVIOUS};\n")
+        original = self.override.read_bytes()
+        self.control("enable-jwm-session")
+        journal = self.state / "jwm-files/jwm-session-default-v1/state.json"
+        saved = journal.read_bytes()
+        self.control("enable-jwm-session")
+        self.assertEqual(journal.read_bytes(), saved)
+        put_value(self.override, "Default Applications", LATER + ";" + PREVIOUS + ";")
+        later = self.override.read_bytes()
+        self.control("enable-jwm-session")
+        self.assertEqual(values(self.override, "Default Applications"), [JWM, LATER, PREVIOUS])
+        self.control("disable")
+        self.assertEqual(self.override.read_bytes(), later)
+        self.assertNotEqual(self.override.read_bytes(), original)
+
+    def test_jwm_session_respects_same_scope_manual_transaction(self):
+        self.control("enable")
+        put_value(self.override, "Default Applications", LATER + ";")
+        journal = self.state / "jwm-files/default-handler-v1/state.json"
+        before = self.override.read_bytes(), journal.read_bytes()
+        result = self.control("enable-jwm-session")
+        self.assertIn("explicit", json.loads(result.stdout)["message"])
+        self.assertEqual((self.override.read_bytes(), journal.read_bytes()), before)
+        self.assertFalse((self.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+
+    def test_jwm_session_defers_interrupted_manual_and_stale_review_changes_nothing(self):
+        self.interrupted_control("enable", "journal:enable")
+        journal = self.state / "jwm-files/default-handler-v1/state.json"
+        before = journal.read_bytes(), self.generic.read_bytes()
+        result = self.control("enable-jwm-session")
+        self.assertIn("explicit", json.loads(result.stdout)["message"])
+        self.assertEqual((journal.read_bytes(), self.generic.read_bytes()), before)
+        self.assertFalse(self.override.exists())
+        self.control("recover")
+        self.control("enable-jwm-session")
+        session = self.state / "jwm-files/jwm-session-default-v1/state.json"
+        before = session.read_bytes(), self.override.read_bytes()
+        result = self.control("disable", expected_transaction="stale", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((session.read_bytes(), self.override.read_bytes()), before)
+
+    def test_jwm_session_coexists_with_other_desktop_manual_transaction(self):
+        gnome = {**self.env, "XDG_CURRENT_DESKTOP": "GNOME"}
+        self.control("enable", gnome)
+        journal = self.state / "jwm-files/default-handler-v1/state.json"
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        before = journal.read_bytes(), service.read_bytes(), self.generic.read_bytes()
+        self.control("enable-jwm-session")
+        self.assertEqual((journal.read_bytes(), service.read_bytes(), self.generic.read_bytes()), before)
+        self.assert_default(JWM)
+        self.control("uninstall")
+        self.assertFalse(self.override.exists())
+        self.assertFalse(service.exists())
+
+    def test_reviewed_manual_release_keeps_the_independent_jwm_session_default(self):
+        self.control("enable-jwm-session")
+        result = self.control("enable")
+        transaction = json.loads(result.stdout)["transaction"]
+        service = self.data / "dbus-1/services/org.freedesktop.FileManager1.service"
+        self.assertTrue(service.exists())
+        result = self.control("disable", expected_transaction=transaction)
+        self.assertFalse(service.exists())
+        self.assertTrue(json.loads(result.stdout)["session_default"])
+        self.assert_default(JWM)
+
+    def test_jwm_session_failed_gio_rolls_back_exact_bytes(self):
+        self.override.write_bytes(b"# original\n[Default Applications]\ninode/directory=old.desktop;\n")
+        before = self.override.read_bytes()
+        gio = self.bin / "gio"
+        gio.write_text("#!/bin/sh\nprintf '%s\\n' 'Default application for inode/directory: old.desktop'\n")
+        gio.chmod(0o755)
+        result = self.control("enable-jwm-session", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.override.read_bytes(), before)
+        self.assertFalse((self.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+
+    def test_jwm_session_recovers_interrupted_scope_write(self):
+        before = self.generic.read_bytes()
+        self.interrupted_control("enable-jwm-session", "file:enable:0")
+        self.assertTrue(self.override.exists())
+        self.control("recover")
+        self.assertFalse(self.override.exists())
+        self.assertEqual(self.generic.read_bytes(), before)
+        self.interrupted_control("enable-jwm-session", "journal:enable")
+        self.control("enable-jwm-session")
+        self.assert_default(JWM)
+        self.control("uninstall")
+        self.assertFalse(self.override.exists())
 
     def test_files_absent_before_enable_are_absent_after_disable(self):
         self.generic.unlink()

@@ -933,6 +933,9 @@ pub fn run_with_context(
         pending_transient_child_handoff.take();
         pending_workspace_handoff.take();
         configure_benchmark(&mut *backend, options.benchmark);
+        if options.benchmark.is_none() {
+            jwm.start_files_session_defaults(&*backend);
+        }
 
         // Exit preparation is fail-closed. Keep this JWM and its ClientKeys
         // alive when either restart identity encoding or the bounded

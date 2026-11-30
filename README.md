@@ -166,6 +166,11 @@ a changed JWM-specific file is backed up as `jwm-mimeapps.list.bak`. Both X11
 and Wayland session entries set `XDG_CURRENT_DESKTOP=jwm`; log out and select
 the updated JWM session after installing if your current session lacks it.
 
+JWM also selects **JWM Files** for local folders when a JWM session starts
+and Files is installed. The folder preference lives in `jwm-mimeapps.list`.
+See [JWM Files defaults](docs/file-workspace.md#automatic-default-in-a-jwm-session)
+for the session scope and recovery commands.
+
 ```bash
 scripts/install-jwm.sh --help
 ```

@@ -25,6 +25,7 @@ mod row_model;
 mod saved_session;
 mod selection;
 mod session_ui;
+mod system_transfer;
 mod tab_strip;
 mod tabs;
 mod trash_move_ui;
@@ -42,6 +43,7 @@ use jwm_file_core::{
     FileEntry, FileKind, ListOptions, LocalProvider, Location, ScanId, ScanWorker,
 };
 use navigation::Destination;
+use selection::PrimarySelectionExt;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -238,7 +240,7 @@ enum MutationOutcome {
     NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
-    MoveUnverified,
+    MoveUnverified(String),
     TrashMove(Option<OsString>),
     TreeCopy(jwm_file_core::TreeCopyReceipt),
     FolderDrop {
@@ -246,6 +248,7 @@ enum MutationOutcome {
         tree: Option<jwm_file_core::TreeCopyReceipt>,
     },
     BatchCopy(Vec<(OsString, jwm_file_core::CopyBatchItem)>),
+    BatchOperation(batch_copy_result::BatchCopyReport),
     Rename(Option<RenameReceipt>),
     RenameUndone,
 }
@@ -711,9 +714,7 @@ fn open_window_with_tabs(
     drop_strip.set_margin_end(10);
     let drag_selected = gtk::Label::new(Some(drop_copy_ui::SOURCE));
     let drop_here = gtk::Label::new(Some(drop_copy_ui::TARGET));
-    drag_selected.set_tooltip_text(Some(
-        "先选择一个普通文件或文件夹，再从这里拖到另一个 Files 窗口",
-    ));
+    drag_selected.set_tooltip_text(Some("选择一个普通文件或文件夹，拖到其他窗口复制"));
     drop_here.set_tooltip_text(Some("只复制到当前目录，不移动或覆盖原文件"));
     for label in [&drag_selected, &drop_here] {
         label.add_css_class("frame");
@@ -737,9 +738,7 @@ fn open_window_with_tabs(
         places.append(&label);
     }
     let model = row_model::FileRowModel::new();
-    let selection = gtk::SingleSelection::new(Some(model.clone()));
-    selection.set_autoselect(false);
-    selection.set_can_unselect(true);
+    let selection = gtk::MultiSelection::new(Some(model.clone()));
     // A reveal can outlive the first map tick. Track only its target's
     // realized list item so an action submission is never mistaken for visibility.
     let reveal_widget = Rc::new(RevealWidget::default());
@@ -1025,6 +1024,7 @@ fn open_window_with_tabs(
     trash_move_ui::install(&window, &state, &selection, &copy_status);
     if drop_copy_ui::available() {
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
+        system_transfer::install_drop(&views, &state, &copy_status);
         drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
         if let Some(targets) = folder_drop_tiles {
             drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, targets);
@@ -1427,6 +1427,7 @@ fn open_window_with_tabs(
         let mut browser = state.borrow_mut();
         let mut replaced = false;
         let mut restore_row = None;
+        let mut restore_selection = None;
         let mut scroll_revealed_row = false;
         let mut reveal_reply = None;
         if let Some(reply) = browser.worker.take_reply()
@@ -1447,11 +1448,17 @@ fn open_window_with_tabs(
                             .zip(snapshot.local_parent.as_ref())
                             .is_some_and(|(old, new)| old.identity() == new.identity())
                     {
-                        restore_row = browser
-                            .entries
-                            .get(selection.selected() as usize)
-                            .and_then(|old| selection::find_restorable_row(old, &snapshot.entries))
-                            .map(|row| (row, id));
+                        let rows = gtk::Bitset::new_empty();
+                        for position in selection::positions(&selection.selection()) {
+                            if let Some(row) =
+                                browser.entries.get(position as usize).and_then(|old| {
+                                    selection::find_restorable_row(old, &snapshot.entries)
+                                })
+                            {
+                                rows.add(row as u32);
+                            }
+                        }
+                        restore_selection = Some((rows, id));
                     }
                     if let Some((_, request)) = requested_item.as_ref() {
                         restore_row =
@@ -1546,13 +1553,23 @@ fn open_window_with_tabs(
             {
                 focus_current_view(&weak_primary);
             }
+            if let Some((rows, id)) = restore_selection
+                && !rows.is_empty()
+                && selection.selection().is_empty()
+                && {
+                    let state = state.borrow();
+                    state.active_scan == Some(id) && state.pending.is_none()
+                }
+            {
+                selection.set_selection(&rows, &rows);
+            }
             if let Some((row, id)) = restore_row
                 && let Ok(row) = u32::try_from(row)
                 && {
                     let state = state.borrow();
                     state.active_scan == Some(id) && state.pending.is_none()
                 }
-                && selection.selected() == gtk::INVALID_LIST_POSITION
+                && selection.selection().is_empty()
             {
                 selection.set_selected(row);
                 if let Some(request) = reveal_reply
@@ -1654,7 +1671,7 @@ fn open_window_with_tabs(
             let mut tree = None;
             let mut actual_target = work.parent.identity();
             let mut managed_copy = None;
-            let mut move_unverified = false;
+            let mut move_unverified = None;
             let mut trash_unverified = None;
             let result = result.map(|outcome| match outcome {
                 MutationOutcome::Rename(receipt) => {
@@ -1685,8 +1702,8 @@ fn open_window_with_tabs(
                     managed_copy = Some(receipt);
                     None
                 }
-                MutationOutcome::MoveUnverified => {
-                    move_unverified = true;
+                MutationOutcome::MoveUnverified(detail) => {
+                    move_unverified = Some(detail);
                     None
                 }
                 MutationOutcome::TrashMove(unverified) => {
@@ -1709,6 +1726,10 @@ fn open_window_with_tabs(
                     batch = Some(batch_copy_result::BatchCopyReport::from_items(
                         &work.path, items,
                     ));
+                    None
+                }
+                MutationOutcome::BatchOperation(report) => {
+                    batch = Some(report);
                     None
                 }
             });
@@ -1754,10 +1775,10 @@ fn open_window_with_tabs(
                 && let Some((_, detail)) = &work.copy
             {
                 let text = match &result {
-                    Ok(_) if move_unverified => {
-                        format!("移动已执行，但无法确认目标文件。请检查两处，不要重试：{detail}")
-                    }
-                    Ok(_) => format!("已移动：{detail}"),
+                    Ok(_) => move_unverified.map_or_else(
+                        || format!("已移动：{detail}"),
+                        |outcome| format!("{outcome} 操作路径：{detail}"),
+                    ),
                     Err(error) => format!("{error} 操作路径：{detail}"),
                 };
                 copy_ui::notice(&copy_status, &text);
@@ -1878,6 +1899,17 @@ fn main() -> glib::ExitCode {
     if export_file_manager {
         arguments.next();
     }
+    let activated = export_file_manager
+        && arguments
+            .peek()
+            .is_some_and(|arg| arg == "--dbus-activated");
+    if activated {
+        arguments.next();
+        if arguments.peek().is_some() {
+            eprintln!("D-Bus activation does not accept an initial directory");
+            return glib::ExitCode::FAILURE;
+        }
+    }
     let initial = match launch_directory(&cwd, arguments) {
         Ok(initial) => initial,
         Err(error) => {
@@ -1900,10 +1932,19 @@ fn main() -> glib::ExitCode {
     if export_file_manager {
         let (copy_buffer, home, special) = (copy_buffer.clone(), home.clone(), special.clone());
         app.connect_startup(move |app| {
-            file_manager_bus::install(app, copy_buffer.clone(), home.clone(), special.clone())
+            file_manager_bus::install(
+                app,
+                copy_buffer.clone(),
+                home.clone(),
+                special.clone(),
+                activated,
+            )
         });
     }
     app.connect_activate(move |app| {
+        if activated {
+            return;
+        }
         if let Some(window) = app.active_window() {
             window.present();
         } else {
@@ -2220,7 +2261,7 @@ mod wayland_acceptance {
                 .into_iter()
                 .find_map(|widget| {
                     let list = widget.downcast::<gtk::ListView>().ok()?;
-                    let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
+                    let selection = list.model()?.downcast::<gtk::MultiSelection>().ok()?;
                     let model = selection
                         .model()?
                         .downcast::<row_model::FileRowModel>()
@@ -2236,7 +2277,7 @@ mod wayland_acceptance {
             .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
             .find(|list| {
                 list.model()
-                    .and_downcast::<gtk::SingleSelection>()
+                    .and_downcast::<gtk::MultiSelection>()
                     .and_then(|selection| selection.model())
                     .as_ref()
                     == Some(to_model.upcast_ref::<gio::ListModel>())
@@ -3271,12 +3312,8 @@ mod wayland_acceptance {
         cut();
         act(&cross, "win.paste-file");
         until(
-            || {
-                cross_status(&|message| {
-                    message.contains("跨挂载点移动") && message.contains("未移动")
-                })
-            },
-            "ordinary paste refused cross-device movement with no automatic copy",
+            || cross_status(&|message| message.contains("已有同名") && message.contains("未移动")),
+            "ordinary cross-mount paste refused to replace an existing item",
         );
         assert!(!copied.exists());
         assert_eq!(source_id(&moving), moving_id);
@@ -3308,7 +3345,20 @@ mod wayland_acceptance {
         );
         assert!(!target.join(cross_name).exists());
         assert_eq!(source_id(&moving), moving_id);
-        assert_eq!(text_clipboard(&display), "unchanged independent clipboard");
+        assert!(!system_transfer::has_files(&display.clipboard()));
+        fs::remove_file(&blocked).unwrap();
+        cut();
+        act(&cross, "win.paste-file");
+        until(
+            || cross_status(&|message| message.starts_with("已移动：")),
+            "ordinary paste published the exact file on the other volume before retiring the source",
+        );
+        assert_eq!(fs::read(&blocked).unwrap(), b"preserve original bytes");
+        assert!(!moving.exists());
+        assert_eq!(source_id(&blocked).0, source_id(&mount).0);
+        println!(
+            "GTK4 {backend_label} cross-mount move: copied exact bytes and retired the source"
+        );
         cross.close();
         fs::remove_file(&copied).unwrap();
         fs::remove_file(&blocked).unwrap();
@@ -3588,7 +3638,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let list = widget.downcast::<gtk::ListView>().ok()?;
-                let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
+                let selection = list.model()?.downcast::<gtk::MultiSelection>().ok()?;
                 selection
                     .model()?
                     .downcast::<row_model::FileRowModel>()
@@ -3892,7 +3942,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let list = widget.downcast::<gtk::ListView>().ok()?;
-                let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
+                let selection = list.model()?.downcast::<gtk::MultiSelection>().ok()?;
                 let model = selection
                     .model()?
                     .downcast::<row_model::FileRowModel>()
@@ -4212,7 +4262,7 @@ mod wayland_acceptance {
                     .downcast::<gtk::ListView>()
                     .ok()?
                     .model()?
-                    .downcast::<gtk::SingleSelection>()
+                    .downcast::<gtk::MultiSelection>()
                     .ok()?
                     .model()?
                     .downcast::<row_model::FileRowModel>()
@@ -4222,7 +4272,7 @@ mod wayland_acceptance {
         assert_ne!(main_model, sibling_model);
         source_selection.set_selected(0);
         gtk::prelude::WidgetExt::activate_action(&window, "win.copy-file", None).unwrap();
-        assert_eq!(text_clipboard(&display), original_path.to_str().unwrap());
+        assert!(system_transfer::has_files(&display.clipboard()));
         let label_text = |root: &gtk::Window| {
             descendants(root.upcast_ref())
                 .into_iter()
@@ -4315,7 +4365,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| widget.downcast::<gtk::GridView>().ok())
             .unwrap();
-        let grid_selection = grid.model().and_downcast::<gtk::SingleSelection>().unwrap();
+        let grid_selection = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
         grid_selection.set_selected(0);
         gtk::prelude::WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
         until(|| grid.is_mapped(), "icon view mapping");
@@ -5676,11 +5726,17 @@ mod wayland_acceptance {
                     (dialog.title().as_deref() == Some(trash_move_ui::TITLE)).then_some(dialog)
                 })
                 .unwrap();
-            assert!(descendants(confirm.upcast_ref()).iter().any(|widget| {
-                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
-                    label.text().contains(r"z-trash%\x80") && label.text().contains("不会永久删除")
-                })
-            }));
+            let labels = descendants(confirm.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .map(|label| label.text())
+                .collect::<Vec<_>>();
+            assert!(labels.iter().any(|label| label.contains(r"z-trash%\x80")));
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains("同一挂载点的主目录回收站"))
+            );
             until(|| confirm.is_mapped(), "native move to Trash confirmation");
             confirm
         };
@@ -6109,7 +6165,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let list = widget.downcast::<gtk::ListView>().ok()?;
-                let selection = list.model().and_downcast::<gtk::SingleSelection>()?;
+                let selection = list.model().and_downcast::<gtk::MultiSelection>()?;
                 selection
                     .model()
                     .and_downcast::<row_model::FileRowModel>()?;
@@ -6506,7 +6562,7 @@ mod wayland_acceptance {
                 .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
                 .any(|list| {
                     list.model()
-                        .and_downcast::<gtk::SingleSelection>()
+                        .and_downcast::<gtk::MultiSelection>()
                         .and_then(|selection| selection.selected_item())
                         .and_downcast::<glib::BoxedAnyObject>()
                         .is_some_and(|item| {
@@ -6587,7 +6643,7 @@ mod wayland_acceptance {
         assert!(confirm.is_sensitive());
         confirm.emit_clicked();
         until(|| !picker.is_mapped(), "multi-file selection accepted");
-        assert_eq!(text_clipboard(&display), "batch-clipboard-guard");
+        assert!(system_transfer::has_files(&display.clipboard()));
         navigate(&batch_target);
         at(&batch_target, "b-clash.txt");
         action("win.paste-file");
@@ -6756,7 +6812,7 @@ mod wayland_acceptance {
         );
         assert_eq!(fs::read(copied.join(raw_leaf)).unwrap(), b"keep my target");
         assert_eq!(fs::read(nested.join(raw_leaf)).unwrap(), b"tree file");
-        assert_eq!(text_clipboard(&display), "folder-copy-clipboard-guard");
+        assert!(system_transfer::has_files(&display.clipboard()));
         assert_eq!(fs::read_dir(&tree_target).unwrap().count(), 2);
         println!(
             "GTK4 Wayland folder copy: raw leaf and empty directory, descendant and conflict refused"
@@ -6884,7 +6940,7 @@ mod wayland_acceptance {
         action("win.paste-file");
         assert!(copy_noticed("请先复制或剪切"));
         assert!(!move_other.join(raw_move).exists());
-        assert_eq!(text_clipboard(&display), "cut-clipboard-guard");
+        assert!(!system_transfer::has_files(&display.clipboard()));
         println!(
             "GTK4 Wayland cut and paste: native identity retained, no overwrite, cancel, no replay"
         );
@@ -6967,10 +7023,138 @@ mod wayland_acceptance {
         assert!(!away_folder.join("目录移动").exists());
         action("win.paste-file");
         assert!(copy_noticed("请先复制或剪切"));
-        assert_eq!(text_clipboard(&display), "folder-move-text-clipboard-guard");
+        assert!(!system_transfer::has_files(&display.clipboard()));
         println!(
             "GTK4 Wayland folder cut: descendant and conflict refused, held destination got the exact folder once"
         );
+
+        let mixed_source = root.join("mixed-source");
+        let mixed_copy = root.join("mixed-copy");
+        let mixed_move = root.join("mixed-move");
+        for directory in [&mixed_source, &mixed_copy, &mixed_move] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::create_dir(mixed_source.join("folder")).unwrap();
+        fs::write(mixed_source.join("folder/payload"), b"nested").unwrap();
+        fs::write(mixed_source.join("file.txt"), b"file").unwrap();
+        std::os::unix::fs::symlink("folder/payload", mixed_source.join("link")).unwrap();
+        fs::write(mixed_copy.join("guard"), b"keep").unwrap();
+        fs::write(mixed_move.join("file.txt"), b"keep conflict").unwrap();
+        navigate(&mixed_source);
+        at(&mixed_source, "▸ folder");
+        assert!(source_list.grab_focus());
+        assert!(source_selection.select_item(0, true));
+        assert!(source_selection.select_range(1, 2, false));
+        assert_eq!(source_selection.selection().size(), 3);
+        assert!(file_key(gtk::gdk::Key::c));
+        assert!(system_transfer::owns(&display.clipboard()));
+        navigate(&mixed_copy);
+        at(&mixed_copy, "guard");
+        assert!(source_list.grab_focus());
+        assert!(file_key(gtk::gdk::Key::v));
+        until(
+            || copy_noticed("批量复制：已复制 3"),
+            "main selection copied three different kinds",
+        );
+        assert_eq!(fs::read(mixed_copy.join("file.txt")).unwrap(), b"file");
+        assert_eq!(
+            fs::read(mixed_copy.join("folder/payload")).unwrap(),
+            b"nested"
+        );
+        assert_eq!(
+            fs::read_link(mixed_copy.join("link")).unwrap(),
+            Path::new("folder/payload")
+        );
+
+        navigate(&mixed_source);
+        at(&mixed_source, "▸ folder");
+        assert!(source_list.grab_focus());
+        assert!(source_selection.select_all());
+        assert!(file_key(gtk::gdk::Key::x));
+        navigate(&mixed_move);
+        at(&mixed_move, "file.txt");
+        assert!(source_list.grab_focus());
+        assert!(file_key(gtk::gdk::Key::v));
+        until(
+            || copy_noticed("批量移动：已移动 2，同名跳过 1"),
+            "mixed cut consumed once",
+        );
+        assert!(!mixed_source.join("folder").exists());
+        assert!(fs::symlink_metadata(mixed_source.join("link")).is_err());
+        assert_eq!(fs::read(mixed_source.join("file.txt")).unwrap(), b"file");
+        assert_eq!(
+            fs::read(mixed_move.join("file.txt")).unwrap(),
+            b"keep conflict"
+        );
+
+        at(&mixed_move, "▸ folder");
+        assert!(source_list.grab_focus());
+        assert!(source_selection.select_all());
+        {
+            use glib::translate::IntoGlib;
+            assert!(file_keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[
+                    &gtk::gdk::Key::Delete.into_glib(),
+                    &0u32,
+                    &gtk::gdk::ModifierType::empty()
+                ],
+            ));
+        }
+        let trash_dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| dialog.title().as_deref() == Some(trash_move_ui::TITLE))
+            .unwrap();
+        trash_dialog.response(gtk::ResponseType::Accept);
+        until(
+            || copy_noticed("批量移到主目录回收站：已移到主目录回收站 3"),
+            "Delete moved exact selected items to Trash",
+        );
+        assert_eq!(fs::read_dir(&mixed_move).unwrap().count(), 0);
+        let trash =
+            jwm_file_core::list_home_trash(&glib::user_data_dir(), &Default::default()).unwrap();
+        for name in ["folder", "file.txt", "link"] {
+            assert!(trash.entries.iter().any(|entry| {
+                entry
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.original == mixed_move.join(name))
+            }));
+        }
+        println!("GTK4 Wayland multi-selection: copied, cut and trashed the exact mixed selection");
+
+        let external_source = root.join("external-clipboard");
+        fs::create_dir(&external_source).unwrap();
+        let external_file = external_source.join(std::ffi::OsStr::from_bytes(b"external raw%\x80"));
+        fs::write(&external_file, b"external contents").unwrap();
+        let uri = gio::File::for_path(&external_file).uri();
+        display
+            .clipboard()
+            .set_content(Some(&gtk::gdk::ContentProvider::new_union(&[
+                gtk::gdk::ContentProvider::for_bytes(
+                    "text/uri-list",
+                    &glib::Bytes::from_owned(format!("{uri}\r\n").into_bytes()),
+                ),
+                gtk::gdk::ContentProvider::for_bytes(
+                    "application/x-kde-cutselection",
+                    &glib::Bytes::from_static(b"1"),
+                ),
+            ])))
+            .unwrap();
+        assert!(!system_transfer::owns(&display.clipboard()));
+        navigate(&mixed_copy);
+        at(&mixed_copy, "▸ folder");
+        assert!(source_list.grab_focus());
+        assert!(file_key(gtk::gdk::Key::v));
+        let transfer_target = mixed_copy.join(external_file.file_name().unwrap());
+        until(
+            || copy_noticed("批量移动：已移动 1"),
+            "external KDE cut arrived via clipboard MIME",
+        );
+        assert_eq!(fs::read(transfer_target).unwrap(), b"external contents");
+        assert!(!external_file.exists());
+        println!("GTK4 Wayland clipboard: external KDE cut moved the exact raw filename");
 
         let find_path = root.join("finder-native");
         let other_path = root.join("finder-unrelated");
@@ -7084,7 +7268,7 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let list = widget.downcast::<gtk::ListView>().ok()?;
-                let selection = list.model()?.downcast::<gtk::SingleSelection>().ok()?;
+                let selection = list.model()?.downcast::<gtk::MultiSelection>().ok()?;
                 selection
                     .model()?
                     .downcast::<row_model::FileRowModel>()

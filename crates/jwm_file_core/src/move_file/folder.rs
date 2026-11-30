@@ -110,8 +110,8 @@ fn observed_folder(
 
 /// Move one observed ordinary directory to the same leaf name under a
 /// different observed private parent. Call off the UI thread. Only complete,
-/// bounded ordinary trees are accepted: no links, special entries, or mounted
-/// descendants. This checks metadata, not bytes, and never opens file payloads.
+/// bounded trees are accepted, with links retained without following. Special
+/// entries and mounted descendants are refused. This checks metadata, not bytes, and never opens file payloads.
 /// A checked tree is not a snapshot or a barrier against other writers.
 /// There is one atomic no-replace rename and no crash durability promise.
 pub fn move_folder_no_replace(
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_move_refuses_cancellation_and_nested_symlink_without_writes() {
+    fn folder_move_refuses_cancellation_and_retains_nested_symlink() {
         let case = MoveCase::new();
         let cancel = Cancellation::default();
         cancel.cancel();
@@ -335,10 +335,13 @@ mod tests {
         symlink(&case.to_path, case.from_path.join(case.name).join("link")).unwrap();
         assert!(matches!(
             case.run(&Cancellation::default()),
-            Err(FolderMoveError::Plan(TreeCopyPlanError::Unsupported(_)))
+            Ok(FolderMoveOutcome::Moved)
         ));
-        assert!(!case.to_path.join(case.name).exists());
-        case.fixture_intact();
+        assert_eq!(
+            local::read_link(case.to_path.join(case.name).join("link")).unwrap(),
+            case.to_path
+        );
+        assert!(!case.from_path.join(case.name).exists());
     }
 
     #[test]

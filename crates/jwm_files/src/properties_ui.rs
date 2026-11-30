@@ -1,4 +1,5 @@
 //! Read-only metadata for one native item. Never follows the last symlink.
+use crate::selection::PrimarySelectionExt;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -163,7 +164,7 @@ pub(super) fn show(
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &crate::Shared,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("item-properties", None);

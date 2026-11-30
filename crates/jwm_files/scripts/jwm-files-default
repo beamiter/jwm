@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in directory defaults, with a durable, user-preserving inverse.
+"""Directory defaults, with a durable, user-preserving inverse.
 
 No third-party Python dependencies. GIO is queried in a fresh process, never
 used to reset a MIME type wholesale. Installation of this command does nothing.
@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -31,9 +32,15 @@ REMOVED = "Removed Associations"
 GROUPS = (DEFAULT, ADDED, REMOVED)
 LIMIT = 4 * 1024 * 1024
 VERSION = 1
+SERVICE_NAME = "org.freedesktop.FileManager1.service"
+SERVICE_MARKER = "# Managed by jwm-files-default; restore with disable or uninstall.\n"
 
 
 class SettingsError(Exception):
+    pass
+
+
+class LauncherUnavailable(SettingsError):
     pass
 
 
@@ -303,7 +310,7 @@ def query_default():
 
 def ensure_launcher(settings):
     if not shutil.which("gio") or not shutil.which("jwm-files"):
-        raise SettingsError("Enabling requires gio and an installed jwm-files on PATH")
+        raise LauncherUnavailable("Enabling requires gio and an installed jwm-files on PATH")
     paths = [Path(settings["data_home"])]
     for directory in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
         if not directory:
@@ -322,13 +329,19 @@ def ensure_launcher(settings):
         section = config["Desktop Entry"] if config.has_section("Desktop Entry") else {}
         if (section.get("Type") != "Application" or section.get("Hidden") == "true"
                 or not section.get("Exec")):
-            raise SettingsError(f"The highest-priority JWM Files launcher is invalid: {desktop}")
+            raise LauncherUnavailable(f"The highest-priority JWM Files launcher is invalid: {desktop}")
         return
-    raise SettingsError(f"Install the neutral {APP_ID} launcher before enabling")
+    raise LauncherUnavailable(f"Install the {APP_ID} launcher before enabling")
 
 
 def journal_path(settings):
-    return Path(settings["state_home"]) / "jwm-files/default-handler-v1/state.json"
+    directory = "jwm-session-default-v1" if settings.get("session_only") else "default-handler-v1"
+    return Path(settings["state_home"]) / "jwm-files" / directory / "state.json"
+
+
+def session_settings(settings):
+    return {**settings, "session_only": True,
+            "scope_file": str(Path(settings["config_home"]) / "jwm-mimeapps.list")}
 
 
 def transaction_token(state):
@@ -359,6 +372,14 @@ def mutation_lock(settings):
 
 def validate_record(record, settings):
     path = Path(record["path"])
+    if is_service_record(record):
+        if path != service_path(settings) or record["keys"]:
+            raise SettingsError("Journal contains an invalid FileManager1 service path")
+        unpacked(record["before"])
+        unpacked(record["after"])
+        if "service_executable" in record:
+            service_snapshot(record["service_executable"])
+        return
     allowed = (Path(settings["config_home"]), Path(settings["data_home"]) / "applications")
     if (path.parent not in allowed
             or not re.fullmatch(r"(?:[A-Za-z0-9_-]+-)?mimeapps\.list", path.name)):
@@ -386,13 +407,24 @@ def validate_transaction(state, settings):
     if not baseline and phase != "uninstall":
         raise ValueError("missing original preference backup")
     if baseline:
-        paths = [generic] if generic == scope else [generic, scope]
-        if [record["path"] for record in baseline] != [str(path) for path in paths]:
+        paths = ([scope] if settings.get("session_only")
+                 else [generic] if generic == scope else [generic, scope])
+        mime_records = [record for record in baseline if not is_service_record(record)]
+        services = [record for record in baseline if is_service_record(record)]
+        if settings.get("session_only") and (scope.name != "jwm-mimeapps.list" or services):
+            raise ValueError("invalid JWM session scope")
+        if len(services) > 1:
+            raise ValueError("duplicate FileManager1 service backup")
+        if [record["path"] for record in mime_records] != [str(path) for path in paths]:
             raise ValueError("incomplete original preference backup")
-        for record, path in zip(baseline, paths):
+        for record, path in zip(mime_records, paths):
             planned = enable_record(path, record["before"], scope)
             if record != planned:
                 raise ValueError("original backup does not match the activation plan")
+        for record in services:
+            if (record.get("service_executable") is None
+                    or record["after"] != service_snapshot(record["service_executable"])):
+                raise ValueError("invalid FileManager1 activation plan")
     if phase == "enabled" and pending:
         raise ValueError("committed activation has pending writes")
     if phase == "enable" and pending != baseline:
@@ -405,6 +437,8 @@ def validate_transaction(state, settings):
         if phase == "disable" and original.keys() != planned.keys():
             raise ValueError("unexpected files in pending release")
         for path, record in planned.items():
+            if is_service_record(record):
+                continue
             keys = list(GROUPS) if phase == "uninstall" else original[path]["keys"]
             if record["keys"] != keys:
                 raise ValueError("incomplete MIME keys in pending release")
@@ -464,6 +498,74 @@ def new_record(path, before, after, keys):
     return {"path": str(path), "before": before, "after": after, "keys": list(keys)}
 
 
+def service_path(settings):
+    return Path(settings["data_home"]) / "dbus-1/services" / SERVICE_NAME
+
+
+def is_service_record(record):
+    return record.get("kind") == "file-manager-service"
+
+
+def service_snapshot(executable):
+    if (not isinstance(executable, str) or not os.path.isabs(executable)
+            or any(char in executable for char in "\x00\r\n")):
+        raise SettingsError("FileManager1 requires an absolute executable path")
+    text = (SERVICE_MARKER + "[D-BUS Service]\nName=org.freedesktop.FileManager1\n"
+            + "Exec=" + shlex.quote(executable) + " --file-manager-service --dbus-activated\n")
+    return packed(text.encode("utf-8"))
+
+
+def service_record(path, before, after, executable=None):
+    record = {**new_record(path, before, after, []), "kind": "file-manager-service"}
+    if executable is not None:
+        record["service_executable"] = executable
+    return record
+
+
+def managed_service(snapshot):
+    data = unpacked(snapshot)
+    if data is None:
+        return False
+    try:
+        text = data.decode("utf-8")
+        prefix = SERVICE_MARKER + "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec="
+        if not text.startswith(prefix):
+            return False
+        args = shlex.split(text[len(prefix):])
+        return (len(args) == 3 and args[1:] == ["--file-manager-service", "--dbus-activated"]
+                and snapshot == service_snapshot(args[0]))
+    except (ValueError, UnicodeError, SettingsError):
+        return False
+
+
+def release_service():
+    """Release only our live bus owner; this private name has no activation file."""
+    command = shutil.which("gdbus")
+    if command and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        try:
+            subprocess.run([command, "call", "--session", "--dest", "org.jwm.Files.DefaultService",
+                            "--object-path", "/org/freedesktop/FileManager1",
+                            "--method", "org.jwm.Files.Service.Release", "--timeout", "2"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                           check=False)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def reload_bus_services():
+    """A service directory first created after login may not have a bus watch."""
+    command = shutil.which("gdbus")
+    if command and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        try:
+            subprocess.run([command, "call", "--session", "--dest", "org.freedesktop.DBus",
+                            "--object-path", "/org/freedesktop/DBus",
+                            "--method", "org.freedesktop.DBus.ReloadConfig", "--timeout", "2"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                           check=False)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def enable_record(path, before, scope):
     document = MimeFile(unpacked(before))
     keys = []
@@ -487,7 +589,16 @@ def make_enable_plan(settings):
     generic = Path(settings["config_home"]) / "mimeapps.list"
     scope = Path(settings["scope_file"])
     paths = [generic] if generic == scope else [generic, scope]
-    return [enable_record(path, read_snapshot(path), scope) for path in paths]
+    if settings.get("session_only"):
+        return [enable_record(scope, read_snapshot(scope), scope)]
+    records = [enable_record(path, read_snapshot(path), scope) for path in paths]
+    executable = shutil.which("jwm-files")
+    if executable is None:
+        raise SettingsError("The jwm-files executable disappeared; enable was not started")
+    executable = os.path.abspath(executable)
+    path = service_path(settings)
+    records.append(service_record(path, read_snapshot(path), service_snapshot(executable), executable))
+    return records
 
 
 def user_mime_paths(settings):
@@ -524,6 +635,10 @@ def refresh_uninstall(settings, state):
         desired = remove_own_references(current)
         if not same(current, desired):
             additional.append(new_record(path, current, desired, GROUPS))
+    service = service_path(settings)
+    current = read_snapshot(service)
+    if str(service) not in known and managed_service(current):
+        additional.append(service_record(service, current, packed(None)))
     if additional:
         state["pending"].extend(additional)
         save_state(settings, state)
@@ -534,10 +649,20 @@ def begin_release(settings, state, action):
     paths = {Path(path) for path in baseline}
     if action == "uninstall":
         paths.update(user_mime_paths(settings))
+        service = service_path(settings)
+        if managed_service(read_snapshot(service)):
+            paths.add(service)
     pending = []
     for path in sorted(paths):
         current = read_snapshot(path)
         record = baseline.get(str(path))
+        if (record and is_service_record(record)) or path == service_path(settings):
+            desired = (record["before"] if record and same(current, record["after"])
+                       else packed(None) if not record and managed_service(current) else current)
+            if action == "uninstall" and managed_service(desired):
+                desired = packed(None)
+            pending.append(service_record(path, current, desired))
+            continue
         desired = (merged(record["after"], record["before"], current, record["keys"])
                    if record else current)
         keys = record["keys"] if record else list(GROUPS)
@@ -561,6 +686,17 @@ def finish_release(settings, state):
     for index, record in enumerate(state["pending"]):
         path = Path(record["path"])
         current = read_snapshot(path)
+        if is_service_record(record):
+            desired = record["after"] if same(current, record["before"]) else current
+            if action == "uninstall" and managed_service(current):
+                desired = packed(None)
+            if not same(current, record["before"]) or not same(desired, record["after"]):
+                record = service_record(path, current, desired)
+                state["pending"][index] = record
+                save_state(settings, state)
+            replace_snapshot(path, current, desired)
+            checkpoint(f"file:{action}:{index}")
+            continue
         desired = merged(record["before"], record["after"], current, record["keys"])
         # A file still absent before the original transition may need creation.
         if same(current, record["before"]):
@@ -581,7 +717,12 @@ def finish_release(settings, state):
             if not same(current, remove_own_references(current)):
                 raise SettingsError("JWM directory references appeared during uninstall; "
                                     "close other settings editors and run recover")
+        if managed_service(read_snapshot(service_path(settings))):
+            raise SettingsError("JWM activation service reappeared during uninstall; run recover")
     delete_state(settings)
+    if not settings.get("session_only"):
+        reload_bus_services()
+        release_service()
     checkpoint("commit:" + action)
 
 
@@ -607,6 +748,8 @@ def enable(settings, state, expected_default=None):
     for index, record in enumerate(records):
         replace_snapshot(Path(record["path"]), record["before"], record["after"])
         checkpoint(f"file:enable:{index}")
+    if not settings.get("session_only"):
+        reload_bus_services()
     effective, error = query_default()
     if effective != APP_ID or error:
         begin_release(settings, state, "disable")
@@ -619,6 +762,44 @@ def enable(settings, state, expected_default=None):
     return "JWM Files enabled for the current desktop; original preferences recorded"
 
 
+
+def recover_session(settings, release=False):
+    settings = session_settings(settings)
+    state = load_state(settings)
+    if not state:
+        return
+    if state["phase"] == "enable" or (release and state["phase"] == "enabled"):
+        begin_release(settings, state, "disable")
+    elif state["phase"] in ("disable", "uninstall"):
+        finish_release(settings, state)
+
+
+def enable_jwm_session(settings):
+    scope = session_settings(settings)
+    try:
+        ensure_launcher(settings)
+    except LauncherUnavailable as error:
+        return f"Skipped: {error}"
+    manual = load_state(settings)
+    settings = scope
+    if manual and manual["scope_file"] == settings["scope_file"]:
+        return "Skipped: an explicit JWM default-handler transaction is managed"
+    state = load_state(settings)
+    if state and state["phase"] != "enabled":
+        recover_session(settings)
+        state = load_state(settings)
+    if state:
+        current = read_snapshot(Path(settings["scope_file"]))
+        installed = state["baseline"][0]["after"]
+        if MimeFile(unpacked(current)).tokens(DEFAULT) == MimeFile(unpacked(installed)).tokens(DEFAULT):
+            effective, error = query_default()
+            if effective == APP_ID and error is None:
+                return "JWM Files is already the JWM session default"
+        # Keep a later user's choice as the next cycle's restoration baseline.
+        begin_release(settings, state, "disable")
+    return enable(settings, None)
+
+
 def status(settings, state, message=None):
     effective, error = query_default()
     phase = "disabled"
@@ -627,6 +808,9 @@ def status(settings, state, message=None):
         if phase == "enabled":
             intact = True
             for record in state["baseline"]:
+                if is_service_record(record):
+                    intact &= same(read_snapshot(Path(record["path"])), record["after"])
+                    continue
                 current = MimeFile(unpacked(read_snapshot(Path(record["path"]))))
                 installed = MimeFile(unpacked(record["after"]))
                 intact &= all(current.tokens(key) == installed.tokens(key) for key in record["keys"])
@@ -643,14 +827,43 @@ def status(settings, state, message=None):
         result["pending_action"] = state["phase"]
     if error:
         result["query_error"] = error
+    if state is None and effective == APP_ID:
+        automatic = session_settings(settings)
+        if settings["scope_file"] == automatic["scope_file"]:
+            session = load_state(automatic)
+            if session and session["phase"] == "enabled":
+                result["session_default"] = True
     if message:
         result["message"] = message
     return result
 
 
+def run_manual(args, settings, state):
+    message = None
+    if args.action == "recover":
+        if state and state["phase"] == "enable":
+            begin_release(settings, state, "disable")
+            message = "Interrupted activation rolled back"
+        elif state and state["phase"] in ("disable", "uninstall"):
+            finish_release(settings, state)
+            message = "Interrupted release completed"
+        else:
+            message = "No interrupted transaction; preferences left unchanged"
+    elif state and state["phase"] != "enabled":
+        raise SettingsError("An interrupted transaction is pending; run recover first")
+    elif args.action == "enable":
+        message = enable(settings, state, args.expect_default)
+    elif args.action == "uninstall" or state:
+        begin_release(settings, state, args.action)
+        message = "Directory defaults released; later user choices preserved"
+    else:
+        message = "No managed defaults; preferences left unchanged"
+    return status(settings, load_state(settings), message)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "enable", "disable", "recover", "uninstall"))
+    parser.add_argument("action", choices=("status", "enable", "enable-jwm-session", "disable", "recover", "uninstall"))
     parser.add_argument("--json", action="store_true", help="emit machine-readable status")
     parser.add_argument("--expect-default", metavar="DESKTOP_ID",
                         help="enable only if the effective default still matches (empty means none)")
@@ -663,34 +876,28 @@ def main(argv=None):
         if args.expect_transaction is not None and args.action not in ("disable", "recover"):
             raise SettingsError("--expect-transaction applies only to disable and recover")
         settings = profile()
-        message = None
         if args.action == "status":
             result = status(settings, load_state(settings))
+        elif (args.action == "enable-jwm-session"
+              and settings["scope_file"] != session_settings(settings)["scope_file"]):
+            result = status(settings, load_state(settings), "Skipped: the active desktop is not JWM")
         else:
             with mutation_lock(settings):
-                state = load_state(settings)
-                if args.expect_transaction is not None and (
-                        not state or transaction_token(state) != args.expect_transaction):
-                    raise SettingsError("The saved transaction changed; refresh status and confirm again")
-                if args.action == "recover":
-                    if state and state["phase"] == "enable":
-                        begin_release(settings, state, "disable")
-                        message = "Interrupted activation rolled back"
-                    elif state and state["phase"] in ("disable", "uninstall"):
-                        finish_release(settings, state)
-                        message = "Interrupted release completed"
-                    else:
-                        message = "No interrupted transaction; preferences left unchanged"
-                elif state and state["phase"] != "enabled":
-                    raise SettingsError("An interrupted transaction is pending; run recover first")
-                elif args.action == "enable":
-                    message = enable(settings, state, args.expect_default)
-                elif args.action == "uninstall" or state:
-                    begin_release(settings, state, args.action)
-                    message = "Directory defaults released; later user choices preserved"
+                if args.action == "enable-jwm-session":
+                    message = enable_jwm_session(settings)
+                    result = status(settings, load_state(settings), message)
                 else:
-                    message = "No managed defaults; preferences left unchanged"
-                result = status(settings, load_state(settings), message)
+                    state = load_state(settings)
+                    if args.expect_transaction is not None and (
+                            not state or transaction_token(state) != args.expect_transaction):
+                        raise SettingsError("The saved transaction changed; refresh status and confirm again")
+                    if args.expect_transaction is None:
+                        if args.action in ("disable", "uninstall"):
+                            recover_session(settings, release=True)
+                        elif args.action == "recover":
+                            recover_session(settings)
+                    result = run_manual(args, settings, state)
+
         if args.json:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         else:

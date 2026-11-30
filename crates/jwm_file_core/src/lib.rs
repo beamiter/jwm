@@ -86,8 +86,10 @@ pub use local::LocalProvider;
 pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome};
 #[cfg(target_os = "linux")]
 pub use move_file::{
-    FolderMoveError, FolderMoveOutcome, FolderMoveSource, RegularMoveError, RegularMoveOutcome,
-    RegularMoveSource, move_folder_no_replace, move_regular_no_replace,
+    FolderMoveError, FolderMoveOutcome, FolderMoveSource, MoveAcrossError, MoveAcrossOutcome,
+    RegularMoveError, RegularMoveOutcome, RegularMoveSource, move_folder_across_mounts_no_replace,
+    move_folder_no_replace, move_regular_across_mounts_no_replace, move_regular_no_replace,
+    move_symlink_across_mounts_no_replace, move_symlink_no_replace,
 };
 #[cfg(target_os = "linux")]
 pub use move_intent::{
@@ -122,7 +124,7 @@ pub use trash_snapshot::{
 #[cfg(target_os = "linux")]
 pub use trash_write::{
     HomeTrashRestoreOutcome, HomeTrashRestorePlan, HomeTrashWriteError, HomeTrashWriteOutcome,
-    trash_regular_at_home,
+    trash_item_at_home, trash_regular_at_home,
 };
 #[cfg(target_os = "linux")]
 pub use tree_copy::{TreeCopyError, TreeCopyReceipt, copy_tree_no_replace};

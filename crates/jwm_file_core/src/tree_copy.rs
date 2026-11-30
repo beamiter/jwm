@@ -6,7 +6,7 @@ use crate::{
     tree_copy_stage::{STAGED_ROOT, Stage},
 };
 use rustix::{
-    fs::{self, AtFlags, FileType, Mode},
+    fs::{self, AtFlags, FileType, Mode, OFlags},
     io::Errno,
 };
 use std::{
@@ -182,6 +182,25 @@ fn fill_tree(
                 bytes += result.bytes;
                 FileType::RegularFile
             }
+            (FileKind::Symlink, Some(_)) => {
+                target
+                    .copy_symlink_no_replace(
+                        CopySource {
+                            parent: &origin,
+                            displayed_parent: &plan.root.join(relative_parent),
+                            name,
+                            expected_file: entry.identity,
+                        },
+                        CopyDestination {
+                            displayed_parent: &staging_path.join(relative_parent),
+                            name,
+                        },
+                        cancel,
+                    )
+                    .map_err(TreeCopyError::File)?;
+                files += 1;
+                FileType::Symlink
+            }
             _ => return Err(TreeCopyError::SourceChanged),
         };
         let (id, actual) = child(&target, name).map_err(|e| TreeCopyError::Io(e.into()))?;
@@ -238,6 +257,7 @@ fn validate_staging(
                     (now.kind, saved.kind),
                     (FileKind::Regular, FileType::RegularFile)
                         | (FileKind::Directory, FileType::Directory)
+                        | (FileKind::Symlink, FileType::Symlink)
                 )
         })
     {
@@ -246,9 +266,43 @@ fn validate_staging(
     Ok(())
 }
 
+fn preserve_directory_metadata(
+    plan: &TreeCopyPlan,
+    tree: &DirectoryHandle,
+) -> Result<(), TreeCopyError> {
+    let origin = DirectoryHandle::open_without_symlinks(&plan.root).map_err(TreeCopyError::Io)?;
+    if origin.identity() != plan.identity {
+        return Err(TreeCopyError::SourceChanged);
+    }
+    let directories = plan
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.kind == FileKind::Directory)
+        .map(|entry| entry.relative.as_path())
+        .chain(std::iter::once(Path::new("")));
+    for relative in directories {
+        let source = pinned_child_dir(&origin, relative).map_err(from_payload)?;
+        let target = pinned_child_dir(tree, relative).map_err(from_payload)?;
+        let meta = fs::fstat(&source.fd).map_err(|error| TreeCopyError::Io(error.into()))?;
+        let output = std::fs::File::from(
+            fs::openat(
+                &target.fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| TreeCopyError::Io(error.into()))?,
+        );
+        crate::copy::preserve_metadata(&output, &meta).map_err(TreeCopyError::Io)?;
+        output.sync_all().map_err(TreeCopyError::Io)?;
+    }
+    Ok(())
+}
+
 /// Copy to the observed destination's one explicitly chosen child name.
 /// Successful publication is one Linux rename without replacement. No
-/// source is removed, attributes are not preserved, and interruption or
+/// source is removed. Ordinary modes and timestamps are preserved, and interruption or
 /// power loss may leave private staging. Call off the UI thread.
 pub fn copy_tree_no_replace(
     plan: &TreeCopyPlan,
@@ -315,6 +369,7 @@ pub fn copy_tree_no_replace(
         measurement
             .validate_current(plan, cancel)
             .map_err(from_payload)?;
+        preserve_directory_metadata(plan, &tree)?;
         same_destination(target, displayed_target)?;
         check(cancel)?;
         stage.publish(&tree, name).map_err(|error| {
@@ -591,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_copy_rejects_oversized_sparse_payload_without_creating_staging() {
+    fn tree_copy_accepts_sparse_payload_larger_than_one_gibibyte() {
         let f = Fixture::new();
         let target = f.target();
         files::File::create(f.source().join("large"))
@@ -606,7 +661,13 @@ mod tests {
             OsStr::new("published"),
             &Cancellation::default(),
         );
-        assert!(matches!(result, Err(TreeCopyError::ByteBudget)));
-        assert_eq!(files::read_dir(target).unwrap().count(), 0);
+        let receipt = result.unwrap();
+        assert_eq!(receipt.bytes, (1u64 << 30) + 1);
+        assert_eq!(
+            files::metadata(target.join("published/large"))
+                .unwrap()
+                .len(),
+            receipt.bytes
+        );
     }
 }

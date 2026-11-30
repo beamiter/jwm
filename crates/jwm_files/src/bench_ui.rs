@@ -245,7 +245,7 @@ fn primary_list(window: &gtk::Window) -> gtk::ListView {
 
 fn committed_rows(list: &gtk::ListView) -> Option<row_model::FileRowModel> {
     list.model()
-        .and_downcast::<gtk::SingleSelection>()
+        .and_downcast::<gtk::MultiSelection>()
         .and_then(|selection| selection.model())
         .and_downcast::<row_model::FileRowModel>()
 }

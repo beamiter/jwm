@@ -3,7 +3,6 @@ use crate::{Cancellation, DirectoryHandle, FileKind, TreeCopyPlan};
 use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
 use std::{io, path::Path};
 
-const BYTE_LIMIT: u64 = 1 << 30;
 const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
@@ -29,7 +28,7 @@ fn observe(
     let fd = fs::openat2(
         &root.fd,
         entry.relative.as_path(),
-        OFlags::PATH | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         WITHIN_ROOT,
     )
@@ -40,7 +39,7 @@ fn observe(
     }
     match (entry.kind, FileType::from_raw_mode(meta.st_mode)) {
         (FileKind::Directory, FileType::Directory) => Ok(None),
-        (FileKind::Regular, FileType::RegularFile) => {
+        (FileKind::Regular, FileType::RegularFile) | (FileKind::Symlink, FileType::Symlink) => {
             Ok(Some(crate::copy::content_observation(&meta)))
         }
         _ => Err(PayloadError::Changed),
@@ -67,10 +66,11 @@ pub(super) fn measure(plan: &TreeCopyPlan, cancel: &Cancellation) -> Result<Payl
     for entry in &plan.entries {
         check(cancel)?;
         let current = observe(&root, entry)?;
-        if let Some(data) = current {
+        if let Some(data) = current
+            && entry.kind == FileKind::Regular
+        {
             bytes = bytes
                 .checked_add(u64::try_from(data[0]).map_err(|_| PayloadError::ByteBudget)?)
-                .filter(|bytes| *bytes <= BYTE_LIMIT)
                 .ok_or(PayloadError::ByteBudget)?;
         }
         observed.push(current);

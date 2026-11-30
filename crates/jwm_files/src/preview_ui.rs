@@ -1,3 +1,4 @@
+use crate::selection::PrimarySelectionExt;
 mod images;
 
 use super::{Browser, Shared, row_model::FileRowModel, tabs::TabId};
@@ -78,7 +79,7 @@ impl PreviewCursor {
     }
 }
 
-fn committed(selection: &gtk::SingleSelection, browser: &Browser) -> bool {
+fn committed(selection: &gtk::MultiSelection, browser: &Browser) -> bool {
     browser.pending.is_none()
         && selection
             .model()
@@ -373,7 +374,7 @@ struct PreviewState {
     generation: Generation,
     browser: Weak<RefCell<Browser>>,
     owner: glib::WeakRef<gtk::ApplicationWindow>,
-    selection: glib::WeakRef<gtk::SingleSelection>,
+    selection: glib::WeakRef<gtk::MultiSelection>,
     primary_views: glib::WeakRef<gtk::Stack>,
     cursor: RefCell<Option<PreviewCursor>>,
     current: RefCell<Option<View>>,
@@ -444,7 +445,7 @@ impl PreviewState {
         Some(())
     }
 
-    fn scroll_primary_to(&self, selection: &gtk::SingleSelection, row: u32) {
+    fn scroll_primary_to(&self, selection: &gtk::MultiSelection, row: u32) {
         let Some(view) = self
             .primary_views
             .upgrade()
@@ -1119,7 +1120,7 @@ impl PreviewState {
 pub(super) fn install(
     parent: &gtk::ApplicationWindow,
     state: &Shared,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     primary_views: &gtk::Stack,
     status: &gtk::Label,
 ) {

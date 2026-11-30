@@ -1,16 +1,19 @@
 //! Deliberate move to Home Trash from the primary file pane.
-use crate::{MutationOutcome, MutationWork, Shared, SignalOnDrop, copy_ui, trash_ui};
+use crate::{
+    MutationOutcome, MutationWork, Shared, SignalOnDrop,
+    batch_copy_result::{BatchCopyReport, BatchStatus},
+    copy_ui,
+    selection::{self, ObservedSelection},
+    trash_ui,
+};
 use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{
-    Cancellation, DirectoryHandle, FileIdentity, FileKind, HomeTrashWriteError,
-    HomeTrashWriteOutcome, RegularMoveSource, trash_regular_at_home,
+    Cancellation, HomeTrashWriteError, HomeTrashWriteOutcome, RegularMoveSource, trash_item_at_home,
 };
 use std::{
     cell::Cell,
-    ffi::OsString,
     io::ErrorKind,
-    path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
     thread,
@@ -19,18 +22,10 @@ use std::{
 pub(super) const OPERATION: &str = "移到主目录回收站";
 pub(super) const TITLE: &str = "JWM Files · Move to Home Trash";
 
-#[derive(Clone)]
-struct Picked {
-    parent: Arc<DirectoryHandle>,
-    path: PathBuf,
-    name: OsString,
-    identity: FileIdentity,
-}
-
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &Shared,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     status: &gtk::Label,
 ) {
     let action = gio::SimpleAction::new("move-to-home-trash", None);
@@ -45,7 +40,7 @@ pub(super) fn install(
             return;
         };
         if crate::comparison::has_focus(&window) {
-            copy_ui::notice(&status, "请从主文件列表选择一个普通文件。");
+            copy_ui::notice(&status, "请从主文件列表选择项目。");
             return;
         }
         let picked = {
@@ -54,22 +49,12 @@ pub(super) fn install(
                 copy_ui::notice(&status, "请等当前文件操作或目录加载完成。");
                 return;
             }
-            let Some(picked) = browser
-                .parent
-                .as_ref()
-                .zip(browser.entries.get(selection.selected() as usize))
-                .filter(|(_, row)| row.kind == FileKind::Regular)
-                .and_then(|(parent, row)| {
-                    Some(Picked {
-                        parent: parent.clone(),
-                        path: browser.path().clone(),
-                        name: row.name.clone(),
-                        identity: row.identity?,
-                    })
-                })
-            else {
-                copy_ui::notice(&status, "请选择一个普通文件，文件夹和链接暂不支持。");
-                return;
+            let picked = match selection::observe(&browser, &selection) {
+                Ok(picked) => picked,
+                Err(error) => {
+                    copy_ui::notice(&status, &error);
+                    return;
+                }
             };
             if let Some(activation) = browser.activation.take() {
                 activation.cancel.cancel();
@@ -86,17 +71,35 @@ pub(super) fn install(
         let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
         dialog.add_button(OPERATION, gtk::ResponseType::Accept);
         dialog.set_default_response(gtk::ResponseType::Cancel);
-        let displayed = trash_ui::display_path(picked.path.join(&picked.name).as_os_str());
-        let text = gtk::Label::new(Some(&format!(
-            "项目：{displayed}\n仅移入同一挂载点的主目录回收站，不会永久删除。"
+        let title = gtk::Label::new(Some(&format!(
+            "将 {} 个项目移入同一挂载点的主目录回收站。",
+            picked.rows.len()
         )));
+        title.set_wrap(true);
+        title.set_margin_top(12);
+        dialog.content_area().append(&title);
+        let paths = picked
+            .rows
+            .iter()
+            .map(|row| trash_ui::display_path(picked.path.join(&row.name).as_os_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = gtk::Label::new(Some(&paths));
         text.set_selectable(true);
         text.set_wrap(true);
+        text.set_xalign(0.0);
         text.set_margin_start(16);
         text.set_margin_end(16);
         text.set_margin_top(12);
         text.set_margin_bottom(12);
-        dialog.content_area().append(&text);
+        dialog.content_area().append(
+            &gtk::ScrolledWindow::builder()
+                .min_content_width(400)
+                .max_content_height(250)
+                .propagate_natural_height(true)
+                .child(&text)
+                .build(),
+        );
         // A response ends the operation even when a caller still holds a
         // widget reference. A later destroy signal must not clear a newer dialog.
         let released = Rc::new(Cell::new(false));
@@ -136,7 +139,7 @@ pub(super) fn install(
     window.add_action(&action);
 }
 
-fn dispatch(state: &Shared, status: &gtk::Label, picked: &Picked) {
+fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
     let mut browser = state.borrow_mut();
     if browser.mutation.is_some()
         || browser.pending.is_some()
@@ -151,7 +154,11 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &Picked) {
     }
     let data_home = glib::user_data_dir();
     let current = picked.clone();
-    let display = trash_ui::display_path(picked.path.join(&picked.name).as_os_str());
+    let display = if let [row] = picked.rows.as_slice() {
+        trash_ui::display_path(picked.path.join(&row.name).as_os_str())
+    } else {
+        format!("{} 个项目", picked.rows.len())
+    };
     let cancellation = Cancellation::default();
     let on_worker = cancellation.clone();
     let wake = browser.wake.clone();
@@ -164,24 +171,67 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &Picked) {
                 .and_then(|date| date.format("%Y-%m-%dT%H:%M:%S"))
                 .map_err(|_| "无法取得本地时间，未移动文件。".to_owned())
                 .and_then(|date| {
-                    trash_regular_at_home(
-                        RegularMoveSource {
-                            parent: &current.parent,
-                            displayed_parent: &current.path,
-                            name: &current.name,
-                            identity: current.identity,
-                        },
-                        &data_home,
-                        date.as_str(),
-                        &on_worker,
-                    )
-                    .map_err(error_message)
-                })
-                .map(|outcome| match outcome {
-                    HomeTrashWriteOutcome::Moved { .. } => MutationOutcome::TrashMove(None),
-                    HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
-                        MutationOutcome::TrashMove(Some(storage_key))
+                    let move_row = |row: &selection::ObservedRow| {
+                        trash_item_at_home(
+                            RegularMoveSource {
+                                parent: &current.parent,
+                                displayed_parent: &current.path,
+                                name: &row.name,
+                                identity: row.identity,
+                            },
+                            row.kind,
+                            &data_home,
+                            date.as_str(),
+                            &on_worker,
+                        )
+                    };
+                    if let [row] = current.rows.as_slice() {
+                        return move_row(row)
+                            .map(|outcome| match outcome {
+                                HomeTrashWriteOutcome::Moved { .. } => {
+                                    MutationOutcome::TrashMove(None)
+                                }
+                                HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
+                                    MutationOutcome::TrashMove(Some(storage_key))
+                                }
+                            })
+                            .map_err(error_message);
                     }
+                    let mut stop = false;
+                    let items = current.rows.iter().map(|row| {
+                        let result = if stop || on_worker.check().is_err() {
+                            BatchStatus::NotStarted
+                        } else {
+                            match move_row(row) {
+                                Ok(HomeTrashWriteOutcome::Moved { .. }) => BatchStatus::Published,
+                                Ok(HomeTrashWriteOutcome::MovedUnverified { storage_key }) => {
+                                    BatchStatus::Uncertain(format!(
+                                        "已执行移动，但无法核实回收站项目 {}。请检查两处。",
+                                        trash_ui::display_path(&storage_key)
+                                    ))
+                                }
+                                Err(HomeTrashWriteError::Refused(error))
+                                    if error.kind() == ErrorKind::Interrupted =>
+                                {
+                                    BatchStatus::Cancelled
+                                }
+                                Err(error @ HomeTrashWriteError::SidecarMayRemain { .. }) => {
+                                    BatchStatus::Uncertain(error_message(error))
+                                }
+                                Err(error) => BatchStatus::Failed(error_message(error)),
+                            }
+                        };
+                        stop = stop
+                            || matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
+                        (row.name.clone(), result)
+                    });
+                    Ok(MutationOutcome::BatchOperation(
+                        BatchCopyReport::from_operations(
+                            &data_home.join("Trash"),
+                            OPERATION,
+                            items,
+                        ),
+                    ))
                 });
             let _ = send.send(result);
         }) {

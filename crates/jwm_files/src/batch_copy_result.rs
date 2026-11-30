@@ -14,31 +14,73 @@ pub(super) struct BatchCopyReport {
     pub(super) has_publication: bool,
 }
 
+pub(super) enum BatchStatus {
+    Published,
+    ExistingTarget,
+    Cancelled,
+    Failed(String),
+    Uncertain(String),
+    NotStarted,
+}
+
 impl BatchCopyReport {
     pub(super) fn from_items(target: &Path, items: Vec<(OsString, CopyBatchItem)>) -> Self {
-        let (mut published, mut existing, mut cancelled, mut failed, mut not_started) =
-            (0, 0, 0, 0, 0);
+        Self::from_operations(
+            target,
+            "复制",
+            items.into_iter().map(|(name, item)| {
+                let result = match item {
+                    CopyBatchItem::Published(_) => BatchStatus::Published,
+                    CopyBatchItem::ExistingTarget => BatchStatus::ExistingTarget,
+                    CopyBatchItem::CancelledBeforePublication => BatchStatus::Cancelled,
+                    CopyBatchItem::Failed(error) => {
+                        BatchStatus::Failed(crate::copy_ui::copy_error_message(error))
+                    }
+                    CopyBatchItem::NotStarted => BatchStatus::NotStarted,
+                };
+                (name, result)
+            }),
+        )
+    }
+
+    pub(super) fn from_operations(
+        target: &Path,
+        operation: &str,
+        items: impl IntoIterator<Item = (OsString, BatchStatus)>,
+    ) -> Self {
+        let (
+            mut published,
+            mut existing,
+            mut cancelled,
+            mut failed,
+            mut not_started,
+            mut uncertain,
+        ) = (0, 0, 0, 0, 0, 0);
         let details = items
             .into_iter()
             .map(|(name, status)| {
                 let result = match status {
-                    CopyBatchItem::Published(_) => {
+                    BatchStatus::Published => {
                         published += 1;
-                        "已复制".into()
+                        format!("已{operation}")
                     }
-                    CopyBatchItem::ExistingTarget => {
+                    BatchStatus::ExistingTarget => {
                         existing += 1;
                         "目标同名，未覆盖".into()
                     }
-                    CopyBatchItem::CancelledBeforePublication => {
+                    BatchStatus::Cancelled => {
                         cancelled += 1;
                         "已取消，此项未写入".into()
                     }
-                    CopyBatchItem::Failed(error) => {
+                    BatchStatus::Failed(error) => {
                         failed += 1;
-                        crate::copy_ui::copy_error_message(error)
+                        error
                     }
-                    CopyBatchItem::NotStarted => {
+                    BatchStatus::Uncertain(detail) => {
+                        uncertain += 1;
+                        detail
+                    }
+                    BatchStatus::NotStarted => {
                         not_started += 1;
                         "未开始".into()
                     }
@@ -50,19 +92,23 @@ impl BatchCopyReport {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let summary = format!(
-            "批量复制：已复制 {published}，同名跳过 {existing}，已取消 {cancelled}，失败 {failed}，未开始 {not_started}。"
+        let mut summary = format!(
+            "批量{operation}：已{operation} {published}，同名跳过 {existing}，已取消 {cancelled}，失败 {failed}，未开始 {not_started}"
         );
+        if uncertain != 0 {
+            summary.push_str(&format!("，需核对 {uncertain}"));
+        }
+        summary.push('。');
         Self {
             destination: crate::trash_ui::display_path(target.as_os_str()),
             summary,
             details,
-            has_publication: published != 0,
+            has_publication: published != 0 || uncertain != 0,
         }
     }
 }
 
-pub(super) const TITLE: &str = "JWM Files · 批量复制结果";
+pub(super) const TITLE: &str = "JWM Files · 批量操作结果";
 
 pub(super) fn install(window: &gtk::ApplicationWindow, state: &Shared, status: &gtk::Label) {
     let action = gio::SimpleAction::new("batch-copy-result", None);
@@ -88,7 +134,7 @@ pub(super) fn install(window: &gtk::ApplicationWindow, state: &Shared, status: &
             dialog.close();
         }
         let Some(report) = report else {
-            notice(&status, "当前窗口没有可查看的批量复制结果。");
+            notice(&status, "当前窗口没有可查看的批量操作结果。");
             return;
         };
         let Some(application) = window.application() else {

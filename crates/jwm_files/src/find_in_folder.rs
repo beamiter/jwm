@@ -1,4 +1,5 @@
 //! Search the current directory snapshot without reordering its rows.
+use crate::selection::PrimarySelectionExt;
 use crate::{Browser, Shared};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -79,7 +80,7 @@ pub(super) struct Finder {
     info: gtk::Label,
     next: gtk::Button,
     prev: gtk::Button,
-    selection: gtk::SingleSelection,
+    selection: gtk::MultiSelection,
     list: glib::WeakRef<gtk::Widget>,
     grid: glib::WeakRef<gtk::Widget>,
 }
@@ -293,7 +294,7 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     layout: &gtk::Box,
     state: &Shared,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     list: &gtk::Widget,
     grid: &gtk::Widget,
 ) -> Rc<Finder> {

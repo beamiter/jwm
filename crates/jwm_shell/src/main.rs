@@ -13,7 +13,10 @@ use std::{
     fs::{File, OpenOptions},
     os::{
         fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, process::CommandExt},
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     process::{Command, Stdio},
     sync::{
@@ -643,7 +646,25 @@ fn dispatch(
         }
         Action::Files => {
             if let Some(home) = std::env::var_os("HOME") {
-                launch_or_picker("xdg-open", &[home])?;
+                let files = std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|directory| directory.join("jwm-files"))
+                        .find(|path| {
+                            path.metadata().is_ok_and(|metadata| {
+                                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                            })
+                        })
+                });
+                if let Some(files) = files {
+                    launch_or_picker(
+                        files
+                            .to_str()
+                            .context("file manager executable is not UTF-8")?,
+                        &["--".into(), home],
+                    )?;
+                } else {
+                    launch_or_picker("xdg-open", &[home])?;
+                }
             }
             return Ok(());
         }

@@ -96,7 +96,7 @@ impl<'a> Stage<'a> {
             let current = fs::fstat(&wrapper.fd)
                 .map_err(io::Error::from)
                 .map_err(&after_mkdir)?;
-            if current.st_uid != geteuid().as_raw() || current.st_mode & 0o777 != 0o700 {
+            if current.st_uid != geteuid().as_raw() || current.st_mode & 0o022 != 0 {
                 return Err(after_mkdir(private_error()));
             }
             return Ok(Self {
@@ -130,7 +130,7 @@ impl<'a> Stage<'a> {
         if FileType::from_raw_mode(current.st_mode) != FileType::Directory
             || stat_identity(&current) != self.wrapper.identity()
             || current.st_uid != geteuid().as_raw()
-            || current.st_mode & 0o777 != 0o700
+            || current.st_mode & 0o022 != 0
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

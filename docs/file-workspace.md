@@ -1,8 +1,9 @@
 # JWM File Workspace
 
-The goal is a native daily file manager for JWM, with a standalone Rust
-provider and operation layer and a GTK4 desktop client. Replace neither
-the current directory handler nor the system file chooser by default.
+JWM Files is the local file manager for JWM. It uses a standalone Rust
+provider and operation layer with a GTK4 desktop client. JWM sessions select
+Files for local folders at startup. Applications continue to use the system
+file chooser.
 
 ## Milestones and ship gates
 
@@ -102,8 +103,8 @@ cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml
 
 The GTK4 shell keeps the selected path as bytes, separates display labels
 from path identity, keys results by request generation, and reports partial
-snapshots. Default-handler changes require the explicit opt-in command below;
-installing or launching JWM Files does not enable them.
+snapshots. The JWM session configures its own folder default at startup. Files
+also offers a separate user setting for explicit activation.
 
 ## GTK4 browser
 
@@ -120,40 +121,74 @@ worker cancels and replaces obsolete requests, and does not publish stale
 results even if the old provider call ignores cancellation. See the document activation section below.
 
 
-### Optional application menu launcher
+### Installation and application menu launcher
 
-The repository ships `crates/jwm_files/data/org.jwm.Files.desktop`. If
-`jwm-files` is already installed on the desktop session's PATH, you can
-add the launcher for your account explicitly:
+The full source installer `bash scripts/install-jwm.sh` builds the independent
+Files crate and installs `jwm-files`, `jwm-files-default`, and
+`org.jwm.Files.desktop`. The release bundle also includes all three files and
+manages their upgrade, rollback and removal with its other payloads. Building
+Files needs GTK4 and libjpeg development libraries. The default-handler helper
+uses Python 3 and GIO's `gio` command. See [packaging](../packaging/README.md)
+for the supported installation entry points and release lifecycle.
+
+The shared Shell's Files button opens the installed JWM Files with the user's
+home directory. A legacy installation without an executable `jwm-files` on
+PATH uses its existing system directory handler. The application menu launcher
+uses `jwm-files -- %f` for one local directory.
+
+For an independent per-user installation from this checkout, build and install
+all three components. The following assumes `$HOME/.local/bin` is on the
+desktop session's PATH:
 
 ```sh
+cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml \
+  --target-dir crates/jwm_files/target
+install -Dm755 crates/jwm_files/target/release/jwm-files "$HOME/.local/bin/jwm-files"
+install -Dm755 crates/jwm_files/scripts/jwm-files-default "$HOME/.local/bin/jwm-files-default"
 install -Dm644 crates/jwm_files/data/org.jwm.Files.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop"
 ```
 
-This adds a menu launcher only. It does not advertise a folder MIME
-association or change an existing or inferred default handler.
-If you have never enabled the folder default, removing that desktop entry
-removes the launcher. After opting in, follow the uninstall procedure below
-before removing the launcher. The launcher does not start the optional
-FileManager1 D-Bus service.
+The desktop entry declares `inode/directory` support. Use the uninstall
+procedure below before removing a per-user launcher, executable or helper.
+
+### Automatic default in a JWM session
+
+After the X11 or Wayland JWM backend starts, the WM runs
+`jwm-files-default enable-jwm-session` with the session's environment.
+The action checks that JWM is the first entry in `XDG_CURRENT_DESKTOP`
+and that the Files launcher, executable and GIO are available. It puts
+Files first for `inode/directory` in `$XDG_CONFIG_HOME/jwm-mimeapps.list`
+and keeps the existing candidates as fallbacks. It verifies the effective
+handler with GIO. Shared MIME preferences and the account's D-Bus activation
+settings are outside this startup action.
+
+The helper records the change separately from the explicit setting below.
+`jwm-files-default disable` releases the managed setting until a later JWM
+startup runs the policy again. `jwm-files-default recover` handles interrupted
+changes. A manual transaction for the same JWM scope takes precedence.
+The GUI's explicit FileManager1 option manages its own transaction.
+
+Private sessions using the XCB, X11RB and nested Wayland backends verified
+that startup redirected `gio open` to the exact Files window. The same
+profiles kept their GNOME handler and restored the previous JWM preferences
+byte for byte after release.
 
 ### Opt-in default file manager
 
 `crates/jwm_files/scripts/jwm-files-default` provides a separate user command
-for inspecting, enabling and undoing the `inode/directory` association.
-It requires Python 3; enabling and querying the effective handler also
-require GIO's `gio` command. To enable it, `jwm-files` must already be
-executable on the session's PATH and the normal desktop entry above must
-be installed. Neither installation nor ordinary application startup
-changes the current default.
+for inspecting, enabling and undoing the `inode/directory` association and
+user FileManager1 activation. It requires Python 3; enabling and querying the
+effective handler also require GIO's `gio` command. The installed `jwm-files`
+executable must be available on the session's PATH, together with the normal
+desktop entry above. The explicit enable action records the managed changes.
 
 In the GTK browser, choose **操作 → 默认文件管理器…**. Opening the dialog
 queries the current GIO handler and shows the scoped preference file.
 Select **设为默认文件管理器** to opt in, **撤销本次设置** to release the
 managed change, or the displayed recovery action after an interruption.
 The dialog uses the matching `jwm-files-default` executable installed on
-the desktop session's PATH (installation below). A JWM default previously
+the desktop session's PATH (installed with Files). A JWM default previously
 selected in another application is shown as externally managed.
 
 The dialog binds enable to the handler shown at review time. If it changes
@@ -170,18 +205,19 @@ python3 crates/jwm_files/scripts/jwm-files-default enable
 python3 crates/jwm_files/scripts/jwm-files-default disable
 ```
 
-These are separate actions: use `enable` when you want to switch to JWM
-Files and `disable` when you want to undo that choice. `status` is read-only.
-Add `--json` to any action for a structured result. To make the command
-available independently of this checkout, install the script explicitly:
+Use `enable` to switch to JWM Files and `disable` to release that change.
+`status` is read-only. Add `--json` to any action for a structured result.
+The installed `jwm-files-default` command accepts the same actions.
 
-```sh
-install -Dm755 crates/jwm_files/scripts/jwm-files-default \
-  "$HOME/.local/bin/jwm-files-default"
-```
-
-Ensure `$HOME/.local/bin` is on PATH, or use the full installed path in
-the commands below.
+Enabling also records and writes
+`$XDG_DATA_HOME/dbus-1/services/org.freedesktop.FileManager1.service`.
+It names the selected absolute `jwm-files` executable and starts it with
+`--file-manager-service --dbus-activated` when the session bus needs a new
+FileManager1 owner. The helper asks the current bus to reload its service
+configuration after writing or releasing the file. This activation file applies to the account's sessions,
+while the explicit MIME default has the desktop scope described below.
+An already-running file manager keeps its bus name. Observe its owner
+separately when checking browser reveal or portal behavior.
 
 The operation affects the current account. When `XDG_CURRENT_DESKTOP` is
 set, the default is written to the user configuration file for its first
@@ -197,8 +233,8 @@ and the observed GIO default; these are separate facts:
 
 | State | Meaning |
 | --- | --- |
-| `enabled` | The recorded MIME entries still match and GIO currently selects JWM Files. |
-| `user-modified` | A recorded entry changed, or GIO no longer selects JWM Files. This can also mean the launcher/executable became unavailable. |
+| `enabled` | The managed MIME entries and activation file still match, and GIO currently selects JWM Files. |
+| `user-modified` | A managed MIME entry or activation file changed, or GIO no longer selects JWM Files. This can also mean the launcher/executable became unavailable. |
 | `unverified` | The recorded entries match, but the GIO query failed. The handler is unknown and the managed change can still be released. |
 | `interrupted` | A transaction is pending; run `recover` before another change. |
 | `disabled` | There is no managed transaction. An independently configured JWM default can still exist. |
@@ -220,8 +256,8 @@ The helper establishes the folder association in the generic user
 `mimeapps.list`, using `[Added Associations]` and, if necessary, removing
 the conflicting JWM entry from `[Removed Associations]`. Desktop-specific
 files only receive `[Default Applications]`. Existing default candidates
-remain after JWM Files as fallbacks. The packaged desktop entry stays
-MIME-neutral; the helper does not change its `MimeType` field. This follows
+remain after JWM Files as fallbacks. The launcher advertises directory
+support through its `MimeType` field. This follows
 the [MIME Apps file precedence](https://specifications.freedesktop.org/mime-apps/latest/file.html)
 and [association rules](https://specifications.freedesktop.org/mime-apps/latest/associations.html).
 The generic association is account-wide: another desktop with no explicit
@@ -230,8 +266,8 @@ writes an explicit default only for the selected desktop.
 
 #### Backup and later changes
 
-Before changing any association, the helper records the original bytes,
-the planned change, and whether each file existed in
+Before changing the associations or activation file, the helper records the
+original bytes, mode, planned change, and whether each file existed in
 `$XDG_STATE_HOME/jwm-files/default-handler-v1/state.json`. The standard
 state location is `$HOME/.local/state`. Keep this state while the setting
 is enabled. Repeating `enable` does not replace the original backup or
@@ -239,6 +275,8 @@ override later preferences; it can return successfully with
 `user-modified` still reported. To intentionally choose JWM Files again,
 first run `disable`, inspect the result, and then run `enable`. A different
 desktop scope likewise requires releasing the previous scope first.
+An older MIME-only v1 journal remains readable and recoverable. To add the
+activation file to that installation, release the old cycle and enable again.
 
 `disable` restores the original bytes when the managed file is unchanged.
 If another application or the user has edited it, the helper restores only
@@ -251,10 +289,18 @@ system default into a new user override and never restores an entire
 backup over later edits. An identical later choice cannot be distinguished
 from the setting that JWM wrote.
 
+For the activation file, release restores its previous bytes and mode when
+its current snapshot still exactly matches the managed version. A file that
+was originally absent is removed. A later external service choice is retained.
+After releasing the configuration, the helper uses the private
+`org.jwm.Files.DefaultService` control name to ask an activated Files process
+to release its FileManager1 ownership. Existing browser windows stay open.
+This live release uses `gdbus` when it and the session bus are available.
+
 #### Interrupted changes and uninstall
 
 The helper serializes its own writes, persists the transaction before
-editing MIME files, and publishes each file with an atomic replacement.
+editing MIME and activation files, and publishes each file with an atomic replacement.
 It compares files again before replacement, but unrelated settings
 editors do not share its lock; avoid simultaneous changes in another
 preferences tool. Atomic replacement applies to each file, while the
@@ -287,7 +333,8 @@ launcher. Remove a separately installed executable only after the helper
 succeeds. The helper releases the managed default and removes its own
 `inode/directory` references from `mimeapps.list` and `*-mimeapps.list`
 under the current user's XDG configuration home and data `applications`
-directory, including orphan references when no state remains. It does not
+directory, including orphan references when no state remains. It also removes an
+orphan activation file matching the helper's exact generated format. It does not
 delete application binaries, other MIME associations, or system
 configuration. On a conflict, corrupt journal or I/O failure it returns
 nonzero; retain the helper, launcher and state until recovery succeeds.
@@ -295,11 +342,11 @@ Uninstall recovery also scans for references in files added while it was
 interrupted. A final scan detects references reintroduced during cleanup
 and retains the journal for another recovery instead of allowing removal
 to proceed with known stale references.
-If a packaging system installs JWM Files,
-its per-user removal flow should invoke the same command before deleting
-the launcher. This change does not install a package-removal hook or a
-background process that observes deleted executables. A root package
-script must not infer or modify every user's home directory. Manually
+Before a system release uninstall, each account that enabled Files should
+complete the same helper cleanup. The release installer owns the installed
+binary, helper and launcher; per-user preferences and journals belong to each
+account. Keep a copy of the standalone helper for any account that still needs
+recovery when the system files are removed. Manually
 deleting the executable bypasses the cleanup command; rerun the standalone
 helper to complete association cleanup. If its journal has also been
 deleted, `uninstall` can remove stale references but cannot reconstruct
@@ -316,21 +363,30 @@ profiles. Neither test changes the current desktop configuration.
 
 ### Opt-in FileManager1 folder requests
 
-For manual integration testing, run `jwm-files --file-manager-service`.
-This process tries to offer `ShowFolders`, `ShowItems` and `ShowItemProperties` on the existing session bus
-using the [freedesktop FileManager1 interface](https://wiki.freedesktop.org/Specifications/file-manager-interface/).
-It never replaces an existing owner, queues for the name, changes desktop
-settings, or installs a bus-activation service. Ordinary JWM Files launches
-do not register this name.
+The explicit default-file-manager enable action installs the user activation
+file described above. A request can then start
+`jwm-files --file-manager-service --dbus-activated`. That mode holds the
+application for service requests and opens a browser window only when a
+request supplies a target.
+
+For manual integration testing, `jwm-files --file-manager-service` opens its
+ordinary initial browser and offers `ShowFolders`, `ShowItems` and
+`ShowItemProperties` on the existing session bus using the
+[freedesktop FileManager1 interface](https://wiki.freedesktop.org/Specifications/file-manager-interface/).
+Both service modes request the name with `DO_NOT_QUEUE`, so an existing
+owner keeps it. An ordinary Files launch uses its browser entry point.
+The helper's activation file and MIME state share the same reversible journal.
 
 `ShowFolders` opens only local `file://` folders, with up to eight
 browser windows per process. `ShowItems` accepts one distinct local item
 and reveals it in its parent without activating the item. It returns
 success only after the exact selected row is visible in the list; a
 missing item returns an error. A request is rejected in full if any URI
-is invalid or remote. The startup ID is not used for focus negotiation
-yet. Remote GVFS locations and automatic activation remain outside this
-service slice; MIME default selection is handled separately above.
+is invalid or remote. The service validates the startup ID and passes it to
+newly created request windows with `set_startup_id`, then presents them.
+Actual foreground focus and Wayland token behavior need desktop-session
+acceptance. Requests currently accept local locations; remote GVFS URI support
+remains a separate provider capability.
 
 The native Linux integration test starts the packaged XDG Desktop Portal
 on a private X11 session bus and sends a real `OpenDirectory` descriptor
@@ -412,80 +468,58 @@ If a search hasn't finished when you press Enter, Files remembers one
 explicit step for that query. Editing the query, changing directories, or
 closing search discards that request.
 
-### Copy multiple regular files
+### Select and operate on multiple items
 
-Choose **操作 → 选择多个文件复制** and use Ctrl or Shift in the picker to
-select up to 128 regular files from the current local directory. Confirm
-with **选定复制**, then navigate to a different directory and use **Ctrl+V**.
-The same action works with the comparison pane's paste button. It does not
-change the system clipboard. Same-name destinations are skipped without
-overwriting and sources are never removed. The batch does not copy whole
-folders or symlinks, and **Ctrl+Shift+V** is still for a single file.
+In the main list or icon view, Ctrl-click adds individual items, Shift-click
+selects a range, and **Ctrl+A** selects the displayed rows. **Ctrl+C** and
+**Ctrl+X** capture up to 128 selected local items, including files, folders
+and symbolic links. Open the destination and press **Ctrl+V**. Each item is
+processed separately. A same-name destination is skipped and its source is
+kept. **Ctrl+Shift+V** chooses a new sibling name for one regular file.
 
-Use **操作 → 查看批量复制结果** in the destination window for completed,
-skipped, failed, cancelled-before-publication and unstarted results. Cancelling
-does not roll back already copied files. This is a window-local report, not
-persistent operation history or proof of crash durability.
+Open **操作 → 查看批量操作结果** in the destination window to see which items
+completed, conflicted, failed, were cancelled, or need inspection. Cancellation
+preserves completed items. The report stays in the window. The separate
+**选择多个文件复制** picker is also available for batches of regular files.
 
 ### Copy a folder
 
-The local provider can build a bounded metadata-only plan for an explicitly
-selected real directory. It records exact native names, regular files and
-directories, including hidden entries and empty subdirectories. It rejects
-symlinks, special files, nested mounts, incomplete scans and exceeded limits
-rather than returning a plan for only part of the requested tree.
+Folder copy plans include exact native names, regular files, directories,
+and symbolic links, including hidden entries and empty directories. Links
+are copied as links. The scan refuses special files, nested mounts, incomplete
+trees and exceeded directory-walk limits.
 
-This plan reads no file contents and writes nothing. It is an observation,
-not a filesystem snapshot or authority to copy.
+The local Linux provider validates the planned source and selected destination,
+stages the whole tree privately, and publishes it with one no-replace rename.
+The destination directory must be owned by the effective user and unwritable
+by other users or groups. It refuses an existing same-name entry or a
+destination inside the source. Files and directories keep modes and timestamps
+where the destination filesystem supports them. A destination without symlink
+support refuses a tree containing links.
 
-The separate Linux provider operation revalidates the plan and selected
-destination, then copies at most 1 GiB of logical data into private staging.
-The destination must be owned by the effective user and not group- or
-world-writable. If observations still match, one no-replace rename publishes
-the completed folder. An existing destination is never replaced, and the
-source is never removed. A pre-publication cancellation does not publish
-the final name. It does not promise metadata fidelity, a frozen source,
-or power-loss durability. Unexpected or interrupted staging may remain;
-it is not automatically replayed.
+Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 取消正在进行的复制或移动**
+to cancel before publication. A process interruption can leave staging for
+inspection.
 
-To use it, select a real folder and press **Ctrl+C**, navigate to the
-destination, then press **Ctrl+V**. It uses the application-local clipboard,
-leaves the source untouched and rejects the same folder, its descendants or
-an existing same-name item. Use **操作 → 取消正在进行的复制或移动** before
-publication to cancel. A folder cannot use the single-file **Ctrl+Shift+V**
-automatic sibling name. Unsupported links or mounts fail the entire folder
-rather than silently omitting content.
+### Move files and folders
 
-### Move one regular file
+Select items in the main pane, press **Ctrl+X**, navigate to the destination and
+press **Ctrl+V** with the primary list or grid focused. The cut advertises
+the selected local URIs on the system clipboard. Files in the same process
+retain the observed source identities for validation. A dispatched local cut
+is consumed once. Use **Ctrl+Shift+V** to keep the original and copy a single
+cut regular file under a new sibling name.
 
-The Linux provider can move one observed regular file to an explicitly held
-directory on the same mount, keeping its exact native name. Both parents must
-be owned by the effective user and not writable by the group or others.
-The provider rechecks the parents and source before one no-replace rename.
-An existing item, including a symlink, is left intact. Cross-mount requests
-are refused; there is no copy-then-delete fallback.
+The provider uses a no-replace rename on the same mount. Across mounts it
+publishes the destination, verifies it against the source and syncs the
+destination before retiring the source. The source and destination parents
+must be owned by the effective user and unwritable by other users or groups.
+A conflict leaves the source and existing destination intact. If publication
+succeeds and verification or cleanup is interrupted, the status reports that
+the source or its private recovery path needs inspection. Copy, verification,
+and retirement are separate filesystem steps. Move undo is unavailable.
 
-Cancellation is honored before the rename. If the rename succeeds but the
-destination can no longer be verified, the provider reports that distinction
-and does not retry or roll back. The source inode check and the rename are not
-one indivisible check, and this operation does not promise power-loss
-durability.
-
-Select a regular file in the main file list, press **Ctrl+X**, open
-the destination in the main file list, then press **Ctrl+V**. Cutting
-does not change the system text clipboard or move the file until paste.
-The Cut shortcut and a paste that would move a cut file only act when
-the primary file list or grid has keyboard focus.
-Use **操作 → 取消正在进行的复制或移动** to request cancellation before
-publication. A move attempt consumes the selection, so if it conflicts or
-is cancelled before the rename, you must cut again to retry. For a single
-cut regular file, **Ctrl+Shift+V** (**粘贴为副本**) copies instead of moving,
-even across mounts. It keeps the original and any existing destination
-name. Once the copy starts, the pending cut is consumed so a later
-**Ctrl+V** cannot move the original. Normal **Ctrl+V** never falls back
-to copy across mounts, and comparison-pane paste still does not use cuts.
-Multi-item and cross-mount moves and move undo are not supported. The local
-provider's read-only content check can compare exact regular-file selections
+The local provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
 observations during the check; a byte match is not permission to retire the
 source or proof that it cannot be modified afterwards. A separate source-local
@@ -532,47 +566,33 @@ for storage, reopening and refreshing the source records remain available.
 A new comparison is disabled until the prior worker exits. There is no
 recovery, cleanup, or cross-mount move action.
 
-### Drag-copy one local file or folder between Files windows
+### Clipboard and drag-and-drop between apps
 
-On X11 or Wayland, drag a regular file or a supported local folder
-directly from its row in the main file list. You can also select it and
-drag the **拖拽复制所选项目** handle, including in icon view.
-Drop onto a folder row or icon in the other window to copy inside that
-folder without opening it. To copy into the directory the other
-window is already showing, use **拖到这里复制到当前目录** instead. Both
-windows must belong to the same Files instance. Nothing is written on
-hover, and an accepted gesture does not mean the copy has finished.
-Check the destination window's status for the actual result.
+**Ctrl+C** and **Ctrl+X** publish native file URIs, including the GNOME and KDE
+cut formats. The main pane can paste local URIs from compatible applications.
+File shortcuts leave editable widgets' normal text shortcuts to the widget.
 
-An existing name is never replaced. The source and clipboard remain
-unchanged. If the source refreshes or the target folder's row or icon
-changes or moves after it accepts the hover, start a new drag. A symbolic
-link is not a folder drop target. A folder uses the bounded folder-copy path: no merging or
-copying into itself. Dragging here is always single-item copy, not move,
-link, or a drop from an external app.
-Keyboard and menu copy remain available.
+Drag a regular file or folder from its list row, or from the
+**拖拽复制所选项目** handle after selecting it. Use **拖到这里复制到当前目录** to
+accept a local file URI drop in the current directory. Files dropped from
+another application onto the main list or grid also land in the current
+directory. Folder rows and icons
+also accept an exact single-item drop inside this Files process. Drops are
+copy-only, and each destination name is published without replacing an
+existing entry. The status reports the result after the worker finishes.
+An outbound drag advertises its local URI to other applications.
+The X11 tests use separate processes for the clipboard and physical drag.
+A local nested Sway run also used keyboard events to copy between two
+native Wayland Files processes and verified the URI and resulting bytes.
 
-### Move an ordinary directory on one mount
+### Move an ordinary directory
 
-The provider can move an observed directory by one no-replace rename.
-Source and destination parents and the moved directory must be owned by
-the effective user and not writable by group or others; retained directory
-handles, current paths, exact inode and mount identity must agree. A bounded
-metadata walk rejects nested mounts, links, special entries, incomplete trees
-and a target inside the source. It does not read file contents.
-
-If the rename occurs but the new name cannot be verified, the provider
-reports that separately and does not automatically retry, delete or roll
-back. This is not a snapshot of concurrent changes or a crash-durability
-guarantee.
-
-Select one folder in the main list or grid, cut it with **Ctrl+X**, open
-the destination, then press **Ctrl+V** with focus in the main file area.
-The explicit **操作** menu offers the same selection and paste. Cut does
-not modify the text clipboard or touch the filesystem; paste moves to the
-captured directory. Cancellation before the rename leaves the source put,
-and a dispatched attempt consumes the cut. This does not enable folder
-drag, group moves, cross-mount moves, or undo.
+On the same mount, the provider moves an observed directory with one
+no-replace rename. Both parents and the moved directory must be owned by
+the effective user and unwritable by other users or groups. A bounded
+metadata walk rejects nested mounts, special entries, incomplete trees and a
+target inside the source. Across mounts, contents are copied, verified and
+synced before guarded source retirement begins.
 
 For a linked Git worktree, use Git's own
 [`git worktree move`](https://git-scm.com/docs/git-worktree) when supported,
@@ -861,36 +881,19 @@ milestone.
 
 ### Staged regular-file copy primitive
 
-The Linux core can copy one observed regular file from a pinned source
-directory into a pinned destination without replacing any existing name.
-It stages bytes in an anonymous inode. When the source filesystem reports
-sparse extents, it writes only the reported data ranges and keeps the
-logical length, including any trailing hole. Filesystems without extent
-support use an ordinary byte copy. It checks cancellation and revalidates
-the observed source before publication. The destination needs Linux
-anonymous staging (`O_TMPFILE`). Some removable-volume filesystem drivers
-do not provide it, including [VFAT](https://github.com/torvalds/linux/blob/v6.18/fs/fat/namei_vfat.c#L1105-L1115)
-and [exFAT](https://github.com/torvalds/linux/blob/v6.18/fs/exfat/namei.c#L1233-L1242)
-in Linux 6.18. The copy reports an unsupported destination instead of
-falling back to a visible partial file. This primitive
-does not delete the source, preserve file metadata, copy directories, or
-provide a crash-durable completion receipt.
+The Linux core copies from a pinned source directory into a pinned destination
+without replacing an existing name. It uses an anonymous staging inode when
+available and a uniquely named hidden staging file followed by a no-replace
+rename otherwise. This supports filesystems such as VFAT and exFAT when the
+mounted driver supports no-replace rename. Before publication it checks
+cancellation and revalidates the source and destination. Sparse files preserve
+their extents when reported by the source filesystem. Files keep executable
+bits and timestamps where supported. Filesystems without Unix permission
+storage use their mount permissions.
 
-The **操作** menu also exposes this primitive in the file browser.
-Select a regular file and press Ctrl+C, then browse to a different
-directory and press Ctrl+V. The same source is available to sibling
-windows in this JWM Files process, not to other applications or processes.
-To keep both copies explicitly, choose **粘贴为副本** or use
-**Ctrl+Shift+V** in the main pane. It works in the same or another folder
-and picks a sibling name such as `report (copy).txt` or
-`report (copy 2).txt`. Existing files and links are never replaced. Data
-is staged only once and each of the up to 32 candidate names is published
-without replacement. The status shows the selected name. Ordinary
-**Ctrl+V** still refuses a conflict.
-
-The browser does not modify the system clipboard or intercept normal
-text-field copy/paste. At most one filesystem mutation runs per
-window. Use the menu to request cancellation before publication.
+For one regular file, **Ctrl+Shift+V** chooses a sibling name such as
+`report (copy).txt` or `report (copy 2).txt`. Each candidate uses
+no-replace publication. At most one filesystem mutation runs per window.
 The operation status remains visible while you browse elsewhere.
 
 ### Measuring local provider latency
@@ -1016,33 +1019,17 @@ the Trash entry and metadata in place. It refuses a missing or
 symlinked parent. The application does not enumerate other mounts or
 offer Trash undo.
 
-**恢复原件** is a separate action in the same window. It moves the selected
-ordinary file out of Home Trash to its recorded original location after
-explicit confirmation. Cancel is the default. It requires an existing,
-user-controlled original directory on the same mount, refuses ambiguous
-metadata, and does not replace existing files, create parents or use a
-copy-delete fallback. After a confirmed move, **刷新** lists the remaining
-items. If the receipt says the file or metadata could not be verified,
-check both locations and do not replay the action. The copy action stays
-available for records that do not qualify for moving the original, if
-their recorded parent already exists.
+**恢复原件** moves a selected regular file, directory or symbolic link back to
+its recorded original path after confirmation. The original parent must
+exist on the same mount and be user-controlled. An existing name is kept.
+If the status reports unverified completion, inspect both paths before
+retrying.
 
-To move one ordinary file, select it in the primary pane and choose
-**操作 → 移到主目录回收站**. Review the exact path shown and confirm the
-move. Cancel is the default; this action has no global Delete shortcut.
-A successful move preserves the file in Home Trash. Use **恢复副本** to
-copy it back without replacing an existing file or deleting the Trash
-entry. If the Trash window was already open, use **刷新** to list the
-new entry. This action does not support directories, symlinks or batches.
-
-The Linux provider implements the explicit move for one observed
-regular file into Home Trash. It initializes private Trash children
-under an existing, user-controlled XDG data directory only on that explicit
-operation. Opening the listing remains read-only. The selected parent and
-Trash directories must be on the same mount; the operation refuses unsafe
-ownership or permissions, changed paths and symlinks. It reserves the
-original-path sidecar before a no-replace move, preserves the native file
-name in that metadata, and never falls back to permanently deleting the
-file. A failed sidecar cleanup or a completed move whose result cannot be
-verified is reported separately; neither is permission to replay or undo.
-This does not promise power-loss durability.
+To move items into Home Trash, select them in the main pane, press **Delete**
+or choose **操作 → 移到主目录回收站**, then review the exact paths. Cancel is
+the default. Files, folders and symbolic links are supported, including
+mixed selections. **恢复副本** is available for regular files. The source and
+Home Trash must share a mount, and the operation checks their ownership and
+permissions. The provider reserves the original-path metadata before the
+no-replace rename. Refresh an open Trash window to see new entries. Changes
+to the payload or metadata directory invalidate unfinished page scans.

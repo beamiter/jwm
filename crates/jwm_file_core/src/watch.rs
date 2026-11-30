@@ -35,10 +35,15 @@ pub struct DirectoryWatch(OwnedFd);
 
 impl DirectoryWatch {
     pub fn new(parent: &DirectoryHandle) -> io::Result<Self> {
+        Self::from_fd(&parent.fd)
+    }
+
+    /// Also accepts the read-only directory descriptors held by Trash cursors.
+    pub(crate) fn from_fd(parent: &impl AsFd) -> io::Result<Self> {
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
         // The procfs descriptor points to the pinned object even if someone
         // replaces the displayed path before the watch is installed.
-        let pinned = format!("/proc/self/fd/{}", parent.fd.as_raw_fd());
+        let pinned = format!("/proc/self/fd/{}", parent.as_fd().as_raw_fd());
         inotify::add_watch(
             &fd,
             pinned.as_str(),

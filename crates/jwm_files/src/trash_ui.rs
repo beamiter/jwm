@@ -116,14 +116,19 @@ impl View {
         self.entries
             .borrow()
             .get(current)
-            .filter(|entry| entry.kind == FileKind::Regular && entry.info.is_some())
+            .filter(|entry| entry.kind != FileKind::Other && entry.info.is_some())
             .cloned()
     }
 
     fn update_controls(&self) {
         let available = !self.busy.get() && !self.confirming.get();
         if let Some(button) = self.recover.upgrade() {
-            button.set_sensitive(available && self.selected().is_some());
+            button.set_sensitive(
+                available
+                    && self
+                        .selected()
+                        .is_some_and(|entry| entry.kind == FileKind::Regular),
+            );
         }
         if let Some(button) = self.restore.upgrade() {
             button.set_sensitive(available && self.selected().is_some());
@@ -140,6 +145,9 @@ impl View {
         let Some(entry) = self.selected() else {
             return;
         };
+        if entry.kind != FileKind::Regular {
+            return;
+        }
         let Some(info) = &entry.info else {
             return;
         };

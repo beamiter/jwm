@@ -122,6 +122,8 @@ grep -Fx 'GTK4 Wayland folder copy: raw leaf and empty directory, descendant and
 grep -Fx 'GTK4 Wayland cut focus: a focused sidebar could neither arm nor consume a cut' "$client_log"
 grep -Fx 'GTK4 Wayland cut and paste: native identity retained, no overwrite, cancel, no replay' "$client_log"
 grep -Fx 'GTK4 Wayland folder cut: descendant and conflict refused, held destination got the exact folder once' "$client_log"
+grep -Fx 'GTK4 Wayland multi-selection: copied, cut and trashed the exact mixed selection' "$client_log"
+grep -Fx 'GTK4 Wayland clipboard: external KDE cut moved the exact raw filename' "$client_log"
 grep -Fx 'GTK4 Wayland move inventory: empty read created nothing; offline target and unverified parent remained read-only' "$client_log"
 grep -Fx 'GTK4 Wayland move review: explicit offline, different, and equal checks left files and records unchanged' "$client_log"
 grep -Fx 'GTK4 Wayland move destinations: saved paths distinguish same-name files and dispatch exact comparisons' "$client_log"

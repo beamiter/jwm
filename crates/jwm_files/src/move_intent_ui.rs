@@ -197,7 +197,11 @@ pub(super) fn install(parent: &gtk::ApplicationWindow, state: &Shared, notice: &
         }
         let captured = {
             let browser = state.borrow();
-            if browser.pending.is_some() {
+            if browser
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| Some(*id) != browser.automatic_scan)
+            {
                 None
             } else {
                 browser

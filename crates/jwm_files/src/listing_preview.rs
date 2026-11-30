@@ -2,6 +2,8 @@
 //! from the selection model that file operations use and restore that model
 //! synchronously when navigation supersedes the preview or the scan finishes.
 use crate::row_model::FileRowModel;
+#[cfg(test)]
+use crate::selection::PrimarySelectionExt;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::glib;
@@ -11,7 +13,7 @@ use std::{cell::Cell, sync::Arc};
 pub(crate) struct ListingPreview {
     list: glib::WeakRef<gtk::ListView>,
     grid: glib::WeakRef<gtk::GridView>,
-    committed: glib::WeakRef<gtk::SingleSelection>,
+    committed: glib::WeakRef<gtk::MultiSelection>,
     active: Cell<bool>,
 }
 
@@ -19,7 +21,7 @@ impl ListingPreview {
     pub(crate) fn new(
         list: &gtk::ListView,
         grid: &gtk::GridView,
-        committed: &gtk::SingleSelection,
+        committed: &gtk::MultiSelection,
     ) -> Self {
         Self {
             list: list.downgrade(),
@@ -105,7 +107,7 @@ mod tests {
         gtk::init().unwrap();
         let rows = FileRowModel::new();
         rows.replace(Arc::new(vec![entry("old-a"), entry("old-b")]));
-        let committed = gtk::SingleSelection::new(Some(rows.clone()));
+        let committed = gtk::MultiSelection::new(Some(rows.clone()));
         committed.set_selected(1);
         let selected = committed.selected_item().unwrap();
         let list = gtk::ListView::builder().model(&committed).build();

@@ -271,3 +271,138 @@ fn changed_or_cancelled_trash_walk_cannot_be_resumed() {
     assert!(cursor.next_page(&cancelled).is_err());
     assert!(cursor.next_page(&cancel).is_err());
 }
+
+#[test]
+fn directory_and_symlink_trash_restore_preserve_exact_items_without_following_links() {
+    use jwm_file_core::{
+        DirectoryHandle, FileIdentity, HomeTrashRestoreOutcome, HomeTrashRestorePlan,
+        HomeTrashWriteOutcome, RegularMoveSource, trash_item_at_home, trash_regular_at_home,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let root = Fixture::new();
+    let source = root.0.join("source");
+    let data = root.0.join("data");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&data).unwrap();
+    let outside = root.0.join("outside");
+    fs::write(&outside, b"external target retained").unwrap();
+    let directory_name = std::ffi::OsStr::from_bytes(b"directory-%\x80");
+    let link_name = std::ffi::OsStr::from_bytes(b"link-%\x80");
+    fs::create_dir(source.join(directory_name)).unwrap();
+    fs::write(
+        source.join(directory_name).join("payload"),
+        b"nested payload",
+    )
+    .unwrap();
+    symlink(&outside, source.join(directory_name).join("nested-link")).unwrap();
+    symlink(&outside, source.join(link_name)).unwrap();
+    let parent = DirectoryHandle::open(&source).unwrap();
+    let cancel = Cancellation::default();
+    for (name, kind) in [
+        (directory_name, FileKind::Directory),
+        (link_name, FileKind::Symlink),
+    ] {
+        let path = source.join(name);
+        let original = fs::symlink_metadata(&path).unwrap();
+        let selected = || RegularMoveSource {
+            parent: &parent,
+            displayed_parent: &source,
+            name,
+            identity: FileIdentity {
+                device: original.dev(),
+                inode: original.ino(),
+            },
+        };
+        assert!(trash_regular_at_home(selected(), &data, "2026-11-30T16:00:00", &cancel).is_err());
+        let HomeTrashWriteOutcome::Moved { storage_key } =
+            trash_item_at_home(selected(), kind, &data, "2026-11-30T16:00:00", &cancel).unwrap()
+        else {
+            panic!("exact item must be verified after trashing")
+        };
+        assert!(fs::symlink_metadata(&path).is_err());
+        let payload = data.join("Trash/files").join(&storage_key);
+        let trashed = fs::symlink_metadata(&payload).unwrap();
+        assert_eq!(
+            (trashed.dev(), trashed.ino()),
+            (original.dev(), original.ino())
+        );
+        let row = list_home_trash(&data, &cancel)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|row| row.name == storage_key)
+            .unwrap();
+        assert_eq!(row.kind, kind);
+        // A dangling destination is still a conflict for either item kind.
+        symlink(root.0.join("absent"), &path).unwrap();
+        assert_eq!(
+            HomeTrashRestorePlan::prepare(&data, &row, &cancel)
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            HomeTrashRestorePlan::prepare(&data, &row, &cancel)
+                .unwrap()
+                .restore(&cancel)
+                .unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        let restored = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (restored.dev(), restored.ino()),
+            (original.dev(), original.ino())
+        );
+        assert!(fs::symlink_metadata(&payload).is_err());
+        let mut sidecar = storage_key.clone();
+        sidecar.push(".trashinfo");
+        assert!(!data.join("Trash/info").join(sidecar).exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"external target retained");
+        if kind == FileKind::Directory {
+            assert_eq!(fs::read(path.join("payload")).unwrap(), b"nested payload");
+            assert_eq!(fs::read_link(path.join("nested-link")).unwrap(), outside);
+        } else {
+            assert_eq!(fs::read_link(&path).unwrap(), outside);
+        }
+    }
+}
+
+#[test]
+fn trash_cursor_invalidates_after_fast_payload_and_metadata_changes() {
+    use jwm_file_core::HomeTrashCursor;
+    let data = Fixture::new();
+    data.populate();
+    let cancel = Cancellation::default();
+    for index in 0..32 {
+        let mut cursor = HomeTrashCursor::open(&data.0, &cancel).unwrap().unwrap();
+        cursor.next_page(&cancel).unwrap();
+        fs::write(
+            data.0.join("Trash/files").join(format!("new-{index}")),
+            b"new",
+        )
+        .unwrap();
+        assert!(cursor.next_page(&cancel).is_err());
+        assert!(cursor.next_page(&cancel).is_err());
+        let mut cursor = HomeTrashCursor::open(&data.0, &cancel).unwrap().unwrap();
+        fs::write(
+            data.0
+                .join("Trash/info")
+                .join(format!("new-{index}.trashinfo")),
+            b"[Trash Info]\nPath=/before\nDeletionDate=2026-11-30T16:00:00\n",
+        )
+        .unwrap();
+        assert!(cursor.next_page(&cancel).is_err());
+        assert!(cursor.next_page(&cancel).is_err());
+        let mut cursor = HomeTrashCursor::open(&data.0, &cancel).unwrap().unwrap();
+        fs::write(
+            data.0
+                .join("Trash/info")
+                .join(format!("new-{index}.trashinfo")),
+            b"[Trash Info]\nPath=/edited\nDeletionDate=2026-11-30T16:00:00\n",
+        )
+        .unwrap();
+        assert!(cursor.next_page(&cancel).is_err());
+    }
+}

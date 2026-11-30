@@ -154,6 +154,7 @@ usage() {
   - 完整安装默认同时构建 Eva，沿用 --mode、--jobs 和 CARGO_TARGET_DIR，安装到登录用户的 ~/.local/bin。
     保留已有 eva.toml；图形用户会话可用时启用并重启，否则仅安装文件并提示后续启用命令。
   - 音乐和视频播放运行时需要 mpv；缺少它不影响 JWM 的构建与安装。
+  - 同时安装 GTK4 文件管理器 jwm-files 和 jwm-files-default。JWM 会话启动时自动设置目录默认关联。
   - 同时安装原生 jwm-notes 备忘录和 jwm-image-viewer 图片查看器（Cairo/Pango 自绘，支持 X11/Wayland）。
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
   - jwm 通过 ~/.config/jwm/config_x11.toml 和 config_wayland.toml 的 status_bar.name
@@ -410,7 +411,7 @@ remove_jwm_cargo_bins() {
     local binary
 
     # JWM 不再安装到 cargo bin；清理历史版本遗留的 JWM 二进制。
-    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-notes jwm-image-viewer; do
+    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-notes jwm-image-viewer jwm-files; do
         if [[ -e "$bin_dir/$binary" ]]; then
             info "清理旧的 cargo bin/$binary ..."
             rm -f -- "$bin_dir/$binary"
@@ -638,6 +639,28 @@ build_and_install_apps() {
         sudo update-desktop-database /usr/local/share/applications || \
             warn "原生应用已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"
     fi
+}
+
+# Files keeps its GTK4 dependency lock separate from the compositor workspace.
+build_and_install_files() {
+    info "构建 JWM Files（$BUILD_MODE 模式）..."
+    if ! pkg-config --exists gtk4 libjpeg; then
+        err "JWM Files 需要 GTK4 和 JPEG 开发库（libgtk-4-dev libjpeg-dev）"
+        return 1
+    fi
+    cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_files/Cargo.toml" \
+        --target-dir "$JWM_TARGET_DIR/files" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bin jwm-files
+    local profile=release
+    [[ "$BUILD_MODE" == release ]] || profile=debug
+    install_system_binary "$JWM_TARGET_DIR/files/$profile/jwm-files" /usr/local/bin
+    install_system_binary "$PROJECT_ROOT/crates/jwm_files/scripts/jwm-files-default" /usr/local/bin
+    sudo install -Dm644 "$PROJECT_ROOT/crates/jwm_files/data/org.jwm.Files.desktop" \
+        /usr/local/share/applications/org.jwm.Files.desktop
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        sudo update-desktop-database /usr/local/share/applications || \
+            warn "Files 已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"
+    fi
+    ok "JWM Files 已安装。JWM 会话启动时会自动将它设为本地目录的默认处理器"
 }
 
 # Build with the main installer's profile/cache, then delegate user files and
@@ -1018,6 +1041,7 @@ build_and_install_jwm() {
 
     build_and_install_bridge
     build_and_install_apps
+    build_and_install_files
     install_jwm_media_defaults
 
     info "安装 desktop 文件 ..."

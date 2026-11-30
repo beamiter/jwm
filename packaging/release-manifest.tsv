@@ -10,6 +10,8 @@ built	jwm-bridge	bin/jwm-bridge	usr/local/bin/jwm-bridge	0755
 built	jwm-player	bin/jwm-player	usr/local/bin/jwm-player	0755
 built	jwm-notes	bin/jwm-notes	usr/local/bin/jwm-notes	0755
 built	jwm-image-viewer	bin/jwm-image-viewer	usr/local/bin/jwm-image-viewer	0755
+built	jwm-files	bin/jwm-files	usr/local/bin/jwm-files	0755
+repo-file	crates/jwm_files/scripts/jwm-files-default	bin/jwm-files-default	usr/local/bin/jwm-files-default	0755
 built	jwm-shell	bin/jwm-shell	usr/local/bin/jwm-shell	0755
 repo-file	scripts/jwm-toggle-sidebar-mode	bin/jwm-toggle-sidebar-mode	usr/local/bin/jwm-toggle-sidebar-mode	0755
 repo-file	scripts/jwm-display-preview	bin/jwm-display-preview	usr/local/bin/jwm-display-preview	0755
@@ -33,6 +35,7 @@ repo-file	bridge/dist/jwm-player.desktop	share/applications/jwm-player.desktop	u
 repo-file	bridge/dist/jwm-video.desktop	share/applications/jwm-video.desktop	usr/local/share/applications/jwm-video.desktop	0644
 repo-file	crates/jwm_apps/dist/org.jwm.Notes.desktop	share/applications/org.jwm.Notes.desktop	usr/local/share/applications/org.jwm.Notes.desktop	0644
 repo-file	crates/jwm_apps/dist/org.jwm.ImageViewer.desktop	share/applications/org.jwm.ImageViewer.desktop	usr/local/share/applications/org.jwm.ImageViewer.desktop	0644
+repo-file	crates/jwm_files/data/org.jwm.Files.desktop	share/applications/org.jwm.Files.desktop	usr/local/share/applications/org.jwm.Files.desktop	0644
 repo-file	README.md	share/doc/jwm/README.md	-	0644
 repo-file	CHANGELOG.md	share/doc/jwm/CHANGELOG.md	-	0644
 repo-file	LICENSE	share/doc/jwm/LICENSE	-	0644

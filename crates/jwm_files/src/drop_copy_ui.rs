@@ -1,5 +1,5 @@
-//! A process-local, one-use transfer of a regular file or directory (COPY only).
-use crate::{Shared, copy_ui, trash_ui};
+//! Exact local drags with standard URI export for other applications (COPY only).
+use crate::{Shared, copy_ui, selection::PrimarySelectionExt, trash_ui};
 use gtk::{gdk, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{FileEntry, FileKind};
@@ -24,7 +24,7 @@ pub(super) fn available() -> bool {
 
 struct Pending {
     view: Weak<RefCell<crate::Browser>>,
-    selection: Option<glib::WeakRef<gtk::SingleSelection>>,
+    selection: Option<glib::WeakRef<gtk::MultiSelection>>,
     rows: Arc<Vec<FileEntry>>,
     index: u32,
     source: copy_ui::StashedCopy,
@@ -32,14 +32,14 @@ struct Pending {
 }
 
 impl Pending {
-    fn capture_selection(state: &Shared, selection: &gtk::SingleSelection) -> Option<Self> {
+    fn capture_selection(state: &Shared, selection: &gtk::MultiSelection) -> Option<Self> {
         Self::capture(state, selection.selected(), Some(selection), None)
     }
 
     fn capture(
         state: &Shared,
         index: u32,
-        selection: Option<&gtk::SingleSelection>,
+        selection: Option<&gtk::MultiSelection>,
         bound: Option<(&crate::row_model::FileRowModel, &glib::Object)>,
     ) -> Option<Self> {
         let browser = state.try_borrow().ok()?;
@@ -111,6 +111,10 @@ fn is_ours(offer: &Offer, drag: &gdk::Drag) -> bool {
     offer.drag.upgrade().as_ref() == Some(drag)
 }
 
+pub(super) fn is_active_drag(drag: &gdk::Drag) -> bool {
+    ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|offer| is_ours(offer, drag)))
+}
+
 fn clear(drag: &gdk::Drag) {
     ACTIVE.with_borrow_mut(|active| {
         if active.as_ref().is_some_and(|offer| is_ours(offer, drag)) {
@@ -127,9 +131,17 @@ fn install_source(widget: &impl IsA<gtk::Widget>, prepare: impl Fn() -> Option<P
         let prepared = prepared.clone();
         move |_, _, _| {
             let pending = prepare();
-            let content = pending
-                .as_ref()
-                .map(|_| gdk::ContentProvider::for_value(&OFFER.to_value()));
+            let content = pending.as_ref().and_then(|pending| {
+                let native = crate::system_transfer::provider(
+                    &[pending.source.path.join(&pending.source.name)],
+                    false,
+                )
+                .ok()?;
+                Some(gdk::ContentProvider::new_union(&[
+                    gdk::ContentProvider::for_value(&OFFER.to_value()),
+                    native,
+                ]))
+            });
             prepared.replace(pending);
             content
         }
@@ -474,7 +486,7 @@ pub(super) fn install(
     source_handle: &gtk::Label,
     destination: &gtk::Label,
     state: &Shared,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     status: &gtk::Label,
 ) {
     install_source(source_handle, {
@@ -564,6 +576,7 @@ pub(super) fn install(
         }
     });
     destination.add_controller(target);
+    crate::system_transfer::install_drop(destination, state, status);
 
     let update = Rc::new({
         let (handle, state, selection) = (

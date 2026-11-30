@@ -48,6 +48,23 @@ surfaces; the release runner uses Ubuntu 24.04. Release payloads include both bi
 and their `org.jwm.Notes.desktop` / `org.jwm.ImageViewer.desktop` entries.
 See [native applications](../docs/native-apps.md) for storage and shortcuts.
 
+Both installation paths include the independent GTK4 `jwm-files` application,
+`org.jwm.Files.desktop`, and `jwm-files-default`. Building
+Files needs GTK4 and libjpeg development libraries. The default-association helper
+uses Python 3 and the GIO command. The shared Shell's Files
+button opens JWM Files when available, with the system directory handler as a
+fallback on older installations. On login, JWM sets its local-folder default
+in the current user's `jwm-mimeapps.list`. The Files settings dialog and
+`jwm-files-default enable` offer explicit default and FileManager1 setup.
+
+Before removing an installation, every account that used Files as its default
+should run
+`jwm-files-default uninstall` as that user. Resolve any reported journal or
+configuration conflict before deleting the helper and launcher. System package
+removal does not modify other accounts' preferences. Keep a copy of the
+standalone helper if an account needs to finish recovery after removal. The
+Files operational and recovery details are in [File Workspace](../docs/file-workspace.md).
+
 The release installer accepts additional stable helper paths while preserving
 every existing destination's target. Use the newer bundle's installer for
 upgrade, rollback, and uninstall. Rolling back to a pre-player payload leaves
@@ -101,7 +118,7 @@ pkgdesc="Tag-based WM/compositor with built-in shell (Wayland DRM primary)"
 arch=('x86_64')
 url="https://github.com/<org>/jwm"
 license=('MIT')
-depends=('libx11' 'libxkbcommon' 'wayland' 'mesa' 'libinput' 'seatd' 'alsa-lib' 'dbus' 'cairo' 'pango' 'glib2')
+depends=('libx11' 'libxkbcommon' 'wayland' 'mesa' 'libinput' 'seatd' 'alsa-lib' 'dbus' 'cairo' 'pango' 'glib2' 'gtk4' 'libjpeg-turbo' 'python' 'xdg-utils')
 optdepends=('mpv: JWM music and video playback')
 makedepends=('cargo' 'git' 'clang' 'pkgconf')
 provides=('jwm')
@@ -119,6 +136,7 @@ build() {
   cargo build --locked --release --bins
   cargo build --locked --release -p jwm-bridge --bins
   cargo build --locked --release --manifest-path crates/jwm_apps/Cargo.toml --target-dir target
+  cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml --target-dir target
 }
 
 package() {
@@ -126,10 +144,12 @@ package() {
   install -Dm755 target/release/jwm target/release/jwm-tool \
     target/release/jwm-support target/release/jwm-remote \
     target/release/jwm-bridge target/release/jwm-player \
-    target/release/jwm-notes target/release/jwm-image-viewer -t "$pkgdir/usr/bin"
+    target/release/jwm-notes target/release/jwm-image-viewer target/release/jwm-files \
+    crates/jwm_files/scripts/jwm-files-default -t "$pkgdir/usr/bin"
   install -Dm644 bridge/dist/jwm-player.desktop bridge/dist/jwm-video.desktop \
     -t "$pkgdir/usr/share/applications"
-  install -Dm644 crates/jwm_apps/dist/*.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 crates/jwm_apps/dist/*.desktop crates/jwm_files/data/org.jwm.Files.desktop \
+    -t "$pkgdir/usr/share/applications"
   install -Dm644 jwm-wayland.desktop \
     "$pkgdir/usr/share/wayland-sessions/jwm.desktop"
   install -Dm644 jwm-x11rb.desktop jwm-xcb.desktop -t "$pkgdir/usr/share/xsessions"

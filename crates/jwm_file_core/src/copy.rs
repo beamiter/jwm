@@ -6,7 +6,7 @@ use crate::{
 };
 use rustix::{
     fd::AsRawFd,
-    fs::{self, AtFlags, CWD, FileType, Mode, OFlags, SeekFrom, Stat},
+    fs::{self, AtFlags, FileType, Mode, OFlags, SeekFrom, Stat},
     io::Errno,
 };
 use std::{
@@ -17,6 +17,9 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
+
+mod portable;
+pub(crate) use portable::preserve_metadata;
 
 #[cfg(test)]
 pub(crate) mod publication_probe {
@@ -201,7 +204,7 @@ impl CopyTracking<'_> {
     }
 }
 
-fn sync_destination_directory(destination: &DirectoryHandle) -> io::Result<()> {
+pub(crate) fn sync_destination_directory(destination: &DirectoryHandle) -> io::Result<()> {
     // DirectoryHandle can own an O_PATH fd. Open "." on that handle rather
     // than resolving the display path again, and sync the exact directory.
     let fd = fs::openat(
@@ -439,11 +442,57 @@ fn copy_payload(
 }
 
 impl DirectoryHandle {
+    /// Copy the selected symbolic link itself, retaining its raw target bytes.
+    /// The target is never opened, and an existing destination is preserved.
+    pub fn copy_symlink_no_replace(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+    ) -> Result<CopyReceipt, CopyError> {
+        check(cancel)?;
+        if !crate::mkdir::single_name(source.name) || !crate::mkdir::single_name(destination.name) {
+            return Err(CopyError::InvalidName);
+        }
+        verify_parent(source.parent, source.displayed_parent)?;
+        verify_parent(self, destination.displayed_parent)?;
+        let pin = fs::openat(
+            &source.parent.fd,
+            source.name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io_error)?;
+        let before = fs::fstat(&pin).map_err(io_error)?;
+        if before.st_dev != source.expected_file.device
+            || before.st_ino != source.expected_file.inode
+            || FileType::from_raw_mode(before.st_mode) != FileType::Symlink
+        {
+            return Err(CopyError::SourceChanged);
+        }
+        let target = fs::readlinkat(&pin, "", Vec::new()).map_err(io_error)?;
+        let staging = portable::StagedLink::create(self, &target)?;
+        verify_parent(source.parent, source.displayed_parent)?;
+        verify_parent(self, destination.displayed_parent)?;
+        let observed = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io_error)?;
+        if observed.st_dev != before.st_dev
+            || observed.st_ino != before.st_ino
+            || !same_content_observation(&before, &observed)
+            || fs::readlinkat(&pin, "", Vec::new()).map_err(io_error)? != target
+        {
+            return Err(CopyError::SourceChanged);
+        }
+        check(cancel)?;
+        staging.publish(destination.name)?;
+        Ok(CopyReceipt { bytes: 0 })
+    }
+
     /// Copy one observed regular source file into this destination directory.
-    /// Data is staged in an anonymous inode. Publication is one no-replace
-    /// link, after the bytes are synced and source observations still match.
-    /// Reported sparse holes are not written. No source deletion, permission
-    /// preservation, or crash-durable directory receipt is implied.
+    /// Data is staged in an anonymous inode, or a uniquely created temporary
+    /// file on filesystems without O_TMPFILE. Publication never replaces a name.
+    /// Ordinary mode bits and timestamps are preserved. Sparse holes are retained
+    /// where supported. No crash-durable directory receipt is implied.
     /// Cancellation is cooperative until publication.
     pub fn copy_regular_no_replace(
         &self,
@@ -620,17 +669,11 @@ impl DirectoryHandle {
             )
             .map_err(io_error)?,
         );
-        let output = File::from(
-            fs::openat(
-                &self.fd,
-                ".",
-                OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|e| CopyError::StagingUnavailable(e.into()))?,
-        );
+        let staging = portable::Staging::create(self)?;
+        let output = &staging.file;
         let size = u64::try_from(before.st_size).map_err(|_| CopyError::SourceChanged)?;
-        let bytes = copy_payload(&input, &output, size, cancel)?;
+        let bytes = copy_payload(&input, output, size, cancel)?;
+        preserve_metadata(output, &before).map_err(CopyError::Io)?;
         check(cancel)?;
         output.sync_all().map_err(CopyError::Io)?;
         let after = fs::fstat(&pin).map_err(io_error)?;
@@ -655,14 +698,7 @@ impl DirectoryHandle {
             #[cfg(test)]
             publication_probe::emit(publication_probe::Point::Before, name);
             check(cancel)?;
-            fs::linkat(
-                CWD,
-                fd_path(&output),
-                &self.fd,
-                name,
-                AtFlags::SYMLINK_FOLLOW,
-            )
-            .map_err(|e| {
+            staging.publish(name).map_err(|e| {
                 if e == Errno::EXIST {
                     CopyError::DestinationExists
                 } else {
@@ -679,7 +715,7 @@ impl DirectoryHandle {
                     check(cancel)?;
                     tracking.prepare(self, displayed_parent, name)?;
                     publish(name)?;
-                    tracking.after_link(self, displayed_parent, name, &output);
+                    tracking.after_link(self, displayed_parent, name, output);
                 } else {
                     publish(name)?;
                 }

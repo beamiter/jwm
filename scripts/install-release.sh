@@ -124,6 +124,8 @@ valid_stable_path() {
         usr/local/bin/jwm-player|\
         usr/local/bin/jwm-notes|\
         usr/local/bin/jwm-image-viewer|\
+        usr/local/bin/jwm-files|\
+        usr/local/bin/jwm-files-default|\
         usr/local/bin/jwm-shell|\
         usr/local/bin/jwm-toggle-sidebar-mode|\
         usr/local/bin/jwm-display-preview|\
@@ -143,6 +145,7 @@ valid_stable_path() {
         usr/local/share/applications/jwm-video.desktop|\
         usr/local/share/applications/org.jwm.Notes.desktop|\
         usr/local/share/applications/org.jwm.ImageViewer.desktop|\
+        usr/local/share/applications/org.jwm.Files.desktop|\
         usr/local/share/doc/jwm)
             return 0
             ;;
