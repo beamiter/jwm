@@ -1,11 +1,11 @@
-//! Native-size snapshots for NVIDIA X11 desktop capture. Copy only the granted
-//! rectangle before reading pixels back from a drawable the compositor cannot change.
+//! Verified native-size snapshots for NVIDIA X11 desktop capture.
 use super::*;
 use x11rb::protocol::xproto::Rectangle;
 
 pub(super) struct DesktopReadback {
     pub(super) shm: ShmReadback,
     snapshot: Option<Snapshot>,
+    reported_disagreement: bool,
 }
 
 impl DesktopReadback {
@@ -13,6 +13,7 @@ impl DesktopReadback {
         Self {
             shm,
             snapshot: snapshot.then(Snapshot::default),
+            reported_disagreement: false,
         }
     }
 
@@ -30,7 +31,7 @@ impl DesktopReadback {
         allow_snapshot: bool,
         buffers: &mut CaptureImageRecycler,
         mut metrics: Option<&mut X11CaptureMetrics>,
-    ) -> RemoteResult<RgbImage> {
+    ) -> RemoteResult<Option<RgbImage>> {
         let screen = &conn.setup().roots[screen_num];
         let layout = ReadbackLayout::ReplyVisual {
             screen_num,
@@ -39,13 +40,15 @@ impl DesktopReadback {
         let Some(snapshot) = &mut self.snapshot else {
             return self
                 .shm
-                .capture_rgb(conn, drawable, origin, size, layout, buffers, metrics);
+                .capture_rgb(conn, drawable, origin, size, layout, buffers, metrics)
+                .map(Some);
         };
         if !allow_snapshot {
-            return core_capture_rgb(conn, drawable, origin, size, layout, buffers, metrics);
+            return core_capture_rgb(conn, drawable, origin, size, layout, buffers, metrics)
+                .map(Some);
         }
 
-        let result = (|| -> RemoteResult<_> {
+        let staging = (|| -> RemoteResult<_> {
             let target = snapshot.target(conn, screen, size)?;
             // A resize can clip a successful CopyArea. Clear the destination so
             // a clipped edge can never contain pixels from a previous source.
@@ -67,31 +70,51 @@ impl DesktopReadback {
                 size.0,
                 size.1,
             )?;
-            let pixels = self.shm.capture_rgb(
-                conn,
-                target.pixmap,
-                (0, 0),
-                size,
-                target.layout,
-                buffers,
-                metrics.as_deref_mut(),
-            );
-            // The readback reply orders both preceding requests. A readable
-            // pixmap is not evidence that the copy into it succeeded.
-            clear.check()?;
-            copy.check()?;
-            pixels
+            Ok((target.pixmap, target.layout, clear, copy))
         })();
-        match result {
-            Ok(image) => Ok(image),
+
+        // Queue the copy and the direct read for the same rectangle on one X11
+        // connection. CopyArea can sample a wallpaper-only compositor pass,
+        // while direct GetImage can return corrupt tiles near the top edge.
+        let direct = core_capture_rgb(
+            conn,
+            drawable,
+            origin,
+            size,
+            layout,
+            buffers,
+            metrics.as_deref_mut(),
+        );
+        let staging = staging.and_then(|(pixmap, layout, clear, copy)| {
+            // The direct readback reply orders both preceding requests. A readable
+            // pixmap is not evidence that the copy into it succeeded.
+            // Consume both errors even if the source or the first request failed.
+            let cleared = clear.check();
+            let copied = copy.check();
+            cleared?;
+            copied?;
+            Ok((pixmap, layout))
+        });
+        let direct = direct?;
+        let staged = staging.and_then(|(pixmap, layout)| {
+            self.shm
+                .capture_rgb(conn, pixmap, (0, 0), size, layout, buffers, metrics)
+        });
+        match staged {
+            Ok(image) => {
+                let verified = verify_pixels(image, direct, buffers);
+                if verified.is_none() && !self.reported_disagreement {
+                    self.reported_disagreement = true;
+                    eprintln!(
+                        "jwm-remote: NVIDIA X11 readbacks disagreed; holding the last verified frame"
+                    );
+                }
+                Ok(verified)
+            }
             Err(error) => {
-                // A lost drawable must still reach the normal source recovery
-                // path. Retire staging only if this same source is readable.
-                let image =
-                    core_capture_rgb(conn, drawable, origin, size, layout, buffers, metrics)?;
                 eprintln!("jwm-remote: X11 snapshot unavailable ({error}); using core GetImage");
                 self.release(conn);
-                Ok(image)
+                Ok(Some(direct))
             }
         }
     }
@@ -101,6 +124,21 @@ impl DesktopReadback {
             snapshot.release(conn);
         }
         self.shm.release(conn);
+    }
+}
+
+fn verify_pixels(
+    staged: RgbImage,
+    direct: RgbImage,
+    buffers: &mut CaptureImageRecycler,
+) -> Option<RgbImage> {
+    let verified = staged == direct;
+    buffers.recycle_image(direct);
+    if verified {
+        Some(staged)
+    } else {
+        buffers.recycle_image(staged);
+        None
     }
 }
 
@@ -220,10 +258,11 @@ fn failed_snapshot_copy_never_publishes_the_previous_source() {
             None,
         )
     };
-    capture(&mut readback, screen.root).unwrap();
+    assert!(capture(&mut readback, screen.root).unwrap().is_some());
     let missing_drawable = conn.generate_id().unwrap();
     assert!(capture(&mut readback, missing_drawable).is_err());
     assert!(readback.uses_snapshot());
+    assert!(conn.poll_for_event().unwrap().is_none());
 
     // The destination still reads successfully even when the copy GC is lost.
     let gc = readback
@@ -257,7 +296,28 @@ fn failed_snapshot_copy_never_publishes_the_previous_source() {
     .unwrap()
     .check()
     .unwrap();
-    let image = capture(&mut readback, screen.root).unwrap();
+    let image = capture(&mut readback, screen.root).unwrap().unwrap();
     assert!(image.pixels().all(|p| p.0 == [0x12, 0x34, 0x56]));
     assert!(!readback.uses_snapshot());
+    assert!(conn.poll_for_event().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn verification_rejects_a_wallpaper_only_snapshot_or_black_top_tile() {
+    let mut buffers = CaptureImageRecycler::default();
+    let complete = RgbImage::from_pixel(128, 96, image::Rgb([45, 110, 170]));
+    let wallpaper = RgbImage::from_pixel(128, 96, image::Rgb([63, 32, 96]));
+    let mut broken_top = complete.clone();
+    for y in 0..8 {
+        for x in 24..32 {
+            broken_top.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        }
+    }
+    assert!(verify_pixels(wallpaper, complete.clone(), &mut buffers).is_none());
+    assert!(verify_pixels(complete.clone(), broken_top, &mut buffers).is_none());
+    assert_eq!(
+        verify_pixels(complete.clone(), complete.clone(), &mut buffers),
+        Some(complete)
+    );
 }
