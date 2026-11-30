@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -164,6 +165,22 @@ def rss(pid):
     return {key: int(value) for key, value in re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", text, re.M)}
 
 
+def focus_receipt(emit, scenario, phase, expected, owner):
+    def probe(*args):
+        try:
+            return pixels.xdo(*args)
+        except (OSError, subprocess.SubprocessError) as error:
+            return type(error).__name__
+
+    focused = probe("getwindowfocus")
+    raw_focus = probe("getwindowfocus", "-f")
+    actual_owner = probe("getwindowpid", focused) if focused.isdecimal() else None
+    emit("x11_input_focus", scenario=scenario, phase=phase,
+         expected_window=expected, expected_pid=owner, resolved_focus=focused,
+         raw_focus=raw_focus, resolved_pid=actual_owner,
+         monotonic_ns=time.monotonic_ns())
+
+
 @contextmanager
 def session(binary, images, report, name, emit, prefetch="1"):
     trace = report / f"{name}.stderr"
@@ -176,7 +193,9 @@ def session(binary, images, report, name, emit, prefetch="1"):
         pixels.xdo("windowfocus", "--sync", str(listing))
         time.sleep(0.25)
         pixels.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
+        focus_receipt(emit, name, "before-space", listing, pid)
         pixels.key("space")
+        focus_receipt(emit, name, "after-space", listing, pid)
         preview = owned_window(r"^JWM Files · Preview$", pid)
         pixels.xdo("windowfocus", "--sync", str(preview))
         yield pid, listing, preview, trace
@@ -279,7 +298,9 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
                               f"large JPEG {gate}")
         emit("close_gesture", scenario=name, request_id=request, observed_gate=gate,
              dispatch_monotonic_ns=time.monotonic_ns())
+        focus_receipt(emit, name, "before-escape", preview, pid)
         pixels.key("Escape")
+        focus_receipt(emit, name, "after-escape", preview, pid)
         pixels.poll(lambda: True if any(event["id"] == request and event["phase"] == "closed"
                                       for event in trace_events(trace)) else None,
                     "closed request receipt")
