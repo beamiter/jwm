@@ -11,11 +11,16 @@ esac
 fixture=$(mktemp -d)
 weston_pid=
 focused_pid=
+keyboard_pid=
 client_log="$fixture/client.log"
 weston_log="$fixture/weston.log"
 focused_log="$fixture/sway.log"
 cleanup() {
   local result=$?
+  if [[ -n "$keyboard_pid" ]]; then
+    kill "$keyboard_pid" 2>/dev/null || true
+    wait "$keyboard_pid" 2>/dev/null || true
+  fi
   if [[ -n "$focused_pid" ]]; then
     kill "$focused_pid" 2>/dev/null || true
     wait "$focused_pid" 2>/dev/null || true
@@ -186,6 +191,26 @@ for _ in {1..80}; do
   sleep 0.1
 done
 [[ -n "${WAYLAND_DISPLAY:-}" && -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+
+# A headless seat starts with no keyboard. Keep a virtual keyboard registered
+# so the compositor can give the focused GTK surface keyboard focus.
+wtype -k Shift_L -s 155000 >>"$focused_log" 2>&1 &
+keyboard_pid=$!
+for _ in {1..50}; do
+  for socket in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+    if [[ -S "$socket" ]]; then
+      export SWAYSOCK="$socket"
+      break
+    fi
+  done
+  if [[ -n "${SWAYSOCK:-}" ]] && \
+     swaymsg -r -t get_inputs | python3 -c 'import json, sys; sys.exit(not any(i.get("type") == "keyboard" for i in json.load(sys.stdin)))'; then
+    break
+  fi
+  kill -0 "$keyboard_pid"
+  sleep 0.1
+done
+swaymsg -r -t get_inputs | python3 -c 'import json, sys; sys.exit(not any(i.get("type") == "keyboard" for i in json.load(sys.stdin)))'
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
