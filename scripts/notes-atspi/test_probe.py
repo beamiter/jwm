@@ -140,7 +140,8 @@ class TestProbe(unittest.TestCase):
 
         path = "/org/a11y/atspi/accessible/0/202914184810805067776"
         stale = TransportError(path)
-        calls = iter((stale, "fresh focused editor"))
+        unregistered = TransportError(f"Unknown object '{path}'")
+        calls = iter((stale, unregistered, "fresh focused editor"))
 
         def check(_):
             value = next(calls)
@@ -149,11 +150,15 @@ class TestProbe(unittest.TestCase):
             return value
 
         self.assertIsNone(probe.conflict_tree_snapshot(lambda: self.notes, check, TransportError))
+        self.assertIsNone(probe.conflict_tree_snapshot(lambda: self.notes, check, TransportError))
         self.assertEqual(probe.conflict_tree_snapshot(lambda: self.notes, check, TransportError),
                          "fresh focused editor")
 
         for error in (TransportError("bus disconnected"), TransportError(path, 2),
-                      TransportError(path, domain="other_error")):
+                      TransportError(path, domain="other_error"),
+                      TransportError("Unknown object '/org/a11y/atspi/cache'"),
+                      TransportError("Unknown object '/org/a11y/atspi/accessible/root'"),
+                      TransportError(f"Unknown interface '{path}'")):
             def report():
                 raise error
 

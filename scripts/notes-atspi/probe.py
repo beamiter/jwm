@@ -206,6 +206,17 @@ def keyboard_results(atspi, current, window, send):
     return "notes-keyboard-down-up-escape-reveal-and-enter-observed"
 
 
+def retired_atspi_node(error):
+    if getattr(error, "domain", None) != "atspi_error" or getattr(error, "code", None) != 1:
+        return False
+    message = getattr(error, "message", "")
+    path = r"/org/a11y/atspi/accessible/[0-9]+/[0-9]+"
+    # AccessKit can return the path for a node already retired from the
+    # model; zbus can report the same missing object after unregistering it.
+    return (re.fullmatch(path, message) is not None
+            or re.fullmatch(rf"Unknown object '{path}'", message) is not None)
+
+
 def conflict_tree_snapshot(current, check, transport_error):
     try:
         return check(current())
@@ -215,8 +226,7 @@ def conflict_tree_snapshot(current, check, transport_error):
         # libatspi can report the retired object's path instead of returning
         # a -1 child count after the dialog is replaced. Discard that sample
         # only; the outer deadline still requires a fresh, focused editor.
-        if (error.domain == "atspi_error" and error.code == 1
-                and re.fullmatch(r"/org/a11y/atspi/accessible/[0-9]+/[0-9]+", error.message)):
+        if retired_atspi_node(error):
             return None
         raise
 
@@ -393,6 +403,9 @@ def failure_payload(exc):
         code = getattr(exc, "errno", None)
     if isinstance(code, int):
         payload["error_code"] = code
+    if getattr(exc, "domain", None) == "atspi_error":
+        payload["error_domain"] = "atspi_error"
+        payload["retired_accessible_object"] = retired_atspi_node(exc)
     return payload
 
 
