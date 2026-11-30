@@ -336,7 +336,7 @@ impl Viewer {
         let (width, height) = self.dimensions();
         // Align the rotated source's top-left edge to the backing pixel grid.
         // Snap only the paint position; do not quantize interactive pan state.
-        let snap = |center, extent| {
+        let snap = |center: f64, extent: f64| {
             let half = extent / 2.;
             ((center * self.device_scale - half).round() + half) / self.device_scale
         };

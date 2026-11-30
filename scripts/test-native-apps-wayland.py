@@ -163,7 +163,7 @@ def main():
                         run("swaymsg", "output", "HEADLESS-1", "mode", f"{size[0]}x{size[1]}",
                             "scale", density)
                         wait(lambda: image_bounds(f"live-{density}x", size) == (400, 200)
-                             and window("org.jwm.ImageViewer")["id"] == initial_id,
+                             and (window("org.jwm.ImageViewer") or {}).get("id") == initial_id,
                              f"Actual-size pixels after live scale change to {density}x")
                         # Rotate without resetting zoom: prove the same
                         # surface processes input and renders a fresh frame.
