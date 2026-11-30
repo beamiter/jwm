@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-shell_args=(--shell=kiosk)
 benchmark=false
 case "${1:-}" in
   "") ;;
-  --fresh-benchmark) shell_args=(); benchmark=true ;;
+  --fresh-benchmark) benchmark=true ;;
   *) echo "Usage: $0 [--fresh-benchmark]" >&2; exit 2 ;;
 esac
 
@@ -49,7 +48,12 @@ export XDG_RUNTIME_DIR="$fixture/run" XDG_CONFIG_HOME="$fixture/config" XDG_DATA
 export WAYLAND_DISPLAY=jwm-files-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=test
 export JWM_FILE_SMOKE_FIXTURE="$fixture/files"
 unset DISPLAY WAYLAND_SOCKET
-weston --backend=headless --renderer=pixman "${shell_args[@]}" --no-config   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0   --log="$weston_log" &
+# The desktop shell (also used by the fresh benchmark) must stay up across
+# the separate clients. Ubuntu's Weston 13 kiosk shell crashed after the
+# first client's successful multi-window run, before the next could connect.
+weston --backend=headless --renderer=pixman --no-config \
+  --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
+  --log="$weston_log" &
 weston_pid=$!
 for _ in {1..80}; do
   [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
@@ -139,6 +143,10 @@ grep -Fx 'GTK4 Wayland managed journal retirement: cancel, stale selection and e
 grep -Fx 'GTK4 Wayland managed copy: only explicit paste recorded; same-name target never replaced' "$client_log"
 grep -F 'GTK4 Wayland find: exact selected row and stale snapshot rejection verified' "$client_log"
 grep -F 'GTK4 Wayland find: one early Enter applied once and an edited query discarded it' "$client_log"
+if ! kill -0 "$weston_pid" 2>/dev/null; then
+  echo "Weston exited after the main native Wayland test" >&2
+  exit 1
+fi
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
@@ -157,4 +165,8 @@ for test_name in \
   tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
   cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
   timeout 30s cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  if ! kill -0 "$weston_pid" 2>/dev/null; then
+    echo "Weston exited after $test_name" >&2
+    exit 1
+  fi
 done

@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 51ecd0129bc0e0884a87eeed26e3b1dea3342889
+          ref: 3eb7e7ddd666937ef3baf46b60535fb4f5919ca4
       - name: Install native build and software renderer dependencies
         timeout-minutes: 10
         run: |
@@ -584,7 +584,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 51ecd0129bc0e0884a87eeed26e3b1dea3342889
+          ref: 3eb7e7ddd666937ef3baf46b60535fb4f5919ca4
       - name: Install native build and software renderer dependencies
         timeout-minutes: 10
         run: |

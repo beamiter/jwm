@@ -462,11 +462,15 @@ xdotool key --clearmodifiers ctrl+w
 printf 'GTK4 X11 tabs: Ctrl+Shift+T restored the exact closed tab and its forward history\n'
 
 # Explicit session state is private, and a new Files process never consumes
-# it unless the user asks. Keep the X server and fixture paths disposable.
+# it unless the user asks. Earlier smoke actions may create view preferences
+# or journals, so give this separate session bus a fresh private state root.
 dbus-run-session -- bash -s -- "$binary" "$root" <<'SESSION_BUS'
-set -euo pipefail
+set -Eeuo pipefail
 binary=$1
 root=$2
+export XDG_STATE_HOME="$root/xdg-session-state"
+mkdir -m700 "$XDG_STATE_HOME"
+trap 'printf "GTK4 X11 session smoke failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 session_child=
 cleanup() {
   if [[ -n "$session_child" ]]; then
@@ -487,6 +491,7 @@ GDK_BACKEND=x11 GSK_RENDERER=cairo "$binary" "$root/session-a" &
 session_child=$!
 session_window=$(title_id '^JWM Files · .*/session-a$')
 [[ $(xdotool getwindowpid "$session_window") == "$session_child" ]]
+[[ ! -e "$session_record" ]]
 xdotool windowfocus --sync "$session_window"
 xdotool key --clearmodifiers ctrl+t
 sleep 0.15
@@ -648,7 +653,11 @@ if gdbus call --session --dest "$name" --object-path /org/freedesktop/FileManage
   echo 'ShowItems returned success without selecting an item' >&2
   exit 1
 fi
-grep -Fq 'The requested native item was not found in its parent folder' "$root/reveal-missing.log"
+if ! grep -Fq 'GDBus.Error:org.freedesktop.DBus.Error.Failed:' "$root/reveal-missing.log" ||
+   ! grep -Fq 'requested native item was not found in its parent folder' "$root/reveal-missing.log"; then
+  cat "$root/reveal-missing.log" >&2
+  exit 1
+fi
 printf 'GTK4 X11 FileManager1: ShowItems refused to acknowledge a missing item\n'
 reveal_path="$root/bus-reveal"
 paste_path="$root/bus-copy"
