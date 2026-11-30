@@ -47,7 +47,13 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual((root / "s.gtk.bin").read_bytes(), b"short")
             self.assertTrue(json.loads((root / "s.counts.json").read_text())["errors"])
 
-    def test_original_and_recorded_dispatch_exact_master_transcript(self):
+    def test_close_reopen_selects_the_same_row_at_distinct_single_click_points(self):
+        open_x, open_y = pilot.FIRST_ROW_OPEN
+        reopen_x, reopen_y = pilot.FIRST_ROW_REOPEN
+        self.assertEqual(open_y, reopen_y)
+        self.assertGreaterEqual(abs(reopen_x - open_x), 40)
+
+    def test_original_and_recorded_dispatch_exact_close_reopen_transcript(self):
         for traced in (False, True):
             with self.subTest(traced=traced), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
@@ -76,12 +82,13 @@ class EvidenceTests(unittest.TestCase):
                                    "read_end", lambda *a, **kw: None, None)
                 def key(k):
                     return ("key", "--clearmodifiers", "--delay", "0", k)
-                click = ("mousemove", "--window", "11", "350", "72", "click", "1")
+                first_click = ("mousemove", "--window", "11", "350", "72", "click", "1")
+                reopen_click = ("mousemove", "--window", "11", "390", "72", "click", "1")
                 self.assertEqual(calls, [
                     ("getwindowpid", "11"), ("windowfocus", "--sync", "11"), ("sleep", 0.25),
-                    click, key("space"), ("getwindowpid", "22"), ("windowfocus", "--sync", "22"),
+                    first_click, key("space"), ("getwindowpid", "22"), ("windowfocus", "--sync", "22"),
                     key("ctrl+Page_Down"), key("ctrl+Page_Down"), key("Escape"),
-                    ("windowfocus", "--sync", "11"), click, key("Down"), key("Down"), key("Down"),
+                    ("windowfocus", "--sync", "11"), reopen_click, key("Down"), key("Down"), key("Down"),
                     key("space"), ("getwindowpid", "33"),
                 ])
 

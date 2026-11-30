@@ -2,7 +2,7 @@ name: Quick Preview X11 race diagnostic
 
 on:
   push:
-    branches: [master]
+    branches: [master, ci/rust-preflight]
     paths:
       - '.github/workflows/quick-preview-race.yml'
       - 'crates/jwm_files/src/preview_race.rs'

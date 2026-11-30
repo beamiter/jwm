@@ -30,6 +30,15 @@ TRACE = re.compile(rb"JWM preview trace id=(\d+) phase=(\w+) elapsed_us=(\d+)(.*
 # Cyan is reached only by the last gesture. An earlier yellow frame must never
 # satisfy the final pixel oracle while a later input is still being processed.
 REVERSE_STEPS = (1, 1, 1, -1, -1, 1, 1, 1, 1)
+# Both points select the first list row. A fast reopen must not turn the
+# second selection into a GTK double-click that launches the image handler.
+FIRST_ROW_OPEN = (350, 72)
+FIRST_ROW_REOPEN = (390, 72)
+
+
+def click_first_row(inputs, listing, point):
+    x, y = point
+    inputs.xdo("mousemove", "--window", str(listing), str(x), str(y), "click", "1")
 
 
 def trace_events(path):
@@ -178,7 +187,7 @@ def session(binary, images, report, name, emit, prefetch="1"):
             listing = owned_window(r"^JWM Files · .*/images$", pid, inputs)
             inputs.xdo("windowfocus", "--sync", str(listing))
             time.sleep(0.25)
-            inputs.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
+            click_first_row(inputs, listing, FIRST_ROW_OPEN)
             inputs.key("space")
             preview = owned_window(r"^JWM Files · Preview$", pid, inputs)
             inputs.xdo("windowfocus", "--sync", str(preview))
@@ -299,7 +308,7 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
         # pilot, then select yellow explicitly in the listing before reopening.
         # A late blue completion must not bind into this new window.
         inputs.xdo("windowfocus", "--sync", str(listing))
-        inputs.xdo("mousemove", "--window", str(listing), "350", "72", "click", "1")
+        click_first_row(inputs, listing, FIRST_ROW_REOPEN)
         for _ in range(3):
             inputs.key("Down")
         offset = len(trace_events(trace))
@@ -343,6 +352,7 @@ def main():
                  binary_sha256=digest, git_sha=os.environ.get("GITHUB_SHA"),
                  renderer="cairo", backend="x11", geometry=pixels.xdo("getdisplaygeometry"),
                  trials=args.trials, loops=args.loops, scenario=args.scenario,
+                 first_row_open_xy=FIRST_ROW_OPEN, first_row_reopen_xy=FIRST_ROW_REOPEN,
                  sampled_center_points=5, physical_presentation=False,
                  race_recording=os.environ.get("JWM_PREVIEW_RACE_TRACE") == "1")
             with pixels.capture() as exposure:
