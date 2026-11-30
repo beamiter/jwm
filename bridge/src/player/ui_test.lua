@@ -110,6 +110,27 @@ local ok,err=pcall(function()
     click(828,28); click(700,128); assert(props.hwdec=='no')
     click(700,128); assert(props.hwdec=='auto-safe')
     key('jwm-panel-keys','ESC')
+    bindings['Ctrl+Alt+a']()
+    assert(overlay.data:find('No audio tracks in this file',1,true))
+    key('jwm-panel-keys','ENTER'); assert(props.aid==nil)
+    key('jwm-panel-keys','ESC')
+    props['track-list']={{type='video',id=1},{type='sub',id=1,title='Subtitle only'},
+        {type='audio',id=3,title='Dub',lang='eng',selected=true},
+        {type='audio',id=5,title='Dub',lang='jpn'},
+        {type='audio',id=9,title='',lang='',codec='aac'}}
+    click(828,28)
+    assert(overlay.data:find('Audio tracks  ·  3',1,true))
+    click(700,160)
+    assert(overlay.data:find('3 · eng · Dub',1,true))
+    assert(overlay.data:find('5 · jpn · Dub',1,true))
+    assert(overlay.data:find('9 · aac',1,true))
+    assert(not overlay.data:find('Subtitle only',1,true))
+    key('jwm-panel-keys','DOWN'); key('jwm-panel-keys','ENTER'); assert(props.aid==5)
+    click(700,192); assert(props.aid==9)
+    assert(props['playlist-pos']==0 and props.sid=='no')
+    props['track-list']={}; observers['track-list']()
+    key('jwm-panel-keys','ENTER'); assert(props.aid==9,'empty panel cannot switch stale tracks')
+    key('jwm-panel-keys','ESC')
     -- Custom transport controls must apply real playback commands.
     click(34,568); assert(props.pause)
     click(76,568); assert(props.mute)

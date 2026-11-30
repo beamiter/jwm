@@ -192,6 +192,22 @@ local function step_queue(delta)
     if repeating('loop-playlist') and #list>1 then target=target % #list end
     if target>=0 and target<#list then mp.set_property_number('playlist-pos',target) end
 end
+local function audio_tracks()
+    local tracks = {}
+    for _, track in ipairs(mp.get_property_native('track-list', {})) do
+        if track.type == 'audio' then tracks[#tracks+1] = track end
+    end
+    return tracks
+end
+local function audio_label(track)
+    -- Put the number and language first so long or repeated titles stay distinguishable.
+    local label = tostring(track.id)
+    if track.lang and track.lang ~= '' then label = label..' · '..track.lang end
+    local name = track.title
+    if not name or name == '' then name = track.codec end
+    if name and name ~= '' then label = label..' · '..name end
+    return label
+end
 local function items()
     if panel == 'Playback' then
         local shuffled=mp.get_property_native('shuffle',false)
@@ -230,6 +246,14 @@ local function items()
             end
         end
         return list
+    elseif panel == 'Audio tracks' then
+        local list = {}
+        for _, track in ipairs(audio_tracks()) do
+            local id = track.id
+            list[#list+1] = {label=audio_label(track), current=track.selected,
+                action=function() mp.set_property_number('aid', id) end}
+        end
+        return list
     elseif panel == 'Speed' then
         local list = {}
         for _, speed in ipairs({0.5, 0.75, 1, 1.25, 1.5, 1.75, 2}) do
@@ -241,7 +265,7 @@ local function items()
         return list
     elseif panel == 'Settings' then
         local hw = mp.get_property('hwdec', 'no') ~= 'no'
-        return {
+        local list = {
             {label='Hardware decoding  ·  '..(hw and 'Auto' or 'Off'), current=hw,
                 action=function() mp.set_property('hwdec', hw and 'no' or 'auto-safe') end},
             {label='Always on top', current=mp.get_property_native('ontop',false),
@@ -253,6 +277,12 @@ local function items()
             {label='Top bar  ·  '..bar_modes.top, action=function() cycle_bar_mode('top') end},
             {label='Bottom bar  ·  '..bar_modes.bottom, action=function() cycle_bar_mode('bottom') end},
         }
+        local count = #audio_tracks()
+        if count > 1 then
+            table.insert(list, 2, {label='Audio tracks  ·  '..count,
+                action=function() toggle('Audio tracks') end})
+        end
+        return list
     end
     return {}
 end
@@ -461,7 +491,7 @@ draw = function()
         button(tools_x,header_y,94,bh,nil,function() toggle('Subtitles') end,'Subtitles · S',panel=='Subtitles')
         icon('subtitles',tools_x+11,header_y+8,C.white,16)
         text(tools_x+35,header_y+9,'Subtitles',11,C.white)
-        button(tools_x+96,header_y,34,bh,'settings',function() toggle('Settings') end,'Playback settings',panel=='Settings')
+        button(tools_x+96,header_y,34,bh,'settings',function() toggle('Settings') end,'Playback settings',panel=='Settings' or panel=='Audio tracks')
         local files_x = tools_x-94
         rect(files_x,header_y,82,bh,C.panel,65,7)
         button(files_x,header_y,40,bh,'folder',open_files,'Open files · Ctrl+O')
@@ -530,7 +560,9 @@ draw = function()
                 text(x+43,ry+7,title(item.label,30),13,item.current and C.blue or C.white)
             end
         end
-        if #list==0 then
+        if #list==0 and panel=='Audio tracks' then
+            text(x+rw/2,y+126,'No audio tracks in this file',16,C.white,8)
+        elseif #list==0 then
             text(x+rw/2,y+126,'Your queue is empty',16,C.white,8)
             text(x+rw/2,y+156,'Open a file to start watching.',12,C.muted,8)
             button(x+rw/2-25,y+172,50,36,'folder',open_files,'Open files')
@@ -594,6 +626,7 @@ mp.set_key_bindings({
 },'jwm-panel-keys','force')
 mp.add_key_binding('l','jwm-queue',function() toggle('Queue') end)
 mp.add_key_binding('s','jwm-subtitles',function() toggle('Subtitles') end)
+mp.add_key_binding('Ctrl+Alt+a','jwm-audio-tracks',function() toggle('Audio tracks') end)
 mp.add_key_binding('Ctrl+o','jwm-open',open_files)
 mp.add_key_binding('Ctrl+p','jwm-playback',function() toggle('Playback') end)
 mp.add_key_binding('r','jwm-repeat',cycle_repeat)
@@ -621,7 +654,7 @@ mp.add_key_binding('mouse_leave','jwm-pointer-leave',function()
     for _,bar in ipairs({'top','bottom'}) do near_edge[bar]=false; revealed[bar]=-math.huge end
     draw()
 end)
-for _,property in ipairs({'osd-dimensions','playlist','track-list','sid','hwdec','pause','fullscreen',
+for _,property in ipairs({'osd-dimensions','playlist','track-list','sid','aid','hwdec','pause','fullscreen',
     'idle-active','duration','volume','mute','speed','ontop','sub-visibility','window-maximized',
     'loop-file','loop-playlist','shuffle','play-direction','playlist-pos'}) do
     mp.observe_property(property,'native',draw)

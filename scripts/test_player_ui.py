@@ -23,10 +23,12 @@ class PlayerUI(unittest.TestCase):
         self.path = Path(self.directory.name)
         self.log = open(self.path / 'mpv.log', 'w+')
         self.addCleanup(self.log.close)
-        self.xvfb = subprocess.Popen(['Xvfb', '-displayfd', '1', '-screen', '0', '960x600x24'],
+        self.xvfb = subprocess.Popen(['Xvfb', '-displayfd', '1', '-screen', '0', '960x600x24', '-nolisten', 'tcp'],
                                      stdout=subprocess.PIPE, stderr=self.log)
         self.addCleanup(self.stop, self.xvfb)
-        display = ':' + self.xvfb.stdout.readline().decode().strip()
+        display_number = self.xvfb.stdout.readline().decode().strip()
+        self.assertTrue(display_number.isdecimal(), 'Private Xvfb did not start')
+        display = ':' + display_number
         self.display_name = display
         self.xvfb.stdout.close()
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
@@ -269,6 +271,43 @@ class PlayerUI(unittest.TestCase):
         self.assertNotIn('Lua error', log)
         self.assertNotIn('stack traceback', log)
         self.assertEqual(self.mpv.returncode, 0)
+
+    def test_choose_audio_tracks_without_replacing_playback(self):
+        path = self.path / 'dual.mkv'
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(self.path / 'one.mp4'),
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=30',
+                        '-f', 'lavfi', '-i', 'sine=frequency=880:duration=30',
+                        '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
+                        '-c:v', 'copy', '-c:a', 'aac',
+                        '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=jpn',
+                        '-metadata:s:a:0', 'title=Dub', '-metadata:s:a:1', 'title=Dub',
+                        str(path)], check=True)
+        self.command('set_property', 'pause', True)
+        self.command('loadfile', str(path), 'replace')
+        tracks = self.wait('track-list',
+                           lambda v: [t.get('lang') for t in v or [] if t['type'] == 'audio']
+                           == ['eng', 'jpn'])
+        first, second = [t['id'] for t in tracks if t['type'] == 'audio']
+        self.wait('aid', lambda value: value == first)
+        self.command('loadfile', str(self.path / 'one.mp4'), 'append')
+        queue = self.wait('playlist', lambda value: len(value or []) == 2)
+        queue_ids = [entry['id'] for entry in queue]
+        position = self.command('get_property', 'playlist-pos')
+        self.command('seek', 11, 'absolute+exact')
+        self.wait('time-pos', lambda v: v is not None and abs(v - 11) < .2)
+        self.click(828, 28)  # Settings
+        self.click(700, 160)  # Audio tracks
+        self.command('keypress', 'DOWN')
+        self.command('keypress', 'ENTER')
+        self.wait('aid', lambda value: value == second)
+        self.click(700, 128)  # First audio track
+        self.wait('aid', lambda value: value == first)
+        self.assertEqual(self.command('get_property', 'playlist-pos'), position)
+        self.assertEqual([entry['id'] for entry in self.command('get_property', 'playlist')],
+                         queue_ids)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.assertAlmostEqual(self.command('get_property', 'time-pos'), 11, delta=.2)
+        self.assert_lua_healthy()
 
     def test_repeat_queue_order_shuffle_and_actual_reverse_playback(self):
         self.command('set_property', 'pause', True)
