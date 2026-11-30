@@ -472,9 +472,9 @@ watches for the next component to appear. Every two seconds an idle watch
 checks the directory identity and the bookmark file’s identity, size and
 timestamps. Replacing an ancestor, retargeting a directory symlink or writing
 through a hard link in another directory triggers a fresh read. An unchanged
-file only needs a metadata check. If the watch cannot be installed or its
-wait fails, the worker retries after two seconds. Collapsing the section
-interrupts the wait and stops the worker.
+readable file only needs a metadata check. If a file read, watch setup or
+watch wait fails with an I/O error, the worker retries after two seconds.
+Collapsing the section interrupts the wait and stops the worker.
 
 The optional installed-file-manager pilot gives Nemo and Nautilus separate
 Xvfb displays, D-Bus sessions, and temporary profiles. Each application writes

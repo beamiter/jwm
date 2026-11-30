@@ -155,3 +155,79 @@ fn failed_watch_setup_recovers_and_its_retry_is_interruptible() {
     }
     fs::remove_dir_all(config).unwrap();
 }
+
+#[test]
+fn armed_worker_retries_read_after_fd_pressure_eases() {
+    use std::process::Command;
+
+    const CHILD: &str = "JWM_BOOKMARK_FD_PRESSURE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test =
+            "gtk_bookmarks::resource_tests::armed_worker_retries_read_after_fd_pressure_eases";
+        let output = Command::new("prlimit")
+            .arg("--nofile=64:64")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(&format!("test {test} ... ok")),
+            "isolated FD-pressure test: {output:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("jwm-watch-emfile-{}", std::process::id()));
+    let gtk = dir.join("gtk-3.0");
+    fs::create_dir_all(&gtk).unwrap();
+    fs::write(gtk.join("bookmarks"), b"file:///keep").unwrap();
+    let (peer, stop) = UnixStream::pair().unwrap();
+    let (tx, snapshots) = mpsc::channel();
+    let mut held = Vec::new();
+    loop {
+        match fs::File::open("/dev/null") {
+            Ok(file) => {
+                held.push(file);
+                assert!(held.len() <= 64, "missing child FD limit");
+            }
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(24)); // Linux EMFILE
+                break;
+            }
+        }
+    }
+    // Enough for the parent and inotify, but not the extra verified-read FDs.
+    held.truncate(held.len() - 2);
+    let path = dir.clone();
+    let worker = std::thread::spawn(move || {
+        run_worker_with_metadata(
+            &path,
+            &stop,
+            &Cancellation::default(),
+            Duration::from_millis(50),
+            |file| fs::symlink_metadata(file),
+            |data| {
+                if !held.is_empty() {
+                    assert!(data.is_err());
+                    assert_eq!(
+                        worker_resources(&path).1,
+                        1,
+                        "watch is armed during failed read"
+                    );
+                    held.clear(); // No change to the watched file or directory.
+                }
+                tx.send(data).unwrap();
+            },
+        );
+    });
+    let timeout = Duration::from_secs(4);
+    assert!(snapshots.recv_timeout(timeout).unwrap().is_err());
+    let recovered = snapshots.recv_timeout(timeout);
+    drop(peer);
+    worker.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(recovered.unwrap().unwrap()[0].path, Path::new("/keep"));
+}

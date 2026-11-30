@@ -31,6 +31,7 @@ pub(super) struct Bookmark {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BookmarkError {
     Changed,
+    ReadFailed,
     Unavailable,
 }
 
@@ -39,7 +40,7 @@ impl BookmarkError {
         if error.kind() == io::ErrorKind::NotFound {
             Self::Changed
         } else {
-            Self::Unavailable
+            Self::ReadFailed
         }
     }
 }
@@ -192,6 +193,9 @@ fn run_worker_with_metadata(
         if cancel.check().is_err() {
             return;
         }
+        // Descriptor pressure and other read errors can clear without a
+        // change to the directory or leaf version.
+        let retry_read = data == Err(BookmarkError::ReadFailed);
         if current && previous.as_ref() != Some(&data) {
             previous = Some(data.clone());
             publish(data);
@@ -207,6 +211,7 @@ fn run_worker_with_metadata(
                     // this parent. Compare metadata before rereading contents.
                     Ok(Some(DirectoryChange::Unchanged))
                         if current
+                            && !retry_read
                             && armed.is_current(&parent)
                             && leaf_version(&fs::symlink_metadata(&file)) == version => {}
                     Ok(Some(_)) => continue 'reload,
