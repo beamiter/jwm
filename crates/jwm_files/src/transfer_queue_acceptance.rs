@@ -224,6 +224,22 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
             (button.widget_name() == "jwm-files-transfer-queue").then_some(button)
         })
         .unwrap();
+    // Wayland popups are mapped asynchronously. Wait for each open and
+    // close rather than inspecting labels that remain in a hidden popover.
+    let open_queue = || {
+        queue_menu.popup();
+        until(
+            || queue_menu.popover().is_some_and(|popup| popup.is_mapped()),
+            "queue popup mapped",
+        );
+    };
+    let close_queue = || {
+        queue_menu.popdown();
+        until(
+            || queue_menu.popover().is_none_or(|popup| !popup.is_mapped()),
+            "queue popup unmapped",
+        );
+    };
     for (index, (name, cut, destination)) in [
         (copied_name, false, second.as_path()),
         (std::ffi::OsStr::new("cut.txt"), true, moved.as_path()),
@@ -244,14 +260,14 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
             || queue_menu.label().as_deref() == Some(count.as_str()),
             "queued task count",
         );
-        queue_menu.popup();
+        open_queue();
         until(
             || queued_details().len() == index + 1,
             "the next immutable job entered the queue",
         );
-        queue_menu.popdown();
+        close_queue();
     }
-    queue_menu.popup();
+    open_queue();
     until(
         || {
             queued_details().len() == 5
@@ -276,19 +292,19 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
     assert!(!second.join(copied_name).exists());
     assert!(!moved.join("cut.txt").exists());
     assert!(source.join("cut.txt").exists());
-    let remove_row = named_labels(&window, "jwm-files-transfer-queued-detail")
-        .into_iter()
-        .find(|label| label.text().contains(removed.to_str().unwrap()))
-        .unwrap();
-    let remove_button = descendants(&remove_row.parent().unwrap())
-        .into_iter()
-        .find_map(|widget| {
+    let find_remove = || {
+        let row = named_labels(&window, "jwm-files-transfer-queued-detail")
+            .into_iter()
+            .find(|label| label.is_mapped() && label.text().contains(removed.to_str().unwrap()))?
+            .parent()?;
+        descendants(&row).into_iter().find_map(|widget| {
             let button = widget.downcast::<gtk::Button>().ok()?;
-            (button.widget_name() == "jwm-files-transfer-remove").then_some(button)
+            (button.widget_name() == "jwm-files-transfer-remove" && button.is_mapped())
+                .then_some(button)
         })
-        .unwrap();
-    until(|| remove_button.is_mapped(), "queued task remove control");
-    remove_button.emit_clicked();
+    };
+    until(|| find_remove().is_some(), "queued task remove control");
+    find_remove().unwrap().emit_clicked();
     until(
         || queued_details().len() == 4,
         "removed request left the queue",
@@ -299,7 +315,7 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
             .any(|line| line.contains(removed.to_str().unwrap()))
     );
 
-    queue_menu.popdown();
+    close_queue();
     navigate(&external_target);
     let clipboard = gtk::prelude::WidgetExt::display(&window).clipboard();
     let external_uris = format!("cut\n{}", gio::File::for_path(&external).uri()).into_bytes();
@@ -314,7 +330,7 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
         || queue_menu.label().as_deref() == Some("等待中的传输（5）"),
         "external cut reserved its place in the queue",
     );
-    queue_menu.popup();
+    open_queue();
     until(
         || {
             named_labels(&window, "jwm-files-transfer-queued-detail")
@@ -328,7 +344,7 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
         },
         "external cut source was pinned before it became ready",
     );
-    queue_menu.popdown();
+    close_queue();
     fs::remove_file(&external).unwrap();
     fs::write(&external, b"external replacement must stay").unwrap();
     let external_replacement = fs::metadata(&external).unwrap();
@@ -405,7 +421,7 @@ fn queued_transfers_keep_sources_destinations_and_fifo_order() {
     );
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 
-    queue_menu.popup();
+    open_queue();
     let history = named_labels(&window, "jwm-files-transfer-recent-result")
         .into_iter()
         .map(|label| label.text().to_string())
