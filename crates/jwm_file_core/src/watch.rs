@@ -21,6 +21,9 @@ impl DirectoryChange {
             *self = Self::Invalidated;
         } else if *self == Self::Unchanged
             && (flags.contains(ReadFlags::QUEUE_OVERFLOW)
+                // Directory permissions can change access to the selected
+                // child without changing either inode or naming the child.
+                || (event_name.is_none() && flags.contains(ReadFlags::ATTRIB))
                 || target.is_none_or(|target| event_name == Some(target)))
         {
             *self = Self::Dirty;
@@ -276,6 +279,26 @@ impl IndexWatchSet {
 mod child_watch_tests {
     use super::*;
     use std::{fs, os::unix::net::UnixStream};
+
+    #[test]
+    fn directory_permission_changes_refresh_the_selected_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("jwm-watch-chmod-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let name = OsStr::new("bookmarks");
+        fs::write(dir.join(name), b"file:///folder").unwrap();
+        let watch = DirectoryWatch::new(&DirectoryHandle::open(&dir).unwrap()).unwrap();
+        // Lose and regain search permission without moving the directory or
+        // writing the file. Both events have the directory's wd and no name.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = watch.read_change_matching(Some(name)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let restored = watch.read_change_matching(Some(name)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(denied, DirectoryChange::Dirty);
+        assert_eq!(restored, DirectoryChange::Dirty);
+    }
 
     #[test]
     fn overflow_without_a_name_rescans_and_never_masks_invalidation() {

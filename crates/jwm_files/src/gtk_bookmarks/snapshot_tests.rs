@@ -29,6 +29,7 @@ fn replacement_during_load_never_publishes_the_obsolete_leaf() {
                 &worker_config,
                 &stop,
                 &Cancellation::default(),
+                IDENTITY_CHECK_INTERVAL,
                 |file| {
                     lookups += 1;
                     if case == "after-read" && lookups == 2 {

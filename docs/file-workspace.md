@@ -459,11 +459,13 @@ label and complete target path to accessibility tools.
 An unreadable or oversized list is reported without navigating anywhere.
 While the section is expanded, changes to the shared bookmark file refresh
 it automatically. If part of the configuration path is missing, the worker
-watches for the next component to appear. While idle it checks the watched
-directory’s identity every two seconds, so replacing an ancestor or retargeting
-a directory symlink also refreshes the list. This check does not reread the
-bookmark file when the directory is unchanged. Collapsing the section stops
-the worker. If watch setup fails, expand the section again to reload.
+watches for the next component to appear. Every two seconds an idle watch
+checks the directory identity and the bookmark file’s identity, size and
+timestamps. Replacing an ancestor, retargeting a directory symlink or writing
+through a hard link in another directory triggers a fresh read. An unchanged
+file only needs a metadata check. If the watch cannot be installed or its
+wait fails, the worker retries after two seconds. Collapsing the section
+interrupts the wait and stops the worker.
 
 The optional installed-file-manager pilot gives Nemo and Nautilus separate
 Xvfb displays, D-Bus sessions, and temporary profiles. Each application writes

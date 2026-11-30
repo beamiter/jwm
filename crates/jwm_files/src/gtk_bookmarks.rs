@@ -2,7 +2,8 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Read},
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -161,6 +162,7 @@ fn run_worker(
         config,
         stop,
         cancel,
+        IDENTITY_CHECK_INTERVAL,
         |path| fs::symlink_metadata(path),
         publish,
     );
@@ -170,62 +172,71 @@ fn run_worker_with_metadata(
     config: &Path,
     stop: &UnixStream,
     cancel: &Cancellation,
+    interval: Duration,
     mut metadata: impl FnMut(&Path) -> io::Result<fs::Metadata>,
     mut publish: impl FnMut(Snapshot),
 ) {
     let parent = config.join("gtk-3.0");
     let file = parent.join("bookmarks");
-    let mut read = || {
+    let mut previous = None;
+    'reload: while cancel.check().is_ok() {
+        let armed = Armed::new(&parent).ok();
         let before = metadata(&file);
         let version = leaf_version(&before);
         let data = load(&parent, cancel, before);
         // A pinned fd can still contain valid bytes after its name has been
         // replaced. Also verify empty/error observations before publishing.
-        let data =
-            if data != Err(BookmarkError::Changed) && leaf_version(&metadata(&file)) != version {
-                Err(BookmarkError::Changed)
-            } else {
-                data
-            };
-        (version, data)
-    };
-    let mut previous = None;
-    while cancel.check().is_ok() {
-        let armed = Armed::new(&parent).ok();
-        let (mut version, mut data) = read();
-        if data == Err(BookmarkError::Changed) && armed.is_none() && cancel.check().is_ok() {
-            (version, data) = read();
-        }
+        let current = data != Err(BookmarkError::Changed)
+            && leaf_version(&metadata(&file)) == version
+            && armed.as_ref().is_none_or(|watch| watch.is_current(&parent));
         if cancel.check().is_err() {
             return;
         }
-        // An obsolete file read must not evict still-present focused rows.
-        // Retry it or a changed directory on the next event or deadline.
-        let current = armed
-            .as_ref()
-            .is_none_or(|watch| data != Err(BookmarkError::Changed) && watch.is_current(&parent));
         if current && previous.as_ref() != Some(&data) {
             previous = Some(data.clone());
             publish(data);
         }
-        let Some(armed) = armed else {
-            return;
-        };
-        loop {
-            let deadline = Instant::now() + IDENTITY_CHECK_INTERVAL;
-            match armed
-                .watch
-                .wait_for_child_change_until(stop, armed.child, Some(deadline))
-            {
-                // Writes through a hard link in another directory do not
-                // generate a named child event here. Stat without rereading.
-                Ok(Some(DirectoryChange::Unchanged))
-                    if current
-                        && armed.is_current(&parent)
-                        && leaf_version(&fs::symlink_metadata(&file)) == version => {}
-                Ok(Some(_)) => break,
-                Ok(None) | Err(_) => return,
+        if let Some(armed) = armed {
+            loop {
+                let deadline = Instant::now() + interval;
+                match armed
+                    .watch
+                    .wait_for_child_change_until(stop, armed.child, Some(deadline))
+                {
+                    // A write through an external hard link has no event for
+                    // this parent. Compare metadata before rereading contents.
+                    Ok(Some(DirectoryChange::Unchanged))
+                        if current
+                            && armed.is_current(&parent)
+                            && leaf_version(&fs::symlink_metadata(&file)) == version => {}
+                    Ok(Some(_)) => continue 'reload,
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
             }
+        }
+        // Watch setup or polling failed. Let the same expanded subscription
+        // recover without spinning, and let a collapse interrupt the delay.
+        if !retry_after_watch_error(stop, interval) {
+            return;
+        }
+    }
+}
+
+fn retry_after_watch_error(mut stop: &UnixStream, interval: Duration) -> bool {
+    if stop.set_read_timeout(Some(interval)).is_err() {
+        return false;
+    }
+    loop {
+        match stop.read(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                );
+            }
+            Ok(_) => return false,
         }
     }
 }
@@ -395,7 +406,15 @@ fn render(
             button.set_widget_name("jwm-files-gtk-bookmark-row");
             update_row(&button, &path, &label, show_location);
             let (open, destination) = (open.clone(), path.clone());
-            button.connect_clicked(move |_| open(destination.clone()));
+            let pane = pane.downgrade();
+            button.connect_clicked(move |button| {
+                if pane
+                    .upgrade()
+                    .is_some_and(|pane| pane.is_expanded() && button.is_ancestor(&pane))
+                {
+                    open(destination.clone());
+                }
+            });
             list.insert_child_after(&button, previous.as_ref());
             BookmarkRow {
                 button,
@@ -551,6 +570,7 @@ mod tests {
                 &worker_config,
                 &stop,
                 &Cancellation::default(),
+                IDENTITY_CHECK_INTERVAL,
                 |file| {
                     let metadata = fs::symlink_metadata(file)?;
                     if metadata.ino() == first_inode

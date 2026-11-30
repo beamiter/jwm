@@ -1,15 +1,16 @@
 use std::{
     fs,
     os::unix::net::UnixStream,
+    path::Path,
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use super::{Cancellation, run_worker};
+use super::{Cancellation, run_worker_with_metadata};
 
 // The native lifecycle test runs alone in a mapped, idle X11 process. Linux
 // truncates the worker's pthread name to the first 15 bytes in task/<tid>/comm.
-pub(super) fn worker_resources() -> (usize, usize, usize) {
+pub(super) fn worker_resources(config: &Path) -> (usize, usize, usize, usize) {
     let threads = fs::read_dir("/proc/self/task")
         .unwrap()
         .flatten()
@@ -18,6 +19,7 @@ pub(super) fn worker_resources() -> (usize, usize, usize) {
         .count();
     let mut watches = 0;
     let mut sockets = 0;
+    let mut config_fds = 0;
     for target in fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
@@ -26,8 +28,9 @@ pub(super) fn worker_resources() -> (usize, usize, usize) {
         let name = target.as_os_str().as_encoded_bytes();
         watches += usize::from(name == b"anon_inode:inotify");
         sockets += usize::from(name.starts_with(b"socket:["));
+        config_fds += usize::from(target.starts_with(config));
     }
-    (threads, watches, sockets)
+    (threads, watches, sockets, config_fds)
 }
 
 #[test]
@@ -58,12 +61,21 @@ fn real_queue_overflow_reloads_snapshot_after_target_event_is_lost() {
     let path = config.clone();
     let worker = std::thread::spawn(move || {
         let mut gate = Some(gate);
-        run_worker(&path, &worker_stop, &Cancellation::default(), |data| {
-            published.send(data).unwrap();
-            if let Some(gate) = gate.take() {
-                gate.recv().unwrap();
-            }
-        });
+        run_worker_with_metadata(
+            &path,
+            &worker_stop,
+            &Cancellation::default(),
+            // The eight-second receive must succeed through inotify before
+            // periodic identity reconciliation can discover the change.
+            Duration::from_secs(60),
+            |path| fs::symlink_metadata(path),
+            |data| {
+                published.send(data).unwrap();
+                if let Some(gate) = gate.take() {
+                    gate.recv().unwrap();
+                }
+            },
+        );
     });
 
     let receive = || {
@@ -86,5 +98,60 @@ fn real_queue_overflow_reloads_snapshot_after_target_event_is_lost() {
     assert_eq!(receive()[0].path, std::path::Path::new("/after"));
     drop(stop);
     worker.join().unwrap();
+    fs::remove_dir_all(config).unwrap();
+}
+
+#[test]
+fn failed_watch_setup_recovers_and_its_retry_is_interruptible() {
+    use super::{BookmarkError, parse};
+    use std::os::unix::fs::symlink;
+
+    let config = std::env::temp_dir().join(format!("jwm-watch-retry-{}", std::process::id()));
+    fs::create_dir(&config).unwrap();
+    let gtk = config.join("gtk-3.0");
+    // A real ELOOP from opening the watch target, even for a privileged runner.
+    symlink("gtk-3.0", &gtk).unwrap();
+    let timeout = Duration::from_secs(5);
+    for (repair, interval) in [
+        (false, Duration::from_secs(60)),
+        (true, Duration::from_millis(50)),
+    ] {
+        let (peer, stop) = UnixStream::pair().unwrap();
+        let (tx, snapshots) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let path = config.clone();
+        let worker = std::thread::spawn(move || {
+            run_worker_with_metadata(
+                &path,
+                &stop,
+                &Cancellation::default(),
+                interval,
+                |file| fs::symlink_metadata(file),
+                |data| tx.send(data).unwrap(),
+            );
+            finished.send(()).unwrap();
+        });
+        assert_eq!(
+            snapshots.recv_timeout(timeout).unwrap(),
+            Err(BookmarkError::Unavailable)
+        );
+        if repair {
+            // Publish a complete directory without a missing-file window.
+            let ready = config.join("ready");
+            fs::create_dir(&ready).unwrap();
+            fs::write(ready.join("bookmarks"), b"file:///after").unwrap();
+            let next = config.join("next");
+            symlink("ready", &next).unwrap();
+            fs::rename(next, &gtk).unwrap();
+            assert_eq!(
+                snapshots.recv_timeout(timeout).unwrap(),
+                Ok(parse("file:///after"))
+            );
+        }
+        drop(peer);
+        // On the first pass the retry timeout is twelve times this bound.
+        done.recv_timeout(timeout).unwrap();
+        worker.join().unwrap();
+    }
     fs::remove_dir_all(config).unwrap();
 }
