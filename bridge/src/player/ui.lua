@@ -100,9 +100,24 @@ local function cycle_bars()
     mp.osd_message('Bars: '..mode..' · H hides / restores',2)
     draw()
 end
+local function audio_tracks()
+    local tracks = {}
+    for _, track in ipairs(mp.get_property_native('track-list', {})) do
+        if track.type == 'audio' then tracks[#tracks+1] = track end
+    end
+    return tracks
+end
 local function toggle(name)
     panel = panel ~= name and name or nil
     offset, selected = 0, 1
+    if panel == 'Audio tracks' then
+        for row, track in ipairs(audio_tracks()) do
+            if track.selected then
+                selected, offset = row, math.max(0, row - PAGE_ROWS)
+                break
+            end
+        end
+    end
     draw()
 end
 local function repeating(name)
@@ -191,13 +206,6 @@ local function step_queue(delta)
     local target=pos+delta
     if repeating('loop-playlist') and #list>1 then target=target % #list end
     if target>=0 and target<#list then mp.set_property_number('playlist-pos',target) end
-end
-local function audio_tracks()
-    local tracks = {}
-    for _, track in ipairs(mp.get_property_native('track-list', {})) do
-        if track.type == 'audio' then tracks[#tracks+1] = track end
-    end
-    return tracks
 end
 local function audio_label(track)
     -- Put the number and language first so long or repeated titles stay distinguishable.

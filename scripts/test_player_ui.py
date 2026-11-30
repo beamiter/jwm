@@ -300,7 +300,16 @@ class PlayerUI(unittest.TestCase):
         self.command('keypress', 'DOWN')
         self.command('keypress', 'ENTER')
         self.wait('aid', lambda value: value == second)
-        self.click(700, 128)  # First audio track
+        self.command('keypress', 'ESC')
+        self.command('keypress', 'Ctrl+Alt+a')
+        self.command('keypress', 'ENTER')
+        until = time.monotonic() + .35
+        while time.monotonic() < until:
+            self.assertEqual(self.command('get_property', 'aid'), second)
+            time.sleep(.025)
+        # A later deliberate change proves the keyboard is in the reopened panel.
+        self.command('keypress', 'UP')
+        self.command('keypress', 'ENTER')
         self.wait('aid', lambda value: value == first)
         self.assertEqual(self.command('get_property', 'playlist-pos'), position)
         self.assertEqual([entry['id'] for entry in self.command('get_property', 'playlist')],

@@ -128,6 +128,19 @@ local ok,err=pcall(function()
     key('jwm-panel-keys','DOWN'); key('jwm-panel-keys','ENTER'); assert(props.aid==5)
     click(700,192); assert(props.aid==9)
     assert(props['playlist-pos']==0 and props.sid=='no')
+    -- The checked track and the actionable keyboard focus must agree on
+    -- reopen, even if the active track starts off the first page.
+    key('jwm-panel-keys','ESC')
+    props['track-list']={{type='video',id=1},{type='sub',id=1}}
+    for i=1,10 do
+        table.insert(props['track-list'],{type='audio',id=i,selected=i==9})
+    end
+    props.aid=9
+    bindings['Ctrl+Alt+a']()
+    key('jwm-panel-keys','ENTER'); assert(props.aid==9,'open focuses the active audio track')
+    key('jwm-panel-keys','DOWN')
+    key('jwm-panel-keys','ENTER'); assert(props.aid==10)
+    props.aid=9
     props['track-list']={}; observers['track-list']()
     key('jwm-panel-keys','ENTER'); assert(props.aid==9,'empty panel cannot switch stale tracks')
     key('jwm-panel-keys','ESC')
