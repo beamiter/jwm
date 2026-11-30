@@ -804,11 +804,11 @@ def begin_release(settings, state, action, drop_session_override=False, preserve
                 desired = current
         if drop_session_override and record and settings.get("session_only"):
             document = MimeFile(unpacked(current))
-            installed = MimeFile(unpacked(record["after"]))
-            if document.tokens(DEFAULT) == installed.tokens(DEFAULT):
+            selected = document.tokens(DEFAULT) or []
+            if selected and selected[0] == APP_ID:
                 # A later generic choice is masked by this still-owned desktop
-                # key. Relinquish it instead of resurrecting a legacy fallback
-                # which would mask the user's newer choice in exactly the same way.
+                # key even if its fallback list changed. Relinquish the key;
+                # removing only JWM would leave a fallback masking the new choice.
                 document.set_raw(DEFAULT, None)
                 desired = packed(document.data(), current["mode"]) if current["data"] is not None else current
         keys = record["keys"] if record else list(GROUPS)
@@ -822,10 +822,40 @@ def begin_release(settings, state, action, drop_session_override=False, preserve
              "baseline": list(baseline.values()), "pending": pending}
     save_state(settings, state)
     checkpoint("journal:" + action)
-    finish_release(settings, state)
+    finish_release(settings, state, drop_session_override, preserve_session_choice)
 
 
-def finish_release(settings, state):
+def release_mime_snapshot(settings, state, record, current,
+                          drop_session_override=False, preserve_session_choice=False):
+    desired = merged(record["before"], record["after"], current, record["keys"])
+    # A file still absent before the original transition may need creation.
+    if same(current, record["before"]):
+        desired = record["after"]
+    if settings.get("session_only") and state["baseline"]:
+        document = MimeFile(unpacked(current))
+        before = MimeFile(unpacked(record["before"]))
+        after = MimeFile(unpacked(record["after"]))
+        selected = document.tokens(DEFAULT)
+        selects_jwm = bool(selected) and selected[0] == APP_ID
+        restored_by_us = (before.tokens(DEFAULT) != after.tokens(DEFAULT)
+                          and selected == after.tokens(DEFAULT))
+        if preserve_session_choice and not selects_jwm and not restored_by_us:
+            # A non-JWM selection can arrive after the plan was saved. Automatic
+            # suspension must preserve its exact bytes, including a JWM fallback.
+            # Explicit disable/uninstall still remove only our contributions.
+            desired = current
+        if ((drop_session_override or later_session_choice(settings, state))
+                and desired["data"] is not None and (selects_jwm or restored_by_us)):
+            # Also relinquish an old fallback restored by this pending release,
+            # since it would otherwise hide a newer lower-priority selection.
+            document.set_raw(DEFAULT, None)
+            desired = packed(document.data(), current["mode"]) if current["data"] is not None else current
+    if state["phase"] == "uninstall":
+        desired = remove_own_references(desired)
+    return desired
+
+
+def finish_release(settings, state, drop_session_override=False, preserve_session_choice=False):
     action = state["phase"]
     if action == "uninstall":
         refresh_uninstall(settings, state)
@@ -843,33 +873,30 @@ def finish_release(settings, state):
             replace_snapshot(path, current, desired)
             checkpoint(f"file:{action}:{index}")
             continue
-        desired = merged(record["before"], record["after"], current, record["keys"])
-        # A file still absent before the original transition may need creation.
-        if same(current, record["before"]):
-            desired = record["after"]
-        if settings.get("session_only") and state["baseline"] and later_session_choice(settings, state):
-            # A choice can arrive after the release plan was journaled, or after
-            # its old fallback was restored but before the journal was removed.
-            # Recheck the lower-priority keys on recovery as well as on startup.
-            document = MimeFile(unpacked(current))
-            installed = MimeFile(unpacked(state["baseline"][0]["after"]))
-            before = MimeFile(unpacked(record["before"]))
-            after = MimeFile(unpacked(record["after"]))
-            selected = document.tokens(DEFAULT)
-            restored_by_us = (before.tokens(DEFAULT) != after.tokens(DEFAULT)
-                              and selected == after.tokens(DEFAULT))
-            if desired["data"] is not None and (selected == installed.tokens(DEFAULT) or restored_by_us):
-                document.set_raw(DEFAULT, None)
-                desired = (packed(document.data(), current["mode"])
-                           if current["data"] is not None else current)
-        if action == "uninstall":
-            desired = remove_own_references(desired)
+        desired = release_mime_snapshot(settings, state, record, current,
+                                        drop_session_override, preserve_session_choice)
         if not same(current, record["before"]) or not same(desired, record["after"]):
             record = new_record(path, current, desired, record["keys"])
             state["pending"][index] = record
             save_state(settings, state)
         replace_snapshot(path, current, desired)
         checkpoint(f"file:{action}:{index}")
+    if settings.get("session_only") and state["baseline"]:
+        # Recheck after the last file write before discarding recovery evidence.
+        # An external editor need not crash our process to change a generic
+        # choice while an old scoped fallback is being restored.
+        for index, record in enumerate(state["pending"]):
+            if is_service_record(record):
+                continue
+            path = Path(record["path"])
+            current = read_snapshot(path)
+            desired = release_mime_snapshot(settings, state, record, current,
+                                            drop_session_override, preserve_session_choice)
+            if not same(current, desired):
+                state["pending"][index] = new_record(path, current, desired, record["keys"])
+                save_state(settings, state)
+                replace_snapshot(path, current, desired)
+                checkpoint(f"reconcile:{action}:{index}")
     if action == "uninstall":
         # Do not release a packaging/removal caller while a concurrent editor
         # has reintroduced references. Keep the journal for another recovery.
@@ -942,7 +969,7 @@ def release_one(settings, action="disable", drop_override=False, preserve_choice
     state = load_state(settings)
     if state and state["phase"] in ("disable", "uninstall"):
         previous_action = state["phase"]
-        finish_release(settings, state)
+        finish_release(settings, state, drop_override, preserve_choice)
         if action == "uninstall" and previous_action != "uninstall":
             begin_release(settings, None, "uninstall")
     elif state or action == "uninstall":

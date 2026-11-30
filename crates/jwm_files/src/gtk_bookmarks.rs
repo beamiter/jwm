@@ -2,7 +2,8 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Read},
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -11,6 +12,7 @@ use std::{
 
 use jwm_file_core::{
     Cancellation, DirectoryChange, DirectoryHandle, DirectoryWatch, FileIdentity, PreviewError,
+    PreviewVersion,
 };
 
 use crate::wake::Wake;
@@ -29,6 +31,7 @@ pub(super) struct Bookmark {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BookmarkError {
     Changed,
+    ReadFailed,
     Unavailable,
 }
 
@@ -37,22 +40,23 @@ impl BookmarkError {
         if error.kind() == io::ErrorKind::NotFound {
             Self::Changed
         } else {
-            Self::Unavailable
+            Self::ReadFailed
         }
     }
 }
 
 type Snapshot = Result<Vec<Bookmark>, BookmarkError>;
 
-fn load(
-    config: &Path,
-    cancel: &Cancellation,
-    metadata: &mut impl FnMut(&Path) -> io::Result<fs::Metadata>,
-) -> Snapshot {
-    let parent = config.join("gtk-3.0");
+fn leaf_version(metadata: &io::Result<fs::Metadata>) -> Result<PreviewVersion, io::ErrorKind> {
+    metadata
+        .as_ref()
+        .map(PreviewVersion::from)
+        .map_err(io::Error::kind)
+}
+
+fn load(parent: &Path, cancel: &Cancellation, metadata: io::Result<fs::Metadata>) -> Snapshot {
     let name = OsStr::new("bookmarks");
-    let file = parent.join(name);
-    let metadata = match metadata(&file) {
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(BookmarkError::Unavailable),
@@ -64,9 +68,9 @@ fn load(
         device: metadata.dev(),
         inode: metadata.ino(),
     };
-    let handle = DirectoryHandle::open(&parent).map_err(BookmarkError::after_metadata)?;
+    let handle = DirectoryHandle::open(parent).map_err(BookmarkError::after_metadata)?;
     let data = handle
-        .read_text_preview(&parent, name, expected, cancel)
+        .read_text_preview(parent, name, expected, cancel)
         .map_err(|error| match error {
             PreviewError::Changed | PreviewError::NotRegular => BookmarkError::Changed,
             PreviewError::Io(error) => BookmarkError::after_metadata(error),
@@ -159,6 +163,7 @@ fn run_worker(
         config,
         stop,
         cancel,
+        IDENTITY_CHECK_INTERVAL,
         |path| fs::symlink_metadata(path),
         publish,
     );
@@ -168,42 +173,75 @@ fn run_worker_with_metadata(
     config: &Path,
     stop: &UnixStream,
     cancel: &Cancellation,
+    interval: Duration,
     mut metadata: impl FnMut(&Path) -> io::Result<fs::Metadata>,
     mut publish: impl FnMut(Snapshot),
 ) {
     let parent = config.join("gtk-3.0");
+    let file = parent.join("bookmarks");
     let mut previous = None;
-    while cancel.check().is_ok() {
+    'reload: while cancel.check().is_ok() {
         let armed = Armed::new(&parent).ok();
-        let mut data = load(config, cancel, &mut metadata);
-        if data == Err(BookmarkError::Changed) && armed.is_none() && cancel.check().is_ok() {
-            data = load(config, cancel, &mut metadata);
-        }
+        let before = metadata(&file);
+        let version = leaf_version(&before);
+        let data = load(&parent, cancel, before);
+        // A pinned fd can still contain valid bytes after its name has been
+        // replaced. Also verify empty/error observations before publishing.
+        let current = data != Err(BookmarkError::Changed)
+            && leaf_version(&metadata(&file)) == version
+            && armed.as_ref().is_none_or(|watch| watch.is_current(&parent));
         if cancel.check().is_err() {
             return;
         }
-        // An obsolete file read must not evict still-present focused rows.
-        // Retry it or a changed directory on the next event or deadline.
-        let current = armed
-            .as_ref()
-            .is_none_or(|watch| data != Err(BookmarkError::Changed) && watch.is_current(&parent));
+        // Descriptor pressure and other read errors can clear without a
+        // change to the directory or leaf version.
+        let retry_read = data == Err(BookmarkError::ReadFailed);
         if current && previous.as_ref() != Some(&data) {
             previous = Some(data.clone());
             publish(data);
         }
-        let Some(armed) = armed else {
-            return;
-        };
-        loop {
-            let deadline = Instant::now() + IDENTITY_CHECK_INTERVAL;
-            match armed
-                .watch
-                .wait_for_child_change_until(stop, armed.child, Some(deadline))
-            {
-                Ok(Some(DirectoryChange::Unchanged)) if current && armed.is_current(&parent) => {}
-                Ok(Some(_)) => break,
-                Ok(None) | Err(_) => return,
+        if let Some(armed) = armed {
+            loop {
+                let deadline = Instant::now() + interval;
+                match armed
+                    .watch
+                    .wait_for_child_change_until(stop, armed.child, Some(deadline))
+                {
+                    // A write through an external hard link has no event for
+                    // this parent. Compare metadata before rereading contents.
+                    Ok(Some(DirectoryChange::Unchanged))
+                        if current
+                            && !retry_read
+                            && armed.is_current(&parent)
+                            && leaf_version(&fs::symlink_metadata(&file)) == version => {}
+                    Ok(Some(_)) => continue 'reload,
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
             }
+        }
+        // Watch setup or polling failed. Let the same expanded subscription
+        // recover without spinning, and let a collapse interrupt the delay.
+        if !retry_after_watch_error(stop, interval) {
+            return;
+        }
+    }
+}
+
+fn retry_after_watch_error(mut stop: &UnixStream, interval: Duration) -> bool {
+    if stop.set_read_timeout(Some(interval)).is_err() {
+        return false;
+    }
+    loop {
+        match stop.read(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                );
+            }
+            Ok(_) => return false,
         }
     }
 }
@@ -373,7 +411,15 @@ fn render(
             button.set_widget_name("jwm-files-gtk-bookmark-row");
             update_row(&button, &path, &label, show_location);
             let (open, destination) = (open.clone(), path.clone());
-            button.connect_clicked(move |_| open(destination.clone()));
+            let pane = pane.downgrade();
+            button.connect_clicked(move |button| {
+                if pane
+                    .upgrade()
+                    .is_some_and(|pane| pane.is_expanded() && button.is_ancestor(&pane))
+                {
+                    open(destination.clone());
+                }
+            });
             list.insert_child_after(&button, previous.as_ref());
             BookmarkRow {
                 button,
@@ -515,6 +561,7 @@ mod tests {
         let first = config.join("first-save");
         let second = config.join("second-save");
         fs::write(&first, b"file:///keep First").unwrap();
+        let first_inode = fs::symlink_metadata(&first).unwrap().ino();
         fs::write(&second, b"file:///keep Latest").unwrap();
         let (peer, stop) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -523,17 +570,17 @@ mod tests {
         let worker_unlink = unlink.clone();
         let worker = thread::spawn(move || {
             let mut replace = Some(second);
-            let mut initial = true;
             let mut stale = None;
             run_worker_with_metadata(
                 &worker_config,
                 &stop,
                 &Cancellation::default(),
+                IDENTITY_CHECK_INTERVAL,
                 |file| {
                     let metadata = fs::symlink_metadata(file)?;
-                    if initial {
-                        initial = false;
-                    } else if let Some(second) = replace.take() {
+                    if metadata.ino() == first_inode
+                        && let Some(second) = replace.take()
+                    {
                         // Real second atomic save between lstat and descriptor validation.
                         fs::rename(second, file)?;
                         stale = Some(metadata.clone());
@@ -642,3 +689,6 @@ mod tests {
 
 #[cfg(test)]
 mod resource_tests;
+
+#[cfg(test)]
+mod snapshot_tests;

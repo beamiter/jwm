@@ -117,6 +117,103 @@ class SessionChoiceTests(unittest.TestCase):
     def test_real_xdg_mime_choice_hidden_by_session_override_is_revealed(self):
         self.assert_tool_choice_revealed(["xdg-mime", "default", LATER, MIME])
 
+    def changed_jwm_first_scope(self, case, explicit=False):
+        case.control("enable-jwm-session")
+        if explicit:
+            case.control("enable")
+        # Changing a fallback does not select another manager: JWM remains the
+        # first candidate until the later desktop-tool selection below.
+        _fixture.put_value(case.override, "Default Applications", JWM + ";" + PREVIOUS + ";")
+        _fixture.put_value(case.override, "Default Applications", PREVIOUS + ";", "text/markdown")
+        case.override.chmod(0o640)
+        self.assertEqual(_fixture.values(case.override, "Default Applications"), [JWM, PREVIOUS])
+        case.assert_default(JWM)
+
+    def assert_changed_scope_choice_revealed(self, case, generic, explicit=False):
+        case.assert_default(LATER)
+        self.assertEqual(case.generic.read_bytes(), generic)
+        self.assertEqual(_fixture.values(case.override, "Default Applications"), [])
+        self.assertEqual(_fixture.values(case.override, "Default Applications", "text/markdown"), [PREVIOUS])
+        self.assertEqual(stat.S_IMODE(case.override.stat().st_mode), 0o640)
+        self.assert_suspended(case)
+        self.assertFalse((case.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+        if explicit:
+            self.assertTrue((case.state / "jwm-files/default-handler-v1/state.json").exists())
+            self.assertTrue((case.data / "dbus-1/services/org.freedesktop.FileManager1.service").exists())
+        for _ in range(2):
+            case.control("enable-jwm-session")
+            case.assert_default(LATER)
+            self.assertEqual(case.generic.read_bytes(), generic)
+
+    def test_later_gio_choice_releases_automatic_scope_with_changed_fallbacks(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                case = self.new_profile()
+                self.changed_jwm_first_scope(case, explicit)
+                case.command(["gio", "mime", MIME, LATER])
+                generic = case.generic.read_bytes()
+                case.assert_default(JWM)
+                case.control("enable-jwm-session")
+                self.assert_changed_scope_choice_revealed(case, generic, explicit)
+                case.control("disable")
+                case.assert_default(LATER)
+                case.control("enable-jwm-session")
+                case.assert_default(LATER)
+
+    @unittest.skipUnless(shutil.which("xdg-mime"), "xdg-mime is required for this integration test")
+    def test_later_xdg_choice_releases_automatic_scope_with_changed_fallbacks(self):
+        case = self.case
+        self.changed_jwm_first_scope(case)
+        case.command(["xdg-mime", "default", LATER, MIME])
+        generic = case.generic.read_bytes()
+        case.assert_default(JWM)
+        case.control("enable-jwm-session")
+        self.assert_changed_scope_choice_revealed(case, generic)
+
+    def test_changed_fallback_release_recovers_each_persistent_boundary(self):
+        for explicit in (False, True):
+            for stage in ("policy:disable", "journal:disable", "file:disable:0", "commit:disable"):
+                for recovery in ("recover", "enable-jwm-session"):
+                    with self.subTest(explicit=explicit, stage=stage, recovery=recovery):
+                        case = self.new_profile()
+                        self.changed_jwm_first_scope(case, explicit)
+                        case.command(["gio", "mime", MIME, LATER])
+                        generic = case.generic.read_bytes()
+                        case.interrupted_control("enable-jwm-session", stage)
+                        case.control(recovery)
+                        self.assert_changed_scope_choice_revealed(case, generic, explicit)
+
+    def test_pending_automatic_release_preserves_new_non_jwm_scoped_choice(self):
+        for changed_fallback in (False, True):
+            for stage in ("journal:disable", "file:disable:0"):
+                for recovery in ("recover", "enable-jwm-session"):
+                    with self.subTest(changed_fallback=changed_fallback, stage=stage, recovery=recovery):
+                        case = self.new_profile()
+                        if changed_fallback:
+                            self.changed_jwm_first_scope(case)
+                        else:
+                            case.control("enable-jwm-session")
+                            _fixture.put_value(case.override, "Default Applications", PREVIOUS + ";", "text/markdown")
+                            case.override.chmod(0o640)
+                        case.command(["gio", "mime", MIME, LATER])
+                        generic = case.generic.read_bytes()
+                        case.interrupted_control("enable-jwm-session", stage)
+                        # The scoped selection now deliberately outranks the
+                        # generic choice. Keep even its retained JWM fallback
+                        # and formatting, including after the old key was gone.
+                        _fixture.put_value(case.override, "Default Applications", PREVIOUS + ";" + JWM + ";")
+                        case.override.write_bytes(case.override.read_bytes().replace(
+                            b"inode/directory = ", b"inode/directory\t=\t"))
+                        chosen = case.override.read_bytes()
+                        case.control(recovery)
+                        case.assert_default(PREVIOUS)
+                        self.assertEqual(case.override.read_bytes(), chosen)
+                        self.assertEqual(case.generic.read_bytes(), generic)
+                        self.assertEqual(stat.S_IMODE(case.override.stat().st_mode), 0o640)
+                        self.assert_suspended(case)
+                        case.control("enable-jwm-session")
+                        self.assertEqual(case.override.read_bytes(), chosen)
+
     def test_later_data_directory_choice_is_revealed_without_rewriting_it(self):
         case = self.case
         case.inherited.unlink()
@@ -465,6 +562,60 @@ class SessionChoiceTests(unittest.TestCase):
                     self.assert_suspended(case)
                     case.control("enable-jwm-session")
                     case.assert_default(LATER)
+
+    def late_gio_during_legacy_release(self, case, stop=""):
+        self.legacy_session(case)
+        receipt = case.root / "later-generic-choice.bin"
+        loader = (
+            "import importlib.machinery, importlib.util, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "loader = importlib.machinery.SourceFileLoader('late_choice_probe', sys.argv[1])\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(module)\n"
+            "def choose(stage):\n"
+            "    if stage == 'file:disable:0':\n"
+            "        subprocess.run(['gio', 'mime', 'inode/directory', sys.argv[2]], "
+            "check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+            "        generic = Path(os.environ['XDG_CONFIG_HOME']) / 'mimeapps.list'\n"
+            "        Path(sys.argv[3]).write_bytes(generic.read_bytes())\n"
+            "    if stage == sys.argv[4]: os._exit(73)\n"
+            "module.checkpoint = choose\n"
+            "sys.exit(module.main(['disable', '--json']))\n"
+        )
+        result = case.command([sys.executable, "-c", loader, str(_fixture.HELPER),
+                               LATER, str(receipt), stop], check=False)
+        self.assertEqual(result.returncode, 73 if stop else 0, result.stdout + result.stderr)
+        return receipt.read_bytes()
+
+    def assert_late_release_choice(self, case, generic):
+        case.assert_default(LATER)
+        self.assertEqual(case.generic.read_bytes(), generic)
+        self.assertEqual(_fixture.values(case.override, "Default Applications"), [])
+        self.assertEqual(_fixture.values(case.override, "Default Applications", "text/plain"), [LATER])
+        self.assertTrue(case.override.read_bytes().startswith(b"# original user settings\r\n"))
+        self.assertEqual(stat.S_IMODE(case.override.stat().st_mode), 0o640)
+        self.assertFalse((case.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+        self.assert_suspended(case)
+        case.control("enable-jwm-session")
+        case.assert_default(LATER)
+        self.assertEqual(case.generic.read_bytes(), generic)
+
+    def test_late_generic_choice_during_release_is_reconciled_before_commit(self):
+        case = self.case
+        generic = self.late_gio_during_legacy_release(case)
+        self.assert_late_release_choice(case, generic)
+
+    def test_late_generic_choice_reconciliation_can_resume_after_interruption(self):
+        for recovery in ("recover", "enable-jwm-session"):
+            with self.subTest(recovery=recovery):
+                case = self.new_profile()
+                generic = self.late_gio_during_legacy_release(case, "reconcile:disable:0")
+                report = json.loads(case.control("status").stdout)
+                self.assertEqual(report["state"], "interrupted")
+                self.assertEqual(report["session_policy"], "disabled")
+                case.control(recovery)
+                self.assert_late_release_choice(case, generic)
 
     def test_policy_only_review_token_cannot_recover_a_later_disable_cycle(self):
         case = self.case

@@ -3710,10 +3710,10 @@ mod wayland_acceptance {
 
         let watch_config = root.join("live-bookmark-config");
         fs::create_dir(&watch_config).unwrap();
-        let opened = Rc::new(RefCell::new(None));
+        let opened = Rc::new(RefCell::new(Vec::new()));
         let pane = gtk_bookmarks::install(watch_config.clone(), {
             let opened = opened.clone();
-            move |path| *opened.borrow_mut() = Some(path)
+            move |path| opened.borrow_mut().push(path)
         });
         let live = gtk::Window::builder()
             .title("JWM Files live bookmark keyboard fixture")
@@ -3758,7 +3758,7 @@ mod wayland_acceptance {
             "bookmarks refreshed after atomic replacement",
         );
         row_for(&right).unwrap().emit_clicked();
-        assert_eq!(opened.borrow().as_deref(), Some(right.as_path()));
+        assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&right));
         assert_eq!(fs::read(&source).unwrap(), encode(&right).as_bytes());
 
         pane.set_expanded(false);
@@ -3772,8 +3772,7 @@ mod wayland_acceptance {
             "GTK4 X11 live bookmarks: first creation, atomic replacement and reopen kept exact paths read-only"
         );
 
-        // Use real XTEST Space, scoped to the PID-owned test window, rather
-        // than directly emitting a GtkButton click for the keyboard contract.
+        // Scope real XTEST keyboard input to the PID-owned test window.
         let display = std::env::var_os("DISPLAY").unwrap();
         assert_eq!(
             std::env::var_os("JWM_FILE_BOOKMARK_PRIVATE_DISPLAY"),
@@ -3831,16 +3830,40 @@ mod wayland_acceptance {
         );
         assert_eq!(row_for(&left).unwrap(), focused);
         assert!(focused.is_focus());
-        *opened.borrow_mut() = None;
-        xdo(&["key", "--clearmodifiers", "space"]);
-        until(
-            || opened.borrow().as_deref() == Some(left.as_path()),
-            "real Space still opens the exact focused bookmark",
+        assert_eq!(
+            focused.prev_sibling().and_downcast::<gtk::Button>(),
+            row_for(&sibling)
         );
+        let released = Rc::new(Cell::new(None));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_released({
+            let released = released.clone();
+            move |_, key, _, _| released.set(Some(key))
+        });
+        live.add_controller(keys);
+        for (name, key) in [
+            ("space", gtk::gdk::Key::space),
+            ("Return", gtk::gdk::Key::Return),
+        ] {
+            opened.borrow_mut().clear();
+            released.set(None);
+            xdo(&["key", "--clearmodifiers", name]);
+            until(
+                || released.get() == Some(key) && !opened.borrow().is_empty(),
+                "key release and bookmark activation",
+            );
+            assert_eq!(
+                opened.borrow().as_slice(),
+                std::slice::from_ref(&left),
+                "{name}"
+            );
+        }
+        println!("GTK4 X11 live bookmarks: Return opened the reordered focused path exactly once");
 
         // Removing the focused row moves focus to the expander, not another
         // same-name folder. Space must not navigate to the surviving sibling.
-        *opened.borrow_mut() = None;
+        opened.borrow_mut().clear();
         write_bookmarks(&[&sibling]);
         until(
             || row_for(&left).is_none() && pane.is_focus(),
@@ -3851,7 +3874,7 @@ mod wayland_acceptance {
             || !pane.is_expanded(),
             "Space acts on the expander after deletion",
         );
-        assert!(opened.borrow().is_none());
+        assert!(opened.borrow().is_empty());
         assert_eq!(fs::read(&source).unwrap(), encode(&sibling).as_bytes());
 
         // Split a real XTEST stroke across deletion. The earlier checks press
@@ -3879,18 +3902,7 @@ mod wayland_acceptance {
             let invalid_click = invalid_click.clone();
             move |_| invalid_click.set(true)
         });
-        let released = Rc::new(Cell::new(false));
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_released({
-            let released = released.clone();
-            move |_, key, _, _| {
-                if key == gtk::gdk::Key::space {
-                    released.set(true);
-                }
-            }
-        });
-        live.add_controller(keys);
+        released.set(None);
         xdo(&["keydown", "space"]);
         until(|| armed.get(), "real Space down reached the focused button");
         write_bookmarks(&[&sibling]);
@@ -3901,11 +3913,16 @@ mod wayland_acceptance {
         // GTK can complete a long press before the watcher delivers removal.
         // The original target was valid then. Start the release assertion at
         // detachment; the signal observers also catch any earlier wrong click.
-        assert!(opened.borrow().as_deref().is_none_or(|path| path == left));
-        *opened.borrow_mut() = None;
+        assert!(
+            opened.borrow().is_empty() || opened.borrow().as_slice() == std::slice::from_ref(&left)
+        );
+        opened.borrow_mut().clear();
         xdo(&["keyup", "space"]);
-        until(|| released.get(), "Space release reached the window");
-        assert!(opened.borrow().is_none());
+        until(
+            || released.get() == Some(gtk::gdk::Key::space),
+            "Space release reached the window",
+        );
+        assert!(opened.borrow().is_empty());
         assert!(!invalid_click.get());
 
         live.close();

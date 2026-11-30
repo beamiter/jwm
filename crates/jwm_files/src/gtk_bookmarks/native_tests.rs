@@ -32,8 +32,9 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
         .unwrap()
         .as_nanos();
     let config = std::env::temp_dir().join(format!("jwm-bookmark-{}-{nonce}", std::process::id()));
-    let gtk_dir = config.join("gtk-3.0");
     fs::create_dir(&config).unwrap();
+    let config = config.canonicalize().unwrap();
+    let gtk_dir = config.join("gtk-3.0");
     fs::create_dir(&gtk_dir).unwrap();
     let replace = |data: &str| {
         let temp = gtk_dir.join("replacement");
@@ -44,9 +45,13 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
     // Each receipt is sent AFTER the real worker writes its mailbox and signals
     // GTK. Blocking on this channel deliberately leaves the GTK context idle.
     let (published, receipt) = mpsc::channel();
+    let opened = Rc::new(RefCell::new(Vec::new()));
     let pane = install_notifying(
         config.clone(),
-        |_| panic!("unexpected navigation"),
+        {
+            let opened = opened.clone();
+            move |path| opened.borrow_mut().push(path)
+        },
         move || {
             published.send(()).unwrap();
         },
@@ -87,9 +92,21 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
         }
     });
     until(|| painted.get(), "first native frame");
+    let retired = list.first_child().and_downcast::<gtk::Button>().unwrap();
     pane.set_expanded(false);
-    until(|| worker_resources().0 == 0, "warmup worker exited");
-    let baseline = worker_resources();
+    // Deliver a retained widget's clicked signal directly so the assertion is
+    // independent of when a particular GTK backend cancels a key activation.
+    retired.emit_clicked();
+    assert!(opened.borrow().is_empty());
+    let resources = || worker_resources(&config);
+    until(|| resources().0 == 0, "warmup worker exited");
+    let baseline = resources();
+    assert_eq!(baseline.3, 0, "warmup retained a bookmark source FD");
+    {
+        let _dir = fs::File::open(&gtk_dir).unwrap();
+        let _file = fs::File::open(gtk_dir.join("bookmarks")).unwrap();
+        assert_eq!(resources().3, 2, "fixture directory and file FDs visible");
+    }
     let children = list.observe_children();
     let additions = Rc::new(RefCell::new(Vec::new()));
     children.connect_items_changed({
@@ -111,7 +128,7 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
         pane.set_expanded(false);
     }
     let deadline = Instant::now() + TIMEOUT;
-    while worker_resources() != baseline {
+    while resources() != baseline {
         assert!(
             Instant::now() < deadline,
             "workers or FDs retained after collapse"
@@ -129,8 +146,11 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
     );
     assert_eq!(*additions.borrow(), ["/current"]);
     let current = list.first_child().and_downcast::<gtk::Button>().unwrap();
+    assert!(retired.parent().is_none());
+    retired.emit_clicked();
+    assert!(opened.borrow().is_empty());
     assert!(outside.is_focus());
-    let live = worker_resources();
+    let live = resources();
     assert!(live.0 > baseline.0 && live.1 > baseline.1 && live.2 >= baseline.2 + 2);
 
     // Changing a retained row's label and switching to a disambiguated layout
@@ -145,10 +165,13 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
     );
     assert!(current.is_focus());
     super::assert_accessible(&current, "Same", "/current");
+    current.emit_clicked();
+    assert_eq!(opened.take(), [std::path::PathBuf::from("/current")]);
     assert!(outside.grab_focus());
     replace("file:///sibling Same\n");
     receipt.recv_timeout(TIMEOUT).unwrap();
     until(|| current.parent().is_none(), "removed row detached");
+    current.emit_clicked();
     assert!(outside.is_focus());
     assert!(
         !additions
@@ -170,10 +193,11 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     until(
-        || worker_resources() == baseline,
+        || resources() == baseline,
         "bookmark threads and FDs released",
     );
     assert!(!additions.borrow().iter().any(|s| s == "/closed"));
+    assert!(opened.borrow().is_empty());
     window.close();
     fs::remove_dir_all(config).unwrap();
 }
