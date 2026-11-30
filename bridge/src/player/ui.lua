@@ -7,6 +7,7 @@ local overlay = mp.create_osd_overlay('ass-events')
 overlay.z = 1000
 local PAGE_ROWS = 7
 local panel, offset, selected = nil, 0, 1
+local queue_selection_id
 local regions, width, height = {}, 960, 600
 local active, dragging, chooser = false, nil, nil
 local pointer_present = false
@@ -119,10 +120,12 @@ local function active_queue_row(entries)
 end
 local function toggle(name)
     panel = panel ~= name and name or nil
-    offset, selected = 0, 1
+    offset, selected, queue_selection_id = 0, 1, nil
     if panel == 'Queue' then
-        local row = active_queue_row(mp.get_property_native('playlist', {}))
-        if row then selected, offset = row, math.max(0, row - PAGE_ROWS) end
+        local entries = mp.get_property_native('playlist', {})
+        local row = active_queue_row(entries) or 1
+        selected, offset = row, math.max(0, row - PAGE_ROWS)
+        queue_selection_id = entries[row] and entries[row].id
     elseif panel == 'Audio tracks' then
         for row, track in ipairs(audio_tracks()) do
             if track.selected then
@@ -249,12 +252,21 @@ local function items()
         local entries = mp.get_property_native('playlist', {})
         local active_row = active_queue_row(entries)
         for i, entry in ipairs(entries) do
-            local index = i - 1
+            local id = entry.id
             local _, name = utils.split_path(entry.filename or '')
-            list[#list+1] = {label=entry.title or name, current=i==active_row,
+            list[#list+1] = {label=entry.title or name, current=i==active_row, id=id,
                 action=function()
-                    mp.set_property_number('playlist-pos', index)
-                    mp.set_property('pause', 'no')
+                    -- A displayed row may outlive the playlist snapshot.
+                    -- Resolve it again instead of playing a replacement row.
+                    local current = mp.get_property_native('playlist', {})
+                    for row, value in ipairs(current) do
+                        if (id ~= nil and value.id == id) or (id == nil and row == i and value == entry) then
+                            if mp.set_property_number('playlist-pos', row - 1) then
+                                mp.set_property('pause', 'no')
+                            end
+                            return
+                        end
+                    end
                 end}
         end
         return list
@@ -309,10 +321,35 @@ local function items()
     end
     return {}
 end
+local function remember_queue_selection(list)
+    if panel == 'Queue' then
+        queue_selection_id = list[selected] and list[selected].id
+    end
+end
+local function reconcile_selection(list)
+    local removed = false
+    if panel == 'Queue' and queue_selection_id ~= nil then
+        removed = true
+        for row, item in ipairs(list) do
+            if item.id == queue_selection_id then selected = row; removed = false; break end
+        end
+    end
+    selected = clamp(selected,1,math.max(1,#list))
+    offset = clamp(offset,0,math.max(0,#list-PAGE_ROWS))
+    if panel == 'Queue' then
+        if selected<=offset then offset=selected-1 end
+        if selected>offset+PAGE_ROWS then offset=selected-PAGE_ROWS end
+        remember_queue_selection(list)
+    end
+    return removed
+end
 local function page(direction)
-    local count, previous = #items(), offset
+    local list = items()
+    reconcile_selection(list)
+    local count, previous = #list, offset
     offset = clamp(offset+direction*PAGE_ROWS,0,math.max(0,count-PAGE_ROWS))
     selected = clamp(selected+offset-previous,1,math.max(1,count))
+    remember_queue_selection(list)
     draw()
 end
 local function open_files()
@@ -567,8 +604,7 @@ draw = function()
         local x = width-rw-18
         local y = panel=='Speed' and height-rh-66 or 58
         local list = items()
-        selected = clamp(selected,1,math.max(1,#list))
-        offset = clamp(offset,0,math.max(0,#list-PAGE_ROWS))
+        reconcile_selection(list)
         rect(x-1,y-1,rw+2,rh+2,'514236',50,11)
         rect(x,y,rw,rh,C.panel,5,10)
         text(x+17,y+15,panel..(panel=='Queue' and '  ·  '..#list or ''),17,C.white)
@@ -578,7 +614,9 @@ draw = function()
             local index,ry = offset+row,y+56+(row-1)*32
             local item = list[index]
             if item then
-                button(x+8,ry,rw-16,30,nil,function() selected=index; item.action(); draw() end,nil,index==selected)
+                button(x+8,ry,rw-16,30,nil,function()
+                    selected=index; remember_queue_selection(list); item.action(); draw()
+                end,nil,index==selected)
                 if item.current then icon('check',x+17,ry+7,C.blue,15) end
                 text(x+43,ry+7,title(item.label,30),13,item.current and C.blue or C.white)
             end
@@ -635,17 +673,27 @@ end
 -- add_key_binding API's complex flag). Keep capture local to our hit regions.
 mp.set_key_bindings({{'MBTN_LEFT',function() mouse_down(); mouse_up() end,mouse_down,mouse_up}},
     'jwm-panel-mouse','force')
-local function focus_row(row)
-    selected=clamp(row,1,math.max(1,#items()))
+local function focus_row(row, relative)
+    local list=items()
+    reconcile_selection(list)
+    if relative then row=selected+row end
+    selected=clamp(row,1,math.max(1,#list))
+    remember_queue_selection(list)
     if selected<=offset then offset=selected-1 end
     if selected>offset+PAGE_ROWS then offset=selected-PAGE_ROWS end
     draw()
 end
 mp.set_key_bindings({
-    {'UP',function() focus_row(selected-1) end}, {'DOWN',function() focus_row(selected+1) end},
+    {'UP',function() focus_row(-1,true) end}, {'DOWN',function() focus_row(1,true) end},
     {'HOME',function() focus_row(1) end}, {'END',function() focus_row(math.huge) end},
     {'PGUP',function() page(-1) end}, {'PGDWN',function() page(1) end},
-    {'ENTER',function() local item=items()[selected]; if item then item.action(); draw() end end},
+    {'ENTER',function()
+        local list=items()
+        -- Do not activate a fallback row until it has been shown.
+        if reconcile_selection(list) then draw(); return end
+        local item=list[selected]
+        if item then item.action(); draw() end
+    end},
     {'ESC',function() panel=nil; draw() end},
 },'jwm-panel-keys','force')
 mp.add_key_binding('l','jwm-queue',function() toggle('Queue') end)

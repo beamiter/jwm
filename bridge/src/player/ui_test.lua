@@ -122,6 +122,47 @@ local ok,err=pcall(function()
     assert(overlay.data:find('1–7 / 300',1,true),'Home reveals the first queue rows')
     assert(props['playlist-pos']==299)
     key('jwm-panel-keys','ENTER'); assert(props['playlist-pos']==0)
+    -- A playlist change while the panel is open must not replace the row
+    -- the keyboard user intends to play, even when filenames are duplicated.
+    local intended=table.remove(props.playlist,1)
+    table.insert(props.playlist,25,intended)
+    props.pause=true
+    observers.playlist()
+    assert(props.pause and props['playlist-pos']==0,'reorder must not start playback')
+    key('jwm-panel-keys','ENTER')
+    assert(props.playlist[props['playlist-pos']+1].id==intended.id,'Queue focus must follow the entry ID across a reorder')
+    table.insert(props.playlist,1,table.remove(props.playlist,25))
+    observers.playlist()
+
+    -- Draw the first hit region, then change the decoder queue without
+    -- delivering its observer first. Click still targets the drawn ID.
+    key('jwm-panel-keys','HOME')
+    pointer(700,128)
+    local mouse_target=table.remove(props.playlist,1)
+    table.insert(props.playlist,25,mouse_target)
+    key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    assert(props.playlist[props['playlist-pos']+1].id==mouse_target.id,'stale hit must resolve moved ID')
+    table.insert(props.playlist,1,table.remove(props.playlist,25))
+    observers.playlist()
+
+    key('jwm-panel-keys','HOME')
+    pointer(700,128)
+    local removed=table.remove(props.playlist,1)
+    local replacement={id=301,filename=removed.filename}
+    table.insert(props.playlist,1,replacement)
+    props.pause=true
+    local position=props['playlist-pos']
+    key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    assert(props.pause and props['playlist-pos']==position,'removed hit must not activate identical filename')
+    props.playlist[1]=removed
+    observers.playlist()
+    key('jwm-panel-keys','HOME')
+    props.playlist[1]=replacement
+    key('jwm-panel-keys','ENTER')
+    assert(props.pause and props['playlist-pos']==position,'Enter must not activate an as-yet-unseen fallback row')
+    props.playlist[1]=removed
+    observers.playlist()
+
     key('jwm-panel-keys','ESC'); assert(not groups['jwm-panel-keys'].enabled)
     props.playlist[246].playing=false
     click(682,28); click(700,128); assert(props['playlist-pos']==0)
