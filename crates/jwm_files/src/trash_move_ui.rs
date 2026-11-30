@@ -1,15 +1,17 @@
-//! Deliberate move to Home Trash from the primary file pane.
+//! Confirmed move to the source volume's Trash from the primary file pane.
 use crate::{
     MutationOutcome, MutationWork, Shared, SignalOnDrop,
     batch_copy_result::{BatchCopyReport, BatchStatus},
     copy_ui,
     selection::{self, ObservedSelection},
     trash_ui,
+    trash_undo_ui::UndoBatch,
 };
 use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{
-    Cancellation, HomeTrashWriteError, HomeTrashWriteOutcome, RegularMoveSource, trash_item_at_home,
+    CopyProgress, HomeTrashWriteError, HomeTrashWriteOutcome, RegularMoveSource, TrashLocation,
+    trash_item_at_with_undo,
 };
 use std::{
     cell::Cell,
@@ -19,8 +21,8 @@ use std::{
     thread,
 };
 
-pub(super) const OPERATION: &str = "移到主目录回收站";
-pub(super) const TITLE: &str = "JWM Files · Move to Home Trash";
+pub(super) const OPERATION: &str = "移到回收站";
+pub(super) const TITLE: &str = "JWM Files · Move to Trash";
 
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
@@ -72,7 +74,7 @@ pub(super) fn install(
         dialog.add_button(OPERATION, gtk::ResponseType::Accept);
         dialog.set_default_response(gtk::ResponseType::Cancel);
         let title = gtk::Label::new(Some(&format!(
-            "将 {} 个项目移入同一挂载点的主目录回收站。",
+            "将 {} 个项目移入来源所在卷的回收站。",
             picked.rows.len()
         )));
         title.set_wrap(true);
@@ -159,20 +161,28 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
     } else {
         format!("{} 个项目", picked.rows.len())
     };
-    let cancellation = Cancellation::default();
-    let on_worker = cancellation.clone();
     let wake = browser.wake.clone();
+    let transfer = crate::transfer_progress::Transfer::new(wake.clone(), display.clone());
+    let (on_worker, progress) = (transfer.cancel.clone(), transfer.progress.clone());
     let (send, reply) = mpsc::sync_channel(1);
     match thread::Builder::new()
-        .name("jwm-file-home-trash".into())
+        .name("jwm-file-trash".into())
         .spawn(move || {
             let _notify = SignalOnDrop(wake);
             let result = glib::DateTime::now_local()
                 .and_then(|date| date.format("%Y-%m-%dT%H:%M:%S"))
                 .map_err(|_| "无法取得本地时间，未移动文件。".to_owned())
                 .and_then(|date| {
+                    let location = TrashLocation::resolve_for_directory(
+                        &data_home,
+                        &current.path,
+                        &current.parent,
+                        &on_worker,
+                    )
+                    .map_err(|cause| error_message(HomeTrashWriteError::Refused(cause)))?;
                     let move_row = |row: &selection::ObservedRow| {
-                        trash_item_at_home(
+                        trash_item_at_with_undo(
+                            &location,
                             RegularMoveSource {
                                 parent: &current.parent,
                                 displayed_parent: &current.path,
@@ -180,31 +190,38 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
                                 identity: row.identity,
                             },
                             row.kind,
-                            &data_home,
                             date.as_str(),
                             &on_worker,
                         )
                     };
                     if let [row] = current.rows.as_slice() {
+                        progress.update(CopyProgress::Finalizing);
                         return move_row(row)
-                            .map(|outcome| match outcome {
-                                HomeTrashWriteOutcome::Moved { .. } => {
-                                    MutationOutcome::TrashMove(None)
-                                }
-                                HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
-                                    MutationOutcome::TrashMove(Some(storage_key))
-                                }
+                            .map(|(outcome, receipt)| MutationOutcome::TrashMove {
+                                undo: UndoBatch::new(&current, receipt.into_iter().collect()),
+                                unverified: match outcome {
+                                    HomeTrashWriteOutcome::Moved { .. } => None,
+                                    HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
+                                        Some(storage_key)
+                                    }
+                                },
                             })
                             .map_err(error_message);
                     }
                     let mut stop = false;
-                    let items = current.rows.iter().map(|row| {
+                    let mut undo = Vec::new();
+                    let count = current.rows.len();
+                    let items = current.rows.iter().enumerate().map(|(index, row)| {
                         let result = if stop || on_worker.check().is_err() {
                             BatchStatus::NotStarted
                         } else {
+                            progress.update_item(index, count, CopyProgress::Finalizing);
                             match move_row(row) {
-                                Ok(HomeTrashWriteOutcome::Moved { .. }) => BatchStatus::Published,
-                                Ok(HomeTrashWriteOutcome::MovedUnverified { storage_key }) => {
+                                Ok((HomeTrashWriteOutcome::Moved { .. }, receipt)) => {
+                                    undo.extend(receipt);
+                                    BatchStatus::Published
+                                }
+                                Ok((HomeTrashWriteOutcome::MovedUnverified { storage_key }, _)) => {
                                     BatchStatus::Uncertain(format!(
                                         "已执行移动，但无法核实回收站项目 {}。请检查两处。",
                                         trash_ui::display_path(&storage_key)
@@ -225,23 +242,22 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
                             || matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
                         (row.name.clone(), result)
                     });
-                    Ok(MutationOutcome::BatchOperation(
-                        BatchCopyReport::from_operations(
-                            &data_home.join("Trash"),
-                            OPERATION,
-                            items,
-                        ),
-                    ))
+                    let report =
+                        BatchCopyReport::from_operations(location.root(), OPERATION, items);
+                    Ok(MutationOutcome::TrashBatch {
+                        report,
+                        undo: UndoBatch::new(&current, undo),
+                    })
                 });
             let _ = send.send(result);
         }) {
         Ok(_) => {
             browser.mutation = Some(MutationWork {
-                parent: picked.parent.clone(),
+                directory_identity: picked.parent.identity(),
                 path: picked.path.clone(),
                 operation: OPERATION,
                 reply,
-                copy: Some((cancellation, display.clone())),
+                copy: Some(transfer),
             });
             copy_ui::notice(status, &format!("正在移到回收站：{display}"));
         }
@@ -252,10 +268,10 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
 fn error_message(error: HomeTrashWriteError) -> String {
     match error {
         HomeTrashWriteError::Refused(cause) if cause.kind() == ErrorKind::CrossesDevices => {
-            "主目录回收站不在同一挂载点，未移动文件。".into()
+            "来源卷或回收站的挂载位置已变化，未移动文件。".into()
         }
         HomeTrashWriteError::Refused(cause) if cause.kind() == ErrorKind::NotFound => {
-            "文件或用户数据目录不存在，未移动文件。".into()
+            "来源目录或回收站位置已不存在，未移动文件。".into()
         }
         HomeTrashWriteError::Refused(cause) if cause.kind() == ErrorKind::PermissionDenied => {
             "源目录或回收站权限不符合要求，未移动文件。".into()

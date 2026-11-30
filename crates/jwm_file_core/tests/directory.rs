@@ -35,6 +35,55 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn held_transfer_item_cannot_rebind_to_a_recreated_name() {
+    use jwm_file_core::{DirectoryHandle, FileIdentity};
+    use std::{
+        ffi::OsStr,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+
+    let fixture = Fixture::new();
+    let name = OsStr::new("source");
+    let shown = fixture.0.join(name);
+    let parent = DirectoryHandle::open(&fixture.0).unwrap();
+    fs::write(&shown, b"original").unwrap();
+    let metadata = fs::metadata(&shown).unwrap();
+    let expected = FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    let pinned = fs::File::from(
+        parent
+            .pin_listed_item(&fixture.0, name, expected, FileKind::Regular)
+            .unwrap(),
+    );
+    fs::remove_file(&shown).unwrap();
+    fs::write(&shown, b"replacement").unwrap();
+    assert_eq!(pinned.metadata().unwrap().ino(), expected.inode);
+    assert_ne!(fs::metadata(&shown).unwrap().ino(), expected.inode);
+    assert!(
+        parent
+            .pin_listed_item(&fixture.0, name, expected, FileKind::Regular)
+            .is_err()
+    );
+
+    let link = fixture.0.join("alias");
+    symlink(&shown, &link).unwrap();
+    let metadata = fs::symlink_metadata(&link).unwrap();
+    let identity = FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    let pinned = fs::File::from(
+        parent
+            .pin_listed_item(&fixture.0, OsStr::new("alias"), identity, FileKind::Symlink)
+            .unwrap(),
+    );
+    assert!(pinned.metadata().unwrap().is_symlink());
+}
+
 #[test]
 fn lists_directories_first_and_keeps_unicode_paths_and_sizes() {
     let root = Fixture::new();
@@ -183,6 +232,7 @@ fn indexed_scan_keeps_the_original_route_as_well_as_parent_and_item_identity() {
         relative: "branch/match".into(),
         parent: listing.local_parent.unwrap().identity(),
         item: listing.entries[0].identity.unwrap(),
+        kind: FileKind::Regular,
     };
     let (notify, ready) = mpsc::channel();
     let worker = ScanWorker::start_notifying(LocalProvider, move || {
@@ -206,6 +256,173 @@ fn indexed_scan_keeps_the_original_route_as_well_as_parent_and_item_identity() {
     fs::rename(&branch, &relocated).unwrap();
     symlink(&relocated, &branch).unwrap();
     assert!(scan().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn indexed_directory_scan_selects_the_exact_native_entry_and_checks_its_kind() {
+    use jwm_file_core::{DirectoryHandle, IndexedLocation, ScanWorker};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use std::{ffi::OsStr, sync::mpsc, time::Duration};
+
+    let root = Fixture::new();
+    let branch = root.0.join("branch");
+    fs::create_dir(&branch).unwrap();
+    let raw = OsStr::from_bytes(b"directory-\x80");
+    fs::create_dir(branch.join(raw)).unwrap();
+    fs::create_dir(branch.join("directory-�")).unwrap();
+    let listing = LocalProvider
+        .list(
+            &Location::Local(branch.clone()),
+            ListOptions::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+    let item = listing
+        .entries
+        .iter()
+        .find(|entry| entry.name == raw)
+        .unwrap()
+        .identity
+        .unwrap();
+    let observation = IndexedLocation {
+        root: root.0.clone(),
+        root_identity: DirectoryHandle::open(&root.0).unwrap().identity(),
+        relative: PathBuf::from("branch").join(raw),
+        parent: listing.local_parent.unwrap().identity(),
+        item,
+        kind: FileKind::Directory,
+    };
+    let (notify, ready) = mpsc::channel();
+    let worker = ScanWorker::start_notifying(LocalProvider, move || {
+        let _ = notify.send(());
+    })
+    .unwrap();
+    let scan = |observation: &IndexedLocation| {
+        let id = worker.submit_indexed(observation.clone(), ListOptions::default());
+        loop {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Some(reply) = worker.take_reply() {
+                assert_eq!(reply.id, id);
+                return reply.result;
+            }
+        }
+    };
+    let snapshot = scan(&observation).unwrap();
+    let selected = snapshot
+        .entries
+        .iter()
+        .filter(|entry| observation.matches(snapshot.local_parent.as_deref(), entry))
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].name, raw);
+    assert_eq!(selected[0].kind, FileKind::Directory);
+    let mut wrong_kind = observation.clone();
+    wrong_kind.kind = FileKind::Regular;
+    assert!(!wrong_kind.matches(snapshot.local_parent.as_deref(), selected[0]));
+    assert!(scan(&wrong_kind).is_err());
+    fs::rename(branch.join(raw), branch.join("retained")).unwrap();
+    symlink(branch.join("retained"), branch.join(raw)).unwrap();
+    assert!(scan(&observation).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn observed_directory_scan_keeps_native_identity_and_only_accepts_aliases_to_that_directory() {
+    use jwm_file_core::{DirectoryHandle, DirectoryOrder, ObservedDirectory, ScanWorker};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use std::{ffi::OsStr, sync::mpsc, time::Duration};
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join(OsStr::from_bytes(b"directory-%\x80"));
+    fs::create_dir(&path).unwrap();
+    for item in 0..600 {
+        fs::write(path.join(format!("item-{item:03}")), vec![b'd'; item]).unwrap();
+    }
+    fs::create_dir(path.join("child-directory")).unwrap();
+    symlink("missing", path.join("child-link")).unwrap();
+    let held = DirectoryHandle::open(&path).unwrap();
+    let observed = ObservedDirectory::capture(path.clone(), &held);
+    let alias = fixture.0.join(OsStr::from_bytes(b"alias-\x81"));
+    symlink(&path, &alias).unwrap();
+    let observed_alias = ObservedDirectory::capture(alias.clone(), &held);
+    let (notify, ready) = mpsc::channel();
+    let worker = ScanWorker::start_progressive_notifying(LocalProvider, move || {
+        let _ = notify.send(());
+    })
+    .unwrap();
+    let scan = |observed: &ObservedDirectory, order| {
+        let id = worker.submit_observed_ordered(observed.clone(), ListOptions::default(), order);
+        loop {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                worker.take_preview().is_none(),
+                "an observed route publishes only its checked final listing"
+            );
+            if let Some(reply) = worker.take_reply() {
+                assert_eq!(reply.id, id);
+                return reply.result;
+            }
+        }
+    };
+    let snapshot = scan(&observed, DirectoryOrder::NameAscending).unwrap();
+    assert_eq!(snapshot.location, Location::Local(path.clone()));
+    assert_eq!(snapshot.local_parent.unwrap().identity(), held.identity());
+    assert_eq!(snapshot.entries.len(), 602);
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.kind == FileKind::Regular)
+    );
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.kind == FileKind::Directory)
+    );
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.kind == FileKind::Symlink)
+    );
+    let alias_snapshot = scan(&observed_alias, DirectoryOrder::SizeDescending).unwrap();
+    assert_eq!(
+        alias_snapshot.local_parent.unwrap().identity(),
+        held.identity()
+    );
+    assert_eq!(
+        alias_snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.kind == FileKind::Regular)
+            .unwrap()
+            .name,
+        OsStr::new("item-599")
+    );
+
+    // Retain the actual directory handle while replacing the route, so the
+    // old inode cannot be recycled into a false match during this regression.
+    let retained = fixture.0.join("retained-directory");
+    fs::rename(&path, &retained).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("replacement-only"), b"different directory").unwrap();
+    assert_ne!(
+        DirectoryHandle::open(&path).unwrap().identity(),
+        held.identity()
+    );
+    assert!(scan(&observed, DirectoryOrder::NameAscending).is_err());
+    assert!(scan(&observed_alias, DirectoryOrder::SizeDescending).is_err());
+    fs::remove_file(&alias).unwrap();
+    symlink(&retained, &alias).unwrap();
+    let accepted = scan(&observed_alias, DirectoryOrder::ModifiedDescending).unwrap();
+    assert_eq!(accepted.entries.len(), 602);
+    assert_eq!(accepted.local_parent.unwrap().identity(), held.identity());
+    assert_eq!(
+        fs::read(path.join("replacement-only")).unwrap(),
+        b"different directory"
+    );
 }
 
 #[cfg(target_os = "linux")]

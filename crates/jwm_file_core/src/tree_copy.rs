@@ -1,4 +1,5 @@
 //! Bounded copy into private staging followed by one no-replace publication.
+use crate::copy::CopyProgress;
 use crate::{
     Cancellation, CopyDestination, CopyError, CopySource, DirectoryHandle, FileIdentity, FileKind,
     TreeCopyPlan, TreeCopyTargetError, check_tree_copy_target,
@@ -25,6 +26,7 @@ pub enum TreeCopyError {
     StagingChanged,
     ByteBudget,
     DestinationExists,
+    SiblingNamesExhausted,
     Cancelled,
     File(CopyError),
     Io(io::Error),
@@ -36,6 +38,8 @@ pub enum TreeCopyError {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct TreeCopyReceipt {
+    /// Identity of the held staged root before its atomic publication.
+    pub identity: FileIdentity,
     pub files: usize,
     pub directories: usize,
     pub bytes: u64,
@@ -130,6 +134,7 @@ fn fill_tree(
     staging_path: &Path,
     cancel: &Cancellation,
     created: &mut Vec<Created>,
+    progress: &dyn Fn(CopyProgress),
 ) -> Result<(usize, usize, u64), TreeCopyError> {
     let source = DirectoryHandle::open_without_symlinks(&plan.root).map_err(TreeCopyError::Io)?;
     if source.identity() != plan.identity {
@@ -159,8 +164,16 @@ fn fill_tree(
                 FileType::Directory
             }
             (FileKind::Regular, Some(observed)) => {
+                let report_file = |event| {
+                    if let CopyProgress::Staging { completed, .. } = event {
+                        progress(CopyProgress::Staging {
+                            completed: bytes.saturating_add(completed).min(measurement.bytes),
+                            total: measurement.bytes,
+                        });
+                    }
+                };
                 let result = target
-                    .copy_with_observation(
+                    .copy_with_observation_progress(
                         CopySource {
                             parent: &origin,
                             displayed_parent: &plan.root.join(relative_parent),
@@ -173,6 +186,7 @@ fn fill_tree(
                         },
                         cancel,
                         Some(*observed),
+                        Some(&report_file),
                     )
                     .map_err(|error| match error {
                         CopyError::Cancelled => TreeCopyError::Cancelled,
@@ -180,6 +194,10 @@ fn fill_tree(
                     })?;
                 files += 1;
                 bytes += result.bytes;
+                progress(CopyProgress::Staging {
+                    completed: bytes,
+                    total: measurement.bytes,
+                });
                 FileType::RegularFile
             }
             (FileKind::Symlink, Some(_)) => {
@@ -311,17 +329,96 @@ pub fn copy_tree_no_replace(
     name: &OsStr,
     cancel: &Cancellation,
 ) -> Result<TreeCopyReceipt, TreeCopyError> {
+    copy_tree_no_replace_with_progress(plan, target, displayed_target, name, cancel, &|_| {})
+}
+
+/// Report staged logical bytes and the final publication phase on the worker.
+/// Reaching the staged total does not establish publication or copy success.
+pub fn copy_tree_no_replace_with_progress(
+    plan: &TreeCopyPlan,
+    target: &DirectoryHandle,
+    displayed_target: &Path,
+    name: &OsStr,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+) -> Result<TreeCopyReceipt, TreeCopyError> {
+    copy_tree_with_naming(
+        plan,
+        target,
+        displayed_target,
+        name,
+        false,
+        cancel,
+        progress,
+    )
+    .map(|(_, receipt)| receipt)
+}
+
+/// Copy once into staging, then choose a free native sibling name by bounded
+/// no-replace publication attempts. The returned name is the published leaf.
+pub fn copy_tree_keep_both_with_progress(
+    plan: &TreeCopyPlan,
+    target: &DirectoryHandle,
+    displayed_target: &Path,
+    source_name: &OsStr,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+) -> Result<(OsString, TreeCopyReceipt), TreeCopyError> {
+    copy_tree_with_naming(
+        plan,
+        target,
+        displayed_target,
+        source_name,
+        true,
+        cancel,
+        progress,
+    )
+}
+
+fn copy_tree_with_naming(
+    plan: &TreeCopyPlan,
+    target: &DirectoryHandle,
+    displayed_target: &Path,
+    name: &OsStr,
+    keep_both: bool,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+) -> Result<(OsString, TreeCopyReceipt), TreeCopyError> {
+    progress(CopyProgress::Preparing);
     if !crate::mkdir::single_name(name) || name.len() > 255 {
         return Err(TreeCopyError::InvalidName);
     }
     check(cancel)?;
     check_tree_copy_target(plan, target, displayed_target, cancel).map_err(from_target)?;
-    match child(target, name) {
-        Ok(_) => return Err(TreeCopyError::DestinationExists),
-        Err(Errno::NOENT) => {}
-        Err(e) => return Err(TreeCopyError::Io(e.into())),
+    if keep_both {
+        let mut available = false;
+        for attempt in 1..=crate::copy_names::COPY_NAMES {
+            check(cancel)?;
+            let candidate = crate::copy_names::sibling_directory_name(name, attempt);
+            match child(target, &candidate) {
+                Ok(_) => {}
+                Err(Errno::NOENT) => {
+                    available = true;
+                    break;
+                }
+                Err(error) => return Err(TreeCopyError::Io(error.into())),
+            }
+        }
+        if !available {
+            return Err(TreeCopyError::SiblingNamesExhausted);
+        }
+    } else {
+        match child(target, name) {
+            Ok(_) => return Err(TreeCopyError::DestinationExists),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(TreeCopyError::Io(e.into())),
+        }
     }
     let measurement = payload::measure(plan, cancel).map_err(from_payload)?;
+    progress(CopyProgress::Staging {
+        completed: 0,
+        total: measurement.bytes,
+    });
     same_destination(target, displayed_target)?;
     check(cancel)?;
     let stage = Stage::create(target).map_err(|error| {
@@ -354,6 +451,7 @@ pub fn copy_tree_no_replace(
         }
     };
     let staging_path = displayed_target.join(&staging_name).join(STAGED_ROOT);
+    let published_identity = tree.identity();
     let mut created = Vec::with_capacity(plan.entries.len());
     let operation = (|| {
         let counts = fill_tree(
@@ -363,7 +461,9 @@ pub fn copy_tree_no_replace(
             &staging_path,
             cancel,
             &mut created,
+            progress,
         )?;
+        progress(CopyProgress::Finalizing);
         validate_staging(&tree, &staging_path, &created, cancel)?;
         check_tree_copy_target(plan, target, displayed_target, cancel).map_err(from_target)?;
         measurement
@@ -372,22 +472,57 @@ pub fn copy_tree_no_replace(
         preserve_directory_metadata(plan, &tree)?;
         same_destination(target, displayed_target)?;
         check(cancel)?;
-        stage.publish(&tree, name).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                TreeCopyError::DestinationExists
-            } else {
-                TreeCopyError::Io(error)
+        let published_name = if keep_both {
+            let mut published = None;
+            for attempt in 1..=crate::copy_names::COPY_NAMES {
+                check(cancel)?;
+                let candidate = crate::copy_names::sibling_directory_name(name, attempt);
+                match child(target, &candidate) {
+                    Ok(_) => continue,
+                    Err(Errno::NOENT) => {}
+                    Err(error) => return Err(TreeCopyError::Io(error.into())),
+                }
+                validate_staging(&tree, &staging_path, &created, cancel)?;
+                check_tree_copy_target(plan, target, displayed_target, cancel)
+                    .map_err(from_target)?;
+                measurement
+                    .validate_current(plan, cancel)
+                    .map_err(from_payload)?;
+                same_destination(target, displayed_target)?;
+                check(cancel)?;
+                match stage.publish(&tree, &candidate) {
+                    Ok(()) => {
+                        published = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(TreeCopyError::Io(error)),
+                }
             }
-        })?;
-        Ok(counts)
+            published.ok_or(TreeCopyError::SiblingNamesExhausted)?
+        } else {
+            stage.publish(&tree, name).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    TreeCopyError::DestinationExists
+                } else {
+                    TreeCopyError::Io(error)
+                }
+            })?;
+            name.to_owned()
+        };
+        Ok((published_name, counts))
     })();
     match operation {
-        Ok((files, directories, bytes)) => Ok(TreeCopyReceipt {
-            files,
-            directories,
-            bytes,
-            staging_remains: stage.remove_empty_wrapper().err().map(|_| staging_name),
-        }),
+        Ok((name, (files, directories, bytes))) => Ok((
+            name,
+            TreeCopyReceipt {
+                identity: published_identity,
+                files,
+                directories,
+                bytes,
+                staging_remains: stage.remove_empty_wrapper().err().map(|_| staging_name),
+            },
+        )),
         Err(cause) => {
             if remove_created(&tree, &created)
                 && stage.remove_empty_tree(&tree).is_ok()
@@ -464,6 +599,245 @@ mod tests {
     }
 
     #[test]
+    fn keep_both_folder_stages_once_and_preserves_native_collisions() {
+        use std::cell::Cell;
+        let f = Fixture::new();
+        files::create_dir(f.source().join("nested")).unwrap();
+        files::write(f.source().join("nested/leaf"), b"payload").unwrap();
+        let (plan, _) = f.observe();
+        let target = DirectoryHandle::open_without_symlinks(&f.0).unwrap();
+        let original = OsStr::from_bytes(b"folder-\x80.v1");
+        for attempt in 1..=1 {
+            let name = crate::copy_names::sibling_directory_name(original, attempt);
+            files::write(f.0.join(name), b"sentinel").unwrap();
+        }
+        let preparing = Cell::new(0);
+        let finalizing = Cell::new(0);
+        let (name, receipt) = copy_tree_keep_both_with_progress(
+            &plan,
+            &target,
+            &f.0,
+            original,
+            &Cancellation::default(),
+            &|event| {
+                if event == CopyProgress::Preparing {
+                    preparing.set(preparing.get() + 1);
+                }
+                if event == CopyProgress::Finalizing {
+                    finalizing.set(finalizing.get() + 1);
+                    // A competing destination arrives after the payload was
+                    // staged. It must be retained without staging again.
+                    files::write(
+                        f.0.join(crate::copy_names::sibling_directory_name(original, 2)),
+                        b"sentinel",
+                    )
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(name.as_bytes(), b"folder-\x80.v1 (copy 3)");
+        assert_eq!(
+            receipt,
+            TreeCopyReceipt {
+                identity: DirectoryHandle::open_without_symlinks(&f.0.join(&name))
+                    .unwrap()
+                    .identity(),
+                files: 1,
+                directories: 2,
+                bytes: 7,
+                staging_remains: None
+            }
+        );
+        assert_eq!(preparing.get(), 1);
+        assert_eq!(finalizing.get(), 1);
+        assert_eq!(
+            files::read(f.0.join(name).join("nested/leaf")).unwrap(),
+            b"payload"
+        );
+        for attempt in 1..=2 {
+            assert_eq!(
+                files::read(f.0.join(crate::copy_names::sibling_directory_name(original, attempt)))
+                    .unwrap(),
+                b"sentinel"
+            );
+        }
+        assert_eq!(files::read_dir(&f.0).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn keep_both_folder_exhaustion_and_cancel_leave_no_partial_publication() {
+        use std::cell::Cell;
+        let f = Fixture::new();
+        files::write(f.source().join("leaf"), b"source").unwrap();
+        let (plan, target) = f.observe();
+        for attempt in 1..=crate::copy_names::COPY_NAMES {
+            files::write(
+                f.target().join(crate::copy_names::sibling_directory_name(
+                    OsStr::new("source"),
+                    attempt,
+                )),
+                b"keep",
+            )
+            .unwrap();
+        }
+        let staged = Cell::new(false);
+        let result = copy_tree_keep_both_with_progress(
+            &plan,
+            &target,
+            &f.target(),
+            OsStr::new("source"),
+            &Cancellation::default(),
+            &|event| {
+                if matches!(
+                    event,
+                    CopyProgress::Staging { .. } | CopyProgress::Finalizing
+                ) {
+                    staged.set(true);
+                }
+            },
+        );
+        assert!(matches!(result, Err(TreeCopyError::SiblingNamesExhausted)));
+        assert!(
+            !staged.get(),
+            "known exhaustion must not materialize a tree"
+        );
+        assert_eq!(files::read_dir(f.target()).unwrap().count(), 32);
+        let cancel = Cancellation::default();
+        let result = copy_tree_keep_both_with_progress(
+            &plan,
+            &target,
+            &f.target(),
+            OsStr::new("other"),
+            &cancel,
+            &|event| {
+                if event == CopyProgress::Finalizing {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert!(matches!(result, Err(TreeCopyError::Cancelled)));
+        assert_eq!(files::read_dir(f.target()).unwrap().count(), 32);
+        assert_eq!(files::read(f.source().join("leaf")).unwrap(), b"source");
+    }
+
+    #[test]
+    fn keep_both_folder_rejects_changed_source_and_descendant_target() {
+        let f = Fixture::new();
+        files::write(f.source().join("leaf"), b"source").unwrap();
+        let (plan, target) = f.observe();
+        let result = copy_tree_keep_both_with_progress(
+            &plan,
+            &target,
+            &f.target(),
+            OsStr::new("source"),
+            &Cancellation::default(),
+            &|event| {
+                if event == CopyProgress::Finalizing {
+                    files::rename(f.source().join("leaf"), f.source().join("held")).unwrap();
+                    files::write(f.source().join("leaf"), b"foreign").unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(files::read_dir(f.target()).unwrap().count(), 0);
+        let source = DirectoryHandle::open_without_symlinks(&f.source()).unwrap();
+        let fresh =
+            plan_tree_copy(&f.source(), source.identity(), &Cancellation::default()).unwrap();
+        let result = copy_tree_keep_both_with_progress(
+            &fresh,
+            &source,
+            &f.source(),
+            OsStr::new("source"),
+            &Cancellation::default(),
+            &|_| {},
+        );
+        assert!(matches!(
+            result,
+            Err(TreeCopyError::Target(
+                TreeCopyTargetError::TargetInsideSource
+            ))
+        ));
+    }
+
+    #[test]
+    fn tree_progress_counts_logical_sparse_bytes_and_finalizes_before_publication() {
+        use std::cell::RefCell;
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let target = fixture.target();
+        files::write(source.join("first"), vec![b'a'; 128 * 1024]).unwrap();
+        files::File::create(source.join("sparse"))
+            .unwrap()
+            .set_len(512 * 1024)
+            .unwrap();
+        files::write(source.join("empty"), []).unwrap();
+        std::os::unix::fs::symlink("first", source.join("link")).unwrap();
+        let (plan, held) = fixture.observe();
+        let events = RefCell::new(Vec::new());
+        let output = target.join("copied");
+        let receipt = copy_tree_no_replace_with_progress(
+            &plan,
+            &held,
+            &target,
+            OsStr::new("copied"),
+            &Cancellation::default(),
+            &|event| {
+                assert!(
+                    !output.exists(),
+                    "staging progress cannot claim publication"
+                );
+                events.borrow_mut().push(event);
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.bytes, 640 * 1024);
+        let events = events.into_inner();
+        assert_eq!(events.first(), Some(&CopyProgress::Preparing));
+        assert_eq!(events.last(), Some(&CopyProgress::Finalizing));
+        let mut previous = 0;
+        for event in events {
+            if let CopyProgress::Staging { completed, total } = event {
+                assert_eq!(total, receipt.bytes);
+                assert!(completed >= previous && completed <= total);
+                previous = completed;
+            }
+        }
+        assert_eq!(previous, receipt.bytes);
+        assert_eq!(
+            files::metadata(output.join("sparse")).unwrap().len(),
+            512 * 1024
+        );
+    }
+
+    #[test]
+    fn cancellation_from_tree_finalizing_callback_keeps_source_and_cleans_staging() {
+        let fixture = Fixture::new();
+        let target = fixture.target();
+        files::write(fixture.source().join("leaf"), b"preserve source").unwrap();
+        let (plan, held) = fixture.observe();
+        let cancel = Cancellation::default();
+        let result = copy_tree_no_replace_with_progress(
+            &plan,
+            &held,
+            &target,
+            OsStr::new("copied"),
+            &cancel,
+            &|event| {
+                if event == CopyProgress::Finalizing {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert!(matches!(result, Err(TreeCopyError::Cancelled)));
+        assert_eq!(
+            files::read(fixture.source().join("leaf")).unwrap(),
+            b"preserve source"
+        );
+        assert_eq!(files::read_dir(target).unwrap().count(), 0);
+    }
+
+    #[test]
     fn tree_copy_publishes_complete_native_tree_and_never_changes_source() {
         let f = Fixture::new();
         let source = f.source();
@@ -484,6 +858,9 @@ mod tests {
         assert_eq!(
             receipt,
             TreeCopyReceipt {
+                identity: DirectoryHandle::open_without_symlinks(&target.join("published"))
+                    .unwrap()
+                    .identity(),
                 files: 2,
                 directories: 3,
                 bytes: 5,

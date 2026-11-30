@@ -43,7 +43,7 @@ impl Pending {
         bound: Option<(&crate::row_model::FileRowModel, &glib::Object)>,
     ) -> Option<Self> {
         let browser = state.try_borrow().ok()?;
-        if browser.pending.is_some() || browser.dialog_open || browser.mutation.is_some() {
+        if browser.pending.is_some() || browser.dialog_open {
             return None;
         }
         if let Some((model, bound)) = bound
@@ -88,7 +88,6 @@ impl Pending {
         };
         browser.pending.is_none()
             && !browser.dialog_open
-            && browser.mutation.is_none()
             && Arc::ptr_eq(&browser.entries, &self.rows)
             && browser.path() == &self.source.path
             && browser
@@ -543,7 +542,7 @@ pub(super) fn install(
                 let Ok(browser) = state.try_borrow() else {
                     return false;
                 };
-                if browser.pending.is_some() || browser.dialog_open || browser.mutation.is_some() {
+                if browser.pending.is_some() || browser.dialog_open {
                     return false;
                 }
                 browser

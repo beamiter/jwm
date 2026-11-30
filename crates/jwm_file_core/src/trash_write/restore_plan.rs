@@ -1,15 +1,17 @@
-//! Local staging prototype, intended to sit inside the strict Home Trash provider.
+//! Prepare and restore one observed payload from a resolved Trash scope.
 //! Preparing the plan only opens and reads descriptors.
 use super::{
-    TrashWriteRoots, identity, require_same_mount, require_user_controlled, trash_file_type,
+    SidecarReservation, TrashWriteRoots, identity, mount_id, require_same_mount,
+    require_user_controlled, trash_file_type,
 };
 use crate::{
-    Cancellation, DirectoryHandle, FileIdentity, HomeTrashEntry, HomeTrashInfo,
-    copy::content_observation, parse_home_trash_info,
+    Cancellation, DirectoryHandle, FileIdentity, FileKind, HomeTrashEntry, HomeTrashInfo,
+    ObservedDirectory, RegularMoveSource, TrashLocation, copy::content_observation,
+    parse_trash_info,
 };
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, FileType, OFlags, RenameFlags},
+    fs::{self, AtFlags, FileType, OFlags, RenameFlags, StatxFlags},
     io::Errno,
 };
 use std::{
@@ -19,7 +21,222 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 mod sidecar_witness;
-use sidecar_witness::SidecarWitness;
+use sidecar_witness::{SidecarObservation, SidecarWitness};
+
+#[derive(Eq, PartialEq)]
+struct DirectoryObservation {
+    identity: FileIdentity,
+    mount: u64,
+}
+
+impl DirectoryObservation {
+    fn capture(directory: &DirectoryHandle) -> io::Result<Self> {
+        Ok(Self {
+            identity: directory.identity(),
+            mount: mount_id(directory)?,
+        })
+    }
+}
+
+fn observe_roots(roots: &TrashWriteRoots) -> io::Result<[DirectoryObservation; 4]> {
+    Ok([
+        DirectoryObservation::capture(&roots.data_home)?,
+        DirectoryObservation::capture(&roots.trash)?,
+        DirectoryObservation::capture(&roots.files)?,
+        DirectoryObservation::capture(&roots.info)?,
+    ])
+}
+
+#[derive(Eq, PartialEq)]
+struct HardLinkObservation {
+    birth_seconds: i64,
+    birth_nanoseconds: u32,
+    links: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl HardLinkObservation {
+    fn capture(source: &OwnedFd, stat: &fs::Stat) -> Option<Self> {
+        if stat.st_nlink <= 1
+            || !matches!(
+                FileType::from_raw_mode(stat.st_mode),
+                FileType::RegularFile | FileType::Symlink
+            )
+        {
+            return None;
+        }
+        let birth = fs::statx(source, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+        if birth.stx_mask & StatxFlags::BTIME.bits() == 0 {
+            return None;
+        }
+        Some(Self {
+            birth_seconds: birth.stx_btime.tv_sec,
+            birth_nanoseconds: birth.stx_btime.tv_nsec,
+            links: stat.st_nlink,
+            mode: stat.st_mode,
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        })
+    }
+}
+
+/// Exact, process-local evidence of one verified move into Trash. Holds no
+/// descriptors while idle. Reopening an undo validates the mount, parent,
+/// payload identity/version and original metadata before a no-replace rename.
+/// Callers retire a receipt after every successful restore outcome, including
+/// ambiguous outcomes; an explicit refusal can be reviewed before retrying.
+pub struct TrashUndoReceipt {
+    location: TrashLocation,
+    roots: [DirectoryObservation; 4],
+    parent: DirectoryObservation,
+    path: PathBuf,
+    storage_key: OsString,
+    source_identity: FileIdentity,
+    source_type: FileType,
+    source_version: [i128; 5],
+    hard_link: Option<HardLinkObservation>,
+    sidecar: SidecarObservation,
+}
+
+/// Descriptor-free location evidence for an exactly verified restored item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrashRestoredItem {
+    pub directory: ObservedDirectory,
+    pub name: OsString,
+    pub identity: FileIdentity,
+    pub kind: FileKind,
+}
+
+impl TrashUndoReceipt {
+    pub(super) fn capture(
+        roots: &TrashWriteRoots,
+        source_pin: &OwnedFd,
+        source: &RegularMoveSource<'_>,
+        source_type: FileType,
+        storage_key: &OsStr,
+        reservation: &SidecarReservation,
+    ) -> io::Result<Self> {
+        let cancel = Cancellation::default();
+        roots.revalidate(&cancel)?;
+        reservation.verify(roots)?;
+        let observed_roots = observe_roots(roots)?;
+        let parent = DirectoryObservation::capture(source.parent)?;
+        let pinned = fs::fstat(source_pin)?;
+        let source_version = content_observation(&pinned);
+        let hard_link = HardLinkObservation::capture(source_pin, &pinned);
+        let named = fs::statat(&roots.files.fd, storage_key, AtFlags::SYMLINK_NOFOLLOW)?;
+        for stat in [&pinned, &named] {
+            if identity(stat) != source.identity
+                || FileType::from_raw_mode(stat.st_mode) != source_type
+                || content_observation(stat) != source_version
+            {
+                return Err(changed());
+            }
+        }
+        let sidecar =
+            SidecarObservation::from_reserved(&fs::fstat(&reservation.fd)?, &reservation.expected)?;
+        let witness = SidecarWitness::capture(&roots.info.fd, storage_key)?;
+        let path = source.displayed_parent.join(source.name);
+        if !witness.matches(&sidecar)
+            || unambiguous_original_at(witness.bytes(), &roots.location)
+                .is_none_or(|info| info.original != path)
+        {
+            return Err(changed());
+        }
+        roots.revalidate(&cancel)?;
+        Ok(Self {
+            location: roots.location.clone(),
+            roots: observed_roots,
+            parent,
+            path,
+            storage_key: storage_key.to_owned(),
+            source_identity: source.identity,
+            source_type,
+            source_version,
+            hard_link,
+            sidecar,
+        })
+    }
+
+    pub fn original_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Restore only this witnessed payload to its witnessed original parent.
+    /// An error means no payload was renamed by this call. Every Ok outcome
+    /// means rename happened, so callers must retire the receipt without replay.
+    pub fn restore(&self, cancel: &Cancellation) -> io::Result<HomeTrashRestoreOutcome> {
+        self.prepare(cancel)?.restore(cancel)
+    }
+
+    /// Return location evidence only for a fully verified restore. Neither an
+    /// uncertain output nor a metadata remnant grants this receipt's location.
+    pub fn restore_with_receipt(
+        &self,
+        cancel: &Cancellation,
+    ) -> io::Result<(HomeTrashRestoreOutcome, Option<TrashRestoredItem>)> {
+        self.prepare(cancel)?
+            .restore_with_receipt(cancel, || {}, || {})
+    }
+
+    fn prepare(&self, cancel: &Cancellation) -> io::Result<HomeTrashRestorePlan> {
+        check(cancel)?;
+        let roots = TrashWriteRoots::open_at(&self.location, cancel)?;
+        if observe_roots(&roots)? != self.roots {
+            return Err(changed());
+        }
+        let source = fs::openat(
+            &roots.files.fd,
+            &self.storage_key,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            fs::Mode::empty(),
+        )?;
+        let stat = fs::fstat(&source)?;
+        let source_version = content_observation(&stat);
+        // Renaming another name of the same multiply-linked inode changes
+        // ctime too. Birth time plus unchanged policy, size and mtime retain
+        // the witness across that operation without accepting a reused inode.
+        let same_hard_link = self.hard_link.as_ref().is_some_and(|expected| {
+            HardLinkObservation::capture(&source, &stat).as_ref() == Some(expected)
+                && source_version[0] == self.source_version[0]
+                && source_version[3..] == self.source_version[3..]
+        });
+        if identity(&stat) != self.source_identity
+            || FileType::from_raw_mode(stat.st_mode) != self.source_type
+            || (source_version != self.source_version && !same_hard_link)
+        {
+            return Err(changed());
+        }
+        let sidecar = SidecarWitness::capture(&roots.info.fd, &self.storage_key)?;
+        if !sidecar.matches(&self.sidecar)
+            || unambiguous_original_at(sidecar.bytes(), &self.location)
+                .is_none_or(|info| info.original != self.path)
+        {
+            return Err(changed());
+        }
+        let parent = DirectoryHandle::open_without_symlinks(
+            self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        )?;
+        if DirectoryObservation::capture(&parent)? != self.parent {
+            return Err(changed());
+        }
+        let plan = HomeTrashRestorePlan {
+            roots,
+            source,
+            storage_key: self.storage_key.clone(),
+            source_identity: self.source_identity,
+            source_type: self.source_type,
+            source_version,
+            sidecar,
+            path: self.path.clone(),
+            parent,
+        };
+        plan.verify_before_publish(cancel)?;
+        Ok(plan)
+    }
+}
 
 /// Exact user-visible proposal. Holds the observed descriptors until explicit
 /// confirmation or drop; callers cannot change its destination.
@@ -60,8 +277,8 @@ fn changed() -> io::Error {
 
 /// The in-place destructive action accepts a deliberately stricter subset
 /// than the freedesktop listing: other file managers do not agree on repeated
-/// keys or groups. Require a single absolute, URI-escaped Path and date.
-fn unambiguous_original(bytes: &[u8], data_home: &Path) -> Option<HomeTrashInfo> {
+/// keys or groups. Require a single URI-escaped Path and date.
+fn unambiguous_original_at(bytes: &[u8], location: &TrashLocation) -> Option<HomeTrashInfo> {
     if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return None;
     }
@@ -78,7 +295,7 @@ fn unambiguous_original(bytes: &[u8], data_home: &Path) -> Option<HomeTrashInfo>
         }
         if let Some(value) = line.strip_prefix(b"Path=") {
             if path
-                || !value.starts_with(b"/")
+                || (location.is_home() && !value.starts_with(b"/"))
                 || value
                     .iter()
                     .any(|byte| !matches!(*byte, b'!'..=b'~') || *byte == b'\\')
@@ -97,12 +314,26 @@ fn unambiguous_original(bytes: &[u8], data_home: &Path) -> Option<HomeTrashInfo>
     if !path || !date {
         return None;
     }
-    parse_home_trash_info(bytes, data_home)
+    parse_trash_info(bytes, location)
+}
+
+#[cfg(test)]
+fn unambiguous_original(bytes: &[u8], data_home: &Path) -> Option<HomeTrashInfo> {
+    unambiguous_original_at(bytes, &TrashLocation::home(data_home).ok()?)
 }
 
 impl HomeTrashRestorePlan {
     pub fn prepare(
         data_home: &Path,
+        entry: &HomeTrashEntry,
+        cancel: &Cancellation,
+    ) -> io::Result<Self> {
+        Self::prepare_at(&TrashLocation::home(data_home)?, entry, cancel)
+    }
+
+    /// Prepare a home or volume entry without creating directories or moving it.
+    pub fn prepare_at(
+        location: &TrashLocation,
         entry: &HomeTrashEntry,
         cancel: &Cancellation,
     ) -> io::Result<Self> {
@@ -112,7 +343,10 @@ impl HomeTrashRestorePlan {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let expected_info = entry.info.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        let roots = TrashWriteRoots::open(data_home, cancel)?;
+        let roots = TrashWriteRoots::open_at(location, cancel)?;
+        if !entry.matches_location(location, &roots.trash)? {
+            return Err(changed());
+        }
         let source = fs::openat(
             &roots.files.fd,
             &entry.name,
@@ -126,10 +360,10 @@ impl HomeTrashRestorePlan {
             return Err(changed());
         }
         let sidecar = SidecarWitness::capture(&roots.info.fd, &entry.name)?;
-        let info = unambiguous_original(sidecar.bytes(), data_home).ok_or_else(|| {
+        let info = unambiguous_original_at(sidecar.bytes(), location).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Trash metadata does not identify an unambiguous absolute original path",
+                "Trash metadata does not identify an unambiguous original path in this scope",
             )
         })?;
         if &info != expected_info {
@@ -142,7 +376,7 @@ impl HomeTrashRestorePlan {
             || raw.ends_with(b"/")
             || raw.split(|byte| *byte == b'/').any(|part| part == b".")
             || path.components().any(|part| part == Component::ParentDir)
-            || path.starts_with(data_home.join("Trash"))
+            || location.is_trash_path(&path)
             || path.file_name().is_none_or(|name| name.len() > 255)
         {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -177,6 +411,34 @@ impl HomeTrashRestorePlan {
     /// permanent payload unlink, cross-mount fallback, or automatic replay.
     pub fn restore(self, cancel: &Cancellation) -> io::Result<HomeTrashRestoreOutcome> {
         self.restore_with(cancel, || {}, || {})
+    }
+
+    fn restore_with_receipt(
+        self,
+        cancel: &Cancellation,
+        before_publish: impl FnOnce(),
+        after_publish: impl FnOnce(),
+    ) -> io::Result<(HomeTrashRestoreOutcome, Option<TrashRestoredItem>)> {
+        let path = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = self
+            .path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_owned();
+        let item = TrashRestoredItem {
+            directory: ObservedDirectory::capture(path.to_owned(), &self.parent),
+            name,
+            identity: self.source_identity,
+            kind: match self.source_type {
+                FileType::RegularFile => FileKind::Regular,
+                FileType::Directory => FileKind::Directory,
+                FileType::Symlink => FileKind::Symlink,
+                _ => FileKind::Other,
+            },
+        };
+        let outcome = self.restore_with(cancel, before_publish, after_publish)?;
+        let restored = (outcome == HomeTrashRestoreOutcome::Restored).then_some(item);
+        Ok((outcome, restored))
     }
 
     fn restore_with(
@@ -276,8 +538,321 @@ impl HomeTrashRestorePlan {
 }
 
 #[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use crate::{FileKind, HomeTrashWriteOutcome, trash_item_at_with_undo};
+    use std::{
+        fs as disk,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, symlink},
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn restored_receipt_uses_exact_prepared_parent_and_native_item_metadata() {
+        for kind in [FileKind::Regular, FileKind::Directory, FileKind::Symlink] {
+            let fixture = Fixture::new();
+            let name = OsStr::from_bytes(b"restored-\x80\n");
+            let original = fixture.original.join(name);
+            match kind {
+                FileKind::Regular => disk::write(&original, b"payload").unwrap(),
+                FileKind::Directory => disk::create_dir(&original).unwrap(),
+                FileKind::Symlink => symlink("missing", &original).unwrap(),
+                FileKind::Other => unreachable!(),
+            }
+            let before = disk::symlink_metadata(&original).unwrap();
+            let expected = FileIdentity {
+                device: before.dev(),
+                inode: before.ino(),
+            };
+            let parent = DirectoryHandle::open_without_symlinks(&fixture.original)
+                .unwrap()
+                .identity();
+            let (receipt, _, _) = fixture.trash(name, kind);
+            let (outcome, item) = receipt
+                .restore_with_receipt(&Cancellation::default())
+                .unwrap();
+            assert_eq!(outcome, HomeTrashRestoreOutcome::Restored);
+            let item = item.expect("fully verified restore has a location receipt");
+            assert_eq!(item.name, name);
+            assert_eq!(item.identity, expected);
+            assert_eq!(item.kind, kind);
+            assert_eq!(item.directory.path, fixture.original);
+            assert_eq!(item.directory.identity, parent);
+        }
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        original: PathBuf,
+        data: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("jwm-trash-undo-{}-{nonce}", std::process::id()));
+            for directory in [&root, &root.join("original"), &root.join("data")] {
+                disk::DirBuilder::new()
+                    .mode(0o700)
+                    .create(directory)
+                    .unwrap();
+            }
+            Self {
+                original: root.join("original"),
+                data: root.join("data"),
+                root,
+            }
+        }
+
+        fn trash(&self, name: &OsStr, kind: FileKind) -> (TrashUndoReceipt, PathBuf, PathBuf) {
+            let parent = DirectoryHandle::open_without_symlinks(&self.original).unwrap();
+            let metadata = disk::symlink_metadata(self.original.join(name)).unwrap();
+            let source = RegularMoveSource {
+                parent: &parent,
+                displayed_parent: &self.original,
+                name,
+                identity: FileIdentity {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                },
+            };
+            let before = open_fixture_descriptors(&self.root);
+            let (outcome, receipt) = trash_item_at_with_undo(
+                &TrashLocation::home(&self.data).unwrap(),
+                source,
+                kind,
+                "2026-11-30T17:20:00",
+                &Cancellation::default(),
+            )
+            .unwrap();
+            let HomeTrashWriteOutcome::Moved { storage_key } = outcome else {
+                panic!("the fixture move must be verified");
+            };
+            let receipt = receipt.expect("verified private fixture has undo evidence");
+            assert_eq!(
+                open_fixture_descriptors(&self.root),
+                before,
+                "idle receipts retain no fixture descriptors"
+            );
+            let payload = self.data.join("Trash/files").join(&storage_key);
+            let mut sidecar_name = storage_key;
+            sidecar_name.push(".trashinfo");
+            (
+                receipt,
+                payload,
+                self.data.join("Trash/info").join(sidecar_name),
+            )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = disk::remove_dir_all(&self.root);
+        }
+    }
+
+    fn open_fixture_descriptors(root: &Path) -> usize {
+        disk::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| disk::read_link(entry.path()).ok())
+            .filter(|target| target.starts_with(root))
+            .count()
+    }
+
+    #[test]
+    fn undo_receipt_refuses_conflict_then_explicitly_restores_the_exact_native_item() {
+        let fixture = Fixture::new();
+        let name = OsStr::from_bytes(b"raw %\x80.txt");
+        let original = fixture.original.join(name);
+        disk::write(&original, b"original data").unwrap();
+        let inode = disk::metadata(&original).unwrap().ino();
+        let (receipt, payload, sidecar) = fixture.trash(name, FileKind::Regular);
+        assert_eq!(receipt.original_path(), original);
+        disk::write(&original, b"conflicting new file").unwrap();
+        assert_eq!(
+            receipt
+                .restore(&Cancellation::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(disk::read(&original).unwrap(), b"conflicting new file");
+        assert_eq!(disk::read(&payload).unwrap(), b"original data");
+        disk::remove_file(&original).unwrap();
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert_eq!(
+            receipt.restore(&cancel).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            receipt.restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        assert_eq!(disk::metadata(&original).unwrap().ino(), inode);
+        assert_eq!(disk::read(&original).unwrap(), b"original data");
+        assert!(!payload.exists() && !sidecar.exists());
+        assert!(receipt.restore(&Cancellation::default()).is_err());
+    }
+
+    #[test]
+    fn undo_receipt_refuses_replaced_metadata_payload_and_original_parent() {
+        for changed_part in ["sidecar", "payload", "parent", "files-root"] {
+            let fixture = Fixture::new();
+            let name = OsStr::new("selected");
+            disk::write(fixture.original.join(name), b"retained exact data").unwrap();
+            let (receipt, payload, sidecar) = fixture.trash(name, FileKind::Regular);
+            match changed_part {
+                "sidecar" => {
+                    let bytes = disk::read(&sidecar).unwrap();
+                    disk::rename(&sidecar, sidecar.with_extension("retained")).unwrap();
+                    disk::write(&sidecar, bytes).unwrap();
+                }
+                "payload" => {
+                    disk::rename(&payload, payload.with_extension("retained")).unwrap();
+                    disk::write(&payload, b"retained exact data").unwrap();
+                }
+                "parent" => {
+                    disk::rename(&fixture.original, fixture.root.join("old-parent")).unwrap();
+                    disk::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&fixture.original)
+                        .unwrap();
+                }
+                "files-root" => {
+                    let files = fixture.data.join("Trash/files");
+                    disk::rename(&files, fixture.data.join("Trash/old-files")).unwrap();
+                    disk::DirBuilder::new().mode(0o700).create(&files).unwrap();
+                    disk::hard_link(
+                        fixture
+                            .data
+                            .join("Trash/old-files")
+                            .join(payload.file_name().unwrap()),
+                        &payload,
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                receipt.restore(&Cancellation::default()).is_err(),
+                "{changed_part}"
+            );
+            assert!(!fixture.original.join(name).exists());
+            assert_eq!(disk::read(&payload).unwrap(), b"retained exact data");
+            assert!(sidecar.exists());
+        }
+    }
+
+    #[test]
+    fn undo_receipts_preserve_directories_and_symbolic_links() {
+        let fixture = Fixture::new();
+        let name = OsStr::new("folder");
+        disk::create_dir(fixture.original.join(name)).unwrap();
+        disk::write(fixture.original.join(name).join("inner"), b"contents").unwrap();
+        let (directory, _, _) = fixture.trash(name, FileKind::Directory);
+        let outside = fixture.root.join("outside");
+        disk::write(&outside, b"outside unchanged").unwrap();
+        symlink(&outside, fixture.original.join("link")).unwrap();
+        let (link, _, _) = fixture.trash(OsStr::new("link"), FileKind::Symlink);
+        assert_eq!(
+            directory.restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        assert_eq!(
+            link.restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        assert_eq!(
+            disk::read(fixture.original.join("folder/inner")).unwrap(),
+            b"contents"
+        );
+        assert_eq!(
+            disk::read_link(fixture.original.join("link")).unwrap(),
+            outside
+        );
+        assert_eq!(disk::read(&outside).unwrap(), b"outside unchanged");
+    }
+
+    #[test]
+    fn undo_receipts_restore_two_names_of_one_hard_linked_inode() {
+        let fixture = Fixture::new();
+        let first_path = fixture.original.join("first");
+        let second_path = fixture.original.join("second");
+        disk::write(&first_path, b"shared inode").unwrap();
+        disk::hard_link(&first_path, &second_path).unwrap();
+        let original_inode = disk::metadata(&first_path).unwrap().ino();
+        let (first, first_payload, _) = fixture.trash(OsStr::new("first"), FileKind::Regular);
+        let (second, _, _) = fixture.trash(OsStr::new("second"), FileKind::Regular);
+        if first.hard_link.is_none() || second.hard_link.is_none() {
+            // An unsupported birth-time witness keeps the strict version
+            // policy. Observe a ctime change explicitly for that fallback.
+            let changed =
+                fs::fstat(fs::open(&first_payload, OFlags::PATH, fs::Mode::empty()).unwrap())
+                    .unwrap();
+            if content_observation(&changed) != first.source_version {
+                assert!(first.restore(&Cancellation::default()).is_err());
+            }
+            return;
+        }
+        assert_eq!(
+            first.restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        assert_eq!(
+            second.restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        for path in [&first_path, &second_path] {
+            let metadata = disk::metadata(path).unwrap();
+            assert_eq!(metadata.ino(), original_inode);
+            assert_eq!(metadata.nlink(), 2);
+            assert_eq!(disk::read(path).unwrap(), b"shared inode");
+        }
+    }
+
+    #[test]
+    fn undo_hard_link_witness_refuses_modified_payload_and_without_birth_time_is_strict() {
+        let fixture = Fixture::new();
+        disk::write(fixture.original.join("first"), b"original").unwrap();
+        disk::hard_link(
+            fixture.original.join("first"),
+            fixture.original.join("second"),
+        )
+        .unwrap();
+        let (mut first, first_payload, _) = fixture.trash(OsStr::new("first"), FileKind::Regular);
+        let (second, _, _) = fixture.trash(OsStr::new("second"), FileKind::Regular);
+        let had_birth = first.hard_link.take();
+        let current =
+            fs::fstat(fs::open(&first_payload, OFlags::PATH, fs::Mode::empty()).unwrap()).unwrap();
+        if content_observation(&current) != first.source_version {
+            assert!(first.restore(&Cancellation::default()).is_err());
+        }
+        first.hard_link = had_birth;
+        disk::write(&first_payload, b"edited payload with different length").unwrap();
+        assert!(first.restore(&Cancellation::default()).is_err());
+        assert!(second.restore(&Cancellation::default()).is_err());
+        assert!(!fixture.original.join("first").exists());
+        assert!(!fixture.original.join("second").exists());
+        assert_eq!(
+            disk::read(first_payload).unwrap(),
+            b"edited payload with different length"
+        );
+    }
+}
+
+#[cfg(test)]
 mod metadata_tests {
     use super::*;
+    use crate::parse_home_trash_info;
 
     #[test]
     fn restore_metadata_refuses_duplicate_path_even_if_stable() {
@@ -505,13 +1080,16 @@ mod mutation_tests {
         let sidecar = disk::read(&f.sidecar).unwrap();
         let result = f
             .prepare()
-            .restore_with(
+            .restore_with_receipt(
                 &cancel,
                 || {},
                 || disk::write(&f.payload, b"external new payload").unwrap(),
             )
             .unwrap();
-        assert_eq!(result, HomeTrashRestoreOutcome::RestoredWithMetadataRemnant);
+        assert_eq!(
+            result,
+            (HomeTrashRestoreOutcome::RestoredWithMetadataRemnant, None)
+        );
         assert_eq!(disk::read(&f.original).unwrap(), b"retained exact bytes");
         assert_eq!(disk::read(&f.payload).unwrap(), b"external new payload");
         assert_eq!(disk::read(&f.sidecar).unwrap(), sidecar);
@@ -527,13 +1105,13 @@ mod mutation_tests {
         let sidecar = disk::read(&f.sidecar).unwrap();
         let result = f
             .prepare()
-            .restore_with(
+            .restore_with_receipt(
                 &cancel,
                 || {},
                 || disk::rename(&f.original, &moved).unwrap(),
             )
             .unwrap();
-        assert_eq!(result, HomeTrashRestoreOutcome::RenamedUnverified);
+        assert_eq!(result, (HomeTrashRestoreOutcome::RenamedUnverified, None));
         assert!(!f.original.exists() && !f.payload.exists());
         assert_eq!(disk::read(&moved).unwrap(), b"retained exact bytes");
         assert_eq!(disk::read(&f.sidecar).unwrap(), sidecar);

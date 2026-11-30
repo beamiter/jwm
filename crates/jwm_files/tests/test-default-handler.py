@@ -226,6 +226,124 @@ class DefaultHandlerTests(unittest.TestCase):
         self.override.write_bytes(after)
         self.override.chmod(0o640)
         return journal, before, after
+    def packaged_launcher(self):
+        """Model the versioned installer's exact two-link desktop layout."""
+        (self.apps / JWM).unlink()
+        local = self.root / "package-root/usr/local"
+        applications = local / "share/applications"
+        current = local / "lib/jwm/current"
+        desktop = local / "lib/jwm/versions/v1-test/share/applications" / JWM
+        applications.mkdir(parents=True)
+        desktop.parent.mkdir(parents=True)
+        shutil.copyfile(DESKTOP, desktop)
+        current.symlink_to("versions/v1-test")
+        stable = applications / JWM
+        stable.symlink_to("../../lib/jwm/current/share/applications/" + JWM)
+        env = {**self.env, "XDG_DATA_DIRS": str(local / "share") + os.pathsep + str(self.system_data)}
+        if shutil.which("update-desktop-database"):
+            self.command(["update-desktop-database", str(applications)], env)
+        return env, stable, current, desktop
+
+    def assert_packaged_launcher_refused_without_profile_changes(self, env):
+        before = self.generic.read_bytes(), self.inherited.read_bytes()
+        result = self.control("enable-jwm-session", env, check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(before, (self.generic.read_bytes(), self.inherited.read_bytes()))
+        self.assertFalse(self.override.exists())
+        self.assertFalse((self.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+        self.assertFalse((self.state / "jwm-files/default-handler-v1/state.json").exists())
+        self.assertFalse((self.data / "dbus-1/services/org.freedesktop.FileManager1.service").exists())
+
+    def test_jwm_session_accepts_exact_packaged_launcher_and_restores_profile_bytes(self):
+        env, stable, current, desktop = self.packaged_launcher()
+        original = (f"# fixture default\n[Default Applications]\ntext/plain={LATER};\n").encode()
+        self.override.write_bytes(original)
+        self.override.chmod(0o640)
+        profile_before = self.generic.read_bytes(), self.inherited.read_bytes()
+        launcher_before = desktop.read_bytes(), os.readlink(stable), os.readlink(current)
+        self.control("enable-jwm-session", env)
+        expected = original.replace(
+            b"[Default Applications]\n",
+            f"[Default Applications]\n{MIME}={JWM};\n".encode(),
+        )
+        self.assertEqual(self.override.read_bytes(), expected)
+        self.assert_default(JWM, env=env)
+        journal_path = self.state / "jwm-files/jwm-session-default-v1/state.json"
+        journal = json.loads(journal_path.read_bytes())
+        self.assertEqual(journal["phase"], "enabled")
+        self.assertEqual(journal["scope_file"], str(self.override))
+        self.assertEqual([record["path"] for record in journal["baseline"]], [str(self.override)])
+        self.assertEqual(journal["pending"], [])
+        self.assertEqual(profile_before, (self.generic.read_bytes(), self.inherited.read_bytes()))
+        self.control("disable", env)
+        self.assertEqual(self.override.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(self.override.stat().st_mode), 0o640)
+        self.assertEqual(profile_before, (self.generic.read_bytes(), self.inherited.read_bytes()))
+        self.assertEqual(launcher_before, (desktop.read_bytes(), os.readlink(stable), os.readlink(current)))
+        self.assert_default(PREVIOUS, env=env)
+
+    def test_jwm_session_rejects_profile_launcher_symlink_shadowing_valid_package(self):
+        env, stable, current, desktop = self.packaged_launcher()
+        (self.apps / JWM).symlink_to(desktop)
+        before = desktop.read_bytes(), os.readlink(stable), os.readlink(current)
+        self.assert_packaged_launcher_refused_without_profile_changes(env)
+        self.assertTrue((self.apps / JWM).is_symlink())
+        self.assertEqual(before, (desktop.read_bytes(), os.readlink(stable), os.readlink(current)))
+
+    def test_jwm_session_packaged_launcher_preserves_existing_folder_choice(self):
+        env, stable, current, desktop = self.packaged_launcher()
+        original = f"# explicit choice\n[Default Applications]\n{MIME}={PREVIOUS};{LATER};\n".encode()
+        self.override.write_bytes(original)
+        self.override.chmod(0o640)
+        launcher = desktop.read_bytes(), os.readlink(stable), os.readlink(current)
+        before = self.generic.read_bytes(), self.inherited.read_bytes()
+        self.control("enable-jwm-session", env)
+        self.assertEqual(self.override.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(self.override.stat().st_mode), 0o640)
+        self.assertEqual(before, (self.generic.read_bytes(), self.inherited.read_bytes()))
+        self.assertEqual(launcher, (desktop.read_bytes(), os.readlink(stable), os.readlink(current)))
+        self.assertFalse((self.state / "jwm-files/jwm-session-default-v1/state.json").exists())
+        self.assert_default(PREVIOUS, env=env)
+
+    def test_jwm_session_rejects_noncanonical_package_current_links_without_edits(self):
+        env, stable, current, desktop = self.packaged_launcher()
+        original = desktop.read_bytes(), os.readlink(stable)
+        for target in [
+            str(desktop.parents[2]),
+            "../versions/v1-test",
+            "versions/../v1-test",
+            "versions/v1..test",
+            "versions/v1-test/extra",
+        ]:
+            with self.subTest(target=target):
+                current.unlink()
+                current.symlink_to(target)
+                self.assert_packaged_launcher_refused_without_profile_changes(env)
+                self.assertEqual(os.readlink(current), target)
+                self.assertEqual(original, (desktop.read_bytes(), os.readlink(stable)))
+
+    def test_jwm_session_rejects_package_launcher_extra_links_without_edits(self):
+        env, stable, current, desktop = self.packaged_launcher()
+        before = desktop.read_bytes()
+        stable.unlink()
+        stable.symlink_to(desktop)
+        self.assert_packaged_launcher_refused_without_profile_changes(env)
+        stable.unlink()
+        stable.symlink_to("../../lib/jwm/current/share/applications/" + JWM)
+        real = desktop.with_name("actual.desktop")
+        desktop.rename(real)
+        desktop.symlink_to(real.name)
+        self.assert_packaged_launcher_refused_without_profile_changes(env)
+        self.assertEqual(real.read_bytes(), before)
+        desktop.unlink()
+        real.rename(desktop)
+        parent = desktop.parent
+        aside = parent.with_name("real-applications")
+        parent.rename(aside)
+        parent.symlink_to(aside.name)
+        self.assert_packaged_launcher_refused_without_profile_changes(env)
+        self.assertEqual((aside / JWM).read_bytes(), before)
+        self.assertEqual(os.readlink(current), "versions/v1-test")
 
     def test_status_is_read_only_before_enable(self):
         before = self.profile_snapshot()

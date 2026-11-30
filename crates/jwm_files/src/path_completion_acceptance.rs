@@ -1,0 +1,298 @@
+use crate::{copy_ui, row_model::FileRowModel};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{
+    fs,
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut found = vec![widget.clone()];
+    let mut next = widget.first_child();
+    while let Some(child) = next {
+        next = child.next_sibling();
+        found.extend(descendants(&child));
+    }
+    found
+}
+fn until(mut ready: impl FnMut() -> bool, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "path completion timed out: {why}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display (X11 uses xdotool); run in its own process"]
+fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits() {
+    use glib::translate::IntoGlib;
+    let backend = std::env::var("GDK_BACKEND").unwrap();
+    assert!(matches!(backend.as_str(), "x11" | "wayland"));
+    gtk::init().unwrap();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "jwm-path-completion-{}-{nonce}",
+        std::process::id()
+    )));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture.0)
+        .unwrap();
+    let base = fixture.0.join("browse");
+    let home = fixture.0.join("home");
+    let unique = base.join("unique%20");
+    let alpha = base.join("choice alpha");
+    let beta = base.join("choice beta");
+    let raw = base.join(std::ffi::OsStr::from_bytes(b"raw%\x80"));
+    let lookalike = base.join("raw%�");
+    let home_choice = home.join("home-choice");
+    for directory in [&unique, &alpha, &beta, &raw, &lookalike, &home_choice] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("marker"), b"completion target marker").unwrap();
+    }
+    fs::write(base.join("unique-file"), b"not a directory candidate").unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.LocationCompletionAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &base, &home, &[], &copy_ui::CopyBuffer::default());
+    let browser = app.active_window().unwrap();
+    let widgets = descendants(browser.upcast_ref());
+    let entry = widgets
+        .iter()
+        .find_map(|widget| widget.clone().downcast::<gtk::Entry>().ok())
+        .unwrap();
+    let model = widgets
+        .iter()
+        .filter_map(|widget| widget.clone().downcast::<gtk::ListView>().ok())
+        .find_map(|list| list.model().and_downcast::<gtk::MultiSelection>())
+        .unwrap()
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+    let status = widgets
+        .iter()
+        .find(|widget| widget.widget_name() == "jwm-files-directory-status")
+        .unwrap()
+        .clone()
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let controllers = entry.observe_controllers();
+    let keys = (0..controllers.n_items())
+        .find_map(|index| {
+            let keys = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?;
+            (keys.name().as_deref() == Some("jwm-files-location-completion-keys")).then_some(keys)
+        })
+        .unwrap();
+    let action =
+        |name: &str| gtk::prelude::WidgetExt::activate_action(&browser, name, None).unwrap();
+    let at = |path: &Path, count| {
+        until(
+            || {
+                browser.title().as_deref().is_some_and(|title| {
+                    title.trim_end_matches('/')
+                        == crate::browser_title(path.as_os_str()).trim_end_matches('/')
+                }) && model.n_items() == count
+            },
+            &format!("the native completion destination {path:?} committed with {count} rows"),
+        )
+    };
+    let edit = |text: &str| {
+        action("win.location");
+        until(|| entry.is_mapped(), "the address entry mapped");
+        assert!(entry.grab_focus());
+        entry.set_text(text);
+        entry.set_position(-1);
+        let end = text.chars().count() as i32;
+        entry.select_region(end, end);
+    };
+    let signal = |key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType| {
+        keys.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers])
+    };
+    let tab = || {
+        assert!(
+            signal(gtk::gdk::Key::Tab, gtk::gdk::ModifierType::empty()),
+            "Tab declined text={:?} position={} selection={:?} mapped={} focus={:?}",
+            entry.text(),
+            entry.position(),
+            entry.selection_bounds(),
+            entry.is_mapped(),
+            gtk::prelude::GtkWindowExt::focus(&browser).map(|widget| widget.type_().name())
+        )
+    };
+    let resolved =
+        || crate::native_path::resolve_location(entry.text().as_str(), &base, &home).unwrap();
+    let matched = |path: &Path| {
+        until(
+            || resolved() == path && entry.text().ends_with('/'),
+            "the exact directory completion appeared",
+        )
+    };
+    let settle = || {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        until(
+            || Instant::now() >= deadline,
+            "canceled local completion had an opportunity to arrive",
+        );
+    };
+    let visit_base = || {
+        edit(&crate::native_path::path_text(&base).0);
+        entry.emit_activate();
+        at(&base, 6);
+    };
+    at(&base, 6);
+    let initial_title = browser.title();
+    if backend == "x11" {
+        let pointer = |arguments: &[&str]| {
+            let output = std::process::Command::new("xdotool")
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let xid = pointer(&[
+            "search",
+            "--onlyvisible",
+            "--pid",
+            &std::process::id().to_string(),
+            "--name",
+            "^JWM Files",
+        ]);
+        assert_eq!(xid.lines().count(), 1);
+        pointer(&["windowfocus", "--sync", xid.trim()]);
+        pointer(&["key", "--clearmodifiers", "ctrl+l"]);
+        until(
+            || {
+                entry.has_focus()
+                    || gtk::prelude::GtkWindowExt::focus(&browser)
+                        .is_some_and(|focus| focus.is_ancestor(&entry))
+            },
+            "Ctrl+L focused the address entry",
+        );
+        pointer(&["type", "--clearmodifiers", "uni"]);
+        pointer(&["key", "--clearmodifiers", "Tab"]);
+        matched(&unique);
+        assert_eq!(entry.text(), "unique%20/");
+        assert_eq!(browser.title(), initial_title);
+        pointer(&["key", "--clearmodifiers", "Return"]);
+    } else {
+        edit("uni");
+        tab();
+        matched(&unique);
+        assert_eq!(entry.text(), "unique%20/");
+        assert_eq!(browser.title(), initial_title);
+        entry.emit_activate();
+    }
+    at(&unique, 1);
+    assert_eq!(
+        model.native_name_at(0).as_deref(),
+        Some(std::ffi::OsStr::new("marker"))
+    );
+    visit_base();
+
+    edit(&format!("{}/choice", base.display()));
+    tab();
+    matched(&alpha);
+    assert_eq!(browser.title(), initial_title);
+    tab();
+    matched(&beta);
+    assert_eq!(browser.title(), initial_title);
+    tab();
+    matched(&alpha);
+    entry.emit_activate();
+    at(&alpha, 1);
+    visit_base();
+
+    edit("~/hom");
+    tab();
+    matched(&home_choice);
+    assert_eq!(entry.text(), "~/home-choice/");
+    entry.emit_activate();
+    at(&home_choice, 1);
+    visit_base();
+
+    let raw_uri = gio::File::for_path(&raw).uri().to_string();
+    edit(&raw_uri);
+    tab();
+    matched(&raw);
+    assert_eq!(entry.text(), format!("{raw_uri}/"));
+    entry.emit_activate();
+    at(&raw, 1);
+    assert!(browser.title().unwrap().contains(r"raw%\x80"));
+    visit_base();
+
+    edit("no-such-directory-prefix");
+    tab();
+    until(
+        || status.text() == "未找到匹配的目录。",
+        "no matches left the address editable",
+    );
+    assert_eq!(entry.text(), "no-such-directory-prefix");
+    assert!(
+        entry.has_focus()
+            || gtk::prelude::GtkWindowExt::focus(&browser)
+                .is_some_and(|focus| focus.is_ancestor(&entry))
+    );
+    edit("uni");
+    assert!(!signal(
+        gtk::gdk::Key::ISO_Left_Tab,
+        gtk::gdk::ModifierType::SHIFT_MASK
+    ));
+    entry.select_region(0, -1);
+    assert!(!signal(gtk::gdk::Key::Tab, gtk::gdk::ModifierType::empty()));
+    settle();
+    assert_eq!(entry.text(), "uni");
+
+    edit("uni");
+    tab();
+    entry.set_text("manual override");
+    entry.set_position(-1);
+    settle();
+    assert_eq!(entry.text(), "manual override");
+    edit("uni");
+    tab();
+    entry.set_position(1);
+    settle();
+    assert_eq!(entry.text(), "uni");
+    assert_eq!(entry.position(), 1);
+    edit("uni");
+    tab();
+    entry.set_text(&crate::native_path::path_text(&home_choice).0);
+    entry.emit_activate();
+    at(&home_choice, 1);
+    settle();
+    assert_eq!(
+        crate::native_path::resolve_location(entry.text().as_str(), &base, &home).unwrap(),
+        home_choice
+    );
+    browser.close();
+    println!(
+        "GTK4 location completion: Ctrl+L/Tab/Enter preserved relative, home, literal-percent and raw file-URI directory targets"
+    );
+    println!(
+        "GTK4 location completion: sorted cycling stayed in the entry, and selection, caret, edits and navigation rejected stale work"
+    );
+}

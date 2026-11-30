@@ -1,4 +1,4 @@
-use super::{Target, Trace};
+use super::{Completion, Target, Trace};
 use gtk4::glib;
 use jwm_file_core::{
     Cancellation, FileIdentity, PreviewError, PreviewFormat, PreviewSize, PreviewVersion,
@@ -7,7 +7,7 @@ use jwm_file_core::{
 use std::{
     collections::VecDeque,
     ffi::OsString,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -16,7 +16,7 @@ use std::{
 const FIT_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_FIT_ENTRIES: usize = 64;
 
-pub(super) fn format(name: &Path) -> Option<PreviewFormat> {
+pub(crate) fn format(name: &Path) -> Option<PreviewFormat> {
     let ext = name.extension()?;
     if ext.eq_ignore_ascii_case("png") {
         Some(PreviewFormat::Png)
@@ -135,12 +135,23 @@ enum ReadState {
 // request for this exact child may join it. Every consumer checks a fresh fd.
 pub(super) struct Prefetch {
     location: Location,
+    path: PathBuf,
+    completion: Completion,
     cancel: Cancellation,
     state: Mutex<ReadState>,
     changed: Condvar,
 }
 
 impl Prefetch {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn release(&self) -> std::sync::mpsc::Receiver<()> {
+        self.cancel();
+        self.completion.wait()
+    }
+
     pub(super) fn matches(&self, target: &Target) -> bool {
         self.location == Location::from(target) && self.cancel.check().is_ok()
     }
@@ -161,6 +172,8 @@ impl Prefetch {
     pub(super) fn start(target: Target, trace: Trace) -> Option<Arc<Self>> {
         let job = Arc::new(Self {
             location: Location::from(&target),
+            path: target.path.clone(),
+            completion: Completion::default(),
             cancel: Cancellation::default(),
             state: Mutex::new(ReadState::Reading),
             changed: Condvar::new(),
@@ -183,6 +196,8 @@ impl Prefetch {
                 } else {
                     "prefetch_dropped"
                 });
+                drop(target);
+                task.completion.finish();
                 let mut state = task.state.lock().unwrap();
                 let result = result.ok().filter(|_| task.cancel.check().is_ok());
                 *state = ReadState::Finished(result);
@@ -818,5 +833,15 @@ mod tests {
         assert_eq!(Arc::strong_count(&loaded), 1);
         assert!(!job.matches(&target));
         assert!(job.join(first, &cancel).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_ahead_release_waits_until_the_pinned_parent_has_been_dropped() {
+        let fixture = Fixture::new();
+        let target = fixture.target("pending.png");
+        let parent = Arc::downgrade(&target.parent);
+        let job = Prefetch::start(target, Trace::new(1)).unwrap();
+        job.release().recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(parent.upgrade().is_none());
     }
 }

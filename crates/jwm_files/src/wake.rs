@@ -2,6 +2,37 @@
 use futures_channel::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+/// Release receipts for workers that may hold files on a detachable device.
+#[derive(Clone, Default)]
+pub(super) struct Completion(Arc<Mutex<CompletionState>>);
+
+#[derive(Default)]
+struct CompletionState {
+    finished: bool,
+    waiting: Vec<std::sync::mpsc::Sender<()>>,
+}
+
+impl Completion {
+    pub(super) fn wait(&self) -> std::sync::mpsc::Receiver<()> {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut state = self.0.lock().expect("worker completion poisoned");
+        if state.finished {
+            let _ = send.send(());
+        } else {
+            state.waiting.push(send);
+        }
+        receive
+    }
+
+    pub(super) fn finish(&self) {
+        let mut state = self.0.lock().expect("worker completion poisoned");
+        state.finished = true;
+        for waiting in state.waiting.drain(..) {
+            let _ = waiting.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Wake(Arc<Mutex<Sender<()>>>);
 

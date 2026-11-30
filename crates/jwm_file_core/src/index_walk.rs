@@ -112,6 +112,29 @@ pub fn validate_indexed_regular(
     expected_item: FileIdentity,
     cancel: &Cancellation,
 ) -> Result<(), ListError> {
+    validate_indexed_entry(
+        displayed_root,
+        expected_root,
+        relative,
+        expected_parent,
+        expected_item,
+        FileKind::Regular,
+        cancel,
+    )
+}
+
+/// Recheck an ordinary file or directory against its indexed identity and kind.
+/// Every component stays within the selected root and its mount. Invoke on a
+/// worker. The observation is revalidated before a later reveal as well.
+pub fn validate_indexed_entry(
+    displayed_root: &Path,
+    expected_root: FileIdentity,
+    relative: &Path,
+    expected_parent: FileIdentity,
+    expected_item: FileIdentity,
+    expected_kind: FileKind,
+    cancel: &Cancellation,
+) -> Result<(), ListError> {
     let open = || {
         open_indexed_parent(
             displayed_root,
@@ -119,6 +142,7 @@ pub fn validate_indexed_regular(
             relative,
             expected_parent,
             expected_item,
+            expected_kind,
             cancel,
         )
     };
@@ -134,9 +158,11 @@ pub(crate) fn open_indexed_parent(
     relative: &Path,
     expected_parent: FileIdentity,
     expected_item: FileIdentity,
+    expected_kind: FileKind,
     cancel: &Cancellation,
 ) -> Result<DirectoryHandle, ListError> {
-    if !displayed_root.is_absolute()
+    if !matches!(expected_kind, FileKind::Regular | FileKind::Directory)
+        || !displayed_root.is_absolute()
         || relative.as_os_str().is_empty()
         || relative.as_os_str().len() > MAX_PATH
         || !relative
@@ -186,13 +212,13 @@ pub(crate) fn open_indexed_parent(
         let fd = fs::openat2(
             parent,
             name,
-            OFlags::PATH | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
             WITHIN_ROOT,
         )
         .map_err(|err| failure(err.into()))?;
         let info = fs::fstat(&fd).map_err(|err| failure(err.into()))?;
-        if identity(&info) != expected_item || kind(&info) != FileKind::Regular {
+        if identity(&info) != expected_item || kind(&info) != expected_kind {
             return Err(stale());
         }
         Ok(())
@@ -585,6 +611,81 @@ mod tests {
         std::fs::rename(root.0.join("branch"), outside.0.join("branch")).unwrap();
         symlink(outside.0.join("branch"), root.0.join("branch")).unwrap();
         assert!(check(raw, latest).is_err());
+    }
+
+    #[test]
+    fn indexed_directory_requires_exact_kind_and_refuses_leaf_or_parent_links() {
+        let root = Fixture::new();
+        let outside = Fixture::new();
+        std::fs::create_dir(root.0.join("branch")).unwrap();
+        let relative = Path::new(OsStr::from_bytes(b"branch/directory-\x80"));
+        std::fs::create_dir(root.0.join(relative)).unwrap();
+        std::fs::write(root.0.join(relative).join("inner"), b"directory contents").unwrap();
+        let parent = DirectoryHandle::open(&root.0.join("branch"))
+            .unwrap()
+            .identity();
+        let item = DirectoryHandle::open(&root.0.join(relative))
+            .unwrap()
+            .identity();
+        let verify = |expected_item, expected_kind| {
+            validate_indexed_entry(
+                &root.0,
+                root.id(),
+                relative,
+                parent,
+                expected_item,
+                expected_kind,
+                &Cancellation::default(),
+            )
+        };
+        assert!(verify(item, FileKind::Directory).is_ok());
+        assert!(verify(item, FileKind::Regular).is_err());
+        assert!(verify(item, FileKind::Symlink).is_err());
+        assert!(verify(item, FileKind::Other).is_err());
+        assert!(
+            validate_indexed_regular(
+                &root.0,
+                root.id(),
+                relative,
+                parent,
+                item,
+                &Cancellation::default()
+            )
+            .is_err()
+        );
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert!(matches!(
+            validate_indexed_entry(
+                &root.0,
+                root.id(),
+                relative,
+                parent,
+                item,
+                FileKind::Directory,
+                &cancel
+            ),
+            Err(ListError::Cancelled)
+        ));
+
+        let retained = outside.0.join("retained-directory");
+        std::fs::rename(root.0.join(relative), &retained).unwrap();
+        symlink(&retained, root.0.join(relative)).unwrap();
+        assert!(verify(item, FileKind::Directory).is_err());
+        assert_eq!(
+            std::fs::read(retained.join("inner")).unwrap(),
+            b"directory contents"
+        );
+        std::fs::remove_file(root.0.join(relative)).unwrap();
+        std::fs::create_dir(root.0.join(relative)).unwrap();
+        assert!(verify(item, FileKind::Directory).is_err());
+        let latest = DirectoryHandle::open(&root.0.join(relative))
+            .unwrap()
+            .identity();
+        assert!(verify(latest, FileKind::Directory).is_ok());
+        std::fs::rename(root.0.join("branch"), outside.0.join("retained-parent")).unwrap();
+        symlink(outside.0.join("retained-parent"), root.0.join("branch")).unwrap();
+        assert!(verify(latest, FileKind::Directory).is_err());
     }
 
     #[test]

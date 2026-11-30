@@ -56,6 +56,12 @@ jobs:
         working-directory: crates/jwm_file_core
         run: bash tests/move-intent-ext4.sh
 
+      - name: Verify folder usage skips nested mount boundaries
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: crates/jwm_file_core
+        timeout-minutes: 2
+        run: bash tests/directory-usage-mounts.sh
+
       - name: Install removable volume filesystem tools
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         run: bash scripts/ci-install-deps.sh dosfstools exfatprogs
@@ -87,7 +93,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs
       - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
         run: |
@@ -116,6 +122,126 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+      - name: Verify ordinary X11 launches share the browser on the same display
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: bash tests/shared-browser-x11.sh "$PWD/target/debug/jwm-files"
+      - name: Verify native Open With, context menus, and navigation shortcuts
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          bash tests/open-with-x11.sh "$PWD/target/debug/jwm-files"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked row_context::tests::native_secondary_click_preserves_groups_and_rejects_stale_actions -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked folder_context_acceptance::native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked folder_context_acceptance::native_keyboard_context_uses_the_primary_selection_and_empty_folder -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked navigation_shortcut_acceptance::native_parent_and_refresh_shortcuts_follow_exact_requested_scope -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked navigation_shortcut_acceptance::native_up_reveals_only_the_exact_exited_directory -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked path_completion_acceptance::native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits -- --exact --ignored --nocapture
+      - name: Verify grouped Properties and cancellable folder size
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked directory_usage_acceptance::native_properties_measure_nested_directory_without_following_links -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked properties_ui::tests::grouped_properties_keep_native_paths_paired_with_their_details -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked directory_usage_acceptance::native_grouped_properties_bind_exact_main_selection_and_cancel_stale_scope -- --exact --ignored --nocapture
+      - name: Verify native batch rename preview and late collisions
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked rename_batch_acceptance::native_batch_rename_previews_exact_names_and_refuses_late_conflicts -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked rename_batch_acceptance::native_batch_rename_and_undo_locate_only_verified_names -- --exact --ignored --nocapture
+      - name: Verify native current-folder match selection
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked find_selection_acceptance::native_find_selects_all_exact_matches_and_rejects_stale_intent -- --exact --ignored --nocapture
+      - name: Verify selection count and observed file sizes
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked selection_summary::calculation::tests::native_delta_summary_is_exact_and_budgeted -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked selection_summary_acceptance::native_primary_selection_summary_tracks_exact_observed_regular_bytes -- --exact --ignored --nocapture
+      - name: Verify selection commands in the primary pane
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked selection_actions_acceptance::native_selection_actions_preserve_exact_visible_scope_and_text_shortcuts -- --exact --ignored --nocapture
+      - name: Verify direct duplicate in the same directory
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked duplicate_acceptance::native_duplicate_preserves_native_source_clipboard_and_existing_siblings -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked duplicate_acceptance::native_duplicate_folder_preserves_tree_and_never_overwrites_siblings -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked duplicate_acceptance::native_batch_duplicate_reports_actual_names_for_files_folders_and_links -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked duplicate_acceptance::native_batch_locates_only_the_exact_published_copies -- --exact --ignored --nocapture
+      - name: Verify view preferences across windows and reloads
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked view_preferences_acceptance::native_view_preferences_survive_new_windows_and_reload_without_reveal_writes -- --exact --ignored --nocapture
+      - name: Verify native sortable detail headings
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked sortable_headings_acceptance::native_sort_headings_toggle_order_and_preserve_the_exact_selection -- --exact --ignored --nocapture
+      - name: Verify escaped names and stale pagination in recursive search
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked index_native_name_acceptance::native_stale_pagination_recovers_first_page_without_rebinding_selection -- --exact --ignored --nocapture
       - name: Verify clipboard and external URI drag across real processes
         working-directory: crates/jwm_files
         timeout-minutes: 3
@@ -130,6 +256,17 @@ jobs:
         working-directory: crates/jwm_files
         timeout-minutes: 2
         run: python3 tests/default-service-smoke.py "$PWD/target/debug/jwm-files"
+      - name: Verify JWM FileManager1 handover and session lifetime
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          python3 tests/session-service-smoke.py "$PWD/target/debug/jwm-files"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked reveal_tab_acceptance::native_reveal_checks_never_displayed_background_tabs_before_switching -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked selection::tests::reveal_selects_all_exact_native_names_with_first_requested_anchor -- --exact --ignored --nocapture
       - name: Verify rapid GTK bookmark reopen and worker release
         working-directory: crates/jwm_files
         timeout-minutes: 3
@@ -138,10 +275,55 @@ jobs:
           cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked "$test_name" -- --exact --ignored --nocapture
+      - name: Verify bookmarks, devices, thumbnails and queued transfers under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          state_dir=$(mktemp -d)
+          trap 'rm -rf -- "$state_dir"' EXIT
+          export XDG_STATE_HOME="$state_dir"
+          for test_name in \
+            gtk_bookmarks::native_tests::bookmark_context_actions_rename_and_remove_exact_rows \
+            thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
+            transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
+            transfer_queue_acceptance::queued_batch_history_keeps_exact_reports_after_later_completion \
+            transfer_queue_acceptance::native_ordinary_batch_copy_locates_only_published_outputs \
+            transfer_queue_acceptance::native_batch_locates_verified_moved_projects \
+            trash_restore_acceptance::native_trash_undo_locates_verified_restored_originals \
+            selection::tests::saved_selection_restores_native_witnesses_and_rejects_changes_without_truncation \
+            tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
+            tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
+            batch_tabs_acceptance::native_opens_selected_directories_in_adjacent_tabs_atomically \
+            tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view \
+            tab_context_acceptance::native_tab_menu_closes_groups_and_reopens_without_reloading_the_survivor \
+            tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \
+            recent_tabs_acceptance::native_reopens_an_exact_closed_tab_from_the_operations_menu \
+            tab_strip::tests::pinned_strip_marks_a11y_name_and_keeps_the_only_tab_visible \
+            tab_switcher_acceptance::native_switcher_filters_exact_tabs_and_rejects_stale_rows \
+            tab_switcher_acceptance::native_tab_strip_reveals_active_tab_without_stealing_focus \
+            tab_duplicate_acceptance::native_duplicate_tab_preserves_view_and_independent_history \
+            tab_transfer_acceptance::native_moves_exact_tab_to_ready_window_without_losing_source \
+            tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
+            volumes::tests::native_devices_panel_reopen_does_not_open_a_location; do
+            cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+            GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test GIO_USE_VOLUME_MONITOR=unix \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked "$test_name" -- --exact --ignored --nocapture
+          done
       - name: Drive the opt-in folder defaults dialog under private X11
         working-directory: crates/jwm_files
         timeout-minutes: 3
         run: python3 tests/test-default-handler.py --gtk-dialog
+      - name: Drive volume Trash and exact restores on a disposable ext4 volume
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: bash tests/volume-trash-ext4.sh
+      - name: Release open browsers before unmounting a disposable ext4 volume
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: bash tests/device-release-ext4.sh
       - name: Detect installed GTK bookmark pilot changes
         id: gtk-bookmark-pilot
         env:

@@ -22,6 +22,19 @@ fn prefix_within(bytes: &[u8], cap: usize) -> &[u8] {
     &bytes[..end]
 }
 
+/// A directory's dots are literal basename bytes, not file extensions.
+pub(super) fn sibling_directory_name(original: &OsStr, attempt: u8) -> OsString {
+    debug_assert!((1..=COPY_NAMES).contains(&attempt));
+    let suffix = if attempt == 1 {
+        " (copy)".to_owned()
+    } else {
+        format!(" (copy {attempt})")
+    };
+    let mut out = prefix_within(original.as_bytes(), NAME_CAP - suffix.len()).to_vec();
+    out.extend_from_slice(suffix.as_bytes());
+    OsString::from_vec(out)
+}
+
 /// Keep the complete extension when possible, without normalizing native
 /// bytes. The current link attempt, not this name generator, decides whether
 /// a candidate is available.
@@ -64,6 +77,22 @@ pub(super) fn sibling_copy_name(original: &OsStr, attempt: u8) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_copy_names_keep_dots_and_native_bytes_literal() {
+        assert_eq!(
+            sibling_directory_name(OsStr::new("project.tar.gz"), 1),
+            "project.tar.gz (copy)"
+        );
+        assert_eq!(
+            sibling_directory_name(OsStr::from_bytes(b"raw-\x80.name"), 2).as_bytes(),
+            b"raw-\x80.name (copy 2)"
+        );
+        let long = "目".repeat(85);
+        let name = sibling_directory_name(OsStr::new(&long), COPY_NAMES);
+        assert!(name.len() <= NAME_CAP);
+        assert!(name.to_str().unwrap().ends_with(" (copy 32)"));
+    }
 
     #[test]
     fn copy_names_preserve_extensions_and_native_bytes() {

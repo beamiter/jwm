@@ -1,4 +1,5 @@
 //! Search the current directory snapshot without reordering its rows.
+use crate::row_model::FileRowModel;
 use crate::selection::PrimarySelectionExt;
 use crate::{Browser, Shared};
 use gtk::prelude::*;
@@ -29,10 +30,15 @@ enum Direction {
     Previous,
 }
 
+enum Intent {
+    Step(Direction),
+    SelectAll(gtk::Bitset),
+}
+
 struct Pending {
     target: Target,
     cancel: Cancellation,
-    step: Option<Direction>,
+    intent: Option<Intent>,
 }
 
 struct Matches {
@@ -80,12 +86,19 @@ pub(super) struct Finder {
     info: gtk::Label,
     next: gtk::Button,
     prev: gtk::Button,
+    select_matches: gtk::Button,
     selection: gtk::MultiSelection,
     list: glib::WeakRef<gtk::Widget>,
     grid: glib::WeakRef<gtk::Widget>,
 }
 
 impl Finder {
+    pub(super) fn cancel_pending_selection(&self) {
+        if let Some(pending) = self.requests.borrow_mut().pending.as_mut() {
+            pending.intent = None;
+        }
+    }
+
     fn reset(&self) -> u64 {
         let mut r = self.requests.borrow_mut();
         if let Some(pending) = r.pending.take() {
@@ -93,28 +106,32 @@ impl Finder {
         }
         r.matches = None;
         r.generation = r.generation.wrapping_add(1);
+        let generation = r.generation;
+        drop(r);
         self.next.set_sensitive(false);
         self.prev.set_sensitive(false);
-        r.generation
+        self.select_matches.set_sensitive(false);
+        generation
     }
 
     fn close(&self) {
         self.reset();
         self.bar.set_reveal_child(false);
-        let views = [self.list.upgrade(), self.grid.upgrade()];
-        for view in views.into_iter().flatten() {
-            if view.is_mapped() {
-                view.grab_focus();
-                break;
-            }
-        }
+        self.focus_primary();
     }
 
     fn committed_entries(&self) -> Option<Arc<Vec<FileEntry>>> {
         let browser = self.browser.upgrade()?;
         let browser = browser.borrow();
-        (browser.pending.is_none() && browser.parent.is_some() && !browser.dialog_open)
-            .then(|| browser.entries.clone())
+        (browser.pending.is_none()
+            && browser.parent.is_some()
+            && !browser.dialog_open
+            && self
+                .selection
+                .model()
+                .and_downcast::<FileRowModel>()
+                .is_some_and(|model| model.represents(&browser.entries)))
+        .then(|| browser.entries.clone())
     }
 
     pub(super) fn snapshot_changed(self: &Rc<Self>) {
@@ -124,7 +141,7 @@ impl Finder {
         }
     }
 
-    fn query(self: &Rc<Self>, step: Option<Direction>) {
+    fn query(self: &Rc<Self>, intent: Option<Intent>) {
         if !self.bar.reveals_child() {
             return;
         }
@@ -144,8 +161,8 @@ impl Finder {
             if let Some(pending) = requests.pending.as_mut()
                 && pending.target.is_current(&entries, text.as_str())
             {
-                if step.is_some() {
-                    pending.step = step;
+                if intent.is_some() {
+                    pending.intent = intent;
                 }
                 return;
             }
@@ -155,8 +172,8 @@ impl Finder {
                 .is_some_and(|ready| ready.target.is_current(&entries, text.as_str()));
             if completed {
                 drop(requests);
-                if let Some(direction) = step {
-                    self.step(direction);
+                if let Some(intent) = intent {
+                    self.apply(intent);
                 }
                 return;
             }
@@ -171,7 +188,7 @@ impl Finder {
         self.requests.borrow_mut().pending = Some(Pending {
             target: target.clone(),
             cancel: cancel.clone(),
-            step,
+            intent,
         });
         let (send, receive) = futures_channel::oneshot::channel();
         let source = target.entries;
@@ -223,17 +240,20 @@ impl Finder {
                 finder.info.set_text("未收到查找结果。按回车重试。");
                 return;
             };
-            finder.info.set_text(&format!("{} 个匹配项", rows.len()));
-            finder.next.set_sensitive(!rows.is_empty());
-            finder.prev.set_sensitive(!rows.is_empty());
+            let count = rows.len();
             requests.matches = Some(Matches {
                 target: pending.target,
                 rows,
                 cursor: None,
             });
             drop(requests);
-            if let Some(direction) = pending.step {
-                finder.step(direction);
+            finder.info.set_text(&format!("{count} 个匹配项"));
+            finder.next.set_sensitive(count != 0);
+            finder.prev.set_sensitive(count != 0);
+            finder.select_matches.set_sensitive(count != 0);
+            let current = finder.requests.borrow().generation == generation;
+            if current && let Some(intent) = pending.intent {
+                finder.apply(intent);
             }
         });
     }
@@ -251,7 +271,7 @@ impl Finder {
             .filter(|(entries, ready)| ready.target.is_current(entries, text.as_str()));
         let Some((_, matches)) = matched else {
             drop(request);
-            self.query(Some(direction));
+            self.query(Some(Intent::Step(direction)));
             return;
         };
         let count = matches.rows.len();
@@ -271,6 +291,69 @@ impl Finder {
         drop(request);
         self.selection.set_selected(row);
         self.info.set_text(&format!("{} / {count}", next + 1));
+        self.scroll_to(row);
+    }
+
+    fn apply(self: &Rc<Self>, intent: Intent) {
+        match intent {
+            Intent::Step(direction) => self.step(direction),
+            Intent::SelectAll(prior) => self.select_all(&prior),
+        }
+    }
+
+    fn select_matching(self: &Rc<Self>) {
+        self.query(Some(Intent::SelectAll(self.selection.selection().copy())));
+    }
+
+    fn select_all(&self, prior: &gtk::Bitset) {
+        if !self.bar.reveals_child() || !prior.equals(&self.selection.selection()) {
+            return;
+        }
+        let Some(entries) = self.committed_entries() else {
+            return;
+        };
+        let text = self.entry.text();
+        let (selected, count, anchor) = {
+            let mut requests = self.requests.borrow_mut();
+            let Some(matches) = requests
+                .matches
+                .as_mut()
+                .filter(|matches| matches.target.is_current(&entries, text.as_str()))
+            else {
+                return;
+            };
+            if matches.rows.is_empty() {
+                return;
+            }
+            let Some(selected) = matching_bitset(&matches.rows, self.selection.n_items()) else {
+                return;
+            };
+            let anchor = selected.minimum();
+            matches.cursor = None;
+            (selected, matches.rows.len(), anchor)
+        };
+        self.focus_primary();
+        self.selection.set_selection(
+            &selected,
+            &gtk::Bitset::new_range(0, self.selection.n_items()),
+        );
+        self.info.set_text(&format!("已选择 {count} 个匹配项"));
+        self.scroll_to(anchor);
+    }
+
+    fn focus_primary(&self) {
+        for view in [self.list.upgrade(), self.grid.upgrade()]
+            .into_iter()
+            .flatten()
+        {
+            if view.is_mapped() {
+                view.grab_focus();
+                break;
+            }
+        }
+    }
+
+    fn scroll_to(&self, row: u32) {
         let views = [self.list.upgrade(), self.grid.upgrade()];
         for view in views.into_iter().flatten() {
             if view.is_mapped() {
@@ -279,6 +362,26 @@ impl Finder {
             }
         }
     }
+}
+
+fn matching_bitset(rows: &[usize], count: u32) -> Option<gtk::Bitset> {
+    let (&first, rest) = rows.split_first()?;
+    let mut start = u32::try_from(first).ok().filter(|row| *row < count)?;
+    let mut end = start;
+    let selected = gtk::Bitset::new_empty();
+    for &position in rest {
+        let row = u32::try_from(position).ok().filter(|row| *row < count)?;
+        if row <= end {
+            return None;
+        }
+        if row != end + 1 {
+            selected.add_range_closed(start, end);
+            start = row;
+        }
+        end = row;
+    }
+    selected.add_range_closed(start, end);
+    Some(selected)
 }
 
 impl Drop for Finder {
@@ -306,12 +409,22 @@ pub(super) fn install(
     entry.set_widget_name("jwm-files-folder-find-input");
     let next = gtk::Button::with_label("下一个");
     let prev = gtk::Button::with_label("上一个");
+    let select_matches = gtk::Button::with_label("全选匹配项");
+    select_matches.set_widget_name("jwm-files-folder-find-select-matches");
+    select_matches.set_tooltip_text(Some("全选匹配项（Ctrl+Shift+A）"));
+    select_matches.set_action_name(Some("win.select-find-matches"));
     let close = gtk::Button::with_label("关闭查找");
     let info = gtk::Label::new(Some("输入文件名中的文字。"));
+    info.set_widget_name("jwm-files-folder-find-status");
+    info.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    info.set_max_width_chars(20);
+    info.set_tooltip_text(Some(info.text().as_str()));
+    info.connect_label_notify(|label| label.set_tooltip_text(Some(label.text().as_str())));
     for child in [
         entry.upcast_ref::<gtk::Widget>(),
         prev.upcast_ref(),
         next.upcast_ref(),
+        select_matches.upcast_ref(),
         info.upcast_ref(),
         close.upcast_ref(),
     ] {
@@ -327,11 +440,42 @@ pub(super) fn install(
         info,
         next,
         prev,
+        select_matches,
         selection: selection.clone(),
         list: list.downgrade(),
         grid: grid.downgrade(),
     });
     finder.reset();
+    let select = gio::SimpleAction::new("select-find-matches", None);
+    select.connect_activate({
+        let weak = Rc::downgrade(&finder);
+        move |_, _| {
+            if let Some(finder) = weak.upgrade() {
+                finder.select_matching();
+            }
+        }
+    });
+    window.add_action(&select);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_property("name", "jwm-files-folder-find-shortcuts");
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let weak = Rc::downgrade(&finder);
+        move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType};
+            if matches!(key, Key::a | Key::A)
+                && modifiers.contains(ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
+                && !modifiers.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK)
+                && let Some(finder) = weak.upgrade()
+                && finder.bar.reveals_child()
+            {
+                finder.select_matching();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    finder.entry.add_controller(keys);
     finder.entry.connect_changed({
         let weak = Rc::downgrade(&finder);
         move |_| {

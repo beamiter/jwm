@@ -19,12 +19,11 @@ fn crumbs(path: &Path) -> Vec<PathBuf> {
 }
 
 fn label(path: &Path) -> String {
-    path.file_name()
-        .or_else(|| path.components().next_back().map(|part| part.as_os_str()))
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .escape_debug()
-        .to_string()
+    jwm_file_core::display_native_name(
+        path.file_name()
+            .or_else(|| path.components().next_back().map(|part| part.as_os_str()))
+            .unwrap_or(path.as_os_str()),
+    )
 }
 
 type Navigate = Rc<dyn Fn(PathBuf)>;
@@ -115,7 +114,7 @@ impl Breadcrumb {
         name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         let button = gtk::Button::builder()
             .child(&name)
-            .tooltip_text(path.to_string_lossy().escape_debug().to_string())
+            .tooltip_text(jwm_file_core::display_native_name(path.as_os_str()))
             .build();
         button.add_css_class("flat");
         let (navigate, path) = (self.navigate.clone(), path.to_path_buf());
@@ -150,6 +149,12 @@ mod tests {
                 ],
             );
             assert_eq!(label(Path::new("/root/link/..")), "..");
+            assert_eq!(
+                label(Path::new(std::ffi::OsStr::from_bytes(b"/root/raw-\x80"))),
+                r"raw-\x80"
+            );
+            assert_eq!(label(Path::new("/root/raw-�")), "raw-�");
+            assert_eq!(label(Path::new(r"/root/raw-\x80")), r"raw-\\x80");
         }
         assert_eq!(crumbs(Path::new("/")), vec![PathBuf::from("/")]);
     }

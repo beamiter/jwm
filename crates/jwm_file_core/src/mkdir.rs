@@ -1,6 +1,6 @@
-use crate::FileIdentity;
+use crate::{FileIdentity, FileKind};
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
@@ -12,6 +12,22 @@ use std::path::{Component, Path};
 pub struct DirectoryHandle {
     pub(crate) fd: OwnedFd,
     identity: FileIdentity,
+}
+
+/// Held observations of a listed regular document or a link to one. These
+/// descriptors keep the observed inodes alive during application selection.
+#[derive(Debug)]
+pub struct PinnedDocument {
+    _listed: OwnedFd,
+    _target: Option<OwnedFd>,
+    identity: FileIdentity,
+}
+
+impl PinnedDocument {
+    /// Identity of the regular document, following the selected link if any.
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +141,105 @@ impl DirectoryHandle {
         self.identity
     }
 
+    /// Hold the exact observed entry while a transfer waits. Call on a worker.
+    /// Like the directory handle, this keeps the inode alive but does not lock
+    /// the namespace or authorize a later mutation without revalidation.
+    pub fn pin_listed_item(
+        &self,
+        displayed_parent: &Path,
+        name: &OsStr,
+        expected: FileIdentity,
+        kind: FileKind,
+    ) -> io::Result<OwnedFd> {
+        if !single_name(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let expected_type = match kind {
+            FileKind::Directory => FileType::Directory,
+            FileKind::Regular => FileType::RegularFile,
+            FileKind::Symlink => FileType::Symlink,
+            FileKind::Other => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        if Self::open(displayed_parent)?.identity() != self.identity() {
+            return Err(io::Error::other("listed parent changed"));
+        }
+        let fd = fs::openat(
+            &self.fd,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fs::fstat(&fd)?;
+        if stat.st_dev != expected.device
+            || stat.st_ino != expected.inode
+            || FileType::from_raw_mode(stat.st_mode) != expected_type
+        {
+            return Err(io::Error::other("listed item changed"));
+        }
+        Ok(fd)
+    }
+
+    /// Hold a listed document on a worker, following a selected symlink only
+    /// after its own identity matches the listing. O_PATH never reads a FIFO
+    /// or device. Re-pin and compare identities before launching an external
+    /// application, which will resolve the path independently.
+    pub fn pin_listed_document(
+        &self,
+        displayed_parent: &Path,
+        name: &OsStr,
+        expected: FileIdentity,
+        kind: FileKind,
+    ) -> io::Result<PinnedDocument> {
+        if !matches!(kind, FileKind::Regular | FileKind::Symlink) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let listed = self.pin_listed_item(displayed_parent, name, expected, kind)?;
+        let target = if kind == FileKind::Symlink {
+            Some(fs::openat(
+                &self.fd,
+                name,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+        } else {
+            None
+        };
+        let document = fs::fstat(target.as_ref().unwrap_or(&listed))?;
+        if FileType::from_raw_mode(document.st_mode) != FileType::RegularFile {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if Self::open(displayed_parent)?.identity() != self.identity() {
+            return Err(io::Error::other("listed parent changed"));
+        }
+        let entry = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if entry.st_dev != expected.device
+            || entry.st_ino != expected.inode
+            || FileType::from_raw_mode(entry.st_mode)
+                != if kind == FileKind::Symlink {
+                    FileType::Symlink
+                } else {
+                    FileType::RegularFile
+                }
+        {
+            return Err(io::Error::other("listed document changed"));
+        }
+        let current = fs::statat(&self.fd, name, AtFlags::empty())?;
+        if current.st_dev != document.st_dev
+            || current.st_ino != document.st_ino
+            || FileType::from_raw_mode(current.st_mode) != FileType::RegularFile
+        {
+            return Err(io::Error::other("document link target changed"));
+        }
+        Ok(PinnedDocument {
+            _listed: listed,
+            _target: target,
+            identity: FileIdentity {
+                device: document.st_dev,
+                inode: document.st_ino,
+            },
+        })
+    }
+
     /// Require the displayed path to still resolve to this directory before
     /// writing. The actual mkdir stays anchored even if that path subsequently
     /// moves again. Run on a worker; opening the path can block.
@@ -197,6 +312,87 @@ pub(crate) fn single_name(name: &OsStr) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn document_pins_follow_only_the_observed_regular_target_and_keep_it_alive() {
+        use std::{
+            fs as stdfs,
+            os::unix::fs::{MetadataExt, symlink},
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("jwm-document-pin-{}-{now}", std::process::id()));
+        stdfs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let regular = root.join("document");
+        let alias = root.join("link");
+        let directory = root.join("directory");
+        let fifo = root.join("fifo");
+        stdfs::write(&regular, b"first document").unwrap();
+        stdfs::create_dir(&directory).unwrap();
+        fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        symlink("document", &alias).unwrap();
+        let identity = |path: &Path| {
+            let metadata = stdfs::symlink_metadata(path).unwrap();
+            FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        };
+        let parent = DirectoryHandle::open(&root).unwrap();
+        let first = identity(&regular);
+        let link = identity(&alias);
+        let held = parent
+            .pin_listed_document(&root, OsStr::new("link"), link, FileKind::Symlink)
+            .unwrap();
+        assert_eq!(held.identity(), first);
+        stdfs::remove_file(&regular).unwrap();
+        stdfs::write(&regular, b"replacement document").unwrap();
+        assert_ne!(identity(&regular), held.identity());
+        assert!(
+            parent
+                .pin_listed_document(&root, OsStr::new("document"), first, FileKind::Regular)
+                .is_err()
+        );
+        let latest = parent
+            .pin_listed_document(&root, OsStr::new("link"), link, FileKind::Symlink)
+            .unwrap();
+        assert_eq!(latest.identity(), identity(&regular));
+        for name in ["directory", "fifo"] {
+            stdfs::remove_file(&alias).unwrap();
+            symlink(name, &alias).unwrap();
+            assert!(
+                parent
+                    .pin_listed_document(
+                        &root,
+                        OsStr::new("link"),
+                        identity(&alias),
+                        FileKind::Symlink
+                    )
+                    .is_err()
+            );
+        }
+        stdfs::remove_file(&alias).unwrap();
+        symlink("absent", &alias).unwrap();
+        assert!(
+            parent
+                .pin_listed_document(
+                    &root,
+                    OsStr::new("link"),
+                    identity(&alias),
+                    FileKind::Symlink
+                )
+                .is_err()
+        );
+        assert!(
+            parent
+                .pin_listed_document(&root, OsStr::new("link"), link, FileKind::Symlink)
+                .is_err()
+        );
+        stdfs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn mkdir_sync_runs_only_after_creation_and_keeps_unconfirmed_folder() {

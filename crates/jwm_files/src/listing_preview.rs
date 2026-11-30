@@ -10,11 +10,18 @@ use gtk4::glib;
 use jwm_file_core::FileEntry;
 use std::{cell::Cell, sync::Arc};
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ScrollOffsets {
+    list: f64,
+    grid: f64,
+}
+
 pub(crate) struct ListingPreview {
     list: glib::WeakRef<gtk::ListView>,
     grid: glib::WeakRef<gtk::GridView>,
     committed: glib::WeakRef<gtk::MultiSelection>,
     active: Cell<bool>,
+    committed_offsets: Cell<ScrollOffsets>,
 }
 
 impl ListingPreview {
@@ -28,14 +35,65 @@ impl ListingPreview {
             grid: grid.downgrade(),
             committed: committed.downgrade(),
             active: Cell::new(false),
+            committed_offsets: Cell::new(ScrollOffsets::default()),
         }
     }
 
     pub(crate) fn show(&self, entries: Vec<FileEntry>) {
         let rows = FileRowModel::new();
         rows.replace(Arc::new(entries));
-        self.active.set(true);
+        if !self.active.replace(true) {
+            self.committed_offsets.set(self.current_offsets());
+        }
         self.set_model(&gtk::NoSelection::new(Some(rows)));
+    }
+
+    fn current_offsets(&self) -> ScrollOffsets {
+        let list = self
+            .list
+            .upgrade()
+            .and_then(|list| list.vadjustment())
+            .map_or(0.0, |adjustment| adjustment.value());
+        let grid = self
+            .grid
+            .upgrade()
+            .and_then(|grid| grid.vadjustment())
+            .map_or(0.0, |adjustment| adjustment.value());
+        ScrollOffsets { list, grid }
+    }
+
+    pub(crate) fn offsets(&self) -> ScrollOffsets {
+        if self.active.get() {
+            self.committed_offsets.get()
+        } else {
+            self.current_offsets()
+        }
+    }
+
+    pub(crate) fn restore_offsets(
+        &self,
+        views: &gtk::Stack,
+        offsets: ScrollOffsets,
+        is_current: impl Fn() -> bool + 'static,
+    ) {
+        let (list, grid) = (self.list.clone(), self.grid.clone());
+        let first_tick = Cell::new(true);
+        views.add_tick_callback(move |_, _| {
+            if !is_current() {
+                return glib::ControlFlow::Break;
+            }
+            // Let the new model allocate its own scroll range first.
+            if first_tick.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(adjustment) = list.upgrade().and_then(|list| list.vadjustment()) {
+                adjustment.set_value(offsets.list);
+            }
+            if let Some(adjustment) = grid.upgrade().and_then(|grid| grid.vadjustment()) {
+                adjustment.set_value(offsets.grid);
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     pub(crate) fn restore(&self) {

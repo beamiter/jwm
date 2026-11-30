@@ -201,3 +201,124 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
     window.close();
     fs::remove_dir_all(config).unwrap();
 }
+
+#[test]
+#[ignore = "requires a private X11 display and an isolated test process"]
+fn bookmark_context_actions_rename_and_remove_exact_rows() {
+    gtk::init().unwrap();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let config = std::env::temp_dir().join(format!(
+        "jwm-native-bookmark-editor-{}-{nonce}",
+        std::process::id()
+    ));
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(config.join("gtk-3.0"))
+        .unwrap();
+    let file = config.join("gtk-3.0/bookmarks");
+    let before = b"file:///chosen Original\nsmb://server/keep Remote\n";
+    fs::write(&file, before).unwrap();
+    let pane = super::install(config.clone(), |_| panic!("editing must not navigate"));
+    let window = gtk::Window::builder().child(&pane).build();
+    window.present();
+    pane.set_expanded(true);
+    fn widgets(parent: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut all = vec![parent.clone()];
+        let mut child = parent.first_child();
+        while let Some(widget) = child {
+            all.extend(widgets(&widget));
+            child = widget.next_sibling();
+        }
+        all
+    }
+    let row = || {
+        widgets(pane.upcast_ref()).into_iter().find_map(|widget| {
+            let button = widget.downcast::<gtk::Button>().ok()?;
+            (button.widget_name() == "jwm-files-gtk-bookmark-row").then_some(button)
+        })
+    };
+    until(
+        || row().is_some_and(|row| row.is_mapped()),
+        "bookmark row mapped",
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+    for rename in [true, false] {
+        let row = row().unwrap();
+        let actions = widgets(row.upcast_ref());
+        let popover = actions
+            .iter()
+            .find_map(|widget| widget.downcast_ref::<gtk::Popover>())
+            .unwrap();
+        popover.popup();
+        let name = if rename {
+            "jwm-files-bookmark-rename"
+        } else {
+            "jwm-files-bookmark-remove"
+        };
+        let action = widgets(popover.upcast_ref())
+            .into_iter()
+            .find_map(|widget| {
+                let button = widget.downcast::<gtk::Button>().ok()?;
+                (button.widget_name() == name).then_some(button)
+            })
+            .unwrap();
+        action.emit_clicked();
+        let title = if rename {
+            "重命名书签"
+        } else {
+            "移除书签"
+        };
+        let find_dialog = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .find_map(|widget| {
+                    let dialog = widget.downcast::<gtk::Dialog>().ok()?;
+                    (dialog.title().as_deref() == Some(title)).then_some(dialog)
+                })
+        };
+        until(
+            || find_dialog().is_some_and(|dialog| dialog.is_mapped()),
+            "bookmark edit dialog",
+        );
+        let dialog = find_dialog().unwrap();
+        if rename {
+            let entry = widgets(dialog.upcast_ref())
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .unwrap();
+            entry.set_text("Updated 资料");
+        }
+        dialog.response(gtk::ResponseType::Accept);
+        let expected = if rename {
+            "file:///chosen Updated 资料\nsmb://server/keep Remote\n"
+        } else {
+            "smb://server/keep Remote\n"
+        };
+        until(
+            || fs::read(&file).is_ok_and(|bytes| bytes == expected.as_bytes()),
+            "bookmark bytes committed",
+        );
+        if rename {
+            until(
+                || {
+                    widgets(pane.upcast_ref()).into_iter().any(|widget| {
+                        widget
+                            .downcast::<gtk::Label>()
+                            .is_ok_and(|label| label.text() == "Updated 资料")
+                    })
+                },
+                "watcher refreshed renamed label",
+            );
+        }
+    }
+    until(|| row().is_none(), "watcher removed exact local row");
+    pane.set_expanded(false);
+    window.destroy();
+    until(|| worker_resources(&config).0 == 0, "bookmark worker closed");
+    fs::remove_dir_all(config).unwrap();
+}

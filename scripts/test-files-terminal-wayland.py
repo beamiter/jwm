@@ -105,19 +105,21 @@ def run(args, root, log):
     env["XDG_CONFIG_DIRS"] = str(root / "empty")
     env["XDG_DATA_DIRS"] = str(root / "empty")
     (root / "empty").mkdir()
-    for tool in ("Xvfb", "xdotool", "dbus-daemon", "xdg-terminal-exec", "foot"):
+    required = ["Xvfb", "xdotool", "dbus-daemon"]
+    if not args.drag_test:
+        required.extend(["xdg-terminal-exec", "foot"])
+    for tool in required:
         assert shutil.which(tool, path=env["PATH"]), tool
-    foot = shutil.which("foot", path=env["PATH"])
     chosen = root / os.fsdecode(b"held-%20-\x80")
     chosen.mkdir()
     expected = identity(chosen)
     if not args.drag_test:
-        prepare_terminal_fixture(root, chosen, env, foot)
+        prepare_terminal_fixture(root, chosen, env, shutil.which("foot", path=env["PATH"]))
     owned = []
 
     def spawn(argv, child_env=None, **kw):
         child = subprocess.Popen(list(map(str, argv)), env=child_env or env, stdout=log,
-                                 stderr=log, start_new_session=True, **kw)
+                                 stderr=log, start_new_session=True, umask=0o022, **kw)
         owned.append(child)
         return child
 
@@ -217,7 +219,7 @@ def run(args, root, log):
                 print(marker)
             return
         browser = spawn([args.files, "--", chosen], native)
-        displayed = os.fsencode(chosen).decode("utf-8", "replace")
+        displayed = os.fsencode(chosen).decode("utf-8", "backslashreplace")
         native_browser = bounded(lambda: exact_window(browser.pid, "JWM Files · " + displayed),
                                  "native GTK Files view and committed raw directory")
         assert native_browser.get("is_on_view"), native_browser
@@ -277,6 +279,21 @@ def drag_pointer(root, tool, outer, host_display, window_pid, role, x, y):
     assert rows.get("success", True), rows
     rows = [row for row in rows["data"] if row.get("pid") == int(window_pid)]
     assert len(rows) == (3 if role == "preview" else 2), rows
+
+    if role == "source":
+        title = f"JWM Files · {root / 'files-dnd-source'}"
+        source = [row for row in rows if row.get("name") == title]
+        assert len(source) == 1, rows
+        source = source[0]
+        if not source.get("is_focused"):
+            # GTK 4.6 can use a keyboard-enter serial that arrived just after
+            # the press when dragging from an unfocused window. Focus first,
+            # so the subsequent physical press owns the implicit drag serial.
+            response = json.loads(command(
+                [tool, "msg", "focus_window", "--args", json.dumps({"id": source["id"]}), "--raw"],
+                client_env,
+            ))
+            assert response.get("success", True), response
 
     def rect(kind):
         title = ("JWM Files · Preview" if kind == "preview"

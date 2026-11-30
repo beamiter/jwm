@@ -5,7 +5,7 @@ mod query;
 
 pub use delta::DirectoryDelta;
 use delta::{INSERT_ENTRY, advance_generation, insert_entry};
-pub use query::SearchOrder;
+pub use query::{SearchKind, SearchOrder};
 
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexEntry, IndexWatchSet, ListError, WalkOptions,
@@ -18,8 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const PAGE_SIZE: usize = 50;
-const MAX_QUERY_BYTES: usize = 512;
-const MAX_QUERY_CHARS: usize = 128;
+const MAX_QUERY_BYTES: usize = jwm_file_core::NameQuery::MAX_BYTES;
 const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REGISTERED_ROOTS: i64 = 8;
 
@@ -64,6 +63,16 @@ pub struct IndexedItem {
     pub directory: bool,
 }
 
+impl IndexedItem {
+    pub fn reveal_kind(self) -> Option<FileKind> {
+        match (self.regular, self.directory) {
+            (true, false) => Some(FileKind::Regular),
+            (false, true) => Some(FileKind::Directory),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchCursor {
     root_id: i64,
@@ -71,6 +80,7 @@ pub struct SearchCursor {
     literal: String,
     after: Vec<u8>,
     order: SearchOrder,
+    kind: SearchKind,
     tier: i64,
     depth: i64,
 }
@@ -93,6 +103,7 @@ impl NameIndex {
     /// A process-local index; this entry point never creates a database file.
     pub fn memory() -> Result<Self, IndexError> {
         let connection = Connection::open_in_memory()?;
+        query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
         Ok(Self {
             connection,
@@ -257,12 +268,30 @@ impl NameIndex {
         literal: &str,
         cursor: Option<&SearchCursor>,
     ) -> Result<SearchPage, IndexError> {
-        self.ordered_page(id, scope, literal, cursor, SearchOrder::Path)
+        self.ordered_page(
+            id,
+            scope,
+            literal,
+            cursor,
+            SearchOrder::Path,
+            SearchKind::Any,
+        )
     }
 
-    /// Lookup by the exact native relative key, in the current complete generation.
-    /// Callers must revalidate live ancestry and the item before showing a reveal.
     pub fn observed_regular(
+        &self,
+        id: i64,
+        scope: IndexScope,
+        raw_key: &[u8],
+    ) -> Result<Option<IndexedItem>, IndexError> {
+        Ok(self
+            .observed_revealable(id, scope, raw_key)?
+            .filter(|item| item.regular))
+    }
+
+    /// Lookup a file or directory by its exact native relative key in the current complete
+    /// generation. Callers must revalidate live ancestry and the item before showing a reveal.
+    pub fn observed_revealable(
         &self,
         id: i64,
         scope: IndexScope,
@@ -275,22 +304,13 @@ impl NameIndex {
         let saved = self
             .connection
             .query_row(
-                "SELECT item_identity,parent_identity FROM entries
-                 WHERE root_id=?1 AND raw_key=?2 AND regular=1",
+                "SELECT raw_key,item_identity,parent_identity,regular,directory FROM entries
+                 WHERE root_id=?1 AND raw_key=?2",
                 params![id, raw_key],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                read_item,
             )
             .optional()?;
-        saved
-            .map(|(item, parent)| {
-                Ok(IndexedItem {
-                    identity: decode_identity(&item).ok_or(IndexError::Incomplete)?,
-                    parent_identity: decode_identity(&parent).ok_or(IndexError::Incomplete)?,
-                    regular: true,
-                    directory: false,
-                })
-            })
-            .transpose()
+        Ok(saved.filter(|item| item.reveal_kind().is_some()))
     }
 
     fn completed_root(
@@ -507,8 +527,15 @@ mod tests {
         assert!(get(b"link.txt").is_none());
         assert!(get(b"beta").is_none());
         assert!(get(b"missing").is_none());
+        let get = |key: &[u8]| index.observed_revealable(1, scope, key).unwrap();
+        assert_eq!(get(b"alpha/note.txt"), Some(a));
+        let folder = get(b"alpha").unwrap();
+        assert_eq!(folder.reveal_kind(), Some(FileKind::Directory));
+        assert_eq!(folder.identity, a.parent_identity);
+        assert_eq!(folder.parent_identity, f.identity());
+        assert!(get(b"link.txt").is_none());
         assert!(matches!(
-            index.observed_regular(1, start, b"alpha/note.txt"),
+            index.observed_revealable(1, start, b"alpha"),
             Err(IndexError::StaleScope)
         ));
     }
@@ -586,6 +613,7 @@ mod tests {
     fn short_queries_keep_unicode_results_after_build_and_directory_update() {
         let f = Fixture::new();
         f.file(b"bad-\x80-name");
+        f.file("genuine-�-name".as_bytes());
         f.file("İ".as_bytes());
         let mut index = NameIndex::memory().unwrap();
         let initial = index.register(1, &f.0, f.identity()).unwrap();
@@ -593,11 +621,15 @@ mod tests {
         let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
         assert_eq!(
             index.search(1, scope, "�").unwrap(),
+            ["genuine-�-name".as_bytes()]
+        );
+        assert_eq!(
+            index.search(1, scope, r"\x80").unwrap(),
             [b"bad-\x80-name".to_vec()]
         );
         assert_eq!(index.search(1, scope, "İ").unwrap(), ["İ".as_bytes()]);
         assert!(index.search(1, scope, "龘").unwrap().is_empty());
-        let items = ["İ", "�"]
+        let items = ["İ", "�", r"\x80"]
             .iter()
             .map(|literal| {
                 let page = index.search_page(1, scope, literal, None).unwrap();
@@ -870,6 +902,459 @@ mod tests {
             .connection
             .execute_batch("INSERT INTO names(names,rank) VALUES('integrity-check',1)")
             .unwrap();
+    }
+
+    #[test]
+    fn native_display_queries_distinguish_raw_bytes_real_glyphs_and_literal_escapes() {
+        let fixture = Fixture::new();
+        for name in [
+            b"raw-\x80.txt".as_slice(),
+            "raw-�.txt".as_bytes(),
+            br"raw-\x80.txt",
+            br"raw-\\x80.txt",
+            b"line\n.txt",
+            br"line\n.txt",
+            b"quo'te\".txt",
+        ] {
+            fixture.file(name);
+        }
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let cases = [
+            (r"\x80", vec![b"raw-\x80.txt".to_vec()]),
+            (r"raw-\\x80.txt", vec![br"raw-\x80.txt".to_vec()]),
+            (r"raw-\\\\x80.txt", vec![br"raw-\\x80.txt".to_vec()]),
+            ("�", vec!["raw-�.txt".as_bytes().to_vec()]),
+            (r"\n.txt", vec![b"line\n.txt".to_vec()]),
+            ("\n.txt", vec![b"line\n.txt".to_vec()]),
+            (r"\\n.txt", vec![br"line\n.txt".to_vec()]),
+            ("quo'te\".txt", vec![b"quo'te\".txt".to_vec()]),
+        ];
+        for order in [SearchOrder::Path, SearchOrder::Relevance] {
+            for (literal, expected) in &cases {
+                assert_eq!(
+                    index
+                        .query_page(1, scope, literal, None, order, &cancel)
+                        .unwrap()
+                        .paths,
+                    *expected,
+                    "{order:?} {literal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_query_pages_skip_a_rejected_prefix_before_limiting_short_and_fts_results() {
+        for (literal, raw_byte, visible_escape) in [(r"\x80", 0x80, r"\x80"), (r"\n", b'\n', r"\n")]
+        {
+            let fixture = Fixture::new();
+            for index in 0..300 {
+                fixture.file(format!("a-{index:03}-{visible_escape}.txt").as_bytes());
+            }
+            let mut expected = Vec::new();
+            for index in 0..61 {
+                let mut raw = format!("z-{index:03}-").into_bytes();
+                raw.push(raw_byte);
+                raw.extend_from_slice(b".txt");
+                fixture.file(&raw);
+                expected.push(raw);
+            }
+            let mut index = NameIndex::memory().unwrap();
+            let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+            let cancel = Cancellation::default();
+            let (scope, _) = index
+                .rebuild(
+                    1,
+                    initial,
+                    WalkOptions {
+                        entries: 500,
+                        ..options()
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                let first = index
+                    .query_page(1, scope, literal, None, order, &cancel)
+                    .unwrap();
+                assert_eq!(first.paths, expected[..50], "{order:?} {literal}");
+                assert!(first.next.is_some());
+                let second = index
+                    .query_page(1, scope, literal, first.next.as_ref(), order, &cancel)
+                    .unwrap();
+                assert_eq!(second.paths, expected[50..], "{order:?} {literal}");
+                assert!(second.next.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_rename_rebuilds_display_and_fts_witnesses_from_the_same_native_key() {
+        let fixture = Fixture::new();
+        for name in [
+            b"raw-\x80.txt".as_slice(),
+            br"literal-\x80.txt",
+            "genuine-�.txt".as_bytes(),
+        ] {
+            fixture.file(name);
+        }
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let keys = [
+            b"raw-\x80.txt".as_slice(),
+            br"literal-\x80.txt",
+            "genuine-�.txt".as_bytes(),
+        ];
+        let mut entries = keys
+            .iter()
+            .map(|key| {
+                (
+                    PathBuf::from(OsString::from_vec(key.to_vec())),
+                    index.observed_regular(1, scope, key).unwrap().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let next = b"raw-\x81.txt";
+        fs::rename(
+            fixture.0.join(&entries[0].0),
+            fixture.0.join(OsString::from_vec(next.to_vec())),
+        )
+        .unwrap();
+        entries[0].0 = PathBuf::from(OsString::from_vec(next.to_vec()));
+        let fresh = index
+            .update_directories(
+                1,
+                scope,
+                &[DirectoryDelta {
+                    parent: PathBuf::new(),
+                    identity: fixture.identity(),
+                    namespace_changed: true,
+                    entries,
+                }],
+                options(),
+                &cancel,
+            )
+            .unwrap();
+        for order in [SearchOrder::Path, SearchOrder::Relevance] {
+            assert!(
+                index
+                    .query_page(1, fresh, r"\x80", None, order, &cancel)
+                    .unwrap()
+                    .paths
+                    .is_empty()
+            );
+            assert_eq!(
+                index
+                    .query_page(1, fresh, r"\x81", None, order, &cancel)
+                    .unwrap()
+                    .paths,
+                [next.to_vec()]
+            );
+            assert_eq!(
+                index
+                    .query_page(1, fresh, r"\\x80", None, order, &cancel)
+                    .unwrap()
+                    .paths,
+                [br"literal-\x80.txt".to_vec()]
+            );
+            assert_eq!(
+                index
+                    .query_page(1, fresh, "�", None, order, &cancel)
+                    .unwrap()
+                    .paths,
+                ["genuine-�.txt".as_bytes()]
+            );
+        }
+        index
+            .connection
+            .execute_batch("INSERT INTO names(names,rank) VALUES('integrity-check',1)")
+            .unwrap();
+    }
+
+    #[test]
+    fn complete_escaped_basename_queries_accept_the_native_query_byte_budget() {
+        let fixture = Fixture::new();
+        let raw = vec![0x80; 255];
+        fixture.file(&raw);
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let literal = jwm_file_core::display_native_name(std::ffi::OsStr::from_bytes(&raw));
+        assert_eq!(literal.len(), 1020);
+        for order in [SearchOrder::Path, SearchOrder::Relevance] {
+            assert_eq!(
+                index
+                    .query_page(1, scope, &literal, None, order, &cancel)
+                    .unwrap()
+                    .paths
+                    .as_slice(),
+                std::slice::from_ref(&raw)
+            );
+        }
+        assert!(
+            index
+                .query_page(
+                    1,
+                    scope,
+                    &"x".repeat(MAX_QUERY_BYTES + 1),
+                    None,
+                    SearchOrder::Path,
+                    &cancel
+                )
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn type_filtered_pages_preserve_ranking_history_and_reject_cross_filter_cursors() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let mut directories = Vec::new();
+        for item in 0..300 {
+            let name = format!("a-needle-dir-{item:03}");
+            fs::create_dir(fixture.0.join(&name)).unwrap();
+            directories.push(name.into_bytes());
+        }
+        fs::create_dir(fixture.0.join("needle-directory")).unwrap();
+        directories.push(b"needle-directory".to_vec());
+        fs::create_dir(fixture.0.join("child")).unwrap();
+        let mut regular = Vec::new();
+        for item in 0..61 {
+            let name = format!("z-needle-file-{item:03}");
+            fixture.file(name.as_bytes());
+            regular.push(name.into_bytes());
+        }
+        for name in [b"needle".as_slice(), b"needle-file", b"child/needle"] {
+            fixture.file(name);
+            regular.push(name.to_vec());
+        }
+        symlink("needle", fixture.0.join("z-needle-link")).unwrap();
+        regular.sort();
+        directories.sort();
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index
+            .rebuild(
+                1,
+                initial,
+                WalkOptions {
+                    entries: 500,
+                    directories: 400,
+                    ..options()
+                },
+                &cancel,
+            )
+            .unwrap();
+        for order in [SearchOrder::Path, SearchOrder::Relevance] {
+            for literal in ["ne", "needle"] {
+                for (kind, expected) in [
+                    (SearchKind::Regular, &regular),
+                    (SearchKind::Directory, &directories),
+                ] {
+                    let first = index
+                        .query_page_filtered(1, scope, literal, None, order, kind, &cancel)
+                        .unwrap();
+                    assert_eq!(first.paths.len(), 50);
+                    assert!(first.next.is_some());
+                    if order == SearchOrder::Relevance {
+                        if kind == SearchKind::Directory {
+                            assert_eq!(first.paths[0], b"needle-directory");
+                        } else if literal == "needle" {
+                            assert_eq!(
+                                first.paths[..3],
+                                [
+                                    b"needle".to_vec(),
+                                    b"child/needle".to_vec(),
+                                    b"needle-file".to_vec()
+                                ]
+                            );
+                        } else {
+                            assert_eq!(
+                                first.paths[..3],
+                                [
+                                    b"needle".to_vec(),
+                                    b"needle-file".to_vec(),
+                                    b"child/needle".to_vec()
+                                ]
+                            );
+                        }
+                    }
+                    let initial_page = first.paths.clone();
+                    let mut paths = first.paths;
+                    let mut cursor = first.next;
+                    while let Some(after) = cursor {
+                        for other in [SearchKind::Any, SearchKind::Regular, SearchKind::Directory] {
+                            if other != kind {
+                                assert!(matches!(
+                                    index.query_page_filtered(
+                                        1,
+                                        scope,
+                                        literal,
+                                        Some(&after),
+                                        order,
+                                        other,
+                                        &cancel
+                                    ),
+                                    Err(IndexError::StaleScope)
+                                ));
+                            }
+                        }
+                        let page = index
+                            .query_page_filtered(
+                                1,
+                                scope,
+                                literal,
+                                Some(&after),
+                                order,
+                                kind,
+                                &cancel,
+                            )
+                            .unwrap();
+                        assert!(page.paths.len() <= PAGE_SIZE);
+                        assert!(page.items.iter().all(|item| match kind {
+                            SearchKind::Regular => item.regular && !item.directory,
+                            SearchKind::Directory => item.directory && !item.regular,
+                            SearchKind::Any => unreachable!(),
+                        }));
+                        paths.extend(page.paths);
+                        cursor = page.next;
+                    }
+                    // Returning to the saved first-page bookmark reproduces
+                    // the page after later pages were queried.
+                    assert_eq!(
+                        index
+                            .query_page_filtered(1, scope, literal, None, order, kind, &cancel)
+                            .unwrap()
+                            .paths,
+                        initial_page
+                    );
+                    if order == SearchOrder::Path {
+                        assert_eq!(&paths, expected);
+                    } else {
+                        paths.sort();
+                        assert_eq!(&paths, expected);
+                    }
+                }
+            }
+            let any = index
+                .query_page(1, scope, "needle-link", None, order, &cancel)
+                .unwrap();
+            assert_eq!(any.paths, [b"z-needle-link".to_vec()]);
+            assert!(!any.items[0].regular && !any.items[0].directory);
+            for kind in [SearchKind::Regular, SearchKind::Directory] {
+                assert!(
+                    index
+                        .query_page_filtered(1, scope, "needle-link", None, order, kind, &cancel)
+                        .unwrap()
+                        .paths
+                        .is_empty()
+                );
+            }
+        }
+        let legacy = index.search_page(1, scope, "needle", None).unwrap();
+        assert_eq!(
+            index
+                .query_page_filtered(
+                    1,
+                    scope,
+                    "needle",
+                    legacy.next.as_ref(),
+                    SearchOrder::Path,
+                    SearchKind::Any,
+                    &cancel
+                )
+                .unwrap()
+                .paths,
+            index
+                .search_page(1, scope, "needle", legacy.next.as_ref())
+                .unwrap()
+                .paths
+        );
+        assert!(matches!(
+            index.query_page_filtered(
+                1,
+                scope,
+                "needle",
+                legacy.next.as_ref(),
+                SearchOrder::Path,
+                SearchKind::Regular,
+                &cancel
+            ),
+            Err(IndexError::StaleScope)
+        ));
+    }
+
+    #[test]
+    fn escaped_type_filters_page_past_false_escape_and_wrong_kind_prefixes() {
+        for (literal, byte) in [(r"\x80", 0x80), (r"\n", b'\n')] {
+            let fixture = Fixture::new();
+            for item in 0..300 {
+                fixture.file(format!("0-literal-{item:03}-{literal}").as_bytes());
+            }
+            let mut regular = Vec::new();
+            for item in 0..70 {
+                let mut name = format!("a-{item:03}-").into_bytes();
+                name.push(byte);
+                fixture.file(&name);
+                regular.push(name);
+            }
+            let mut directories = Vec::new();
+            for item in 0..61 {
+                let mut name = format!("z-{item:03}-").into_bytes();
+                name.push(byte);
+                fs::create_dir(fixture.0.join(OsString::from_vec(name.clone()))).unwrap();
+                directories.push(name);
+            }
+            let mut index = NameIndex::memory().unwrap();
+            let initial = index.register(1, &fixture.0, fixture.identity()).unwrap();
+            let cancel = Cancellation::default();
+            let (scope, _) = index
+                .rebuild(
+                    1,
+                    initial,
+                    WalkOptions {
+                        entries: 500,
+                        directories: 70,
+                        ..options()
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                for (kind, expected) in [
+                    (SearchKind::Regular, &regular),
+                    (SearchKind::Directory, &directories),
+                ] {
+                    let first = index
+                        .query_page_filtered(1, scope, literal, None, order, kind, &cancel)
+                        .unwrap();
+                    assert_eq!(first.paths, expected[..50], "{literal} {order:?} {kind:?}");
+                    assert!(first.next.is_some());
+                    let second = index
+                        .query_page_filtered(
+                            1,
+                            scope,
+                            literal,
+                            first.next.as_ref(),
+                            order,
+                            kind,
+                            &cancel,
+                        )
+                        .unwrap();
+                    assert_eq!(second.paths, expected[50..], "{literal} {order:?} {kind:?}");
+                    assert!(second.next.is_none());
+                }
+            }
+        }
     }
 
     #[test]
