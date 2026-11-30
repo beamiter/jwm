@@ -1490,6 +1490,10 @@ impl Jwm {
                 || !self.features.monitor_lock.is_empty()
                 || backend.compositor_session_locked(),
         );
+        if crate::backend::compositor_common::companion_desktop::native_loss_commands_pending() {
+            let managed: Vec<_> = self.state.clients.values().map(|client| client.win).collect();
+            backend.native_x11_loss_tick(&managed);
+        }
         if !companion_scene::enabled() {
             return;
         }

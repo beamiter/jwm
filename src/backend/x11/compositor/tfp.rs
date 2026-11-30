@@ -473,6 +473,7 @@ impl<C: CompositorConnection> Compositor<C> {
         if new_w == self.screen_w && new_h == self.screen_h {
             return;
         }
+        self.invalidate_native_loss_route();
         log::info!(
             "compositor: resize {}x{} -> {}x{}",
             self.screen_w,
@@ -601,6 +602,12 @@ impl<C: CompositorConnection> Compositor<C> {
     /// close fade retains an imported texture. Unmap/remap is a different case:
     /// the same drawable and its Damage subscription remain valid there.
     pub(crate) fn destroy_window(&mut self, x11_win: u32) {
+        self.release_destroyed_window_state(x11_win);
+        // An ordinary close retains the existing animation behavior.
+        self.remove_window(x11_win);
+    }
+
+    fn release_destroyed_window_state(&mut self, x11_win: u32) {
         if let Some(window) = self.windows.get_mut(&x11_win) {
             window.native_lifetime_ended = true;
         }
@@ -625,9 +632,98 @@ impl<C: CompositorConnection> Compositor<C> {
             present.unregister_window(x11_win);
         }
         self.audio_sync.unregister_stream(x11_win);
-        // This also drops detached Genie/thumbnail/preview resources and CPU
-        // capture generations, so a later native lifetime cannot inherit them.
-        self.remove_window(x11_win);
+    }
+
+    pub(crate) fn has_native_loss_completion_route(&self) -> bool {
+        self.oml
+            .as_ref()
+            .is_some_and(|oml| oml.get_sync_values().is_some())
+    }
+
+    // The caller holds a server grab on the WM connection. The GLX connection
+    // was checked before that grab and must not round-trip until it is released.
+    pub(crate) fn arm_native_loss(
+        &mut self,
+        binding: crate::backend::x11::native_loss::Binding,
+    ) -> bool {
+        if self.native_loss_guard.is_some()
+            || !self
+                .windows
+                .get(&binding.claim.window_xid)
+                .is_some_and(|window| !window.native_lifetime_ended && !window.fading_out)
+            || self.unredirected_window == Some(binding.claim.window_xid)
+            || self.oml.is_none()
+        {
+            return false;
+        }
+        self.native_loss_guard = Some(crate::backend::x11::native_loss::Guard::new(binding));
+        true
+    }
+
+    pub(crate) fn invalidate_native_loss_route(&mut self) {
+        if let Some(guard) = &mut self.native_loss_guard {
+            guard.invalidate();
+        }
+    }
+
+    pub(crate) fn native_loss_receipt(&self) -> Option<&crate::backend::x11::native_loss::Receipt> {
+        self.native_loss_guard.as_ref()?.receipt()
+    }
+
+    pub(crate) fn disarm_native_loss(&mut self, binding_id: &str) {
+        if self
+            .native_loss_guard
+            .as_ref()
+            .is_some_and(|guard| guard.binding().binding_id == binding_id)
+        {
+            self.native_loss_guard = None;
+        }
+    }
+
+    /// Called only for an original server DestroyNotify of this exact window.
+    pub(crate) fn destroy_guarded_window(&mut self, x11_win: u32, generation: u64) -> bool {
+        let Some(guard) = self
+            .native_loss_guard
+            .as_mut()
+            .filter(|guard| guard.matches_window(x11_win, generation))
+        else {
+            return false;
+        };
+        guard.destroyed(x11_win, generation, std::time::Instant::now());
+        let context_current = self.context_current || self.graphics.make_current().is_ok();
+        self.context_current = context_current;
+
+        // The regular close path can retain pixels for a fade. Do not call it
+        // for this lifetime, even if an earlier Unmap already started one.
+        self.release_destroyed_window_state(x11_win);
+        if let Some(sync) = self.frame_sync.as_mut() {
+            sync.forget(x11_win);
+        }
+        self.discard_minimized_visual(x11_win);
+        self.remove_window_immediate(x11_win);
+
+        // Output-wide snapshots and backdrop consumers may contain this
+        // window even after its own GL texture and Damage are gone.
+        self.transition_start = None;
+        self.workspace_swipe = None;
+        self.retire_transition_targets();
+        self.retire_presented_scene_snapshot();
+        self.clear_window_blur_caches();
+        self.glass_backdrop = None;
+        if self.screenshot_freeze_fbo.is_some() {
+            self.set_screenshot_freeze(false);
+            self.set_screenshot_freeze(true);
+        }
+        self.buffer_age_damage_history.clear();
+        self.force_full_redraw();
+        if let Some(guard) = &mut self.native_loss_guard {
+            if context_current {
+                guard.purged();
+            } else {
+                guard.invalidate();
+            }
+        }
+        true
     }
 
     /// Release a live texture for a client that remains under WM ownership.

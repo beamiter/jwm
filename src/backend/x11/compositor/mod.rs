@@ -539,6 +539,7 @@ where
         i64,
         crate::backend::compositor_common::companion_scene::FrameEvidence,
     )>,
+    native_loss_guard: Option<super::native_loss::Guard>,
     companion_drawn_this_frame: bool,
     companion_node:
         Option<std::sync::Arc<crate::backend::compositor_common::companion_scene::RasterNode>>,

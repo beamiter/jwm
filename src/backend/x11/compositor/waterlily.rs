@@ -596,14 +596,19 @@ fn volume_camera(
 }
 
 impl<C: CompositorConnection> Compositor<C> {
-    pub(crate) fn set_event_loop_signal(&mut self, signal: calloop::LoopSignal) {
+    pub(crate) fn start_frame_feedback(&mut self) {
         if self.frame_sync.is_none() {
             self.frame_sync = super::frame_sync::FrameSync::start(
                 self.root,
                 self.cm_selection_owner,
                 self.windows.keys().copied().collect(),
-                signal.clone(),
             );
+        }
+    }
+
+    pub(crate) fn set_event_loop_signal(&mut self, signal: calloop::LoopSignal) {
+        if let Some(feedback) = &self.frame_sync {
+            feedback.set_loop_signal(signal.clone());
         }
         if let Some(layer) = &self.desktop_visual {
             layer.set_loop_signal(signal.clone());

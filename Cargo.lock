@@ -973,7 +973,6 @@ dependencies = [
 [[package]]
 name = "companion-client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jcompanion.git?rev=9aa569540091524d637a7115b64c587b9177a55b#9aa569540091524d637a7115b64c587b9177a55b"
 dependencies = [
  "companion-protocol",
  "libc 0.2.191",
@@ -984,7 +983,6 @@ dependencies = [
 [[package]]
 name = "companion-protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jcompanion.git?rev=9aa569540091524d637a7115b64c587b9177a55b#9aa569540091524d637a7115b64c587b9177a55b"
 dependencies = [
  "serde",
  "serde_json",

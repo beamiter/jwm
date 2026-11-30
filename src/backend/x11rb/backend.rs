@@ -55,6 +55,9 @@ use self::{
 };
 use super::Atoms;
 
+#[path = "native_loss.rs"]
+mod native_loss;
+
 pub struct X11rbLoopData<'a> {
     pub backend: &'a mut X11rbBackend,
     pub handler: &'a mut dyn EventHandler,
@@ -102,6 +105,7 @@ pub struct X11rbBackend {
     compositor: Option<super::compositor::Compositor<RustConnection>>,
     compositor_desired: X11CompositorDesiredState,
     compositor_loop_signal: Option<calloop::LoopSignal>,
+    native_loss_binding: Option<(companion_protocol::x11_loss::X11SurfaceBinding, bool)>,
 
     systray: Option<super::systray::SystemTray<RustConnection>>,
     clipboard: Option<crate::backend::clipboard_x11::Clipboard>,
@@ -694,6 +698,7 @@ impl X11rbBackend {
             scratch_x11_scene: Vec::new(),
             screensaver: None,
             native_root_pixmap: None,
+            native_loss_binding: None,
         };
 
         // Watch CLIPBOARD on its own connection and thread. Failing here
@@ -730,9 +735,17 @@ impl X11rbBackend {
         let remote_atom = self.atoms._JWM_REMOTE_CAPTURE_OWNER;
         let remote_capture_owner =
             || Self::read_remote_capture_owner(&remote_conn, remote_root, remote_atom);
+        let native_destroy = if let BackendEvent::WindowDestroyed(window) = event {
+            self.ids.take_native_loss_destroy(*window)
+        } else {
+            None
+        };
         let Some(compositor) = self.compositor.as_mut() else {
             return;
         };
+        if matches!(event, BackendEvent::ScreenLayoutChanged) {
+            compositor.invalidate_native_loss_route();
+        }
         let overlay = compositor.overlay_window();
         let ids = &self.ids;
         let window_ops = &self.window_ops;
@@ -756,8 +769,135 @@ impl X11rbBackend {
             remote_capture_owner: &remote_capture_owner,
         };
         for op in compositor_event_ops(event, self.root_x11, overlay, &sources) {
+            if let crate::backend::x11::wm::event_bridge::CompositorEventOp::DestroyWindow {
+                window,
+            } = &op
+                && let Some((xid, generation)) = native_destroy
+                && *window == xid
+                && compositor.destroy_guarded_window(xid, generation)
+            {
+                continue;
+            }
             compositor.apply_event_op(self.root_x11, op);
         }
+    }
+
+    /// Entry point for an authenticated coordinator request. The list
+    /// comes from this WM's managed-client registry, never from an IPC caller.
+    pub(crate) fn arm_native_loss(
+        &mut self,
+        claim: crate::backend::x11::native_loss::WindowClaim,
+        managed: &[WindowId],
+    ) -> Result<crate::backend::x11::native_loss::Binding, BackendError> {
+        use crate::backend::x11::native_loss::{Binding, next_serial};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let unavailable = || BackendError::Message("native loss guard unavailable".into());
+        if self.ids.has_native_loss_watch()
+            || managed.len() > 128
+            || claim.owner_pid == 0
+            || native_loss::process_start_ticks(claim.owner_pid)? != claim.owner_start_ticks
+        {
+            return Err(unavailable());
+        }
+        if !self.compositor.as_ref().is_some_and(|compositor| {
+            compositor.has_native_loss_completion_route()
+        }) {
+            return Err(BackendError::Message(
+                "native loss guard requires an active GLX OML swap-completion route".into(),
+            ));
+        }
+        let conn = Arc::clone(&self.conn);
+        let server_generation = native_loss::server_generation(&conn)?;
+        native_loss::supported(&conn)?;
+        let window = self
+            .ids
+            .existing_window(claim.window_xid)
+            .ok_or_else(unavailable)?;
+        let managed = managed
+            .iter()
+            .map(|id| Ok((*id, self.ids.x11(*id)?)))
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        if !native_loss::unique_managed_window(&conn, &managed, window, claim.owner_pid)? {
+            return Err(unavailable());
+        }
+        let observer_generation = crate::backend::compositor_common::companion_desktop::observer_generation()
+            .ok_or_else(unavailable)?.to_owned();
+        let binding_id = native_loss::opaque_id()?;
+        conn.grab_server()?.check()?;
+        let enrollment = (|| -> Result<Binding, BackendError> {
+            self.ids
+                .fence_native_loss(&conn, claim.window_xid, window)?;
+            if !native_loss::verify_root_window(
+                &conn,
+                self.root_x11,
+                claim.window_xid,
+                claim.owner_pid,
+            )? || native_loss::process_start_ticks(claim.owner_pid)? != claim.owner_start_ticks
+            {
+                return Err(unavailable());
+            }
+            let binding = Binding {
+                binding_id: binding_id.clone(),
+                observer_generation,
+                server_generation,
+                root_xid: self.root_x11,
+                claim,
+                window_generation: window.raw(),
+                route_generation: next_serial().ok_or_else(unavailable)?,
+                enrollment_serial: next_serial().ok_or_else(unavailable)?,
+            };
+            if !self
+                .compositor
+                .as_mut()
+                .is_some_and(|compositor| compositor.arm_native_loss(binding.clone()))
+            {
+                return Err(unavailable());
+            }
+            self.ids.arm_native_loss_watch(native_loss::Watch {
+                binding_id: binding_id.clone(),
+                xid: claim.window_xid,
+                window,
+                destruction_observed: false,
+            });
+            Ok(binding)
+        })();
+        let released = conn
+            .ungrab_server()
+            .map_err(BackendError::from)
+            .and_then(|cookie| cookie.check().map_err(BackendError::from));
+        if let Err(error) = released {
+            self.disarm_native_loss(&binding_id);
+            return Err(error);
+        }
+        enrollment
+    }
+
+    pub(crate) fn native_loss_receipt(&self) -> Option<&crate::backend::x11::native_loss::Receipt> {
+        self.compositor.as_ref()?.native_loss_receipt()
+    }
+
+    pub(crate) fn disarm_native_loss(&mut self, binding_id: &str) {
+        self.ids.disarm_native_loss_watch(binding_id);
+        if let Some(compositor) = &mut self.compositor {
+            compositor.disarm_native_loss(binding_id);
+        }
+        if self.native_loss_binding.as_ref().is_some_and(|(binding, _)| binding.binding_id == binding_id) {
+            self.native_loss_binding = None;
+        }
+    }
+
+    fn publish_native_loss_receipt(&mut self) {
+        let Some((binding, false)) = self.native_loss_binding.as_ref() else { return };
+        let Some(receipt) = self.native_loss_receipt().filter(|receipt| receipt.binding.binding_id == binding.binding_id) else { return };
+        let receipt = companion_protocol::x11_loss::X11LossReceipt {
+            binding: binding.clone(), destroy_serial: receipt.destroy_serial, purge_serial: receipt.purge_serial,
+            frame_serial: receipt.frame_serial, submitted_sbc: receipt.submitted_sbc, completed_sbc: receipt.completed_sbc,
+        };
+        if let Some((_, reported)) = &mut self.native_loss_binding {
+            *reported = true;
+        }
+        crate::backend::compositor_common::companion_desktop::publish_native_loss_receipt(receipt);
     }
 
     pub fn atoms(&self) -> &Atoms {
@@ -1128,6 +1268,7 @@ impl Backend for X11rbBackend {
                 refresh.hz,
             ) {
                 Ok(mut compositor) => {
+                    compositor.start_frame_feedback();
                     if let Some(signal) = self.compositor_loop_signal.clone() {
                         compositor.set_event_loop_signal(signal);
                     }
@@ -1216,12 +1357,54 @@ impl Backend for X11rbBackend {
         let rendered = compositor.render_frame(&x11_scene, focused_x11);
         // Return the buffer to its home for reuse next frame.
         self.scratch_x11_scene = x11_scene;
+        self.publish_native_loss_receipt();
         self.service_pending_iconify_admissions();
         Ok(rendered)
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn native_x11_loss_tick(&mut self, managed: &[WindowId]) {
+        use crate::backend::compositor_common::companion_desktop::{self, NativeLossCommand};
+        use companion_protocol::x11_loss::{X11LossVersion, X11SurfaceBinding};
+
+        for command in companion_desktop::native_loss_commands() {
+            match command {
+                NativeLossCommand::Enroll(offer) => {
+                    let claim = crate::backend::x11::native_loss::WindowClaim {
+                        window_xid: offer.window_xid, owner_pid: offer.owner_pid, owner_start_ticks: offer.owner_start_ticks,
+                    };
+                    let binding = match self.arm_native_loss(claim, managed) {
+                        Ok(native) => {
+                            let binding = X11SurfaceBinding {
+                                version: X11LossVersion::V1, token: offer.token, session_id: offer.session_id,
+                                binding_id: native.binding_id, observer_generation: native.observer_generation,
+                                server_generation: native.server_generation, root_xid: native.root_xid,
+                                window_xid: native.claim.window_xid, window_generation: native.window_generation,
+                                owner_pid: native.claim.owner_pid, owner_start_ticks: native.claim.owner_start_ticks,
+                                route_generation: native.route_generation, enrollment_serial: native.enrollment_serial,
+                            };
+                            self.native_loss_binding = Some((binding.clone(), false));
+                            Some(binding)
+                        }
+                        Err(error) => {
+                            log::info!("Native X11 loss enrollment unavailable: {error}");
+                            None
+                        }
+                    };
+                    companion_desktop::complete_native_enrollment(offer.challenge, binding);
+                }
+                NativeLossCommand::Disarm(binding_id) => self.disarm_native_loss(&binding_id),
+                NativeLossCommand::Retain(binding_id) => {
+                    let displaced = self.native_loss_binding.as_ref().map(|(binding, _)| &binding.binding_id)
+                        .filter(|old| Some(*old) != binding_id.as_ref()).cloned();
+                    if let Some(displaced) = displaced {
+                        self.disarm_native_loss(&displaced);
+                    }
+                }
+            }
+        }
     }
     fn window_ops(&self) -> &dyn WindowOps {
         &*self.window_ops
@@ -1241,10 +1424,14 @@ impl Backend for X11rbBackend {
     fn key_ops_mut(&mut self) -> &mut dyn KeyOps {
         &mut *self.key_ops
     }
-    fn register_wm(&self, wm_name: &str) -> Result<(), BackendError> {
+    fn register_wm(&mut self, wm_name: &str) -> Result<(), BackendError> {
         if let Some(facade) = self.ewmh_facade.as_ref() {
-            let _support_win = facade.setup_supporting_wm_check(wm_name)?;
+            // GDK refreshes its capability cache when this WM becomes known.
             facade.declare_supported(SUPPORTED_EWMH_FEATURES)?;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.start_frame_feedback();
+            }
+            let _support_win = facade.setup_supporting_wm_check(wm_name)?;
         }
         Ok(())
     }
@@ -1952,6 +2139,8 @@ mod ids {
         // source, in server order. Total retained work is bounded to 256.
         deferred_raw: Arc<std::sync::Mutex<std::collections::VecDeque<x11rb::protocol::Event>>>,
         resize_uncertain: Arc<std::sync::atomic::AtomicBool>,
+        native_loss_watch: Arc<std::sync::Mutex<Option<super::native_loss::Watch>>>,
+        mapped_lifecycle: Arc<AtomicU64>,
     }
 
     impl X11IdRegistry {
@@ -1962,7 +2151,106 @@ mod ids {
                 wid_to_x11: Arc::new(RwLock::new(HashMap::new())),
                 deferred_raw: Default::default(),
                 resize_uncertain: Default::default(),
+                native_loss_watch: Default::default(),
+                mapped_lifecycle: Default::default(),
             }
+        }
+
+        pub(super) fn has_native_loss_watch(&self) -> bool {
+            self.native_loss_watch.lock().unwrap().is_some()
+        }
+
+        pub(super) fn arm_native_loss_watch(&self, watch: super::native_loss::Watch) {
+            *self.native_loss_watch.lock().unwrap() = Some(watch);
+        }
+
+        pub(super) fn disarm_native_loss_watch(&self, binding_id: &str) {
+            let mut watch = self.native_loss_watch.lock().unwrap();
+            if watch
+                .as_ref()
+                .is_some_and(|watch| watch.binding_id == binding_id)
+            {
+                *watch = None;
+            }
+        }
+
+        /// Return false for a synthetic destroy of the exact guarded window.
+        pub(super) fn observe_native_loss_destroy(
+            &self,
+            xid: u32,
+            native_delivery: bool,
+            synthetic: bool,
+        ) -> bool {
+            let mut watch = self.native_loss_watch.lock().unwrap();
+            if let Some(watch) = watch.as_mut().filter(|watch| watch.xid == xid) {
+                let window = self.existing_window(xid);
+                if window == Some(watch.window) {
+                    if synthetic {
+                        return false;
+                    }
+                    watch.observe_destroy(xid, window, native_delivery, false);
+                }
+            }
+            true
+        }
+
+        pub(super) fn take_native_loss_destroy(&self, window: WindowId) -> Option<(u32, u64)> {
+            let mut watch = self.native_loss_watch.lock().unwrap();
+            if watch
+                .as_ref()
+                .is_some_and(|watch| watch.destruction_observed && watch.window == window)
+            {
+                return watch.take().map(|watch| (watch.xid, window.raw()));
+            }
+            None
+        }
+
+        pub(super) fn remember_mapped_lifecycle(&self, event: &crate::backend::api::BackendEvent) {
+            use crate::backend::api::BackendEvent;
+            let window = match event {
+                BackendEvent::WindowCreated(window)
+                | BackendEvent::WindowMapped(window)
+                | BackendEvent::WindowDestroyed(window)
+                | BackendEvent::WindowUnmapped { window, .. }
+                | BackendEvent::WindowManagerUnmapped { window, .. } => *window,
+                _ => return,
+            };
+            self.mapped_lifecycle.store(window.raw(), Ordering::Release);
+        }
+
+        pub(super) fn finish_mapped_lifecycle(&self) {
+            self.mapped_lifecycle.store(0, Ordering::Release);
+        }
+
+        pub(super) fn fence_native_loss<C: x11rb::connection::Connection>(
+            &self,
+            conn: &C,
+            xid: u32,
+            window: WindowId,
+        ) -> Result<(), BackendError> {
+            if self.native_loss_lifecycle_uncertain(xid, window) {
+                return Err(BackendError::Message(
+                    "native loss window lifecycle is pending".into(),
+                ));
+            }
+            // The checked GrabServer orders the real server lifecycle before
+            // this decision. Preserve both deferred and fresh events for the
+            // ordinary event source; never install on an ambiguous generation.
+            let mut queued = self.deferred_raw.lock().unwrap();
+            if Self::drain_resize_events(&mut queued, xid, || {
+                conn.poll_for_event().map_err(BackendError::from)
+            })? {
+                return Err(BackendError::Message(
+                    "native loss window lifecycle is pending".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn native_loss_lifecycle_uncertain(&self, xid: u32, window: WindowId) -> bool {
+            self.resize_uncertain.load(Ordering::Acquire)
+                || self.mapped_lifecycle.load(Ordering::Acquire) == window.raw()
+                || self.existing_window(xid) != Some(window)
         }
 
         fn lifecycle_window(event: &x11rb::protocol::Event) -> Option<u32> {
@@ -2146,6 +2434,21 @@ mod ids {
                 window,
                 from_configure: false,
             })
+        }
+        #[test]
+        fn native_loss_enrollment_refuses_prefetched_and_recycled_generations() {
+            use crate::backend::api::BackendEvent;
+            let ids = X11IdRegistry::new(1);
+            let original = ids.intern(5);
+            assert!(!ids.native_loss_lifecycle_uncertain(5, original));
+            ids.remember_mapped_lifecycle(&BackendEvent::WindowDestroyed(original));
+            assert!(ids.native_loss_lifecycle_uncertain(5, original));
+            ids.remove_x11(5);
+            ids.finish_mapped_lifecycle();
+            let recycled = ids.intern(5);
+            assert_ne!(original, recycled);
+            assert!(ids.native_loss_lifecycle_uncertain(5, original));
+            assert!(!ids.native_loss_lifecycle_uncertain(5, recycled));
         }
         #[test]
         fn resize_history_fence_preserves_order_and_existing_lifetime_events() {
@@ -3323,6 +3626,13 @@ mod event_source {
                     }),
                 },
                 XEvent::DestroyNotify(e) => {
+                    if !self.ids.observe_native_loss_destroy(
+                        e.window,
+                        e.event == self.root_x11 || e.event == e.window,
+                        e.response_type & 0x80 != 0,
+                    ) {
+                        return None;
+                    }
                     self.managed_unmaps.lock_safe().clear(e.window);
                     // Keep the registry entry alive until the compositor,
                     // systray and JWM have all consumed this event.  In
@@ -3587,7 +3897,10 @@ mod event_source {
                     XEvent::MotionNotify(motion) if motion.state.bits() & (1 << 8) != 0
                 );
                 Ok(match self.map_event(event) {
-                    Some(event) => X11RawPoll::Event((event, left_button_held)),
+                    Some(event) => {
+                        self.ids.remember_mapped_lifecycle(&event);
+                        X11RawPoll::Event((event, left_button_held))
+                    }
                     None => X11RawPoll::Ignored,
                 })
             })
@@ -3670,6 +3983,7 @@ mod event_source {
                                     callback(m, &mut ());
                                 }
                                 callback(event, &mut ());
+                                self.ids.finish_mapped_lifecycle();
                             }
                         }
                     }
@@ -4554,13 +4868,15 @@ mod ewmh_facade {
         fn declare_supported(&self, features: &[EwmhFeature]) -> Result<(), BackendError> {
             let atoms: Vec<u32> = features.iter().map(|f| self.feature_to_atom(*f)).collect();
             let r = self.ids.x11(self.root)?;
-            self.conn.change_property32(
-                PropMode::REPLACE,
-                r,
-                self.atoms._NET_SUPPORTED,
-                AtomEnum::ATOM,
-                &atoms,
-            )?;
+            self.conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    r,
+                    self.atoms._NET_SUPPORTED,
+                    AtomEnum::ATOM,
+                    &atoms,
+                )?
+                .check()?;
             Ok(())
         }
 
@@ -4604,13 +4920,6 @@ mod ewmh_facade {
             )?;
             self.conn.change_property32(
                 PropMode::REPLACE,
-                r,
-                self.atoms._NET_SUPPORTING_WM_CHECK,
-                AtomEnum::WINDOW,
-                &[frame_win],
-            )?;
-            self.conn.change_property32(
-                PropMode::REPLACE,
                 frame_win,
                 self.atoms._NET_SUPPORTING_WM_CHECK,
                 AtomEnum::WINDOW,
@@ -4634,6 +4943,13 @@ mod ewmh_facade {
                 self.atoms._NET_WM_NAME,
                 self.atoms.UTF8_STRING,
                 wm_name.as_bytes(),
+            )?;
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                r,
+                self.atoms._NET_SUPPORTING_WM_CHECK,
+                AtomEnum::WINDOW,
+                &[frame_win],
             )?;
             Ok(self.ids.intern(frame_win))
         }

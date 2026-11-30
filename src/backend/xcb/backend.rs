@@ -2607,6 +2607,7 @@ impl Backend for XcbBackend {
             "initialize GPU compositor",
         )?;
         compositor.set_present_manager(load_xcb_present_manager(self.conn.clone()));
+        compositor.start_frame_feedback();
         if let Some(signal) = self.compositor_loop_signal.clone() {
             compositor.set_event_loop_signal(signal);
         }
@@ -2700,10 +2701,14 @@ impl Backend for XcbBackend {
         &mut *self.color_allocator
     }
 
-    fn register_wm(&self, name: &str) -> XcbResult<()> {
+    fn register_wm(&mut self, name: &str) -> XcbResult<()> {
         if let Some(ewmh) = self.ewmh.as_ref() {
-            let _ = ewmh.setup_supporting_wm_check(name)?;
+            // GDK refreshes its capability cache when this WM becomes known.
             ewmh.declare_supported(&supported_features())?;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.start_frame_feedback();
+            }
+            let _ = ewmh.setup_supporting_wm_check(name)?;
         }
         Ok(())
     }
@@ -5667,13 +5672,6 @@ impl EwmhFacade for XcbEwmh {
             .map_err(xcb_err)?;
         change_u32s(
             &self.conn,
-            self.root,
-            self.atoms.net_supporting_wm_check,
-            self.atoms.window,
-            &[win.resource_id()],
-        )?;
-        change_u32s(
-            &self.conn,
             win,
             self.atoms.net_supporting_wm_check,
             self.atoms.window,
@@ -5692,6 +5690,13 @@ impl EwmhFacade for XcbEwmh {
             x::ATOM_WM_NAME,
             self.atoms.string,
             wm_name.as_bytes(),
+        )?;
+        change_u32s(
+            &self.conn,
+            self.root,
+            self.atoms.net_supporting_wm_check,
+            self.atoms.window,
+            &[win.resource_id()],
         )?;
         Ok(self.ids.intern(win))
     }

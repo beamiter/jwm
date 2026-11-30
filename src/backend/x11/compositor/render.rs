@@ -5414,6 +5414,20 @@ impl<C: CompositorConnection> Compositor<C> {
         scene: &[(u32, i32, i32, u32, u32)],
         focused: Option<u32>,
     ) -> bool {
+        if let Some(guard) = &mut self.native_loss_guard {
+            guard.expire(std::time::Instant::now());
+            if guard.needs_frame() && self.windows.contains_key(&guard.binding().claim.window_xid) {
+                guard.invalidate();
+            }
+            if guard.waiting_for_sbc() {
+                let completed = self
+                    .oml
+                    .as_ref()
+                    .and_then(|oml| oml.get_sync_values())
+                    .map(|(_, _, sbc)| sbc);
+                guard.observe_sbc(completed);
+            }
+        }
         let terminal_slide_clip = self.terminal_slide_clip.map(|(id, rect)| {
             (
                 id,
@@ -5589,6 +5603,7 @@ impl<C: CompositorConnection> Compositor<C> {
             && !self.context_current
         {
             if let Err(error) = self.graphics.make_current() {
+                self.invalidate_native_loss_route();
                 log::error!(
                     "{}: {error}",
                     self.renderer_ctx("external visual: make context current")
@@ -6029,7 +6044,15 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.dock_preview.is_some(),
                 self.system_ui.is_some(),
             );
-        let force_render = self.screenshot_requests.has_pending()
+        let native_loss_purge = self.unredirected_window.is_none()
+            && self.native_loss_guard.as_ref().is_some_and(|guard| {
+                guard.needs_purge_frame()
+                    && !scene
+                        .iter()
+                        .any(|entry| entry.0 == guard.binding().claim.window_xid)
+            });
+        let force_render = native_loss_purge
+            || self.screenshot_requests.has_pending()
             || self.screenshot_freeze_pending
             || self.debug_hud
             || self.transition_animating()
@@ -6173,6 +6196,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // Ensure the selected graphics context is current.
         if !self.context_current {
             if let Err(error) = self.graphics.make_current() {
+                self.invalidate_native_loss_route();
                 log::error!(
                     "{}: {error}",
                     self.renderer_ctx("frame: make context current")
@@ -9143,7 +9167,8 @@ impl<C: CompositorConnection> Compositor<C> {
         // GLX OML also supplies exact swap identities for the companion
         // scene when Present/global pacing was selected. EGL and a failed
         // OML call retain the ordinary swap, which provides no native ticket.
-        let oml_submission = if matches!(self.vsync_method, VsyncMethod::OmlSyncControl)
+        let oml_submission = if native_loss_purge
+            || matches!(self.vsync_method, VsyncMethod::OmlSyncControl)
             || crate::backend::compositor_common::companion_scene::enabled()
         {
             self.oml.as_ref().and_then(|oml| oml.swap_buffers_msc(0))
@@ -9162,6 +9187,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // The candidate overwrote the previous stable texture, but this
             // frame was not presented. Never expose it as an "old scene".
             self.presented_scene_status.invalidate();
+            self.invalidate_native_loss_route();
             log::error!(
                 "{}: {} swap failed: {error}",
                 self.renderer_ctx("frame: swap buffers"),
@@ -9171,6 +9197,11 @@ impl<C: CompositorConnection> Compositor<C> {
             self.context_current = false;
             self.needs_render = true;
             return false;
+        }
+        if native_loss_purge {
+            if let Some(guard) = &mut self.native_loss_guard {
+                guard.submitted(oml_submission);
+            }
         }
         if let Some(serial) = companion_swap_serial.filter(|serial| *serial > 0) {
             companion_frame_evidence.body_drawn = self.companion_drawn_this_frame;

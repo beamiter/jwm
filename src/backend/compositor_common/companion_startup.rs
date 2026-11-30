@@ -145,10 +145,15 @@ fn launch(plan: &Plan) -> io::Result<Option<Child>> {
         .env("XDG_SESSION_ID", &plan.session)
         .env("XDG_RUNTIME_DIR", &plan.runtime)
         .env("EVA_COMPANION_DESKTOP_EXE", &plan.desktop)
+        .env("EVA_COMPANION_REBIND_RETIRED_SESSION", "1")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // Do not import model credentials or JWM's one-shot restart environment.
+    if std::env::var("JWM_COMPANION_X11_LOSS").as_deref() == Ok("1") {
+        command.env("EVA_COMPANION_X11_LOSS", "1");
+    }
+    // The session bus lets the coordinator resolve Secret Service references.
+    // Keep model credentials and JWM's one-shot restart environment out.
     for key in [
         "HOME",
         "USER",
@@ -159,6 +164,9 @@ fn launch(plan: &Plan) -> io::Result<Option<Child>> {
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "JTERM_WORKSPACE_STATE_DIR",
+        "TMPDIR",
     ] {
         if let Some(value) = crate::child_environment::var_os(key) {
             command.env(key, value);

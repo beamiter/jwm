@@ -3,14 +3,15 @@
 //! A swap timestamp is the protocol's permitted nearby presentation time, NOT
 //! physical scanout or a companion CompositorPresented retirement certificate.
 use crate::backend::update_notifier::AsyncUpdateNotifier;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 use x11rb::{
     connection::Connection,
@@ -25,6 +26,11 @@ use x11rb::{
 
 fn requested(shared_eva: bool, explicit: Option<&str>) -> bool {
     explicit.map_or(shared_eva, |value| value == "1")
+}
+
+fn timing_trace_enabled() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| std::env::var("JWM_X11_FRAME_TIMING_TRACE").as_deref() == Ok("1"))
 }
 
 const LIMIT: usize = 4096;
@@ -45,9 +51,14 @@ enum Command {
     Forget(u32),
     Swapped(Vec<Frame>, u64, u64),
 }
+struct Startup<'a> {
+    signal: &'a ArcSwapOption<calloop::LoopSignal>,
+    advertised: mpsc::SyncSender<()>,
+}
 pub(super) struct FrameSync {
     tx: Option<mpsc::SyncSender<Command>>,
     wake: AsyncUpdateNotifier,
+    loop_signal: Arc<ArcSwapOption<calloop::LoopSignal>>,
     snapshot: Arc<ArcSwap<Snapshot>>,
     stop: Arc<AtomicBool>,
     observed: u64,
@@ -56,12 +67,7 @@ pub(super) struct FrameSync {
     _worker: std::thread::JoinHandle<()>,
 }
 impl FrameSync {
-    pub(super) fn start(
-        root: u32,
-        owner: u32,
-        windows: Vec<u32>,
-        signal: calloop::LoopSignal,
-    ) -> Option<Self> {
+    pub(super) fn start(root: u32, owner: u32, windows: Vec<u32>) -> Option<Self> {
         if !requested(
             crate::config::CONFIG
                 .load()
@@ -75,8 +81,11 @@ impl FrameSync {
         let worker_wake = wake.clone();
         let snapshot = Arc::new(ArcSwap::from_pointee(Snapshot::default()));
         let output = snapshot.clone();
+        let loop_signal = Arc::new(ArcSwapOption::empty());
+        let worker_signal = loop_signal.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let (ready, startup) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(256);
         let worker = std::thread::Builder::new()
             .name("jwm-x11-frame-sync".into())
@@ -88,7 +97,10 @@ impl FrameSync {
                     &worker_wake,
                     &worker_stop,
                     &output,
-                    &signal,
+                    Startup {
+                        signal: &worker_signal,
+                        advertised: ready,
+                    },
                 ) {
                     log::warn!("X11 frame feedback stopped: {error}");
                 }
@@ -97,17 +109,26 @@ impl FrameSync {
                     revision,
                     ..Default::default()
                 }));
-                signal.wakeup();
+                wake_event_loop(&worker_signal);
             })
             .ok()?;
-        Some(Self {
+        let feedback = Self {
             tx: Some(tx),
             wake,
+            loop_signal,
             snapshot,
             stop,
             observed: 0,
             _worker: worker,
-        })
+        };
+        // The EWMH check window is published only after the worker has
+        // announced its real capability. GDK clients cache that first list.
+        startup.recv_timeout(Duration::from_secs(2)).ok()?;
+        Some(feedback)
+    }
+    pub(super) fn set_loop_signal(&self, signal: calloop::LoopSignal) {
+        self.loop_signal.store(Some(Arc::new(signal)));
+        wake_event_loop(&self.loop_signal);
     }
     fn send(&mut self, command: Command) {
         if self
@@ -139,6 +160,17 @@ impl FrameSync {
     }
     pub(super) fn take_snapshot(&mut self) -> Arc<Snapshot> {
         let snapshot = self.snapshot.load_full();
+        if snapshot.revision != self.observed
+            && !snapshot.frames.is_empty()
+            && timing_trace_enabled()
+        {
+            log::debug!(
+                "frame feedback stage=sampled monotonic_us={} revision={} frames={:?}",
+                monotonic_micros(),
+                snapshot.revision,
+                snapshot.frames,
+            );
+        }
         self.observed = snapshot.revision;
         snapshot
     }
@@ -146,6 +178,12 @@ impl FrameSync {
         if !frames.is_empty() {
             self.send(Command::Swapped(frames, drawn, swapped));
         }
+    }
+}
+
+fn wake_event_loop(signal: &ArcSwapOption<calloop::LoopSignal>) {
+    if let Some(signal) = signal.load().as_ref() {
+        signal.wakeup();
     }
 }
 impl Drop for FrameSync {
@@ -453,7 +491,7 @@ fn worker(
     wake: &AsyncUpdateNotifier,
     stop: &AtomicBool,
     output: &ArcSwap<Snapshot>,
-    signal: &calloop::LoopSignal,
+    startup: Startup<'_>,
 ) -> Result<()> {
     use nix::poll::{PollFd, PollFlags, poll};
     use std::os::fd::AsFd;
@@ -475,8 +513,14 @@ fn worker(
         &xproto::ChangeWindowAttributesAux::new().event_mask(xproto::EventMask::PROPERTY_CHANGE),
     )?
     .check()?;
-    atoms.advertise(&conn, root, true)?;
     let result = (|| -> Result<()> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        atoms.advertise(&conn, root, true)?;
+        if startup.advertised.send(()).is_err() {
+            return Ok(());
+        }
         let mut pending_event = None;
         while !stop.load(Ordering::Acquire) {
             wake.drain()?;
@@ -603,13 +647,23 @@ fn worker(
                 }
             }
             if output.load().revision != tracker.revision {
+                let snapshot = Arc::new(tracker.snapshot());
                 log::debug!(
                     "frame feedback publish revision={} ready={:?}",
-                    tracker.revision,
-                    tracker.snapshot().frames
+                    snapshot.revision,
+                    snapshot.frames
                 );
-                output.store(Arc::new(tracker.snapshot()));
-                signal.wakeup();
+                let traced = !snapshot.frames.is_empty() && timing_trace_enabled();
+                let published_at = traced.then(monotonic_micros);
+                output.store(snapshot.clone());
+                wake_event_loop(startup.signal);
+                if let Some(published_at) = published_at {
+                    log::debug!(
+                        "frame feedback stage=published monotonic_us={published_at} revision={} frames={:?}",
+                        snapshot.revision,
+                        snapshot.frames,
+                    );
+                }
             }
             conn.flush()?;
             // Synchronous replies above can queue native events while draining
