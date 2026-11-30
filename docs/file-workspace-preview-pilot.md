@@ -257,6 +257,11 @@ clicked (350, 72) twice. The current opener uses (350, 72) and the reopen uses
 (390, 72) so rapid selections stay outside GTK's double-click distance on the
 same row. Include both coordinates when comparing runs across revisions.
 
+Each regression process gets up to 30 seconds to map its first owned listing
+before the first gesture. An earlier process exit fails immediately. A startup
+timeout reports the PID and available Linux process state. Discovery of the
+preview and reopened window keeps its eight-second deadline.
+
 Start with `outcomes.tsv` and the failing arm's `events.jsonl`, console and `<session>.stderr`. For example, `close-read_end-1` names the first trial that dispatches Escape after observing read_end. The failure hook captures focus, the X window tree and a private-display XWD image while GTK is still alive, after the failing assertion. The JSON records command errors if the app/display has disappeared. On a hard timeout, raw records can be the only available evidence. An observed assertion keeps its original exception and exit status even when collection also reports an error.
 
 | Evidence | What to match |

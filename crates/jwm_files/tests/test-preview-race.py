@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import contextmanager, ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import preview_race as race
 
@@ -53,6 +53,30 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(open_y, reopen_y)
         self.assertGreaterEqual(abs(reopen_x - open_x), 40)
 
+    def test_only_startup_gets_a_longer_deadline_and_an_exited_owner_fails_immediately(self):
+        process = Mock(pid=123)
+        inputs = Mock()
+        inputs.xdo.return_value = "123"
+        budgets = []
+
+        def poll(condition, label, time_limit=8):
+            budgets.append(time_limit)
+            return condition()
+
+        with patch.object(pilot.pixels, "poll", poll), patch.object(pilot.pixels, "find_window", return_value=11) as find:
+            process.poll.return_value = None
+            self.assertEqual(pilot.initial_listing(process, inputs), 11)
+            self.assertEqual(pilot.owned_window("preview", 123, inputs), 11)
+            inputs.xdo.return_value = "456"
+            with self.assertRaisesRegex(RuntimeError, "different process"):
+                pilot.initial_listing(process, inputs)
+            find.reset_mock()
+            process.poll.return_value = 17
+            with self.assertRaisesRegex(RuntimeError, "exited with status 17"):
+                pilot.initial_listing(process, inputs)
+            find.assert_not_called()
+        self.assertEqual(budgets, [30, 8, 30, 30])
+
     def test_original_and_recorded_dispatch_exact_close_reopen_transcript(self):
         for traced in (False, True):
             with self.subTest(traced=traced), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -68,7 +92,7 @@ class EvidenceTests(unittest.TestCase):
                 stack.enter_context(patch.object(race, "recorder", record))
                 @contextmanager
                 def running(*args, **kwargs):
-                    yield 123
+                    yield Mock(pid=123, poll=lambda: None)
                 stack.enter_context(patch.object(pilot.pixels, "running", running))
                 stack.enter_context(patch.object(pilot.pixels, "find_window", side_effect=[11, 22, None, 33]))
                 stack.enter_context(patch.object(pilot.time, "sleep", lambda n: calls.append(("sleep", n))))

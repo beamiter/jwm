@@ -160,11 +160,36 @@ def wait_bound(exposure, window, entries, index, trace, offset, minimum=1):
     return pixels.poll(ready, f"latest bound request and pixels for {entries[index]['name']}")
 
 
-def owned_window(pattern, pid, inputs):
-    window = pixels.poll(lambda: pixels.find_window(pattern), "owned native window")
+def check_owner(window, pid, inputs):
     if int(inputs.xdo("getwindowpid", str(window))) != pid:
         raise RuntimeError("The regression window belongs to a different process")
     return window
+
+
+def initial_listing(process, inputs):
+    def find():
+        status = process.poll()
+        if status is not None:
+            raise RuntimeError(f"Files process {process.pid} exited with status {status} before mapping its listing")
+        return pixels.find_window(r"^JWM Files · .*/images$")
+
+    try:
+        window = pixels.poll(find, "first owned Files listing", time_limit=30)
+    except RuntimeError as error:
+        proc = Path("/proc") / str(process.pid)
+        try:
+            details = [line.strip() for line in (proc / "status").read_text().splitlines()
+                       if line.startswith(("State:", "Threads:", "VmRSS:"))]
+            details.append(f"wchan: {(proc / 'wchan').read_text().strip()}")
+        except OSError as missing:
+            details = [f"process details unavailable ({missing})"]
+        raise RuntimeError(f"{error}; pid={process.pid}, returncode={process.poll()}, {', '.join(details)}") from error
+    return check_owner(window, process.pid, inputs)
+
+
+def owned_window(pattern, pid, inputs):
+    window = pixels.poll(lambda: pixels.find_window(pattern), "owned native window")
+    return check_owner(window, pid, inputs)
 
 
 def rss(pid):
@@ -181,10 +206,11 @@ def session(binary, images, report, name, emit, prefetch="1"):
     with preview_race.recorder(pixels, report, name) as (inputs, race_env), trace.open("xb") as stderr, pixels.running(
         binary, images, stderr,
         extra_env={"JWM_FILE_PREVIEW_TRACE": "1", "JWM_FILE_PREVIEW_PREFETCH": prefetch, **race_env},
-    ) as pid:
+    ) as process:
+        pid = process.pid
         try:
             emit("process", scenario=name, pid=pid, prefetch=prefetch, trace=trace.name, rss_kib=rss(pid))
-            listing = owned_window(r"^JWM Files · .*/images$", pid, inputs)
+            listing = initial_listing(process, inputs)
             inputs.xdo("windowfocus", "--sync", str(listing))
             time.sleep(0.25)
             click_first_row(inputs, listing, FIRST_ROW_OPEN)

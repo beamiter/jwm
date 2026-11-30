@@ -62,7 +62,7 @@ def running(binary, root, stderr=None, extra_env=None):
         env.update(extra_env or {})
         player = sp.Popen([binary, "--", root], env=env, stderr=stderr)
         try:
-            yield player.pid
+            yield player
         finally:
             if player.poll() is None:
                 player.terminate()
@@ -400,7 +400,7 @@ def measure(binary, fixture, trials, scenario, emit, report):
                 if scenario == "rewrite":
                     sandbox = Path(session.enter_context(tempfile.TemporaryDirectory()))
                     listing = shutil.copytree(images, sandbox / "images")
-                pid = session.enter_context(running(binary, listing, stderr))
+                pid = session.enter_context(running(binary, listing, stderr)).pid
                 emit("trial", trial=trial, pid=pid)
                 window = poll(
                     lambda: find_window(r"^JWM Files · .*/images$"), "Files listing"
