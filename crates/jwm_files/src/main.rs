@@ -51,6 +51,7 @@ mod path_completion_acceptance;
 mod path_completion_ui;
 mod path_query;
 mod popup_list;
+mod preview_race;
 mod preview_ui;
 mod primary_list;
 mod properties_ui;
@@ -1125,7 +1126,16 @@ fn open_window_for_tabs(
     let selection_epoch = Rc::new(Cell::new(0u64));
     selection.connect_selection_changed({
         let epoch = selection_epoch.clone();
-        move |_, _, _| epoch.set(epoch.get().wrapping_add(1))
+        move |selection, start, length| {
+            epoch.set(epoch.get().wrapping_add(1));
+            preview_race::record(preview_race::Event::Selection, || {
+                let count = selection.n_items();
+                let mask = (0..count.min(6)).fold(0, |mask, row| {
+                    mask | (u64::from(selection.is_selected(row)) << row)
+                });
+                [epoch.get(), start.into(), length.into(), mask, count.into()]
+            });
+        }
     });
     // A reveal can outlive the first map tick. Track only its target's
     // realized list item so an action submission is never mistaken for visibility.
@@ -1172,7 +1182,8 @@ fn open_window_for_tabs(
         enter.set_propagation_phase(gtk::PropagationPhase::Capture);
         let selection = selection.clone();
         let weak_view = view.downgrade();
-        enter.connect_key_pressed(move |_, key, _, modifiers| {
+        enter.connect_key_pressed(move |_, key, code, modifiers| {
+            preview_race::primary_key(key, code, modifiers);
             if key == gtk::gdk::Key::space
                 && !modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK
@@ -3099,6 +3110,7 @@ fn main() -> glib::ExitCode {
     if let Some(code) = folder_terminal_handoff::run_if_child() {
         return code;
     }
+    preview_race::init();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
