@@ -800,9 +800,11 @@ impl X11rbBackend {
         {
             return Err(unavailable());
         }
-        if !self.compositor.as_ref().is_some_and(|compositor| {
-            compositor.has_native_loss_completion_route()
-        }) {
+        if !self
+            .compositor
+            .as_ref()
+            .is_some_and(|compositor| compositor.has_native_loss_completion_route())
+        {
             return Err(BackendError::Message(
                 "native loss guard requires an active GLX OML swap-completion route".into(),
             ));
@@ -821,8 +823,10 @@ impl X11rbBackend {
         if !native_loss::unique_managed_window(&conn, &managed, window, claim.owner_pid)? {
             return Err(unavailable());
         }
-        let observer_generation = crate::backend::compositor_common::companion_desktop::observer_generation()
-            .ok_or_else(unavailable)?.to_owned();
+        let observer_generation =
+            crate::backend::compositor_common::companion_desktop::observer_generation()
+                .ok_or_else(unavailable)?
+                .to_owned();
         let binding_id = native_loss::opaque_id()?;
         conn.grab_server()?.check()?;
         let enrollment = (|| -> Result<Binding, BackendError> {
@@ -882,17 +886,32 @@ impl X11rbBackend {
         if let Some(compositor) = &mut self.compositor {
             compositor.disarm_native_loss(binding_id);
         }
-        if self.native_loss_binding.as_ref().is_some_and(|(binding, _)| binding.binding_id == binding_id) {
+        if self
+            .native_loss_binding
+            .as_ref()
+            .is_some_and(|(binding, _)| binding.binding_id == binding_id)
+        {
             self.native_loss_binding = None;
         }
     }
 
     fn publish_native_loss_receipt(&mut self) {
-        let Some((binding, false)) = self.native_loss_binding.as_ref() else { return };
-        let Some(receipt) = self.native_loss_receipt().filter(|receipt| receipt.binding.binding_id == binding.binding_id) else { return };
+        let Some((binding, false)) = self.native_loss_binding.as_ref() else {
+            return;
+        };
+        let Some(receipt) = self
+            .native_loss_receipt()
+            .filter(|receipt| receipt.binding.binding_id == binding.binding_id)
+        else {
+            return;
+        };
         let receipt = companion_protocol::x11_loss::X11LossReceipt {
-            binding: binding.clone(), destroy_serial: receipt.destroy_serial, purge_serial: receipt.purge_serial,
-            frame_serial: receipt.frame_serial, submitted_sbc: receipt.submitted_sbc, completed_sbc: receipt.completed_sbc,
+            binding: binding.clone(),
+            destroy_serial: receipt.destroy_serial,
+            purge_serial: receipt.purge_serial,
+            frame_serial: receipt.frame_serial,
+            submitted_sbc: receipt.submitted_sbc,
+            completed_sbc: receipt.completed_sbc,
         };
         if let Some((_, reported)) = &mut self.native_loss_binding {
             *reported = true;
@@ -1373,17 +1392,26 @@ impl Backend for X11rbBackend {
             match command {
                 NativeLossCommand::Enroll(offer) => {
                     let claim = crate::backend::x11::native_loss::WindowClaim {
-                        window_xid: offer.window_xid, owner_pid: offer.owner_pid, owner_start_ticks: offer.owner_start_ticks,
+                        window_xid: offer.window_xid,
+                        owner_pid: offer.owner_pid,
+                        owner_start_ticks: offer.owner_start_ticks,
                     };
                     let binding = match self.arm_native_loss(claim, managed) {
                         Ok(native) => {
                             let binding = X11SurfaceBinding {
-                                version: X11LossVersion::V1, token: offer.token, session_id: offer.session_id,
-                                binding_id: native.binding_id, observer_generation: native.observer_generation,
-                                server_generation: native.server_generation, root_xid: native.root_xid,
-                                window_xid: native.claim.window_xid, window_generation: native.window_generation,
-                                owner_pid: native.claim.owner_pid, owner_start_ticks: native.claim.owner_start_ticks,
-                                route_generation: native.route_generation, enrollment_serial: native.enrollment_serial,
+                                version: X11LossVersion::V1,
+                                token: offer.token,
+                                session_id: offer.session_id,
+                                binding_id: native.binding_id,
+                                observer_generation: native.observer_generation,
+                                server_generation: native.server_generation,
+                                root_xid: native.root_xid,
+                                window_xid: native.claim.window_xid,
+                                window_generation: native.window_generation,
+                                owner_pid: native.claim.owner_pid,
+                                owner_start_ticks: native.claim.owner_start_ticks,
+                                route_generation: native.route_generation,
+                                enrollment_serial: native.enrollment_serial,
                             };
                             self.native_loss_binding = Some((binding.clone(), false));
                             Some(binding)
@@ -1397,8 +1425,12 @@ impl Backend for X11rbBackend {
                 }
                 NativeLossCommand::Disarm(binding_id) => self.disarm_native_loss(&binding_id),
                 NativeLossCommand::Retain(binding_id) => {
-                    let displaced = self.native_loss_binding.as_ref().map(|(binding, _)| &binding.binding_id)
-                        .filter(|old| Some(*old) != binding_id.as_ref()).cloned();
+                    let displaced = self
+                        .native_loss_binding
+                        .as_ref()
+                        .map(|(binding, _)| &binding.binding_id)
+                        .filter(|old| Some(*old) != binding_id.as_ref())
+                        .cloned();
                     if let Some(displaced) = displaced {
                         self.disarm_native_loss(&displaced);
                     }
