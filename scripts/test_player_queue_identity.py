@@ -37,6 +37,7 @@ class NativeCoreOrder(unittest.TestCase):
                 stream.writeframes(b'\0\0' * 8000 * 20)
             evidence = path / 'evidence.json'
             log = path / 'mpv.log'
+            console = path / 'mpv-console.log'
             environment = {**os.environ,
                            'JWM_QUEUE_CASE': scenario,
                            'JWM_QUEUE_MEDIA': str(media),
@@ -46,14 +47,15 @@ class NativeCoreOrder(unittest.TestCase):
             ui_source = Path(environment['JWM_QUEUE_UI_SOURCE'])
             ui_sha256 = hashlib.sha256(ui_source.read_bytes()).hexdigest()
             try:
-                with log.open('w') as output:
+                with console.open('w') as output:
                     result = subprocess.run([
                         'mpv', '--no-config', '--no-terminal', '--load-scripts=no',
                         '--ao=null', '--vo=null', '--idle=yes', '--pause',
+                        '--log-file=' + str(log),
                         '--script=' + str(ROOT / 'scripts/fixtures/player_queue_identity.lua'),
                         str(media), str(media)], env=environment, stdout=output,
                         stderr=subprocess.STDOUT, timeout=15)
-                self.assertTrue(evidence.is_file(), log.read_text())
+                self.assertTrue(evidence.is_file(), log.read_text() if log.exists() else console.read_text())
                 data = json.loads(evidence.read_text())
                 data['ui_sha256'] = ui_sha256
                 data['ui_source_unchanged'] = hashlib.sha256(ui_source.read_bytes()).hexdigest() == ui_sha256
@@ -63,12 +65,16 @@ class NativeCoreOrder(unittest.TestCase):
                 self.assertTrue(data.get('success'), json.dumps(data, indent=2))
                 self.assertEqual(result.returncode, 0, log.read_text())
                 self.assertNotIn('Lua error', log.read_text())
+            except subprocess.TimeoutExpired as error:
+                tail = log.read_text(errors='replace')[-12000:] if log.exists() else '<no mpv log>'
+                print(f'{scenario}: mpv exceeded the fixture deadline\n{tail}', flush=True)
+                raise AssertionError(f'{scenario}: mpv exceeded the fixture deadline') from error
             finally:
                 retained = os.environ.get('JWM_QUEUE_EVIDENCE_DIR')
                 if retained:
                     destination = Path(retained) / scenario
                     destination.mkdir(parents=True, exist_ok=True)
-                    for item in (evidence, log):
+                    for item in (evidence, log, console, path / 'evidence.json.tmp'):
                         if item.exists():
                             shutil.copyfile(item, destination / item.name)
 

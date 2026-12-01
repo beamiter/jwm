@@ -1,0 +1,25 @@
+permission acceptance: euid=1000 CapEff=0000000000000000 kernel=6.18.64
+   Compiling jwm_file_core v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_file_core)
+    Finished `test` profile [unoptimized] target(s) in 12.10s
+     Running unittests src/lib.rs (/workspace/scratch/5ba3bb031af3/target-core/debug/deps/jwm_file_core-e2995282a6043548)
+    Finished `test` profile [unoptimized] target(s) in 0.03s
+     Running unittests src/lib.rs (/workspace/scratch/5ba3bb031af3/target-core/debug/deps/jwm_file_core-e2995282a6043548)
+
+running 10 tests
+test permissions::acceptance::access_fallback_survives_concurrent_directory_replacement ... replace-leaf via=AccessFallback symlink=false directory=true: result=Ok(448) original=0700 replacement=0750
+ok
+test permissions::acceptance::access_fallback_survives_concurrent_parent_replacement ... ok
+test permissions::acceptance::access_fallback_survives_concurrent_regular_file_replacement ... replace-leaf via=AccessFallback symlink=false directory=false: result=Ok(384) original=0600 replacement=0644
+ok
+test permissions::acceptance::access_fallback_survives_concurrent_symlink_replacement ... replace-leaf via=AccessFallback symlink=true directory=false: result=Ok(384) original=0600 replacement=0644
+ok
+test permissions::acceptance::preserves_special_bits_and_reports_the_actual_pinned_mode ... ok
+test permissions::acceptance::readable_fd_survives_concurrent_regular_file_and_symlink_replacement ... replace-leaf via=ReadableFd symlink=false directory=false: result=Ok(384) original=0600 replacement=0644
+replace-leaf via=ReadableFd symlink=true directory=false: result=Ok(384) original=0600 replacement=0644
+ok
+test permissions::acceptance::rejects_regular_directory_dangling_and_chained_symlinks ... ok
+test permissions::acceptance::rejects_replaced_identity_before_open_without_changing_either_file ... ok
+test permissions::acceptance::restores_zero_mode_file_and_directory_through_access_fallback ... ok
+test permissions::tests::updates_regular_directory_and_mode_zero_and_refuses_symlinks_or_stale_identity ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.01s

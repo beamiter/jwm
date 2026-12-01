@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-01",
+  "baseline_commit": "2f5ba5b00e0b81225f373a0f3bf578d408f05c64",
+  "baseline_permissions_blob": "63109d012b7898f30de1b4fbc51c512d01f296ea",
+  "local_environment": {
+    "euid": 1000,
+    "effective_capabilities": "0000000000000000",
+    "kernel": "6.18.64",
+    "rustc": "1.92.0 (ded5c06cf 2025-12-08)",
+    "gtk_build_version": "4.18.6",
+    "desktop_modified": false
+  },
+  "baseline": {
+    "status": "confirmed",
+    "passed": 7,
+    "failed": 3,
+    "instrumentation": "Only cfg(test) hooks at the syscall boundary plus the same acceptance tests; production logic unchanged.",
+    "failures": [
+      {
+        "case": "ACCESS regular-file replacement",
+        "original_mode": "0000",
+        "replacement_before": "0644",
+        "replacement_after": "0600",
+        "result": "Ok(0)"
+      },
+      {
+        "case": "ACCESS directory replacement",
+        "original_mode": "0000",
+        "replacement_before": "0750",
+        "replacement_after": "0700",
+        "result": "Ok(0)"
+      },
+      {
+        "case": "ACCESS symlink replacement",
+        "original_mode": "0000",
+        "symlink_target_before": "0644",
+        "symlink_target_after": "0600",
+        "result": "Ok(0)"
+      }
+    ]
+  },
+  "fixed_permissions": {
+    "status": "passed",
+    "passed": 10,
+    "failed": 0,
+    "ignored": 0,
+    "command": "bash crates/jwm_file_core/tests/permissions-unprivileged.sh"
+  },
+  "core_clippy": {
+    "status": "passed",
+    "command": "cargo clippy --manifest-path crates/jwm_file_core/Cargo.toml --locked --all-targets -- -D warnings"
+  },
+  "core_regression": {
+    "unfiltered_status": "blocked_by_environment",
+    "unfiltered_unit_passed": 234,
+    "unfiltered_unit_failed": 1,
+    "blocked_test": "rename::tests::receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds",
+    "blocked_at": "UnixListener::bind returned EPERM",
+    "baseline_same_failure": true,
+    "without_blocked_test": {
+      "status": "passed",
+      "passed": 285,
+      "ignored": 17,
+      "filtered_out": 1
+    }
+  },
+  "gtk_native": {
+    "status": "not_executed_waiting_for_ci_runner",
+    "test": "permissions_ui::tests::native_properties_permissions_restore_zero_reject_stale_and_links_and_close_safely",
+    "local_runtime_blocker": "AF_UNIX socket creation returns EPERM; private Xvfb/DBus unavailable. No host access policy changed.",
+    "ci_run_id": 46594336903,
+    "ci_job_id": 142459600862,
+    "ci_url": "https://github.com/beamiter/jwm/actions/runs/46594336903",
+    "observed_at_utc": "2026-12-01T07:10:58Z",
+    "ci_state": "queued",
+    "ci_steps": null
+  },
+  "source_hashes": [
+    {
+      "path": "crates/jwm_file_core/src/permissions.rs",
+      "sha256": "b4c4a71c092c5802a1e0346e2ef7ef0276e5d9aa234867f0c7f517ac4b2df562"
+    },
+    {
+      "path": "crates/jwm_file_core/src/permissions/acceptance.rs",
+      "sha256": "18d581dc6e6d01d331b11577ddf7cacd5d94c84863161b1b11e3547371f484d1"
+    },
+    {
+      "path": "crates/jwm_files/src/permissions_ui.rs",
+      "sha256": "b00fc5c87022fd1694ffff1445e3f5e2cfce36957c79b8fe59b5f9a1ca379ceb"
+    }
+  ],
+  "limitations": [
+    "No claim of validation on an older kernel or on a filesystem without procfs.",
+    "All races use owned disposable files; no current desktop configuration was touched.",
+    "FileIdentity remains a device/inode observation, not a durable identity token."
+  ],
+  "gtk_build": {
+    "status": "passed",
+    "command": "cargo test --manifest-path crates/jwm_files/Cargo.toml --locked --no-run",
+    "rustc": "1.92.0",
+    "gtk": "4.18.6"
+  },
+  "gtk_clippy": {
+    "status": "passed",
+    "command": "cargo clippy --manifest-path crates/jwm_files/Cargo.toml --locked --all-targets -- -D warnings"
+  },
+  "validated_source_commit": "66f49c839556ab9ef26558f8817d6db74bc26ce9",
+  "release_status": "core_fix_verified_native_gtk_not_executed"
+}
