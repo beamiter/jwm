@@ -1888,6 +1888,7 @@ pub struct UdevBackend {
 
     compositor: Option<WaylandCompositor>,
     deferred_fbo_presentation: Option<fbo_presentation::Prepared>,
+    last_fbo_presentation_window: Option<u64>,
     // JWM is constructed and performs its initial arrange before Backend::run
     // creates the GL compositor. Keep the durable part of that command stream
     // here so initial creation, hot enable, and KMS-context recreation all
@@ -4530,6 +4531,7 @@ impl UdevBackend {
 
             compositor: None,
             deferred_fbo_presentation: None,
+            last_fbo_presentation_window: None,
             compositor_desired: CompositorDesiredState::default(),
             drag: None,
             last_inactive_session_log: None,
@@ -6566,31 +6568,52 @@ impl Backend for UdevBackend {
         });
         let mut waiting_for_output = false;
         let mut fbo_candidate = self.kms.as_ref().and_then(|kms| {
-            let &[(_, x, y, width, height)] = scene else {
-                return None;
-            };
             let screen_size = self.compositor.as_ref()?.screen_size();
             let mut kms = kms.borrow_mut();
-            // Own the current callback even while an animated quad crosses
-            // the output seam. Stage a proof draw when the scene has a route.
-            let rect = (x, y, width, height);
-            let output = kms.fbo_presentation_output(&self.state, rect, screen_size);
-            let blocked = match output {
-                Some(route) => !kms.presentation_output_ready(route),
-                None => kms.presentation_scene_is_dark(&self.state, rect),
-            };
-            if blocked {
-                waiting_for_output = true;
-                return None;
-            }
-            kms.with_gles_renderer(|renderer| {
-                deferred
-                    .take()
-                    .and_then(|candidate| candidate.resume(&self.state, renderer, scene))
-                    .or_else(|| fbo_presentation::prepare(&self.state, renderer, scene))
-            })
-            .map(|prepared| (prepared, output))
+            // One exact receipt per draw. Rotate among pending samples so a
+            // repeatedly committing client does not always get first choice.
+            // KMS may discard unselected feedback; clients can request a
+            // fresh sample on a later commit.
+            let start = self
+                .last_fbo_presentation_window
+                .and_then(|last| scene.iter().position(|placement| placement.0 == last))
+                .map_or(0, |index| index + 1);
+            scene[start..]
+                .iter()
+                .chain(&scene[..start])
+                .find_map(|placement| {
+                    let &(window, x, y, width, height) = placement;
+                    let rect = (x, y, width, height);
+                    let retrying = deferred
+                        .as_ref()
+                        .is_some_and(|prepared| prepared.candidate().window == window);
+                    if !retrying && !fbo_presentation::has_pending_feedback(&self.state, window) {
+                        return None;
+                    }
+                    let output = kms.fbo_presentation_output(&self.state, rect, screen_size);
+                    let blocked = match output {
+                        Some(route) => !kms.presentation_output_ready(route),
+                        None => kms.presentation_scene_is_dark(&self.state, rect),
+                    };
+                    if blocked {
+                        waiting_for_output |= retrying;
+                        return None;
+                    }
+                    let placement = std::slice::from_ref(placement);
+                    kms.with_gles_renderer(|renderer| {
+                        let prior = if retrying { deferred.take() } else { None };
+                        prior
+                            .and_then(|candidate| {
+                                candidate.resume(&self.state, renderer, placement)
+                            })
+                            .or_else(|| fbo_presentation::prepare(&self.state, renderer, placement))
+                    })
+                    .map(|prepared| (prepared, output))
+                })
         });
+        if let Some((prepared, _)) = &fbo_candidate {
+            self.last_fbo_presentation_window = Some(prepared.candidate().window);
+        }
         if waiting_for_output {
             // A recovery completion or a power-on requests the redraw.
             // A parked output does not need a zero-time renderer retry.

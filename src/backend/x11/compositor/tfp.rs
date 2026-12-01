@@ -679,9 +679,10 @@ impl<C: CompositorConnection> Compositor<C> {
         self.native_loss_guard
             .as_ref()
             .is_some_and(|guard| guard.locates(binding_id, xid, generation))
-            && self.windows.get(&xid).is_some_and(|window| {
-                !window.native_lifetime_ended && !window.fading_out
-            })
+            && self
+                .windows
+                .get(&xid)
+                .is_some_and(|window| !window.native_lifetime_ended && !window.fading_out)
             && self.unredirected_window != Some(xid)
             && self.has_native_loss_completion_route()
     }

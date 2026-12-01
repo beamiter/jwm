@@ -135,6 +135,133 @@ fn fbo_provenance_decoration_preserves_only_the_sampled_interior() {
 }
 
 #[test]
+fn fbo_provenance_accepts_sampled_inactive_quad_until_a_later_draw_obscures_it() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        plain(&mut comp);
+        comp.inactive_opacity = 0.98;
+        comp.inactive_desaturate = 0.25;
+        let red = create_element_texture(&gl, 16, 12, &[255, 0, 0, 255].repeat(16 * 12));
+        let blue = create_element_texture(&gl, 16, 12, &[0, 0, 255, 255].repeat(16 * 12));
+        insert_opaque_test_window(&mut comp, 7, red, 16, 12);
+        insert_opaque_test_window(&mut comp, 8, blue, 16, 12);
+        let source = candidate(red, 1);
+        let disjoint = [(7, 8, 6, 16, 12), (8, 28, 6, 16, 12)];
+        let overlap = [(7, 8, 6, 16, 12), (8, 8, 6, 16, 12)];
+
+        comp.set_presentation_candidate(Some(source));
+        assert!(comp.render_frame(&gl, &disjoint, Some(8), false, false, false, None, false));
+        assert_eq!(comp.take_presentation_receipt().unwrap().window, 7);
+        let frame = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+        let pixel = frame_pixel(&frame, 64, 48, 16, 12);
+        assert!(
+            pixel[0] > pixel[2],
+            "inactive root contributed its red texture"
+        );
+
+        comp.inactive_opacity = 1.0 / 1024.0;
+        comp.set_presentation_candidate(Some(source));
+        assert!(comp.render_frame(&gl, &disjoint, Some(8), false, false, false, None, false));
+        assert!(
+            comp.take_presentation_receipt().is_none(),
+            "an effectively invisible layer cannot certify presentation"
+        );
+        comp.inactive_opacity = 0.98;
+        comp.set_presentation_candidate(Some(source));
+        assert!(comp.render_frame(&gl, &overlap, Some(8), false, false, false, None, false));
+        let frame = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+        assert_eq!(frame_pixel(&frame, 64, 48, 16, 12), [0, 0, 255, 255]);
+        assert!(comp.take_presentation_receipt().is_none());
+
+        comp.set_presentation_candidate(Some(FboPresentationCandidate {
+            window: 8,
+            ..candidate(blue, 2)
+        }));
+        assert!(comp.render_frame(&gl, &overlap, Some(8), false, false, false, None, false));
+        assert_eq!(comp.take_presentation_receipt().unwrap().window, 8);
+
+        comp.windows.get_mut(&8).unwrap().is_shaped = true;
+        comp.set_presentation_candidate(Some(source));
+        assert!(comp.render_frame(&gl, &disjoint, Some(8), false, false, false, None, false));
+        assert!(
+            comp.take_presentation_receipt().is_none(),
+            "a later draw without supported geometry cannot certify the older draw"
+        );
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(1, &red);
+        gl.DeleteTextures(1, &blue);
+    }
+}
+
+#[test]
+fn fbo_provenance_certifies_only_interiors_outside_actual_tab_draws() {
+    use crate::backend::compositor_common::window_tabs::{Tab, TabGroup};
+    use std::time::Instant;
+
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        plain(&mut comp);
+        let texture = create_element_texture(&gl, 16, 12, &[255, 0, 0, 255].repeat(16 * 12));
+        insert_opaque_test_window(&mut comp, 7, texture, 16, 12);
+        let sample = FboPresentationCandidate {
+            rect: (8, 18, 16, 12),
+            ..candidate(texture, 1)
+        };
+        let scene = [(7, 8, 18, 16, 12)];
+
+        comp.set_presentation_candidate(Some(sample));
+        assert!(draw(&mut comp, &gl, &scene));
+        assert!(comp.take_presentation_receipt().is_some());
+        let baseline = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+
+        comp.window_tabs_enabled = true;
+        comp.window_groups = vec![TabGroup {
+            bar: [0.0, 0.0, 64.0, 14.0],
+            tabs: vec![
+                Tab {
+                    window: 7,
+                    title: "Aether".into(),
+                    active: true,
+                },
+                Tab {
+                    window: 8,
+                    title: "Forge".into(),
+                    active: false,
+                },
+            ],
+        }];
+        comp.tab_appears
+            .advance(Instant::now(), &comp.window_groups, false);
+        comp.set_presentation_candidate(Some(sample));
+        assert!(draw(&mut comp, &gl, &scene));
+        assert!(comp.take_presentation_receipt().is_some());
+        let disjoint = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+        assert_ne!(disjoint, baseline, "the real tab strip drew pixels");
+        assert_eq!(frame_pixel(&disjoint, 64, 48, 16, 22), [255, 0, 0, 255]);
+
+        comp.window_groups[0].bar[1] = 16.0;
+        comp.tab_appears
+            .advance(Instant::now(), &comp.window_groups, false);
+        comp.set_presentation_candidate(Some(FboPresentationCandidate { token: 2, ..sample }));
+        assert!(draw(&mut comp, &gl, &scene));
+        let covered = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
+        assert_ne!(frame_pixel(&covered, 64, 48, 16, 22), [255, 0, 0, 255]);
+        assert!(comp.take_presentation_receipt().is_none());
+
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(1, &texture);
+    }
+}
+
+#[test]
 fn fbo_provenance_hidden_clipped_overlay_and_cached_redraw_never_certify_old_candidate() {
     use crate::backend::api::CompositorRect;
 
@@ -532,6 +659,40 @@ mod native {
                 .all(|event| event.sender != rejected),
             "unsupported cached path cannot claim presentation"
         );
+    }
+    #[test]
+    fn fbo_provenance_argb_requires_a_complete_committed_opaque_region() {
+        let Some(mut gl) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        for width in [None, Some(15), Some(16)] {
+            let (mut server, mut app) = setup();
+            if let Some(width) = width {
+                let compositor = app.client.bind("wl_compositor", 1);
+                let region = app.client.new_id();
+                app.client.request(compositor, 1, &[region]); // create_region
+                app.client.request(region, 1, &[0, 0, width, 12]); // add
+                app.client.request(app.surface, 4, &[region]); // set_opaque_region
+                app.client.request(region, 0, &[]); // destroy
+            }
+            commit(&mut server, &mut app, [0, 0, 255, 255], 0); // ARGB
+            let scene = [(app.window.raw(), 8, 6, 16, 12)];
+            let prepared = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene);
+            if width == Some(16) {
+                assert_eq!(
+                    prepared
+                        .expect("fully opaque native ARGB attachment")
+                        .candidate()
+                        .rect,
+                    (8, 6, 16, 12)
+                );
+            } else {
+                assert!(
+                    prepared.is_none(),
+                    "partial or absent opacity is not sufficient"
+                );
+            }
+        }
     }
     #[test]
     fn fbo_provenance_real_feedback_proof_consumes_once_or_discards_on_stale_content_and_drop() {

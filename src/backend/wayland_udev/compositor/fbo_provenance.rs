@@ -115,9 +115,50 @@ impl FboPresentationCandidate {
             && y >= 0
             && u64::from(x as u32) + u64::from(w) <= u64::from(screen.0)
             && u64::from(y as u32) + u64::from(h) <= u64::from(screen.1)
-            && scene == [(self.window, x, y, w, h)]
+            && scene
+                .iter()
+                .filter(|placement| placement.0 == self.window)
+                .eq(std::iter::once(&(self.window, x, y, w, h)))
     }
 }
+
+/// A later standard quad draws only its rectangle and optional border ring.
+/// The returned ring extent conservatively bounds the actual border width.
+pub(super) fn standard_quad_leaves_rect_visible(
+    (x, y, width, height): (i32, i32, u32, u32),
+    (later_x, later_y, later_width, later_height): (i32, i32, u32, u32),
+    border_extent: Option<f32>,
+) -> bool {
+    let extent = border_extent.unwrap_or(0.0);
+    if !extent.is_finite() || !(0.0..=i32::MAX as f32).contains(&extent) {
+        return false;
+    }
+    let extent = extent.ceil() as i64;
+    let (x, y) = (i64::from(x), i64::from(y));
+    let (later_x, later_y) = (i64::from(later_x), i64::from(later_y));
+    x + i64::from(width) <= later_x - extent
+        || later_x + i64::from(later_width) + extent <= x
+        || y + i64::from(height) <= later_y - extent
+        || later_y + i64::from(later_height) + extent <= y
+}
+
+/// Track, tab and title draw rectangles are in screen pixels. Round outward
+/// to include every pixel at their fractional edges.
+pub(super) fn tab_quad_leaves_rect_visible(
+    (left, top, width, height): (i32, i32, u32, u32),
+    [x, y, w, h]: [f32; 4],
+) -> bool {
+    let (right, bottom) = (x + w, y + h);
+    if w <= 0.0 || h <= 0.0 || ![x, y, right, bottom].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let (left, top) = (f64::from(left), f64::from(top));
+    left + f64::from(width) <= f64::from(x.floor())
+        || f64::from(right.ceil()) <= left
+        || top + f64::from(height) <= f64::from(y.floor())
+        || f64::from(bottom.ceil()) <= top
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,18 +212,30 @@ mod tests {
         assert!(p.serial().is_none());
     }
     #[test]
-    fn only_one_fully_contained_scene_can_prove_a_quad() {
+    fn a_quad_has_one_exact_fully_contained_scene_placement() {
         let c = candidate();
         assert!(c.covers_scene(&[(2, 0, 0, 10, 10)], (10, 10)));
         for scene in [
             vec![],
-            vec![(2, 0, 0, 10, 10), (4, 0, 0, 1, 1)],
+            vec![(2, 0, 0, 10, 10), (2, 0, 0, 1, 1)],
             vec![(2, -1, 0, 10, 10)],
             vec![(2, 0, 0, 9, 10)],
         ] {
             assert!(!c.covers_scene(&scene, (10, 10)));
         }
         assert!(!c.covers_scene(&[(2, 0, 0, 10, 10)], (9, 10)));
+        assert!(c.covers_scene(&[(2, 0, 0, 10, 10), (4, 11, 0, 3, 3)], (14, 10)));
+    }
+
+    #[test]
+    fn tab_draw_bounds_round_outward_and_reject_unknown_geometry() {
+        let root = (8, 18, 16, 12);
+        assert!(tab_quad_leaves_rect_visible(root, [0.0, 0.0, 32.0, 18.0]));
+        assert!(!tab_quad_leaves_rect_visible(root, [0.0, 0.0, 32.0, 18.01]));
+        assert!(!tab_quad_leaves_rect_visible(
+            root,
+            [0.0, f32::NAN, 32.0, 18.0]
+        ));
     }
 
     #[test]

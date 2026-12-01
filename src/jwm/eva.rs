@@ -1691,7 +1691,9 @@ impl Jwm {
         let client = self.state.clients.get(key)?;
         let monitor_key = client.mon?;
         let monitor = self.state.monitors.get(monitor_key)?;
-        if self.monitor_key_is_locked(monitor_key) || client.state.is_desktop || client.state.is_dock
+        if self.monitor_key_is_locked(monitor_key)
+            || client.state.is_desktop
+            || client.state.is_dock
         {
             return None;
         }
@@ -1707,7 +1709,11 @@ impl Jwm {
         let output = self
             .output_connector_for_monitor(backend, monitor_key)
             .filter(|output| {
-                OwnerLocation { workspaces: Vec::new(), output: Some(output.clone()) }.valid()
+                OwnerLocation {
+                    workspaces: Vec::new(),
+                    output: Some(output.clone()),
+                }
+                .valid()
             });
         let location = OwnerLocation { workspaces, output };
         location.valid().then_some(location)

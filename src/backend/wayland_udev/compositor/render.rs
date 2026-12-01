@@ -3473,7 +3473,17 @@ impl WaylandCompositor {
         };
         let smart_borders_flipped = ordinary_borders != self.prev_ordinary_borders;
         self.prev_ordinary_borders = ordinary_borders;
-        let frame_is_calm = !smart_borders_flipped
+        let tabs_visible = self.window_tabs_enabled && !self.window_groups.is_empty();
+        // Ordinary damage and color delivery still classify the complete
+        // tail. Presentation may account for finite tab draws individually.
+        let other_tail_visible = |compositor: &Self| {
+            tail_domain::TailOverlayVisibility {
+                tab_bar: false,
+                ..compositor.tail_overlay_visibility()
+            }
+            .any()
+        };
+        let frame_is_calm_outside_tabs = !smart_borders_flipped
             && !any_animating
             && !force_render
             && !self.peek_active
@@ -3491,17 +3501,17 @@ impl WaylandCompositor {
             && self.overview_opacity <= 0.0001
             && self.expose_opacity <= 0.0001
             && self.expose_entries.is_empty()
-            && (!self.window_tabs_enabled || self.window_groups.is_empty())
             && !self.annotation_active
             // Toasts, OSD, system UI, HUD, REC/MIC chips, ...: every tail
             // class redraws over its own retained pixels, so a settled card
             // would thicken with each partial frame.
-            && !self.tail_overlay_visibility().any()
+            && !other_tail_visible(self)
             // Companion alpha must not be blended again over retained pixels.
             && self.companion_node.is_none()
             && self.tilt_x.abs() <= 0.001
             && self.tilt_y.abs() <= 0.001
             && !blur_would_run;
+        let frame_is_calm = frame_is_calm_outside_tabs && !tabs_visible;
         let partial_plan = partial_damage_plan(
             self.partial_damage_enabled,
             self.force_full_damage_next,
@@ -4045,14 +4055,13 @@ impl WaylandCompositor {
             .iter()
             .any(|&(id, ..)| self.windows.get(&id).is_some_and(|ws| ws.is_pip));
         let draw_rings = ordinary_borders || attention_active || any_pip;
-        // An actual quad, not scene membership, records evidence below. Keep
-        // the first proof route deliberately narrower than general composition.
+        // An actual quad records evidence only if the complete render pass
+        // later leaves the sampled region visible.
         let presentation_route = presentation_gl_clean
             && presentation_candidate
                 .is_some_and(|c| c.covers_scene(scene, (self.screen_w, self.screen_h)))
-            && visible_scene.len() == 1
             && damage_scissor.is_none()
-            && frame_is_calm
+            && frame_is_calm_outside_tabs
             && self.external_elements.is_empty()
             && self.desktop_visual.is_none()
             && !self.eva_overlay.visible()
@@ -4062,7 +4071,7 @@ impl WaylandCompositor {
             && self.workspace_swipe.is_none()
             && !self.postprocess_active
             && self.wallpaper_transition_start.is_none()
-            && !self.tail_overlay_visibility().any();
+            && !other_tail_visible(self);
 
         // =================================================================
         // 9. Draw windows (back-to-front)
@@ -4176,6 +4185,30 @@ impl WaylandCompositor {
                 } else {
                     (x as f32, y as f32 + anim.dy, w as f32, h as f32)
                 };
+
+                // Only a standard unchanged quad has exact draw bounds. An
+                // unbounded later draw invalidates an earlier candidate even
+                // if their nominal scene rectangles do not intersect.
+                let unchanged_quad = presentation_route
+                    && !wt.is_shaped
+                    && !wt.is_moving
+                    && !wt.is_frosted
+                    && !wt.fading_out
+                    && !wt.ripple_active
+                    && wt.wobbly.is_none()
+                    && wt.motion_trail.is_empty()
+                    && !wt.is_genie_minimizing
+                    && !wt.is_genie_restoring
+                    && scale == 1.0
+                    && wt.scale == 1.0
+                    && anim.dy == 0.0
+                    && x >= 0
+                    && y >= 0
+                    && w > 0
+                    && h > 0
+                    && u64::from(x as u32) + u64::from(w) <= u64::from(self.screen_w)
+                    && u64::from(y as u32) + u64::from(h) <= u64::from(self.screen_h)
+                    && (draw_x, draw_y, draw_w, draw_h) == (x as f32, y as f32, w as f32, h as f32);
 
                 // --- UV rect: use content_uv (accounts for CSD geometry offset) ---
                 let [uv_x, uv_y, uv_w, uv_h] = oriented_content_uv(wt.content_uv, wt.y_inverted);
@@ -4473,34 +4506,27 @@ impl WaylandCompositor {
                     gl.ActiveTexture(ffi::TEXTURE0);
                     self.bind_window_texture(gl, texture);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
-                    // The exact opaque texture overwrites the backdrop, including
-                    // shadows and glow, wherever the rounded mask is solid.
+                    // A fully redrawn background and standard opaque-source
+                    // quad capture the exact commit even with stable inactive
+                    // dimming, desaturation and layer opacity.
                     if presentation_route
                         && let Some(candidate) = presentation_candidate
                         && candidate.window == win_id
                         && candidate.texture == texture
                         && candidate.rect == (x, y, w, h)
                         && (wt.width, wt.height) == candidate.texture_size
+                        && unchanged_quad
                         && !wt.has_alpha
-                        && !wt.is_shaped
-                        && !wt.is_moving
-                        && !wt.is_frosted
-                        && !wt.fading_out
-                        && !wt.ripple_active
-                        && wt.wobbly.is_none()
-                        && wt.motion_trail.is_empty()
                         && wt.color_transform.is_none()
-                        && !wt.is_genie_minimizing
-                        && !wt.is_genie_restoring
                         && wt.content_uv == [0.0, 0.0, 1.0, 1.0]
-                        && opacity == 1.0
-                        && dim == 1.0
-                        && desat == 0.0
-                        && scale == 1.0
-                        && wt.scale == 1.0
-                        && anim.dy == 0.0
-                        && (draw_x, draw_y, draw_w, draw_h)
-                            == (x as f32, y as f32, w as f32, h as f32)
+                        && fade == 1.0
+                        // Keep an ordinary visible contribution through the
+                        // final output's quantization, including the default
+                        // inactive window. Near-transparent or black layers
+                        // cannot certify a presentation.
+                        && (0.5..=1.0).contains(&opacity)
+                        && (0.5..=1.0).contains(&dim)
+                        && (0.0..=1.0).contains(&desat)
                     {
                         sampled = Some((candidate, radius));
                     }
@@ -4538,6 +4564,16 @@ impl WaylandCompositor {
                 } else {
                     None
                 };
+                if presentation_drawn.is_some_and(|(_, interior)| {
+                    !unchanged_quad
+                        || !super::fbo_provenance::standard_quad_leaves_rect_visible(
+                            interior,
+                            (x, y, w, h),
+                            ring_extent,
+                        )
+                }) {
+                    presentation_drawn = None;
+                }
                 if let Some((candidate, radius)) = sampled {
                     presentation_drawn = candidate
                         .visible_interior(radius, ring_extent)
@@ -4829,9 +4865,12 @@ impl WaylandCompositor {
         // =================================================================
         // 15c. Tab bar for window groups (common-linear-aware)
         // =================================================================
-        if self.window_tabs_enabled && !self.window_groups.is_empty() {
+        if tabs_visible {
             self.refresh_tab_titles(gl);
-            self.render_tab_bar(gl, &projection, tail_draws_linear);
+            let protected_interior = presentation_drawn.map(|(_, interior)| interior);
+            if !self.render_tab_bar(gl, &projection, tail_draws_linear, protected_interior) {
+                presentation_drawn = None;
+            }
         }
 
         // =================================================================
@@ -5511,7 +5550,7 @@ impl WaylandCompositor {
         // Every successful output redraw advances the independent content serial.
         let proven = if presentation_drawn.is_some()
             && !local_only_cues
-            && !self.tail_overlay_visibility().any()
+            && !other_tail_visible(self)
             && unsafe { gl.GetError() == ffi::NO_ERROR }
         {
             presentation_drawn

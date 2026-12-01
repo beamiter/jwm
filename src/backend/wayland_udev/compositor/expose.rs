@@ -1146,7 +1146,8 @@ impl WaylandCompositor {
         gl: &ffi::Gles2,
         projection: &[f32; 16],
         scene_linear: bool,
-    ) {
+        protected_interior: Option<(i32, i32, u32, u32)>,
+    ) -> bool {
         debug_assert_eq!(
             tail_domain::TailOverlayClass::TabBar.domain(),
             tail_domain::TailOverlayDomain::CommonLinearAware
@@ -1219,8 +1220,14 @@ impl WaylandCompositor {
             self.needs_render = true;
         }
         if self.window_groups.is_empty() {
-            return;
+            return true;
         }
+        let mut preserved = true;
+        let mut account_draw = |quad| {
+            if let Some(interior) = protected_interior {
+                preserved &= super::fbo_provenance::tab_quad_leaves_rect_visible(interior, quad);
+            }
+        };
         let ui = ui_theme::palette();
         self.ensure_glass_backdrop(gl, ui, projection, scene_linear);
         let accent = self.border_gradient_color_a;
@@ -1260,6 +1267,7 @@ impl WaylandCompositor {
                 // under the neighbouring cell's fill. `ui_fill_island` leaves
                 // the border program bound for the pills that follow.
                 let track_radius = window_tabs::pill_radius(th);
+                account_draw([tx, ty, tw, th]);
                 self.ui_fill_island(
                     gl,
                     projection,
@@ -1294,6 +1302,7 @@ impl WaylandCompositor {
                     // already-shown strip) multiplies its pill as alpha only.
                     let cell_p = self.tab_appears.cell_alpha(group.bar, tab.window);
                     let radius = window_tabs::pill_radius(h);
+                    account_draw([x, y, w, h]);
                     if tab.active {
                         self.sysui_fill_rounded(
                             gl,
@@ -1367,14 +1376,10 @@ impl WaylandCompositor {
                     });
                     gl.Uniform1f(text_opacity, cell_p);
                     let (tw, th) = (*tw as f32, *th as f32);
-                    self.set_rect_uniform(
-                        gl,
-                        text_rect,
-                        (x + (w - tw) * 0.5).round(),
-                        (y + (h - th) * 0.5).round(),
-                        tw,
-                        th,
-                    );
+                    let title_x = (x + (w - tw) * 0.5).round();
+                    let title_y = (y + (h - th) * 0.5).round();
+                    account_draw([title_x, title_y, tw, th]);
+                    self.set_rect_uniform(gl, text_rect, title_x, title_y, tw, th);
                     gl.BindTexture(ffi::TEXTURE_2D, *texture);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }
@@ -1391,7 +1396,10 @@ impl WaylandCompositor {
             && let Some((group_index, index)) = window_tabs::find_tab(&self.window_groups, window)
         {
             self.render_tab_tooltip(gl, projection, group_index, index, tooltip_p, scene_linear);
+            // The tooltip is outside the measured strip and can cover it.
+            return protected_interior.is_none();
         }
+        preserved
     }
 
     /// Float the full title of the truncated cell `(group_index, index)` in a
