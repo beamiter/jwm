@@ -1,0 +1,61 @@
+name: Files permission safety
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-permissions.yml'
+      - 'crates/jwm_file_core/**'
+      - 'crates/jwm_files/**'
+  push:
+    branches: [master, 'work/files-permissions-*']
+    paths:
+      - '.github/workflows/files-permissions.yml'
+      - 'crates/jwm_file_core/**'
+      - 'crates/jwm_files/**'
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.92.0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  permissions:
+    name: Unprivileged permissions and GTK Properties
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+          components: rustfmt, clippy
+      - name: Install private display and build dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth dbus-x11
+      - name: Check format and lint the affected crates
+        run: |
+          bash scripts/files-rust-preflight.sh 1.92.0 jwm_file_core
+          bash scripts/files-rust-preflight.sh 1.92.0 jwm_files
+      - name: Exercise permission identity under an ordinary uid
+        run: |
+          mkdir -p "$RUNNER_TEMP/permissions-evidence"
+          bash crates/jwm_file_core/tests/permissions-unprivileged.sh \
+            2>&1 | tee "$RUNNER_TEMP/permissions-evidence/core.log"
+      - name: Exercise native Properties in private X11 and DBus
+        run: |
+          bash crates/jwm_files/tests/permissions-x11.sh \
+            2>&1 | tee "$RUNNER_TEMP/permissions-evidence/gtk.log"
+      - name: Save permission acceptance logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-permissions-evidence
+          path: ${{ runner.temp }}/permissions-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
