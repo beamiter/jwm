@@ -312,6 +312,9 @@ fn open_window(
             if let Err(error) = engine.checkpoint() {
                 eprintln!("Playback position could not be saved: {error}");
             }
+            if let Err(error) = engine.shutdown() {
+                eprintln!("Playback could not be shut down: {error}");
+            }
             controls.deactivate(&engine);
             gtk::glib::Propagation::Proceed
         });
@@ -335,7 +338,8 @@ fn open_window(
             let decoder_output = report.active_video_decoder_caps.iter().map(|(name,caps)| format!("{name}\n{caps}")).collect::<Vec<_>>().join("\n");
             let hardware = if report.registered_hardware_decoders.is_empty() { "None registered".into() } else { report.registered_hardware_decoders.join("\n") };
             let timeline = engine.timeline_capability().err().unwrap_or_else(||"Available".into());
-            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
+            let pitch_filter=engine.pitch_filter().unwrap_or_else(||"No pitch-preserving filter available".into());
+            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nAudio pitch filter\n{pitch_filter}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
                 if active.is_empty() { "No active decoder" } else { &active },
                 report.negotiated_video_caps.as_deref().unwrap_or("No negotiated frames"),
                 engine.presentation_description(),

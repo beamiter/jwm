@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Run the opt-in 4K60 GLMemory gate on an owned headless GPU compositor."""
 import argparse
+import atexit
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ import tempfile
 import time
 
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--test-target",choices=("presentation","playback_controls"),default="presentation")
+parser.add_argument("--test-target",choices=("presentation","playback_controls","av_sync"),default="presentation")
+parser.add_argument("--audio-device",default="hw:0,1")
 parser.add_argument("--decoder",required=True,help="Exact expected GStreamer hardware decoder factory")
 parser.add_argument("--render-device",type=Path,default=Path("/dev/dri/renderD128"))
 parser.add_argument("--expect-renderer",required=True,help="Required substring in the actual GDK GL renderer")
@@ -27,7 +29,7 @@ if not args.private_bus_child:
         environment={**os.environ,"XDG_RUNTIME_DIR":str(runtime),"XDG_CONFIG_HOME":str(work/"config"),
             "XDG_CACHE_HOME":str(work/"cache"),"XDG_DATA_HOME":str(work/"data"),"XDG_STATE_HOME":str(work/"state")}
         command=["dbus-run-session","--",sys.executable,__file__,"--private-bus-child","--work-dir",str(work),
-            "--decoder",args.decoder,"--test-target",args.test_target,"--render-device",str(args.render_device),"--expect-renderer",args.expect_renderer]
+            "--decoder",args.decoder,"--audio-device",args.audio_device,"--test-target",args.test_target,"--render-device",str(args.render_device),"--expect-renderer",args.expect_renderer]
         if args.evidence_dir:command += ["--evidence-dir",str(args.evidence_dir.resolve())]
         try:result=subprocess.call(command,env=environment)
         finally:
@@ -56,6 +58,26 @@ for name in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","SWAYSOCK","GSK_RENDER
 probe=work/"gdk-gl-info"
 flags=shlex.split(subprocess.check_output(["pkg-config","--cflags","--libs","gtk4"],text=True))
 subprocess.run(["cc",str(crate/"tests/gdk-gl-info.c"),"-o",str(probe),*flags,"-lGL"],check=True)
+def stop_owned(process):
+    if process.poll() is None:
+        process.terminate()
+        try:process.wait(timeout=5)
+        except subprocess.TimeoutExpired:process.kill();process.wait()
+
+audio_server=None
+if args.test_target=="av_sync":
+    pulse=work/"pulse";pulse.mkdir(mode=0o700)
+    conf=work/"pulse.pa";conf.write_text(f"load-module module-native-protocol-unix socket={pulse}/native auth-anonymous=1\nload-module module-alsa-sink device={args.audio_device} sink_name=jwm_av rate=48000 channels=2 format=s16le tsched=0 fragments=4 fragment_size=960\nset-default-sink jwm_av\n")
+    cookie=work/"pulse-cookie";cookie.write_bytes(os.urandom(256));cookie.chmod(0o600)
+    environment.update(PULSE_COOKIE=str(cookie),PULSE_RUNTIME_PATH=str(pulse),PULSE_STATE_PATH=str(work/"pulse-state"),PULSE_SERVER=f"unix:{pulse}/native",JWM_VIDEO_PULSE_SERVER=f"unix:{pulse}/native",JWM_VIDEO_PULSE_DEVICE="jwm_av",JWM_VIDEO_PULSE_MONITOR="jwm_av.monitor",JWM_VIDEO_AV_REPORT=str((evidence/"av-sync.json").resolve()))
+    audio_server=subprocess.Popen(["pulseaudio","-n","--daemonize=no","--use-pid-file=no","--exit-idle-time=-1","--realtime=no","--file="+str(conf),"--log-target=file:"+str((evidence/"pulseaudio.log").resolve()),"--fail=yes"],env=environment)
+    atexit.register(stop_owned,audio_server)
+    for _ in range(60):
+        if (pulse/"native").exists() or audio_server.poll() is not None:break
+        time.sleep(.05)
+    observed_audio=subprocess.run(["pactl","list","sinks"],env=environment,capture_output=True,text=True)
+    (evidence/"audio-sink.txt").write_text(observed_audio.stdout+observed_audio.stderr)
+    assert observed_audio.returncode==0 and "HARDWARE" in observed_audio.stdout and "jwm_av" in observed_audio.stdout,observed_audio.stdout+observed_audio.stderr
 with (evidence/"sway.log").open("w+") as log:
     compositor=subprocess.Popen(["sway","--unsupported-gpu","-d","-c",str(config)],env=environment,stdout=log,stderr=log)
     try:
@@ -77,19 +99,21 @@ with (evidence/"sway.log").open("w+") as log:
         print(observed.stdout,flush=True)
         command=["cargo","+1.92.0","test","--locked","--manifest-path",str(crate/"Cargo.toml"),
             "--test",args.test_target,"--","--ignored","--nocapture"]
-        report_path=evidence/("presentation.json" if args.test_target=="presentation" else "playback-controls.json")
+        report_path=evidence/("presentation.json" if args.test_target=="presentation" else "av-sync.json" if args.test_target=="av_sync" else "playback-controls.json")
         report_path.unlink(missing_ok=True)
         result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=90)
         (evidence/"gate.log").write_text(result.stdout+result.stderr)
         if report_path.exists():
             report=json.loads(report_path.read_text())
             report["gate_exit_code"]=result.returncode
+            if args.test_target=="av_sync":report["audio_device"]=args.audio_device;report["audio_sink_evidence"]=(evidence/"audio-sink.txt").read_text()
             report["owned_compositor"]={"backend":"headless","renderer":"gles2","render_device":str(args.render_device.resolve())}
             report["gdk_gl_context"]=dict(line.split("=",1) for line in observed.stdout.splitlines() if "=" in line)
             report_path.write_text(json.dumps(report,indent=2)+"\n")
         print((result.stdout+result.stderr)[-6500:],flush=True)
         raise SystemExit(result.returncode)
     finally:
+        if audio_server is not None:stop_owned(audio_server)
         compositor.terminate()
         try:compositor.wait(timeout=5)
         except subprocess.TimeoutExpired:compositor.kill();compositor.wait()

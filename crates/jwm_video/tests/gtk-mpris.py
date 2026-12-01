@@ -169,7 +169,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         wait(lambda:any("Negotiated video output" in node.name and "video/x-raw" in node.name for node in nodes()))
         call("org.mpris.MediaPlayer2","Raise")
         # Quit follows the actual GTK close path, which must durably checkpoint.
-        call("org.mpris.MediaPlayer2","Quit");assert process.wait(timeout=5)==0
+        call("org.mpris.MediaPlayer2","Quit")
+        exited=process.wait(timeout=5)
+        log.flush();log.seek(0)
+        assert exited==0,f"Video exit {exited}\n"+log.read()
         import sqlite3
         with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as saved:
             position,paused,rate=saved.execute("SELECT p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated").fetchone()
@@ -191,7 +194,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         broken=root/"broken.mp4";broken.write_bytes(b"invalid video file")
         subprocess.run([str(args.binary),"--",str(broken)],env=environment,check=True,timeout=8,stdout=log,stderr=log)
         wait(lambda:value("Metadata").lookup_value("xesam:url",None).unpack()==broken.as_uri() and value("PlaybackStatus").unpack()=="Stopped")
-        call("org.mpris.MediaPlayer2","Quit");assert process.wait(timeout=5)==0
+        call("org.mpris.MediaPlayer2","Quit")
+        exited=process.wait(timeout=5)
+        log.flush();log.seek(0)
+        assert exited==0,f"Video exit {exited}\n"+log.read()
         assert all("Position" not in values[1] for name,values in signals if name=="PropertiesChanged")
         print("PASS Video GTK/CLI, native frame step/Save As/cancel, speed and A/B/Clear, MPRIS rate/bounds/controls, saved speed resume, identity/seek/volume/errors")
     finally:

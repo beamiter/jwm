@@ -74,6 +74,15 @@ fn register_short_subtitles() -> Result<(), String> {
         .clone()
 }
 
+fn pitch_element() -> Result<gst::Element, String> {
+    gst::ElementFactory::make("scaletempo")
+        .property("stride", 10u32)
+        .property("search", 3u32)
+        .property("overlap", 0.2f64)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 // The legacy GstNvDec adapter in 1.20 can finish queued CUVID frames after
 // FLUSH_STOP has reset its GstVideoDecoder segment. Prefer the separate
 // stateless H.264 adapter when installed, retaining NVDEC/GLMemory playback.
@@ -189,6 +198,18 @@ pub struct SinkFrame {
     pub rate: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct AvClockWitness {
+    pub audio_sink: String,
+    pub audio_clock: String,
+    pub pipeline_clock: String,
+    pub audio_clock_selected: bool,
+    pub audio_position_ns: u64,
+    pub video_stream_time_ns: u64,
+    pub clock_time_ns: u64,
+    pub base_time_ns: u64,
+}
+
 struct PendingStep {
     source: u64,
     seq: gst::Seqnum,
@@ -257,6 +278,9 @@ impl Engine {
             )
             .build();
         pipeline.set_property("video-sink", &sink);
+        if let Ok(tempo) = pitch_element() {
+            pipeline.set_property("audio-filter", &tempo);
+        }
         if silent {
             let audio = gst::ElementFactory::make("fakesink")
                 .property("sync", true)
@@ -985,6 +1009,17 @@ impl Engine {
             .map_err(|error| error.to_string())
     }
 
+    /// Stop streaming before the owning GTK window and application are torn down.
+    /// Save playback state first: unlike Stop, shutdown does not reset its position.
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.inner.target_playing.store(false, Ordering::Relaxed);
+        self.inner
+            .pipeline
+            .set_state(gst::State::Null)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     pub fn stop(&self) -> Result<(), String> {
         *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         self.inner.target_playing.store(false, Ordering::Relaxed);
@@ -1268,6 +1303,101 @@ impl Engine {
         }
     }
 
+    /// Select an explicit native audio device/sink before starting a source.
+    pub fn set_audio_output(&self, sink: &gst::Element) -> Result<(), String> {
+        if self.inner.pipeline.current_state() != gst::State::Null
+            || self.inner.pipeline.pending_state() != gst::State::VoidPending
+        {
+            return Err("Stop playback before changing the audio output".into());
+        }
+        self.inner.pipeline.set_property("audio-sink", sink);
+        Ok(())
+    }
+
+    pub fn set_pitch_preservation(&self, enabled: bool) -> Result<(), String> {
+        if self.inner.pipeline.current_state() != gst::State::Null {
+            return Err("Stop playback before changing pitch preservation".into());
+        }
+        if enabled {
+            let filter = pitch_element()?;
+            self.inner.pipeline.set_property("audio-filter", &filter);
+        } else {
+            self.inner
+                .pipeline
+                .set_property("audio-filter", None::<gst::Element>);
+        }
+        Ok(())
+    }
+
+    pub fn pitch_filter(&self) -> Option<String> {
+        self.inner
+            .pipeline
+            .property::<Option<gst::Element>>("audio-filter")
+            .and_then(|filter| filter.factory())
+            .map(|factory| factory.name().to_string())
+    }
+
+    /// Observed audio/video sink positions and the native output clock.
+    /// This is a scheduling witness, not physical display/acoustic capture.
+    fn audio_output_element(&self) -> Option<gst::Element> {
+        let configured = self
+            .inner
+            .pipeline
+            .property::<Option<gst::Element>>("audio-sink");
+        if let Some(audio) = configured {
+            if let Ok(bin) = audio.clone().dynamic_cast::<gst::Bin>() {
+                bin.iterate_recurse().into_iter().flatten().find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.klass().contains("Sink/Audio"))
+                })
+            } else {
+                Some(audio)
+            }
+        } else {
+            self.inner
+                .pipeline
+                .clone()
+                .dynamic_cast::<gst::Bin>()
+                .ok()?
+                .iterate_recurse()
+                .into_iter()
+                .flatten()
+                .find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.klass().contains("Sink/Audio"))
+                })
+        }
+    }
+
+    pub fn audio_clock_anchor(&self) -> Option<(gst::Clock, gst::ClockTime)> {
+        let audio = self.audio_output_element()?;
+        let clock = audio.provide_clock()?;
+        if self.inner.pipeline.clock().as_ref() != Some(&clock) {
+            return None;
+        }
+        Some((clock, self.inner.pipeline.base_time()?))
+    }
+
+    pub fn av_clock_witness(&self) -> Option<AvClockWitness> {
+        let audio = self.audio_output_element()?;
+        let audio_clock = audio.provide_clock()?;
+        let pipeline_clock = self.inner.pipeline.clock()?;
+        let audio_position = audio.query_position::<gst::ClockTime>()?;
+        let video = self.last_sink_frame()?;
+        Some(AvClockWitness {
+            audio_sink: audio.factory()?.name().to_string(),
+            audio_clock: audio_clock.name().to_string(),
+            pipeline_clock: pipeline_clock.name().to_string(),
+            audio_clock_selected: audio_clock == pipeline_clock,
+            audio_position_ns: audio_position.nseconds(),
+            video_stream_time_ns: video.stream_time_ns,
+            clock_time_ns: audio_clock.time().nseconds(),
+            base_time_ns: self.inner.pipeline.base_time()?.nseconds(),
+        })
+    }
+
     pub fn audio_tracks(&self) -> Vec<String> {
         self.tracks("audio")
     }
@@ -1358,6 +1488,17 @@ impl Engine {
             .pipeline
             .set_state(gst::State::Ready)
             .map_err(|error| error.to_string())?;
+        // A subtitle source rebuild also changes playbin's video conversion chain.
+        // Recreate our native wrapper instead of reusing glsinkbin's negotiated
+        // upload/conversion state from the previous chain.
+        if self
+            .inner
+            .native_sink
+            .lock()
+            .is_ok_and(|sink| sink.is_some())
+        {
+            self.configure_native(self.inner.gl_presentation.load(Ordering::Relaxed))?;
+        }
         let uri = gtk::gio::File::for_path(path).uri();
         self.inner.pipeline.set_property("suburi", uri.as_str());
         self.inner.pipeline.set_property("current-text", -1i32);

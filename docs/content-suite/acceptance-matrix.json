@@ -141,6 +141,7 @@
         "crates/jwm_video/src/lib.rs",
         "crates/jwm_video/tests/native_playback.rs",
         "crates/jwm_video/tests/hardware_playback.rs",
+        "crates/jwm_video/tests/av_sync.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/tests/presentation.rs",
         "crates/jwm_video/tests/wayland-presentation.py"
@@ -672,6 +673,12 @@
       "id": "native-video-playback-controls",
       "tool": "crates/jwm_video/tests/playback_controls.rs",
       "scope": "Exact seek timestamps, consecutive rendered frames, frozen PNG pixels, 2x timeline and visible A/B wraps with stateless H.264 NVDEC on an owned headless compositor",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-video-av-and-pitch",
+      "tool": "crates/jwm_video/tests/av_sync.rs",
+      "scope": "Owned ALSA-backed PulseAudio, measured PCM frequency with a filter-bypass control, bracketed PCM pulses and actual GSK flash pixels, steady sink-clock skew",
       "product_status": "partial"
     },
     {

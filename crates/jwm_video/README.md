@@ -155,8 +155,10 @@ decoded pixels and EOS. Host-memory presentation can also be measured directly
 with `JWM_VIDEO_PRESENTATION=system`. Neither software-display run establishes
 physical 4K60 refresh.
 
-Speed changes use real GStreamer rate seeks. Audio uses the default GStreamer
-rate path, with pitch preservation awaiting separate validation. A/B repeat uses sequenced segment seeks and
+Speed changes use real GStreamer rate seeks. When available, scaletempo preserves
+audio pitch with a 10 ms stride and 3 ms overlap search. Playback information
+shows the actual installed filter. Its processed-output evidence is described
+below. A/B repeat uses sequenced segment seeks and
 SEGMENT_DONE, with non-flushing rearm and bounded bus processing. Pausing inside
 a segment resumes from that position. Clear, Stop and source changes remove the
 loop, and an explicit seek outside the marked range honors the requested target.
@@ -189,8 +191,8 @@ pause/resume, and continued seeking after Clear. Audio output is a fake sink.
 The private GTK/MPRIS gate exercises the native speed value control, A/B/Clear
 buttons, Rate bounds/readback and saved-speed process restart. MPRIS exposes
 0.25–4× for Video through additive shared controls. Other clients retain the
-1× default until they opt in. Physical A/V sync and perceptual pitch quality
-remain separate acceptance work.
+1× default until they opt in. Physical panel/acoustic A/V sync and broader perceptual pitch quality remain
+separate acceptance work.
 
 GStreamer 1.20's legacy GstNvDec adapter can deliver queued CUVID frames during
 flush after its decoder segment has reset. The captured failing stack traversed
@@ -237,3 +239,39 @@ back to frame 16, verifies that later playback leaves the frozen capture at that
 frame, and checks file/symlink no-clobber behavior. The normal GTK/CLI gate drives
 Next frame and the Save As save/cancel paths in its owned session and checks PNG
 dimensions. Existing software/native media gates remain independent checks.
+
+The opt-in native A/V gate owns a private PulseAudio instance with only the
+explicit protocol and ALSA sink modules. It requires an available ALSA playback
+device and never reuses a running user audio server. The default `hw:0,1` device
+on the measured host is the ALC897 digital output. The gate sends a low-level
+stereo test signal, records the sink monitor after rate handling, and retains
+actual HARDWARE sink/device evidence. It does not establish electrical/acoustic
+or physical-panel alignment.
+
+```sh
+/usr/bin/python3 crates/jwm_video/tests/wayland-presentation.py \
+  --test-target av_sync --decoder nvh264sldec --expect-renderer NVIDIA \
+  --audio-device hw:0,1 --evidence-dir /tmp/jwm-video-av-evidence
+```
+
+The fixture combines visible 60 fps binary frame indices/flash markers with
+48 kHz stereo PCM. The left channel carries a 440 Hz tone. The right channel
+carries timed pulses aligned with the video flash source times. The monitor uses
+an independent system clock. Its sample timestamps are paired with rendered
+GSK marker observations, bracketing each flash transition between preceding and
+following frame observations. The report retains per-pulse conservative timing
+intervals, native GstPulseSinkClock/position witnesses, the selected pipeline
+clock, startup clock errors and the declared steady-clock settling period.
+Steady sink-clock/GSK skew and content timing bounds must both stay within 40 ms.
+Pitch validation counts actual monitor PCM zero crossings and requires at least
+one second of samples for each measured rate. A bypass calibration uses
+`JWM_VIDEO_PITCH_BYPASS=1` and expects the corresponding shifted frequencies.
+
+On 2026-12-02, 0.5×/1×/2× yielded 440.00/440.08/440.00 Hz with the filter, versus
+220.00/440.00/882.08 Hz with bypass. The real pulse/rendered-flash conservative
+bounds were 19.79/20.79/25.36 ms across 2/5/9 paired events. Native audio-clock/GSK
+wall-time skew maxima were 33.23/31.46/21.88 ms. These are controlled native
+sink/monitor and GPU-rendering observations on the owned hardware-backed session.
+The raw report explicitly leaves physical display and acoustic synchronization
+unverified. Long-duration, other devices/codecs and broader signal/perceptual
+quality require independent acceptance.

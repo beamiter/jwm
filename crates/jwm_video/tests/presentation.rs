@@ -88,6 +88,8 @@ fn native_caption_pixels(
     engine.load_subtitle(&path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut white_pixels = 0;
+    let require_gl = std::env::var_os("JWM_VIDEO_REQUIRE_GL").is_some();
+    let mut decoder_caps_history = Vec::new();
     while Instant::now() < deadline {
         pump();
         for event in engine.events() {
@@ -100,7 +102,16 @@ fn native_caption_pixels(
                 .chunks_exact(4)
                 .filter(|pixel| pixel[..3].iter().all(|channel| *channel > 120))
                 .count();
-            if captioned != plain && white_pixels > 10 {
+            let decoder_caps = engine.capabilities().active_video_decoder_caps;
+            if decoder_caps_history.last() != Some(&decoder_caps) {
+                println!("NATIVE_SUBTITLE_DECODER_CAPS={decoder_caps:?}");
+                decoder_caps_history.push(decoder_caps.clone());
+            }
+            let decoder_ready = !require_gl
+                || decoder_caps
+                    .iter()
+                    .any(|(_, caps)| caps.contains("memory:GLMemory"));
+            if captioned != plain && white_pixels > 10 && decoder_ready {
                 break;
             }
         }
@@ -129,7 +140,7 @@ fn native_caption_pixels(
                 .active_video_decoder_caps
                 .iter()
                 .any(|(_, caps)| caps.contains("memory:GLMemory")),
-            "captioned decoder output must preserve GLMemory"
+            "captioned decoder output must preserve GLMemory; observed {decoder_caps_history:?}"
         );
     }
     serde_json::json!({"verified":true,"white_pixels":white_pixels,"sink_caps":caps.to_string(),"decoder_caps":engine.capabilities().active_video_decoder_caps})
