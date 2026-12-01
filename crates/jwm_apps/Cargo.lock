@@ -1282,6 +1282,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "jwm_content_core",
+ "moxcms",
  "pkg-config",
  "png",
  "rustix 1.1.6",

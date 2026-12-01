@@ -3,7 +3,7 @@ pub(crate) mod accessibility;
 
 use crate::{
     editor::Editor,
-    notes::{AttachmentPreview, ConflictTarget, HistoryView, Notes, SaveError},
+    notes::{AttachmentPreview, CaptureView, ConflictTarget, HistoryView, Notes, SaveError},
     ui::{self, Icon, Rect},
     viewer::{GridMove, Viewer},
 };
@@ -24,6 +24,12 @@ pub(crate) enum Document {
 #[derive(Clone, PartialEq)]
 enum Action {
     New,
+    CreateMenu,
+    Daily,
+    Template,
+    QuickCapture,
+    SaveCapture,
+    CaptureField,
     Open,
     Save,
     History,
@@ -101,6 +107,7 @@ enum PickerMode {
     Notes,
     Images,
     Attachment,
+    Template,
     Save(bool),
     CropExport,
 }
@@ -128,6 +135,8 @@ enum Dialog {
     Picker(Box<Picker>),
     History(Box<HistoryView>),
     Attachment(Box<AttachmentPreview>),
+    Capture(Box<CaptureView>),
+    CreateMenu,
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -440,7 +449,16 @@ impl App {
         match &self.document {
             Document::Notes(n) => {
                 tools.extend([
-                    (Icon::New, Action::New, "新建备忘录 (Ctrl+N)", true),
+                    (
+                        Icon::New,
+                        if n.managed {
+                            Action::CreateMenu
+                        } else {
+                            Action::New
+                        },
+                        "新建备忘录 (Ctrl+N)",
+                        true,
+                    ),
                     (
                         Icon::Save,
                         Action::Save,
@@ -950,7 +968,9 @@ impl App {
         let w = (self.size.0 - 48.).min(640.);
         let h = if matches!(
             self.dialog,
-            Some(Dialog::Picker(_) | Dialog::History(_) | Dialog::Attachment(_))
+            Some(
+                Dialog::Picker(_) | Dialog::History(_) | Dialog::Attachment(_) | Dialog::Capture(_)
+            )
         ) {
             (self.size.1 - 48.).min(480.)
         } else {
@@ -980,6 +1000,7 @@ impl App {
                     PickerMode::Notes => "打开 UTF-8 文本文件",
                     PickerMode::Images => "打开图片",
                     PickerMode::Attachment => "插入笔记本附件",
+                    PickerMode::Template => "从只读模板新建笔记",
                     PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
                 };
@@ -1060,6 +1081,53 @@ impl App {
                     true,
                 );
                 self.dialog = Some(Dialog::Picker(picker));
+            }
+            Dialog::Capture(mut view) => {
+                ui::text(
+                    cr,
+                    "快速记录",
+                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
+                    17.,
+                    ui::text_color(),
+                );
+                ui::text(
+                    cr,
+                    view.error
+                        .as_deref()
+                        .unwrap_or("Ctrl+Enter 保存为独立笔记，当前笔记保持打开。"),
+                    Rect::new(r.x + 24., r.y + 52., r.w - 48., 28.),
+                    13.,
+                    ui::muted(),
+                );
+                let area = Rect::new(r.x + 24., r.y + 88., r.w - 48., r.h - 160.);
+                ui::rounded(cr, area, ui::canvas());
+                view.editor.draw(
+                    cr,
+                    Rect::new(area.x + 8., area.y + 8., area.w - 16., area.h - 16.),
+                    self.dialog_focus.is_none(),
+                    self.caret,
+                    true,
+                );
+                self.hits.push(Hit {
+                    rect: area,
+                    action: Action::CaptureField,
+                    label: "快速记录内容".into(),
+                });
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 216., r.y + r.h - 52., 88., 32.),
+                    "取消",
+                    Action::Cancel,
+                    false,
+                );
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
+                    "保存记录",
+                    Action::SaveCapture,
+                    true,
+                );
+                self.dialog = Some(Dialog::Capture(view));
             }
             Dialog::Attachment(preview) => {
                 ui::text(
@@ -1166,6 +1234,10 @@ impl App {
             dialog => {
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
+                    Dialog::CreateMenu => (
+                        "新建笔记",
+                        "空白 Ctrl+N · 日记 Ctrl+Shift+D · 模板 Ctrl+Shift+T · 快速记录 Ctrl+Shift+Q",
+                    ),
                     Dialog::SaveConflict(_) => (CONFLICT_TITLE, CONFLICT_DESCRIPTION),
                     Dialog::Unsaved => (
                         "保存当前修改？",
@@ -1191,6 +1263,13 @@ impl App {
                 cr.move_to(r.x + 24., r.y + 72.);
                 pangocairo::functions::show_layout(cr, &layout);
                 let buttons = match &dialog {
+                    Dialog::CreateMenu => vec![
+                        ("空白笔记", Action::New),
+                        ("今日日记", Action::Daily),
+                        ("从模板新建", Action::Template),
+                        ("快速记录", Action::QuickCapture),
+                        ("取消", Action::Cancel),
+                    ],
                     Dialog::SaveConflict(_) => CONFLICT_ACTIONS.to_vec(),
                     Dialog::Unsaved => vec![
                         ("取消", Action::Cancel),
@@ -1243,6 +1322,14 @@ impl App {
             }
             Some(Dialog::History(_)) => vec![Action::Cancel],
             Some(Dialog::Attachment(_)) => vec![Action::Cancel],
+            Some(Dialog::Capture(_)) => vec![Action::Cancel, Action::SaveCapture],
+            Some(Dialog::CreateMenu) => vec![
+                Action::New,
+                Action::Daily,
+                Action::Template,
+                Action::QuickCapture,
+                Action::Cancel,
+            ],
             Some(Dialog::Unsaved) => vec![
                 Action::Cancel,
                 Action::Discard,
@@ -1282,6 +1369,7 @@ impl App {
                     extension
                 ))
             }
+            (Document::Notes(n), PickerMode::Template) => n.template_directory(),
             (Document::Notes(n), _) => n
                 .document
                 .as_ref()
@@ -1322,6 +1410,14 @@ impl App {
             return;
         }
         match picker.mode {
+            PickerMode::Template => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.create_from_template(&path) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
             PickerMode::Attachment => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.attach_file(&path) {
@@ -1403,6 +1499,14 @@ impl App {
             return;
         }
         self.dialog_focus = None;
+        if matches!(self.dialog, Some(Dialog::CreateMenu))
+            && matches!(
+                action,
+                Action::New | Action::Daily | Action::Template | Action::QuickCapture
+            )
+        {
+            self.dialog = None;
+        }
         match action {
             Action::Minimize => self.effects.push(Effect::Minimize),
             Action::Maximize => self.effects.push(Effect::Maximize),
@@ -1460,6 +1564,38 @@ impl App {
                     }
                 }
             }
+            Action::CreateMenu => self.dialog = Some(Dialog::CreateMenu),
+            Action::Daily => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.daily_note() {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
+            Action::Template => self.picker(PickerMode::Template),
+            Action::QuickCapture => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.capture_view() {
+                        Ok(view) => self.dialog = Some(Dialog::Capture(Box::new(view))),
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
+            Action::SaveCapture => {
+                if let Some(Dialog::Capture(mut view)) = self.dialog.take()
+                    && let Document::Notes(notes) = &mut self.document
+                {
+                    match notes.save_capture(&view) {
+                        Ok(_) => self.focus = Focus::Editor,
+                        Err(error) => {
+                            view.error = Some(error);
+                            self.dialog = Some(Dialog::Capture(view));
+                        }
+                    }
+                }
+            }
+            Action::CaptureField => (),
             Action::Attach => self.picker(PickerMode::Attachment),
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
@@ -1707,6 +1843,14 @@ impl App {
             .find(|h| h.rect.contains(x, y))
             .map(|h| h.action.clone())
         {
+            if action == Action::CaptureField {
+                if let Some(Dialog::Capture(view)) = &mut self.dialog {
+                    self.dialog_focus = None;
+                    view.editor.click(x, y, mods.shift_key());
+                    self.dragging = true;
+                }
+                return false;
+            }
             if action == Action::PickerPath {
                 if let Some(Dialog::Picker(picker)) = &mut self.dialog {
                     self.dialog_focus = None;
@@ -1741,6 +1885,10 @@ impl App {
         y < ui::header()
     }
     fn editor_click(&mut self, x: f64, y: f64, extend: bool) {
+        if let Some(Dialog::Capture(view)) = &mut self.dialog {
+            view.editor.click(x, y, extend);
+            return;
+        }
         if self.focus == Focus::Preview {
             return;
         }
@@ -1798,6 +1946,12 @@ impl App {
                     p.offset.saturating_add(3)
                 }
                 .min(max_offset);
+            }
+            return;
+        }
+        if let Some(Dialog::Capture(view)) = &mut self.dialog {
+            if dy.is_finite() {
+                view.editor.scroll = (view.editor.scroll - dy * 36.).max(0.);
             }
             return;
         }
@@ -2109,6 +2263,15 @@ impl App {
                 return;
             }
         }
+        if matches!(self.dialog, Some(Dialog::Capture(_)))
+            && mods.control_key()
+            && event.logical_key == Key::Named(NamedKey::Enter)
+        {
+            if !event.repeat {
+                self.action(Action::SaveCapture);
+            }
+            return;
+        }
         if self.dialog.is_some() {
             if event.logical_key == Key::Named(NamedKey::Tab) {
                 let count = self.dialog_actions().len();
@@ -2127,7 +2290,9 @@ impl App {
             if self.picker_list_key(&event.logical_key, event.repeat) {
                 return;
             }
-            if event.logical_key == Key::Named(NamedKey::Enter) {
+            if event.logical_key == Key::Named(NamedKey::Enter)
+                && (!matches!(self.dialog, Some(Dialog::Capture(_))) || self.dialog_focus.is_some())
+            {
                 if let Some(action) = self
                     .dialog_focus
                     .and_then(|i| self.dialog_actions().get(i).cloned())
@@ -2143,6 +2308,15 @@ impl App {
                 return;
             }
             if self.dialog_focus.is_some() {
+                return;
+            }
+            if let Some(Dialog::Capture(view)) = &mut self.dialog {
+                let revision = view.editor.revision;
+                if let Err(error) = view.editor.key(event, mods, clipboard, true) {
+                    view.error = Some(error);
+                } else if view.editor.revision != revision {
+                    view.error = None;
+                }
                 return;
             }
             if let Some(Dialog::Picker(p)) = &mut self.dialog {
@@ -2221,6 +2395,21 @@ impl App {
         };
         let action = if mods.control_key() {
             match character.as_str() {
+                "d" if mods.shift_key()
+                    && matches!(&self.document,Document::Notes(notes)if notes.managed) =>
+                {
+                    Some(Action::Daily)
+                }
+                "t" if mods.shift_key()
+                    && matches!(&self.document,Document::Notes(notes)if notes.managed) =>
+                {
+                    Some(Action::Template)
+                }
+                "q" if mods.shift_key()
+                    && matches!(&self.document,Document::Notes(notes)if notes.managed) =>
+                {
+                    Some(Action::QuickCapture)
+                }
                 "a" if mods.shift_key()
                     && matches!(&self.document,Document::Notes(notes) if notes.managed) =>
                 {
@@ -2408,6 +2597,7 @@ impl App {
         }
         match &mut self.dialog {
             Some(Dialog::Picker(p)) => return Some(&mut p.path),
+            Some(Dialog::Capture(view)) => return Some(&mut view.editor),
             Some(_) => return None,
             None => (),
         }
@@ -2442,6 +2632,12 @@ impl App {
             false
         };
         if commit
+            && changed
+            && let Some(Dialog::Capture(view)) = &mut self.dialog
+        {
+            view.error = None;
+        }
+        if commit
             && !matches!(self.focus, Focus::Preview | Focus::Results)
             && self.dialog.is_none()
             && let Document::Notes(n) = &mut self.document
@@ -2469,6 +2665,7 @@ impl App {
         }
         match &self.dialog {
             Some(Dialog::Picker(_)) => 3,
+            Some(Dialog::Capture(_)) => 5,
             Some(_) => 0,
             None => match &self.document {
                 Document::Notes(_) => {

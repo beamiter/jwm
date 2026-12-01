@@ -13,6 +13,7 @@ native-jpeg = []
 disk-cache = ["dep:jwm_content_core", "dep:rustix", "dep:sha2"]
 
 [dependencies]
+moxcms = { version = "=0.8.1", default-features = false, features = ["lut"] }
 png = { version = "=0.18.1", default-features = false }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 

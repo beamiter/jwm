@@ -4,6 +4,8 @@ mod attachments;
 mod history;
 #[path = "notes_knowledge.rs"]
 mod knowledge;
+#[path = "notes_productivity.rs"]
+mod productivity;
 #[path = "notes_search.rs"]
 mod search;
 #[path = "notes_storage.rs"]
@@ -517,6 +519,12 @@ struct HistorySource {
 }
 
 pub(crate) use attachments::Preview as AttachmentPreview;
+
+pub(crate) struct CaptureView {
+    pub editor: Editor,
+    pub error: Option<String>,
+    notebook: productivity::Notebook,
+}
 
 pub(crate) struct HistoryView {
     pub versions: Vec<history::Version>,
@@ -1778,6 +1786,136 @@ impl Notes {
         true
     }
 
+    pub(crate) fn template_directory(&self) -> PathBuf {
+        glib::user_config_dir().join("jwm/notes/templates")
+    }
+    fn local_clock() -> Result<(String, String), String> {
+        let now = glib::DateTime::now_local().map_err(|e| e.to_string())?;
+        Ok((
+            now.format("%Y-%m-%d").map_err(|e| e.to_string())?.into(),
+            now.format("%H:%M").map_err(|e| e.to_string())?.into(),
+        ))
+    }
+    fn adopt_created(
+        &mut self,
+        created: productivity::Created,
+        cursor: Option<usize>,
+    ) -> Result<(), String> {
+        created.validate()?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", created.file.as_raw_fd()));
+        let (mut document, text) = TextFile::load(gio::File::for_path(pinned))?;
+        if document.stamp != created.version {
+            return Err("新笔记在载入期间改变。".into());
+        }
+        created.validate()?;
+        document.file = gio::File::for_path(&created.path);
+        self.adopt_document(document, text);
+        if let Some(cursor) = cursor {
+            self.editor.cursor = cursor.min(self.editor.text.len());
+            self.editor.anchor = self.editor.cursor;
+        }
+        self.search = Editor::default();
+        self.list_scroll = 0.;
+        self.update_query();
+        Ok(())
+    }
+    pub(crate) fn daily_note(&mut self) -> Result<(), String> {
+        let (day, time) = Self::local_clock()?;
+        self.daily_note_at(&day, &time, &self.template_directory())
+    }
+    fn daily_note_at(&mut self, day: &str, time: &str, templates: &Path) -> Result<(), String> {
+        if !self.managed {
+            return Err("请先打开笔记本。".into());
+        }
+        let notebook = productivity::Notebook::open(&self.directory)?;
+        let path = self.directory.join("Daily").join(format!("{day}.md"));
+        if self
+            .document
+            .as_ref()
+            .and_then(|document| document.file.path())
+            .as_ref()
+            == Some(&path)
+        {
+            let existing = notebook
+                .existing_daily(day)?
+                .ok_or("今日日记已被移走，当前内容已保留。")?;
+            if self
+                .document
+                .as_ref()
+                .is_none_or(|document| document.stamp != existing.version)
+            {
+                return Err("今日日记已被外部修改，当前编辑内容已保留。".into());
+            }
+            return Ok(());
+        }
+        self.persist().map_err(SaveError::message)?;
+        if let Some(existing) = notebook.existing_daily(day)? {
+            return self.adopt_created(existing, None);
+        }
+        let template = templates.join("daily.md");
+        let bytes = match std::fs::symlink_metadata(&template) {
+            Ok(_) => productivity::template(templates, &template)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                b"# {{date}}\n\n{{cursor}}".to_vec()
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let expanded = productivity::expand(&bytes, day, time)?;
+        let created = notebook.daily(day, expanded.bytes.as_bytes())?;
+        let cursor = created.created.then_some(expanded.cursor);
+        self.adopt_created(created, cursor)
+    }
+    pub(crate) fn create_from_template(&mut self, path: &Path) -> Result<(), String> {
+        if !self.managed {
+            return Err("请先打开笔记本。".into());
+        }
+        let (day, time) = Self::local_clock()?;
+        self.create_from_template_at(&self.template_directory(), path, &day, &time)
+    }
+    fn create_from_template_at(
+        &mut self,
+        templates: &Path,
+        path: &Path,
+        day: &str,
+        time: &str,
+    ) -> Result<(), String> {
+        let bytes = productivity::template(templates, path)?;
+        let expanded = productivity::expand(&bytes, day, time)?;
+        self.persist().map_err(SaveError::message)?;
+        let notebook = productivity::Notebook::open(&self.directory)?;
+        let created = notebook.draft(false, expanded.bytes.as_bytes())?;
+        self.adopt_created(created, Some(expanded.cursor))
+    }
+    pub(crate) fn capture_view(&mut self) -> Result<CaptureView, String> {
+        if !self.managed {
+            return Err("请先打开笔记本。".into());
+        }
+        self.cancel_attachment();
+        self.cancel_knowledge();
+        Ok(CaptureView {
+            editor: Editor::default(),
+            error: None,
+            notebook: productivity::Notebook::open(&self.directory)?,
+        })
+    }
+    pub(crate) fn save_capture(&mut self, view: &CaptureView) -> Result<PathBuf, String> {
+        if view.editor.text.trim().is_empty() {
+            return Err("请输入快速记录内容。".into());
+        }
+        let bytes = encode_text(&view.editor.text, false, false)?;
+        let created = view.notebook.draft(true, bytes.as_bytes())?;
+        created.validate()?;
+        jwm_content_recent::publish(
+            created.path.clone(),
+            jwm_content_recent::Kind::Note,
+            created.version,
+        );
+        let path = created.path;
+        self.refresh_notebook();
+        self.status = "快速记录已保存，当前笔记和光标已保留。".into();
+        Ok(path)
+    }
+
     pub fn new_note(&mut self) -> Result<(), String> {
         // Save the predecessor before creating a file, but do not scan an
         // obsolete filter on success. A new filter must hide the previous
@@ -1957,6 +2095,84 @@ mod tests {
         );
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn daily_template_and_capture_keep_distinct_drafts_and_current_cursor() {
+        let dir = std::env::temp_dir().join(format!("jwm-notes-create-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("current.md");
+        std::fs::write(&current, "Current").unwrap();
+        let templates = dir.join("configured");
+        std::fs::create_dir(&templates).unwrap();
+        let template = templates.join("Meeting.md");
+        std::fs::write(&template, "Template {{date}}\n{{cursor}}tail").unwrap();
+        let mut notes = Notes::new(Some(current.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        notes
+            .daily_note_at("2026-12-02", "09:14", &templates)
+            .unwrap();
+        let daily = notes.document.as_ref().unwrap().file.path().unwrap();
+        notes.editor.insert("Draft ");
+        notes.edited();
+        let text = notes.editor.text.clone();
+        let cursor = notes.editor.cursor;
+        let revision = notes.editor.revision;
+        notes
+            .daily_note_at("2026-12-02", "09:14", &templates)
+            .unwrap();
+        assert_eq!(notes.editor.text, text);
+        assert_eq!(notes.editor.cursor, cursor);
+        assert_eq!(notes.editor.revision, revision);
+        assert!(notes.dirty);
+        notes
+            .create_from_template_at(&templates, &template, "2026-12-02", "09:14")
+            .unwrap();
+        let first = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_eq!(notes.editor.cursor, "Template 2026-12-02\n".len());
+        notes
+            .create_from_template_at(&templates, &template, "2026-12-02", "09:14")
+            .unwrap();
+        let second = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, daily);
+        assert!(first.is_file());
+        notes.editor.insert("User draft ");
+        notes.edited();
+        let text = notes.editor.text.clone();
+        let cursor = notes.editor.cursor;
+        let revision = notes.editor.revision;
+        let mut capture = notes.capture_view().unwrap();
+        capture.editor.insert("Captured independently");
+        let path = notes.save_capture(&capture).unwrap();
+        let again = notes.save_capture(&capture).unwrap();
+        assert_ne!(path, again);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "Captured independently"
+        );
+        assert_eq!(notes.editor.text, text);
+        assert_eq!(notes.editor.cursor, cursor);
+        assert_eq!(notes.editor.revision, revision);
+        assert!(notes.dirty);
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, "External current").unwrap();
+        std::fs::rename(replacement, &second).unwrap();
+        assert!(
+            notes
+                .daily_note_at("2026-12-03", "10:00", &templates)
+                .is_err()
+        );
+        assert!(!dir.join("Daily/2026-12-03.md").exists());
+        assert_eq!(notes.editor.text, text);
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "External current");
+        assert_eq!(
+            std::fs::read_to_string(template).unwrap(),
+            "Template {{date}}\n{{cursor}}tail"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

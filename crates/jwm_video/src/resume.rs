@@ -135,6 +135,7 @@ impl ResumeStore {
         connection
             .execute_batch(
                 "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count=512;
+            CREATE TABLE IF NOT EXISTS video_queue(slot INTEGER PRIMARY KEY CHECK(slot>=0 AND slot<128),path BLOB NOT NULL CHECK(length(path)<=4096),stamp BLOB NOT NULL CHECK(length(stamp)=56));
             CREATE TABLE IF NOT EXISTS playback(path BLOB PRIMARY KEY CHECK(length(path)<=4096),
             stamp BLOB NOT NULL CHECK(length(stamp)=56), position REAL NOT NULL CHECK(position>=0),
             paused INTEGER NOT NULL, updated INTEGER NOT NULL);",
@@ -205,6 +206,59 @@ impl ResumeStore {
         transaction.commit().map_err(|error| error.to_string())
     }
 
+    pub fn save_queue(&mut self, entries: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+        if entries.len() > 128 {
+            return Err("Queue exceeds 128 entries".into());
+        }
+        let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
+        transaction
+            .execute("DELETE FROM video_queue", [])
+            .map_err(|e| e.to_string())?;
+        for (slot, (path, stamp)) in entries.iter().enumerate() {
+            transaction
+                .execute(
+                    "INSERT INTO video_queue VALUES(?1,?2,?3)",
+                    params![slot as i64, path.as_os_str().as_bytes(), stamp],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        transaction.commit().map_err(|e| e.to_string())
+    }
+    pub fn load_queue(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT path,stamp FROM video_queue ORDER BY slot LIMIT 128")
+            .map_err(|e| e.to_string())?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?)),
+                    row.get(1)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    pub fn history(&self) -> Result<Vec<SavedPlayback>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT path FROM playback ORDER BY updated DESC,path LIMIT 128")
+            .map_err(|e| e.to_string())?;
+        let paths = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        paths
+            .into_iter()
+            .map(|p| {
+                self.load(Some(&PathBuf::from(std::ffi::OsString::from_vec(p))))?
+                    .ok_or_else(|| "History entry disappeared".into())
+            })
+            .collect()
+    }
+
     pub fn load(&self, path: Option<&Path>) -> Result<Option<SavedPlayback>, String> {
         let row = |row: &rusqlite::Row<'_>| {
             Ok(SavedPlayback {
@@ -269,6 +323,48 @@ mod tests {
             5
         );
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_is_additive_bounded_and_transactional_for_legacy_writers() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-queue-store-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut store = ResumeStore::open(&root).unwrap();
+        let entries = vec![
+            (root.join("first.mp4"), vec![1; 56]),
+            (root.join("second.mp4"), vec![2; 56]),
+        ];
+        store.save_queue(&entries).unwrap();
+        assert_eq!(store.load_queue().unwrap(), entries);
+        assert!(store.save_queue(&vec![entries[0].clone(); 129]).is_err());
+        store.connection.execute_batch("CREATE TRIGGER reject_queue BEFORE INSERT ON video_queue BEGIN SELECT RAISE(ABORT,'queue write fault'); END;").unwrap();
+        assert!(store.save_queue(&entries[..1]).is_err());
+        assert_eq!(store.load_queue().unwrap(), entries);
+        store
+            .connection
+            .execute(
+                "INSERT INTO playback VALUES(?1,?2,?3,?4,?5)",
+                params![b"/legacy.mp4", vec![3u8; 56], 7., true, 1],
+            )
+            .unwrap();
+        assert_eq!(store.history().unwrap()[0].position, 7.);
+        assert_eq!(
+            store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('playback')",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            5
+        );
+        drop(store);
+        let reopened = ResumeStore::open(&root).unwrap();
+        assert_eq!(reopened.load_queue().unwrap(), entries);
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -2,10 +2,12 @@
 #[cfg(all(feature = "disk-cache", target_os = "linux"))]
 pub mod disk_cache;
 mod fit;
+mod icc;
 #[cfg(jwm_scaled_jpeg)]
 mod native_jpeg;
 
 use fit::{fit_image, fit_opaque_image};
+pub use icc::{normalize_srgb, srgb_icc_profile};
 #[cfg(jwm_scaled_jpeg)]
 use native_jpeg::reduced_jpeg;
 use std::{
@@ -19,6 +21,7 @@ pub enum ImageDecodeError {
     NotStaticPng,
     NotJpeg,
     ImageLimit,
+    ColorProfile,
     Cancelled,
 }
 
@@ -28,6 +31,7 @@ impl fmt::Display for ImageDecodeError {
             Self::NotStaticPng => "not a supported static PNG",
             Self::NotJpeg => "not a supported JPEG",
             Self::ImageLimit => "image exceeds quick preview size limits",
+            Self::ColorProfile => "could not convert embedded image colors",
             Self::Cancelled => "preview cancelled",
         })
     }
@@ -166,7 +170,6 @@ fn decode_png_samples(
         bytes: 16 * 1024 * 1024,
     });
     decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let header = decoder.read_header_info().map_err(png_error)?;
     let expected = (header.width, header.height);
@@ -203,12 +206,16 @@ fn decode_png_samples(
         png::ColorType::Rgba => SampleLayout::Rgba,
         png::ColorType::Indexed => return Err(ImageDecodeError::NotStaticPng),
     };
-    Ok(ImageSamples {
-        width,
-        height,
-        layout,
-        bytes: samples,
-    })
+    normalize_srgb(
+        ImageSamples {
+            width,
+            height,
+            layout,
+            bytes: samples,
+        },
+        reader.info().icc_profile.as_deref(),
+        cancel,
+    )
 }
 
 fn into_rgba(
@@ -458,6 +465,40 @@ fn decode_sized_jpeg(
             Some(ColorSpace::YCbCr | ColorSpace::Luma)
         );
     ensure_active(cancel)?;
+    let image = if let Some(icc) = decoder.icc_profile() {
+        let ImagePreview {
+            width,
+            height,
+            rgba,
+        } = image;
+        let (layout, bytes) = if decoder.input_colorspace() == Some(ColorSpace::Luma) {
+            (
+                SampleLayout::Gray,
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| pixel[0])
+                    .collect(),
+            )
+        } else {
+            (SampleLayout::Rgba, rgba)
+        };
+        into_rgba(
+            normalize_srgb(
+                ImageSamples {
+                    width,
+                    height,
+                    layout,
+                    bytes,
+                },
+                Some(&icc),
+                cancel,
+            )?,
+            cancel,
+        )?
+    } else {
+        image
+    };
     let start = Instant::now();
     let image = orient_image(image, orientation, cancel)?;
     timings.orient = start.elapsed();

@@ -49,6 +49,7 @@ impl From<ImageDecodeError> for PreviewError {
             ImageDecodeError::NotStaticPng => Self::NotStaticPng,
             ImageDecodeError::NotJpeg => Self::NotJpeg,
             ImageDecodeError::ImageLimit => Self::ImageLimit,
+            ImageDecodeError::ColorProfile => Self::ColorProfile,
             ImageDecodeError::Cancelled => Self::Cancelled,
         }
     }
@@ -167,6 +168,7 @@ pub enum PreviewError {
     NotPcmWave,
     WaveLimit,
     ImageLimit,
+    ColorProfile,
     Cancelled,
     Io(io::Error),
 }
@@ -183,6 +185,7 @@ impl fmt::Display for PreviewError {
             Self::NotPcmWave => out.write_str("not a supported 16- or 24-bit PCM WAVE file"),
             Self::WaveLimit => out.write_str("WAVE exceeds quick preview size limits"),
             Self::ImageLimit => out.write_str("image exceeds quick preview size limits"),
+            Self::ColorProfile => out.write_str("could not convert embedded image colors"),
             Self::Cancelled => out.write_str("preview cancelled"),
             Self::Io(err) => err.fmt(out),
         }

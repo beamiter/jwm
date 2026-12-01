@@ -402,6 +402,84 @@ def main():
                     if args.evidence_dir:
                         (args.evidence_dir / "notes-fts-trace.log").write_text(trace_text)
                     print("Notes normal search used real FTS5 and reused persisted unchanged content: PASS", flush=True)
+                # Daily uses a deterministic local-day path. Reopening it
+                # must retain an unsaved caret rather than reload the file.
+                key("ctrl+shift+d")
+                daily_path = wait(lambda: next((notes_dir / "Daily").glob("*.md"), None),
+                                  "Daily Note did not create its local-day file")
+                assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", daily_path.name)
+                type_text("Daily content")
+                key("Home", "ctrl+shift+d")
+                type_text("Daily prefix ")
+                wait(lambda: daily_path.read_text().endswith("Daily prefix Daily content"),
+                     "Same-day Daily Note reloaded or lost its draft/cursor")
+                key("ctrl+shift+d")
+                assert list((notes_dir / "Daily").glob("*.md")) == [daily_path]
+                template_directory = work / "config/jwm/notes/templates"
+                template_directory.mkdir(parents=True, exist_ok=True)
+                template_source = template_directory / "Meeting.md"
+                template_bytes = b"Template {{date}}\nBefore {{cursor}}after\n"
+                template_source.write_bytes(template_bytes)
+                template_drafts = []
+                for _ in range(2):
+                    before_template = set(notes_dir.glob("*.md"))
+                    key("ctrl+shift+t", "ctrl+a")
+                    type_text(str(template_source))
+                    key("Return")
+                    def created_template():
+                        created = set(notes_dir.glob("*.md")) - before_template
+                        return next(iter(created)) if len(created) == 1 else None
+                    draft = wait(created_template, "Configured template did not create a separate draft")
+                    type_text("CURRENT ")
+                    wait(lambda: "Before CURRENT after" in draft.read_text(),
+                         "Template cursor marker was not honored")
+                    template_drafts.append(draft)
+                assert template_drafts[0] != template_drafts[1]
+                assert template_source.read_bytes() == template_bytes
+                key("ctrl+shift+q")
+                type_text("Capture line one\nCapture line two")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-quick-capture.png")
+                key("ctrl+Return")
+                capture_path = wait(lambda: next((notes_dir / "Captures").glob("*.md"), None),
+                                    "Quick capture did not create its own note")
+                assert capture_path.read_text() == "Capture line one\nCapture line two"
+                type_text("RESUMED ")
+                wait(lambda: "Before CURRENT RESUMED after" in template_drafts[1].read_text(),
+                     "Quick capture replaced current editor content or cursor")
+                key("ctrl+shift+q")
+                type_text("Capture line one\nCapture line two")
+                key("ctrl+Return")
+                wait(lambda: len(list((notes_dir / "Captures").glob("*.md"))) == 2,
+                     "Repeated quick capture overwrote its earlier record")
+                assert capture_path.read_text() == "Capture line one\nCapture line two"
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-productivity.png")
+                key("ctrl+shift+d", "ctrl+End")
+                type_text(" conflict draft")
+                external_daily = work / "daily-external.md"
+                external_daily.write_text("External Daily replacement")
+                external_daily.replace(daily_path)
+                key("ctrl+shift+d")
+                wait(lambda: sum(screenshot(notes_window).getpixel((944, 10))) < sum(normal_shade)*.6,
+                     "Changed Daily Note did not refuse replacement")
+                assert daily_path.read_text() == "External Daily replacement"
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-daily-conflict.png")
+                # Discard only the private test draft, preserving the external file.
+                key("Escape", "ctrl+w", "Tab", "Tab", "Return")
+                wait(lambda: notebook.poll() is not None, "Daily conflict draft did not close by explicit discard")
+                assert daily_path.read_text() == "External Daily replacement"
+                notebook = launch("jwm-notes")
+                notes_window = window("External Daily replacement.*JWM 备忘录")
+                focus(notes_window)
+                key("ctrl+f", "ctrl+a")
+                type_text("Knowledge source")
+                wait(painted_single_search_result, "Return-to-source query did not paint")
+                key("Down", "Return")
+                wait(lambda: find_window(command, "Knowledge source.*JWM 备忘录") == notes_window,
+                     "Productivity flow did not return to original notebook source")
+                print("Notes native daily idempotence/cursor, immutable templates, separate quick capture and source-conflict refusal: PASS", flush=True)
                 import hashlib
                 attachment_text = "Notebook attachment content\nOwned bytes visible in native preview"
                 attachment_sources = [work / "attachment-first.txt", work / "attachment-second.txt"]

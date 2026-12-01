@@ -130,9 +130,33 @@ fn decode_source(
     }) {
         return Err("图片超出预取内存预算。".into());
     }
+    let profile = decoder.icc_profile().unwrap_or_default();
     let mut image =
         image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
     image.apply_orientation(orientation);
+    if let Some(profile) = profile {
+        use jwm_content_image::{ImageSamples, SampleLayout, normalize_srgb};
+        let (width, height) = (image.width(), image.height());
+        let color = image.color();
+        let (layout, bytes) = match (color.has_color(), color.has_alpha()) {
+            (false, false) => (SampleLayout::Gray, image.into_luma8().into_raw()),
+            (false, true) => (SampleLayout::GrayAlpha, image.into_luma_alpha8().into_raw()),
+            (true, false) => (SampleLayout::Rgb, image.into_rgb8().into_raw()),
+            (true, true) => (SampleLayout::Rgba, image.into_rgba8().into_raw()),
+        };
+        let samples = normalize_srgb(
+            ImageSamples {
+                width,
+                height,
+                layout,
+                bytes,
+            },
+            Some(&profile),
+            &|| false,
+        )
+        .map_err(|error| error.to_string())?;
+        return worker::sample_image(samples);
+    }
     Ok(image)
 }
 

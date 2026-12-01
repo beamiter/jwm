@@ -35,6 +35,24 @@ impl MediaControls {
 }
 
 impl Controls for MediaControls {
+    fn can_go_next(&self) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|(engine, window)| {
+                window.upgrade().is_some() && !engine.queued_paths().is_empty()
+            })
+    }
+    fn next(&self) -> Result<(), String> {
+        self.active
+            .borrow()
+            .as_ref()
+            .ok_or("No active video window")?
+            .0
+            .play_next()
+            .map(|_| ())
+    }
+
     fn snapshot(&self) -> Snapshot {
         let active = self.active.borrow();
         let Some((engine, _window)) = active

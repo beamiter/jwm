@@ -275,3 +275,36 @@ sink/monitor and GPU-rendering observations on the owned hardware-backed session
 The raw report explicitly leaves physical display and acoustic synchronization
 unverified. Long-duration, other devices/codecs and broader signal/perceptual
 quality require independent acceptance.
+
+Video queue and playback history are available through native GTK controls.
+Opening multiple local videos plays the first using its saved resume state and
+queues the remainder in order. **Enqueue videos…** adds upcoming files without
+interrupting playback; **Play next queued video** and MPRIS Next explicitly
+advance. Natural EOS advances once to the next clip at zero, retaining the
+selected playback speed and clearing the previous clip's A/B markers. Pausing
+or seeking does not consume the queue. A changed or missing upcoming file stops
+advancement with visible feedback; remove it and enqueue the intended file again.
+
+Upcoming selections are bounded to 128 regular local files, with owned file
+descriptors and identity stamps. **Restore queue** explicitly reopens the saved
+upcoming list after restart, validating every file before replacing the current
+list. Queue state uses an additive table in the existing private, bounded XDG
+state database; the legacy five-column playback table remains unchanged.
+Each window has its own live queue; the most recently modified queue is the one
+available for restoration. **Playback history** shows up to 128 saved videos;
+activating a row restores its saved position, pause state and rate, and refuses
+a replaced file. Merely viewing history does not open a source.
+
+Owned display regression checks:
+
+```sh
+GIO_USE_VFS=local GTK_USE_PORTAL=0 dbus-run-session -- xvfb-run -a \
+  cargo +1.92.0 test --locked --manifest-path crates/jwm_video/Cargo.toml \
+  --test queue_playback -- --ignored --nocapture
+python3 crates/jwm_video/tests/gtk-queue.py --binary /path/to/jwm-video
+```
+
+The Rust gate verifies actual GTK/GSK red → green → blue pixels across EOS,
+pause/seek behavior, queue restoration and changed-file refusal. The isolated
+GTK gate drives normal multi-file Open, restore/next, native history activation,
+saved pause and clean Quit. These checks do not establish physical display timing.

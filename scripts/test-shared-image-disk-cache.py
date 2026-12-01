@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -71,8 +72,28 @@ def preview(exposure, binary, source, env, color, log, hit):
             assert (b"phase=disk_cache_hit" in log.read_bytes()) == hit
 
 
+def linear_rgb_profile():
+    from PIL import ImageCms
+
+    # Keep the sRGB primaries and white point but assign linear transfer
+    # curves. Little CMS also supplies an independent reference transform.
+    data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    count = struct.unpack_from(">I", data, 128)[0]
+    seen = set()
+    curve = struct.pack(">4sIIH", b"curv", 0, 1, 256)
+    for index in range(count):
+        tag, start, length = struct.unpack_from(">4sII", data, 132 + index * 12)
+        if tag in (b"rTRC", b"gTRC", b"bTRC"):
+            assert length >= len(curve) and start + length <= len(data)
+            data[start:start + length] = curve.ljust(length, b"\0")
+            seen.add(tag)
+    assert len(seen) == 3
+    return bytes(data)
+
+
 def verify(args):
-    from PIL import Image
+    from io import BytesIO
+    from PIL import Image, ImageCms
     os.environ["JWM_FILE_PREVIEW_PRIVATE_DISPLAY"] = os.environ["DISPLAY"]
     pixels.private_display()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -82,9 +103,15 @@ def verify(args):
         images = home / "disk-cache-images"
         images.mkdir()
         source = images / "disk-cache-fixture.png"
-        original = (240, 25, 36)
+        source_rgb = (64, 128, 16)
         replacement = (20, 203, 72)
-        Image.new("RGB", (480, 320), original).save(source)
+        profile = linear_rgb_profile()
+        fixture = Image.new("RGB", (480, 320), source_rgb)
+        srgb = ImageCms.createProfile("sRGB")
+        original = ImageCms.profileToProfile(fixture, BytesIO(profile), srgb,
+                                             renderingIntent=1, outputMode="RGB").getpixel((0, 0))
+        assert all(abs(a - b) >= 40 for a, b in zip(source_rgb, original))
+        fixture.save(source, icc_profile=profile)
         runtime = home / "runtime"
         runtime.mkdir(mode=0o700)
         env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
@@ -114,11 +141,16 @@ def verify(args):
             viewer(exposure, args.viewer, source, env, replacement, args.output_dir / "viewer-replacement.log", False)
             preview(exposure, args.files, source, env, replacement, args.output_dir / "files-replacement.log", True)
             cases.append("replacement-invalidation")
+            tiff = images / "profiled.tiff"
+            fixture.save(tiff, icc_profile=profile)
+            viewer(exposure, args.viewer, tiff, env, original, args.output_dir / "viewer-profiled-tiff.log", False)
+            cases.append("viewer-profiled-tiff-fallback")
     (args.output_dir / "report.json").write_text(json.dumps({
         "status": "passed", "cases": cases, "renderer": "private X11",
+        "linear_profile_samples": source_rgb, "reference_srgb_samples": original,
         "viewer": str(args.viewer), "files": str(args.files),
     }, indent=2) + "\n")
-    print("PASS cross-process Viewer/Files disk cache in both directions and source replacement")
+    print("PASS cross-process ICC-managed Viewer/Files disk cache, source replacement and TIFF fallback")
 
 
 def main():

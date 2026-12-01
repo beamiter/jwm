@@ -182,7 +182,7 @@ def verify_mirror(exposure, args, home):
 
 def verify_crop(args, home):
     from io import BytesIO
-    from PIL import Image, ImageChops
+    from PIL import Image, ImageChops, ImageCms
 
     source = home / "crop source.png"
     digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -247,6 +247,8 @@ def verify_crop(args, home):
             with Image.open(output) as cropped:
                 assert cropped.mode == "RGBA" and cropped.size == expected.size
                 assert cropped.tobytes() == expected.tobytes(), "cropped pixels or alpha changed"
+                profile_name = ImageCms.getProfileName(BytesIO(cropped.info["icc_profile"])).strip()
+                assert profile_name.lower().startswith("srgb"), profile_name
             assert digest(source) == source_digest, "crop modified its source"
             save(window, args.output_dir / "crop-saved.png")
 
@@ -265,7 +267,8 @@ def verify_crop(args, home):
             time.sleep(.45)
             assert not stale.exists(), "a changed source was exported from a stale selection"
             (args.output_dir / "crop.png").write_bytes(output.read_bytes())
-            return {"size": list(expected.size), "sha256": digest(output), "straight_alpha_exact": True}
+            return {"size": list(expected.size), "sha256": digest(output), "straight_alpha_exact": True,
+                    "icc_profile": profile_name}
         finally:
             close_viewer(viewer)
 

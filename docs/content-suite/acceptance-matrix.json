@@ -100,7 +100,8 @@
         "crates/jwm_file_core/src/preview.rs",
         "crates/jwm_apps/src/viewer/worker.rs",
         "crates/jwm_apps/tests/image_decode_worker.rs",
-        "crates/jwm_content_image/src/lib.rs"
+        "crates/jwm_content_image/src/lib.rs",
+        "crates/jwm_content_image/src/icc.rs"
       ]
     },
     {
@@ -166,7 +167,10 @@
         "crates/jwm_video/dist/org.jwm.Video.desktop",
         "crates/jwm_video/src/resume.rs",
         "crates/jwm_video/src/screenshot.rs",
+        "crates/jwm_video/src/queue.rs",
         "crates/jwm_video/tests/gtk-mpris.py",
+        "crates/jwm_video/tests/gtk-queue.py",
+        "crates/jwm_video/tests/queue_playback.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
       ]
@@ -266,6 +270,7 @@
       "evidence": [
         "crates/jwm_apps/src/editor.rs",
         "crates/jwm_apps/src/preview.rs",
+        "crates/jwm_apps/src/notes_productivity.rs",
         "scripts/test-native-apps.py",
         "crates/jwm_apps/src/notes_knowledge.rs"
       ]
@@ -435,7 +440,14 @@
       "metric": "continuous_browsing_memory",
       "duration_minutes": 60,
       "example_max_growth_percent": 10,
-      "status": "unverified"
+      "status": "partial",
+      "evidence": {
+        "source_revision": "34338de0fa8f64a35e1a06f1e00ee19c136c7cf2",
+        "scope": "Owned X11, 72 warm 640x400 PNG files, one verified switch per second",
+        "verified_switches": 3600,
+        "median_rss_growth_percent": 0.185,
+        "report": "artifacts/content-suite/seventh/continuous-browsing/report.json"
+      }
     },
     {
       "application": "music",
@@ -616,6 +628,18 @@
       "product_status": "partial"
     },
     {
+      "id": "shared-image-icc-display",
+      "tool": "scripts/test-shared-image-disk-cache.py",
+      "scope": "Viewer and Files pixels matched with an independently converted ICC PNG, shared cache reuse, replacement and Viewer TIFF fallback",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-notes-productivity",
+      "tool": "scripts/test-native-apps.py",
+      "scope": "Owned X11 same-day reuse, configured read-only templates, cursor markers, atomic capture and source replacement refusal",
+      "product_status": "partial"
+    },
+    {
       "id": "native-image-switch-latency",
       "tool": "scripts/test-native-image-gallery.py",
       "scope": "Owned X11 input-to-verified-pixel latency for sequential and paced adjacent switching, with optional continuous browsing RSS recording",
@@ -673,6 +697,12 @@
       "id": "native-video-playback-controls",
       "tool": "crates/jwm_video/tests/playback_controls.rs",
       "scope": "Exact seek timestamps, consecutive rendered frames, frozen PNG pixels, 2x timeline and visible A/B wraps with stateless H.264 NVDEC on an owned headless compositor",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-video-queue-and-history",
+      "tool": "crates/jwm_video/tests/gtk-queue.py",
+      "scope": "Native enqueue and multi-file order, actual EOS frame transitions, persistent restore, changed-file refusal and saved history activation",
       "product_status": "partial"
     },
     {

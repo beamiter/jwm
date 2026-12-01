@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""Exercise Video queue/history through the normal GTK/CLI entry on a private D-Bus and X11 session."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import shutil
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+if not args.private_bus_child:
+    with tempfile.TemporaryDirectory(prefix="jwm-video-session-") as session:
+        session_root=Path(session)
+        runtime=session_root/"runtime";runtime.mkdir(mode=0o700)
+        environment={**os.environ,"XDG_STATE_HOME":str(session_root/"state"),
+            "XDG_CONFIG_HOME":str(session_root/"config"),"XDG_DATA_HOME":str(session_root/"data"),"XDG_CACHE_HOME":str(session_root/"cache"),
+            "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
+            "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
+        try:
+            result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
+                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
+        finally:
+            # Portal and GVfs services may leave disconnected FUSE mounts
+            # after the private bus exits. Release only this test's mounts.
+            unmount=shutil.which("fusermount3") or shutil.which("fusermount")
+            if unmount:
+                for mount in ("doc", "gvfs"):
+                    subprocess.run([unmount, "-u", "-z", str(runtime / mount)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise SystemExit(result)
+
+import pyatspi
+import sqlite3
+from gi.repository import Gio, GLib
+with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
+    root=Path(temporary);runtime=root/"runtime";runtime.mkdir(mode=0o700)
+    env={**os.environ,"XDG_RUNTIME_DIR":str(runtime),"XDG_STATE_HOME":str(root/"state"),"XDG_CONFIG_HOME":str(root/"config"),"XDG_DATA_HOME":str(root/"data"),"XDG_CACHE_HOME":str(root/"cache"),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0","GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
+    for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
+    clips=[]
+    for color in ("red","lime","blue"):
+        path=root/(color+".mp4");clips.append(path)
+        subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",f"color=c={color}:size=160x90:rate=30","-t","2","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",str(path)],check=True)
+    log=(root/"video.log").open("w+");bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination="org.mpris.MediaPlayer2.jwm_video";path="/org/mpris/MediaPlayer2";interface="org.mpris.MediaPlayer2.Player"
+    process=subprocess.Popen([str(args.binary),"--",*map(str,clips)],env=env,stdout=log,stderr=log)
+    def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
+    def value(name):return call("org.freedesktop.DBus.Properties","Get",GLib.Variant("(ss)",(interface,name))).get_child_value(0).get_variant().unpack()
+    def uri():return value("Metadata").get("xesam:url")
+    def wait(predicate):
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            assert process.poll() is None,"Video exited early"
+            for _ in range(100):
+                if not GLib.MainContext.default().pending():break
+                GLib.MainContext.default().iteration(False)
+            try:
+                result=predicate()
+                if result:return result
+            except GLib.Error:pass
+            time.sleep(.02)
+        log.flush();log.seek(0)
+        windows=subprocess.run(["xdotool","search","--onlyvisible","--name",".*"],capture_output=True,text=True).stdout.split()
+        titles=[subprocess.run(["xdotool","getwindowname",identifier],capture_output=True,text=True).stdout.strip() for identifier in windows]
+        raise AssertionError("Video queue state timeout "+repr(titles)+"\n"+log.read())
+    def nodes():
+        pending=[pyatspi.Registry.getDesktop(0)];found=[]
+        while pending and len(found)<1500:
+            node=pending.pop();found.append(node)
+            try:pending.extend(node[i] for i in range(min(node.childCount,100)))
+            except Exception:pass
+        return [node for node in found if node.get_process_id()==process.pid]
+    def button(name):return next((n for n in nodes() if n.name==name and n.getRoleName()=="push button"),None)
+    def click(name):assert wait(lambda:button(name)).queryAction().doAction(0)
+    def quit():
+        call("org.mpris.MediaPlayer2","Quit");code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f"Video exit {code}\n"+log.read()
+    try:
+        for clip in clips:wait(lambda:uri()==clip.as_uri() and value("PlaybackStatus")=="Playing")
+        wait(lambda:value("PlaybackStatus")=="Paused");assert not value("CanGoNext")
+        quit()
+        process=subprocess.Popen([str(args.binary),"--",*map(str,clips)],env=env,stdout=log,stderr=log)
+        wait(lambda:uri()==clips[0].as_uri());call(interface,"Pause");wait(lambda:value("PlaybackStatus")=="Paused");assert value("CanGoNext")
+        held=uri();time.sleep(.25);assert uri()==held
+        quit()
+        process=subprocess.Popen([str(args.binary)],env=env,stdout=log,stderr=log)
+        click("Restore queue");wait(lambda:value("CanGoNext"))
+        click("Enqueue videos…")
+        dialog=wait(lambda:subprocess.run(["xdotool","search","--onlyvisible","--name","Enqueue videos"],capture_output=True,text=True).stdout.split())
+        subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
+        subprocess.run(["xdotool","key","ctrl+l"],check=True);subprocess.run(["xdotool","type","--clearmodifiers",str(clips[0])],check=True);subprocess.run(["xdotool","key","Return"],check=True)
+        time.sleep(.2)
+        accept=button("Enqueue")
+        if accept:assert accept.queryAction().doAction(0)
+        def queued_count():
+            with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as db:return db.execute("SELECT count(*) FROM video_queue").fetchone()[0]
+        wait(lambda:queued_count()==3)
+        click("Play next queued video");wait(lambda:uri()==clips[1].as_uri() and value("PlaybackStatus")=="Playing")
+        replacement=root/"replacement.mp4";replacement.write_bytes(clips[0].read_bytes());os.replace(replacement,clips[2])
+        wait(lambda:value("PlaybackStatus")=="Paused" and any("changed" in n.name for n in nodes()))
+        assert uri()==clips[1].as_uri() and value("CanGoNext")
+        try:call(interface,"Next");raise AssertionError("Changed queued video was played")
+        except GLib.Error:pass
+        click("Playback history")
+        changed=wait(lambda:next((n for n in nodes() if n.getRoleName()=="push button" and n.name.startswith(str(clips[2])+" ·")),None));assert changed.queryAction().doAction(0)
+        wait(lambda:any("Saved video changed" in n.name for n in nodes()));assert uri()==clips[1].as_uri()
+        entry=wait(lambda:next((n for n in nodes() if n.getRoleName()=="push button" and n.name.startswith(str(clips[0])+" ·")),None));assert entry.queryAction().doAction(0)
+        wait(lambda:uri()==clips[0].as_uri());wait(lambda:value("PlaybackStatus")=="Paused")
+        quit()
+        print("PASS Video GTK multi-open EOS order, queue restore/next, changed-file refusal, native history activation and saved pause, clean multi-window Quit")
+    finally:
+        if process.poll() is None:process.terminate();process.wait(timeout=5)
+        log.close()

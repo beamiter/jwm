@@ -313,7 +313,12 @@ pub(super) fn export(
     let mut file = anonymous_output(&directory)?;
     {
         let mut output = BufWriter::new(&mut file);
-        image::codecs::png::PngEncoder::new(&mut output)
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut output);
+        let profile = jwm_content_image::srgb_icc_profile().map_err(|error| error.to_string())?;
+        encoder
+            .set_icc_profile(profile)
+            .map_err(|error| error.to_string())?;
+        encoder
             .write_image(
                 &samples.bytes,
                 samples.width,

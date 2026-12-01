@@ -598,7 +598,7 @@ fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
     sample_image(samples).map(prepare_image)
 }
 
-fn sample_image(samples: ImageSamples) -> Result<image::DynamicImage, String> {
+pub(super) fn sample_image(samples: ImageSamples) -> Result<image::DynamicImage, String> {
     let ImageSamples {
         width,
         height,

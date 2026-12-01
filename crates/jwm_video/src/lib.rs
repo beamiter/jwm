@@ -1,4 +1,5 @@
 pub mod mpris;
+mod queue;
 pub mod resume;
 pub mod screenshot;
 use gst_video::VideoFrameExt;
@@ -218,6 +219,7 @@ struct PendingStep {
 
 struct EngineInner {
     pipeline: gst::Element,
+    queue: Mutex<queue::Queue>,
     frame: Arc<Mutex<Option<Frame>>>,
     decoded_frames: Arc<AtomicU64>,
     ended: AtomicBool,
@@ -291,6 +293,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 pipeline,
+                queue: Mutex::new(queue::Queue::default()),
                 frame,
                 decoded_frames,
                 ended: AtomicBool::new(false),
@@ -501,6 +504,15 @@ impl Engine {
     }
 
     fn open_versioned(&self, path: &Path, expected: Option<&[u8]>) -> Result<(), String> {
+        self.open_versioned_mode(path, expected, true)
+    }
+
+    fn open_versioned_mode(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        resume: bool,
+    ) -> Result<(), String> {
         let path = path.canonicalize().map_err(|error| error.to_string())?;
         let selected = std::fs::metadata(&path).map_err(|error| error.to_string())?;
         if !selected.is_file() {
@@ -541,6 +553,9 @@ impl Engine {
             }
         };
         let saved = saved.filter(|saved| {
+            if !resume {
+                return false;
+            }
             if saved.stamp == stamp {
                 true
             } else {
@@ -1726,6 +1741,20 @@ impl Engine {
                     _ => None,
                 }),
         );
+        if events.iter().any(Result::is_ok)
+            && self.inner.target_playing.load(Ordering::Relaxed)
+            && !self.queued_paths().is_empty()
+        {
+            match self.play_next() {
+                Ok(true) => events.retain(Result::is_err),
+                Ok(false) => (),
+                Err(error) => {
+                    let _ = self.pause();
+                    events.retain(Result::is_err);
+                    events.push(Err(error));
+                }
+            }
+        }
         if let Ok(mut step) = self.inner.step.lock()
             && step
                 .as_ref()

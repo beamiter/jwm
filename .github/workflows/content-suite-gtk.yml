@@ -86,6 +86,8 @@ jobs:
             --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test native_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video.log
+          dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --test queue_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-queue-pixels.log
           cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
           cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \
@@ -96,6 +98,8 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-effects.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-mpris.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-mpris.log
+          /usr/bin/python3 crates/jwm_video/tests/gtk-queue.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
+            2>&1 | tee artifacts/content-suite/video-queue-gtk.log
           python3 scripts/test-content-gstreamer.py --output-dir artifacts/content-suite/gstreamer
           /usr/bin/python3 scripts/test-native-content-install.py --target-dir "$GITHUB_WORKSPACE/target" \
             2>&1 | tee artifacts/content-suite/native-install.log

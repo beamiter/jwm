@@ -40,7 +40,7 @@ fn main() -> gtk::glib::ExitCode {
     application.connect_activate(move |application| {
         open_window(
             application,
-            None,
+            Vec::new(),
             activated_controls.clone(),
             activated_service.borrow().clone(),
         )
@@ -48,7 +48,7 @@ fn main() -> gtk::glib::ExitCode {
     application.connect_open(move |application, files, _| {
         open_window(
             application,
-            files.first().and_then(|file| file.path()),
+            files.iter().filter_map(|file| file.path()).collect(),
             controls.clone(),
             service.borrow().clone(),
         );
@@ -60,7 +60,7 @@ fn main() -> gtk::glib::ExitCode {
 
 fn open_window(
     application: &gtk::Application,
-    path: Option<std::path::PathBuf>,
+    paths: Vec<std::path::PathBuf>,
     controls: Rc<jwm_video::mpris::MediaControls>,
     service: Option<Rc<jwm_mpris::Service>>,
 ) {
@@ -100,6 +100,26 @@ fn open_window(
     transport.set_margin_start(12);
     transport.set_margin_end(12);
     let open = gtk::Button::with_label("Open video");
+    let enqueue = gtk::Button::with_label("Enqueue videos…");
+    let next = gtk::Button::with_label("Play next queued video");
+    let restore_queue = gtk::Button::with_label("Restore queue");
+    let history = gtk::Button::with_label("Playback history");
+    let queue_list = gtk::ListBox::new();
+    queue_list.set_selection_mode(gtk::SelectionMode::None);
+    let queue_expander = gtk::Expander::builder()
+        .label("Upcoming videos")
+        .child(
+            &gtk::ScrolledWindow::builder()
+                .max_content_height(160)
+                .propagate_natural_height(true)
+                .child(&queue_list)
+                .build(),
+        )
+        .build();
+    let queue_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    for button in [&enqueue, &next, &restore_queue, &history] {
+        queue_actions.append(button);
+    }
     let play = gtk::Button::with_label("Play / Pause");
     let resume = gtk::Button::with_label("Resume last video");
     let step = gtk::Button::with_label("Next frame");
@@ -121,6 +141,8 @@ fn open_window(
     transport.append(&seek);
     content.append(&picture);
     content.append(&transport);
+    content.append(&queue_actions);
+    content.append(&queue_expander);
     let tracks = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     tracks.set_margin_start(12);
     tracks.set_margin_end(12);
@@ -218,25 +240,158 @@ fn open_window(
             let Some(window) = weak_window.upgrade() else {
                 return;
             };
-            let chooser = gtk::FileChooserNative::new(
+            let chooser = gtk::FileChooserDialog::new(
                 Some("Open video"),
                 Some(&window),
                 gtk::FileChooserAction::Open,
-                Some("Open"),
-                Some("Cancel"),
+                &[
+                    ("_Cancel", gtk::ResponseType::Cancel),
+                    ("_Open", gtk::ResponseType::Accept),
+                ],
             );
+            chooser.set_modal(true);
+            chooser.set_default_response(gtk::ResponseType::Accept);
+            chooser.set_select_multiple(true);
             let engine = engine.clone();
             let status = status.clone();
             chooser.connect_response(move |chooser, response| {
-                if response == gtk::ResponseType::Accept
-                    && let Some(path) = chooser.file().and_then(|file| file.path())
-                    && let Err(error) = engine.open(&path)
-                {
-                    status.set_text(&error);
+                if response == gtk::ResponseType::Accept {
+                    let files = chooser.files();
+                    let paths = (0..files.n_items())
+                        .filter_map(|index| {
+                            files
+                                .item(index)
+                                .and_downcast::<gtk::gio::File>()
+                                .and_then(|file| file.path())
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(first) = paths.first()
+                        && let Err(error) = engine
+                            .open(first)
+                            .and_then(|()| engine.enqueue(&paths[1..]))
+                    {
+                        status.set_text(&error);
+                    }
                 }
                 chooser.destroy();
             });
             chooser.show();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        let weak_window = window.downgrade();
+        enqueue.connect_clicked(move |_| {
+            let Some(window) = weak_window.upgrade() else {
+                return;
+            };
+            let chooser = gtk::FileChooserDialog::new(
+                Some("Enqueue videos"),
+                Some(&window),
+                gtk::FileChooserAction::Open,
+                &[
+                    ("_Cancel", gtk::ResponseType::Cancel),
+                    ("_Enqueue", gtk::ResponseType::Accept),
+                ],
+            );
+            chooser.set_modal(true);
+            chooser.set_default_response(gtk::ResponseType::Accept);
+            chooser.set_select_multiple(true);
+            let engine = engine.clone();
+            let status = status.clone();
+            chooser.connect_response(move |chooser, response| {
+                if response == gtk::ResponseType::Accept {
+                    let files = chooser.files();
+                    let paths = (0..files.n_items())
+                        .filter_map(|i| {
+                            files
+                                .item(i)
+                                .and_downcast::<gtk::gio::File>()
+                                .and_then(|f| f.path())
+                        })
+                        .collect::<Vec<_>>();
+                    if let Err(error) = engine.enqueue(&paths) {
+                        status.set_text(&error);
+                    }
+                }
+                chooser.destroy();
+            });
+            chooser.show();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        next.connect_clicked(move |_| match engine.play_next() {
+            Ok(true) => status.set_text("Playing next queued video"),
+            Ok(false) => status.set_text("Queue is empty"),
+            Err(error) => status.set_text(&error),
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        restore_queue.connect_clicked(move |_| {
+            if let Err(error) = engine.restore_queue() {
+                status.set_text(&error);
+            }
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        let weak_window = window.downgrade();
+        history.connect_clicked(move |_| {
+            let Some(window) = weak_window.upgrade() else {
+                return;
+            };
+            let entries = match engine.playback_history() {
+                Ok(entries) => entries,
+                Err(error) => {
+                    status.set_text(&error);
+                    return;
+                }
+            };
+            let dialog = gtk::Window::builder()
+                .title("Playback history")
+                .transient_for(&window)
+                .modal(true)
+                .default_width(560)
+                .default_height(360)
+                .build();
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let feedback = gtk::Label::new(None);
+            feedback.set_wrap(true);
+            list.append(&feedback);
+            if entries.is_empty() {
+                list.append(&gtk::Label::new(Some("No saved videos")));
+            }
+            for entry in entries {
+                let button = gtk::Button::with_label(&format!(
+                    "{} · {:.1} s",
+                    entry.path.display(),
+                    entry.position
+                ));
+                let engine = engine.clone();
+                let status = status.clone();
+                let weak = dialog.downgrade();
+                let feedback = feedback.clone();
+                button.connect_clicked(move |_| match engine.open_history(&entry) {
+                    Ok(()) => {
+                        if let Some(dialog) = weak.upgrade() {
+                            dialog.close();
+                        }
+                    }
+                    Err(error) => {
+                        status.set_text(&error);
+                        feedback.set_text(&error);
+                    }
+                });
+                list.append(&button);
+            }
+            dialog.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
+            dialog.present();
         });
     }
     {
@@ -481,8 +636,8 @@ fn open_window(
             chooser.present();
         });
     }
-    if let Some(path) = path
-        && let Err(error) = engine.open(&path)
+    if let Some(path) = paths.first()
+        && let Err(error) = engine.open(path).and_then(|()| engine.enqueue(&paths[1..]))
     {
         status.set_text(&error);
     }
@@ -490,9 +645,36 @@ fn open_window(
     let mut checkpoint_at = std::time::Instant::now();
     let mut audio_labels = Vec::new();
     let mut subtitle_labels = Vec::new();
+    let mut shown_queue = Vec::new();
     gtk::glib::timeout_add_local(Duration::from_millis(33), move || {
         if weak_window.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
+        }
+        let queued = engine.queued_paths();
+        next.set_sensitive(!queued.is_empty());
+        if queued != shown_queue {
+            while let Some(child) = queue_list.first_child() {
+                queue_list.remove(&child);
+            }
+            for (index, path) in queued.iter().enumerate() {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let label = gtk::Label::new(Some(&path.display().to_string()));
+                label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                label.set_hexpand(true);
+                let remove = gtk::Button::with_label("Remove");
+                let engine = engine.clone();
+                let status = status.clone();
+                let expected = path.clone();
+                remove.connect_clicked(move |_| {
+                    if let Err(error) = engine.remove_queued_if(index, &expected) {
+                        status.set_text(&error);
+                    }
+                });
+                row.append(&label);
+                row.append(&remove);
+                queue_list.append(&row);
+            }
+            shown_queue = queued;
         }
         engine.record_recent_open();
         if let Some(position) = pending_seek.take() {

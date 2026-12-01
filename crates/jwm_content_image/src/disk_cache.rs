@@ -57,10 +57,12 @@ impl Key {
             PreviewFormat::Jpeg => 2,
         };
         match recipe {
-            Recipe::ViewerOriginal => bytes[57] = 1,
-            Recipe::Preview(PreviewSize::Original) => bytes[57] = 2,
+            // Color-managed recipes share the bounded cache with earlier ones
+            // without resolving any raster decoded before ICC normalization.
+            Recipe::ViewerOriginal => bytes[57] = 17,
+            Recipe::Preview(PreviewSize::Original) => bytes[57] = 18,
             Recipe::Preview(PreviewSize::Fit { width, height }) => {
-                bytes[57] = 3;
+                bytes[57] = 19;
                 bytes[58] = u8::from(format == PreviewFormat::Jpeg && cfg!(jwm_scaled_jpeg));
                 bytes[59..63].copy_from_slice(&width.to_le_bytes());
                 bytes[63..67].copy_from_slice(&height.to_le_bytes());
@@ -513,6 +515,25 @@ mod tests {
             layout: SampleLayout::Rgb,
             bytes: vec![25, 74, 123],
         }
+    }
+
+    #[test]
+    fn earlier_unmanaged_recipes_do_not_supply_managed_pixels() {
+        let fixture = Fixture::new();
+        let version = fixture.version("profiled");
+        let cache = RasterCache::open(&fixture.0).unwrap();
+        let format = PreviewFormat::Png;
+        let mut old = Key::new(version, format, Recipe::ViewerOriginal);
+        old.0[57] = 1;
+        cache
+            .write(&old, (1, 1), (1, 1), SampleLayout::Rgb, &[64, 64, 64])
+            .unwrap();
+        assert!(cache.load_original(version, format).is_none());
+        cache.store_original(version, format, &pixel());
+        assert_eq!(
+            cache.load_original(version, format).unwrap().bytes,
+            pixel().bytes
+        );
     }
 
     #[test]

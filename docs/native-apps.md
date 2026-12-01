@@ -102,6 +102,14 @@ changing navigation or the clipboard. Saves keep their existing ordered durabili
 confirmation. Fenced and inline code examples are excluded from knowledge links
 and document-ID metadata.
 
+In a managed notebook, **Ctrl+Shift+D** opens the note for the current local
+date under `Daily`. The first open creates the file and subsequent opens reuse
+it. Use **Ctrl+Shift+T** to choose a read-only Markdown template from
+`$XDG_CONFIG_HOME/jwm/notes/templates`. An optional `daily.md` template seeds
+new daily notes. Template drafts expand `{{date}}`, `{{time}}` and `{{cursor}}`
+and can use templates up to 256 KiB. **Ctrl+Shift+Q** saves a separate note under
+`Captures`, keeping the current document, edits and caret available.
+
 In a managed notebook, use **Ctrl+Shift+A** to import a file and insert a
 portable relative Markdown link at the caret. The private `.jwm-attachments`
 directory stores immutable SHA-256 objects. Files with identical bytes share
@@ -117,6 +125,9 @@ and 1024 objects. Stored objects are retained for history and external links.
 | Ctrl+Enter | Open the stable wiki link or attachment link at the caret |
 | Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+Shift+A | Import a managed notebook attachment |
+| Ctrl+Shift+D | Open today's managed daily note |
+| Ctrl+Shift+T | Create a separate draft from a configured template |
+| Ctrl+Shift+Q | Capture a separate note without changing the current editor |
 | Ctrl+N | New note |
 | Ctrl+O | Open text file in another window |
 | Ctrl+S | Save |
@@ -191,6 +202,13 @@ and close-range support. Current verification covers Linux x86-64.
 PNG, JPEG, WebP, GIF, BMP, TIFF, ICO and PNM/PPM/PGM/PBM/PAM are supported.
 Animated formats display their first frame. Rotation and mirroring change only
 the view.
+
+PNG and JPEG decoding converts supported embedded RGB and grayscale ICC
+profiles to sRGB for both Viewer and Files Quick Preview. TIFF profiles are
+also handled in the Viewer's worker. Profile evaluation is limited to 1 MiB.
+Unsupported or invalid profiles fall back to ordinary sample display. Shared
+rasters use new cache recipes for the normalized pixels, and cropped PNG
+exports include their sRGB profile while preserving straight alpha.
 
 Press **C** to start a crop with a centered selection. Drag a new selection over
 the image, or use the arrow keys to move it one pixel at a time. Hold Shift with
