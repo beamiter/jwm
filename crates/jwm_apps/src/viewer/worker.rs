@@ -1,6 +1,7 @@
 //! The viewer's untrusted codec runs in the executable's worker mode.
 use super::{
     DecodedImage, PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage, PreparedPixels,
+    crop::{CropPlan, MAX_EXPORT_BYTES},
     decode_source, prepare_image, prepare_surface_pixels,
 };
 #[cfg(not(test))]
@@ -45,10 +46,15 @@ enum Purpose {
     Display,
     CacheSamples,
     Thumbnail,
+    Crop(CropPlan),
 }
 
 impl Purpose {
     fn output_bytes(self, budget: Option<u64>) -> u64 {
+        if let Self::Crop(plan) = self {
+            let (width, height) = plan.dimensions();
+            return u64::from(width) * u64::from(height) * 4;
+        }
         if self == Self::Thumbnail {
             return u64::from(THUMBNAIL_EDGE).pow(2) * 4;
         }
@@ -56,6 +62,45 @@ impl Purpose {
             (bytes / 2).min(PREFETCH_IMAGE_BYTES)
         })
     }
+}
+
+#[cfg(not(test))]
+pub(super) fn crop(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    plan: CropPlan,
+    cancelled: &AtomicBool,
+) -> Result<ImageSamples, String> {
+    if !plan.valid() {
+        return Err("裁剪范围超过 1600 万像素。".into());
+    }
+    let frame = decode_isolated(source, extension, None, Purpose::Crop(plan), cancelled)?;
+    match frame {
+        Frame::Samples(samples)
+            if samples.layout == SampleLayout::Rgba
+                && (samples.width, samples.height) == plan.dimensions() =>
+        {
+            Ok(samples)
+        }
+        _ => Err("图片解码器返回了无效的裁剪区域。".into()),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn crop(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    plan: CropPlan,
+    cancelled: &AtomicBool,
+) -> Result<ImageSamples, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("裁剪导出已取消。".into());
+    }
+    plan.apply(&decode_source(
+        source,
+        image::ImageFormat::from_extension(extension),
+        None,
+    )?)
 }
 
 struct WorkerSlot;
@@ -211,6 +256,9 @@ fn decode_isolated(
         Purpose::Thumbnail => {
             command.arg("thumbnail");
         }
+        Purpose::Crop(plan) => {
+            command.arg("crop").arg(plan.argument());
+        }
     }
     let child = command
         .stdin(Stdio::from(clone_source))
@@ -226,9 +274,14 @@ fn decode_isolated(
     output.rewind().map_err(|error| error.to_string())?;
     let length = output.metadata().map_err(|error| error.to_string())?.len();
     let max_pixels = purpose.output_bytes(speculative_budget);
-    let (width, height, layout) = read_header(&mut output, length, max_pixels)?;
+    let sample_limit = if matches!(purpose, Purpose::Crop(_)) {
+        MAX_EXPORT_BYTES
+    } else {
+        MAX_RASTER_BYTES as u64
+    };
+    let (width, height, layout) = read_header(&mut output, length, max_pixels, sample_limit)?;
     if let Some(layout) = layout {
-        if purpose != Purpose::CacheSamples {
+        if !matches!(purpose, Purpose::CacheSamples | Purpose::Crop(_)) {
             return Err("图片解码器返回了意外的像素布局。".into());
         }
         let mut bytes = vec![0; (length - HEADER_BYTES) as usize];
@@ -386,6 +439,7 @@ fn read_header(
     source: &mut impl Read,
     length: u64,
     max_pixels: u64,
+    sample_limit: u64,
 ) -> Result<(u32, u32, Option<SampleLayout>), String> {
     let invalid = || "图片解码器返回了无效数据。".to_string();
     let mut header = [0_u8; HEADER_BYTES as usize];
@@ -416,7 +470,7 @@ fn read_header(
                 * layout.map_or(4, SampleLayout::channels) as u64;
             if size > max_pixels
                 || length != HEADER_BYTES + size
-                || (layout.is_some() && size > MAX_RASTER_BYTES as u64)
+                || (layout.is_some() && size > sample_limit)
             {
                 return Err(invalid());
             }
@@ -446,6 +500,16 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
         }
         restrict_worker(parent, budget, purpose)
             .map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        if let Purpose::Crop(plan) = purpose {
+            let image = if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
+                && let Some(samples) = decode_common(&source, metadata.len() as usize)?
+            {
+                sample_image(samples)?
+            } else {
+                decode_source(&source, image::ImageFormat::from_extension(extension), None)?
+            };
+            return plan.apply(&image).map(Frame::Samples);
+        }
         if purpose == Purpose::Thumbnail {
             if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
                 && let Some((format, bytes)) = read_common(&source, metadata.len() as usize)?
@@ -531,6 +595,10 @@ fn reduce_thumbnail(image: image::DynamicImage) -> PreparedImage {
 }
 
 fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
+    sample_image(samples).map(prepare_image)
+}
+
+fn sample_image(samples: ImageSamples) -> Result<image::DynamicImage, String> {
     let ImageSamples {
         width,
         height,
@@ -550,9 +618,7 @@ fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
             SampleLayout::Rgba => image::ImageBuffer::from_raw(width, height, bytes)
                 .map(image::DynamicImage::ImageRgba8),
         };
-    image
-        .map(prepare_image)
-        .ok_or_else(|| "图片解码器返回了无效数据。".into())
+    image.ok_or_else(|| "图片解码器返回了无效数据。".into())
 }
 
 fn parse_args(
@@ -574,6 +640,9 @@ fn parse_args(
         None => Purpose::Display,
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
+        Some(arg) if arg == "crop" && budget.is_none() => {
+            Purpose::Crop(CropPlan::parse(args.next()?.to_str()?)?)
+        }
         Some(_) => return None,
     };
     (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, purpose))
@@ -787,7 +856,15 @@ mod tests {
         reply.extend_from_slice(IMAGE);
         reply.extend_from_slice(&32768_u32.to_le_bytes());
         reply.extend_from_slice(&32768_u32.to_le_bytes());
-        assert!(read_header(&mut reply.as_slice(), HEADER_BYTES, FULL_PIXEL_BYTES).is_err());
+        assert!(
+            read_header(
+                &mut reply.as_slice(),
+                HEADER_BYTES,
+                FULL_PIXEL_BYTES,
+                MAX_RASTER_BYTES as u64
+            )
+            .is_err()
+        );
         let mut reply = Vec::new();
         write_output(
             &mut reply,
@@ -799,7 +876,15 @@ mod tests {
         )
         .unwrap();
         reply.push(1);
-        assert!(read_header(&mut reply.as_slice(), reply.len() as u64, FULL_PIXEL_BYTES).is_err());
+        assert!(
+            read_header(
+                &mut reply.as_slice(),
+                reply.len() as u64,
+                FULL_PIXEL_BYTES,
+                MAX_RASTER_BYTES as u64
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -810,7 +895,8 @@ mod tests {
         seal_output(&output).unwrap();
         output.rewind().unwrap();
         let size = output.metadata().unwrap().len();
-        let (width, height, layout) = read_header(&mut output, size, FULL_PIXEL_BYTES).unwrap();
+        let (width, height, layout) =
+            read_header(&mut output, size, FULL_PIXEL_BYTES, MAX_RASTER_BYTES as u64).unwrap();
         assert!(layout.is_none());
         let pixels = MappedPixels::new(&output, size as usize).unwrap();
         drop(output);

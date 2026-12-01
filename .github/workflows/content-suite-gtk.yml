@@ -92,6 +92,8 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-gtk.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/lyrics-smoke.py \
             2>&1 | tee artifacts/content-suite/music-lyrics.log
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/effects-smoke.py \
+            2>&1 | tee artifacts/content-suite/music-effects.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-mpris.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-mpris.log
           python3 scripts/test-content-gstreamer.py --output-dir artifacts/content-suite/gstreamer

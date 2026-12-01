@@ -40,7 +40,7 @@ def main():
         evidence.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, HOME=str(work), XDG_RUNTIME_DIR=str(runtime),
                    XDG_DATA_HOME=str(work / "data"), XDG_CONFIG_HOME=str(work / "config"),
-                   XDG_CACHE_HOME=str(work / "cache"), GIO_USE_VFS="local",
+                   XDG_CACHE_HOME=str(work / "cache"), XDG_STATE_HOME=str(work / "state"), GIO_USE_VFS="local",
                    WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1")
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"):
             env.pop(name, None)
@@ -180,6 +180,18 @@ def main():
                 wait(lambda: window("org.jwm.ImageViewer")["fullscreen_mode"] == 1, "Native fullscreen")
                 type_keys("-k", "Escape")
                 wait(lambda: window("org.jwm.ImageViewer")["fullscreen_mode"] == 0, "Leave fullscreen")
+                before_crop = path.read_bytes()
+                type_keys("c")
+                type_keys("-k", "Right", "-k", "Down", "-M", "shift", "-k", "Right", "-m", "shift")
+                type_keys("-k", "Return")
+                type_keys("-k", "Return")
+                exported = work / "red image-crop.png"
+                wait(exported.is_file, "Keyboard crop export")
+                with Image.open(exported) as crop:
+                    assert crop.size == (201, 100) and crop.mode == "RGBA"
+                    assert crop.getextrema() == ((240, 240), (20, 20), (20, 20), (255, 255))
+                assert path.read_bytes() == before_crop
+                print(f"Wayland {args.scale}x keyboard crop and exact RGBA PNG pixels: PASS", flush=True)
                 type_keys("-M", "ctrl", "-k", "w", "-m", "ctrl")
                 wait(lambda: viewer.poll() is not None, "Native viewer close")
                 print(f"Wayland {args.scale}x image pixels, rotation, actual size, Home/End and fullscreen: PASS", flush=True)

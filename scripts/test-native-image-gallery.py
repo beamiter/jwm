@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the native image grid and filmstrip in an owned X11 display."""
+"""Drive the native image grid, filmstrip and crop export on owned X11."""
 import argparse
 import hashlib
 import importlib.util
@@ -7,6 +7,8 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -178,14 +180,213 @@ def verify_mirror(exposure, args, home):
             close_viewer(viewer)
 
 
+def verify_crop(args, home):
+    from io import BytesIO
+    from PIL import Image, ImageChops
+
+    source = home / "crop source.png"
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    border = (225, 33, 147)
+    image = Image.new("RGBA", (160, 120), (*border, 255))
+    for y in range(2, image.height - 2):
+        for x in range(2, image.width - 2):
+            image.putpixel((x, y), ((x * 13 + y) % 200, (y * 9 + x) % 240,
+                                    (x * 5 + 3 * y) % 240, (x * 7 + y * 3) % 256))
+    image.save(source)
+    source_digest = digest(source)
+    output = home / "cropped export.png"
+    log = args.output_dir / "crop.log"
+
+    with log.open("wb") as stream:
+        viewer = subprocess.Popen([args.viewer, "--", source], stdout=stream, stderr=stream,
+                                  env=image_env(home))
+        try:
+            window = wait_window(viewer, log)
+            pixels.xdo("windowsize", "--sync", str(window), "960", "680")
+            pixels.xdo("windowfocus", "--sync", str(window))
+
+            def shot():
+                data = subprocess.check_output(["import", "-window", str(window), "png:-"], timeout=5)
+                return Image.open(BytesIO(data)).convert("RGB")
+
+            def painted_bounds(size=None):
+                rgb = shot()
+                masks = [channel.point(lambda px, expected=expected: 255 if px == expected else 0)
+                         for channel, expected in zip(rgb.split(), border)]
+                box = ImageChops.multiply(ImageChops.multiply(*masks[:2]), masks[2]).getbbox()
+                return box if box and (size is None or (box[2] - box[0], box[3] - box[1]) == size) else None
+
+            pixels.poll(painted_bounds, "initial crop fixture pixels", 12)
+            pixels.key("1")
+            pixels.poll(lambda: painted_bounds((160, 120)), "ordinary original pixels before crop", 12)
+            pixels.key("r")
+            pixels.key("h")
+            left, top, _, _ = pixels.poll(lambda: painted_bounds((120, 160)), "rotated and mirrored source")
+            pixels.key("c")
+            x0, y0, x1, y1 = 14, 17, 94, 111
+            pixels.xdo("mousemove", "--window", str(window), str(left + x0), str(top + y0), "mousedown", "1")
+            pixels.xdo("mousemove", "--window", str(window), str(left + x1), str(top + y1), "mouseup", "1")
+            save(window, args.output_dir / "crop-selection.png")
+
+            def export(path):
+                pixels.key("Return")
+                time.sleep(.2)
+                pixels.key("ctrl+a")
+                pixels.xdo("type", "--clearmodifiers", "--delay", "1", str(path))
+                pixels.key("Return")
+
+            pixels.key("Return")
+            time.sleep(.15)
+            pixels.key("Escape")
+            assert not (home / "crop source-crop.png").exists()
+            export(output)
+            pixels.poll(lambda: True if output.exists() else None, "atomic cropped PNG")
+            transpose = getattr(Image, "Transpose", Image)
+            expected = image.transpose(transpose.ROTATE_270).transpose(
+                transpose.FLIP_LEFT_RIGHT).crop((x0, y0, x1, y1))
+            with Image.open(output) as cropped:
+                assert cropped.mode == "RGBA" and cropped.size == expected.size
+                assert cropped.tobytes() == expected.tobytes(), "cropped pixels or alpha changed"
+            assert digest(source) == source_digest, "crop modified its source"
+            save(window, args.output_dir / "crop-saved.png")
+
+            protected = home / "protected.png"
+            protected.write_bytes(b"keep me")
+            export(protected)
+            time.sleep(.45)
+            assert protected.read_bytes() == b"keep me"
+            assert digest(source) == source_digest
+
+            replacement = home / "replacement.png"
+            Image.new("RGB", image.size, (0, 210, 90)).save(replacement)
+            os.replace(replacement, source)
+            stale = home / "stale.png"
+            export(stale)
+            time.sleep(.45)
+            assert not stale.exists(), "a changed source was exported from a stale selection"
+            (args.output_dir / "crop.png").write_bytes(output.read_bytes())
+            return {"size": list(expected.size), "sha256": digest(output), "straight_alpha_exact": True}
+        finally:
+            close_viewer(viewer)
+
+
+def percentiles(values):
+    ordered = sorted(values)
+    return {f"p{p}_ms": ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 95, 99)}
+
+
+def memory_soak(viewer, current, duration, switch):
+    started = time.monotonic()
+    interval = 30 if duration >= 3600 else 5
+    command_at = started
+    samples = []
+    latencies = []
+
+    def sample():
+        process = Path(f"/proc/{viewer.pid}")
+        status = (process / "status").read_text()
+        rss = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("VmRSS:"))
+        children = set()
+        for task in (process / "task").iterdir():
+            try:
+                children.update((task / "children").read_text().split())
+            except FileNotFoundError:
+                # Decoder and directory workers can finish between these reads.
+                continue
+        receipt = {"elapsed_seconds": time.monotonic() - started, "viewer_rss_kib": rss,
+                   "active_children": len(children), "verified_switches": len(latencies)}
+        samples.append(receipt)
+        print(json.dumps({"memory_sample": receipt}), flush=True)
+
+    sample()
+    next_sample = started + interval
+    while time.monotonic() < started + duration:
+        current = (current + 1) % 72
+        latencies.append(switch("Right", current))
+        if time.monotonic() >= next_sample:
+            sample()
+            next_sample += interval
+        command_at += 1
+        time.sleep(max(0, command_at - time.monotonic()))
+    sample()
+    # Warmup has already completed through the sequential and paced round
+    # trips. Use the ends of the measured interval, alongside raw peak RSS.
+    count = min(10, max(1, len(samples) // 2))
+    early = statistics.median(s["viewer_rss_kib"] for s in samples[:count])
+    late = statistics.median(s["viewer_rss_kib"] for s in samples[-count:])
+    return {
+        "scope": "owned X11 actual navigation, one command per second, viewer PID RSS",
+        "elapsed_seconds": samples[-1]["elapsed_seconds"],
+        "samples": samples,
+        "early_median_kib": early,
+        "late_median_kib": late,
+        "median_growth_percent": (late / early - 1) * 100,
+        "peak_kib": max(s["viewer_rss_kib"] for s in samples),
+        "switches": {"samples_ms": latencies, **percentiles(latencies)},
+    }
+
+
+def measure_switches(exposure, args, home, images):
+    suffix = "jpg" if args.fixture == "jpeg-4k" else "png"
+    log = args.output_dir / "switches.log"
+    with log.open("wb") as stream:
+        viewer = subprocess.Popen([args.viewer, "--", images / f"frame00.{suffix}"],
+                                  stdout=stream, stderr=stream, env=image_env(home))
+        try:
+            window = wait_window(viewer, log)
+            pixels.xdo("windowsize", "--sync", str(window), "960", "680")
+            pixels.xdo("windowfocus", "--sync", str(window))
+            pixels.wait_pixels(exposure, window, colors(0))
+
+            def switch(key, target):
+                started = time.monotonic_ns()
+                pixels.key(key)
+                reached = pixels.poll(lambda: matches(exposure, window, [(480, 375, colors(target))]),
+                                      f"rendered image {target}")
+                return (reached - started) / 1e6
+
+            # A round trip ensures the initial directory scan has resolved
+            # the next image before we start timing normal navigation.
+            switch("Right", 1)
+            switch("Left", 0)
+            consecutive = [switch("Right", target) for target in range(1, args.switch_trials + 1)]
+            neighbors = []
+            for step in range(args.switch_trials):
+                time.sleep(.18)
+                direction = step % 2 == 0
+                neighbors.append(switch("Right" if direction else "Left", args.switch_trials + int(direction)))
+            result = {
+                "scope": "owned X11 key request to verified image pixels after initial directory scan",
+                "consecutive": {"samples_ms": consecutive, **percentiles(consecutive)},
+                "paced_neighbors": {"between_commands_ms": 180, "samples_ms": neighbors, **percentiles(neighbors)},
+            }
+            if args.memory_soak_seconds:
+                result["memory_soak"] = memory_soak(
+                    viewer, args.switch_trials + len(neighbors) % 2, args.memory_soak_seconds, switch)
+            return result
+        finally:
+            close_viewer(viewer)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--viewer", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--trials", type=int, default=3, choices=range(1, 31))
+    parser.add_argument("--switch-trials", type=int, default=0, choices=range(65),
+                        help="Measure sequential and paced adjacent navigation")
+    parser.add_argument("--navigation-only", action="store_true",
+                        help="Run the switching benchmark against either repository version")
+    parser.add_argument("--source-revision", help="Revision used to build the measured binary")
+    parser.add_argument("--memory-soak-seconds", type=int, default=0,
+                        help="Keep navigating for this many seconds and record viewer RSS")
     parser.add_argument("--fixture", choices=("png", "jpeg-4k"), default="png")
     parser.add_argument("--private-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.navigation_only and not args.switch_trials:
+        parser.error("--navigation-only requires --switch-trials greater than zero")
+    if args.memory_soak_seconds and not (args.navigation_only and 10 <= args.memory_soak_seconds <= 86400):
+        parser.error("A memory soak requires --navigation-only and a duration of 10 to 86400 seconds")
     args.viewer = args.viewer.resolve(strict=True)
     if not args.private_child:
         with tempfile.TemporaryDirectory(prefix="jwm-gallery-display-") as temporary:
@@ -197,7 +398,8 @@ def main():
                 env.pop(name, None)
             subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp",
                             "dbus-run-session", "--", sys.executable, __file__,
-                            *sys.argv[1:], "--private-child"], check=True, env=env, timeout=180)
+                            *sys.argv[1:], "--private-child"], check=True, env=env,
+                           timeout=180 + args.memory_soak_seconds)
         return
     from PIL import Image
     os.environ["JWM_FILE_PREVIEW_PRIVATE_DISPLAY"] = os.environ["DISPLAY"]
@@ -212,15 +414,24 @@ def main():
         for index in range(72):
             Image.new("RGB", dimensions, colors(index)).save(images / f"frame{index:02}.{suffix}")
         with pixels.capture() as exposure:
-            samples = [run_one(exposure, args, home, images, trial) for trial in range(args.trials)]
-            verify_mirror(exposure, args, home)
-    ordered = sorted(samples)
-    data = {"status": "passed", "cases": ["grid", "end-enter", "filmstrip click", "escape", "source replacement", "mirror"],
-            "scope": "warm files, fresh viewer process, key to all 24 first-page X11 window pixels",
-            "fixture": {"kind": args.fixture, "dimensions": dimensions, "files": 72},
-            "physical_refresh_verified": False, "samples_ms": samples,
-            "p95_ms": ordered[math.ceil(.95 * len(ordered))-1],
+            if not args.navigation_only:
+                samples = [run_one(exposure, args, home, images, trial) for trial in range(args.trials)]
+                verify_mirror(exposure, args, home)
+                crop = verify_crop(args, home)
+            switching = measure_switches(exposure, args, home, images) if args.switch_trials else None
+    data = {"status": "passed", "fixture": {"kind": args.fixture, "dimensions": dimensions, "files": 72},
+            "source_revision": args.source_revision,
+            "physical_refresh_verified": False,
             "binary_sha256": hashlib.sha256(args.viewer.read_bytes()).hexdigest()}
+    if not args.navigation_only:
+        data.update({"cases": ["grid", "end-enter", "filmstrip click", "escape", "source replacement", "mirror", "crop export"],
+                     "scope": "warm files, fresh viewer process, key to all 24 first-page X11 window pixels",
+                     "crop": crop, "samples_ms": samples, **percentiles(samples)})
+    if switching:
+        data["switching"] = switching
+        cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), platform.machine())
+        data["environment"] = {"cpu": cpu, "architecture": platform.machine(), "kernel": platform.release()}
     (args.output_dir / "report.json").write_text(json.dumps(data, indent=2) + "\n")
     print(json.dumps(data))
 

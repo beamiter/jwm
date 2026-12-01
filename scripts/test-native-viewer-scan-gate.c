@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,4 +48,21 @@ int open64(const char *name, int flags, ...) {
         return real_open(name, flags, mode);
     }
     return real_open(name, flags);
+}
+
+ssize_t pread64(int fd, void *buffer, size_t size, off64_t offset) {
+    ssize_t (*real_pread64)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
+    const char *target = getenv("JWM_TEST_ATTACHMENT_FILE");
+    const char *entered = getenv("JWM_TEST_ATTACHMENT_ENTERED");
+    const char *release = getenv("JWM_TEST_ATTACHMENT_RELEASE");
+    if (target && entered && release) {
+        char descriptor[64], source[PATH_MAX];
+        snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
+        ssize_t length = readlink(descriptor, source, sizeof(source) - 1);
+        if (length >= 0) {
+            source[length] = '\0';
+            if (!strcmp(source, target)) hold(entered, release);
+        }
+    }
+    return real_pread64(fd, buffer, size, offset);
 }

@@ -1,4 +1,5 @@
 use gtk::prelude::*;
+use jwm_music::effects::{ReplayGain, Settings as EffectSettings};
 use jwm_music::gapless::{PreparedGapless, QueueToken};
 use jwm_music::lyrics::{
     self, Document as LyricsDocument, Reply as LyricsReply, Request as LyricsRequest,
@@ -679,6 +680,127 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     controls.append(&stop);
     controls.append(&seek);
     controls.append(&volume);
+    let effects_button = gtk::MenuButton::new();
+    effects_button.set_label("Audio effects");
+    let effects_popover = gtk::Popover::new();
+    let effects_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    effects_box.set_margin_top(12);
+    effects_box.set_margin_bottom(12);
+    effects_box.set_margin_start(12);
+    effects_box.set_margin_end(12);
+    let rg_label = gtk::Label::new(Some("_ReplayGain"));
+    rg_label.set_use_underline(true);
+    rg_label.set_xalign(0.);
+    let rg_modes = [
+        gtk::ToggleButton::with_label("Off"),
+        gtk::ToggleButton::with_label("Track"),
+        gtk::ToggleButton::with_label("Album"),
+    ];
+    rg_modes[1].set_group(Some(&rg_modes[0]));
+    rg_modes[2].set_group(Some(&rg_modes[0]));
+    rg_modes[0].set_active(true);
+    rg_label.set_mnemonic_widget(Some(&rg_modes[0]));
+    effects_box.append(&rg_label);
+    let rg_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rg_row.add_css_class("linked");
+    for mode in &rg_modes {
+        rg_row.append(mode);
+    }
+    effects_box.append(&rg_row);
+    let mut eq_sliders = Vec::new();
+    for name in ["Bass (100 Hz)", "Mid (1.1 kHz)", "Treble (11 kHz)"] {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let label = gtk::Label::new(Some(name));
+        label.set_width_chars(16);
+        label.set_xalign(0.);
+        let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -24., 12., 0.5);
+        slider.set_width_request(220);
+        slider.set_value(0.);
+        slider.set_tooltip_text(Some(name));
+        slider.set_format_value_func(|_, value| format!("{value:+.1} dB"));
+        row.append(&label);
+        row.append(&slider);
+        effects_box.append(&row);
+        eq_sliders.push(slider);
+    }
+    let effects_status = gtk::Label::new(Some("Neutral"));
+    effects_status.set_xalign(0.);
+    effects_status.set_wrap(true);
+    effects_status.set_max_width_chars(48);
+    let effects_reset = gtk::Button::with_label("Reset audio effects");
+    effects_box.append(&effects_reset);
+    effects_box.append(&effects_status);
+    effects_popover.set_child(Some(&effects_box));
+    effects_button.set_popover(Some(&effects_popover));
+    controls.append(&effects_button);
+    let effects_updating = Rc::new(Cell::new(false));
+    let effect_settings = Rc::new(Cell::new(EffectSettings::default()));
+    for (index, slider) in eq_sliders.iter().enumerate() {
+        let engine = Rc::clone(&engine);
+        let settings = Rc::clone(&effect_settings);
+        let status = effects_status.clone();
+        let updating = Rc::clone(&effects_updating);
+        slider.connect_value_changed(move |slider| {
+            if updating.get() {
+                return;
+            }
+            let mut next = settings.get();
+            next.bands_db[index] = slider.value();
+            match engine.set_effects(next) {
+                Ok(()) => settings.set(next),
+                Err(error) => status.set_text(&error),
+            }
+        });
+    }
+    for (index, mode) in rg_modes.iter().enumerate() {
+        let engine = Rc::clone(&engine);
+        let settings = Rc::clone(&effect_settings);
+        let status = effects_status.clone();
+        let updating = Rc::clone(&effects_updating);
+        mode.connect_toggled(move |mode| {
+            if updating.get() || !mode.is_active() {
+                return;
+            }
+            let replay_gain = match index {
+                1 => ReplayGain::Track,
+                2 => ReplayGain::Album,
+                _ => ReplayGain::Off,
+            };
+            let next = EffectSettings {
+                replay_gain,
+                ..settings.get()
+            };
+            match engine.set_effects(next) {
+                Ok(()) => settings.set(next),
+                Err(error) => status.set_text(&error),
+            }
+        });
+    }
+    {
+        let engine = Rc::clone(&engine);
+        let mode = rg_modes[0].clone();
+        let sliders = eq_sliders.clone();
+        let settings = Rc::clone(&effect_settings);
+        let status = effects_status.clone();
+        let updating = Rc::clone(&effects_updating);
+        effects_reset.connect_clicked(move |_| {
+            if let Err(error) = engine.set_effects(EffectSettings::default()) {
+                status.set_text(&error);
+                return;
+            }
+            settings.set(EffectSettings::default());
+            updating.set(true);
+            mode.set_active(true);
+            for slider in &sliders {
+                slider.set_value(0.);
+            }
+            updating.set(false);
+        });
+    }
+    if let Err(error) = engine.effects() {
+        effects_button.set_sensitive(false);
+        effects_button.set_tooltip_text(Some(&format!("Audio effects unavailable: {error}")));
+    }
     layout.append(&controls);
     let lyrics_frame = gtk::Frame::new(Some("Local lyrics"));
     let lyrics_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1679,6 +1801,32 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         }
         if let Some(service) = &mpris {
             service.publish();
+        }
+        if let Ok(snapshot) = engine.effects() {
+            let text = match snapshot.settings.replay_gain {
+                ReplayGain::Off => {
+                    if snapshot.peak_protection {
+                        "Equalizer active · peak protection".to_owned()
+                    } else {
+                        "Neutral".to_owned()
+                    }
+                }
+                _ => match snapshot.gain_db {
+                    Some(gain) => format!(
+                        "{} gain {gain:+.1} dB · applied {:+.1} dB · peak protection",
+                        if snapshot.album_gain {
+                            "Album"
+                        } else {
+                            "Track"
+                        },
+                        snapshot.applied_db
+                    ),
+                    None => "ReplayGain unavailable for this track · peak protection".to_owned(),
+                },
+            };
+            if effects_status.text().as_str() != text {
+                effects_status.set_text(&text);
+            }
         }
         if (volume.value() - engine.current_volume()).abs() > 0.0001 {
             volume.set_value(engine.current_volume());

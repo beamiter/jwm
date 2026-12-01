@@ -102,11 +102,21 @@ changing navigation or the clipboard. Saves keep their existing ordered durabili
 confirmation. Fenced and inline code examples are excluded from knowledge links
 and document-ID metadata.
 
+In a managed notebook, use **Ctrl+Shift+A** to import a file and insert a
+portable relative Markdown link at the caret. The private `.jwm-attachments`
+directory stores immutable SHA-256 objects. Files with identical bytes share
+one object. Keep this directory with the notebook when moving its Markdown.
+Ctrl+Enter inside a link opens a verified read-only text or byte preview. The
+background import and open jobs check source identity and can be cancelled.
+Each attachment can be up to 64 MiB. The notebook store is limited to 256 MiB
+and 1024 objects. Stored objects are retained for history and external links.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+L | Copy stable wiki link, adding document metadata on first use |
-| Ctrl+Enter | Follow stable wiki link at the caret |
+| Ctrl+Enter | Open the stable wiki link or attachment link at the caret |
 | Ctrl+Shift+B | Show backlinks in notebook results |
+| Ctrl+Shift+A | Import a managed notebook attachment |
 | Ctrl+N | New note |
 | Ctrl+O | Open text file in another window |
 | Ctrl+S | Save |
@@ -182,6 +192,15 @@ PNG, JPEG, WebP, GIF, BMP, TIFF, ICO and PNM/PPM/PGM/PBM/PAM are supported.
 Animated formats display their first frame. Rotation and mirroring change only
 the view.
 
+Press **C** to start a crop with a centered selection. Drag a new selection over
+the image, or use the arrow keys to move it one pixel at a time. Hold Shift with
+the arrow keys to resize. The selection stays tied to the image when zooming,
+panning, rotating or mirroring. Press Enter or Ctrl+Shift+S to save an RGBA PNG
+with the current rotation and mirroring, or press Escape to leave crop mode.
+Export checks the source version again, writes a separate file and rejects an
+existing destination. The crop budget is 64 MiB of RGBA pixels. The destination
+filesystem needs anonymous temporary file and hard-link support for atomic publication.
+
 Use **G** for the thumbnail grid or **T** for the filmstrip. The grid scrolls
 with the wheel. Its arrow keys, Page Up/Down and Home/End move focus without
 decoding a full-size image. Enter or a click opens the chosen tile. Escape
@@ -205,6 +224,7 @@ and uses at most 12 MiB for its in-memory thumbnail cache.
 | F / 0 | Fit to window |
 | R | Rotate clockwise |
 | H / V | Mirror horizontally / vertically in the view |
+| C / Enter / Esc | Start crop / save cropped PNG / leave crop mode |
 | G / T | Toggle grid / filmstrip |
 | F11 / Escape | Toggle / leave fullscreen |
 | Ctrl + scroll | Zoom around the pointer; image edges limit panning |

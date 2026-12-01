@@ -25,11 +25,13 @@ if not args.private_bus_child:
             result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
                 __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
         finally:
-            # The document portal may leave its private FUSE mount after the
-            # test bus exits. Release only this test's runtime mount.
+            # Portal and GVfs services may leave disconnected FUSE mounts
+            # after the private bus exits. Release only this test's mounts.
             unmount=shutil.which("fusermount3") or shutil.which("fusermount")
             if unmount:
-                subprocess.run([unmount,"-u","-z",str(runtime/"doc")],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                for mount in ("doc", "gvfs"):
+                    subprocess.run([unmount, "-u", "-z", str(runtime / mount)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise SystemExit(result)
 
 import pyatspi

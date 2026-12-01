@@ -1,5 +1,5 @@
-use crate::neighbors_until_cancelled;
-use cairo::{Format, ImageSurface};
+use crate::{neighbors_until_cancelled, ui::Rect};
+use cairo::{Format, ImageSurface, Matrix};
 use jwm_content_core::{ByteCache, FileVersion};
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+mod crop;
 mod gallery;
 mod worker;
 pub(crate) use gallery::GridMove;
@@ -272,6 +273,13 @@ struct PrefetchWorker {
     cancelled: Arc<AtomicBool>,
 }
 
+struct CropExport {
+    generation: u64,
+    target: PathBuf,
+    result: Receiver<Result<(), String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
 type LoadResult = (
     Result<(PreparedImage, Option<FileVersion>), String>,
     Option<PathBuf>,
@@ -309,6 +317,10 @@ pub(crate) struct Viewer {
     pub status: String,
     pub message: String,
     pub(crate) gallery: gallery::Gallery,
+    shown_version: Option<FileVersion>,
+    crop: Option<crop::Selection>,
+    crop_export: Option<CropExport>,
+    crop_notice: Option<String>,
     generation: u64,
     worker: Option<Receiver<LoadResult>>,
     decode_cancelled: Option<Arc<AtomicBool>>,
@@ -341,6 +353,10 @@ impl Viewer {
                 "打开或拖入图片\nCtrl+O 打开 · ← → 切换 · Home/End 首末 · F 适应窗口 · F11 全屏"
                     .into(),
             gallery: gallery::Gallery::new(),
+            shown_version: None,
+            crop: None,
+            crop_export: None,
+            crop_notice: None,
             generation: 0,
             worker: None,
             decode_cancelled: None,
@@ -426,6 +442,9 @@ impl Viewer {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
+        self.reset_crop();
+        self.crop_notice = None;
+        self.shown_version = None;
         if let Some(cancelled) = &self.decode_cancelled {
             cancelled.store(true, Ordering::Relaxed);
         }
@@ -510,14 +529,16 @@ impl Viewer {
             || self.scanner.is_some()
             || self.prefetch.is_some()
             || self.gallery.loading()
+            || self.crop_export.is_some()
     }
     pub fn poll(&mut self) -> bool {
         let decoded = self.poll_decode();
         let scanned = self.poll_scan();
         let thumbnail = self.gallery.poll();
+        let exported = self.poll_crop_export();
         self.poll_prefetch();
         self.start_prefetch();
-        scanned || decoded || thumbnail
+        scanned || decoded || thumbnail || exported
     }
     fn poll_prefetch(&mut self) {
         let Some(worker) = &self.prefetch else {
@@ -619,6 +640,7 @@ impl Viewer {
         {
             Ok((image, version)) => {
                 self.image = Some(image);
+                self.shown_version = version;
                 if let (Some(path), Some(version)) = (self.paths.get(self.index), version) {
                     jwm_content_recent::publish(
                         path.clone(),
@@ -684,6 +706,220 @@ impl Viewer {
         } else {
             (image.height() as f64, image.width() as f64)
         }
+    }
+
+    pub fn image_transform(&self, area: Rect) -> Option<Matrix> {
+        let image = self.image.as_ref()?;
+        let scale = self.scale(area.w, area.h);
+        let (x, y) = self.paint_center((
+            area.x + area.w / 2. + self.pan.0,
+            area.y + area.h / 2. + self.pan.1,
+        ));
+        let mut matrix = Matrix::identity();
+        matrix.translate(x, y);
+        matrix.scale(scale, scale);
+        matrix.rotate(f64::from(self.rotation) * std::f64::consts::FRAC_PI_2);
+        matrix.scale(
+            if self.flip_x { -1. } else { 1. },
+            if self.flip_y { -1. } else { 1. },
+        );
+        matrix.translate(
+            -f64::from(image.width()) / 2.,
+            -f64::from(image.height()) / 2.,
+        );
+        Some(matrix)
+    }
+
+    pub fn cropping(&self) -> bool {
+        self.crop.is_some()
+    }
+
+    pub fn can_export_crop(&self) -> bool {
+        self.crop.is_some() && self.shown_version.is_some() && self.crop_export.is_none()
+    }
+
+    pub fn toggle_crop(&mut self) {
+        if self.cropping() {
+            self.reset_crop();
+        } else if let Some(image) = &self.image
+            && self.shown_version.is_some()
+            && !self.gallery.grid
+        {
+            self.crop = Some(crop::Selection::centered(image));
+            self.crop_notice = None;
+        }
+    }
+
+    pub fn reset_crop(&mut self) {
+        self.crop = None;
+        self.crop_notice = None;
+        if let Some(export) = &self.crop_export {
+            export.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn image_extent(&self) -> Option<(u32, u32)> {
+        self.image
+            .as_ref()
+            .map(|image| (image.width() as u32, image.height() as u32))
+    }
+
+    pub fn crop_begin(&mut self, area: Rect, cursor: (f64, f64)) {
+        if let (Some(transform), Some(extent), Some(crop)) = (
+            self.image_transform(area),
+            self.image_extent(),
+            &mut self.crop,
+        ) {
+            crop.begin(&transform, cursor, extent);
+            self.crop_notice = None;
+        }
+    }
+
+    pub fn crop_drag(&mut self, area: Rect, cursor: (f64, f64)) {
+        if let (Some(transform), Some(extent), Some(crop)) = (
+            self.image_transform(area),
+            self.image_extent(),
+            &mut self.crop,
+        ) {
+            crop.drag(&transform, cursor, extent);
+        }
+    }
+
+    pub fn crop_release(&mut self) {
+        if let Some(crop) = &mut self.crop {
+            crop.release();
+        }
+    }
+
+    pub fn crop_nudge(&mut self, (dx, dy): (i32, i32), resize: bool) {
+        if let (Some(extent), Some(crop)) = (self.image_extent(), &mut self.crop) {
+            let delta = if resize {
+                if self.rotation.is_multiple_of(2) {
+                    (dx, dy)
+                } else {
+                    (dy, dx)
+                }
+            } else {
+                let (x, y) = match self.rotation {
+                    0 => (dx, dy),
+                    1 => (dy, -dx),
+                    2 => (-dx, -dy),
+                    _ => (-dy, dx),
+                };
+                (
+                    if self.flip_x { -x } else { x },
+                    if self.flip_y { -y } else { y },
+                )
+            };
+            crop.nudge(delta, resize, extent);
+            self.crop_notice = None;
+        }
+    }
+
+    pub fn draw_crop(&self, context: &cairo::Context, area: Rect, transform: &Matrix) {
+        if let (Some(extent), Some(selection)) = (self.image_extent(), &self.crop) {
+            selection.draw(context, transform, area, extent);
+        }
+    }
+
+    pub fn crop_status(&self) -> Option<String> {
+        if self.crop_export.is_some() {
+            return Some("正在导出裁剪 PNG…".into());
+        }
+        if let Some(notice) = &self.crop_notice {
+            return Some(notice.clone());
+        }
+        self.crop.as_ref().map(|selection| {
+            let (width, height) = self.crop_plan(selection.pixels).dimensions();
+            format!("裁剪 {width} × {height} · 拖动选区 · 方向键移动 · Shift+方向键调整 · Enter 另存 · Esc 取消")
+        })
+    }
+
+    pub fn crop_destination(&self) -> Option<PathBuf> {
+        let source = self.paths.get(self.index)?;
+        let mut name = source.file_stem()?.to_os_string();
+        name.push("-crop.png");
+        Some(source.with_file_name(name))
+    }
+
+    fn crop_plan(&self, pixels: crop::Pixels) -> crop::CropPlan {
+        crop::CropPlan {
+            pixels,
+            rotation: self.rotation,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+        }
+    }
+
+    pub fn export_crop(&mut self, mut target: PathBuf) -> Result<(), String> {
+        let Some((selection, version, source)) = self
+            .crop
+            .as_ref()
+            .zip(self.shown_version)
+            .and_then(|(selection, version)| {
+                self.paths
+                    .get(self.index)
+                    .map(|path| (selection, version, path.clone()))
+            })
+        else {
+            return Err("请先选取裁剪区域。".into());
+        };
+        if self.crop_export.is_some() {
+            return Err("请等当前导出结束。".into());
+        }
+        let plan = self.crop_plan(selection.pixels);
+        if !plan.valid() {
+            return Err("裁剪范围超过 1600 万像素。".into());
+        }
+        match target.extension() {
+            None => {
+                target.set_extension("png");
+            }
+            Some(extension) if extension.eq_ignore_ascii_case("png") => {}
+            _ => return Err("请选择 .png 文件名。".into()),
+        }
+        let (send, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancelled);
+        let worker_target = target.clone();
+        std::thread::Builder::new()
+            .name("jwm-crop-export".into())
+            .spawn(move || {
+                let _ = send.send(crop::export(
+                    &source,
+                    version,
+                    &worker_target,
+                    plan,
+                    &worker_cancel,
+                ));
+            })
+            .map_err(|error| error.to_string())?;
+        self.crop_export = Some(CropExport {
+            generation: self.generation,
+            target,
+            result,
+            cancelled,
+        });
+        Ok(())
+    }
+
+    fn poll_crop_export(&mut self) -> bool {
+        let Some(export) = &self.crop_export else {
+            return false;
+        };
+        let result = match export.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("裁剪导出异常结束。".into()),
+            Ok(result) => result,
+        };
+        if export.generation == self.generation {
+            self.crop_notice = Some(match result {
+                Ok(()) => format!("已另存 PNG · {}", export.target.display()),
+                Err(error) => format!("无法另存裁剪：{error}"),
+            });
+        }
+        self.crop_export = None;
+        true
     }
     fn fit_scale(&self, width: f64, height: f64) -> f64 {
         let (w, h) = self.dimensions();
@@ -832,6 +1068,9 @@ fn surface(decoded: PreparedImage) -> Result<ImageSurface, String> {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        if let Some(export) = &self.crop_export {
+            export.cancelled.store(true, Ordering::Relaxed);
+        }
         if let Some(cancelled) = &self.decode_cancelled {
             cancelled.store(true, Ordering::Relaxed);
         }

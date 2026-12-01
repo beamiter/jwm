@@ -108,3 +108,18 @@ G_DEBUG=fatal-criticals xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/
 ```
 
 Offset behavior follows the positive-advance convention used by [lrc-file-parser](https://github.com/lyswhut/lrc-file-parser/blob/master/src/index.ts).
+
+## ReplayGain and equalizer
+
+Audio effects starts neutral for each application session. Off, Track and Album modes select ReplayGain behavior. Album mode prefers actual album gain/peak tags and falls back to actual track metadata. Streams without a supported gain tag keep zero gain. The native panel reports the received and applied gain, with unavailable metadata shown explicitly. Stream-start events reset the previous file's tags, including during queue handover.
+
+The three-band equalizer exposes 100 Hz bass, 1.1 kHz mid and 11 kHz treble gains from −24 to +12 dB. Reset audio effects returns all bands and ReplayGain to neutral. Settings reject nonfinite or out-of-range band values. ReplayGain accepts finite standard GStreamer track/album gain tags from −60 to +60 dB and valid positive normalized peak tags. Effective amplification is capped at +20 dB and reduced further for the advertised peak. The final floating-point limiter protects enabled processing, including EQ boosts. Master playbin volume and MPRIS Volume remain independent.
+
+The optional filter uses GStreamer audioconvert, equalizer-3bands, volume and rglimiter. When its plugins are absent, playback retains its original neutral pipeline and the effects control is disabled with a reason. Effects operate in floating-point audio and keep a constant filter route during configuration changes. Controls are applied within the current pipeline, preserving supported indexed gapless handover. The new effects remain session settings and leave media files and catalog metadata unchanged.
+
+The rendered witness decodes real FLAC ReplayGain tags into an appsink, measures Track gain at 0.5× RMS, Album at 0.25×, and verifies independent master volume and missing-tag reset on a reused engine. Frequency fixtures measure a +12 dB bass control at approximately 3.44× RMS at 50 Hz versus 1.0002× at 5 kHz. A boosted fixture remains finite with peak below full scale. Neutral gapless sample comparisons remain active, and an effects-enabled three-track case verifies exact frame count and continuous running-time. The owned GTK test operates the real effects controls and checks source changes and MPRIS Volume.
+
+```sh
+G_DEBUG=fatal-criticals cargo +1.92.0 test --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app -- --nocapture --test-threads=1
+G_DEBUG=fatal-criticals xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/effects-smoke.py
+```

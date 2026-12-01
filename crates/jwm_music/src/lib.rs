@@ -1,5 +1,7 @@
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "audio")]
+pub mod effects;
 // Persistent, explicitly scoped local Music catalog. Index rows are observations,
 // never authority to modify or play a file without checking its current path.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};

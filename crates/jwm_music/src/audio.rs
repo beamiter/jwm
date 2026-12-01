@@ -48,6 +48,7 @@ pub struct Engine {
     group: Cell<Option<gst::GroupId>>,
     handover: RefCell<Option<Handover>>,
     deferred: Cell<Option<DeferredSeek>>,
+    effects: Result<crate::effects::Effects, String>,
 }
 impl Engine {
     pub fn new(silent: bool) -> Result<Self, String> {
@@ -59,6 +60,10 @@ impl Engine {
             .build()
             .map_err(|e| e.to_string())?;
         pipeline.set_property("video-sink", video);
+        let effects = crate::effects::Effects::new();
+        if let Ok(effects) = &effects {
+            pipeline.set_property("audio-filter", &effects.bin);
+        }
         if silent {
             let audio = gst::ElementFactory::make("fakesink")
                 .property("sync", true)
@@ -129,6 +134,7 @@ impl Engine {
         });
         Ok(Self {
             pipeline,
+            effects,
             gapless,
             gapless_ready,
             group: Cell::new(None),
@@ -160,6 +166,9 @@ impl Engine {
         };
         self.invalidate_prepared();
         self.reset_to_null()?;
+        if let Ok(effects) = &self.effects {
+            effects.reset_source();
+        }
         {
             let mut gapless = self
                 .gapless
@@ -380,6 +389,15 @@ impl Engine {
     pub fn can_seek(&self) -> bool {
         let mut query = gst::query::Seeking::new(gst::Format::Time);
         self.pipeline.query(&mut query) && query.result().0
+    }
+    pub fn effects(&self) -> Result<crate::effects::Snapshot, String> {
+        self.effects
+            .as_ref()
+            .map(|effects| effects.snapshot())
+            .map_err(Clone::clone)
+    }
+    pub fn set_effects(&self, settings: crate::effects::Settings) -> Result<(), String> {
+        self.effects.as_ref().map_err(Clone::clone)?.set(settings)
     }
     pub fn current_volume(&self) -> f64 {
         self.pipeline.property("volume")
@@ -684,9 +702,30 @@ mod gapless_tests {
             continuity_witness(2, 1, rate);
         }
     }
+    #[test]
+    fn processed_three_source_queue_keeps_frames_and_running_time() {
+        continuity_with_settings(
+            3,
+            1,
+            44100,
+            crate::effects::Settings {
+                replay_gain: crate::effects::ReplayGain::Track,
+                bands_db: [6., -3., 2.],
+            },
+        );
+    }
     fn continuity_witness(tracks: usize, channels: u16, rate: u32) {
+        continuity_with_settings(tracks, channels, rate, crate::effects::Settings::default());
+    }
+    fn continuity_with_settings(
+        tracks: usize,
+        channels: u16,
+        rate: u32,
+        settings: crate::effects::Settings,
+    ) {
+        let processed = settings.bands_db.iter().any(|gain| *gain != 0.);
         let root = std::env::temp_dir().join(format!(
-            "jwm-gapless-witness-{tracks}-{channels}-{rate}-{}",
+            "jwm-gapless-witness-{tracks}-{channels}-{rate}-{processed}-{}",
             std::process::id()
         ));
         let music = root.join("music");
@@ -719,6 +758,7 @@ mod gapless_tests {
             u64::from(rate) / 2
         );
         let engine = Engine::new(true).unwrap();
+        engine.set_effects(settings).unwrap();
         let captured = capture(&engine, channels, rate);
         engine
             .open_indexed(source.file, "Playing", Some(from), Some(prepared))
@@ -797,13 +837,17 @@ mod gapless_tests {
             })
             .collect();
         assert_eq!(expected.len(), samples.len());
-        assert!(
-            samples
-                .iter()
-                .zip(&expected)
-                .all(|(actual, expected)| (i32::from(*actual) - i32::from(*expected)).abs() <= 2),
-            "decoded nonrepeating PCM sequence changed across a boundary"
-        );
+        if !processed {
+            assert!(
+                samples
+                    .iter()
+                    .zip(&expected)
+                    .all(
+                        |(actual, expected)| (i32::from(*actual) - i32::from(*expected)).abs() <= 2
+                    ),
+                "decoded nonrepeating PCM sequence changed across a boundary"
+            );
+        }
         let max_gap = captured
             .buffers
             .windows(2)
@@ -832,7 +876,7 @@ mod gapless_tests {
         );
         println!(
             "GAPLESS_WITNESS {}",
-            serde_json::json!({"format":"PCM16LE","channels":channels,"rate":rate,"tracks":tracks,"handovers":handovers,"compared_source_samples":true,"frames":samples.len()/usize::from(channels),"max_running_time_gap_ns":max_gap,"max_buffer_lateness_ns":max_lateness,"duration_ns":captured.buffers.last().unwrap().1})
+            serde_json::json!({"format":"PCM16LE","channels":channels,"rate":rate,"tracks":tracks,"handovers":handovers,"compared_source_samples":!processed,"effects_enabled":processed,"frames":samples.len()/usize::from(channels),"max_running_time_gap_ns":max_gap,"max_buffer_lateness_ns":max_lateness,"duration_ns":captured.buffers.last().unwrap().1})
         );
         drop(captured);
         drop(engine);
@@ -1134,5 +1178,361 @@ mod gapless_guard_tests {
         drop(engine);
         drop(fixture.library);
         std::fs::remove_dir_all(fixture.root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod effects_render_tests {
+    use super::*;
+    use crate::effects::{ReplayGain, Settings};
+    use std::path::Path;
+    fn fixture(root: &Path, name: &str, frequency: u32, boost: bool, tags: bool) -> PathBuf {
+        let path = root.join(name);
+        let mut command = std::process::Command::new("ffmpeg");
+        command.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={frequency}:duration=1.2:sample_rate=44100"),
+        ]);
+        if boost {
+            command.args(["-af", "volume=7.6"]);
+        }
+        if tags {
+            command.args([
+                "-metadata",
+                "REPLAYGAIN_TRACK_GAIN=-6.0206 dB",
+                "-metadata",
+                "REPLAYGAIN_ALBUM_GAIN=-12.0412 dB",
+                "-metadata",
+                "REPLAYGAIN_TRACK_PEAK=0.125",
+                "-metadata",
+                "REPLAYGAIN_ALBUM_PEAK=0.125",
+            ]);
+        }
+        assert!(command.arg(&path).status().unwrap().success());
+        path
+    }
+    fn render(
+        path: &Path,
+        settings: Settings,
+        volume: f64,
+    ) -> (Vec<f32>, crate::effects::Snapshot) {
+        let engine = Engine::new(true).unwrap();
+        render_existing(&engine, path, settings, volume)
+    }
+    fn render_existing(
+        engine: &Engine,
+        path: &Path,
+        settings: Settings,
+        volume: f64,
+    ) -> (Vec<f32>, crate::effects::Snapshot) {
+        engine.set_effects(settings).unwrap();
+        engine.volume(volume);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&samples);
+        let sink = gst::ElementFactory::make("appsink")
+            .property("sync", false)
+            .property("emit-signals", true)
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "F32LE")
+                    .field("rate", 44100i32)
+                    .field("channels", 1i32)
+                    .field("layout", "interleaved")
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        sink.connect("new-sample", false, move |values| {
+            let sink = values[0].get::<gst::Element>().unwrap();
+            let sample = sink
+                .emit_by_name::<Option<gst::Sample>>("pull-sample", &[])
+                .unwrap();
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            captured.lock().unwrap().extend(
+                map.as_slice()
+                    .chunks_exact(4)
+                    .map(|sample| f32::from_le_bytes(sample.try_into().unwrap())),
+            );
+            Some(gst::FlowReturn::Ok.to_value())
+        });
+        engine.pipeline.set_property("audio-sink", sink);
+        engine.open(File::open(path).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(message) = engine.poll() {
+                assert_eq!(message, "Playback finished");
+            }
+            if engine.take_finished() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!((engine.current_volume() - volume).abs() < 0.000001);
+        let result = samples.lock().unwrap().clone();
+        assert!(result.len() > 40000);
+        (result, engine.effects().unwrap())
+    }
+    fn rms(samples: &[f32]) -> f64 {
+        let samples = &samples[8820..samples.len() - 4410];
+        (samples
+            .iter()
+            .map(|value| f64::from(*value).powi(2))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt()
+    }
+    #[test]
+    fn real_replaygain_tags_render_track_album_and_separate_master_volume() {
+        let root = std::env::temp_dir().join(format!("jwm-rg-render-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tagged = fixture(&root, "tagged.flac", 440, false, true);
+        let (neutral, _) = render(&tagged, Settings::default(), 1.);
+        let (track, snapshot) = render(
+            &tagged,
+            Settings {
+                replay_gain: ReplayGain::Track,
+                ..Default::default()
+            },
+            1.,
+        );
+        assert!(
+            snapshot
+                .gain_db
+                .is_some_and(|gain| (gain + 6.0206).abs() < 0.01)
+        );
+        let track_ratio = rms(&track) / rms(&neutral);
+        assert!(
+            (track_ratio - 0.5).abs() < 0.005,
+            "track ratio {track_ratio}"
+        );
+        let (album, snapshot) = render(
+            &tagged,
+            Settings {
+                replay_gain: ReplayGain::Album,
+                ..Default::default()
+            },
+            1.,
+        );
+        assert!(snapshot.album_gain);
+        let album_ratio = rms(&album) / rms(&neutral);
+        assert!((album_ratio - 0.25).abs() < 0.005);
+        let (quiet, _) = render(
+            &tagged,
+            Settings {
+                replay_gain: ReplayGain::Track,
+                ..Default::default()
+            },
+            0.5,
+        );
+        assert!((rms(&quiet) / rms(&neutral) - 0.25).abs() < 0.005);
+        let track_only = root.join("track-only.flac");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-i"])
+                .arg(&tagged)
+                .args([
+                    "-map_metadata",
+                    "-1",
+                    "-metadata",
+                    "REPLAYGAIN_TRACK_GAIN=-6.0206 dB"
+                ])
+                .arg(&track_only)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (fallback, fallback_snapshot) = render(
+            &track_only,
+            Settings {
+                replay_gain: ReplayGain::Album,
+                ..Default::default()
+            },
+            1.,
+        );
+        assert!(!fallback_snapshot.album_gain);
+        assert!((rms(&fallback) / rms(&neutral) - 0.5).abs() < 0.005);
+        let untagged = fixture(&root, "untagged.wav", 440, false, false);
+        let reused = Engine::new(true).unwrap();
+        let _ = render_existing(
+            &reused,
+            &tagged,
+            Settings {
+                replay_gain: ReplayGain::Track,
+                ..Default::default()
+            },
+            1.,
+        );
+        let (missing, snapshot) = render_existing(
+            &reused,
+            &untagged,
+            Settings {
+                replay_gain: ReplayGain::Track,
+                ..Default::default()
+            },
+            1.,
+        );
+        assert!(snapshot.gain_db.is_none());
+        assert!((rms(&missing) / rms(&neutral) - 1.).abs() < 0.005);
+        println!(
+            "REPLAYGAIN_WITNESS {}",
+            serde_json::json!({"track_rms_ratio":track_ratio,"album_rms_ratio":album_ratio,"master_volume":0.5,"metadata":"real FLAC Vorbis tags","missing_tags":"neutral"})
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn real_equalizer_changes_frequency_response_and_limits_output_peaks() {
+        let root = std::env::temp_dir().join(format!("jwm-eq-render-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let low = fixture(&root, "low.wav", 50, false, false);
+        let high = fixture(&root, "high.wav", 5000, false, false);
+        let (low_base, _) = render(&low, Settings::default(), 1.);
+        let (high_base, _) = render(&high, Settings::default(), 1.);
+        let settings = Settings {
+            bands_db: [12., 0., 0.],
+            ..Default::default()
+        };
+        let (low_boost, _) = render(&low, settings, 1.);
+        let (high_boost, _) = render(&high, settings, 1.);
+        let low_ratio = rms(&low_boost) / rms(&low_base);
+        let high_ratio = rms(&high_boost) / rms(&high_base);
+        assert!(low_ratio > 1.8, "bass response {low_ratio}");
+        assert!((high_ratio - 1.).abs() < 0.15, "high response {high_ratio}");
+        let loud = fixture(&root, "loud.wav", 1000, true, false);
+        let (limited, _) = render(
+            &loud,
+            Settings {
+                bands_db: [12., 12., 12.],
+                ..Default::default()
+            },
+            1.,
+        );
+        let peak = limited
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0f32, f32::max);
+        assert!(limited.iter().all(|value| value.is_finite()));
+        assert!(peak <= 1.000001, "limited peak {peak}");
+        for rate in [8000, 192000] {
+            let path = root.join(format!("rate-{rate}.wav"));
+            assert!(
+                std::process::Command::new("ffmpeg")
+                    .args([
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("sine=frequency=1000:duration=1.2:sample_rate={rate}")
+                    ])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let (samples, _) = render(
+                &path,
+                Settings {
+                    bands_db: [12.; 3],
+                    ..Default::default()
+                },
+                1.,
+            );
+            assert!(
+                samples
+                    .iter()
+                    .all(|sample| sample.is_finite() && sample.abs() <= 1.000001)
+            );
+        }
+        println!(
+            "EQUALIZER_WITNESS {}",
+            serde_json::json!({"bass_50hz_ratio":low_ratio,"unboosted_5khz_ratio":high_ratio,"limited_peak":peak})
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lean_effects_tests {
+    use super::*;
+    struct Removed(gst::PluginFeature);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            gst::Registry::get().add_feature(&self.0).unwrap();
+        }
+    }
+    #[test]
+    fn missing_optional_effects_plugin_preserves_neutral_playback() {
+        if std::env::var_os("JWM_TEST_MISSING_AUDIO_FACTORY").is_none() {
+            for factory in ["equalizer-3bands", "rglimiter"] {
+                let output=std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["audio::lean_effects_tests::missing_optional_effects_plugin_preserves_neutral_playback","--exact","--nocapture","--test-threads=1"])
+                    .env("JWM_TEST_MISSING_AUDIO_FACTORY",factory).output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        gst::init().unwrap();
+        let root = std::env::temp_dir().join(format!("jwm-lean-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("tone.wav");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=1"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let name = std::env::var("JWM_TEST_MISSING_AUDIO_FACTORY").unwrap();
+        for name in [name.as_str()] {
+            let factory = gst::ElementFactory::find(name).unwrap();
+            let feature = factory.upcast::<gst::PluginFeature>();
+            gst::Registry::get().remove_feature(&feature);
+            let removed = Removed(feature);
+            let engine = Engine::new(true).unwrap();
+            assert!(engine.effects().is_err());
+            assert!(
+                engine
+                    .set_effects(crate::effects::Settings::default())
+                    .is_err()
+            );
+            engine.volume(0.3);
+            engine.open(File::open(&path).unwrap()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while engine.position() < 0.05 {
+                assert!(engine.poll().is_none());
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!((engine.current_volume() - 0.3).abs() < 0.000001);
+            engine.stop();
+            drop(engine);
+            drop(removed);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

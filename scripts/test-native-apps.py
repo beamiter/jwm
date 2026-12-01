@@ -402,6 +402,46 @@ def main():
                     if args.evidence_dir:
                         (args.evidence_dir / "notes-fts-trace.log").write_text(trace_text)
                     print("Notes normal search used real FTS5 and reused persisted unchanged content: PASS", flush=True)
+                import hashlib
+                attachment_text = "Notebook attachment content\nOwned bytes visible in native preview"
+                attachment_sources = [work / "attachment-first.txt", work / "attachment-second.txt"]
+                for attachment_source in attachment_sources:
+                    attachment_source.write_text(attachment_text)
+                attachment_digest = hashlib.sha256(attachment_text.encode()).hexdigest()
+                key("ctrl+End")
+                for count, attachment_source in enumerate(attachment_sources, 1):
+                    key("ctrl+shift+a", "ctrl+a")
+                    type_text(str(attachment_source))
+                    key("Return")
+                    wait(lambda count=count: source.read_text().count(f".jwm-attachments/{attachment_digest}") == count,
+                         "Native attachment picker did not save its portable Markdown link")
+                attachment_directory = notes_dir / ".jwm-attachments"
+                blobs = [path for path in attachment_directory.iterdir()
+                         if re.fullmatch(r"[0-9a-f]{64}", path.name)]
+                assert len(blobs) == 1, "Identical byte imports created duplicate blobs"
+                assert blobs[0].read_text() == attachment_text
+                key("ctrl+Return")
+                wait(lambda: sum(screenshot(notes_window).getpixel((944, 10))) < sum(normal_shade) * .6,
+                     "Owned attachment did not open its native read-only preview")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-attachment-open.png")
+                key("Escape")
+                blob = blobs[0]
+                saved_blob = attachment_directory / "saved-original"
+                blob.rename(saved_blob)
+                foreign_attachment = work / "foreign-attachment.txt"
+                foreign_attachment.write_text("Foreign target must remain unopened")
+                blob.symlink_to(foreign_attachment)
+                key("ctrl+Return")
+                wait(lambda: sum(screenshot(notes_window).getpixel((944, 10))) < sum(normal_shade) * .6,
+                     "Substituted attachment did not show a refusal dialog")
+                assert foreign_attachment.read_text() == "Foreign target must remain unopened"
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-attachment-refused.png")
+                key("Escape")
+                blob.unlink()
+                saved_blob.rename(blob)
+                print("Notes native attachment picker, portable links, byte dedup, pinned read-only open and symlink refusal: PASS", flush=True)
                 before_history = set(notes_dir.glob("*.md"))
                 key("ctrl+n")
                 type_text("History one")
@@ -521,6 +561,36 @@ def main():
                 finally:
                     knowledge_release.touch()
                 print("Notes accepted edits, explicit save and close during a held knowledge scan: PASS", flush=True)
+                manual_source.write_text("Attachment held")
+                held_source = work / "held-attachment.txt"
+                held_source.write_text("Owned attachment that will be canceled")
+                attach_entered = work / "attachment-entered"
+                attach_release = work / "attachment-release"
+                attach_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_ATTACHMENT_FILE=str(held_source),
+                                  JWM_TEST_ATTACHMENT_ENTERED=str(attach_entered),
+                                  JWM_TEST_ATTACHMENT_RELEASE=str(attach_release))
+                attachment_host = subprocess.Popen([binary_dir / "jwm-notes"], env=attach_env, stdout=log, stderr=log)
+                processes.append(attachment_host)
+                try:
+                    attachment_window = window("Attachment held.*JWM 备忘录")
+                    focus(attachment_window)
+                    key("ctrl+End", "ctrl+shift+a", "ctrl+a")
+                    type_text(str(held_source))
+                    key("Return")
+                    wait(attach_entered.exists, "Attachment worker did not reach its pinned read")
+                    type_text(" input during import")
+                    key("ctrl+s")
+                    wait(lambda: "input during import" in manual_source.read_text(),
+                         "Attachment streaming blocked native editing/save")
+                    assert ".jwm-attachments/" not in manual_source.read_text()
+                    key("ctrl+w")
+                    wait(lambda: attachment_host.poll() is not None,
+                         "Attachment streaming blocked native close")
+                    assert attachment_host.returncode == 0
+                finally:
+                    attach_release.touch()
+                print("Notes attachment streaming stayed off input loop; changed note canceled stale link and closed during held read: PASS", flush=True)
+
 
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"

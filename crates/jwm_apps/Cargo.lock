@@ -1263,6 +1263,7 @@ dependencies = [
  "libc",
  "pango",
  "pangocairo",
+ "pulldown-cmark",
  "rusqlite",
  "serde_json",
  "sha2",

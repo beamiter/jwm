@@ -116,6 +116,7 @@
       ],
       "evidence": [
         "crates/jwm_apps/src/viewer.rs",
+        "crates/jwm_apps/src/viewer/crop.rs",
         "scripts/test-native-apps.py",
         "scripts/test-native-apps-wayland.py",
         "scripts/test-shared-image-disk-cache.py",
@@ -184,6 +185,8 @@
         "bridge/src/player/service.rs",
         "crates/jwm_music/src/audio.rs",
         "crates/jwm_music/src/gapless.rs",
+        "crates/jwm_music/src/effects.rs",
+        "crates/jwm_music/tests/effects-smoke.py",
         "crates/jwm_mpris/src/lib.rs"
       ]
     },
@@ -245,6 +248,7 @@
         "crates/jwm_markdown/src/lib.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
         "crates/jwm_apps/src/notes_history.rs",
+        "crates/jwm_apps/src/notes_attachments.rs",
         "scripts/test-native-apps.py"
       ]
     },
@@ -605,6 +609,18 @@
       "product_status": "partial"
     },
     {
+      "id": "native-image-crop-export",
+      "tool": "scripts/test-native-image-gallery.py",
+      "scope": "Owned X11 crop selection on an actually rotated and mirrored image, exact straight-alpha PNG pixels, cancel, no-clobber and replaced source refusal",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-image-switch-latency",
+      "tool": "scripts/test-native-image-gallery.py",
+      "scope": "Owned X11 input-to-verified-pixel latency for sequential and paced adjacent switching, with optional continuous browsing RSS recording",
+      "product_status": "partial"
+    },
+    {
       "id": "notes-persistent-fts",
       "tool": "crates/jwm_apps/src/notes_search.rs",
       "scope": "Warm backend search of 1000 notes with a fresh SQLite connection per query, plus Ctrl+F and persisted reuse verified under owned X11",
@@ -617,6 +633,12 @@
       "product_status": "partial"
     },
     {
+      "id": "notes-content-addressed-attachments",
+      "tool": "scripts/test-native-apps.py",
+      "scope": "Owned native file picker and Markdown links, byte deduplication, verified read-only preview, symlink refusal and ordinary editing, saving and close while attachment read is held",
+      "product_status": "partial"
+    },
+    {
       "id": "music-pcm-gapless",
       "tool": "crates/jwm_music/src/audio.rs",
       "scope": "Exact nonrepeating PCM16 samples, frame counts and running time across compatible one- and two-channel WAV handovers in a real GStreamer appsink",
@@ -626,6 +648,12 @@
       "id": "music-local-lyrics",
       "tool": "crates/jwm_music/tests/lyrics-smoke.py",
       "scope": "Native GTK timed and plain lyrics, seek and pause, replacement rejection, queue source changes and local-file privacy",
+      "product_status": "partial"
+    },
+    {
+      "id": "music-rendered-effects",
+      "tool": "crates/jwm_music/src/audio.rs",
+      "scope": "Actual decoded ReplayGain tags, EQ frequency response, limiter, independent master volume and compatible gapless handovers observed at an appsink",
       "product_status": "partial"
     },
     {

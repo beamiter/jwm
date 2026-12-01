@@ -3,7 +3,7 @@ pub(crate) mod accessibility;
 
 use crate::{
     editor::Editor,
-    notes::{ConflictTarget, HistoryView, Notes, SaveError},
+    notes::{AttachmentPreview, ConflictTarget, HistoryView, Notes, SaveError},
     ui::{self, Icon, Rect},
     viewer::{GridMove, Viewer},
 };
@@ -27,6 +27,7 @@ enum Action {
     Open,
     Save,
     History,
+    Attach,
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -44,6 +45,8 @@ enum Action {
     Gallery,
     Filmstrip,
     Mirror(bool),
+    Crop,
+    ExportCrop,
     ImageTile(usize, PathBuf),
     Fullscreen,
     Minimize,
@@ -97,7 +100,9 @@ enum Focus {
 enum PickerMode {
     Notes,
     Images,
+    Attachment,
     Save(bool),
+    CropExport,
 }
 // The list is the first Tab stop after the path field.
 const PICKER_LIST_FOCUS: usize = 0;
@@ -122,6 +127,7 @@ const CONFLICT_ACTIONS: [(&str, Action); 3] = [
 enum Dialog {
     Picker(Box<Picker>),
     History(Box<HistoryView>),
+    Attachment(Box<AttachmentPreview>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -191,7 +197,8 @@ impl App {
     pub fn poll_search(&mut self) -> bool {
         match &mut self.document {
             Document::Notes(notes) => {
-                let changed = notes.poll_search() | notes.poll_knowledge();
+                let changed =
+                    notes.poll_search() | notes.poll_knowledge() | notes.poll_attachment();
                 if let Some(backlinks) = notes.knowledge_focus.take() {
                     self.focus = if backlinks {
                         Focus::Results
@@ -199,6 +206,14 @@ impl App {
                         Focus::Editor
                     };
                     self.result_path = None;
+                }
+                let ready = notes.attachment_ready.take();
+                let error = notes.attachment_error.take();
+                if let Some(preview) = ready {
+                    self.dialog = Some(Dialog::Attachment(Box::new(preview)));
+                }
+                if let Some(error) = error {
+                    self.show_save_error(error);
                 }
                 changed
             }
@@ -459,6 +474,16 @@ impl App {
                     (Icon::Actual, Action::Actual, "原始大小 (1)", loaded),
                     (Icon::Fit, Action::Fit, "适应窗口 (F)", loaded),
                     (Icon::Rotate, Action::Rotate, "顺时针旋转 (R)", loaded),
+                    (
+                        Icon::Crop,
+                        Action::Crop,
+                        if v.cropping() {
+                            "取消裁剪 (Esc)"
+                        } else {
+                            "裁剪 (C)"
+                        },
+                        loaded,
+                    ),
                     (Icon::Fullscreen, Action::Fullscreen, "全屏 (F11)", true),
                     (
                         Icon::Gallery,
@@ -493,6 +518,14 @@ impl App {
                         loaded,
                     ),
                 ]);
+                if v.cropping() && !v.gallery.grid {
+                    tools.push((
+                        Icon::Export,
+                        Action::ExportCrop,
+                        "另存裁剪 PNG (Enter)",
+                        v.can_export_crop(),
+                    ));
+                }
             }
         }
         for (i, (icon, action, label, enabled)) in tools.into_iter().enumerate() {
@@ -553,6 +586,15 @@ impl App {
                 Rect::new(732., ui::header() + 6., 110., ui::tools() - 12.),
                 "版本历史",
                 Action::History,
+                false,
+            );
+        }
+        if matches!(&self.document,Document::Notes(notes) if notes.managed) {
+            self.text_button(
+                cr,
+                Rect::new(854., ui::header() + 6., 94., ui::tools() - 12.),
+                "附件",
+                Action::Attach,
                 false,
             );
         }
@@ -804,22 +846,12 @@ impl App {
                     let body = photo_area;
                     v.set_device_scale(cr.target().device_scale().0);
                     v.clamp_pan(body.w, body.h);
-                    if let Some(image) = &v.image {
+                    if let (Some(image), Some(transform)) = (&v.image, v.image_transform(body)) {
                         let (w, h) = v.dimensions();
-                        let scale = v.scale(body.w, body.h);
                         let _ = cr.save();
                         cr.rectangle(body.x, body.y, body.w, body.h);
                         cr.clip();
-                        let center =
-                            v.paint_center((body.w / 2. + v.pan.0, body.y + body.h / 2. + v.pan.1));
-                        cr.translate(center.0, center.1);
-                        cr.scale(scale, scale);
-                        cr.rotate(v.rotation as f64 * std::f64::consts::FRAC_PI_2);
-                        cr.scale(
-                            if v.flip_x { -1. } else { 1. },
-                            if v.flip_y { -1. } else { 1. },
-                        );
-                        cr.translate(-(image.width() as f64) / 2., -(image.height() as f64) / 2.);
+                        cr.transform(transform);
                         let _ = cr.set_source_surface(image, 0., 0.);
                         cr.source().set_filter(if v.actual_pixels() {
                             cairo::Filter::Nearest
@@ -828,18 +860,21 @@ impl App {
                         });
                         let _ = cr.paint();
                         let _ = cr.restore();
-                        v.status = format!(
-                            "{}  ·  {} × {}  ·  {}  ·  {}",
-                            v.collection_status(),
-                            w as u32,
-                            h as u32,
-                            if v.fit {
-                                "适应窗口".into()
-                            } else {
-                                format!("{:.0}%", v.zoom * 100.)
-                            },
-                            v.paths[v.index].display()
-                        );
+                        v.draw_crop(cr, body, &transform);
+                        v.status = v.crop_status().unwrap_or_else(|| {
+                            format!(
+                                "{}  ·  {} × {}  ·  {}  ·  {}",
+                                v.collection_status(),
+                                w as u32,
+                                h as u32,
+                                if v.fit {
+                                    "适应窗口".into()
+                                } else {
+                                    format!("{:.0}%", v.zoom * 100.)
+                                },
+                                v.paths[v.index].display()
+                            )
+                        });
                     } else {
                         let layout = ui::layout(cr, &v.message, 14., (width - 100.).max(1.), true);
                         layout.set_alignment(pango::Alignment::Center);
@@ -913,7 +948,10 @@ impl App {
 
     fn dialog_rect(&self) -> Rect {
         let w = (self.size.0 - 48.).min(640.);
-        let h = if matches!(self.dialog, Some(Dialog::Picker(_) | Dialog::History(_))) {
+        let h = if matches!(
+            self.dialog,
+            Some(Dialog::Picker(_) | Dialog::History(_) | Dialog::Attachment(_))
+        ) {
             (self.size.1 - 48.).min(480.)
         } else {
             300_f64.min(self.size.1 - 32.)
@@ -941,6 +979,8 @@ impl App {
                 let title = match picker.mode {
                     PickerMode::Notes => "打开 UTF-8 文本文件",
                     PickerMode::Images => "打开图片",
+                    PickerMode::Attachment => "插入笔记本附件",
+                    PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
                 };
                 ui::text(
@@ -1011,7 +1051,7 @@ impl App {
                 self.text_button(
                     cr,
                     Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
-                    if matches!(picker.mode, PickerMode::Save(_)) {
+                    if matches!(picker.mode, PickerMode::Save(_) | PickerMode::CropExport) {
                         "保存"
                     } else {
                         "打开"
@@ -1020,6 +1060,41 @@ impl App {
                     true,
                 );
                 self.dialog = Some(Dialog::Picker(picker));
+            }
+            Dialog::Attachment(preview) => {
+                ui::text(
+                    cr,
+                    "只读附件预览",
+                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
+                    17.,
+                    ui::text_color(),
+                );
+                let heading = ui::layout(cr, &preview.title, 14., r.w - 48., false);
+                heading.set_ellipsize(pango::EllipsizeMode::End);
+                ui::color(cr, ui::text_color());
+                cr.move_to(r.x + 24., r.y + 52.);
+                pangocairo::functions::show_layout(cr, &heading);
+                ui::text(
+                    cr,
+                    &format!("{} B · SHA-256 {}", preview.bytes, preview.digest),
+                    Rect::new(r.x + 24., r.y + 84., r.w - 48., 28.),
+                    11.,
+                    ui::muted(),
+                );
+                let layout = ui::layout(cr, &preview.body, 13., r.w - 48., true);
+                layout.set_height(((r.h - 192.).max(24.) * pango::SCALE as f64) as i32);
+                layout.set_ellipsize(pango::EllipsizeMode::End);
+                ui::color(cr, ui::text_color());
+                cr.move_to(r.x + 24., r.y + 124.);
+                pangocairo::functions::show_layout(cr, &layout);
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
+                    "关闭",
+                    Action::Cancel,
+                    true,
+                );
+                self.dialog = Some(Dialog::Attachment(preview));
             }
             Dialog::History(view) => {
                 ui::text(
@@ -1167,6 +1242,7 @@ impl App {
                 vec![Action::Cancel, Action::HistoryRestore(view.selected)]
             }
             Some(Dialog::History(_)) => vec![Action::Cancel],
+            Some(Dialog::Attachment(_)) => vec![Action::Cancel],
             Some(Dialog::Unsaved) => vec![
                 Action::Cancel,
                 Action::Discard,
@@ -1212,6 +1288,9 @@ impl App {
                 .and_then(|d| d.file.path())
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .unwrap_or_else(gio::glib::home_dir),
+            (Document::Image(v), PickerMode::CropExport) => {
+                v.crop_destination().unwrap_or_else(gio::glib::home_dir)
+            }
             (Document::Image(v), _) => v
                 .paths
                 .get(v.index)
@@ -1243,12 +1322,27 @@ impl App {
             return;
         }
         match picker.mode {
+            PickerMode::Attachment => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.attach_file(&path) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.show_save_error(error),
+                    }
+                }
+            }
             PickerMode::Notes => {
                 self.effects.push(Effect::OpenNote(path));
             }
             PickerMode::Images => {
                 if let Document::Image(v) = &mut self.document {
                     v.open(vec![path]);
+                }
+            }
+            PickerMode::CropExport => {
+                if let Document::Image(v) = &mut self.document
+                    && let Err(error) = v.export_crop(path)
+                {
+                    self.error(error);
                 }
             }
             PickerMode::Save(close) => {
@@ -1328,6 +1422,12 @@ impl App {
             } else {
                 PickerMode::Images
             }),
+            Action::ExportCrop => {
+                if matches!(&self.document, Document::Image(v) if v.can_export_crop() && !v.gallery.grid)
+                {
+                    self.picker(PickerMode::CropExport);
+                }
+            }
             Action::Backlinks => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.show_backlinks() {
@@ -1341,12 +1441,26 @@ impl App {
             }
             Action::FollowLink => {
                 if let Document::Notes(notes) = &mut self.document {
+                    match notes.open_attachment() {
+                        Ok(true) => {
+                            if let Some(preview) = notes.attachment_ready.take() {
+                                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            self.error(error);
+                            return;
+                        }
+                        Ok(false) => (),
+                    }
                     match notes.follow_knowledge_link() {
                         Ok(()) => self.focus = Focus::Editor,
                         Err(error) => self.error(error),
                     }
                 }
             }
+            Action::Attach => self.picker(PickerMode::Attachment),
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {
@@ -1559,6 +1673,7 @@ impl App {
                                 v.pan = (0., 0.);
                             }
                             Action::Rotate => v.rotate_clockwise(area.w, area.h),
+                            Action::Crop => v.toggle_crop(),
                             Action::Mirror(horizontal) if !v.gallery.grid => {
                                 v.mirror(horizontal, area.w, area.h)
                             }
@@ -1611,11 +1726,17 @@ impl App {
             return false;
         }
         let body = self.body();
-        if matches!(&self.document, Document::Image(v)
-            if !v.gallery.grid && v.gallery.photo_area(body, v.paths.len()).contains(x, y))
+        if let Document::Image(v) = &mut self.document
+            && !v.gallery.grid
         {
-            self.dragging = true;
-            return false;
+            let area = v.gallery.photo_area(body, v.paths.len());
+            if area.contains(x, y) {
+                self.dragging = true;
+                if v.cropping() {
+                    v.crop_begin(area, self.pointer);
+                }
+                return false;
+            }
         }
         y < ui::header()
     }
@@ -1635,16 +1756,25 @@ impl App {
     }
     pub fn release(&mut self) {
         self.dragging = false;
+        if let Document::Image(v) = &mut self.document {
+            v.crop_release();
+        }
     }
     pub fn motion(&mut self, x: f64, y: f64) {
         let previous = self.pointer;
         self.pointer = (x, y);
         if self.dragging {
+            let body = self.body();
             match &mut self.document {
                 Document::Notes(_) => self.editor_click(x, y, true),
                 Document::Image(v) => {
-                    v.pan.0 += x - previous.0;
-                    v.pan.1 += y - previous.1;
+                    if v.cropping() {
+                        let area = v.gallery.photo_area(body, v.paths.len());
+                        v.crop_drag(area, (x, y));
+                    } else {
+                        v.pan.0 += x - previous.0;
+                        v.pan.1 += y - previous.1;
+                    }
                 }
             }
         }
@@ -2007,7 +2137,7 @@ impl App {
                 }
                 match self.dialog {
                     Some(Dialog::Picker(_)) => self.action(Action::Accept),
-                    Some(Dialog::Error(_)) => self.dialog = None,
+                    Some(Dialog::Error(_) | Dialog::Attachment(_)) => self.dialog = None,
                     _ => (),
                 }
                 return;
@@ -2063,7 +2193,16 @@ impl App {
                 Some(if event.repeat {
                     Ok(())
                 } else {
-                    notes.follow_knowledge_link()
+                    match notes.open_attachment() {
+                        Ok(true) => {
+                            if let Some(preview) = notes.attachment_ready.take() {
+                                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
+                            }
+                            Ok(())
+                        }
+                        Ok(false) => notes.follow_knowledge_link(),
+                        Err(error) => Err(error),
+                    }
                 })
             } else {
                 None
@@ -2082,6 +2221,11 @@ impl App {
         };
         let action = if mods.control_key() {
             match character.as_str() {
+                "a" if mods.shift_key()
+                    && matches!(&self.document,Document::Notes(notes) if notes.managed) =>
+                {
+                    Some(Action::Attach)
+                }
                 "h" if mods.shift_key()
                     && matches!(&self.document,Document::Notes(notes) if notes.managed) =>
                 {
@@ -2092,6 +2236,9 @@ impl App {
                 }
                 "w" => Some(Action::Close),
                 "o" => Some(Action::Open),
+                "s" if mods.shift_key() && matches!(self.document, Document::Image(_)) => {
+                    Some(Action::ExportCrop)
+                }
                 "n" if matches!(self.document, Document::Notes(_)) => Some(Action::New),
                 "s" if matches!(self.document, Document::Notes(_)) => Some(if mods.shift_key() {
                     Action::SaveAs(false)
@@ -2128,6 +2275,7 @@ impl App {
         }
         if let Document::Notes(n) = &mut self.document {
             if event.logical_key == Key::Named(NamedKey::Escape) {
+                n.cancel_attachment();
                 self.focus = Focus::Editor;
                 return;
             }
@@ -2200,6 +2348,30 @@ impl App {
                 return;
             }
         }
+        if let Document::Image(v) = &mut self.document
+            && v.cropping()
+            && !v.gallery.grid
+        {
+            let delta = match event.logical_key {
+                Key::Named(NamedKey::ArrowLeft) => Some((-1, 0)),
+                Key::Named(NamedKey::ArrowRight) => Some((1, 0)),
+                Key::Named(NamedKey::ArrowUp) => Some((0, -1)),
+                Key::Named(NamedKey::ArrowDown) => Some((0, 1)),
+                Key::Named(NamedKey::Escape) => {
+                    v.reset_crop();
+                    return;
+                }
+                Key::Named(NamedKey::Enter) if !event.repeat => {
+                    self.action(Action::ExportCrop);
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                v.crop_nudge(delta, mods.shift_key());
+                return;
+            }
+        }
         let action = match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => Some(Action::Previous),
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
@@ -2218,6 +2390,7 @@ impl App {
                 "1" => Some(Action::Actual),
                 "f" | "0" => Some(Action::Fit),
                 "r" => Some(Action::Rotate),
+                "c" if mods.is_empty() && !event.repeat => Some(Action::Crop),
                 "h" if mods.is_empty() && !event.repeat => Some(Action::Mirror(true)),
                 "v" if mods.is_empty() && !event.repeat => Some(Action::Mirror(false)),
                 "g" if mods.is_empty() && !event.repeat => Some(Action::Gallery),

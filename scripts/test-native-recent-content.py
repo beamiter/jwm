@@ -106,7 +106,7 @@ def run(args, root):
                     continue
             return None
 
-        def press(label, roles=None):
+        def press(label, roles=None, *, pointer=False):
             def available():
                 node = named(label, roles)
                 try:
@@ -115,18 +115,20 @@ def run(args, root):
                     # Menus replace their accessible children during dismissal.
                     return None
             node = wait(available, f"Missing available control {label!r}")
-            if node.queryAction().nActions:
+            if not pointer and node.queryAction().nActions:
                 assert node.queryAction().doAction(0), label
             else:
-                window = wait(lambda: viewer_window("JWM Files · 最近打开的内容"), "Recent dialog not visible")
+                title = "JWM Files · 最近打开的内容" if in_dialog(node) else "^JWM Files"
+                window = wait(lambda: viewer_window(title), f"Window not visible for {label!r}")
                 rect = node.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
                 assert rect.width > 0 and rect.height > 0, label
-                subprocess.run(["xdotool", "mousemove", "--window", window,
+                subprocess.run(["xdotool", "windowraise", window, "windowfocus", "--sync", window,
+                                "mousemove", "--window", window,
                                 str(rect.x + rect.width // 2), str(rect.y + rect.height // 2),
                                 "click", "1"], check=True, timeout=2)
 
         def dialog():
-            press("操作", {"push button", "toggle button", "menu button"})
+            press("操作", {"push button", "toggle button", "menu button"}, pointer=True)
             press("最近打开的内容…")
             wait(lambda: named("记录最近打开的内容"), "Recent content dialog did not open")
 

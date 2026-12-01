@@ -199,6 +199,7 @@ pub(crate) enum Icon {
     FlipHorizontal,
     FlipVertical,
     Rotate,
+    Crop,
     Fullscreen,
     Minimize,
     Maximize,
@@ -315,6 +316,10 @@ pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
             path(&[(3., 12.), (21., 12.)]);
             path(&[(6., 9.), (12., 4.), (18., 9.)]);
             path(&[(6., 15.), (12., 20.), (18., 15.)]);
+        }
+        Icon::Crop => {
+            path(&[(7., 3.), (7., 17.), (21., 17.)]);
+            path(&[(3., 7.), (17., 7.), (17., 21.)]);
         }
         Icon::Fit | Icon::Fullscreen => {
             path(&[(3., 9.), (3., 3.), (9., 3.)]);

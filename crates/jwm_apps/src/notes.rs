@@ -1,9 +1,13 @@
+#[path = "notes_attachments.rs"]
+mod attachments;
 #[path = "notes_history.rs"]
 mod history;
 #[path = "notes_knowledge.rs"]
 mod knowledge;
 #[path = "notes_search.rs"]
 mod search;
+#[path = "notes_storage.rs"]
+mod storage;
 use crate::{editor::Editor, note_title};
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
@@ -446,6 +450,26 @@ fn scan_rows(directory: &Path, query: &str, cancelled: impl Fn() -> bool) -> Not
         .unwrap_or_default()
 }
 
+struct AttachmentTarget {
+    root: PathBuf,
+    path: PathBuf,
+    identity: (u64, u64),
+    stamp: FileVersion,
+    revision: u64,
+    cursor: usize,
+    anchor: usize,
+    _source: std::fs::File,
+}
+enum AttachmentResult {
+    Imported(String, String),
+    Opened(AttachmentPreview),
+}
+struct AttachmentWorker {
+    target: AttachmentTarget,
+    result: Receiver<Result<AttachmentResult, String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
 enum KnowledgeAction {
     Copy { id: String, link: String },
     Follow(String),
@@ -491,6 +515,8 @@ struct HistorySource {
     file: std::fs::File,
     bytes: Vec<u8>,
 }
+
+pub(crate) use attachments::Preview as AttachmentPreview;
 
 pub(crate) struct HistoryView {
     pub versions: Vec<history::Version>,
@@ -561,6 +587,9 @@ pub(crate) struct Notes {
     search_test_cache: Arc<SearchTestCache>,
     pending_search: Option<String>,
     knowledge_active: Option<KnowledgeWorker>,
+    attachment_active: Option<AttachmentWorker>,
+    pub(crate) attachment_ready: Option<AttachmentPreview>,
+    pub(crate) attachment_error: Option<SaveError>,
     knowledge_pending: Option<KnowledgeRequest>,
     pub(crate) knowledge_clipboard: Option<String>,
     pub(crate) knowledge_focus: Option<bool>,
@@ -596,6 +625,9 @@ impl Notes {
             search_test_cache: Arc::new(SearchTestCache::new()),
             pending_search: None,
             knowledge_active: None,
+            attachment_active: None,
+            attachment_ready: None,
+            attachment_error: None,
             knowledge_pending: None,
             knowledge_clipboard: None,
             knowledge_focus: None,
@@ -633,6 +665,7 @@ impl Notes {
             jwm_content_recent::publish(path, jwm_content_recent::Kind::Note, document.stamp);
         }
         self.cancel_knowledge();
+        self.cancel_attachment();
         self.backlinks_target = None;
         if !self.managed {
             self.history_scope = None;
@@ -744,6 +777,7 @@ impl Notes {
     }
     pub fn edited(&mut self) {
         self.cancel_knowledge();
+        self.cancel_attachment();
         if self.find.enabled {
             self.find.document_edited(&mut self.editor);
         }
@@ -895,11 +929,211 @@ impl Notes {
             .capture(primary, legacy, &bytes, history::Reason::Legacy)
             .map_err(SaveError::Other)
     }
+    fn attachment_target(&self) -> Result<AttachmentTarget, SaveError> {
+        let source = self.history_source()?;
+        Ok(AttachmentTarget {
+            root: source.root,
+            path: source.path,
+            identity: source.identity,
+            stamp: self.document.as_ref().expect("document").stamp,
+            revision: self.editor.revision,
+            cursor: self.editor.cursor,
+            anchor: self.editor.anchor,
+            _source: source.file,
+        })
+    }
+    fn attachment_is_current(&self, target: &AttachmentTarget) -> bool {
+        self.editor.revision == target.revision
+            && self.editor.cursor == target.cursor
+            && self.editor.anchor == target.anchor
+            && self.document.as_ref().is_some_and(|document| {
+                document.file.path().as_ref() == Some(&target.path)
+                    && document.stamp == target.stamp
+                    && local_file_version(&document.file).ok() == Some(target.stamp)
+            })
+            && std::fs::metadata(&target.root)
+                .ok()
+                .is_some_and(|metadata| FileVersion::from(&metadata).identity() == target.identity)
+    }
+    pub(crate) fn attach_file(&mut self, path: &Path) -> Result<(), SaveError> {
+        if !self.managed {
+            return Err(SaveError::Other("请在笔记本内插入附件。".into()));
+        }
+        if self.attachment_active.is_some() {
+            return Err(SaveError::Other(
+                "已有附件任务正在处理，Esc 可取消。".into(),
+            ));
+        }
+        let input = attachments::PinnedSource::open(path).map_err(SaveError::Other)?;
+        self.persist()?;
+        let target = self.attachment_target()?;
+        if self.search_wake.is_none() {
+            let digest = attachments::import(&target.root, target.identity, &input)
+                .map_err(SaveError::Other)?;
+            return self.insert_imported_attachment(&target, &digest, &input.label);
+        }
+        let root = target.root.clone();
+        let identity = target.identity;
+        self.start_attachment(target, move |cancelled| {
+            let digest = attachments::import_until(&root, identity, &input, cancelled)?;
+            Ok(AttachmentResult::Imported(digest, input.label))
+        })
+    }
+    fn insert_imported_attachment(
+        &mut self,
+        target: &AttachmentTarget,
+        digest: &str,
+        label: &str,
+    ) -> Result<(), SaveError> {
+        if !self.attachment_is_current(target) {
+            return Err(SaveError::Other(
+                "附件已导入，当前笔记或光标已改变，请重新插入链接。".into(),
+            ));
+        }
+        let link = attachments::markdown(&target.root, &target.path, digest, label)
+            .map_err(SaveError::Other)?;
+        self.editor.insert(&link);
+        self.edited();
+        self.save_with_refresh()?;
+        self.status = "附件已存入笔记本，链接已保存 · Ctrl+Enter 打开".into();
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn attachment_preview(&self) -> Result<Option<AttachmentPreview>, String> {
+        if !self.managed {
+            return Ok(None);
+        }
+        let Some(path) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.file.path())
+        else {
+            return Ok(None);
+        };
+        let root = self
+            .history_scope
+            .as_ref()
+            .map(|(root, _)| root)
+            .unwrap_or(&self.directory);
+        let Some((digest, label)) =
+            attachments::reference(root, &path, &self.editor.text, self.editor.cursor)
+        else {
+            return Ok(None);
+        };
+        let source = self.history_source().map_err(SaveError::message)?;
+        attachments::preview(&source.root, source.identity, &digest, label).map(Some)
+    }
+    pub(crate) fn open_attachment(&mut self) -> Result<bool, String> {
+        if !self.managed {
+            return Ok(false);
+        }
+        let Some(path) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.file.path())
+        else {
+            return Ok(false);
+        };
+        let root = self
+            .history_scope
+            .as_ref()
+            .map(|(root, _)| root)
+            .unwrap_or(&self.directory);
+        let Some((digest, label)) =
+            attachments::reference(root, &path, &self.editor.text, self.editor.cursor)
+        else {
+            return Ok(false);
+        };
+        if self.attachment_active.is_some() {
+            return Err("已有附件任务正在处理，Esc 可取消。".into());
+        }
+        let target = self.attachment_target().map_err(SaveError::message)?;
+        if self.search_wake.is_none() {
+            self.attachment_ready = Some(attachments::preview(
+                &target.root,
+                target.identity,
+                &digest,
+                label,
+            )?);
+            return Ok(true);
+        }
+        let root = target.root.clone();
+        let identity = target.identity;
+        self.start_attachment(target, move |cancelled| {
+            attachments::preview_until(&root, identity, &digest, label, cancelled)
+                .map(AttachmentResult::Opened)
+        })
+        .map_err(SaveError::message)?;
+        Ok(true)
+    }
+    fn start_attachment(
+        &mut self,
+        target: AttachmentTarget,
+        work: impl FnOnce(&AtomicBool) -> Result<AttachmentResult, String> + Send + 'static,
+    ) -> Result<(), SaveError> {
+        let wake = self.search_wake.as_ref().expect("attachment wake").clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancelled = flag.clone();
+        let (send, result) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("jwm-notes-attachment".into())
+            .spawn(move || {
+                let value = work(&cancelled);
+                let _ = send.send(value);
+                wake();
+            })
+            .map_err(|error| SaveError::Other(error.to_string()))?;
+        self.attachment_active = Some(AttachmentWorker {
+            target,
+            result,
+            cancelled: flag,
+        });
+        self.status = "正在后台处理附件 · Esc 取消".into();
+        Ok(())
+    }
+    pub(crate) fn cancel_attachment(&mut self) {
+        if let Some(active) = &self.attachment_active {
+            active.cancelled.store(true, Ordering::Relaxed);
+            self.status = "附件任务已取消，当前笔记已保留。".into();
+        }
+        self.attachment_ready = None;
+    }
+    pub(crate) fn poll_attachment(&mut self) -> bool {
+        let Some(active) = &self.attachment_active else {
+            return false;
+        };
+        let result = match active.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("附件任务意外结束。".into()),
+        };
+        let active = self.attachment_active.take().expect("attachment worker");
+        if active.cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.attachment_is_current(&active.target) {
+            self.status = "附件任务已过期，当前笔记已保留。".into();
+            return true;
+        }
+        match result {
+            Ok(AttachmentResult::Imported(digest, label)) => {
+                if let Err(error) = self.insert_imported_attachment(&active.target, &digest, &label)
+                {
+                    self.attachment_error = Some(error);
+                }
+            }
+            Ok(AttachmentResult::Opened(preview)) => self.attachment_ready = Some(preview),
+            Err(error) => self.attachment_error = Some(SaveError::Other(error)),
+        }
+        true
+    }
+
     pub(crate) fn history_view(&mut self) -> Result<HistoryView, SaveError> {
         if !self.managed {
             return Err(SaveError::Other("版本历史用于当前笔记本内的笔记。".into()));
         }
         self.cancel_knowledge();
+        self.cancel_attachment();
         self.persist()?;
         let source = self.history_source()?;
         let id = knowledge::document_id(&self.editor.text).ok().flatten();
@@ -1582,6 +1816,7 @@ impl Drop for Notes {
     fn drop(&mut self) {
         self.cancel_scan();
         self.cancel_knowledge();
+        self.cancel_attachment();
     }
 }
 
@@ -1722,6 +1957,72 @@ mod tests {
         );
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_attachment_completion_cannot_insert_into_a_changed_note() {
+        let dir = std::env::temp_dir().join(format!("jwm-attach-late-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.md");
+        let input = dir.join("source.txt");
+        std::fs::write(&note, "Notebook").unwrap();
+        std::fs::write(&input, "Owned").unwrap();
+        let mut notes = Notes::new(Some(note.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        notes.attach_file(&input).unwrap();
+        assert!(notes.attachment_active.is_some());
+        notes.editor.insert("User edit ");
+        notes.edited();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(notes.poll_attachment());
+        assert_eq!(notes.editor.text, "User edit Notebook");
+        assert!(notes.dirty);
+        assert!(!notes.editor.text.contains(".jwm-attachments/"));
+        assert_eq!(std::fs::read_to_string(note).unwrap(), "Notebook");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_attachment_import_saves_standard_link_and_reopens_owned_bytes() {
+        let dir = std::env::temp_dir().join(format!("jwm-notes-attach-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "Notebook\n").unwrap();
+        let source = dir.join("source.txt");
+        std::fs::write(&source, "Attachment visible").unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        notes.editor.cursor = notes.editor.text.len();
+        notes.editor.anchor = notes.editor.cursor;
+        notes.attach_file(&source).unwrap();
+        assert!(!notes.dirty);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("](<.jwm-attachments/")
+        );
+        assert_eq!(
+            notes.attachment_preview().unwrap().unwrap().body,
+            "Attachment visible"
+        );
+        let before = notes.editor.text.clone();
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, "External note").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(notes.attach_file(&source).is_err());
+        assert_eq!(notes.editor.text, before);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "External note");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
