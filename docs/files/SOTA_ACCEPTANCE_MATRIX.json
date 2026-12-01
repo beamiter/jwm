@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "title": "JWM Files SOTA 2027",
+  "source": "https://chatgpt.com/share/6b0e7e42-ce50-83e9-965c-ebb1e05e3562",
+  "baseline_commit": "1b3907f23603714289df6b2164b20871f97243ab",
+  "implementation_states": ["missing", "partial", "implemented"],
+  "verification_states": ["unverified", "partial", "passed", "failed"],
+  "evidence_levels": ["source", "isolated", "product_desktop"],
+  "features": [
+    {
+      "id": "FILES-001",
+      "priority": "P0",
+      "phase": 0,
+      "requirement": "Baseline current master, audit open work and document implementation, isolated and desktop evidence with a runnable baseline.",
+      "implementation": "implemented",
+      "isolated": "passed",
+      "product_desktop": "unverified",
+      "evidence": ["docs/files/SOTA_GAP_REPORT.md", "docs/files/SOTA_ARCHITECTURE.md", "docs/files/SOTA_ROADMAP.md", "docs/files/SOTA_BASELINE.md"]
+    },
+    {
+      "id": "FILES-002",
+      "priority": "P0",
+      "phase": 1,
+      "requirement": "Copy, move, rename, Trash and restore share a typed persistent operation service, unique operation IDs, bounded queue, cancellation, progress and undo/redo.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_files/src/transfer_queue.rs", "crates/jwm_file_core/src/copy_journal_storage.rs"],
+      "gap": "Normal GTK paths use window-local queues or separate mutation workers. Only explicit tracked copies persist a managed journal. Undo covers a subset and redo is absent."
+    },
+    {
+      "id": "FILES-003",
+      "priority": "P0",
+      "phase": 1,
+      "requirement": "Resume or safely classify every durable phase after process death, interrupted filesystem sync, device removal and restart.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_core/src/move_intent.rs", "crates/jwm_file_core/src/move_file/cross_mount.rs", "crates/jwm_file_core/tests/move-intent-ext4.sh"],
+      "gap": "Cross-mount cut/paste syncs source hold and final removal and distinguishes unconfirmed retirement. Ordinary moves still need journal integration and restart dispatch."
+    },
+    {
+      "id": "FILES-004",
+      "priority": "P0",
+      "phase": 1,
+      "requirement": "Stable opened identity, safe symlink and recursive mount boundaries, concurrent replacement handling, ACL, owner/group, special bits, read-only mount and lock feedback.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_core/src/mkdir.rs", "crates/jwm_file_core/src/permissions.rs", "crates/jwm_file_core/src/tree_copy_plan.rs"],
+      "gap": "Audit all mutation boundaries and provider downgrade cases. ACL editing, lock feedback and complete mount/provider coverage remain open."
+    },
+    {
+      "id": "FILES-005",
+      "priority": "P0",
+      "phase": 1,
+      "requirement": "Permission changes stay bound to the selected inode, including stale selections, symlink replacement and 0000 recovery as an unprivileged user.",
+      "implementation": "implemented",
+      "isolated": "passed",
+      "product_desktop": "unverified",
+      "evidence": ["docs/files/SOTA_BASELINE.md", "docs/files-permissions-security-acceptance-2026-12-01.md", "https://github.com/beamiter/jwm/actions/runs/46596435342/job/142466605407", "https://github.com/beamiter/jwm/pull/464"],
+      "gap": "Master CI passed ten unprivileged core checks and failed at a collapsed GTK Expander. The fixture fix passed local private X11 acceptance. Product desktop and latest CI verification are outstanding."
+    },
+    {
+      "id": "FILES-006",
+      "priority": "P0",
+      "phase": 2,
+      "requirement": "Directory benchmark reports first useful paint and scroll frame latency by fixture size, storage class, cache state and backend.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["benchmarks/jwm-files-benchmark", "docs/benchmarks/files-listing-2026-11-30/README.md"],
+      "gap": "Separate local scan timings and private-client paint timings exist. Cold storage, physical presentation, scroll and million-entry benchmarks are unverified."
+    },
+    {
+      "id": "FILES-007",
+      "priority": "P1",
+      "phase": 2,
+      "requirement": "Asynchronous incremental scans with generation-safe updates, cancel, virtualized rows, visible-first metadata and thumbnails, coalesced watches and bounded caches.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_core/src/scan_worker.rs", "crates/jwm_files/src/row_model.rs", "crates/jwm_files/src/thumbnail_loader.rs"],
+      "gap": "Current staged scans and virtual widgets still retain complete directory snapshots. Million-entry resource and sustained scroll bounds are unproven."
+    },
+    {
+      "id": "FILES-008",
+      "priority": "P1",
+      "phase": 4,
+      "requirement": "Cancellable worker preview for JPEG, PNG, WebP, AVIF, HEIC, SVG, RAW, PDF, Markdown, text, Office, MP4, MKV, MOV, MP3, FLAC, code, logs, JSON, CSV and Hex, with safe edits.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_core/src/preview.rs", "crates/jwm_files/src/preview_ui.rs", "crates/jwm_files/tests/preview_race.py"],
+      "gap": "Existing bounded image/text/Markdown/WAV paths need lazy pages/tiles, decoder isolation, deadlines, more formats, and identity-safe save conflict handling."
+    },
+    {
+      "id": "FILES-009",
+      "priority": "P1",
+      "phase": 3,
+      "requirement": "One VFS and capability model for local, SFTP, SMB, WebDAV, GVfs, archives and cloud, including bounded transfer, partial outcomes, revalidation, cache coherence and reconnect.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_core/src/lib.rs", "crates/jwm_file_core/src/archive.rs", "crates/jwm_files/src/volumes.rs"],
+      "gap": "Provider location and browsing are local. GIO volume discovery and archive inspection do not implement remote or archive locations."
+    },
+    {
+      "id": "FILES-010",
+      "priority": "P1",
+      "phase": 5,
+      "requirement": "Live filename search, persistent opt-in SQLite FTS5 content and structured type/time/size/name/content/tag queries, local semantic adapter and index limits.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["crates/jwm_file_index/src/lib.rs", "crates/jwm_file_index/src/schema.sql", "crates/jwm_files/src/index_worker.rs"],
+      "gap": "Existing FTS5 handles names in memory. Implement document content, exclusions, quotas, pause/remove and semantic retrieval under the same policy."
+    },
+    {
+      "id": "FILES-011",
+      "priority": "P1",
+      "phase": 3,
+      "requirement": "Independent panes, multiple windows and drag, command palette, custom sidebar, recent/favorites/tags, global task center, batch rename preview and undo, compare, archives and disk usage.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "partial",
+      "evidence": ["docs/file-workspace.md", "crates/jwm_files/src/comparison.rs", "crates/jwm_files/src/rename_batch_ui.rs", "crates/jwm_files/src/directory_usage_ui.rs"],
+      "gap": "Read-only comparison and per-window transfers exist. Independent panes, tags, command palette, unified task center, advanced rename rules, and combined undo require more work."
+    },
+    {
+      "id": "FILES-012",
+      "priority": "P1",
+      "phase": 6,
+      "requirement": "FileManager1, GIO/GVfs, portals, OpenURI, MIME, desktop entries, chooser and URI drag with GTK, Qt, Electron and browsers. Preserve current user choices across enable, external edits, session changes, restart, upgrade, uninstall and interrupted recovery.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "partial",
+      "evidence": ["docs/jwm-files-default-manager-design.md", "crates/jwm_files/src/file_manager_bus.rs", ".github/workflows/file-workspace.yml"],
+      "gap": "Several protocol and default lifecycle cases have isolated probes. Mainstream desktop/application VM receipts and upgrade/re-login/power-loss evidence remain open."
+    },
+    {
+      "id": "FILES-013",
+      "priority": "P2",
+      "phase": 5,
+      "requirement": "JCompanion and JTerm share a root-scoped workspace API for natural-language search, duplicate detection, comparison, summaries and relationship views. Mutations require exact plan approval, audit, cancel and recovery.",
+      "implementation": "missing",
+      "isolated": "unverified",
+      "product_desktop": "unverified",
+      "evidence": ["docs/task-workspace-protocol.md", "eva/src/companion/operations.rs"],
+      "gap": "Existing task workspace operations do not authorize general file mutations. No arbitrary shell or automatic cloud upload is part of the Files interface."
+    },
+    {
+      "id": "FILES-014",
+      "priority": "P0",
+      "phase": 6,
+      "requirement": "Repeatable isolated, fault, performance and real desktop suites produce machine-readable evidence. Release and rollback are verified.",
+      "implementation": "partial",
+      "isolated": "partial",
+      "product_desktop": "unverified",
+      "evidence": ["tests/acceptance/jwm-files-acceptance", ".github/workflows/file-workspace.yml"],
+      "gap": "Release-scale fault injection, desktop VM coverage, multi-day stress, product comparison and release/rollback acceptance are still outstanding."
+    }
+  ],
+  "performance": {
+    "tool": "benchmarks/jwm-files-benchmark",
+    "required_metadata": ["commit", "hardware", "cpu", "memory", "storage", "filesystem", "kernel", "gtk", "build_profile", "fixture", "cache_state", "raw_samples", "p50", "p95", "p99"],
+    "storage_classes": ["nvme", "other_ssd", "hdd", "network"],
+    "cache_states": ["cold", "warm"],
+    "scenarios": [
+      {"id": "directory-first-paint", "entries": [100, 1000, 10000, 100000, 1000000], "p95_limit_ms_by_entries": {"100": 100, "10000": 500, "100000": 1500}, "status": "partial"},
+      {"id": "navigation-burst", "switches": 1000, "maximum_stale_commits": 0, "bounded_concurrency": true, "status": "partial"},
+      {"id": "directory-scroll", "entries": [1000, 10000, 100000, 1000000], "p95_limit_ms": 16.7, "status": "unverified"},
+      {"id": "thumbnails", "image_counts": [1000, 10000], "metrics": ["decode_latency", "cache_hits", "rss"], "status": "unverified"},
+      {"id": "quick-preview", "resolutions": ["1080p", "4K", "8K"], "metrics": ["first_frame", "rss"], "status": "partial"},
+      {"id": "search", "entries": [10000, 100000, 1000000], "metrics": ["result_latency"], "status": "partial"},
+      {"id": "large-file-copy", "sizes_gb": [1, 10, 100], "metrics": ["throughput", "cpu"], "status": "unverified"},
+      {"id": "small-file-copy", "entries": [10000, 100000], "metrics": ["completion_time"], "status": "unverified"},
+      {"id": "concurrent-transfers", "tasks": [1, 4, 8, 16], "metrics": ["throughput", "cpu", "rss"], "status": "unverified"},
+      {"id": "remote-access", "metrics": ["first_paint", "throughput", "network_latency"], "status": "unverified"},
+      {"id": "ui", "refresh_rates_hz": [60, 120, 144], "metrics": ["frame_time", "input_latency"], "status": "unverified"}
+    ]
+  },
+  "fault_acceptance": {
+    "tool": "tests/acceptance/jwm-files-acceptance",
+    "status": "partial",
+    "required_random_faults": 10000,
+    "required_concurrent_races": 1000,
+    "required_recovery_cycles": 1000,
+    "faults": [
+      "after intent creation",
+      "mid-copy",
+      "before and after file and directory sync",
+      "after target publication",
+      "before and after source retirement",
+      "target directory replacement",
+      "source mutation",
+      "duplicate intent submission",
+      "device disconnect",
+      "process kill and unexpected shutdown"
+    ],
+    "invariants": [
+      "correct terminal result",
+      "preserved bytes, directory structure and permissions",
+      "no unintended overwrite",
+      "no unsafe recursion or mount traversal",
+      "idempotent recovery",
+      "ambiguous state requires explicit review"
+    ]
+  },
+  "desktop_acceptance": [
+    {"environment": "Ubuntu GNOME Wayland", "scenarios": ["native open", "drag and drop"], "status": "unverified"},
+    {"environment": "Ubuntu GNOME X11", "scenarios": ["GIO", "MIME"], "status": "unverified"},
+    {"environment": "KDE Plasma Wayland", "scenarios": ["KIO/GIO interaction"], "status": "unverified"},
+    {"environment": "KDE Plasma X11", "scenarios": ["default manager lifecycle"], "status": "unverified"},
+    {"environment": "XFCE", "scenarios": ["open directory from desktop"], "status": "unverified"},
+    {"environment": "JWM native", "scenarios": ["full GTK and portal integration", "XWayland", "native Wayland", "multiple monitors"], "status": "partial"},
+    {"environment": "GTK4", "scenarios": ["URI activation", "file opening"], "status": "partial"},
+    {"environment": "Qt", "scenarios": ["chooser", "file opening"], "status": "unverified"},
+    {"environment": "Electron", "scenarios": ["OpenURI"], "status": "unverified"},
+    {"environment": "Chromium and Firefox", "scenarios": ["download", "show in folder"], "status": "unverified"}
+  ],
+  "release_gates": [
+    {"id": "correctness", "requirement": "Zero unresolved data loss issues.", "status": "unverified"},
+    {"id": "recovery", "requirement": "A demonstrated recovery path for all recoverable states.", "status": "unverified"},
+    {"id": "security", "requirement": "Zero unresolved P0/P1 security defects.", "status": "unverified"},
+    {"id": "directory-performance", "requirement": "P95 targets met in the defined product benchmark matrix.", "status": "unverified"},
+    {"id": "preview", "requirement": "Cancellation, damaged-input and memory-limit tests pass across supported formats.", "status": "unverified"},
+    {"id": "compatibility", "requirement": "Desktop and application matrix plus upgrade pinnings pass.", "status": "unverified"},
+    {"id": "stability", "requirement": "24- and 72-hour stress runs complete with bounded resources and no data loss.", "status": "unverified"},
+    {"id": "ux", "requirement": "Keyboard workflows, screen reader, contrast, scaling, focus, internationalization, RTL and multiple monitors pass.", "status": "unverified"},
+    {"id": "ai", "requirement": "Every write is authorized, scoped, auditable and executed through the operation service.", "status": "unverified"},
+    {"id": "distribution", "requirement": "Release, upgrade and rollback on candidate artifacts pass.", "status": "unverified"}
+  ]
+}

@@ -454,6 +454,7 @@ mod tests {
         panel: gtk::Window,
         section: gtk::Box,
         exec: gtk::CheckButton,
+        expander: gtk::Expander,
         checks: [gtk::CheckButton; 9],
         apply: gtk::Button,
         status: gtk::Label,
@@ -482,10 +483,16 @@ mod tests {
                 || panel.is_mapped() && !detail.text().contains("正在读取属性"),
                 "native Properties metadata loaded",
             );
+            // GtkExpander keeps its child unparented while collapsed. Locate
+            // the real grid through the expander rather than the panel tree.
+            let expander: gtk::Expander =
+                named(panel.upcast_ref(), "jwm-files-permissions-expander");
+            let grid = expander.child().expect("advanced permission grid");
             Self {
                 section: named(panel.upcast_ref(), "jwm-files-permissions-section"),
                 exec: named(panel.upcast_ref(), "jwm-files-permissions-exec"),
-                checks: std::array::from_fn(|index| named(panel.upcast_ref(), BITS[index].1)),
+                checks: std::array::from_fn(|index| named(&grid, BITS[index].1)),
+                expander,
                 apply: named(panel.upcast_ref(), "jwm-files-permissions-apply"),
                 status: named(panel.upcast_ref(), "jwm-files-permissions-status"),
                 preview: named(panel.upcast_ref(), "jwm-files-permissions-preview"),
@@ -495,6 +502,7 @@ mod tests {
         }
 
         fn select(&self, rwx: u32) {
+            self.expander.set_expanded(true);
             for (check, (bit, _)) in self.checks.iter().zip(BITS) {
                 check.set_active(rwx & bit != 0);
             }
