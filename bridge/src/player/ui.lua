@@ -268,6 +268,16 @@ local function finish_frame_step()
         if mp.get_property(item[1])==item[2] then mp.set_property(item[1],item[3]) end
     end
 end
+local function check_frame_step(options)
+    -- mpv property changes may coalesce when a step re-pauses before the
+    -- observer sees the brief unpause. Stop polling when this step is gone.
+    if frame_step_options~=options then return end
+    if mp.get_property_native('pause',false) then
+        finish_frame_step()
+    else
+        mp.add_timeout(.04,function() check_frame_step(options) end)
+    end
+end
 local function frame_nudge(direction)
     if mp.get_property_native('seeking',false) then return false end
     if frame_step_options then
@@ -293,7 +303,11 @@ local function frame_nudge(direction)
         end
     end
     local advanced = mp.commandv('frame-step')
-    if not advanced or mp.get_property_native('pause',false) then finish_frame_step() end
+    if not advanced then
+        finish_frame_step()
+    elseif frame_step_options then
+        check_frame_step(frame_step_options)
+    end
     return advanced
 end
 local function nudge_seek(direction)

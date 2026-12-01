@@ -359,6 +359,11 @@ class PlayerUI(unittest.TestCase):
         self.command('loadfile', str(clip), 'append')
         self.wait('path', lambda value: value == str(tail))
         self.wait('playlist-count', lambda value: value == 2)
+        # mpv publishes path and playlist before initializing the new demuxer.
+        # The previous clip was paused at 2.04 s; wait for a new displayed start.
+        self.wait('time-pos', lambda value: value is not None and 0 <= value < .25)
+        self.wait('seekable', bool)
+        self.wait('seeking', lambda value: value is False)
         self.wait('pause', bool)
         self.command('set_property', 'keep-open', 'no')
         self.command('set_property', 'loop-file', 'inf')

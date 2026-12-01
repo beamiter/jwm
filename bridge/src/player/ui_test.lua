@@ -2,7 +2,7 @@
 local real = require 'mp'
 local utils = require 'mp.utils'
 local bindings, messages, groups, observers, commands, pending, timers = {}, {}, {}, {}, {}, {}, {}
-local defer_frame_step = false
+local defer_frame_step, one_shots = false, {}
 local modern_theme_properties, legacy_theme_writes = true, 0
 local mouse_x, mouse_y, now, osd_w, osd_h = 0, 0, 0, 960, 600
 local props = {playlist={}, ['track-list']={}, sid='no', hwdec='auto-safe', fullscreen=false,
@@ -59,6 +59,7 @@ local mock = {
     add_key_binding=function(key,name,cb) bindings[key]=cb end,
     observe_property=function(name,kind,cb) observers[name]=cb end,
     add_periodic_timer=function(_,cb) timers[#timers+1]=cb end,
+    add_timeout=function(_,cb) one_shots[#one_shots+1]=cb end,
     register_script_message=function(name,cb) messages[name]=cb end,
     register_event=function() end,
 }
@@ -277,6 +278,15 @@ local ok,err=pcall(function()
     assert(#commands==step_count,'wait for the active native frame step')
     set('pause',true)
     assert(props['keep-open']=='no' and props['loop-file']=='inf' and props['ab-loop-count']=='inf')
+    local old_poll=one_shots[#one_shots]
+    bindings['Alt+RIGHT']()
+    assert(not props.pause and props['keep-open']=='always')
+    props.pause=true -- native false/true coalesced; no property callback
+    old_poll()
+    assert(props['keep-open']=='always','a stale timer cannot restore a newer step')
+    one_shots[#one_shots]()
+    assert(props['keep-open']=='no' and props['loop-file']=='inf','coalesced pause is restored')
+    step_count=#commands
     props['eof-reached']=true
     bindings['Alt+RIGHT']()
     assert(#commands==step_count,'do not step forward past EOF')
