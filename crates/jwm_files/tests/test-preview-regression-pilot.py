@@ -105,6 +105,19 @@ class RegressionOracle(unittest.TestCase):
         self.assertFalse(receipt["bound_before_close"])
         self.assertTrue(receipt["stale_result_after_close"])
 
+    def test_close_requires_latest_generation_after_the_key_witness(self):
+        previous = [event(2, "queued"), event(2, "closed")]
+        through = previous + [event(3, "queued"), event(3, "decode_end"), event(3, "bound"),
+                              event(4, "queued"), event(4, "worker_start")]
+        self.assertIsNone(pilot.gesture_close_request(through, len(previous), 3))
+        self.assertIsNone(pilot.gesture_close_request(through + [event(3, "closed")], len(previous), 3))
+        closed = through + [event(4, "closed"), event(4, "worker_end"), event(4, "stale")]
+        self.assertEqual(pilot.gesture_close_request(closed, len(previous), 3), 4)
+        self.assertIsNone(pilot.gesture_close_request(closed, len(previous), 2))
+        self.assertIsNone(pilot.gesture_close_request(closed + [event(5, "queued")], len(previous), 3))
+        with self.assertRaisesRegex(RuntimeError, "Retired request 3"):
+            pilot.closed_receipt(closed + [event(3, "bound")], 4, {3, 4})
+
     def test_partial_trace_line_is_not_a_completed_receipt(self):
         with tempfile.TemporaryDirectory() as temporary:
             trace = Path(temporary) / "trace"
