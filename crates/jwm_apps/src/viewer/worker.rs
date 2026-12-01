@@ -82,9 +82,25 @@ pub(super) fn metadata(
     if version != expected {
         return Err(super::CHANGED_IMAGE.into());
     }
+    let info = metadata_from_source(&source, version, cancelled)?;
+    verify_image_source(&source, path, version)?;
+    Ok(info)
+}
+
+pub(super) fn metadata_from_source(
+    source: &File,
+    version: FileVersion,
+    cancelled: &AtomicBool,
+) -> Result<PhotoMetadata, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消读取图片信息。".into());
+    }
+    if FileVersion::from(&source.metadata().map_err(|error| error.to_string())?) != version {
+        return Err(super::CHANGED_IMAGE.into());
+    }
     #[cfg(not(test))]
     let Frame::Metadata(info) = decode_isolated(
-        &source,
+        source,
         std::ffi::OsStr::new(""),
         None,
         Purpose::Metadata,
@@ -94,12 +110,11 @@ pub(super) fn metadata(
         return Err("图片解码器返回了意外的详细信息格式。".into());
     };
     #[cfg(test)]
-    let info = jwm_content_metadata::inspect_image(&source, version.byte_len())
+    let info = jwm_content_metadata::inspect_image(source, version.byte_len())
         .map_err(|error| error.to_string())?;
     if cancelled.load(Ordering::Relaxed) {
         return Err("已取消读取图片信息。".into());
     }
-    verify_image_source(&source, path, version)?;
     Ok(info)
 }
 
@@ -170,12 +185,16 @@ impl Drop for WorkerSlot {
 pub(super) fn decode_for_view(
     path: &Path,
     speculative_budget: Option<u64>,
+    expected: Option<FileVersion>,
     cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("已取消图片解码。".into());
     }
     let (source, version) = open_image_file(path)?;
+    if expected.is_some_and(|expected| expected != version) {
+        return Err(super::CHANGED_IMAGE.into());
+    }
     let cache = if speculative_budget.is_none()
         && version.byte_len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
         && let Some(cache) = RasterCache::for_user()
@@ -256,10 +275,20 @@ pub(super) fn thumbnail(
 pub(super) fn decode_for_view(
     path: &Path,
     speculative_budget: Option<u64>,
+    expected: Option<FileVersion>,
     _cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
-    super::decode_versioned_image(path, speculative_budget)
-        .map(|(image, version)| (prepare_image(image), version))
+    let (source, version) = open_image_file(path)?;
+    if expected.is_some_and(|expected| expected != version) {
+        return Err(super::CHANGED_IMAGE.into());
+    }
+    let image = decode_source(
+        &source,
+        image::ImageFormat::from_path(path).ok(),
+        speculative_budget,
+    )?;
+    verify_image_source(&source, path, version)?;
+    Ok((prepare_image(image), version))
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -282,8 +311,8 @@ fn decode_isolated(
         8
     };
     let deadline = Instant::now() + Duration::from_secs(duration);
-    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = Command::new(binary);
+    // The parent's loaded executable remains available after an atomic upgrade.
+    let mut command = Command::new("/proc/self/exe");
     command
         .env_clear()
         .arg(WORKER_OPTION)

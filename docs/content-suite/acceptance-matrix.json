@@ -124,6 +124,8 @@
         "crates/jwm_apps/src/viewer.rs",
         "crates/jwm_apps/src/viewer/crop.rs",
         "crates/jwm_apps/src/viewer/metadata.rs",
+        "crates/jwm_apps/src/viewer/search.rs",
+        "crates/jwm_apps/src/app/photo_search.rs",
         "scripts/test-native-apps.py",
         "scripts/test-native-apps-wayland.py",
         "scripts/test-shared-image-disk-cache.py",
@@ -285,6 +287,8 @@
         "crates/jwm_apps/src/preview.rs",
         "crates/jwm_markdown/src/math.rs",
         "crates/jwm_markdown/src/highlight.rs",
+        "crates/jwm_content_mermaid/src/lib.rs",
+        "scripts/test-native-apps-wayland.py",
         "crates/jwm_apps/src/notes_productivity.rs",
         "scripts/test-native-apps.py",
         "crates/jwm_apps/src/notes_knowledge.rs"

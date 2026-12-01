@@ -1,0 +1,510 @@
+//! One latest-query worker per open photo search, with a versioned session cache.
+use super::{metadata::ReadSlot, open_image_file, verify_image_source, worker};
+use crate::editor::Editor;
+use jwm_content_core::{ByteCache, FileVersion};
+use jwm_content_metadata::{ColorProfile, PhotoMetadata};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const MAX_ROWS: usize = 512;
+const MAX_QUERY_CHARS: usize = 256;
+const DEBOUNCE: Duration = Duration::from_millis(80);
+const UPDATE: Duration = Duration::from_millis(65);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Any,
+    Name,
+    Camera,
+    Lens,
+    Date,
+    Gps,
+    Icc,
+}
+
+struct Term {
+    field: Field,
+    value: String,
+}
+
+fn terms(query: &str) -> Vec<Term> {
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .map(|word| {
+            let (field, value) = match word.split_once(':') {
+                Some(("name", rest)) => (Field::Name, rest),
+                Some(("camera", rest)) => (Field::Camera, rest),
+                Some(("lens", rest)) => (Field::Lens, rest),
+                Some(("date", rest)) => (Field::Date, rest),
+                Some(("gps", rest)) => (Field::Gps, rest),
+                Some(("icc", rest)) => (Field::Icc, rest),
+                _ => (Field::Any, word),
+            };
+            Term {
+                field,
+                value: value.to_owned(),
+            }
+        })
+        .collect()
+}
+
+struct Fields {
+    camera: String,
+    lens: String,
+    date: String,
+    gps: String,
+    icc: String,
+    summary: String,
+}
+
+impl From<PhotoMetadata> for Fields {
+    fn from(photo: PhotoMetadata) -> Self {
+        let folded = |value: Option<String>| value.unwrap_or_default().to_lowercase();
+        let summary = [&photo.camera, &photo.lens, &photo.captured_at]
+            .into_iter()
+            .filter_map(Option::as_deref)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Self {
+            camera: folded(photo.camera),
+            lens: folded(photo.lens),
+            date: folded(photo.captured_at),
+            gps: photo
+                .location
+                .map_or_else(String::new, |(lat, lon)| format!("{lat:.6},{lon:.6}")),
+            icc: match photo.color_profile {
+                ColorProfile::Embedded { color_space, .. } => color_space.to_lowercase(),
+                _ => String::new(),
+            },
+            summary,
+        }
+    }
+}
+
+impl Fields {
+    fn matches(&self, term: &Term) -> bool {
+        if term.value.is_empty() {
+            return false;
+        }
+        let values = [&self.camera, &self.lens, &self.date, &self.gps, &self.icc];
+        let contains = |value: &String| value.contains(&term.value);
+        match term.field {
+            Field::Any => values.into_iter().any(contains),
+            Field::Name => false,
+            Field::Camera => contains(&self.camera),
+            Field::Lens => contains(&self.lens),
+            Field::Date => contains(&self.date),
+            Field::Gps if term.value == "yes" => !self.gps.is_empty(),
+            Field::Gps => contains(&self.gps),
+            Field::Icc if term.value == "yes" => !self.icc.is_empty(),
+            Field::Icc => contains(&self.icc),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        [
+            &self.camera,
+            &self.lens,
+            &self.date,
+            &self.gps,
+            &self.icc,
+            &self.summary,
+        ]
+        .into_iter()
+        .map(String::capacity)
+        .sum::<usize>()
+            + std::mem::size_of::<(FileVersion, Self)>()
+    }
+}
+
+pub(super) struct Cache(Mutex<ByteCache<(FileVersion, Arc<Fields>)>>);
+
+impl Cache {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(ByteCache::new(4 * 1024 * 1024, 4096))))
+    }
+
+    fn get(&self, version: FileVersion) -> Option<Arc<Fields>> {
+        let mut cache = self.0.lock().ok()?;
+        let index = cache.iter().position(|(stamp, _)| *stamp == version)?;
+        cache.touch(index).map(|(_, fields)| Arc::clone(fields))
+    }
+
+    fn put(&self, version: FileVersion, fields: &Arc<Fields>) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.insert((version, Arc::clone(fields)), fields.bytes());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PhotoHit {
+    pub index: usize,
+    pub title: String,
+    pub summary: String,
+    pub(super) version: FileVersion,
+}
+
+struct Request {
+    revision: u64,
+    query: Vec<Term>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Controller {
+    closed: bool,
+    pending: Option<Request>,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    controller: Mutex<Controller>,
+    wake: Condvar,
+    reply: Mutex<Option<SearchResult>>,
+}
+
+#[derive(Clone, Default)]
+struct SearchResult {
+    revision: u64,
+    scanned: usize,
+    matches: usize,
+    unavailable: usize,
+    cache_hits: usize,
+    rows: Vec<PhotoHit>,
+}
+
+fn ui_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn scan(
+    paths: &[PathBuf],
+    cache: &Cache,
+    request: &Request,
+    mut publish: impl FnMut(&SearchResult),
+) {
+    let mut result = SearchResult {
+        revision: request.revision,
+        ..SearchResult::default()
+    };
+    let mut last = Instant::now();
+    for (index, path) in paths.iter().enumerate() {
+        if request.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        result.scanned += 1;
+        let title = ui_name(path);
+        let name = title.to_lowercase();
+        let by_name = |term: &Term| {
+            matches!(term.field, Field::Any | Field::Name)
+                && !term.value.is_empty()
+                && name.contains(&term.value)
+        };
+        let needed = request.query.iter().filter(|term| !by_name(term));
+        if !needed
+            .clone()
+            .any(|term| term.field == Field::Name || term.value.is_empty())
+        {
+            match examine(
+                path,
+                &request.cancelled,
+                cache,
+                needed,
+                &mut result.cache_hits,
+            ) {
+                Ok(Some((version, summary))) => {
+                    result.matches += 1;
+                    if result.rows.len() < MAX_ROWS {
+                        result.rows.push(PhotoHit {
+                            index,
+                            title,
+                            summary,
+                            version,
+                        });
+                    }
+                }
+                Ok(None) => (),
+                Err(_) => result.unavailable += 1,
+            }
+        }
+        if last.elapsed() >= UPDATE && !request.cancelled.load(Ordering::Relaxed) {
+            publish(&result);
+            last = Instant::now();
+        }
+    }
+    if !request.cancelled.load(Ordering::Relaxed) {
+        if std::env::var_os("JWM_PHOTO_SEARCH_TRACE").is_some_and(|value| value == "1") {
+            eprintln!(
+                "JWM_PHOTO_SEARCH revision={} scanned={} matches={} cache_hits={} unavailable={}",
+                result.revision,
+                result.scanned,
+                result.matches,
+                result.cache_hits,
+                result.unavailable
+            );
+        }
+        publish(&result);
+    }
+}
+
+fn examine<'a>(
+    path: &Path,
+    cancelled: &AtomicBool,
+    cache: &Cache,
+    mut needed: impl Iterator<Item = &'a Term>,
+    cache_hits: &mut usize,
+) -> Result<Option<(FileVersion, String)>, String> {
+    let (source, version) = open_image_file(path)?;
+    let Some(first) = needed.next() else {
+        return Ok(Some((version, String::new())));
+    };
+    let fields = match cache.get(version) {
+        Some(fields) => {
+            verify_image_source(&source, path, version)?;
+            *cache_hits += 1;
+            fields
+        }
+        None => {
+            let fields = Arc::new(Fields::from(worker::metadata_from_source(
+                &source, version, cancelled,
+            )?));
+            verify_image_source(&source, path, version)?;
+            cache.put(version, &fields);
+            fields
+        }
+    };
+    Ok(
+        (fields.matches(first) && needed.all(|term| fields.matches(term)))
+            .then(|| (version, fields.summary.clone())),
+    )
+}
+
+pub(crate) struct PhotoSearch {
+    pub query: Editor,
+    pub rows: Vec<PhotoHit>,
+    pub session: u64,
+    pub selected: usize,
+    pub offset: usize,
+    pub page_size: usize,
+    pub(super) paths: Arc<[PathBuf]>,
+    mailbox: Arc<Mailbox>,
+    cancel: Arc<AtomicBool>,
+    matches: usize,
+    scanned: usize,
+    unavailable: usize,
+    query_too_long: bool,
+}
+
+impl PhotoSearch {
+    pub(super) fn new(
+        paths: Arc<[PathBuf]>,
+        cache: Arc<Cache>,
+        session: u64,
+    ) -> Result<Self, String> {
+        let slot = ReadSlot::acquire()?;
+        let mailbox = Arc::new(Mailbox::default());
+        let inbox = mailbox.clone();
+        let sources = paths.clone();
+        std::thread::Builder::new()
+            .name("jwm-photo-search".into())
+            .spawn(move || {
+                let _slot = slot;
+                loop {
+                    let mut controller = inbox
+                        .wake
+                        .wait_while(inbox.controller.lock().unwrap(), |state| {
+                            !state.closed && state.pending.is_none()
+                        })
+                        .unwrap();
+                    if controller.closed {
+                        return;
+                    }
+                    let request = controller.pending.take().unwrap();
+                    drop(controller);
+                    if !request.query.is_empty() {
+                        std::thread::sleep(DEBOUNCE);
+                    }
+                    scan(&sources, &cache, &request, |result| {
+                        *inbox.reply.lock().unwrap() = Some(result.clone());
+                    });
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let mut view = Self {
+            query: Editor::default(),
+            rows: Vec::new(),
+            session,
+            selected: 0,
+            offset: 0,
+            page_size: 1,
+            paths,
+            mailbox,
+            cancel: Arc::new(AtomicBool::new(false)),
+            matches: 0,
+            scanned: 0,
+            unavailable: 0,
+            query_too_long: false,
+        };
+        view.refresh();
+        Ok(view)
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.offset = 0;
+        self.selected = 0;
+        self.rows.clear();
+        self.scanned = 0;
+        self.matches = 0;
+        self.unavailable = 0;
+        self.query_too_long =
+            self.query.text.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS;
+        self.mailbox.controller.lock().unwrap().pending = (!self.query_too_long).then(|| Request {
+            revision: self.query.revision,
+            query: terms(&self.query.text),
+            cancelled: self.cancel.clone(),
+        });
+        self.mailbox.wake.notify_one();
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        let result = self.mailbox.reply.lock().unwrap().take();
+        let Some(result) = result.filter(|result| result.revision == self.query.revision) else {
+            return false;
+        };
+        self.rows = result.rows;
+        self.matches = result.matches;
+        self.scanned = result.scanned;
+        self.unavailable = result.unavailable;
+        self.step(0);
+        true
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        !self.query_too_long && self.scanned < self.paths.len()
+    }
+
+    pub(crate) fn step(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.rows.len().saturating_sub(1));
+        self.offset = self.offset.clamp(
+            self.selected
+                .saturating_add(1)
+                .saturating_sub(self.page_size),
+            self.selected,
+        );
+    }
+
+    pub(crate) fn status(&self) -> String {
+        if self.query_too_long {
+            return format!("查询最多支持 {MAX_QUERY_CHARS} 个字符");
+        }
+        let mut status = format!(
+            "{} 项匹配 · 已检查 {}/{}",
+            self.matches,
+            self.scanned,
+            self.paths.len()
+        );
+        if self.matches > self.rows.len() {
+            status.push_str(" · 请细化查询以查看其余结果");
+        }
+        if self.unavailable > 0 {
+            status.push_str(&format!(" · {} 项无法读取", self.unavailable));
+        }
+        status
+    }
+}
+
+impl Drop for PhotoSearch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.mailbox.controller.lock().unwrap().closed = true;
+        self.mailbox.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(paths: &[PathBuf], cache: &Cache, query: &str) -> SearchResult {
+        let request = Request {
+            revision: 1,
+            query: terms(query),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut answer = SearchResult::default();
+        scan(paths, cache, &request, |result| answer = result.clone());
+        answer
+    }
+
+    #[test]
+    fn searches_the_scope_and_revalidates_cached_metadata_after_a_replacement() {
+        let dir = std::env::temp_dir().join(format!("jwm-photo-search-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("17-花.png");
+        image::RgbImage::new(2, 2).save(&path).unwrap();
+        let version = open_image_file(&path).unwrap().1;
+        let cache = Cache::new();
+        cache.put(
+            version,
+            &Arc::new(Fields::from(PhotoMetadata {
+                format: Some("PNG".into()),
+                dimensions: Some((2, 2)),
+                camera: Some("Fixture ORCHID".into()),
+                lens: Some("35 mm".into()),
+                captured_at: Some("2024-02-29 08:01:02".into()),
+                orientation: None,
+                location: Some((-33.5, 149.)),
+                color_profile: ColorProfile::Embedded {
+                    color_space: "RGB".into(),
+                    bytes: 588,
+                },
+                scan_limited: false,
+            })),
+        );
+        let paths = [path.clone()];
+        let query = "name:花 CAMERA:orchid lens:35 date:2024-02 gps:-33.5 icc:rgb";
+        let initial = run(&paths, &cache, query);
+        assert_eq!(initial.matches, 1);
+        assert_eq!(initial.cache_hits, 1);
+        assert_eq!(initial.rows[0].version, version);
+        assert!(initial.rows[0].summary.contains("Fixture ORCHID"));
+        assert_eq!(run(&paths, &cache, "gps:yes icc:yes").matches, 1);
+        assert_eq!(run(&paths, &cache, "name:missing gps:yes").matches, 0);
+
+        let replacement = dir.join("replacement.png");
+        image::RgbImage::new(4, 4).save(&replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let later = run(&paths, &cache, query);
+        assert_eq!(later.matches, 0);
+        assert_eq!(later.cache_hits, 0);
+        assert!(
+            worker::decode_for_view(&path, None, Some(version), &AtomicBool::new(false))
+                .is_err_and(|error| error == super::super::CHANGED_IMAGE)
+        );
+
+        let entire_scope = vec![path; MAX_ROWS + 17];
+        let names = run(&entire_scope, &cache, "name:花");
+        assert_eq!(names.matches, entire_scope.len());
+        assert_eq!(names.scanned, entire_scope.len());
+        assert_eq!(names.rows.len(), MAX_ROWS);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

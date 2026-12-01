@@ -97,5 +97,5 @@ jobs:
           unset DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
           /usr/bin/python3 scripts/notes-atspi/palette.py \
             --bin-dir "$RUNNER_TEMP/notes-atspi-target/debug" \
-            --image-metadata \
+            --image-metadata --image-search \
             --evidence-dir "$RUNNER_TEMP/command-palette-atspi"

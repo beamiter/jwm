@@ -67,7 +67,7 @@ def main():
         vendor = ROOT / "crates/jwm_video/vendor/gst-plugin-gtk4"
         (root / "share/licenses/gst-plugin-gtk4/LICENSE-MPL-2.0").write_bytes((vendor / "LICENSE-MPL-2.0").read_bytes())
         for notice in ("image-MIT.txt", "kamadak-exif-BSD-2-Clause.txt",
-                       "mutate_once-BSD-2-Clause.txt"):
+                       "mutate_once-BSD-2-Clause.txt", "notes-mermaid-LICENSES.txt"):
             (root / "share/licenses" / notice).write_bytes((ROOT / "licenses" / notice).read_bytes())
         (root / "share/doc/jwm-content/THIRD_PARTY.md").write_text(
             "# Included source notices\n\n"
@@ -79,6 +79,7 @@ def main():
             "https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.\n\n"
             "The image crate MIT notice is preserved in share/licenses/image-MIT.txt.\n"
             "The kamadak-exif and mutate_once BSD-2-Clause notices are in share/licenses.\n"
+            "Notes Mermaid renderer dependency notices are in share/licenses/notes-mermaid-LICENSES.txt.\n"
             "Installed GTK, GStreamer and other system libraries retain their own licenses.\n")
         with (root / "share/source/gst-plugin-gtk4.tar.gz").open("wb") as raw_source:
             with gzip.GzipFile(filename="", fileobj=raw_source, mode="wb", mtime=0) as compressed_source:
@@ -122,7 +123,7 @@ def main():
                     "source_commit": source, "source_diff_sha256": diff_hash,
                     "build_profile": args.build_profile,
                     "binary_provenance": "Supplied binaries; source/build association requires matching build records",
-                    "files": {relative: installer.digest(root / relative) for relative in sorted(installer.PAYLOAD)}}
+                    "files": {relative: installer.digest(root / relative) for relative in sorted(installer.PAYLOAD | installer.OPTIONAL_NOTICES)}}
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         temporary_archive = output / ("." + name + "-" + uuid.uuid4().hex + ".tmp")
         try:

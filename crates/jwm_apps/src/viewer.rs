@@ -16,9 +16,11 @@ use std::{
 mod crop;
 mod gallery;
 mod metadata;
+mod search;
 mod worker;
 pub(crate) use gallery::GridMove;
 pub(crate) use metadata::ImageMetadataView;
+pub(crate) use search::PhotoSearch;
 pub use worker::decode_worker_entry;
 
 pub struct DecodedImage {
@@ -311,6 +313,12 @@ type LoadResult = (
     Option<PathBuf>,
     u64,
 );
+struct LoadRequest {
+    path: PathBuf,
+    scan: bool,
+    generation: u64,
+    expected: Option<FileVersion>,
+}
 struct ScanWorker {
     generation: u64,
     receiver: Receiver<(Vec<PathBuf>, PathBuf)>,
@@ -329,7 +337,7 @@ struct DeferredNavigation {
 }
 
 pub(crate) struct Viewer {
-    pub paths: Vec<PathBuf>,
+    pub paths: Arc<[PathBuf]>,
     pub index: usize,
     pub image: Option<ImageSurface>,
     pub fit: bool,
@@ -350,7 +358,7 @@ pub(crate) struct Viewer {
     generation: u64,
     worker: Option<Receiver<LoadResult>>,
     decode_cancelled: Option<Arc<AtomicBool>>,
-    pending: Option<(PathBuf, bool, u64)>,
+    pending: Option<LoadRequest>,
     scanner: Option<ScanWorker>,
     // The current single-file request owns a future scan before its
     // decoder has produced the path to pass to the scan worker.
@@ -360,11 +368,12 @@ pub(crate) struct Viewer {
     cache: ByteCache<CachedImage>,
     prefetch: Option<PrefetchWorker>,
     prefetch_attempted: Vec<PathBuf>,
+    photo_search_cache: Arc<search::Cache>,
 }
 impl Viewer {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         let mut this = Self {
-            paths: vec![],
+            paths: Arc::from([]),
             index: 0,
             image: None,
             fit: true,
@@ -394,6 +403,7 @@ impl Viewer {
             cache: ByteCache::new(CACHE_BYTES, 2),
             prefetch: None,
             prefetch_attempted: Vec::new(),
+            photo_search_cache: search::Cache::new(),
         };
         this.open(paths);
         this
@@ -403,7 +413,7 @@ impl Viewer {
             return;
         }
         self.cache.clear();
-        self.paths = paths;
+        self.paths = paths.into();
         self.index = 0;
         self.gallery.close_grid();
         self.gallery.reset(0);
@@ -435,6 +445,31 @@ impl Viewer {
 
     pub(crate) fn owns_metadata_view(&self, view: &ImageMetadataView) -> bool {
         self.can_inspect_image() && self.generation == view.generation
+    }
+
+    pub(crate) fn can_search_photos(&self) -> bool {
+        !self.paths.is_empty() && !self.scan_after_decode && !self.discovering_neighbors()
+    }
+
+    pub(crate) fn photo_search(&self, session: u64) -> Result<PhotoSearch, String> {
+        PhotoSearch::new(self.paths.clone(), self.photo_search_cache.clone(), session)
+    }
+
+    pub(crate) fn owns_photo_search(&self, view: &PhotoSearch) -> bool {
+        self.can_search_photos() && Arc::ptr_eq(&self.paths, &view.paths)
+    }
+
+    pub(crate) fn open_photo_search_hit(&mut self, view: &PhotoSearch, source: usize) -> bool {
+        if !self.owns_photo_search(view) || !view.query.preedit.is_empty() {
+            return false;
+        }
+        let Some(hit) = view.rows.iter().find(|hit| hit.index == source) else {
+            return false;
+        };
+        self.gallery.close_grid();
+        self.index = source;
+        self.load_checked(false, Some(hit.version));
+        true
     }
     pub fn navigate(&mut self, direction: isize) {
         if self.scan_after_decode || self.discovering_neighbors() {
@@ -484,6 +519,9 @@ impl Viewer {
         }
     }
     fn load(&mut self, scan: bool) {
+        self.load_checked(scan, None);
+    }
+    fn load_checked(&mut self, scan: bool, expected: Option<FileVersion>) {
         let Some(path) = self.paths.get(self.index).cloned() else {
             return;
         };
@@ -499,7 +537,12 @@ impl Viewer {
         }
         self.prefetch_attempted.clear();
         self.scan_after_decode = scan && self.paths.len() == 1;
-        self.pending = Some((path.clone(), self.scan_after_decode, self.generation));
+        self.pending = Some(LoadRequest {
+            path: path.clone(),
+            scan: self.scan_after_decode,
+            generation: self.generation,
+            expected,
+        });
         self.pending_scan = None;
         self.deferred_navigation = DeferredNavigation::default();
         if let Some(scanner) = &self.scanner {
@@ -514,7 +557,13 @@ impl Viewer {
         if self.worker.is_some() {
             return;
         }
-        let Some((path, scan, generation)) = self.pending.take() else {
+        let Some(LoadRequest {
+            path,
+            scan,
+            generation,
+            expected,
+        }) = self.pending.take()
+        else {
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -525,8 +574,13 @@ impl Viewer {
         let cached = cache_index.and_then(|index| self.cache.remove(index));
         std::thread::spawn(move || {
             let image = match cached {
-                Some(cached) if cached.is_current() => Ok((cached.image, cached.version)),
-                _ => worker::decode_for_view(&path, None, &cancelled),
+                Some(cached)
+                    if expected.is_none_or(|expected| expected == cached.version)
+                        && cached.is_current() =>
+                {
+                    Ok((cached.image, cached.version))
+                }
+                _ => worker::decode_for_view(&path, None, expected, &cancelled),
             };
             let image = image.map(|(image, version)| (image, Some(version)));
             let _ = tx.send((image, scan.then_some(path), generation));
@@ -643,7 +697,7 @@ impl Viewer {
         });
         let budget = PREFETCH_WORKING_BYTES - self.cache.bytes() as u64;
         std::thread::spawn(move || {
-            let result = worker::decode_for_view(&path, Some(budget), &cancelled)
+            let result = worker::decode_for_view(&path, Some(budget), None, &cancelled)
                 .ok()
                 .map(|(image, version)| CachedImage {
                     path,
@@ -727,7 +781,7 @@ impl Viewer {
             if let Ok((paths, path)) = result
                 && let Some(index) = paths.iter().position(|candidate| candidate == &path)
             {
-                self.paths = paths;
+                self.paths = paths.into();
                 self.index = index;
                 self.gallery.reset(index);
                 let anchor = match request.endpoint {
@@ -1150,7 +1204,7 @@ mod tests {
         let cached_version = cached.version;
         let weight = cached.bytes();
         assert!(viewer.cache.insert(cached, weight));
-        viewer.paths.push(path.clone());
+        viewer.paths = vec![path.clone()].into();
         viewer.load(false);
         let (result, _, _) = viewer
             .worker
@@ -1497,7 +1551,7 @@ mod tests {
         let (_decoder_tx, decoder_rx) = mpsc::channel();
         viewer.worker = Some(decoder_rx);
         viewer.open(vec![selected.clone()]);
-        assert!(viewer.pending.as_ref().is_some_and(|job| job.1));
+        assert!(viewer.pending.as_ref().is_some_and(|job| job.scan));
         assert!(viewer.image.is_none());
         assert!(viewer.scanner.is_none() && viewer.pending_scan.is_none());
         viewer.navigate(1);
@@ -1526,7 +1580,7 @@ mod tests {
     #[test]
     fn current_decode_disconnect_discards_deferred_navigation() {
         let mut viewer = Viewer::new(Vec::new());
-        viewer.paths = vec![PathBuf::from("disconnected.png")];
+        viewer.paths = vec![PathBuf::from("disconnected.png")].into();
         viewer.scan_after_decode = true;
         let (tx, rx) = mpsc::channel();
         viewer.worker = Some(rx);
@@ -1571,7 +1625,7 @@ mod tests {
         let mut viewer = Viewer::new(Vec::new());
         let selected = PathBuf::from("selected.png");
         let next = PathBuf::from("up-next.png");
-        viewer.paths = vec![selected.clone()];
+        viewer.paths = vec![selected.clone()].into();
         let (scan_tx, scan_rx) = mpsc::channel();
         viewer.scanner = Some(ScanWorker {
             generation: viewer.generation,
@@ -1594,7 +1648,7 @@ mod tests {
         assert!(viewer.poll());
         assert_eq!(viewer.title(), "up-next.png");
         assert_eq!(
-            viewer.pending.as_ref().map(|request| &request.0),
+            viewer.pending.as_ref().map(|request| &request.path),
             Some(&next)
         );
     }
@@ -1609,7 +1663,7 @@ mod tests {
             (vec![-2, -1], 2),
         ] {
             let mut viewer = Viewer::new(Vec::new());
-            viewer.paths = vec![names[1].clone()];
+            viewer.paths = vec![names[1].clone()].into();
             let (scan_tx, scan_rx) = mpsc::channel();
             viewer.scanner = Some(ScanWorker {
                 generation: viewer.generation,
@@ -1637,7 +1691,7 @@ mod tests {
                 assert_eq!(viewer.generation, 0);
             } else {
                 assert_eq!(
-                    viewer.pending.as_ref().map(|request| &request.0),
+                    viewer.pending.as_ref().map(|request| &request.path),
                     Some(&names[expected])
                 );
                 assert_eq!(viewer.generation, 1);
@@ -1650,7 +1704,7 @@ mod tests {
         let mut viewer = Viewer::new(Vec::new());
         let selected = PathBuf::from("selected.png");
         let sibling = PathBuf::from("earlier.png");
-        viewer.paths = vec![selected.clone()];
+        viewer.paths = vec![selected.clone()].into();
         let (scan_tx, scan_rx) = mpsc::channel();
         viewer.scanner = Some(ScanWorker {
             generation: viewer.generation,
@@ -1661,7 +1715,7 @@ mod tests {
 
         assert!(viewer.poll());
         assert_eq!(viewer.dimensions(), (3., 1.));
-        assert_eq!(viewer.paths.as_slice(), std::slice::from_ref(&selected));
+        assert_eq!(viewer.paths.as_ref(), std::slice::from_ref(&selected));
         assert_eq!(viewer.collection_status(), "正在查找同目录图片…");
         assert!(viewer.loading());
 
@@ -1670,7 +1724,7 @@ mod tests {
             .send((vec![sibling.clone(), selected.clone()], selected.clone()))
             .unwrap();
         assert!(viewer.poll());
-        assert_eq!(viewer.paths, [sibling, selected]);
+        assert_eq!(viewer.paths.as_ref(), [sibling, selected]);
         assert_eq!(viewer.index, 1);
         assert_eq!(viewer.collection_status(), "2 / 2");
         assert_eq!(viewer.dimensions(), (1., 3.));
@@ -1683,7 +1737,7 @@ mod tests {
         let old = PathBuf::from("old.png");
         let first = PathBuf::from("new-1.png");
         let second = PathBuf::from("new-2.png");
-        viewer.paths = vec![old.clone()];
+        viewer.paths = vec![old.clone()].into();
         let (scan_tx, scan_rx) = mpsc::channel();
         viewer.scanner = Some(ScanWorker {
             generation: viewer.generation,
@@ -1708,7 +1762,12 @@ mod tests {
                 .cancelled
                 .load(Ordering::Relaxed)
         );
-        let (path, scan, generation) = viewer.pending.take().unwrap();
+        let LoadRequest {
+            path,
+            scan,
+            generation,
+            ..
+        } = viewer.pending.take().unwrap();
         assert_eq!(path, first);
         assert!(!scan);
         assert_ne!(generation, old_generation);
@@ -1720,7 +1779,7 @@ mod tests {
 
         scan_tx.send((vec![old.clone()], old)).unwrap();
         assert!(!viewer.poll());
-        assert_eq!(viewer.paths, [first, second]);
+        assert_eq!(viewer.paths.as_ref(), [first, second]);
         assert_eq!(viewer.index, 0);
         assert_eq!(viewer.collection_status(), "1 / 2");
         assert_eq!(viewer.dimensions(), (4., 1.));
@@ -1754,18 +1813,20 @@ mod tests {
         let (old_tx, old_rx) = mpsc::channel();
         viewer.worker = Some(old_rx);
         viewer.open(paths.to_vec());
-        let (_, scan, generation) = viewer.pending.take().unwrap();
+        let LoadRequest {
+            scan, generation, ..
+        } = viewer.pending.take().unwrap();
         assert!(!scan);
 
         viewer.jump_to_endpoint(false);
         assert_eq!(viewer.generation, generation);
         viewer.jump_to_endpoint(true);
         assert_eq!(viewer.index, 2);
-        assert_eq!(&viewer.pending.as_ref().unwrap().0, &paths[2]);
+        assert_eq!(&viewer.pending.as_ref().unwrap().path, &paths[2]);
         let generation_last = viewer.generation;
         viewer.jump_to_endpoint(true);
         assert_eq!(viewer.generation, generation_last);
-        assert_eq!(&viewer.pending.as_ref().unwrap().0, &paths[2]);
+        assert_eq!(&viewer.pending.as_ref().unwrap().path, &paths[2]);
 
         old_tx
             .send((
@@ -1789,7 +1850,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(viewer.worker.is_none() && viewer.scanner.is_none());
-        assert_eq!(viewer.paths, paths);
+        assert_eq!(viewer.paths.as_ref(), paths);
         assert_eq!(viewer.dimensions(), (7., 2.));
 
         viewer.rotation = 1;
@@ -1803,7 +1864,7 @@ mod tests {
     fn viewer_discovery_settles_to_one_image_on_completion_or_disconnect() {
         let mut viewer = Viewer::new(Vec::new());
         let selected = PathBuf::from("only.png");
-        viewer.paths = vec![selected.clone()];
+        viewer.paths = vec![selected.clone()].into();
         for succeeds in [true, false] {
             let (scan_tx, scan_rx) = mpsc::channel();
             viewer.scanner = Some(ScanWorker {
@@ -1837,7 +1898,7 @@ mod tests {
             .save(&path)
             .unwrap();
         let mut viewer = Viewer::new(Vec::new());
-        viewer.paths.push(path.clone());
+        viewer.paths = vec![path.clone()].into();
         viewer.load(true);
         let (prepared, scan, generation) = viewer
             .worker

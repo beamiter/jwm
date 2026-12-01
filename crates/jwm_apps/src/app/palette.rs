@@ -238,6 +238,22 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
             }
         }
         Document::Image(viewer) => {
+            if viewer.can_search_photos() {
+                result.push(command(
+                    Action::SearchPhotos,
+                    "搜索图片",
+                    &[
+                        "find",
+                        "search",
+                        "photos",
+                        "metadata",
+                        "exif",
+                        "搜索",
+                        "元数据",
+                    ],
+                    Some("Ctrl+F"),
+                ));
+            }
             result.push(command(
                 Action::Fullscreen,
                 "切换全屏",

@@ -182,7 +182,7 @@ def main():
             # reproducibility, including when other workspace builds continue.
             snapshot = work / "packaging-source"
             rust_notices = ("licenses/image-MIT.txt", "licenses/kamadak-exif-BSD-2-Clause.txt",
-                            "licenses/mutate_once-BSD-2-Clause.txt")
+                            "licenses/mutate_once-BSD-2-Clause.txt", "licenses/notes-mermaid-LICENSES.txt")
             relative_inputs = ["LICENSE", "scripts/package-content-suite.py", "scripts/install-content-suite.py",
                                "crates/jwm_apps/dist/org.jwm.Notes.desktop", "crates/jwm_apps/dist/org.jwm.ImageViewer.desktop",
                                "crates/jwm_music/dist/org.jwm.Music.desktop", "crates/jwm_video/dist/org.jwm.Video.desktop",
@@ -326,6 +326,26 @@ def main():
                                 raise RuntimeError(f"Vendored source was not preserved: {relative}")
             report["vendored_mpl_license_and_source_preserved"] = True
             report["rust_dependency_notices_preserved"] = True
+            # Old format-1 archives/receipts without optional notices remain
+            # admissible, and can be selected again after a newer payload.
+            legacy = work / "legacy-notice-shape"
+            shutil.copytree(packages[0], legacy)
+            legacy_manifest = json.loads((legacy / "manifest.json").read_text())
+            for relative in candidate.OPTIONAL_NOTICES:
+                legacy_manifest["files"].pop(relative, None)
+                (legacy / relative).unlink(missing_ok=True)
+            (legacy / "manifest.json").write_text(json.dumps(legacy_manifest))
+            admitted_legacy = candidate.validate_payload(legacy)
+            compatibility_state = work / "legacy-notice-state"
+            (compatibility_state / "versions").mkdir(parents=True)
+            candidate.install_version(legacy, compatibility_state, admitted_legacy)
+            candidate.install_version(packages[1], compatibility_state, candidate.validate_payload(packages[1]))
+            for version in ("acceptance-a", "acceptance-b", "acceptance-a"):
+                candidate.check_version(compatibility_state / "versions" / version)
+                candidate.atomic_link(compatibility_state / "current", "versions/" + version,
+                                      {"versions/acceptance-a", "versions/acceptance-b"})
+            assert not (compatibility_state / "current/share/licenses/notes-mermaid-LICENSES.txt").exists()
+            report["legacy_notice_manifest_and_receipt_rollback_compatible"] = True
             race_source = work / "source-copy-race"
             shutil.copytree(packages[0], race_source)
             race_state = work / "staging-race-state"
@@ -411,6 +431,10 @@ def main():
                         ("rollback-a", packages[1], "rollback", "acceptance-a"),
                     ):
                         run(stage, install(package, action))
+                        for notice in rust_notices:
+                            if (state / "current/share" / notice).read_bytes() != (snapshot / notice).read_bytes():
+                                raise RuntimeError(f"Installed dependency notice differs: {notice}")
+                        report["installed_dependency_notices_preserved"] = True
                         if stage == "install-a":
                             run("repeat-install-a", install(package, action))
                             existing_race = work / "existing-version-race"
