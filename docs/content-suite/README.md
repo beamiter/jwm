@@ -273,4 +273,14 @@ Viewer 的 Ctrl+F 搜索当前图片集合，也可从命令面板打开。可�
 
 Notes 的普通 Markdown 预览已组合显示 Mermaid 图形和正文，每篇文档最多渲染四个顶层图块。私有 X11 核对流程图、时序图、类图、ER 图和状态图的实际像素，并验证两个图块、混合滚动、宽度变化、源文回退及编辑后回收被挂起的渲染进程。私有 Wayland 在 1×、2× 核对流程图、滚动和版本刷新。渲染由隔离子进程离线执行，使用已载入的程序映像和预先读取的本机字体。安装及回滚测试覆盖旧版载荷清单和新增的依赖声明。
 
+Rust 1.92 优化构建 `9228a468` 在 i9-14900K 的 CPU 24–29 和私有 X11 下完成三组首内容测试，每组 24 个新进程样本。每次启动前均确认私有二进制和样本文件的页缓存驻留数为零。耗时包含进程启动、窗口发现和内容像素观察，系统库、合成器与存储设备的缓存可保持热状态。
+
+| 场景 | P50 | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| Viewer · 1920×1080 合成 PNG | 132.08 ms | 139.43 ms | 143.52 ms |
+| Notes · 1,552 字节合成 Markdown | 167.08 ms | 175.29 ms | 178.55 ms |
+| Viewer · 3840×2160 合成纯色 JPEG，质量 95 | 195.84 ms | 212.61 ms | 219.09 ms |
+
+命令 `scripts/benchmark-content-native.py --cache-mode cold-owned --include-4k-jpeg` 记录每个文件的页驻留证据。原始样本位于 `artifacts/content-suite/eleventh/optimized/cold-owned-first-content/report.json`。
+
 原始验收记录位于 `artifacts/content-suite/eleventh`。
