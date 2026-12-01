@@ -124,12 +124,19 @@ On a system with GTK4 development libraries, open a directory with:
 cargo run --locked --manifest-path crates/jwm_files/Cargo.toml -- /path/to/directory
 ```
 
-The sidebar highlights the nearest matching place while you browse. Use the
-toolbar's sidebar button, **视图 → 显示侧栏**, or **F9** to show or hide it.
+The sidebar highlights the nearest matching place while you browse, lists
+available XDG user folders (Desktop, Documents, Downloads, Pictures, Music, and
+Videos), and provides a direct **回收站** shortcut. Use the toolbar's sidebar
+button, **视图 → 显示侧栏**, or **F9** to show or hide it. Press **F1** (or
+**操作 → 快捷键一览**) to open the categorized keyboard shortcut overview.
 At narrow widths the location bar keeps the current folder visible and groups its
 ancestors in a menu. Ctrl+L opens the path entry. Ctrl+F opens the filename
 search below the toolbar. In a folder with no visible items, you can create
-a folder or show hidden entries directly in the main pane. GTK virtualizes
+a folder, create an empty file, or show hidden entries directly in the main pane.
+The status bar also displays free disk space for the current local filesystem
+and offers a dismissible banner for operation notices. Hidden items, symbolic
+links, and items currently staged for cut are visually distinguished in the
+list, icon grid, and comparison views. GTK virtualizes
 row widgets, and the snapshot-backed model constructs labels on demand. A single scan
 worker cancels and replaces obsolete requests, and does not publish stale
 results even if the old provider call ignores cancellation. See the document activation section below.
@@ -477,9 +484,13 @@ particular browser build.
 ### Read-only file properties
 
 Select one to eight items in the main pane and choose **属性** or press
-**Alt+Enter**. The panel shows each item's available type, size, modification
-time, permissions, and numeric owner and group. Symbolic links show their
-recorded targets. For a group, Files reads and checks every selected item's
+**Alt+Enter**. The panel shows each item's available type, human-readable and
+exact byte size, modification time, octal and symbolic permissions, and numeric
+owner and group, along with a one-click copy-path button. Symbolic links show
+their recorded targets. For a regular file, choose **计算 SHA-256** to compute
+its digest off the UI thread with identity verification, cancellation, and
+one-click copy; closing the panel or detaching the device cancels an active
+hash. For a group, Files reads and checks every selected item's
 identity before opening one panel. Changing the selection or leaving the
 current view cancels the pending group.
 
@@ -566,11 +577,12 @@ substring of the displayed filename. Invalid UTF-8 bytes appear as
 `\xNN`, a literal backslash as `\\`, and a genuine `�` stays visible.
 For example, search for `\x80` to match an escaped byte and `\\x80` to
 match its literal spelling. File operations use the original names.
-Press Enter or **下一个** to select the next match, and
+Press Enter or **下一个** to select the next match, and **Shift+Enter** or
 **上一个** to go back. Choose **全选匹配项** or press **Ctrl+Shift+A** in the
 search box to select every match in the current snapshot, including rows
 outside the viewport. Files moves focus to the file view so you can run the
-next operation. The search never opens a file or walks other folders.
+next operation. Choose **子目录搜索…** to open recursive filename search with
+the current query prefilled. The search never opens a file or walks other folders.
 It does no filesystem I/O or indexing and stores no search history on disk.
 
 A result from a previous directory or an older snapshot is never applied.
@@ -596,7 +608,7 @@ an incomplete total. Large selections show their count while the size is
 being calculated from the displayed listing.
 
 Right-click empty space in the main list or icon view for **粘贴**,
-**新建文件夹**, and **刷新**. The menu targets the directory visible when
+**新建文件夹**, **新建文件…**, **在此处打开终端**, and **刷新**. The menu targets the directory visible when
 it opened and leaves the current selection in place.
 With the file view focused, press **Shift+F10** or the **Menu** key to open
 the item menu for the current selection. With no selection, the same
@@ -926,17 +938,21 @@ real terminal PTY and verify the held directory after a synthetic rename
 and replacement. These fixtures do not cover every configured terminal
 or physical Linux desktop.
 
-### New Folder
+### New Folder and New Empty File
 
-The toolbar action or Ctrl+Shift+N creates one named folder in the currently
-opened Linux directory. A worker uses the same directory handle as the scan,
-and rejects a path that no longer points to that directory. It also rejects
-multiple path components and never replaces an existing item. After creation,
+**Ctrl+Shift+N** (toolbar, blank context menu, empty-folder view, or
+**操作 → 文件操作**) creates one named folder, and **Ctrl+Alt+N** creates one
+empty regular file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the currently opened
+Linux directory. Both dialogs show live inline validation hints for invalid
+characters or existing sibling names. A worker uses the same directory handle as
+the scan, rejects a path that no longer points to that directory, rejects
+multiple path components, and never replaces an existing item. After creation,
 the worker syncs the held parent directory, not the displayed path. If that
-sync cannot be confirmed, the folder is not removed and the UI asks you to
-check the target instead of retrying. The UI refreshes after creation when
-the same directory is still current. This does not sync ancestors or provide
-power-loss recovery.
+sync cannot be confirmed, the new entry is not removed and the UI asks you to
+check the target instead of retrying. When the same directory is still current,
+the UI refreshes and automatically selects and scrolls the newly created item
+into view (enabling hidden items automatically when creating a dotfile). This
+does not sync ancestors or provide power-loss recovery.
 
 ### Directory history
 
@@ -974,7 +990,11 @@ cut, and Trash.
 
 ### Rename
 
-F2 renames the selected item in place on Linux. The worker validates the
+F2 renames the selected item in place on Linux. For regular files, the dialog
+pre-selects the filename stem before the extension (preserving compound archive
+suffixes such as `.tar.gz`, `.tar.bz2`, `.tar.xz`, and `.tar.zst`, while
+selecting full names for folders and dotfiles) and displays live inline hints
+for invalid characters or existing conflicts. The worker validates the
 directory and the selected item's observed identity and uses atomic
 no-replace rename. An existing destination is never overwritten. Selection
 and filesystem changes are not one atomic action across processes, so the
@@ -1067,14 +1087,14 @@ keeps up to 16 closed tabs in memory. Reopening loads the directory afresh.
 ### Directory comparison and explicit copy
 
 **F3** or **操作 → 目录对照栏** opens a side-by-side view at the current
-folder. Use the right pane's directory rows and Back, Forward, Up, or
-Refresh buttons to compare another directory without changing the
-left pane. The right pane has its own worker and watcher; hidden files
-stay hidden. To copy one regular file, select it in the main pane, press
+folder. Use the right pane's directory rows and Back, Forward, Up, Refresh,
+**同步主栏**, or **隐藏项** controls to compare another directory without
+changing the left pane. The right pane has its own worker, watcher, file icons,
+and independent hidden-item toggle (off by default). To copy one regular file, select it in the main pane, press
 **Ctrl+C**, and click **粘贴副本到此** in the right pane. The button uses
 the confirmed folder, is disabled during navigation, and never replaces
 a same-name file. The right pane does not redirect the main pane's file
-shortcuts, rename, delete, or support drag-and-drop. F3 closes it.
+shortcuts, rename, delete, or support drag-and-drop. F3 or its close button closes it.
 
 For a read-only content check, select one regular file in each pane and
 click **比较文件内容**. The result names both paths and distinguishes a
@@ -1126,9 +1146,10 @@ paths, `~/`, and local file URIs are supported. Type a leading dot in
 the last component to include hidden directories. Native names that
 require escaping are filled in as lossless file URIs. **Enter** opens the
 completed directory and **Esc** closes the editor. A failed address load
-leaves the breadcrumb and existing file list intact. Documents and Downloads use
-the desktop's XDG user directories rather than assumed English names;
-missing or duplicate configuration entries are omitted.
+leaves the breadcrumb and existing file list intact. Desktop, Documents,
+Downloads, Pictures, Music, and Videos use the desktop's XDG user directories
+rather than assumed English names; missing or duplicate configuration entries
+are omitted.
 
 ### Display-backend acceptance
 
@@ -1244,11 +1265,13 @@ Choose **快速预览** from the operation menu, or press Space with the
 main list or icon view focused, to preview the first 128 KiB of a
 selected regular file. Escape closes the preview, and Space closes
 it when focus is not on a preview button.
-The dialog shows the full source path. When it is already open, another
+The dialog shows the full source path and compact file metadata (size and
+modification time), along with a quick **打开** button. When it is already open, another
 explicit preview request switches it to the newly selected file. An older
 read finishing later cannot overwrite the new view. With Quick Preview
 focused, **上一个文件** and **下一个文件** select and preview the previous
-or next regular file. Click the buttons, or use Tab to focus a button and
+or next regular file. Click the buttons, use **Left/Right** (when not zoomed at
+100% on an image), or use Tab to focus a button and
 Space to activate it. **Ctrl+Page Up** and **Ctrl+Page Down** still work.
 All methods stay in the current directory, skip directories
 and symbolic links, stop at the ends, and scroll the active list or icon
@@ -1263,9 +1286,13 @@ ending in `.md` or `.markdown` use the same inert Markdown formatting
 as JWM Notes, and **查看源码** switches to the exact source prefix.
 With that button focused, Space switches between source and rendering.
 HTML is escaped; links and images never load external resources. Other
-UTF-8 files, including TSX, remain plain text. The preview does not
+UTF-8 files, including TSX, remain plain text. Supported ZIP and TAR archives
+(`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`) open a
+read-only bounded member listing (up to 500 entries) inside Quick Preview with
+a direct **解压到当前文件夹** button, without extracting files to disk.
+The preview does not
 execute any file and reports when only a truncated prefix is shown.
-Image and WAV previews use separate format-specific paths. Video preview
+Image, WAV, and archive previews use separate format-specific paths. Video preview
 and audio playback are not yet supported.
 
 ### WAV Quick Preview

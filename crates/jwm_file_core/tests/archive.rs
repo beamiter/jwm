@@ -261,3 +261,74 @@ with zipfile.ZipFile("many.zip", "w") as z:
     });
     assert_eq!(case.0.read_dir().unwrap().count(), 1);
 }
+
+#[test]
+fn archive_preview_lists_zip_and_tar_gz_entries_read_only_with_truncation() {
+    use jwm_file_core::{ARCHIVE_PREVIEW_LIMIT, ArchiveEntryKind, read_archive_preview};
+
+    let case = Case::new();
+    case.fixture(
+        r#"
+import io, tarfile, zipfile
+with zipfile.ZipFile("sample.zip", "w") as z:
+    z.writestr("docs/", b"")
+    z.writestr("docs/readme.txt", b"hello world")
+with tarfile.open("bundle.tar.gz", "w:gz") as t:
+    d = tarfile.TarInfo("src")
+    d.type = tarfile.DIRTYPE
+    t.addfile(d)
+    f = tarfile.TarInfo("src/main.rs")
+    payload = b"fn main() {}\n"
+    f.size = len(payload)
+    t.addfile(f, io.BytesIO(payload))
+with zipfile.ZipFile("many.zip", "w") as z:
+    for i in range(600):
+        z.writestr(f"item-{i:04}.txt", b"ab")
+"#,
+    );
+    let parent = DirectoryHandle::open(&case.0).unwrap();
+
+    let zip_preview = read_archive_preview(
+        &parent,
+        &case.0,
+        OsStr::new("sample.zip"),
+        case.identity("sample.zip"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(zip_preview.format, "ZIP");
+    assert_eq!(zip_preview.total_entries, 2);
+    assert_eq!(zip_preview.total_bytes, 11);
+    assert!(!zip_preview.truncated);
+    assert!(!zip_preview.encrypted);
+    assert_eq!(zip_preview.entries[0].kind, ArchiveEntryKind::Directory);
+    assert_eq!(zip_preview.entries[1].name, "docs/readme.txt");
+    assert_eq!(zip_preview.entries[1].bytes, 11);
+
+    let tar_preview = read_archive_preview(
+        &parent,
+        &case.0,
+        OsStr::new("bundle.tar.gz"),
+        case.identity("bundle.tar.gz"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(tar_preview.format, "TAR.GZ");
+    assert_eq!(tar_preview.total_entries, 2);
+    assert_eq!(tar_preview.total_bytes, 13);
+    assert_eq!(tar_preview.entries[1].name, "src/main.rs");
+
+    let many_preview = read_archive_preview(
+        &parent,
+        &case.0,
+        OsStr::new("many.zip"),
+        case.identity("many.zip"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(many_preview.total_entries, 600);
+    assert_eq!(many_preview.entries.len(), ARCHIVE_PREVIEW_LIMIT);
+    assert!(many_preview.truncated);
+    assert_eq!(many_preview.total_bytes, 1200);
+    assert_eq!(case.0.read_dir().unwrap().count(), 3);
+}

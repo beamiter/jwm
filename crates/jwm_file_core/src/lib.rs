@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 mod archive;
 #[cfg(target_os = "linux")]
+mod checksum;
+#[cfg(target_os = "linux")]
 mod content_verify;
 #[cfg(target_os = "linux")]
 mod copy;
@@ -62,7 +64,12 @@ mod tree_copy_stage;
 mod watch;
 
 #[cfg(target_os = "linux")]
-pub use archive::{archive_output_name, extract_archive};
+pub use archive::{
+    ARCHIVE_PREVIEW_LIMIT, ArchiveEntryKind, ArchivePreview, ArchivePreviewEntry,
+    archive_output_name, extract_archive, read_archive_preview,
+};
+#[cfg(target_os = "linux")]
+pub use checksum::{ChecksumError, FileDigest, file_sha256};
 #[cfg(target_os = "linux")]
 pub use content_verify::{
     ContentMatch, ContentSelection, ContentVerifyError, compare_regular_content,
@@ -220,6 +227,12 @@ pub struct ListOptions {
     pub show_hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageSpace {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// Entries whose metadata disappeared or became inaccessible during a scan are
 /// counted separately. A partial result must not be represented as complete.
 #[derive(Debug)]
@@ -233,6 +246,9 @@ pub struct DirectorySnapshot {
     /// Optional worker-owned watch installed before enumerating the snapshot.
     #[cfg(target_os = "linux")]
     pub local_watch: Option<DirectoryWatch>,
+    /// Available and total bytes on the filesystem containing this directory.
+    #[cfg(target_os = "linux")]
+    pub storage_space: Option<StorageSpace>,
 }
 
 #[derive(Debug)]

@@ -393,6 +393,8 @@ mod tests {
                     device: metadata.dev(),
                     inode: metadata.ino(),
                 },
+                bytes: None,
+                modified: None,
             }
         }
     }

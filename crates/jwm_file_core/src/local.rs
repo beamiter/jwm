@@ -479,6 +479,7 @@ fn list_linux(
         Mode::empty(),
     )
     .map_err(|e| open_error(e.into()))?;
+    let storage_space = (!tree).then(|| query_storage_space(&fd)).flatten();
     let dir = Dir::new(fd).map_err(|e| open_error(e.into()))?;
     let mut entries = Vec::new();
     let mut staged = publish.map(|publish| (progressive::Names::new(), publish));
@@ -531,6 +532,26 @@ fn list_linux(
         skipped_entries,
         local_parent: Some(Arc::new(parent)),
         local_watch,
+        storage_space,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query_storage_space(fd: &rustix::fd::OwnedFd) -> Option<crate::StorageSpace> {
+    let stats = rustix::fs::fstatvfs(fd).ok()?;
+    let unit = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    let total_bytes = stats.f_blocks.checked_mul(unit)?;
+    if total_bytes == 0 {
+        return None;
+    }
+    let available_bytes = stats.f_bavail.saturating_mul(unit);
+    Some(crate::StorageSpace {
+        available_bytes,
+        total_bytes,
     })
 }
 

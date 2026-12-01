@@ -1,5 +1,8 @@
 //! Read-only metadata for native items. Never follows the last symlink.
-use crate::{device_release, directory_usage_ui, row_model::FileRowModel, selection};
+use crate::{
+    browser_chrome, checksum_ui, device_release, directory_usage_ui, native_path,
+    row_model::FileRowModel, selection,
+};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -31,6 +34,26 @@ fn native_identity(info: &gio::FileInfo) -> Option<FileIdentity> {
     })
 }
 
+fn format_symbolic_mode(mode: u32) -> String {
+    let mut text = String::with_capacity(9);
+    for (shift, special, upper, lower) in [
+        (6, 0o4000u32, 'S', 's'),
+        (3, 0o2000u32, 'S', 's'),
+        (0, 0o1000u32, 'T', 't'),
+    ] {
+        let bits = (mode >> shift) & 0o7;
+        text.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        text.push(match (bits & 0o1 != 0, mode & special != 0) {
+            (true, true) => lower,
+            (false, true) => upper,
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    text
+}
+
 fn render(info: &gio::FileInfo) -> String {
     let kind = match info.file_type() {
         gio::FileType::Directory => "目录",
@@ -40,7 +63,15 @@ fn render(info: &gio::FileInfo) -> String {
     };
     let mut text = vec![format!("类型：{kind}")];
     if info.file_type() == gio::FileType::Regular && info.has_attribute("standard::size") {
-        text.push(format!("大小：{} 字节", info.size()));
+        let size = info.size();
+        if let Ok(bytes) = u64::try_from(size)
+            && bytes >= 1024
+        {
+            let human = glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS);
+            text.push(format!("大小：{size} 字节（{human}）"));
+        } else {
+            text.push(format!("大小：{size} 字节"));
+        }
     }
     if let Some(target) = info.symlink_target() {
         text.push(format!(
@@ -55,9 +86,10 @@ fn render(info: &gio::FileInfo) -> String {
         text.push(format!("修改时间：{time}"));
     }
     if info.has_attribute("unix::mode") {
+        let mode = info.attribute_uint32("unix::mode") & 0o7777;
         text.push(format!(
-            "权限：{:04o}",
-            info.attribute_uint32("unix::mode") & 0o7777
+            "权限：{mode:04o}（{}）",
+            format_symbolic_mode(mode)
         ));
     }
     if info.has_attribute("unix::uid") && info.has_attribute("unix::gid") {
@@ -118,9 +150,11 @@ fn panel(app: &gtk::Application, parent: Option<&gtk::Window>) -> (gtk::Window, 
     let panel = gtk::Window::builder()
         .application(app)
         .title(TITLE)
-        .default_width(560)
-        .default_height(250)
+        .default_width(580)
+        .default_height(300)
         .build();
+    browser_chrome::style(&panel);
+    panel.add_css_class("jwm-properties-window");
     if let Some(parent) = parent {
         panel.set_transient_for(Some(parent));
         panel.set_destroy_with_parent(true);
@@ -134,25 +168,54 @@ fn append_item(
     layout: &gtk::Box,
     path: &Path,
     grouped: bool,
-) -> (gtk::Label, std::rc::Rc<directory_usage_ui::Section>) {
+) -> (
+    gtk::Label,
+    std::rc::Rc<directory_usage_ui::Section>,
+    std::rc::Rc<checksum_ui::Section>,
+) {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("jwm-property-card");
     let add_heading = |label| {
         let heading = gtk::Label::new(Some(label));
         heading.set_xalign(0.0);
         heading.add_css_class("heading");
-        layout.append(&heading);
+        card.append(&heading);
     };
     if !grouped {
         add_heading("路径");
     }
+    let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let name = gtk::Label::new(Some(&crate::trash_ui::display_path(path.as_os_str())));
     name.set_widget_name("jwm-files-property-path");
     name.set_xalign(0.0);
+    name.set_hexpand(true);
     name.set_wrap(true);
+    name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     name.set_selectable(true);
     if grouped {
         name.add_css_class("heading");
     }
-    layout.append(&name);
+    path_row.append(&name);
+    let copy_path = gtk::Button::from_icon_name("edit-copy-symbolic");
+    copy_path.add_css_class("flat");
+    copy_path.set_valign(gtk::Align::Start);
+    copy_path.set_tooltip_text(Some("复制完整路径"));
+    browser_chrome::accessible_text(&copy_path, "复制完整路径", None);
+    let copied_text = native_path::path_text(path).0;
+    copy_path.connect_clicked(move |button| {
+        gtk::prelude::WidgetExt::display(button)
+            .clipboard()
+            .set_text(&copied_text);
+        button.set_icon_name("object-select-symbolic");
+        let weak = button.downgrade();
+        glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            if let Some(button) = weak.upgrade() {
+                button.set_icon_name("edit-copy-symbolic");
+            }
+        });
+    });
+    path_row.append(&copy_path);
+    card.append(&path_row);
     if !grouped {
         add_heading("文件属性");
     }
@@ -161,9 +224,11 @@ fn append_item(
     detail.set_wrap(true);
     detail.set_selectable(true);
     detail.set_widget_name("jwm-files-property-detail");
-    layout.append(&detail);
-    let usage = directory_usage_ui::Section::attach(panel, layout, path);
-    (detail, usage)
+    card.append(&detail);
+    let usage = directory_usage_ui::Section::attach(panel, &card, path);
+    let checksum = checksum_ui::Section::attach(panel, &card, path);
+    layout.append(&card);
+    (detail, usage, checksum)
 }
 
 fn finish_panel(panel: &gtk::Window, layout: &gtk::Box) {
@@ -207,12 +272,14 @@ pub(super) fn show_resolved(
         if index != 0 {
             layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         }
-        let (detail, usage) = append_item(&panel, &layout, &path, grouped);
+        let (detail, usage, checksum) = append_item(&panel, &layout, &path, grouped);
         detail.set_text(&render(&info));
-        if info.file_type() == gio::FileType::Directory
-            && let Some(identity) = native_identity(&info)
-        {
-            usage.enable(identity);
+        if let Some(identity) = native_identity(&info) {
+            match info.file_type() {
+                gio::FileType::Directory => usage.enable(identity),
+                gio::FileType::Regular => checksum.enable(identity),
+                _ => {}
+            }
         }
     }
     finish_panel(&panel, &layout);
@@ -230,7 +297,7 @@ pub(super) fn show(
         return false;
     }
     let (panel, layout) = panel(app, parent);
-    let (detail, usage) = append_item(&panel, &layout, path, false);
+    let (detail, usage, checksum) = append_item(&panel, &layout, path, false);
     finish_panel(&panel, &layout);
     let cancel = gio::Cancellable::new();
     panel.connect_close_request({
@@ -260,10 +327,12 @@ pub(super) fn show(
                     Ok(info)
                         if expected.is_none_or(|expected| identity_matches(&info, expected)) =>
                     {
-                        if info.file_type() == gio::FileType::Directory
-                            && let Some(identity) = native_identity(&info)
-                        {
-                            usage.enable(identity);
+                        if let Some(identity) = native_identity(&info) {
+                            match info.file_type() {
+                                gio::FileType::Directory => usage.enable(identity),
+                                gio::FileType::Regular => checksum.enable(identity),
+                                _ => {}
+                            }
                         }
                         render(&info)
                     }
@@ -603,9 +672,19 @@ mod tests {
         assert!(text.contains("类型：符号链接"));
         assert!(text.contains("链接指向：missing-target"));
         assert!(text.contains("权限：0755"));
+        assert!(text.contains("rwxr-xr-x"));
         assert!(
             !text.contains("大小："),
             "a link is not the target's file size"
         );
+        assert_eq!(format_symbolic_mode(0o0644), "rw-r--r--");
+        assert_eq!(format_symbolic_mode(0o4755), "rwsr-xr-x");
+        assert_eq!(format_symbolic_mode(0o2640), "rw-r-S---");
+        assert_eq!(format_symbolic_mode(0o1777), "rwxrwxrwt");
+        let large = gio::FileInfo::new();
+        large.set_file_type(gio::FileType::Regular);
+        large.set_size(4096);
+        let rendered = render(&large);
+        assert!(rendered.contains("大小：4096 字节（"));
     }
 }

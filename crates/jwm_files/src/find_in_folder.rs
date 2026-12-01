@@ -111,6 +111,7 @@ impl Finder {
         self.next.set_sensitive(false);
         self.prev.set_sensitive(false);
         self.select_matches.set_sensitive(false);
+        self.info.remove_css_class("jwm-find-empty");
         generation
     }
 
@@ -248,6 +249,11 @@ impl Finder {
             });
             drop(requests);
             finder.info.set_text(&format!("{count} 个匹配项"));
+            if count == 0 {
+                finder.info.add_css_class("jwm-find-empty");
+            } else {
+                finder.info.remove_css_class("jwm-find-empty");
+            }
             finder.next.set_sensitive(count != 0);
             finder.prev.set_sensitive(count != 0);
             finder.select_matches.set_sensitive(count != 0);
@@ -409,26 +415,46 @@ pub(super) fn install(
     controls.add_css_class("jwm-folder-search");
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
+    entry.set_placeholder_text(Some(
+        "在当前目录筛选文件名…（Enter 下一个 / Shift+Enter 上一个）",
+    ));
     entry.set_widget_name("jwm-files-folder-find-input");
-    let next = gtk::Button::with_label("下一个");
-    let prev = gtk::Button::with_label("上一个");
+    let step_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    step_group.add_css_class("linked");
+    let prev = gtk::Button::from_icon_name("go-up-symbolic");
+    prev.set_tooltip_text(Some("上一个匹配项（Shift+Enter）"));
+    crate::browser_chrome::accessible_text(&prev, "上一个", Some("Shift+Enter"));
+    let next = gtk::Button::from_icon_name("go-down-symbolic");
+    next.set_tooltip_text(Some("下一个匹配项（Enter）"));
+    crate::browser_chrome::accessible_text(&next, "下一个", Some("Enter"));
+    step_group.append(&prev);
+    step_group.append(&next);
     let select_matches = gtk::Button::with_label("全选匹配项");
     select_matches.set_widget_name("jwm-files-folder-find-select-matches");
     select_matches.set_tooltip_text(Some("全选匹配项（Ctrl+Shift+A）"));
     select_matches.set_action_name(Some("win.select-find-matches"));
-    let close = gtk::Button::with_label("关闭查找");
+    let recursive = gtk::Button::with_label("子目录搜索…");
+    recursive.set_widget_name("jwm-files-folder-find-recursive");
+    recursive.set_tooltip_text(Some("在当前目录及所有子目录中搜索文件名（Ctrl+Shift+F）"));
+    recursive.set_action_name(Some("win.search-subdirectories"));
+    let close = gtk::Button::from_icon_name("window-close-symbolic");
+    close.add_css_class("flat");
+    close.set_tooltip_text(Some("关闭查找（Esc）"));
+    crate::browser_chrome::accessible_text(&close, "关闭查找", Some("Esc"));
     let info = gtk::Label::new(Some("输入文件名中的文字。"));
     info.set_widget_name("jwm-files-folder-find-status");
+    info.add_css_class("jwm-find-status");
+    info.add_css_class("jwm-numeric");
     info.set_ellipsize(gtk::pango::EllipsizeMode::End);
     info.set_max_width_chars(20);
     info.set_tooltip_text(Some(info.text().as_str()));
     info.connect_label_notify(|label| label.set_tooltip_text(Some(label.text().as_str())));
     for child in [
         entry.upcast_ref::<gtk::Widget>(),
-        prev.upcast_ref(),
-        next.upcast_ref(),
+        step_group.upcast_ref(),
         select_matches.upcast_ref(),
         info.upcast_ref(),
+        recursive.upcast_ref(),
         close.upcast_ref(),
     ] {
         controls.append(child);
@@ -465,6 +491,17 @@ pub(super) fn install(
         let weak = Rc::downgrade(&finder);
         move |_, key, _, modifiers| {
             use gtk::gdk::{Key, ModifierType};
+            if matches!(key, Key::Return | Key::KP_Enter)
+                && modifiers.contains(ModifierType::SHIFT_MASK)
+                && !modifiers.intersects(
+                    ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK,
+                )
+                && let Some(finder) = weak.upgrade()
+                && finder.bar.reveals_child()
+            {
+                finder.step(Direction::Previous);
+                return glib::Propagation::Stop;
+            }
             if matches!(key, Key::a | Key::A)
                 && modifiers.contains(ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
                 && !modifiers.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK)

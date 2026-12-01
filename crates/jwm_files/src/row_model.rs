@@ -1,9 +1,64 @@
 //! A snapshot-backed GListModel that only constructs row objects on demand.
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
-use jwm_file_core::{FileEntry, FileKind, display_native_name};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
-use std::{ffi::OsStr, path::Path, time::SystemTime};
+use jwm_file_core::{FileEntry, FileKind, Location, display_native_name};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+
+#[derive(Default)]
+struct CutVisuals {
+    paths: HashSet<PathBuf>,
+    bound: HashMap<usize, (glib::WeakRef<gtk4::Widget>, PathBuf)>,
+}
+
+thread_local! {
+    static CUT_VISUALS: RefCell<CutVisuals> = RefCell::new(CutVisuals::default());
+}
+
+pub(crate) fn sync_cut_paths(paths: HashSet<PathBuf>) {
+    CUT_VISUALS.with_borrow_mut(|state| {
+        state.paths = paths;
+        state.bound.retain(|_, (widget, path)| {
+            let Some(widget) = widget.upgrade() else {
+                return false;
+            };
+            if state.paths.contains(path) {
+                widget.add_css_class("jwm-entry-cut");
+            } else {
+                widget.remove_css_class("jwm-entry-cut");
+            }
+            true
+        });
+    });
+}
+
+pub(crate) fn bind_cut_visual(widget: &gtk4::Widget, path: &Path) {
+    let key = widget.as_ptr() as usize;
+    CUT_VISUALS.with_borrow_mut(|state| {
+        if state.paths.contains(path) {
+            widget.add_css_class("jwm-entry-cut");
+        } else {
+            widget.remove_css_class("jwm-entry-cut");
+        }
+        state
+            .bound
+            .insert(key, (widget.downgrade(), path.to_path_buf()));
+    });
+}
+
+pub(crate) fn unbind_cut_visual(widget: &gtk4::Widget) {
+    let key = widget.as_ptr() as usize;
+    widget.remove_css_class("jwm-entry-cut");
+    CUT_VISUALS.with_borrow_mut(|state| {
+        state.bound.remove(&key);
+    });
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FileIcon {
@@ -63,6 +118,8 @@ impl FileIcon {
 
 pub(crate) struct RowPresentation {
     pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) hidden: bool,
     pub(crate) kind: FileKind,
     pub(crate) bytes: Option<u64>,
     pub(crate) modified: Option<SystemTime>,
@@ -125,8 +182,11 @@ mod imp {
                 return Some(item.upcast());
             }
             let entry = state.entries.get(position as usize)?;
+            let Location::Local(path) = &entry.location;
             let item = glib::BoxedAnyObject::new(RowPresentation {
                 name: display_native_name(&entry.name),
+                path: path.clone(),
+                hidden: entry.name.as_encoded_bytes().starts_with(b"."),
                 kind: entry.kind,
                 bytes: entry.bytes,
                 modified: entry.modified,

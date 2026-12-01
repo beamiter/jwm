@@ -1,0 +1,187 @@
+//! Categorized keyboard shortcuts reference for JWM Files.
+use crate::browser_chrome;
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+
+const TITLE: &str = "JWM Files · 快捷键一览";
+
+const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "导航与视图",
+        &[
+            ("Ctrl+L", "编辑目录路径（支持 Tab 补全）"),
+            ("Alt+← / Alt+→", "后退 / 前进"),
+            ("Alt+↑", "返回上一级目录"),
+            ("Alt+↓", "打开目录历史菜单"),
+            ("F5", "刷新当前目录"),
+            ("Ctrl+1 / Ctrl+2", "切换列表 / 图标视图"),
+            ("Ctrl+H", "切换显示隐藏文件"),
+            ("F9", "显示或隐藏侧栏"),
+            ("F3", "打开或关闭目录对照栏"),
+        ],
+    ),
+    (
+        "文件操作",
+        &[
+            ("Ctrl+Shift+N", "新建文件夹"),
+            ("Ctrl+Alt+N", "新建空文件"),
+            ("F2", "重命名（多选时批量重命名）"),
+            ("Ctrl+Z", "撤销最近一次重命名"),
+            ("Ctrl+C / Ctrl+X", "复制 / 剪切选中项目"),
+            ("Ctrl+V", "粘贴到当前目录"),
+            ("Ctrl+Shift+V", "粘贴为不覆盖副本"),
+            ("Ctrl+Shift+D", "在当前目录创建副本"),
+            ("Ctrl+Shift+C", "复制完整路径"),
+            ("Delete", "移到回收站"),
+        ],
+    ),
+    (
+        "标签页与窗口",
+        &[
+            ("Ctrl+T", "新建标签页"),
+            ("Ctrl+W", "关闭当前标签页"),
+            ("Ctrl+Shift+T", "恢复最近关闭的标签页"),
+            ("Ctrl+PageUp / PageDown", "切换到上一 / 下一标签页"),
+            ("Ctrl+Shift+L", "快速搜索并切换标签页"),
+            ("Ctrl+Enter", "在新标签页打开选中文件夹"),
+            ("Ctrl+N", "打开新窗口"),
+            ("Ctrl+Alt+S / R", "保存 / 恢复窗口标签页"),
+        ],
+    ),
+    (
+        "查找、预览与工具",
+        &[
+            ("Ctrl+F", "在当前目录查找（Enter / Shift+Enter 跳转）"),
+            ("Ctrl+Shift+F", "递归查找子目录文件名"),
+            ("Space", "快速预览（含文本 / Markdown / 图片 / WAV / 归档）"),
+            ("Alt+Enter", "查看属性（支持文件夹大小与 SHA-256）"),
+            ("Ctrl+Alt+O", "选择打开方式"),
+            ("Ctrl+D", "将当前目录加入 GTK 书签"),
+            ("Ctrl+Shift+Enter", "在当前目录打开终端"),
+            ("Ctrl+A / Ctrl+I / Ctrl+Shift+A", "全选 / 反选 / 清除选区"),
+            ("Shift+F10 / Menu", "打开上下文菜单"),
+            ("F1", "打开快捷键一览"),
+        ],
+    ),
+];
+
+fn build_card(title: &str, items: &[(&str, &str)]) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    card.add_css_class("jwm-shortcuts-card");
+    let heading = gtk::Label::new(Some(title));
+    heading.add_css_class("heading");
+    heading.set_xalign(0.0);
+    heading.set_margin_bottom(2);
+    card.append(&heading);
+
+    for &(keys, description) in items {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.add_css_class("jwm-shortcut-row");
+        let desc = gtk::Label::new(Some(description));
+        desc.set_xalign(0.0);
+        desc.set_hexpand(true);
+        desc.set_wrap(true);
+        let badge = gtk::Label::new(Some(keys));
+        badge.add_css_class("jwm-keycap");
+        badge.set_halign(gtk::Align::End);
+        badge.set_valign(gtk::Align::Center);
+        row.append(&desc);
+        row.append(&badge);
+        card.append(&row);
+    }
+    card
+}
+
+fn show(parent: &gtk::ApplicationWindow) -> gtk::Window {
+    let panel = gtk::Window::builder()
+        .title(TITLE)
+        .transient_for(parent)
+        .destroy_with_parent(true)
+        .default_width(780)
+        .default_height(520)
+        .build();
+    panel.set_application(parent.application().as_ref());
+    browser_chrome::style(&panel);
+    panel.add_css_class("jwm-shortcuts-window");
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+    root.set_margin_top(16);
+    root.set_margin_bottom(14);
+
+    let grid = gtk::Grid::builder()
+        .column_spacing(14)
+        .row_spacing(14)
+        .column_homogeneous(true)
+        .build();
+    for (index, &(title, items)) in SECTIONS.iter().enumerate() {
+        let card = build_card(title, items);
+        let col = (index % 2) as i32;
+        let row = (index / 2) as i32;
+        grid.attach(&card, col, row, 1, 1);
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&grid)
+        .build();
+    root.append(&scroll);
+
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let tip = gtk::Label::new(Some("按 Esc 关闭此窗口"));
+    tip.add_css_class("dim-label");
+    tip.set_xalign(0.0);
+    tip.set_hexpand(true);
+    let close = gtk::Button::with_label("关闭");
+    close.connect_clicked({
+        let panel = panel.downgrade();
+        move |_| {
+            if let Some(panel) = panel.upgrade() {
+                panel.close();
+            }
+        }
+    });
+    footer.append(&tip);
+    footer.append(&close);
+    root.append(&footer);
+    panel.set_child(Some(&root));
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let panel = panel.downgrade();
+        move |_, key, _, _| {
+            if key == gdk::Key::Escape
+                && let Some(panel) = panel.upgrade()
+            {
+                panel.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    panel.add_controller(keys);
+    panel.present();
+    panel
+}
+
+pub(super) fn install(app: &gtk::Application, window: &gtk::ApplicationWindow) {
+    let action = gio::SimpleAction::new("show-shortcuts", None);
+    let weak_window = window.downgrade();
+    let active = glib::WeakRef::<gtk::Window>::new();
+    action.connect_activate(move |_, _| {
+        if let Some(panel) = active.upgrade()
+            && panel.is_visible()
+        {
+            panel.present();
+            return;
+        }
+        if let Some(window) = weak_window.upgrade() {
+            let panel = show(&window);
+            active.set(Some(&panel));
+        }
+    });
+    window.add_action(&action);
+    app.set_accels_for_action("win.show-shortcuts", &["F1"]);
+}
