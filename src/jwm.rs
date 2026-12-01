@@ -2266,6 +2266,8 @@ impl Jwm {
         crate::backend::compositor_common::companion_desktop::start(
             shared_eva,
             self.async_update_notifier.clone(),
+            #[cfg(feature = "backend-wayland-udev")]
+            backend.native_wayland_owner_supported(),
         );
         crate::backend::compositor_common::companion_scene::start(
             self.async_update_notifier.clone(),

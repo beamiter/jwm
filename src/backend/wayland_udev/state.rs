@@ -619,6 +619,8 @@ pub struct JwmWaylandState {
     pub(crate) remote_pointer: crate::backend::wayland_udev::remote_pointer::RemotePointerState,
     pub(crate) remote_text: crate::backend::wayland_udev::remote_text::RemoteTextState,
     pub(crate) viewer_handoff: crate::backend::wayland_udev::viewer_handoff::HandoffState,
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) owner_location: crate::backend::wayland_udev::owner_location::OwnerLocationState,
     pub(crate) remote_control: crate::backend::wayland_udev::remote_control::RemoteControlState,
     pub(crate) remote_popup: crate::backend::wayland_udev::remote_popup::RemotePopupState,
     pub(crate) remote_keyboard: crate::backend::wayland_udev::remote_keyboard::RemoteKeyboardState,
@@ -836,6 +838,8 @@ impl JwmWaylandState {
     /// Both role destruction and abrupt wl_surface destruction must close the
     /// same published handles, even when the wl_surface outlives its role.
     fn remove_wayland_window(&mut self, win: WindowId) {
+        #[cfg(feature = "backend-wayland-udev")]
+        self.owner_location.forget_window(win);
         self.forget_surface_commit_epoch(win);
         self.take_window_mapping(win);
         self.toplevels.remove(&win);
@@ -3849,6 +3853,8 @@ impl JwmWaylandState {
                 toplevel_capture_authorities: Default::default(),
                 remote_control: Default::default(),
                 viewer_handoff: Default::default(),
+                #[cfg(feature = "backend-wayland-udev")]
+                owner_location: Default::default(),
                 remote_popup: Default::default(),
                 remote_text: Default::default(),
                 remote_keyboard: Default::default(),

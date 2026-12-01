@@ -1,6 +1,7 @@
 //! Main-loop authority for Eva: incarnation-safe targets, expiring permits and
 //! at-most-once dispatch. Network/model work never enters this module.
 use crate::backend::api::Backend;
+use crate::backend::common_define::WindowId;
 use crate::config::CONFIG;
 use crate::core::layout::LayoutEnum;
 use crate::core::models::{ClientKey, MonitorKey};
@@ -1497,7 +1498,9 @@ impl Jwm {
                 .values()
                 .map(|client| client.win)
                 .collect();
-            backend.native_x11_loss_tick(&managed);
+            backend.native_x11_loss_tick(&managed, &|backend, window| {
+                self.previous_companion_owner_location(backend, window)
+            });
         }
         if !companion_scene::enabled() {
             return;
@@ -1666,6 +1669,48 @@ impl Jwm {
             // This is independent of whichever output currently owns focus.
             monitor["primary"] = json!(self.state.monitors.get(key).is_some_and(|m| m.num == 0));
         }
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(super) fn companion_wayland_owner_tick(&self, backend: &mut dyn Backend) {
+        if crate::backend::compositor_common::companion_desktop::wayland_owner::has_commands() {
+            backend.native_wayland_owner_tick(&|backend, window| {
+                self.previous_companion_owner_location(backend, window)
+            });
+        }
+    }
+
+    fn previous_companion_owner_location(
+        &self,
+        backend: &dyn Backend,
+        window: WindowId,
+    ) -> Option<companion_protocol::OwnerLocation> {
+        use companion_protocol::OwnerLocation;
+
+        let key = self.wintoclient(window)?;
+        let client = self.state.clients.get(key)?;
+        let monitor_key = client.mon?;
+        let monitor = self.state.monitors.get(monitor_key)?;
+        if self.monitor_key_is_locked(monitor_key) || client.state.is_desktop || client.state.is_dock
+        {
+            return None;
+        }
+        let tags = if client.state.is_sticky {
+            monitor.get_active_tags()
+        } else {
+            client.state.tags
+        };
+        let workspaces = (0..CONFIG.load().tags_length())
+            .filter(|tag| tags & (1 << tag) != 0)
+            .map(|tag| (tag + 1) as u8)
+            .collect();
+        let output = self
+            .output_connector_for_monitor(backend, monitor_key)
+            .filter(|output| {
+                OwnerLocation { workspaces: Vec::new(), output: Some(output.clone()) }.valid()
+            });
+        let location = OwnerLocation { workspaces, output };
+        location.valid().then_some(location)
     }
 
     pub(crate) fn eva_execution_context(&mut self) -> Value {

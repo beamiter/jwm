@@ -3,7 +3,7 @@
 //! this role to its explicitly configured JWM executable and kernel peer PID.
 use companion_client::Client;
 use companion_protocol::x11_loss::{X11Enrollment, X11LossReceipt, X11SurfaceBinding};
-use companion_protocol::{Reply, Request};
+use companion_protocol::{OwnerLocation, Reply, Request};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -14,16 +14,81 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "backend-wayland-udev")]
+#[path = "companion_wayland_owner.rs"]
+pub(crate) mod wayland_owner;
+
 pub(crate) enum NativeLossCommand {
     Enroll(X11Enrollment),
     Retain(Option<String>),
     Disarm(String),
+    Locate(LocatePreviousOwner),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LocatePreviousOwner {
+    pub request_id: String,
+    pub binding_id: String,
+}
+
+struct LocationLookup {
+    query: LocatePreviousOwner,
+    started: bool,
+    result: Option<Option<OwnerLocation>>,
+}
+
+#[derive(Default)]
+struct NativeCommands {
+    lifecycle: VecDeque<NativeLossCommand>,
+    location: Option<LocationLookup>,
+}
+
+impl NativeCommands {
+    fn has_pending(&self) -> bool {
+        !self.lifecycle.is_empty() || self.location.as_ref().is_some_and(|entry| !entry.started)
+    }
+
+    fn drain(&mut self) -> Vec<NativeLossCommand> {
+        let mut commands: Vec<_> = self.lifecycle.drain(..).collect();
+        if let Some(entry) = self.location.as_mut().filter(|entry| !entry.started) {
+            entry.started = true;
+            commands.push(NativeLossCommand::Locate(entry.query.clone()));
+        }
+        commands
+    }
+
+    fn locate(&mut self, query: LocatePreviousOwner) {
+        if self.location.as_ref().is_none_or(|entry| entry.query != query) {
+            self.location = Some(LocationLookup {
+                query,
+                started: false,
+                result: None,
+            });
+        }
+    }
+
+    fn complete(&mut self, query: LocatePreviousOwner, location: Option<OwnerLocation>) {
+        if let Some(entry) = self.location.as_mut().filter(|entry| {
+            entry.started && entry.query == query && entry.result.is_none()
+        }) {
+            entry.result = Some(location.filter(OwnerLocation::valid));
+        }
+    }
+
+    fn take_location(&mut self, unlocked: bool) -> Option<Request> {
+        let entry = self.location.take_if(|entry| entry.result.is_some())?;
+        Some(Request::X11PreviousOwnerLocated {
+            request_id: entry.query.request_id,
+            binding_id: entry.query.binding_id,
+            location: entry.result.flatten().filter(|_| unlocked),
+        })
+    }
 }
 
 struct NativeLoss {
     generation: String,
     notify: crate::backend::update_notifier::AsyncUpdateNotifier,
-    commands: Mutex<VecDeque<NativeLossCommand>>,
+    commands: Mutex<NativeCommands>,
     enrollments: Mutex<VecDeque<Request>>,
     receipt: Mutex<Option<X11LossReceipt>>,
 }
@@ -54,13 +119,13 @@ fn native_loss_generation() -> Option<String> {
 pub(crate) fn native_loss_commands_pending() -> bool {
     NATIVE_LOSS
         .get()
-        .is_some_and(|native| !native.commands.lock().unwrap().is_empty())
+        .is_some_and(|native| native.commands.lock().unwrap().has_pending())
 }
 
 pub(crate) fn native_loss_commands() -> Vec<NativeLossCommand> {
     NATIVE_LOSS
         .get()
-        .map(|native| native.commands.lock().unwrap().drain(..).collect())
+        .map(|native| native.commands.lock().unwrap().drain())
         .unwrap_or_default()
 }
 
@@ -74,6 +139,15 @@ pub(crate) fn complete_native_enrollment(challenge: String, binding: Option<X11S
         if queue.len() < 4 {
             queue.push_back(Request::X11LossEnrollment { challenge, binding });
         }
+    }
+}
+
+pub(crate) fn complete_previous_owner_location(
+    query: LocatePreviousOwner,
+    location: Option<OwnerLocation>,
+) {
+    if let Some(native) = NATIVE_LOSS.get() {
+        native.commands.lock().unwrap().complete(query, location);
     }
 }
 
@@ -108,10 +182,11 @@ impl NativeLoss {
                 }
             }
             NativeLossCommand::Enroll(_) => {}
+            NativeLossCommand::Locate(_) => unreachable!("location has a separate bounded slot"),
         }
         let mut commands = self.commands.lock().unwrap();
-        if commands.len() < 4 {
-            commands.push_back(command);
+        if commands.lifecycle.len() < 4 {
+            commands.lifecycle.push_back(command);
             self.notify.notify();
         }
     }
@@ -126,6 +201,10 @@ static LOCKED: AtomicBool = AtomicBool::new(true);
 pub(crate) fn publish_locked(locked: bool) {
     LOCKED.store(locked, Ordering::Release);
     HAVE_STATE.store(true, Ordering::Release);
+}
+
+pub(crate) fn owner_location_allowed() -> bool {
+    HAVE_STATE.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire)
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -154,9 +233,46 @@ impl NativeHandshake {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum DesktopDialect {
+    Legacy,
+    X11V1,
+    X11V2,
+    #[cfg(feature = "backend-wayland-udev")]
+    WaylandV1,
+}
+
+impl DesktopDialect {
+    fn source(&self, pid: u32) -> String {
+        match self {
+            Self::Legacy => format!("jwm-desktop-{pid}"),
+            Self::X11V1 => format!("jwm-desktop-x11-loss-v1-{pid}"),
+            Self::X11V2 => format!("jwm-desktop-x11-loss-v2-{pid}"),
+            #[cfg(feature = "backend-wayland-udev")]
+            Self::WaylandV1 => format!("jwm-desktop-wayland-owner-v1-{pid}"),
+        }
+    }
+
+    fn fallback(
+        &mut self,
+        handshake: &NativeHandshake,
+        deadline: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if *self == Self::X11V2
+            && *handshake == NativeHandshake::Waiting
+            && deadline.is_some_and(|deadline| now >= deadline)
+        {
+            *self = Self::X11V1;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod native_handshake_tests {
-    use super::NativeHandshake;
+    use super::*;
 
     #[test]
     fn legacy_acceptance_cannot_enable_native_messages() {
@@ -174,13 +290,66 @@ mod native_handshake_tests {
         assert!(handshake.retain(&Some("durable-binding".into())));
         assert!(handshake == NativeHandshake::Registered);
     }
+
+    #[test]
+    fn v2_falls_back_once_only_if_the_native_offer_is_missing() {
+        let now = Instant::now();
+        let mut dialect = DesktopDialect::X11V2;
+        assert_eq!(dialect.source(123), "jwm-desktop-x11-loss-v2-123");
+        assert!(!dialect.fallback(&NativeHandshake::Waiting, None, now));
+        for handshake in [NativeHandshake::Offered, NativeHandshake::Registered] {
+            assert!(!dialect.fallback(&handshake, Some(now), now));
+        }
+        assert!(dialect.fallback(&NativeHandshake::Waiting, Some(now), now));
+        assert_eq!(dialect.source(123), "jwm-desktop-x11-loss-v1-123");
+        assert!(!dialect.fallback(&NativeHandshake::Waiting, Some(now), now));
+    }
+
+    #[test]
+    fn locator_preserves_lifecycle_order_discards_stale_results_and_respects_lock() {
+        let request = |id: &str| LocatePreviousOwner {
+            request_id: id.into(),
+            binding_id: "old-binding".into(),
+        };
+        let location = OwnerLocation {
+            workspaces: vec![1, 3],
+            output: Some("DP-2".into()),
+        };
+        let mut commands = NativeCommands::default();
+        commands.locate(request("first"));
+        commands.lifecycle.push_back(NativeLossCommand::Disarm("displaced".into()));
+        assert!(matches!(commands.drain().as_slice(), [
+            NativeLossCommand::Disarm(_), NativeLossCommand::Locate(_)
+        ]));
+
+        commands.locate(request("newer"));
+        commands.complete(request("first"), Some(location.clone()));
+        assert!(commands.take_location(true).is_none());
+        assert!(matches!(commands.drain().as_slice(), [NativeLossCommand::Locate(_)]));
+        commands.complete(request("newer"), Some(location.clone()));
+        assert!(matches!(commands.take_location(false), Some(Request::X11PreviousOwnerLocated {
+            request_id, location: None, ..
+        }) if request_id == "newer"));
+        assert!(!commands.has_pending());
+
+        commands.locate(request("unlocked"));
+        commands.drain();
+        commands.complete(request("unlocked"), Some(location.clone()));
+        assert!(matches!(commands.take_location(true), Some(Request::X11PreviousOwnerLocated {
+            request_id, location: Some(found), ..
+        }) if request_id == "unlocked" && found == location));
+    }
 }
 
 pub(crate) fn start(
     default_enabled: bool,
     notifier: Option<crate::backend::update_notifier::AsyncUpdateNotifier>,
+    #[cfg(feature = "backend-wayland-udev")] native_wayland: bool,
 ) {
-    let native_requested = std::env::var("JWM_COMPANION_X11_LOSS").as_deref() == Ok("1");
+    #[cfg(not(feature = "backend-wayland-udev"))]
+    let native_wayland = false;
+    let native_requested =
+        !native_wayland && std::env::var("JWM_COMPANION_X11_LOSS").as_deref() == Ok("1");
     if !(default_enabled
         || native_requested
         || [
@@ -203,6 +372,10 @@ pub(crate) fn start(
     if ENABLED.swap(true, Ordering::AcqRel) {
         return;
     }
+    #[cfg(feature = "backend-wayland-udev")]
+    if native_wayland && let Some(notify) = notifier.clone() {
+        wayland_owner::start(notify);
+    }
     if native_requested {
         if let (Some(generation), Some(notify)) = (native_loss_generation(), notifier) {
             let _ = NATIVE_LOSS.set(NativeLoss {
@@ -224,12 +397,16 @@ pub(crate) fn start(
     let _ = std::thread::Builder::new()
         .name("jwm-companion-desktop".into())
         .spawn(move || {
-            let prefix = if NATIVE_LOSS.get().is_some() {
-                "jwm-desktop-x11-loss-v1-"
+            let mut dialect = if NATIVE_LOSS.get().is_some() {
+                DesktopDialect::X11V2
             } else {
-                "jwm-desktop-"
+                DesktopDialect::Legacy
             };
-            let source = format!("{prefix}{}", std::process::id());
+            #[cfg(feature = "backend-wayland-udev")]
+            if wayland_owner::enabled() {
+                dialect = DesktopDialect::WaylandV1;
+            }
+            let mut desktop_offer_deadline = None;
             let mut connection: Option<Client> = None;
             let mut accepted = false;
             let mut retry = Instant::now();
@@ -246,7 +423,8 @@ pub(crate) fn start(
                     offset = Some(now);
                 }
                 if connection.is_none() && Instant::now() >= retry {
-                    match Client::connect_desktop(&path, session.clone(), source.clone()) {
+                    let source = dialect.source(std::process::id());
+                    match Client::connect_desktop(&path, session.clone(), source) {
                         Ok(c) => connection = Some(c),
                         Err(_) => retry = Instant::now() + Duration::from_secs(2),
                     }
@@ -258,6 +436,9 @@ pub(crate) fn start(
                             for reply in replies {
                                 match reply {
                                     Reply::Accepted { .. } => {
+                                        if !accepted && dialect == DesktopDialect::X11V2 {
+                                            desktop_offer_deadline = Some(Instant::now() + Duration::from_secs(1));
+                                        }
                                         accepted = true;
                                         CONNECTED.store(true, Ordering::Release);
                                         sent = None;
@@ -285,11 +466,42 @@ pub(crate) fn start(
                                             native.queue(NativeLossCommand::Disarm(binding_id));
                                         }
                                     }
+                                    Reply::X11LocatePreviousOwner { request_id, binding_id } => {
+                                        if let Some(native) = NATIVE_LOSS.get().filter(|_| {
+                                            native_handshake == NativeHandshake::Registered
+                                                && dialect == DesktopDialect::X11V2
+                                                && companion_protocol::identifier(&request_id)
+                                                && companion_protocol::identifier(&binding_id)
+                                        }) {
+                                            native.commands.lock().unwrap().locate(LocatePreviousOwner {
+                                                request_id,
+                                                binding_id,
+                                            });
+                                            native.notify.notify();
+                                        }
+                                    }
+                                    #[cfg(feature = "backend-wayland-udev")]
+                                    Reply::WaylandOwnerExpect {
+                                        challenge, uid, pid, start_ticks, expires_at_ns,
+                                    } if accepted && dialect == DesktopDialect::WaylandV1 => {
+                                        wayland_owner::expect(challenge, uid, pid, start_ticks, expires_at_ns);
+                                    }
+                                    #[cfg(feature = "backend-wayland-udev")]
+                                    Reply::WaylandLocatePreviousOwner { request_id, binding_id }
+                                        if accepted && dialect == DesktopDialect::WaylandV1 =>
+                                    {
+                                        wayland_owner::locate(request_id, binding_id);
+                                    }
                                     _ => {}
                                 }
                             }
                         }
                         Err(_) => lost = true,
+                    }
+                    // A legacy coordinator recognizes only the v1 native
+                    // marker. This reconnect negotiates a dialect only.
+                    if !lost && dialect.fallback(&native_handshake, desktop_offer_deadline, Instant::now()) {
+                        lost = true;
                     }
                     if accepted && !lost && HAVE_STATE.load(Ordering::Acquire) {
                         let locked = LOCKED.load(Ordering::Acquire);
@@ -311,6 +523,24 @@ pub(crate) fn start(
                         }
                     }
                     if accepted && !lost {
+                        #[cfg(feature = "backend-wayland-udev")]
+                        if dialect == DesktopDialect::WaylandV1 {
+                            for mut reply in wayland_owner::replies() {
+                                if !owner_location_allowed() {
+                                    match &mut reply {
+                                        Request::WaylandOwnerBound { .. } => continue,
+                                        Request::WaylandPreviousOwnerLocated { location, .. } => {
+                                            *location = None;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if client.send(reply).is_err() {
+                                    lost = true;
+                                    break;
+                                }
+                            }
+                        }
                         if let Some(native) = NATIVE_LOSS.get() {
                             // A legacy coordinator accepts the marked DesktopHello
                             // and gives no offer. Keep ordinary lock/resume on that
@@ -334,6 +564,15 @@ pub(crate) fn start(
                             }
                             if !lost
                                 && native_handshake == NativeHandshake::Registered
+                                && dialect == DesktopDialect::X11V2
+                            {
+                                let location = native.commands.lock().unwrap().take_location(owner_location_allowed());
+                                if let Some(location) = location {
+                                    lost = client.send(location).is_err();
+                                }
+                            }
+                            if !lost
+                                && native_handshake == NativeHandshake::Registered
                                 && Instant::now() >= native_resend_at
                             {
                                 let receipt = native.receipt.lock().unwrap().clone();
@@ -349,9 +588,17 @@ pub(crate) fn start(
                 }
                 if lost {
                     CONNECTED.store(false, Ordering::Release);
+                    #[cfg(feature = "backend-wayland-udev")]
+                    if dialect == DesktopDialect::WaylandV1 {
+                        wayland_owner::disconnected();
+                    }
+                    if let Some(native) = NATIVE_LOSS.get() {
+                        native.commands.lock().unwrap().location = None;
+                    }
                     connection = None;
                     accepted = false;
                     native_handshake = NativeHandshake::default();
+                    desktop_offer_deadline = None;
                     sent = None;
                     retry = Instant::now() + Duration::from_secs(2);
                 }
@@ -373,6 +620,11 @@ fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
     (value.tv_sec as u64)
         .checked_mul(1_000_000_000)?
         .checked_add(value.tv_nsec as u64)
+}
+
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) fn boottime_ns() -> Option<u64> {
+    clock_ns(libc::CLOCK_BOOTTIME)
 }
 /// BOOTTIME includes suspended time; MONOTONIC excludes it. Reject a sampled
 /// pair spanning scheduler delay instead of mistaking a slow loop for resume.

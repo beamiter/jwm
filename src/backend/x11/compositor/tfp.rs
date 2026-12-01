@@ -670,6 +670,22 @@ impl<C: CompositorConnection> Compositor<C> {
         self.native_loss_guard.as_ref()?.receipt()
     }
 
+    pub(crate) fn has_locatable_native_loss_guard(
+        &self,
+        binding_id: &str,
+        xid: u32,
+        generation: u64,
+    ) -> bool {
+        self.native_loss_guard
+            .as_ref()
+            .is_some_and(|guard| guard.locates(binding_id, xid, generation))
+            && self.windows.get(&xid).is_some_and(|window| {
+                !window.native_lifetime_ended && !window.fading_out
+            })
+            && self.unredirected_window != Some(xid)
+            && self.has_native_loss_completion_route()
+    }
+
     pub(crate) fn disarm_native_loss(&mut self, binding_id: &str) {
         if self
             .native_loss_guard
