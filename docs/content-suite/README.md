@@ -286,3 +286,13 @@ Rust 1.92 优化构建 `9228a468` 在 i9-14900K 的 CPU 24–29 和私有 X11 �
 命令 `scripts/benchmark-content-native.py --cache-mode cold-owned --include-4k-jpeg` 记录每个文件的页驻留证据。原始样本位于 `artifacts/content-suite/eleventh/optimized/cold-owned-first-content/report.json`。
 
 原始验收记录位于 `artifacts/content-suite/eleventh`。
+
+## 第十二批验收记录
+
+Files 的「操作 → 搜索内容」可在同一窗口查询已授权本地文件夹中的笔记正文、照片 EXIF、音频标签和视频标题。授权以目录身份为准。每个根限于同一挂载内可读取的普通非隐藏文件，最多 2,048 个内容文件、8 MiB 索引正文和元数据，可登记八个根。照片解析使用受限子进程，音视频标签由可选的 ffprobe 通过已打开的描述符读取。
+
+索引保存在私有状态目录的 SQLite WAL 数据库，FTS5 处理较长词，短词按字面匹配。更新复用相同文件版本的条目，提交前核对授权代次。授权列表可撤销已移走的根。打开搜索结果通过现有文件版本、目录身份和默认应用检查。
+
+私有 X11 在两个明确启用的目录中核对了四类真实字段、增量复用、符号链接排除、终止未提交的 SQLite 写进程后读回先前结果、默认应用实际读到的笔记、文件替换拒绝，以及撤销不可达目录。Files 最近内容的四应用回归也通过。
+
+原始验收记录位于 `artifacts/content-suite/twelfth`。

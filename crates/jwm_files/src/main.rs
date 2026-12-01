@@ -11,6 +11,7 @@ mod browser_launch;
 mod browser_toolbar;
 mod checksum_ui;
 mod comparison;
+mod content_search_ui;
 mod context_scope;
 mod copy_journal_ui;
 mod copy_ui;
@@ -3884,6 +3885,17 @@ fn launch_directory(
 }
 
 fn main() -> glib::ExitCode {
+    let mut worker_args = std::env::args_os().skip(1);
+    if worker_args
+        .next()
+        .is_some_and(|argument| argument == jwm_content_index::PHOTO_WORKER_ARGUMENT)
+    {
+        return if worker_args.next().is_none() && jwm_content_index::photo_worker().is_ok() {
+            glib::ExitCode::SUCCESS
+        } else {
+            glib::ExitCode::FAILURE
+        };
+    }
     if let Some(code) = folder_terminal_handoff::run_if_child() {
         return code;
     }

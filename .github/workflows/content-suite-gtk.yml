@@ -9,12 +9,15 @@ on:
       - 'crates/jwm_mpris/**'
       - 'crates/jwm_video/**'
       - 'crates/jwm_content_recent/**'
+      - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
       - 'crates/jwm_content_core/src/commands.rs'
       - 'crates/jwm_files/src/recent_content_ui.rs'
+      - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
       - 'scripts/test-native-content-install.py'
       - 'scripts/test-native-recent-content.py'
+      - 'scripts/test-native-content-search.py'
       - 'scripts/test-content-gstreamer.py'
       - 'scripts/ci-install-deps.sh'
   push:
@@ -25,12 +28,15 @@ on:
       - 'crates/jwm_mpris/**'
       - 'crates/jwm_video/**'
       - 'crates/jwm_content_recent/**'
+      - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
       - 'crates/jwm_content_core/src/commands.rs'
       - 'crates/jwm_files/src/recent_content_ui.rs'
+      - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
       - 'scripts/test-native-content-install.py'
       - 'scripts/test-native-recent-content.py'
+      - 'scripts/test-native-content-search.py'
       - 'scripts/test-content-gstreamer.py'
       - 'scripts/ci-install-deps.sh'
   workflow_dispatch:
@@ -135,6 +141,12 @@ jobs:
             --music "$CARGO_TARGET_DIR/debug/jwm-music" \
             --video "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/native-recent.log
+      - name: Exercise the local content index and Files search
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml
+          /usr/bin/python3 scripts/test-native-content-search.py --files "$CARGO_TARGET_DIR/debug/jwm-files" \
+            2>&1 | tee artifacts/content-suite/native-content-search.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -19,6 +19,7 @@ libc = "=0.2.191"
 jwm_file_core = { path = "../jwm_file_core" }
 jwm_content_core = { path = "../jwm_content_core" }
 jwm_content_recent = { path = "../jwm_content_recent" }
+jwm_content_index = { path = "../jwm_content_index" }
 jwm_file_index = { path = "../jwm_file_index" }
 jwm_markdown = { path = "../jwm_markdown" }
 serde = { version = "=1.0.229", features = ["derive"] }

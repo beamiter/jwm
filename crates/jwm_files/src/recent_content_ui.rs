@@ -157,7 +157,16 @@ impl History {
 fn open_verified(entry: &Entry, cancel: &gio::Cancellable) -> Result<(), String> {
     let store = Store::from_environment().map_err(|_| CHANGED)?;
     let pin = store.confirm(entry).map_err(|_| CHANGED)?;
-    let file = gio::File::for_path(entry.path());
+    launch_document(entry.path(), &pin, cancel, || store.confirm(entry).is_ok())
+}
+
+pub(super) fn launch_document(
+    path: &std::path::Path,
+    pin: &std::fs::File,
+    cancel: &gio::Cancellable,
+    confirm: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let file = gio::File::for_path(path);
     let metadata = pin.metadata().map_err(|_| CHANGED)?;
     let info = file
         .query_info(
@@ -173,7 +182,7 @@ fn open_verified(entry: &Entry, cancel: &gio::Cancellable) -> Result<(), String>
         || u64::from(info.attribute_uint32("unix::device")) != metadata.dev()
         || info.attribute_uint64("unix::inode") != metadata.ino()
         || !safe_document(
-            entry.path(),
+            path,
             Some(&content_type),
             info.boolean("access::can-execute"),
         )
@@ -183,8 +192,7 @@ fn open_verified(entry: &Entry, cancel: &gio::Cancellable) -> Result<(), String>
     // Select the handler for the validated type before confirming the path again.
     let handler = gio::AppInfo::default_for_type(&content_type, false)
         .ok_or("没有可打开此类文件的默认应用。")?;
-    let _confirmed = store.confirm(entry).map_err(|_| CHANGED)?;
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || !confirm() || cancel.is_cancelled() {
         return Err(CHANGED.into());
     }
     handler

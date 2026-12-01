@@ -84,6 +84,10 @@
       "evidence": [
         "crates/jwm_file_index/src/lib.rs",
         "crates/jwm_file_index/src/schema.sql",
+        "crates/jwm_content_index/src/lib.rs",
+        "crates/jwm_content_index/src/schema.sql",
+        "crates/jwm_files/src/content_search_ui.rs",
+        "scripts/test-native-content-search.py",
         "crates/jwm_music/src/lib.rs",
         "crates/jwm_apps/src/notes_search.rs"
       ]
@@ -335,6 +339,7 @@
         "crates/jwm_content_recent/src/lib.rs",
         "crates/jwm_files/src/recent_content_ui.rs",
         "scripts/test-native-recent-content.py",
+        "scripts/test-native-content-search.py",
         "scripts/test-shared-image-disk-cache.py"
       ]
     },

@@ -2,7 +2,7 @@ mod wave;
 
 pub use wave::{WAVE_PREVIEW_BYTE_LIMIT, WavePreview};
 
-use crate::{Cancellation, DirectoryHandle, FileIdentity};
+use crate::{Cancellation, DirectoryHandle, FileIdentity, FileKind};
 pub use jwm_content_core::FileVersion as PreviewVersion;
 use jwm_content_image::ImageDecodeError;
 use jwm_content_image::disk_cache::RasterCache;
@@ -65,6 +65,14 @@ pub struct PreviewSource {
 impl PreviewSource {
     pub fn version(&self) -> PreviewVersion {
         self.version
+    }
+
+    pub fn clone_input(&self) -> io::Result<File> {
+        self.input.try_clone()
+    }
+
+    pub fn read_text(self, cancel: &Cancellation) -> Result<TextPreview, PreviewError> {
+        decode(self.read(TEXT_PREVIEW_LIMIT, cancel)?)
     }
 
     pub fn image_disk_cache(&self) -> Option<ImageDiskCache> {
@@ -242,10 +250,8 @@ impl DirectoryHandle {
         expected: FileIdentity,
         cancel: &Cancellation,
     ) -> Result<TextPreview, PreviewError> {
-        decode(
-            self.open_preview_source(displayed_parent, name, expected, cancel)?
-                .read(TEXT_PREVIEW_LIMIT, cancel)?,
-        )
+        self.open_preview_source(displayed_parent, name, expected, cancel)?
+            .read_text(cancel)
     }
 
     /// Read a bounded, render-only WAVE preview from the pinned regular file.
@@ -332,6 +338,49 @@ impl DirectoryHandle {
         }
         Ok(PreviewSource { input, version })
     }
+}
+
+/// Open a read-only preview descriptor from an indexed observation. Both
+/// the route and the identity of the ordinary file are checked within the
+/// witnessed root and mount before returning the pinned descriptor.
+pub fn open_indexed_preview(
+    root: &Path,
+    root_identity: FileIdentity,
+    relative: &Path,
+    parent_identity: FileIdentity,
+    item_identity: FileIdentity,
+    cancel: &Cancellation,
+) -> Result<PreviewSource, PreviewError> {
+    ensure_active(cancel)?;
+    let parent = crate::index_walk::open_indexed_parent(
+        root,
+        root_identity,
+        relative,
+        parent_identity,
+        item_identity,
+        FileKind::Regular,
+        cancel,
+    )
+    .map_err(|_| PreviewError::Changed)?;
+    let name = relative.file_name().ok_or(PreviewError::InvalidName)?;
+    let displayed = root.join(relative);
+    let source = parent.open_preview_source(
+        displayed.parent().ok_or(PreviewError::InvalidName)?,
+        name,
+        item_identity,
+        cancel,
+    )?;
+    crate::validate_indexed_regular(
+        root,
+        root_identity,
+        relative,
+        parent_identity,
+        item_identity,
+        cancel,
+    )
+    .map_err(|_| PreviewError::Changed)?;
+    source.verify(cancel)?;
+    Ok(source)
 }
 
 pub fn decode_preview_image(
