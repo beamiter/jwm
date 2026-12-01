@@ -32,6 +32,8 @@ pub(crate) mod remote_keyboard;
 pub(crate) mod remote_pointer;
 pub(crate) mod remote_text;
 pub(crate) mod viewer_handoff;
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) mod owner_location;
 
 pub mod gamma_control;
 

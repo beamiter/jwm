@@ -4186,13 +4186,34 @@ pub trait Backend:
     fn as_any(&self) -> &dyn Any;
     fn check_existing_wm(&self) -> Result<(), BackendError>;
 
+    #[cfg(feature = "backend-wayland-udev")]
+    fn native_wayland_owner_supported(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    fn native_wayland_owner_tick(
+        &mut self,
+        _location: &dyn Fn(&dyn Backend, WindowId) -> Option<companion_protocol::OwnerLocation>,
+    ) {}
+
     /// Service private native recovery commands on the compositor thread.
     /// Only the authenticated x11rb observer implements a real enrollment.
-    fn native_x11_loss_tick(&mut self, _managed: &[WindowId]) {
+    fn native_x11_loss_tick(
+        &mut self,
+        _managed: &[WindowId],
+        _location: &dyn Fn(&dyn Backend, WindowId) -> Option<companion_protocol::OwnerLocation>,
+    ) {
         use crate::backend::compositor_common::companion_desktop;
         for command in companion_desktop::native_loss_commands() {
-            if let companion_desktop::NativeLossCommand::Enroll(offer) = command {
-                companion_desktop::complete_native_enrollment(offer.challenge, None);
+            match command {
+                companion_desktop::NativeLossCommand::Enroll(offer) => {
+                    companion_desktop::complete_native_enrollment(offer.challenge, None);
+                }
+                companion_desktop::NativeLossCommand::Locate(query) => {
+                    companion_desktop::complete_previous_owner_location(query, None);
+                }
+                _ => {}
             }
         }
     }

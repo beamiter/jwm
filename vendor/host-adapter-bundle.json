@@ -9,10 +9,11 @@
     "vendor/companion-protocol/Cargo.toml": "3c577f5143a2f8cc3ccb514bba17440c2bdcf37dcc4668d16cd788990767f01b",
     "vendor/companion-protocol/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-protocol/src/history.rs": "24ca55278873aa35e1c57125da4eb166dc33fb25913985f00ee8c7c4d1a4b746",
-    "vendor/companion-protocol/src/lib.rs": "40798abdc571cdeab7e5551bfd8f3828e3aa57875409c069be720d642542d7d3",
+    "vendor/companion-protocol/src/lib.rs": "276c97472789012f987f001af35317fe290cc70d9c332073e060a44a855fb969",
     "vendor/companion-protocol/src/proactivity.rs": "26c157edee95a4f1afb23ce0f61ae8dbb51ff528a83afacde14aefc2dcdf99d9",
     "vendor/companion-protocol/src/provider.rs": "c7f974a0f437a59fe982450ca458754029187902f18a55de6a6b237878810f78",
     "vendor/companion-protocol/src/strict_json.rs": "164ee7f85ea1922492afb845f2ec56311511a8950985546ed2785be8f98504a1",
+    "vendor/companion-protocol/src/wayland/jterm-eva-owner-v1.xml": "3bb763e04e4ea479e7ccdfe336da51933c4d7efac3d2812a93880c17f78a4617",
     "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },

@@ -68,6 +68,10 @@ pub enum HostFeature {
     X11LossV1,
     /// Stored provenance and revision timestamps in the memory management list.
     MemoryManagementMetadataV1,
+    /// Read-only desktop diagnostics while the previous body awaits clearance.
+    OwnerDiagnosticsV1,
+    /// Register the actual native Wayland toplevel for later location lookup.
+    WaylandOwnerLocationV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -90,6 +94,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
+    if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
+        return false;
+    }
     let mut remaining = &features[required.len()..];
     for optional in [
         CognitionDelegationV1,
@@ -101,6 +108,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         ConversationSourcesV1,
         X11LossV1,
         MemoryManagementMetadataV1,
+        OwnerDiagnosticsV1,
+        WaylandOwnerLocationV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -552,6 +561,35 @@ pub struct TaskScopeInfo {
     pub project_id: Option<String>,
     pub owner_host_id: String,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerWaitReason {
+    AwaitingRelease,
+    Disconnected,
+}
+
+/// Display-only location from the trusted desktop. Workspace numbers are
+/// one-based. No window handle, process identity or authority is carried.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLocation {
+    pub workspaces: Vec<u8>,
+    pub output: Option<String>,
+}
+
+impl OwnerLocation {
+    pub fn valid(&self) -> bool {
+        (!self.workspaces.is_empty() || self.output.is_some())
+            && self.workspaces.len() <= 32
+            && self.workspaces.iter().all(|index| (1..=32).contains(index))
+            && self.workspaces.windows(2).all(|pair| pair[0] < pair[1])
+            && self
+                .output
+                .as_deref()
+                .is_none_or(|label| label.len() <= 80 && identifier(label))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
@@ -818,6 +856,23 @@ pub enum Request {
     X11LossConfirmation {
         receipt: x11_loss::X11LossReceipt,
     },
+    LocatePreviousOwner {
+        revision: u64,
+    },
+    /// Reply only on the authenticated, opted-in desktop observer connection.
+    X11PreviousOwnerLocated {
+        request_id: String,
+        binding_id: String,
+        location: Option<OwnerLocation>,
+    },
+    WaylandOwnerBound {
+        challenge: String,
+    },
+    WaylandPreviousOwnerLocated {
+        request_id: String,
+        binding_id: String,
+        location: Option<OwnerLocation>,
+    },
     Prepared {
         epoch: u64,
     },
@@ -857,6 +912,28 @@ pub enum Reply {
         binding_id: Option<String>,
     },
     X11LossDisarm {
+        binding_id: String,
+    },
+    /// Addressed only to the registered desktop observer for this binding.
+    X11LocatePreviousOwner {
+        request_id: String,
+        binding_id: String,
+    },
+    /// Only the authenticated native desktop receives the expected kernel peer.
+    WaylandOwnerExpect {
+        challenge: String,
+        uid: u32,
+        pid: u32,
+        start_ticks: u64,
+        expires_at_ns: u64,
+    },
+    /// Only the current admitted native host receives the opaque challenge.
+    WaylandOwnerRegister {
+        challenge: String,
+        expires_at_ns: u64,
+    },
+    WaylandLocatePreviousOwner {
+        request_id: String,
         binding_id: String,
     },
     HostAccepted {
@@ -1088,6 +1165,16 @@ pub enum Reply {
         mode: Presence,
         recovery_blocked: bool,
     },
+    /// No body token is included, even when clearance is still pending.
+    OwnerDiagnostics {
+        revision: u64,
+        wait: Option<OwnerWaitReason>,
+        can_locate: bool,
+    },
+    OwnerLocationResult {
+        revision: u64,
+        location: Option<OwnerLocation>,
+    },
     Appearance {
         skin: String,
         motion: String,
@@ -1128,6 +1215,12 @@ pub fn identifier(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+}
+pub fn valid_wayland_owner_challenge(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 pub fn valid_token(token: &Token) -> bool {
     identifier(&token.companion_id)
@@ -1227,6 +1320,32 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         }
         Request::X11LossConfirmation { receipt } if !receipt.valid() => {
             return Err("invalid_x11_loss_confirmation".into())
+        }
+        Request::LocatePreviousOwner { revision } if *revision == 0 => {
+            return Err("invalid_owner_diagnostics_revision".into())
+        }
+        Request::X11PreviousOwnerLocated {
+            request_id,
+            binding_id,
+            location,
+        } if !identifier(request_id)
+            || !identifier(binding_id)
+            || location.as_ref().is_some_and(|location| !location.valid()) =>
+        {
+            return Err("invalid_owner_location".into())
+        }
+        Request::WaylandOwnerBound { challenge } if !valid_wayland_owner_challenge(challenge) => {
+            return Err("invalid_wayland_owner_challenge".into())
+        }
+        Request::WaylandPreviousOwnerLocated {
+            request_id,
+            binding_id,
+            location,
+        } if !valid_wayland_owner_challenge(request_id)
+            || !valid_wayland_owner_challenge(binding_id)
+            || location.as_ref().is_some_and(|location| !location.valid()) =>
+        {
+            return Err("invalid_owner_location".into())
         }
         Request::DialogueHistory {
             request_id,
@@ -1846,6 +1965,25 @@ mod host_feature_tests {
             decode(&hello(&features)).unwrap_err(),
             "invalid_host_features"
         );
+    }
+    #[test]
+    fn previous_owner_diagnostics_keep_location_bounded() {
+        assert!(decode(&wire(
+            serde_json::json!({"type": "locate_previous_owner", "revision": 1})
+        ))
+        .is_ok());
+        for body in [
+            serde_json::json!({"type": "locate_previous_owner", "revision": 0}),
+            serde_json::json!({"type": "locate_previous_owner", "revision": 1, "window_xid": 5}),
+            serde_json::json!({"type": "x11_previous_owner_located", "request_id": "req", "binding_id": "binding", "location": {"workspaces": [3, 3], "output": null}}),
+            serde_json::json!({"type": "x11_previous_owner_located", "request_id": "req", "binding_id": "binding", "location": {"workspaces": [], "output": null}}),
+            serde_json::json!({"type": "x11_previous_owner_located", "request_id": "req", "binding_id": "binding", "location": {"workspaces": [33], "output": null}}),
+            serde_json::json!({"type": "x11_previous_owner_located", "request_id": "req", "binding_id": "binding", "location": {"workspaces": [3], "output": "screen\nwork"}}),
+        ] {
+            assert!(decode(&wire(body)).is_err());
+        }
+        assert!(decode(&wire(serde_json::json!({"type": "x11_previous_owner_located", "request_id": "req", "binding_id": "binding", "location": {"workspaces": [1, 3, 32], "output": "DP-3"}}))).is_ok());
+        assert!(serde_json::from_value::<Reply>(serde_json::json!({"type": "owner_diagnostics", "revision": 1, "wait": "disconnected", "can_locate": false, "token": null})).is_err());
     }
     #[test]
     fn history_feature_is_ordered_and_requests_are_bounded() {

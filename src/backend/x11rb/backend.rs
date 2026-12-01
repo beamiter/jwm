@@ -881,6 +881,61 @@ impl X11rbBackend {
         self.compositor.as_ref()?.native_loss_receipt()
     }
 
+    fn locate_retained_native_owner(
+        &self,
+        binding_id: &str,
+        managed: &[WindowId],
+    ) -> Option<WindowId> {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let (binding, false) = self.native_loss_binding.as_ref()? else {
+            return None;
+        };
+        let xid = binding.window_xid;
+        let window = self
+            .ids
+            .locatable_native_loss_window(binding_id, xid, binding.window_generation)?;
+        if !binding.valid()
+            || binding.binding_id != binding_id
+            || binding.root_xid != self.root_x11
+            || crate::backend::compositor_common::companion_desktop::observer_generation()
+                != Some(binding.observer_generation.as_str())
+            || !self.compositor.as_ref().is_some_and(|compositor| {
+                compositor.has_locatable_native_loss_guard(binding_id, xid, window.raw())
+            })
+            || !managed.contains(&window)
+            || managed.len() > 128
+        {
+            return None;
+        }
+        let conn = self.conn.as_ref();
+        if native_loss::server_generation(conn).ok()? != binding.server_generation {
+            return None;
+        }
+        let managed = managed
+            .iter()
+            .map(|id| self.ids.x11(*id).ok().map(|xid| (*id, xid)))
+            .collect::<Option<Vec<_>>>()?;
+
+        // The original resource may have been destroyed/reused while its X
+        // events were queued. Fence that lifecycle on the same connection
+        // as the lookups, with no compositor or placement call in the grab.
+        conn.grab_server().ok()?.check().ok()?;
+        let verified = (|| {
+            self.ids.fence_native_loss(conn, xid, window)?;
+            Ok::<_, BackendError>(
+                self.ids.locatable_native_loss_window(binding_id, xid, binding.window_generation)
+                    == Some(window)
+                    && native_loss::verify_root_window(conn, binding.root_xid, xid, binding.owner_pid)?
+                    && native_loss::process_start_ticks(binding.owner_pid)?
+                        == binding.owner_start_ticks
+                    && native_loss::unique_managed_window(conn, &managed, window, binding.owner_pid)?,
+            )
+        })();
+        conn.ungrab_server().ok()?.check().ok()?;
+        verified.ok()?.then_some(window)
+    }
+
     pub(crate) fn disarm_native_loss(&mut self, binding_id: &str) {
         self.ids.disarm_native_loss_watch(binding_id);
         if let Some(compositor) = &mut self.compositor {
@@ -1384,7 +1439,11 @@ impl Backend for X11rbBackend {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn native_x11_loss_tick(&mut self, managed: &[WindowId]) {
+    fn native_x11_loss_tick(
+        &mut self,
+        managed: &[WindowId],
+        location: &dyn Fn(&dyn Backend, WindowId) -> Option<companion_protocol::OwnerLocation>,
+    ) {
         use crate::backend::compositor_common::companion_desktop::{self, NativeLossCommand};
         use companion_protocol::x11_loss::{X11LossVersion, X11SurfaceBinding};
 
@@ -1434,6 +1493,13 @@ impl Backend for X11rbBackend {
                     if let Some(displaced) = displaced {
                         self.disarm_native_loss(&displaced);
                     }
+                }
+                NativeLossCommand::Locate(query) => {
+                    let result = companion_desktop::owner_location_allowed()
+                        .then(|| self.locate_retained_native_owner(&query.binding_id, managed))
+                        .flatten()
+                        .and_then(|window| location(self, window));
+                    companion_desktop::complete_previous_owner_location(query, result);
                 }
             }
         }
@@ -2192,6 +2258,22 @@ mod ids {
             self.native_loss_watch.lock().unwrap().is_some()
         }
 
+        pub(super) fn locatable_native_loss_window(
+            &self,
+            binding_id: &str,
+            xid: u32,
+            generation: u64,
+        ) -> Option<WindowId> {
+            let watch = self.native_loss_watch.lock().unwrap();
+            let watch = watch.as_ref().filter(|watch| {
+                watch.binding_id == binding_id
+                    && watch.xid == xid
+                    && watch.window.raw() == generation
+                    && !watch.destruction_observed
+            })?;
+            (self.existing_window(xid) == Some(watch.window)).then_some(watch.window)
+        }
+
         pub(super) fn arm_native_loss_watch(&self, watch: super::native_loss::Watch) {
             *self.native_loss_watch.lock().unwrap() = Some(watch);
         }
@@ -2481,6 +2563,29 @@ mod ids {
             assert_ne!(original, recycled);
             assert!(ids.native_loss_lifecycle_uncertain(5, original));
             assert!(!ids.native_loss_lifecycle_uncertain(5, recycled));
+        }
+
+        #[test]
+        fn previous_owner_locator_requires_the_observed_live_window_generation() {
+            let ids = X11IdRegistry::new(1);
+            let window = ids.intern(5);
+            ids.arm_native_loss_watch(super::super::native_loss::Watch {
+                binding_id: "old-owner".into(),
+                xid: 5,
+                window,
+                destruction_observed: false,
+            });
+            let locate = |generation| ids.locatable_native_loss_window("old-owner", 5, generation);
+            assert_eq!(locate(window.raw()), Some(window));
+            assert_eq!(ids.locatable_native_loss_window("other-owner", 5, window.raw()), None);
+            assert!(!ids.observe_native_loss_destroy(5, false, true));
+            assert_eq!(locate(window.raw()), Some(window));
+            assert!(ids.observe_native_loss_destroy(5, true, false));
+            assert_eq!(locate(window.raw()), None);
+            ids.remove_x11(5);
+            let recycled = ids.intern(5);
+            assert_ne!(window, recycled);
+            assert_eq!(locate(recycled.raw()), None);
         }
         #[test]
         fn resize_history_fence_preserves_order_and_existing_lifetime_events() {

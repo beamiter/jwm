@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="jterm_eva_owner_v1">
+  <interface name="jterm_eva_owner_v1" version="1">
+    <description summary="bind a native terminal surface to an outstanding local challenge">
+      Registration identifies the calling client's mapped native surface to the
+      compositor. An independent authenticated coordinator must supply the same
+      challenge. Window placement and body clearance use their regular authority.
+    </description>
+    <request name="register_surface">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="challenge" type="string" summary="short lived one use broker challenge"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>
