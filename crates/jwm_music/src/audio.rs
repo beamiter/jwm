@@ -981,7 +981,7 @@ mod gapless_guard_tests {
             .open_indexed(file, "Playing", Some(token), Some(candidate))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
-        while !engine.playing() || !engine.gapless.lock().unwrap().pending.is_some() {
+        while !engine.playing() || engine.gapless.lock().unwrap().pending.is_none() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
