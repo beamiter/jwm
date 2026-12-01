@@ -330,6 +330,7 @@ class PlayerUI(unittest.TestCase):
 
         def frame_bytes(name):
             filename = self.path / name
+            filename.unlink(missing_ok=True)
             self.command('screenshot-to-file', str(filename), 'video')
             return filename.read_bytes()
 
@@ -369,6 +370,8 @@ class PlayerUI(unittest.TestCase):
         self.command('set_property', 'loop-file', 'inf')
         self.command('seek', 5.97, 'absolute+exact')
         self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
+        self.wait('seeking', lambda value: value is False)
+        self.wait('pause', bool)
         prior = frame_bytes('vfr-before.png')
         self.command('keypress', 'Alt+RIGHT')
         self.wait('time-pos', lambda value: value is not None and abs(value - 5.99) < .006)
@@ -388,7 +391,19 @@ class PlayerUI(unittest.TestCase):
             self.assertEqual(frame_bytes(f'vfr-no-advance-{loop_file}.png'), last)
         self.command('keypress', 'Alt+LEFT')
         self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
-        self.assertEqual(frame_bytes('vfr-back-from-end.png'), prior)
+        self.wait('seeking', lambda value: value is False)
+        self.wait('pause', bool)
+        # The seek PTS can be published before the new frame reaches the VO.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            backward = frame_bytes('vfr-back-from-end.png')
+            if backward == prior:
+                break
+            time.sleep(.04)
+        else:
+            self.fail(f'VFR back-step did not present the preceding frame: '
+                      f'prior={len(prior)} last={len(last)} '
+                      f'actual={len(backward)} is_last={backward == last}')
         # Normal, unpaused playback must still continue into the queued clip.
         self.command('set_property', 'pause', False)
         self.wait('path', lambda value: value == str(clip))
