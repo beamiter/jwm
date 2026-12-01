@@ -298,6 +298,7 @@ class PlayerUI(unittest.TestCase):
         screenshot = os.environ.get('JWM_UI_SCREENSHOT')
         if screenshot:
             self.command('screenshot-to-file', screenshot, 'window')
+        self.assert_seek_precision()
         self.command('quit')
         self.mpv.wait(3)
         self.log.seek(0)
@@ -305,6 +306,61 @@ class PlayerUI(unittest.TestCase):
         self.assertNotIn('Lua error', log)
         self.assertNotIn('stack traceback', log)
         self.assertEqual(self.mpv.returncode, 0)
+
+    def assert_seek_precision(self):
+        # Distinct consecutive real frames, not just a mocked command or FPS guess.
+        clip = self.path / 'frames.mkv'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=24:duration=6', '-c:v', 'mpeg4', '-g', '1',
+                        str(clip)], check=True)
+        self.command('set_property', 'fullscreen', False)
+        self.command('set_property', 'pause', True)
+        self.command('set_property', 'speed', 1)
+        self.command('loadfile', str(clip), 'replace')
+        self.wait('path', lambda value: value == str(clip))
+        self.wait('duration', lambda value: value == 6)
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .01)
+        self.click(738, 582)  # Full -> 100ms
+        self.drag(487, 564, 499, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2.2) < .05)
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .01)
+        self.click(738, 582)  # 100ms -> Frame
+
+        def frame_bytes(name):
+            filename = self.path / name
+            self.command('screenshot-to-file', str(filename), 'video')
+            return filename.read_bytes()
+
+        old = frame_bytes('before-step.png')
+        self.command('keypress', 'Alt+RIGHT')
+        self.wait('time-pos', lambda value: value is not None and abs(value - (2 + 1/24)) < .009)
+        self.wait('pause', bool)
+        following = frame_bytes('following-frame.png')
+        self.assertNotEqual(following, old)
+        self.drag(487, 564, 479, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .009)
+        self.assertEqual(frame_bytes('backward-drag.png'), old)
+        self.drag(487, 564, 495, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - (2 + 1/24)) < .009)
+        self.wait('pause', bool)
+        self.assertEqual(frame_bytes('forward-drag.png'), following)
+
+        audio = self.path / 'precise-audio.wav'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:sample_rate=48000:duration=6', str(audio)], check=True)
+        self.command('loadfile', str(audio), 'replace')
+        self.wait('path', lambda value: value == str(audio))
+        self.wait('track-list', lambda values: any(t['type'] == 'audio' for t in values or []))
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
+        self.command('keypress', 'Alt+RIGHT')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2.01) < .006)
+        self.command('keypress', 'Alt+LEFT')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.assert_lua_healthy()
 
     def wait_queue_focus_pixel(self, selected_row):
         # Compare two footer-free row interiors, outside the labels, checkmarks,
