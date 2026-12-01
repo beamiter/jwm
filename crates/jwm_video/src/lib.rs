@@ -1,5 +1,6 @@
 pub mod mpris;
 pub mod resume;
+pub mod screenshot;
 use gst_video::VideoFrameExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -13,6 +14,7 @@ use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // GStreamer 1.20's subtitle typefinder asks for more bytes than a valid
 // single-cue SRT may contain. Keep decoding in subparse, and identify only
@@ -155,6 +157,7 @@ struct Source {
     path: PathBuf,
     version: FileVersion,
     stamp: Vec<u8>,
+    recent_recorded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +189,12 @@ pub struct SinkFrame {
     pub rate: f64,
 }
 
+struct PendingStep {
+    source: u64,
+    seq: gst::Seqnum,
+    deadline: Instant,
+}
+
 struct EngineInner {
     pipeline: gst::Element,
     frame: Arc<Mutex<Option<Frame>>>,
@@ -202,6 +211,7 @@ struct EngineInner {
     failed: AtomicBool,
     render_restart: Mutex<Option<(f64, bool)>>,
     playback: Mutex<PlaybackControl>,
+    step: Mutex<Option<PendingStep>>,
 }
 
 impl Engine {
@@ -271,6 +281,7 @@ impl Engine {
                 failed: AtomicBool::new(false),
                 render_restart: Mutex::new(None),
                 playback: Mutex::new(PlaybackControl::default()),
+                step: Mutex::new(None),
             }),
         })
     }
@@ -526,6 +537,7 @@ impl Engine {
             .map_err(|error| error.to_string())?;
         *self.inner.frame.lock().map_err(|error| error.to_string())? = None;
         self.inner.decoded_frames.store(0, Ordering::Relaxed);
+        *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         {
             let mut control = self
                 .inner
@@ -562,6 +574,7 @@ impl Engine {
             path,
             version,
             stamp,
+            recent_recorded: false,
         });
         *self
             .inner
@@ -835,6 +848,81 @@ impl Engine {
         Ok(())
     }
 
+    pub fn step_in_progress(&self) -> bool {
+        self.inner.step.lock().is_ok_and(|step| step.is_some())
+    }
+
+    /// Request one forward video buffer while preserving the paused segment.
+    /// Completion is acknowledged by events(), on the application's main tick.
+    pub fn step_frame(&self) -> Result<(), String> {
+        self.timeline_capability()?;
+        if !self.is_paused()
+            || self.inner.pipeline.pending_state() != gst::State::VoidPending
+            || self.inner.target_playing.load(Ordering::Relaxed)
+            || self.resuming()
+            || self.subtitles_loading()
+        {
+            return Err("Pause the video before stepping a frame".into());
+        }
+        if self.last_sink_frame().is_none() {
+            return Err("Wait for a displayed video frame".into());
+        }
+        if self
+            .inner
+            .playback
+            .lock()
+            .is_ok_and(|control| control.rate_pending)
+        {
+            return Err("Wait for the playback speed change before stepping".into());
+        }
+        if self.inner.ended.load(Ordering::Relaxed) {
+            return Err("The video has reached its end".into());
+        }
+        let source = self
+            .inner
+            .source
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .ok_or("Open a video before stepping")?
+            .id;
+        let seq = gst::Seqnum::next();
+        {
+            let mut step = self.inner.step.lock().map_err(|error| error.to_string())?;
+            if step.is_some() {
+                return Err("The previous frame step is still pending".into());
+            }
+            *step = Some(PendingStep {
+                source,
+                seq,
+                deadline: Instant::now() + Duration::from_secs(3),
+            });
+        }
+        let event = gst::event::Step::builder(gst::format::Buffers::from_u64(1), 1., true, false)
+            .seqnum(seq)
+            .build();
+        if !self.inner.pipeline.send_event(event) {
+            *self.inner.step.lock().map_err(|error| error.to_string())? = None;
+            return Err("This playback pipeline does not support frame stepping".into());
+        }
+        Ok(())
+    }
+
+    /// Submit a validated source only after it has produced a video frame.
+    pub fn record_recent_open(&self) {
+        if let Ok(mut current) = self.inner.source.lock()
+            && let Some(source) = current.as_mut()
+            && !source.recent_recorded
+            && self.last_sink_frame().is_some()
+        {
+            source.recent_recorded = jwm_content_recent::publish(
+                source.path.clone(),
+                jwm_content_recent::Kind::Video,
+                source.version,
+            );
+        }
+    }
+
     pub fn last_sink_frame(&self) -> Option<SinkFrame> {
         let sink = self
             .inner
@@ -898,6 +986,7 @@ impl Engine {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         self.inner.target_playing.store(false, Ordering::Relaxed);
         self.inner
             .pipeline
@@ -1088,6 +1177,9 @@ impl Engine {
             .playback
             .lock()
             .map_err(|error| error.to_string())?;
+        if flushing {
+            *self.inner.step.lock().map_err(|error| error.to_string())? = None;
+        }
         control.seek_seq = Some(seq);
         control.segment_done = false;
         control.rate_pending = false;
@@ -1326,6 +1418,9 @@ impl Engine {
     }
 
     fn restore_failure(&self, error: String) -> String {
+        if let Ok(mut step) = self.inner.step.lock() {
+            *step = None;
+        }
         if let Ok(mut control) = self.inner.playback.lock() {
             if let Some(frame) = self.last_sink_frame() {
                 control.speed = frame.rate;
@@ -1374,6 +1469,9 @@ impl Engine {
                                 }
                                 Err(fallback) => self.notice(fallback),
                             }
+                        }
+                        if let Ok(mut step) = self.inner.step.lock() {
+                            *step = None;
                         }
                         self.inner.failed.store(true, Ordering::Relaxed);
                         self.inner.target_playing.store(false, Ordering::Relaxed);
@@ -1441,6 +1539,27 @@ impl Engine {
                         }
                         None
                     }
+                    gst::MessageView::StepDone(done) => {
+                        let source = self
+                            .inner
+                            .source
+                            .lock()
+                            .ok()
+                            .and_then(|source| source.as_ref().map(|source| source.id));
+                        if let Ok(mut step) = self.inner.step.lock()
+                            && step.as_ref().is_some_and(|pending| {
+                                Some(pending.source) == source
+                                    && pending.seq == message.seqnum()
+                                    && done.get().0.format() == gst::Format::Buffers
+                            })
+                        {
+                            *step = None;
+                            if done.get().5 {
+                                self.inner.ended.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        None
+                    }
                     gst::MessageView::SegmentDone(_) => {
                         if let Ok(mut control) = self.inner.playback.lock()
                             && control.b.is_some()
@@ -1466,6 +1585,14 @@ impl Engine {
                     _ => None,
                 }),
         );
+        if let Ok(mut step) = self.inner.step.lock()
+            && step
+                .as_ref()
+                .is_some_and(|pending| Instant::now() > pending.deadline)
+        {
+            *step = None;
+            events.push(Err("The decoder did not complete the frame step".into()));
+        }
         let apply_rate = self
             .inner
             .playback

@@ -22,6 +22,7 @@ accesskit = { version = "=0.24.1", optional = true }
 accesskit_winit = { version = "=0.32.2", optional = true, default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
 jwm_ipc_client = { path = "../jwm_ipc_client" }
 jwm_content_core = { path = "../jwm_content_core" }
+jwm_content_recent = { path = "../jwm_content_recent" }
 jwm_content_image = { path = "../jwm_content_image", features = ["disk-cache", "native-jpeg"] }
 serde_json = "1"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }

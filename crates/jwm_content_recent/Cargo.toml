@@ -1,0 +1,13 @@
+[package]
+name = "jwm_content_recent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[dependencies]
+jwm_content_core = { path = "../jwm_content_core" }
+rustix = { version = "1.1.5", features = ["fs", "process", "time"] }
+
+[workspace]

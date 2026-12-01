@@ -19,10 +19,11 @@ required-features = ["gtk-app"]
 
 [features]
 audio = ["dep:gstreamer"]
-gtk-app = ["dep:gtk", "audio", "dep:jwm_mpris"]
+gtk-app = ["dep:gtk", "audio", "dep:jwm_mpris", "dep:jwm_content_recent"]
 
 [dependencies]
 jwm_mpris = { path = "../jwm_mpris", optional = true }
+jwm_content_recent = { path = "../jwm_content_recent", optional = true }
 gtk = { package = "gtk4", version = "0.11.4", optional = true }
 gstreamer = { version = "0.25", features = ["v1_20"], optional = true }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

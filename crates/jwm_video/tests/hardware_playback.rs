@@ -137,7 +137,13 @@ fn expected_hardware_decoder_renders_with_reported_timeline_capability() {
             assert_eq!(engine.capabilities().active_video_decoders[0].0, expected);
             assert!(engine.texture().is_some());
         }
-        Err(reason) => println!("TIMELINE_UNSUPPORTED={reason}"),
+        Err(reason) => {
+            assert!(
+                engine.step_frame().is_err(),
+                "unsupported legacy stepping must be rejected before the decoder is touched"
+            );
+            println!("TIMELINE_UNSUPPORTED={reason}");
+        }
     }
     engine.play().unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);

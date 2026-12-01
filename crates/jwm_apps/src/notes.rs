@@ -1,3 +1,5 @@
+#[path = "notes_history.rs"]
+mod history;
 #[path = "notes_knowledge.rs"]
 mod knowledge;
 #[path = "notes_search.rs"]
@@ -112,19 +114,7 @@ impl TextFile {
         if local_file_version(&file)? != stamp {
             return Err("读取期间文件已被其他程序修改，请重新打开。".into());
         }
-        let text =
-            std::str::from_utf8(&bytes).map_err(|_| "文件不是 UTF-8 文本，未修改原文件。")?;
-        let bom = text.starts_with('\u{feff}');
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let crlf = uses_only_crlf(text);
-        // Only normalize uniform CRLF documents. Mixed files keep their exact
-        // separators in the editor; a global replacement would silently change
-        // unrelated lines on the next save (including Save As).
-        let text = if crlf {
-            text.replace("\r\n", "\n")
-        } else {
-            text.to_owned()
-        };
+        let (text, bom, crlf) = decode_note_bytes(&bytes)?;
         Ok((
             Self {
                 file,
@@ -150,6 +140,17 @@ impl TextFile {
             return Err(SaveError::Conflict);
         }
         let text = encode_text(text, self.bom, self.crlf).map_err(SaveError::Other)?;
+        self.save_encoded(&text, sync)
+    }
+
+    fn save_encoded(
+        &mut self,
+        text: &str,
+        sync: impl FnOnce(&Path, FileVersion, &[u8]) -> Result<(), SaveError>,
+    ) -> Result<(), SaveError> {
+        if local_file_version(&self.file).map_err(SaveError::Other)? != self.stamp {
+            return Err(SaveError::Conflict);
+        }
         let etag = self
             .file
             .replace_contents(
@@ -242,6 +243,22 @@ fn sync_saved_note(path: &Path, version: FileVersion, encoded: &[u8]) -> Result<
         return Err(SaveError::Conflict);
     }
     Ok(())
+}
+
+fn decode_note_bytes(bytes: &[u8]) -> Result<(String, bool, bool), String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "文件不是 UTF-8 文本，未修改原文件。")?;
+    let bom = text.starts_with('\u{feff}');
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let crlf = uses_only_crlf(text);
+    Ok((
+        if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_owned()
+        },
+        bom,
+        crlf,
+    ))
 }
 
 fn uses_only_crlf(mut text: &str) -> bool {
@@ -467,8 +484,65 @@ impl Drop for SearchTestCache {
     }
 }
 
+struct HistorySource {
+    root: PathBuf,
+    path: PathBuf,
+    identity: (u64, u64),
+    file: std::fs::File,
+    bytes: Vec<u8>,
+}
+
+pub(crate) struct HistoryView {
+    pub versions: Vec<history::Version>,
+    pub selected: usize,
+    pub preview: String,
+    pub offset: usize,
+    root: PathBuf,
+    root_identity: (u64, u64),
+    path: PathBuf,
+    stamp: FileVersion,
+    revision: u64,
+    _source: std::fs::File,
+    payload: Option<Vec<u8>>,
+}
+
+impl HistoryView {
+    pub fn select(&mut self, selected: usize) -> Result<(), String> {
+        let Some(version) = self.versions.get(selected) else {
+            return Ok(());
+        };
+        let store = history::Store::open(&self.root, self.root_identity)?;
+        let bytes = store.read(version)?;
+        let (text, _, _) = decode_note_bytes(&bytes)?;
+        self.preview = text.chars().take(480).collect();
+        self.payload = Some(bytes);
+        self.selected = selected;
+        if selected < self.offset {
+            self.offset = selected;
+        }
+        if selected >= self.offset + 4 {
+            self.offset = selected - 3;
+        }
+        Ok(())
+    }
+    pub fn label(&self, index: usize) -> String {
+        let version = &self.versions[index];
+        let date = glib::DateTime::from_unix_local((version.timestamp / 1_000_000_000) as i64)
+            .and_then(|date| date.format("%m-%d %H:%M:%S"))
+            .map(|date| date.to_string())
+            .unwrap_or_default();
+        format!(
+            "{date}.{:03} · {} · {} B",
+            version.timestamp % 1_000_000_000 / 1_000_000,
+            version.reason.label(),
+            version.bytes
+        )
+    }
+}
+
 pub(crate) struct Notes {
     pub document: Option<TextFile>,
+    history_scope: Option<(PathBuf, (u64, u64))>,
     pub editor: Editor,
     pub preview: crate::preview::Preview,
     pub search: Editor,
@@ -504,6 +578,7 @@ impl Notes {
     pub fn new(path: Option<PathBuf>) -> Result<Self, String> {
         let mut this = Self {
             document: None,
+            history_scope: None,
             editor: Editor::default(),
             preview: crate::preview::Preview::default(),
             search: Editor::default(),
@@ -554,8 +629,32 @@ impl Notes {
     }
 
     fn adopt_document(&mut self, document: TextFile, text: String) {
+        if let Some(path) = document.file.path() {
+            jwm_content_recent::publish(path, jwm_content_recent::Kind::Note, document.stamp);
+        }
         self.cancel_knowledge();
         self.backlinks_target = None;
+        if !self.managed {
+            self.history_scope = None;
+        } else if let Some(path) = document.file.path() {
+            let retained = self.history_scope.as_ref().is_some_and(|(root, identity)| {
+                path.starts_with(root)
+                    && std::fs::metadata(root).ok().is_some_and(|metadata| {
+                        FileVersion::from(&metadata).identity() == *identity
+                    })
+            });
+            if !retained {
+                self.history_scope = std::fs::metadata(&self.directory)
+                    .ok()
+                    .filter(|metadata| metadata.is_dir() && path.starts_with(&self.directory))
+                    .map(|metadata| {
+                        (
+                            self.directory.clone(),
+                            FileVersion::from(&metadata).identity(),
+                        )
+                    });
+            }
+        }
         self.document = Some(document);
         self.editor = Editor::new(text);
         self.preview = crate::preview::Preview::default();
@@ -660,18 +759,246 @@ impl Notes {
             .then(|| Instant::now() + std::time::Duration::from_millis(700));
     }
     fn persist(&mut self) -> Result<bool, SaveError> {
+        self.persist_reason(history::Reason::Save)
+    }
+
+    fn persist_reason(&mut self, reason: history::Reason) -> Result<bool, SaveError> {
         self.due = None;
         if !self.dirty {
             return Ok(false);
         }
-        self.document
-            .as_mut()
-            .ok_or_else(|| SaveError::Other("没有可保存的文件。".into()))?
-            .save(&self.editor.text)?;
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| SaveError::Other("没有可保存的文件。".into()))?;
+        if local_file_version(&document.file).map_err(SaveError::Other)? != document.stamp {
+            return Err(SaveError::Conflict);
+        }
+        if self.managed {
+            let encoded = encode_text(&self.editor.text, document.bom, document.crlf)
+                .map_err(SaveError::Other)?;
+            let source = self.history_source()?;
+            let id = knowledge::document_id(&self.editor.text).ok().flatten();
+            let (primary, legacy) = history::keys(&source.root, &source.path, id.as_deref())
+                .map_err(SaveError::Other)?;
+            let store =
+                history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
+            self.import_old_backup(
+                &store,
+                &primary,
+                &legacy,
+                &source.root,
+                &source.path,
+                source.identity,
+            )?;
+            store
+                .capture(&primary, &legacy, &source.bytes, reason)
+                .map_err(SaveError::Other)?;
+            // Pin the predecessor inode through the final publication guard.
+            let result = self
+                .document
+                .as_mut()
+                .expect("document")
+                .save_encoded(&encoded, sync_saved_note);
+            drop(source.file);
+            result?;
+        } else {
+            self.document
+                .as_mut()
+                .expect("document")
+                .save(&self.editor.text)?;
+        }
         self.dirty = false;
         self.status = "已保存".into();
         Ok(true)
     }
+    fn history_source(&self) -> Result<HistorySource, SaveError> {
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| SaveError::Other("没有打开的笔记。".into()))?;
+        let path = document.file.path().ok_or(SaveError::Conflict)?;
+        let (root, identity) = self
+            .history_scope
+            .clone()
+            .or_else(|| {
+                std::fs::metadata(&self.directory)
+                    .ok()
+                    .filter(|metadata| metadata.is_dir() && path.starts_with(&self.directory))
+                    .map(|metadata| {
+                        (
+                            self.directory.clone(),
+                            FileVersion::from(&metadata).identity(),
+                        )
+                    })
+            })
+            .ok_or(SaveError::Conflict)?;
+        let source =
+            search::open_member(&root, identity, &path).map_err(|_| SaveError::Conflict)?;
+        if FileVersion::from(&source.metadata().map_err(|_| SaveError::Conflict)?) != document.stamp
+        {
+            return Err(SaveError::Conflict);
+        }
+        let bytes = read_limited(&source).map_err(SaveError::Other)?;
+        if FileVersion::from(&source.metadata().map_err(|_| SaveError::Conflict)?) != document.stamp
+        {
+            return Err(SaveError::Conflict);
+        }
+        Ok(HistorySource {
+            root,
+            path,
+            identity,
+            file: source,
+            bytes,
+        })
+    }
+    fn import_old_backup(
+        &self,
+        store: &history::Store,
+        primary: &str,
+        legacy: &str,
+        root: &Path,
+        path: &Path,
+        identity: (u64, u64),
+    ) -> Result<(), SaveError> {
+        if !store
+            .list(primary, legacy)
+            .map_err(SaveError::Other)?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push("~");
+        let backup = PathBuf::from(backup);
+        match std::fs::symlink_metadata(&backup) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(SaveError::Other(error.to_string())),
+            Ok(_) => (),
+        }
+        let source = search::open_member(root, identity, &backup).map_err(SaveError::Other)?;
+        let stamp = FileVersion::from(
+            &source
+                .metadata()
+                .map_err(|error| SaveError::Other(error.to_string()))?,
+        );
+        let bytes = read_limited(&source).map_err(SaveError::Other)?;
+        if FileVersion::from(
+            &source
+                .metadata()
+                .map_err(|error| SaveError::Other(error.to_string()))?,
+        ) != stamp
+        {
+            return Err(SaveError::Conflict);
+        }
+        store
+            .capture(primary, legacy, &bytes, history::Reason::Legacy)
+            .map_err(SaveError::Other)
+    }
+    pub(crate) fn history_view(&mut self) -> Result<HistoryView, SaveError> {
+        if !self.managed {
+            return Err(SaveError::Other("版本历史用于当前笔记本内的笔记。".into()));
+        }
+        self.cancel_knowledge();
+        self.persist()?;
+        let source = self.history_source()?;
+        let id = knowledge::document_id(&self.editor.text).ok().flatten();
+        let (primary, legacy) =
+            history::keys(&source.root, &source.path, id.as_deref()).map_err(SaveError::Other)?;
+        let store =
+            history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
+        self.import_old_backup(
+            &store,
+            &primary,
+            &legacy,
+            &source.root,
+            &source.path,
+            source.identity,
+        )?;
+        let versions = store.list(&primary, &legacy).map_err(SaveError::Other)?;
+        drop(store);
+        let mut view = HistoryView {
+            versions,
+            selected: 0,
+            preview: String::new(),
+            offset: 0,
+            root: source.root,
+            root_identity: source.identity,
+            path: source.path,
+            stamp: self.document.as_ref().expect("document").stamp,
+            revision: self.editor.revision,
+            _source: source.file,
+            payload: None,
+        };
+        if !view.versions.is_empty() {
+            view.select(0).map_err(SaveError::Other)?;
+        }
+        Ok(view)
+    }
+    pub(crate) fn restore_history(
+        &mut self,
+        view: &HistoryView,
+        selected: usize,
+    ) -> Result<(), SaveError> {
+        if selected != view.selected
+            || self.dirty
+            || self.editor.revision != view.revision
+            || self.document.as_ref().is_none_or(|document| {
+                document.file.path().as_ref() != Some(&view.path) || document.stamp != view.stamp
+            })
+        {
+            return Err(SaveError::Other(
+                "历史预览已过期，请重新打开版本历史。".into(),
+            ));
+        }
+        let source = self.history_source()?;
+        if source.identity != view.root_identity {
+            return Err(SaveError::Conflict);
+        }
+        let bytes = view
+            .payload
+            .as_ref()
+            .ok_or_else(|| SaveError::Other("请选择一个历史版本。".into()))?;
+        let (mut text, bom, crlf) = decode_note_bytes(bytes).map_err(SaveError::Other)?;
+        if let Ok(Some(id)) = knowledge::document_id(&self.editor.text) {
+            text = knowledge::restore_identity(&text, &id).map_err(SaveError::Other)?;
+        }
+        encode_text(&text, bom, crlf).map_err(SaveError::Other)?;
+        let id = knowledge::document_id(&text).ok().flatten();
+        let (primary, legacy) =
+            history::keys(&source.root, &source.path, id.as_deref()).map_err(SaveError::Other)?;
+        {
+            let store =
+                history::Store::open(&source.root, source.identity).map_err(SaveError::Other)?;
+            self.import_old_backup(
+                &store,
+                &primary,
+                &legacy,
+                &source.root,
+                &source.path,
+                source.identity,
+            )?;
+            store
+                .capture(&primary, &legacy, &source.bytes, history::Reason::Restore)
+                .map_err(SaveError::Other)?;
+        }
+        // The approved snapshot is held in the modal, independent of later
+        // pathname substitutions or retention pruning. Its current predecessor
+        // is durable before changing either the editor or the original file.
+        self.editor = Editor::new(text);
+        let document = self.document.as_mut().expect("document");
+        document.bom = bom;
+        document.crlf = crlf;
+        self.edited();
+        self.persist_reason(history::Reason::Restore)?;
+        let document = self.document.take().expect("document");
+        let text = self.editor.text.clone();
+        self.adopt_document(document, text);
+        self.status = "已恢复历史版本 · 恢复前内容已保留".into();
+        self.refresh_notebook();
+        Ok(())
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
         self.save_with_refresh().map_err(SaveError::message)
     }
@@ -960,6 +1287,16 @@ impl Notes {
         self.publish_rows(snapshot.rows);
         self.row_versions = snapshot.versions;
         self.row_scope = Some(snapshot.root_identity);
+        if self.managed
+            && self.history_scope.is_none()
+            && self
+                .document
+                .as_ref()
+                .and_then(|document| document.file.path())
+                .is_some_and(|path| path.starts_with(&self.directory))
+        {
+            self.history_scope = Some((self.directory.clone(), snapshot.root_identity));
+        }
         if let Some(error) = error {
             self.status = format!("全文索引暂不可用，已使用文件扫描：{error}");
         }
@@ -1385,6 +1722,136 @@ mod tests {
         );
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_history_restores_exact_encoding_backs_up_current_and_imports_old_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-history-roundtrip-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("old-note.txt");
+        std::fs::write(&path, "\u{feff}Alpha\r\nOne\r\n").unwrap();
+        std::fs::write(dir.join("old-note.txt~"), "Legacy predecessor").unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        for text in ["Beta\nTwo\n", "Gamma\nThree\n"] {
+            notes.editor.select_all();
+            notes.editor.insert(text);
+            notes.edited();
+            notes.save().unwrap();
+        }
+        let mut view = notes.history_view().unwrap();
+        assert!(
+            view.versions
+                .iter()
+                .any(|version| matches!(version.reason, history::Reason::Legacy))
+        );
+        let index = (0..view.versions.len())
+            .find(|index| {
+                view.select(*index).unwrap();
+                view.preview.starts_with("Alpha")
+            })
+            .unwrap();
+        notes.restore_history(&view, index).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "\u{feff}Alpha\r\nOne\r\n".as_bytes()
+        );
+        let mut view = notes.history_view().unwrap();
+        assert!(view.preview.starts_with("Gamma"));
+        assert!(matches!(view.versions[0].reason, history::Reason::Restore));
+        notes.restore_history(&view, 0).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "\u{feff}Gamma\r\nThree\r\n".as_bytes()
+        );
+        view = notes.history_view().unwrap();
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, "External replacement").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(matches!(
+            notes.restore_history(&view, 0),
+            Err(SaveError::Conflict)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "External replacement"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsafe_history_directory_blocks_restore_before_editor_or_source_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-history-directory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "Before").unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        notes.editor.select_all();
+        notes.editor.insert("Current");
+        notes.edited();
+        notes.save().unwrap();
+        let view = notes.history_view().unwrap();
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::rename(dir.join(".jwm-history"), dir.join("saved-history")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".jwm-history")).unwrap();
+        assert!(notes.restore_history(&view, 0).is_err());
+        assert_eq!(notes.editor.text, "Current");
+        assert!(!notes.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Current");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir(outside).unwrap();
+    }
+
+    #[test]
+    fn id_history_follows_rename_and_restore_keeps_current_wiki_identity() {
+        let dir = std::env::temp_dir().join(format!("jwm-history-id-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "Before identity").unwrap();
+        let mut notes = Notes::new(Some(path.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        let link = notes.copy_knowledge_link().unwrap();
+        let id = knowledge::document_id(&notes.editor.text).unwrap().unwrap();
+        notes.editor.cursor = 0;
+        notes.editor.anchor = 0;
+        notes.editor.insert("Updated ");
+        notes.edited();
+        notes.save().unwrap();
+        drop(notes);
+        let moved = dir.join("renamed.md");
+        std::fs::rename(&path, &moved).unwrap();
+        let mut notes = Notes::new(Some(moved.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+        let mut view = notes.history_view().unwrap();
+        let index = (0..view.versions.len())
+            .find(|index| {
+                view.select(*index).unwrap();
+                view.preview == "Before identity"
+            })
+            .unwrap();
+        notes.restore_history(&view, index).unwrap();
+        assert_eq!(
+            knowledge::document_id(&notes.editor.text)
+                .unwrap()
+                .as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(notes.copy_knowledge_link().unwrap(), link);
+        assert!(notes.editor.text.starts_with("Before identity"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

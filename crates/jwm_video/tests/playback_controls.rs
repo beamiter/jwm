@@ -54,6 +54,9 @@ fn marker(engine: &Engine, window: &gtk::Window) -> Option<u32> {
         &snapshot.to_node()?,
         Some(&gtk::graphene::Rect::new(0., 0., 320., 180.)),
     );
+    texture_marker(&texture)
+}
+fn texture_marker(texture: &gtk::gdk::Texture) -> Option<u32> {
     let mut pixels = vec![0u8; 320 * 180 * 4];
     texture.download(&mut pixels, 320 * 4);
     let mut frame = 0;
@@ -248,6 +251,62 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
     for frame in [7, 31, 68, 42, 99, 13] {
         measurements.push(seek_measurement(&engine, &window, &paints, frame));
     }
+    let mut stepped = Vec::new();
+    for frame in [14, 15, 16] {
+        engine.step_frame().unwrap();
+        wait(&engine, || {
+            !engine.step_in_progress()
+                && engine.is_paused()
+                && marker(&engine, &window) == Some(frame)
+        });
+        stepped.push(frame);
+    }
+    assert_eq!(engine.playback_speed(), 1.);
+    let capture = jwm_video::screenshot::Screenshot::capture(
+        &picture.paintable().unwrap(),
+        &window.renderer().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(texture_marker(capture.texture()), Some(16));
+    let cancelled_path = root.join("cancelled.png");
+    {
+        let cancelled = capture.clone();
+        drop(cancelled);
+    }
+    assert!(
+        !cancelled_path.exists(),
+        "cancelling capture must not publish any file"
+    );
+    let screenshot = root.join("frame16.png");
+    let writer = capture.clone();
+    let destination = screenshot.clone();
+    let (written, completion) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = written.send(writer.save_new(&destination));
+    });
+    let mut result = None;
+    wait(&engine, || match completion.try_recv() {
+        Ok(outcome) => {
+            result = Some(outcome);
+            true
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        Err(error) => panic!("screenshot writer disconnected: {error}"),
+    });
+    result.unwrap().unwrap();
+    let saved = gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(&screenshot)).unwrap();
+    assert_eq!((saved.width(), saved.height()), (320, 180));
+    assert_eq!(texture_marker(&saved), Some(16));
+    assert!(
+        capture.save_new(&screenshot).is_err(),
+        "existing screenshot must never be replaced"
+    );
+    let target = root.join("existing.txt");
+    std::fs::write(&target, b"keep original").unwrap();
+    let link = root.join("screenshot-link.png");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(capture.save_new(&link).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep original");
     for invalid in [0., -1., f64::NAN, f64::INFINITY, 4.1] {
         assert!(engine.set_playback_speed(invalid).is_err());
     }
@@ -267,6 +326,37 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
             .is_some_and(|frame| frame.rate == 2.)
     });
     measurements.push(seek_measurement(&engine, &window, &paints, 25));
+    for frame in [26, 27] {
+        engine.step_frame().unwrap();
+        wait(&engine, || {
+            !engine.step_in_progress()
+                && engine.is_paused()
+                && marker(&engine, &window) == Some(frame)
+        });
+        stepped.push(frame);
+    }
+    assert_eq!(engine.playback_speed(), 2.);
+    engine.step_frame().unwrap();
+    engine.play().unwrap();
+    wait(&engine, || {
+        engine.is_playing()
+            && !engine.step_in_progress()
+            && marker(&engine, &window).is_some_and(|frame| frame >= 29)
+    });
+    engine.pause().unwrap();
+    wait(&engine, || engine.is_paused());
+    assert_eq!(
+        texture_marker(capture.texture()),
+        Some(16),
+        "frozen capture must retain its selected frame after later steps"
+    );
+    let frozen = root.join("frozen-frame16.png");
+    capture.save_new(&frozen).unwrap();
+    assert_eq!(
+        texture_marker(&gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(&frozen)).unwrap()),
+        Some(16)
+    );
+
     engine.play().unwrap();
     wait(&engine, || engine.is_playing());
     let start = engine.position();
@@ -314,6 +404,15 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
     engine.pause().unwrap();
     wait(&engine, || engine.is_paused());
     measurements.push(seek_measurement(&engine, &window, &paints, 30));
+    let repeat_before_step = engine.repeat_markers();
+    engine.step_frame().unwrap();
+    wait(&engine, || {
+        !engine.step_in_progress() && engine.is_paused() && marker(&engine, &window) == Some(31)
+    });
+    stepped.push(31);
+    assert_eq!(engine.repeat_markers(), repeat_before_step);
+    assert_eq!(engine.playback_speed(), 2.);
+
     engine.play().unwrap();
     let resumed = Instant::now();
     let mut seen_resume = false;
@@ -321,7 +420,7 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
         pump(&engine);
         if let Some(frame) = marker(&engine, &window) {
             assert!(
-                frame >= 30,
+                frame >= 31,
                 "pause/resume must not restart A before the current segment finishes"
             );
             seen_resume = true;
@@ -385,7 +484,7 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
         |percent: usize| latencies[(latencies.len() * percent).div_ceil(100).saturating_sub(1)];
     let report = serde_json::json!({"fixture":{"width":320,"height":180,"fps":20,"frames":120,"audio":"AAC440Hz,fake output"},
         "decoder":engine.capabilities().active_video_decoders,"sink_caps":engine.native_caps().map(|caps|caps.to_string()),
-        "measurements":measurements,"verified_seek_ms":{"samples":latencies.len(),"p50":quantile(50),"p95":quantile(95),"max":latencies.last()},"speed_ratio":media_advance/wall_advance,"ab_visible_wraps":wraps,"ab_rendered_frames":frames,
+        "stepped_frames":stepped,"screenshot_verified_frame":16,"screenshot_no_clobber":true,"screenshot_cancel":true,"measurements":measurements,"verified_seek_ms":{"samples":latencies.len(),"p50":quantile(50),"p95":quantile(95),"max":latencies.last()},"speed_ratio":media_advance/wall_advance,"ab_visible_wraps":wraps,"ab_rendered_frames":frames,
         "physical_refresh_verified":false,"measurement_endpoint":"GSK texture readback after frame-clock paint; includes verification overhead"});
     println!(
         "PLAYBACK_CONTROL_REPORT {}",

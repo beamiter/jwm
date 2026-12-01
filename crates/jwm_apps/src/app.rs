@@ -3,7 +3,7 @@ pub(crate) mod accessibility;
 
 use crate::{
     editor::Editor,
-    notes::{ConflictTarget, Notes, SaveError},
+    notes::{ConflictTarget, HistoryView, Notes, SaveError},
     ui::{self, Icon, Rect},
     viewer::{GridMove, Viewer},
 };
@@ -26,6 +26,9 @@ enum Action {
     New,
     Open,
     Save,
+    History,
+    HistoryPick(usize),
+    HistoryRestore(usize),
     KeepConflictCopy,
     SaveAs(bool),
     Trash,
@@ -118,6 +121,7 @@ const CONFLICT_ACTIONS: [(&str, Action); 3] = [
 
 enum Dialog {
     Picker(Box<Picker>),
+    History(Box<HistoryView>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -543,6 +547,15 @@ impl App {
                 );
             }
         }
+        if matches!(&self.document, Document::Notes(n) if n.managed) {
+            self.text_button(
+                cr,
+                Rect::new(732., ui::header() + 6., 110., ui::tools() - 12.),
+                "版本历史",
+                Action::History,
+                false,
+            );
+        }
         if matches!(&self.document, Document::Notes(n) if !n.managed) {
             self.button(
                 cr,
@@ -900,7 +913,7 @@ impl App {
 
     fn dialog_rect(&self) -> Rect {
         let w = (self.size.0 - 48.).min(640.);
-        let h = if matches!(self.dialog, Some(Dialog::Picker(_))) {
+        let h = if matches!(self.dialog, Some(Dialog::Picker(_) | Dialog::History(_))) {
             (self.size.1 - 48.).min(480.)
         } else {
             300_f64.min(self.size.1 - 32.)
@@ -1008,6 +1021,73 @@ impl App {
                 );
                 self.dialog = Some(Dialog::Picker(picker));
             }
+            Dialog::History(view) => {
+                ui::text(
+                    cr,
+                    "版本历史",
+                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
+                    17.,
+                    ui::text_color(),
+                );
+                ui::text(
+                    cr,
+                    "↑↓浏览 · Enter恢复；自动备份当前内容，保留文档 ID。",
+                    Rect::new(r.x + 24., r.y + 52., r.w - 48., 28.),
+                    13.,
+                    ui::muted(),
+                );
+                for index in view.offset..(view.offset + 4).min(view.versions.len()) {
+                    let rectangle = Rect::new(
+                        r.x + 24.,
+                        r.y + 88. + (index - view.offset) as f64 * 32.,
+                        r.w - 48.,
+                        30.,
+                    );
+                    if index == view.selected {
+                        ui::rounded(cr, rectangle, ui::select());
+                    }
+                    ui::text(
+                        cr,
+                        &view.label(index),
+                        Rect::new(rectangle.x + 8., rectangle.y + 3., rectangle.w - 16., 24.),
+                        13.,
+                        ui::text_color(),
+                    );
+                    self.hits.push(Hit {
+                        rect: rectangle,
+                        action: Action::HistoryPick(index),
+                        label: "查看历史版本".into(),
+                    });
+                }
+                let preview = if view.versions.is_empty() {
+                    "还没有较早版本。正常保存后会保留本地历史。"
+                } else {
+                    &view.preview
+                };
+                let layout = ui::layout(cr, preview, 13., r.w - 48., true);
+                layout.set_height(((r.h - 300.).max(20.) * pango::SCALE as f64) as i32);
+                layout.set_ellipsize(pango::EllipsizeMode::End);
+                ui::color(cr, ui::text_color());
+                cr.move_to(r.x + 24., r.y + 232.);
+                pangocairo::functions::show_layout(cr, &layout);
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 216., r.y + r.h - 52., 88., 32.),
+                    "取消",
+                    Action::Cancel,
+                    false,
+                );
+                if !view.versions.is_empty() {
+                    self.text_button(
+                        cr,
+                        Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
+                        "恢复",
+                        Action::HistoryRestore(view.selected),
+                        true,
+                    );
+                }
+                self.dialog = Some(Dialog::History(view));
+            }
             dialog => {
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
@@ -1083,6 +1163,10 @@ impl App {
                 ]
             }
             Some(Dialog::Picker(_)) => vec![Action::Cancel, Action::Accept, Action::Parent],
+            Some(Dialog::History(view)) if !view.versions.is_empty() => {
+                vec![Action::Cancel, Action::HistoryRestore(view.selected)]
+            }
+            Some(Dialog::History(_)) => vec![Action::Cancel],
             Some(Dialog::Unsaved) => vec![
                 Action::Cancel,
                 Action::Discard,
@@ -1260,6 +1344,38 @@ impl App {
                     match notes.follow_knowledge_link() {
                         Ok(()) => self.focus = Focus::Editor,
                         Err(error) => self.error(error),
+                    }
+                }
+            }
+            Action::History => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.history_view() {
+                        Ok(view) => self.dialog = Some(Dialog::History(Box::new(view))),
+                        Err(error) => self.show_save_error(error),
+                    }
+                }
+            }
+            Action::HistoryPick(index) => {
+                if let Some(Dialog::History(view)) = &mut self.dialog
+                    && let Err(error) = view.select(index)
+                {
+                    self.error(error);
+                }
+            }
+            Action::HistoryRestore(index) => {
+                if let Some(Dialog::History(view)) = self.dialog.take() {
+                    if index != view.selected {
+                        self.dialog = Some(Dialog::History(view));
+                        return;
+                    }
+                    if let Document::Notes(notes) = &mut self.document {
+                        match notes.restore_history(&view, index) {
+                            Ok(()) => {
+                                self.focus = Focus::Editor;
+                                self.result_path = None;
+                            }
+                            Err(error) => self.show_save_error(error),
+                        }
                     }
                 }
             }
@@ -1842,6 +1958,27 @@ impl App {
         {
             return;
         }
+        if let Some(Dialog::History(view)) = &self.dialog {
+            let next = match event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => {
+                    Some((view.selected + 1).min(view.versions.len().saturating_sub(1)))
+                }
+                Key::Named(NamedKey::ArrowUp) => Some(view.selected.saturating_sub(1)),
+                Key::Named(NamedKey::Home) => Some(0),
+                Key::Named(NamedKey::End) => Some(view.versions.len().saturating_sub(1)),
+                _ => None,
+            };
+            if let Some(index) = next {
+                self.action(Action::HistoryPick(index));
+                return;
+            }
+            if event.logical_key == Key::Named(NamedKey::Enter) && self.dialog_focus.is_none() {
+                if !event.repeat && !view.versions.is_empty() {
+                    self.action(Action::HistoryRestore(view.selected));
+                }
+                return;
+            }
+        }
         if self.dialog.is_some() {
             if event.logical_key == Key::Named(NamedKey::Tab) {
                 let count = self.dialog_actions().len();
@@ -1945,6 +2082,11 @@ impl App {
         };
         let action = if mods.control_key() {
             match character.as_str() {
+                "h" if mods.shift_key()
+                    && matches!(&self.document,Document::Notes(notes) if notes.managed) =>
+                {
+                    Some(Action::History)
+                }
                 "p" if mods.shift_key() && matches!(self.document, Document::Notes(_)) => {
                     Some(Action::TogglePreview)
                 }

@@ -402,6 +402,47 @@ def main():
                     if args.evidence_dir:
                         (args.evidence_dir / "notes-fts-trace.log").write_text(trace_text)
                     print("Notes normal search used real FTS5 and reused persisted unchanged content: PASS", flush=True)
+                before_history = set(notes_dir.glob("*.md"))
+                key("ctrl+n")
+                type_text("History one")
+                def history_note():
+                    added = set(notes_dir.glob("*.md")) - before_history
+                    return next(iter(added)) if len(added) == 1 else None
+                history_path = wait(history_note, "History fixture note was not created")
+                wait(lambda: history_path.read_text() == "History one", "First version did not save")
+                for text in ("History two", "History three"):
+                    key("ctrl+a")
+                    type_text(text)
+                    wait(lambda text=text: history_path.read_text() == text, "Managed history predecessor did not save")
+                key("ctrl+shift+h")
+                key("Down")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-history-browse.png")
+                key("Return")
+                wait(lambda: history_path.read_text() == "History one", "History browse/restore did not publish the selected predecessor")
+                wait(lambda: find_window(command, "History one.*JWM 备忘录") == notes_window,
+                     "Restored note title did not update")
+                key("ctrl+shift+h")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-history-current-backup.png")
+                key("Return")
+                wait(lambda: history_path.read_text() == "History three", "History restore lost the former current version")
+                key("ctrl+shift+h")
+                history_frame = screenshot(notes_window)
+                history_top = ((history_frame.width - min(history_frame.width - 48, 640)) // 2 + 12,
+                               (history_frame.height - min(history_frame.height - 48, 480)) // 2 + 20)
+                history_shade = sum(history_frame.getpixel(history_top))
+                external = work / "history-external-replacement.md"
+                external.write_text("External history replacement")
+                external.replace(history_path)
+                key("Return")
+                wait(lambda: sum(screenshot(notes_window).getpixel(history_top)) < history_shade * .65,
+                     "Changed-source restore did not show its refusal dialog")
+                assert history_path.read_text() == "External history replacement"
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-history-conflict.png")
+                key("Escape")
+                print("Notes native version browse, exact restore, current-version backup and replaced-source refusal: PASS", flush=True)
                 key("ctrl+w")
                 wait(lambda: notebook.poll() is not None, "Notebook result and creation smoke did not close")
                 print("Managed Notes dirty Ctrl+N with active filter, exact saved bytes and editor focus: PASS",

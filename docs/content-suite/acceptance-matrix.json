@@ -163,6 +163,7 @@
         "crates/jwm_video/src/main.rs",
         "crates/jwm_video/dist/org.jwm.Video.desktop",
         "crates/jwm_video/src/resume.rs",
+        "crates/jwm_video/src/screenshot.rs",
         "crates/jwm_video/tests/gtk-mpris.py",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
@@ -223,7 +224,9 @@
         "crates/jwm_music/dist/org.jwm.Music.desktop",
         "crates/jwm_music/src/lib.rs",
         "crates/jwm_music/src/gapless.rs",
+        "crates/jwm_music/src/lyrics.rs",
         "crates/jwm_music/tests/gtk-smoke.py",
+        "crates/jwm_music/tests/lyrics-smoke.py",
         "crates/jwm_mpris/src/lib.rs"
       ]
     },
@@ -240,7 +243,9 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_markdown/src/lib.rs",
-        "crates/jwm_apps/src/notes_knowledge.rs"
+        "crates/jwm_apps/src/notes_knowledge.rs",
+        "crates/jwm_apps/src/notes_history.rs",
+        "scripts/test-native-apps.py"
       ]
     },
     {
@@ -295,6 +300,9 @@
         "scripts/test-native-content-install.py",
         "crates/jwm_content_image/src/lib.rs",
         "crates/jwm_files/src/thumbnail_loader.rs",
+        "crates/jwm_content_recent/src/lib.rs",
+        "crates/jwm_files/src/recent_content_ui.rs",
+        "scripts/test-native-recent-content.py",
         "scripts/test-shared-image-disk-cache.py"
       ]
     },
@@ -603,9 +611,27 @@
       "product_status": "partial"
     },
     {
+      "id": "notes-version-history",
+      "tool": "scripts/test-native-apps.py",
+      "scope": "Managed notebook predecessor capture, restore and pre-restore backup through the native window, plus external replacement refusal",
+      "product_status": "partial"
+    },
+    {
       "id": "music-pcm-gapless",
       "tool": "crates/jwm_music/src/audio.rs",
       "scope": "Exact nonrepeating PCM16 samples, frame counts and running time across compatible one- and two-channel WAV handovers in a real GStreamer appsink",
+      "product_status": "partial"
+    },
+    {
+      "id": "music-local-lyrics",
+      "tool": "crates/jwm_music/tests/lyrics-smoke.py",
+      "scope": "Native GTK timed and plain lyrics, seek and pause, replacement rejection, queue source changes and local-file privacy",
+      "product_status": "partial"
+    },
+    {
+      "id": "shared-recent-content",
+      "tool": "scripts/test-native-recent-content.py",
+      "scope": "Owned X11 and D-Bus use of four actual producer processes and the Files recent dialog, opt-in and clearing, default-handler pixels and replaced file refusal",
       "product_status": "partial"
     },
     {
@@ -617,7 +643,7 @@
     {
       "id": "native-video-playback-controls",
       "tool": "crates/jwm_video/tests/playback_controls.rs",
-      "scope": "Exact seek timestamps and rendered GTK pixels, 2x timeline and visible A/B wraps with stateless H.264 NVDEC on an owned headless compositor",
+      "scope": "Exact seek timestamps, consecutive rendered frames, frozen PNG pixels, 2x timeline and visible A/B wraps with stateless H.264 NVDEC on an owned headless compositor",
       "product_status": "partial"
     },
     {

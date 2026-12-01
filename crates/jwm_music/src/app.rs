@@ -1,5 +1,8 @@
 use gtk::prelude::*;
 use jwm_music::gapless::{PreparedGapless, QueueToken};
+use jwm_music::lyrics::{
+    self, Document as LyricsDocument, Reply as LyricsReply, Request as LyricsRequest,
+};
 use jwm_music::{Library, QueueEntry, QueuePlayback, Track, audio::Engine};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -596,7 +599,9 @@ fn main() -> gtk::glib::ExitCode {
             open(path);
         }
     });
-    app.run()
+    let status = app.run();
+    jwm_content_recent::flush_pending();
+    status
 }
 fn open(app: &gtk::Application) -> ExternalOpen {
     let engine = match Engine::new(false) {
@@ -675,6 +680,52 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     controls.append(&seek);
     controls.append(&volume);
     layout.append(&controls);
+    let lyrics_frame = gtk::Frame::new(Some("Local lyrics"));
+    let lyrics_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let lyric_current = gtk::Label::new(None);
+    lyric_current.set_xalign(0.);
+    lyric_current.set_wrap(true);
+    lyric_current.set_selectable(false);
+    lyric_current.set_max_width_chars(90);
+    lyric_current.set_tooltip_text(Some("Current timed lyric"));
+    let lyric_next = gtk::Label::new(None);
+    lyric_next.set_xalign(0.);
+    lyric_next.set_wrap(true);
+    lyric_next.set_selectable(false);
+    lyric_next.set_max_width_chars(90);
+    lyric_next.add_css_class("dim-label");
+    lyric_next.set_tooltip_text(Some("Next timed lyric"));
+    let lyric_plain = gtk::TextView::new();
+    lyric_plain.set_editable(false);
+    lyric_plain.set_cursor_visible(false);
+    lyric_plain.set_wrap_mode(gtk::WrapMode::WordChar);
+    lyrics_box.append(&lyric_current);
+    lyrics_box.append(&lyric_next);
+    let lyrics_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(48)
+        .max_content_height(140)
+        .propagate_natural_height(true)
+        .child(&lyrics_box)
+        .build();
+    let plain_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(80)
+        .max_content_height(140)
+        .propagate_natural_height(true)
+        .child(&lyric_plain)
+        .build();
+    let lyrics_panes = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    lyrics_panes.append(&lyrics_scroll);
+    lyrics_panes.append(&plain_scroll);
+    plain_scroll.set_visible(false);
+    lyrics_frame.set_child(Some(&lyrics_panes));
+    lyrics_frame.set_visible(false);
+    layout.append(&lyrics_frame);
+    let lyrics_client = lyrics::spawn().ok();
+    let mut lyrics_pending = None;
+    let mut lyrics_source = None::<u64>;
+    let mut lyrics_document = None::<Arc<LyricsDocument>>;
+    let mut lyric_displayed = None::<Option<usize>>;
+    let mut lyrics_refresh = Instant::now();
     let queue_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let enqueue = gtk::Button::with_label("Add selected to queue");
     let queue_play = gtk::Button::with_label("Play queue");
@@ -1453,6 +1504,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     id: generation,
                     path: handover.path.display().to_string(),
                 });
+                status.set_text(&handover.path.display().to_string());
                 next_proof.set(None);
                 previous_proof.set(None);
                 if play_jobs
@@ -1513,6 +1565,118 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         queue_previous.set_sensitive(jwm_mpris::Controls::can_go_previous(
             media_controls.as_ref(),
         ));
+        let active = current
+            .borrow()
+            .as_ref()
+            .map(|source| (source.id, PathBuf::from(&source.path)));
+        if active.as_ref().map(|(id, _)| *id) != lyrics_source {
+            lyrics_source = active.as_ref().map(|(id, _)| *id);
+            lyrics_document = None;
+            lyric_displayed = None;
+            lyric_current.set_text("");
+            lyric_next.set_text("");
+            lyric_plain.buffer().set_text("");
+            lyric_plain.set_visible(false);
+            plain_scroll.set_visible(false);
+            lyrics_scroll.set_visible(true);
+            lyric_next.set_visible(false);
+            lyrics_frame.set_visible(active.is_some());
+            if let Some((id, path)) = active {
+                lyric_current.set_text("Loading local lyrics…");
+                lyric_current.set_visible(true);
+                match engine.duplicate_source() {
+                    Ok(Some(media)) => {
+                        if let Ok(opened) = media.try_clone() {
+                            jwm_content_recent::publish_opened(
+                                path.clone(),
+                                jwm_content_recent::Kind::Music,
+                                opened,
+                            );
+                        }
+                        lyrics_pending = Some(LyricsRequest::Load { id, path, media })
+                    }
+                    _ => lyric_current.set_text("Local lyrics source is unavailable"),
+                }
+                lyrics_refresh = Instant::now();
+            } else {
+                lyrics_pending = None;
+            }
+        }
+        if let Some((requests, replies)) = &lyrics_client {
+            if let Some(request) = lyrics_pending.take() {
+                match requests.try_send(request) {
+                    Ok(()) => (),
+                    Err(mpsc::TrySendError::Full(request)) => lyrics_pending = Some(request),
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        lyric_current.set_text("Local lyrics worker is unavailable")
+                    }
+                }
+            }
+            for _ in 0..2 {
+                let Ok(reply) = replies.try_recv() else {
+                    break;
+                };
+                match reply {
+                    LyricsReply::Ready(id, document) if lyrics_source == Some(id) => {
+                        match document.as_ref() {
+                            LyricsDocument::Plain(text) => {
+                                lyric_plain.buffer().set_text(text);
+                                lyric_plain.set_visible(true);
+                                plain_scroll.set_visible(true);
+                                lyrics_scroll.set_visible(false);
+                                lyric_current.set_visible(false);
+                                lyric_next.set_visible(false);
+                                lyrics_frame.set_visible(!text.is_empty());
+                            }
+                            LyricsDocument::Timed(_) => {
+                                lyric_plain.set_visible(false);
+                                plain_scroll.set_visible(false);
+                                lyrics_scroll.set_visible(true);
+                                lyric_current.set_visible(true);
+                                lyric_next.set_visible(true);
+                                lyrics_frame.set_visible(true);
+                            }
+                        }
+                        lyrics_document = Some(document);
+                        lyric_displayed = None;
+                    }
+                    LyricsReply::Missing(id) if lyrics_source == Some(id) => {
+                        lyrics_document = None;
+                        lyrics_frame.set_visible(false);
+                    }
+                    LyricsReply::Unavailable(id, error) if lyrics_source == Some(id) => {
+                        lyrics_document = None;
+                        lyric_current.set_text(&error);
+                        lyric_current.set_visible(true);
+                        lyric_next.set_visible(false);
+                        lyric_plain.set_visible(false);
+                        plain_scroll.set_visible(false);
+                        lyrics_scroll.set_visible(true);
+                        lyrics_frame.set_visible(true);
+                    }
+                    _ => (),
+                }
+            }
+            if lyrics_pending.is_none() && lyrics_refresh.elapsed() >= Duration::from_secs(1) {
+                if let Some(id) = lyrics_source {
+                    let _ = requests.try_send(LyricsRequest::Refresh(id));
+                }
+                lyrics_refresh = Instant::now();
+            }
+        } else if lyrics_source.is_some() {
+            lyric_current.set_text("Local lyrics worker is unavailable");
+        }
+        if let Some(document) = &lyrics_document
+            && let LyricsDocument::Timed(cues) = document.as_ref()
+        {
+            let index = document.active((engine.position() * 1_000_000.) as i64);
+            if lyric_displayed != Some(index) {
+                lyric_current.set_text(index.map(|index| cues[index].text.as_ref()).unwrap_or(""));
+                let next = index.map_or(0, |index| index + 1);
+                lyric_next.set_text(cues.get(next).map(|cue| cue.text.as_ref()).unwrap_or(""));
+                lyric_displayed = Some(index);
+            }
+        }
         if let Some(service) = &mpris {
             service.publish();
         }

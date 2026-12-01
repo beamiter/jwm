@@ -272,7 +272,11 @@ struct PrefetchWorker {
     cancelled: Arc<AtomicBool>,
 }
 
-type LoadResult = (Result<PreparedImage, String>, Option<PathBuf>, u64);
+type LoadResult = (
+    Result<(PreparedImage, Option<FileVersion>), String>,
+    Option<PathBuf>,
+    u64,
+);
 struct ScanWorker {
     generation: u64,
     receiver: Receiver<(Vec<PathBuf>, PathBuf)>,
@@ -456,9 +460,10 @@ impl Viewer {
         let cached = cache_index.and_then(|index| self.cache.remove(index));
         std::thread::spawn(move || {
             let image = match cached {
-                Some(cached) if cached.is_current() => Ok(cached.image),
-                _ => worker::decode_for_view(&path, None, &cancelled).map(|(image, _)| image),
+                Some(cached) if cached.is_current() => Ok((cached.image, cached.version)),
+                _ => worker::decode_for_view(&path, None, &cancelled),
             };
+            let image = image.map(|(image, version)| (image, Some(version)));
             let _ = tx.send((image, scan.then_some(path), generation));
         });
     }
@@ -610,9 +615,17 @@ impl Viewer {
             return true;
         }
         self.scan_after_decode = false;
-        match decoded.and_then(surface) {
-            Ok(image) => {
+        match decoded.and_then(|(image, version)| surface(image).map(|surface| (surface, version)))
+        {
+            Ok((image, version)) => {
                 self.image = Some(image);
+                if let (Some(path), Some(version)) = (self.paths.get(self.index), version) {
+                    jwm_content_recent::publish(
+                        path.clone(),
+                        jwm_content_recent::Kind::Image,
+                        version,
+                    );
+                }
                 self.rotation = 0;
                 self.flip_x = false;
                 self.flip_y = false;
@@ -849,6 +862,7 @@ mod tests {
         let mut viewer = Viewer::new(Vec::new());
         let cached = cached_image(&path);
         let allocation = cached.image.pixels.as_ref().as_ptr() as usize;
+        let cached_version = cached.version;
         let weight = cached.bytes();
         assert!(viewer.cache.insert(cached, weight));
         viewer.paths.push(path.clone());
@@ -859,8 +873,10 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
+        let (image, version) = result.unwrap();
+        assert_eq!(version, Some(cached_version));
         assert_eq!(
-            result.unwrap().pixels.as_ref().as_ptr() as usize,
+            image.pixels.as_ref().as_ptr() as usize,
             allocation,
             "cache hits transfer the original allocation"
         );
@@ -879,7 +895,8 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
-        let image = result.unwrap();
+        let (image, version) = result.unwrap();
+        assert_eq!(version, Some(FileVersion::from(&path.metadata().unwrap())));
         assert_eq!(
             (image.width, image.height),
             (7, 4),
@@ -1050,11 +1067,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         assert!(
             tx.send((
-                Ok(prepare_surface_pixels(DecodedImage {
-                    pixels: vec![255; width as usize * 4],
-                    width,
-                    height: 1,
-                })),
+                Ok((
+                    prepare_surface_pixels(DecodedImage {
+                        pixels: vec![255; width as usize * 4],
+                        width,
+                        height: 1,
+                    }),
+                    None,
+                )),
                 scan,
                 viewer.generation,
             ))
@@ -1464,11 +1484,14 @@ mod tests {
 
         old_tx
             .send((
-                Ok(prepare_surface_pixels(DecodedImage {
-                    pixels: vec![255; 12],
-                    width: 3,
-                    height: 1,
-                })),
+                Ok((
+                    prepare_surface_pixels(DecodedImage {
+                        pixels: vec![255; 12],
+                        width: 3,
+                        height: 1,
+                    }),
+                    None,
+                )),
                 None,
                 generation,
             ))
@@ -1540,7 +1563,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(generation, viewer.generation);
         assert_eq!(scan, Some(path));
-        let mut cairo = surface(prepared.unwrap()).unwrap();
+        let mut cairo = surface(prepared.unwrap().0).unwrap();
         assert_eq!((cairo.width(), cairo.height(), cairo.stride()), (3, 1, 12));
         let expected = [0x0000_0000u32, 0x8032_6480, 0xff14_283c]
             .into_iter()

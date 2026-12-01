@@ -53,7 +53,9 @@ fn main() -> gtk::glib::ExitCode {
             service.borrow().clone(),
         );
     });
-    application.run()
+    let status = application.run();
+    jwm_content_recent::flush_pending();
+    status
 }
 
 fn open_window(
@@ -100,6 +102,9 @@ fn open_window(
     let open = gtk::Button::with_label("Open video");
     let play = gtk::Button::with_label("Play / Pause");
     let resume = gtk::Button::with_label("Resume last video");
+    let step = gtk::Button::with_label("Next frame");
+    let screenshot = gtk::Button::with_label("Save screenshot…");
+    let screenshot_busy = Rc::new(Cell::new(false));
     let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
     seek.set_hexpand(true);
     seek.set_draw_value(false);
@@ -111,6 +116,8 @@ fn open_window(
     transport.append(&open);
     transport.append(&play);
     transport.append(&resume);
+    transport.append(&step);
+    transport.append(&screenshot);
     transport.append(&seek);
     content.append(&picture);
     content.append(&transport);
@@ -369,6 +376,107 @@ fn open_window(
             }
         });
     }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        step.connect_clicked(move |_| match engine.step_frame() {
+            Ok(()) => status.set_text("Frame step requested"),
+            Err(error) => status.set_text(&error),
+        });
+    }
+    {
+        let weak_window = window.downgrade();
+        let picture = picture.clone();
+        let status = status.clone();
+        let busy = screenshot_busy.clone();
+        screenshot.connect_clicked(move |_| {
+            if busy.get() {
+                return;
+            }
+
+            let Some(window) = weak_window.upgrade() else {
+                return;
+            };
+            let captured = picture
+                .paintable()
+                .zip(window.renderer())
+                .ok_or_else(|| "Wait for a displayed video frame".to_owned())
+                .and_then(|(paintable, renderer)| {
+                    jwm_video::screenshot::Screenshot::capture(&paintable, &renderer)
+                });
+            let captured = match captured {
+                Ok(captured) => captured,
+                Err(error) => {
+                    status.set_text(&error);
+                    return;
+                }
+            };
+            busy.set(true);
+            let chooser = gtk::FileChooserDialog::new(
+                Some("Save video screenshot"),
+                Some(&window),
+                gtk::FileChooserAction::Save,
+                &[
+                    ("_Cancel", gtk::ResponseType::Cancel),
+                    ("_Save", gtk::ResponseType::Accept),
+                ],
+            );
+            chooser.set_modal(true);
+            chooser.set_default_response(gtk::ResponseType::Accept);
+            chooser.set_current_name("Screenshot.png");
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("PNG image"));
+            filter.add_pattern("*.png");
+            chooser.add_filter(&filter);
+            let status = status.clone();
+            let busy = busy.clone();
+            chooser.connect_response(move |chooser, response| {
+                if response == gtk::ResponseType::Accept {
+                    if let Some(path) = chooser.file().and_then(|file| file.path()) {
+                        let captured = captured.clone();
+                        let status = status.clone();
+                        let busy = busy.clone();
+                        status.set_text("Saving screenshot…");
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(captured.save_new(&path));
+                        });
+                        gtk::glib::timeout_add_local(Duration::from_millis(25), move || {
+                            match rx.try_recv() {
+                                Ok(Ok(())) => {
+                                    busy.set(false);
+                                    status.set_text("Screenshot saved");
+                                    gtk::glib::ControlFlow::Break
+                                }
+                                Ok(Err(error)) => {
+                                    busy.set(false);
+                                    status.set_text(&error);
+                                    gtk::glib::ControlFlow::Break
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    gtk::glib::ControlFlow::Continue
+                                }
+                                Err(_) => {
+                                    busy.set(false);
+                                    status.set_text(
+                                        "Screenshot writer stopped before reporting completion",
+                                    );
+                                    gtk::glib::ControlFlow::Break
+                                }
+                            }
+                        });
+                    } else {
+                        busy.set(false);
+                        status.set_text("Choose a local screenshot destination");
+                    }
+                } else {
+                    busy.set(false);
+                }
+                chooser.destroy();
+            });
+            chooser.present();
+        });
+    }
     if let Some(path) = path
         && let Err(error) = engine.open(&path)
     {
@@ -382,6 +490,7 @@ fn open_window(
         if weak_window.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
         }
+        engine.record_recent_open();
         if let Some(position) = pending_seek.take() {
             match engine.seek(position) {
                 Err(error) => status.set_text(&error),
@@ -433,6 +542,19 @@ fn open_window(
         speed.set_value(engine.playback_speed());
         let timeline_error = engine.timeline_capability().err();
         let timeline = timeline_error.is_none();
+        step.set_sensitive(
+            timeline
+                && engine.is_paused()
+                && !engine.step_in_progress()
+                && !engine.resuming()
+                && !engine.subtitles_loading(),
+        );
+        screenshot.set_sensitive(
+            !screenshot_busy.get()
+                && engine.last_sink_frame().is_some()
+                && picture.paintable().is_some()
+                && !engine.resuming(),
+        );
         speed.set_tooltip_text(timeline_error.as_deref().or(Some("Playback speed")));
         seek.set_tooltip_text(timeline_error.as_deref());
         speed.set_sensitive(timeline);

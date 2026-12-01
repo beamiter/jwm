@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub mod gapless;
+pub mod lyrics;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_ROOTS: i64 = 8;
@@ -83,8 +84,33 @@ pub struct Library {
 }
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
+        // The catalog and playback workers can initialize a new WAL database
+        // together. SQLite may reject that lock upgrade before busy_timeout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Self::open_once(path) {
+                Err(error)
+                    if error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code)
+                        .is_some_and(|code| {
+                            matches!(
+                                code,
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                        })
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+    fn open_once(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(Duration::from_millis(250))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 4 {
             return Err("Music library was created by a newer version".into());
@@ -135,6 +161,7 @@ impl Library {
                 PRAGMA user_version=2;")?;
             transaction.commit()?;
         }
+        connection.busy_timeout(Duration::from_secs(5))?;
         Ok(Self { connection })
     }
     pub fn open_default() -> Result<Self> {
@@ -1042,6 +1069,36 @@ mod queue_tests {
         assert!(library.open_queued(None).is_err());
         assert!(library.restore_queue_playback().unwrap().is_none());
         drop(library);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod initialization_tests {
+    use super::*;
+    #[test]
+    fn two_workers_can_initialize_the_same_fresh_wal_library() {
+        let root = std::env::temp_dir().join(format!("jwm-music-init-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for cycle in 0..12 {
+            let database = root.join(format!("{cycle}.sqlite3"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let jobs: Vec<_> = (0..2)
+                .map(|_| {
+                    let database = database.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let library = Library::open(&database).unwrap();
+                        assert!(library.roots().unwrap().is_empty());
+                        assert!(library.queue().unwrap().is_empty());
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.join().unwrap();
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

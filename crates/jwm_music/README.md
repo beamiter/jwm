@@ -90,3 +90,21 @@ The real appsink witness compares every decoded sample against deterministic non
 ```sh
 cargo test --manifest-path crates/jwm_music/Cargo.toml --features audio gapless -- --nocapture
 ```
+
+## Local timed and plain lyrics
+
+The native window loads exact adjacent sidecar names for its newly active media source, checking `.lrc`, `.LRC`, then plain `.txt`. The lyrics worker anchors an opened parent directory and verifies the selected media entry against the actual pinned playback descriptor. Reads refuse symlinks and nonregular files, check file versions before and after parsing, and revalidate the source/sidecar once a second. Atomic sidecar edits reload within that interval. Replacing the media object or its parent invalidates the document. A newly created timed sidecar supersedes an existing plain document.
+
+LRC supports minute/second and hour/minute/second timestamps, one to three fractional digits, repeated timestamps, simultaneous translations, blank timed lines and global millisecond offsets. Positive offsets advance the text and negative offsets delay it. UTF-8, UTF-8 BOM and BOM-tagged UTF-16 are supported. Plain text preserves its paragraphs and literal timestamp-looking text. Display is read-only and follows the actual engine position across play, pause, forward/backward seeking, source replacement and automatic queue handover. Active-source IDs reject late results from another song.
+
+Lyrics remain ephemeral process memory and local GTK text. The renderer uses literal text, and the worker performs exact-name lookups without directory enumeration. Limits are 256 KiB input, 4096 lines, 8192 bytes per line, 64 tags per line, 8192 cues, 1 MiB expanded timed text and 64 KiB plain text. Simultaneous display groups permit 16 lines and 8192 bytes. Request/reply queues each hold two messages, and a single worker performs the file work independently of GTK and GStreamer streaming threads. Legacy encodings without a supported BOM and enhanced word-level karaoke remain format extensions.
+
+The owned GTK test verifies real playback clock synchronization, paused seeks through the media duration, sidecar editing, symlink refusal, source replacement, plain lyrics, rapid source changes, queue handover and explicit-file/catalog privacy.
+
+```sh
+cargo +1.92.0 test --locked --manifest-path crates/jwm_music/Cargo.toml lyrics
+cargo +1.92.0 build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+G_DEBUG=fatal-criticals xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/lyrics-smoke.py
+```
+
+Offset behavior follows the positive-advance convention used by [lrc-file-parser](https://github.com/lyswhut/lrc-file-parser/blob/master/src/index.ts).

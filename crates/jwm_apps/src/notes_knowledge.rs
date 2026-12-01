@@ -129,6 +129,54 @@ pub(super) fn document_id(text: &str) -> Result<Option<String>, String> {
     Ok(found)
 }
 
+pub(super) fn restore_identity(text: &str, identity: &str) -> Result<String, String> {
+    let spans = source_spans(text);
+    let canonical = format!("{PREFIX}{identity} -->");
+    let mut result = String::new();
+    let mut offset = 0;
+    let mut inserted = false;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let index = spans.partition_point(|span| span.end <= offset);
+        if line.starts_with(PREFIX)
+            && spans
+                .get(index)
+                .is_some_and(|span| span.start <= offset && span.end >= offset + line.len())
+        {
+            if !inserted {
+                result.push_str(&canonical);
+                inserted = true;
+            }
+            result.push_str(&raw[line.len()..]);
+        } else {
+            result.push_str(raw);
+        }
+        offset += raw.len();
+    }
+    if !inserted {
+        let appended = with_identity(&result, identity);
+        if document_id(&appended)?.as_deref() == Some(identity) {
+            return Ok(appended);
+        }
+        let mut insertion = 0;
+        if result.starts_with("---\n") || result.starts_with("---\r\n") {
+            let mut offset = 0;
+            for (index, line) in result.split_inclusive('\n').enumerate() {
+                offset += line.len();
+                if index > 0 && matches!(line.trim(), "---" | "...") {
+                    insertion = offset;
+                    break;
+                }
+            }
+        }
+        result.insert_str(insertion, &format!("{canonical}\n"));
+    }
+    if document_id(&result)?.as_deref() != Some(identity) {
+        return Err("此版本无法保留当前文档 ID，当前内容已保留。".into());
+    }
+    Ok(result)
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id

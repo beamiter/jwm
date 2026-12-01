@@ -352,6 +352,15 @@ impl Engine {
     pub fn take_finished(&self) -> bool {
         self.finished.replace(false)
     }
+    /// Duplicate the currently active pinned source without path lookup or I/O.
+    pub fn duplicate_source(&self) -> Result<Option<File>, String> {
+        self.source
+            .borrow()
+            .as_ref()
+            .map(File::try_clone)
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
     pub fn metadata(&self) -> Metadata {
         self.metadata.borrow().clone()
     }

@@ -61,6 +61,7 @@ mod preview_race;
 mod preview_ui;
 mod primary_list;
 mod properties_ui;
+mod recent_content_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod recent_tabs_acceptance;
 mod recently_closed_menu;

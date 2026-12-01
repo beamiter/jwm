@@ -209,3 +209,31 @@ available and the software-decoding action provides the interactive recovery
 path. Failed resume attempts preserve the previous history record. The exact
 legacy hardware gate verifies forced-factory decode/pixels/EOS without invoking
 the known-unsafe timeline operation.
+
+“Next frame” sends a single-buffer GStreamer STEP while the video is settled and
+paused. Completion is bound to the source ID and event sequence, with a bounded
+pending request and explicit unsupported/busy/end feedback. Stepping retains the
+current playback rate and A/B markers. Normal Play can interrupt the pending
+step. The known legacy GstNvDec 1.20 timeline restriction also applies to stepping.
+
+“Save screenshot…” freezes the currently drawable video paintable through GTK/GSK,
+including native subtitle composition, and opens an explicit GTK Save As dialog.
+The capture performs one GTK-thread readback into an immutable CPU texture. PNG
+encoding and publication run on a worker. This avoids requiring the GTK GL
+context on a worker under X11/Mesa. Each window allows one outstanding capture.
+The image budget is 3840×2160 pixels, with orientation-aware dimensions, and the
+encoded PNG limit is 64 MiB. Capture and verification readbacks are explicit
+operations and do not change the playback frame-sharing path.
+
+Cancellation publishes no file. PNG saves use a synced anonymous O_TMPFILE and
+an atomic no-replace link in the selected directory. Existing files, symlinks and
+their targets are preserved. Local filesystems must support anonymous temporary
+files and hard links for this safe publication path. Unsupported staging and
+post-publication directory-sync uncertainty are reported explicitly.
+
+The controlled native gate verifies consecutive visible frame IDs 14/15/16 at
+1×, 26/27 at 2×, and frame 31 while A/B remains active. It decodes the saved PNG
+back to frame 16, verifies that later playback leaves the frozen capture at that
+frame, and checks file/symlink no-clobber behavior. The normal GTK/CLI gate drives
+Next frame and the Save As save/cancel paths in its owned session and checks PNG
+dimensions. Existing software/native media gates remain independent checks.

@@ -18,8 +18,9 @@ if not args.private_bus_child:
         session_root=Path(session)
         runtime=session_root/"runtime";runtime.mkdir(mode=0o700)
         environment={**os.environ,"XDG_STATE_HOME":str(session_root/"state"),
-            "XDG_CONFIG_HOME":str(session_root/"config"),"XDG_CACHE_HOME":str(session_root/"cache"),
-            "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0"}
+            "XDG_CONFIG_HOME":str(session_root/"config"),"XDG_DATA_HOME":str(session_root/"data"),"XDG_CACHE_HOME":str(session_root/"cache"),
+            "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
+            "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
         try:
             result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
                 __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
     environment = {**os.environ, "XDG_STATE_HOME": str(root / "state"),
-        "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
+        "XDG_CONFIG_HOME": str(root / "config"),"XDG_DATA_HOME":str(root/"data"), "XDG_CACHE_HOME": str(root / "cache"),
         "XDG_RUNTIME_DIR": str(runtime), "GIO_USE_VFS": "local", "GTK_USE_PORTAL": "0",
         "GTK_A11Y": "atspi", "NO_AT_BRIDGE": "0", "GDK_BACKEND": "x11"}
     for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
@@ -84,6 +85,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
             try: pending.extend(node[index] for index in range(min(node.childCount,100)))
             except Exception: pass
         return [node for node in found if node.get_process_id()==process.pid]
+    def screenshot_dialog():
+        result=subprocess.run(["xdotool","search","--onlyvisible","--name","Save video screenshot"],capture_output=True,text=True)
+        return result.stdout.splitlines()[0] if result.returncode==0 and result.stdout.strip() else None
     def button(name):
         return next((node for node in nodes() if node.name==name and node.getRoleName()=="push button"),None)
     try:
@@ -105,6 +109,27 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert abs(value("Volume").unpack()-.35)<.001
         call(interface,"PlayPause");wait(lambda:value("PlaybackStatus").unpack()=="Playing")
         call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        assert wait(lambda:button("Next frame")).queryAction().doAction(0)
+        wait(lambda:2_030_000<=value("Position").unpack()<=2_150_000 and value("PlaybackStatus").unpack()=="Paused")
+        assert wait(lambda:button("Save screenshot…")).queryAction().doAction(0)
+        dialog=wait(screenshot_dialog)
+        subprocess.run(["xdotool","windowfocus","--sync",dialog,"key","Escape"],check=True)
+        wait(lambda:screenshot_dialog() is None)
+        assert not list(root.glob("*.png")),"native Save As cancel must not create a screenshot"
+        assert wait(lambda:button("Save screenshot…")).queryAction().doAction(0)
+        screenshot_path=root/"native-frame.png"
+        dialog=wait(screenshot_dialog)
+        subprocess.run(["xdotool","windowfocus","--sync",dialog,"key","ctrl+l","type","--clearmodifiers",str(screenshot_path.with_suffix(""))],check=True)
+        subprocess.run(["xdotool","key","Return"],check=True)
+        time.sleep(.2)
+        if screenshot_dialog() is not None:
+            subprocess.run(["xdotool","key","alt+s"],check=True)
+        wait(lambda:screenshot_path.exists() and any(node.name=="Screenshot saved" for node in nodes()))
+        import gi
+        gi.require_version("GdkPixbuf","2.0")
+        from gi.repository import GdkPixbuf
+        image=GdkPixbuf.Pixbuf.new_from_file(str(screenshot_path))
+        assert (image.get_width(),image.get_height())==(160,90)
         speed=wait(lambda:next((node for node in nodes() if node.getRoleName()=="spin button"),None))
         speed.queryValue().currentValue=3.
         wait(lambda:abs(value("Rate").unpack()-3.)<.001)
@@ -166,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         wait(lambda:value("Metadata").lookup_value("xesam:url",None).unpack()==broken.as_uri() and value("PlaybackStatus").unpack()=="Stopped")
         call("org.mpris.MediaPlayer2","Quit");assert process.wait(timeout=5)==0
         assert all("Position" not in values[1] for name,values in signals if name=="PropertiesChanged")
-        print("PASS Video GTK/CLI, native speed and A/B/Clear, MPRIS rate/bounds/controls, saved speed resume, identity/seek/volume/errors")
+        print("PASS Video GTK/CLI, native frame step/Save As/cancel, speed and A/B/Clear, MPRIS rate/bounds/controls, saved speed resume, identity/seek/volume/errors")
     finally:
         bus.signal_unsubscribe(subscription)
         if process.poll() is None: process.terminate();process.wait(timeout=5)

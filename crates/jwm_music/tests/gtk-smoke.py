@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
         button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Scan folder"), None))
         assert button.queryAction().doAction(0)
         wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
-        search = wait(lambda all_nodes: next((node for node in all_nodes if node.getRoleName() in ("text", "entry")), None))
+        search = wait(lambda all_nodes: next((node for node in all_nodes if node.getRoleName() == "entry" and node.name == "Search music"), None))
         search.queryEditableText().setTextContents("NeverMatchingMusicTerm")
         wait(lambda all_nodes: not any("Native Library Fixture" in node.name for node in all_nodes))
         search.queryEditableText().setTextContents("Native")

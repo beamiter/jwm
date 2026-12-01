@@ -1,0 +1,648 @@
+//! Local sidecar lyrics. File reads and revalidation stay on one bounded worker.
+//! Lyrics remain ephemeral and never enter the catalog or MPRIS metadata.
+use crate::identity;
+use std::ffi::{CString, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+
+const MAX_BYTES: usize = 256 * 1024;
+const MAX_CUES: usize = 8192;
+const MAX_LINES: usize = 4096;
+const MAX_LINE_BYTES: usize = 8192;
+const MAX_PLAIN_BYTES: usize = 64 * 1024;
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug)]
+pub struct Cue {
+    pub start_us: i64,
+    pub text: Arc<str>,
+}
+#[derive(Clone, Debug)]
+pub enum Document {
+    Timed(Vec<Cue>),
+    Plain(String),
+}
+impl Document {
+    pub fn active(&self, position_us: i64) -> Option<usize> {
+        let Self::Timed(cues) = self else {
+            return None;
+        };
+        cues.partition_point(|cue| cue.start_us <= position_us.max(0))
+            .checked_sub(1)
+    }
+}
+pub fn parse(bytes: &[u8]) -> Result<Document> {
+    if bytes.len() > MAX_BYTES {
+        return Err("Local lyrics exceed 256 KiB".into());
+    }
+    let text = decode(bytes)?;
+    let mut cues = Vec::new();
+    let mut plain = Vec::new();
+    let mut offset_ms = 0i64;
+    let mut expanded_bytes = 0usize;
+    for (line_number, line) in text.lines().enumerate() {
+        if line_number >= MAX_LINES || line.len() > MAX_LINE_BYTES {
+            return Err("Local lyrics line budget exceeded".into());
+        }
+        let mut rest = line.trim();
+        let mut times = Vec::new();
+        let mut metadata_only = false;
+        for _ in 0..64 {
+            if !rest.starts_with('[') {
+                break;
+            }
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..end];
+            if let Some((_, value)) = tag
+                .split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("offset"))
+            {
+                offset_ms = value
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| "Invalid LRC offset")?;
+                if offset_ms.unsigned_abs() > 86_400_000 {
+                    return Err("LRC offset exceeds one day".into());
+                }
+                metadata_only = true;
+                rest = rest[end + 1..].trim_start();
+                continue;
+            }
+            if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                times.push(timestamp(tag).ok_or("Invalid LRC timestamp")?);
+                rest = rest[end + 1..].trim_start();
+                continue;
+            }
+            if tag.split_once(':').is_some_and(|(name, _)| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "ar" | "ti" | "al" | "au" | "by" | "re" | "tool" | "ve" | "length" | "id"
+                )
+            }) {
+                metadata_only = true;
+                rest = rest[end + 1..].trim_start();
+                continue;
+            }
+            break;
+        }
+        if rest
+            .strip_prefix('[')
+            .and_then(|tag| tag.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit)
+        {
+            return Err("LRC line exceeds 64 time/metadata tags".into());
+        }
+        let clean: String = rest
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\t')
+            .collect();
+        if times.is_empty() {
+            if !metadata_only || !clean.is_empty() {
+                plain.push(clean);
+            }
+            continue;
+        }
+        expanded_bytes = expanded_bytes.saturating_add(times.len().saturating_mul(clean.len()));
+        if expanded_bytes > 1024 * 1024 {
+            return Err("Expanded LRC text exceeds 1 MiB".into());
+        }
+        if cues.len() + times.len() > MAX_CUES {
+            return Err("Local lyrics exceed 8192 cues".into());
+        }
+        let lyric: Arc<str> = Arc::from(clean);
+        for time in times {
+            cues.push(Cue {
+                start_us: time,
+                text: Arc::clone(&lyric),
+            });
+        }
+    }
+    if cues.is_empty() {
+        let text = plain.join("\n");
+        if text.len() > MAX_PLAIN_BYTES {
+            return Err("Plain lyrics exceed 64 KiB".into());
+        }
+        return Ok(Document::Plain(text));
+    }
+    // Positive LRC offset advances the display, negative offset delays it.
+    for cue in &mut cues {
+        cue.start_us = cue
+            .start_us
+            .checked_sub(offset_ms * 1000)
+            .ok_or("LRC timestamp overflow")?;
+    }
+    cues.sort_by_key(|cue| cue.start_us);
+    // Preserve simultaneous original/translated lines as one displayed cue.
+    let mut merged: Vec<Cue> = Vec::new();
+    for cue in cues {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|previous| previous.start_us == cue.start_us)
+        {
+            if cue.text.is_empty() {
+                continue;
+            }
+            if previous.text.is_empty() {
+                previous.text = cue.text;
+                continue;
+            }
+            if previous.text.len() + cue.text.len() + 1 > MAX_LINE_BYTES
+                || previous.text.lines().count() >= 16
+            {
+                return Err("Simultaneous LRC text exceeds its display budget".into());
+            }
+            previous.text = Arc::from(format!("{}\n{}", previous.text, cue.text));
+        } else {
+            merged.push(cue);
+        }
+    }
+    Ok(Document::Timed(merged))
+}
+fn decode(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_BYTES {
+        return Err("Local lyrics exceed 256 KiB".into());
+    }
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if !(bytes.len() - 2).is_multiple_of(2) {
+            return Err("Incomplete UTF-16 lyrics".into());
+        }
+        let little = bytes[0] == 0xff;
+        let units: Vec<_> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| {
+                if little {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&units).map_err(|_| "Invalid UTF-16 lyrics")?
+    } else {
+        std::str::from_utf8(bytes)
+            .map_err(|_| "Local lyrics must be UTF-8 or BOM-tagged UTF-16")?
+            .trim_start_matches('\u{feff}')
+            .to_owned()
+    };
+    Ok(text)
+}
+fn parse_plain(bytes: &[u8]) -> Result<Document> {
+    let text = decode(bytes)?;
+    if text.len() > MAX_PLAIN_BYTES
+        || text.lines().count() > MAX_LINES
+        || text.lines().any(|line| line.len() > MAX_LINE_BYTES)
+    {
+        return Err("Plain lyrics exceed their text budget".into());
+    }
+    Ok(Document::Plain(
+        text.chars()
+            .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\r' | '\t'))
+            .collect(),
+    ))
+}
+fn timestamp(tag: &str) -> Option<i64> {
+    let parts: Vec<_> = tag.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0i64, minutes.parse::<i64>().ok()?, *seconds),
+        [hours, minutes, seconds] => (
+            hours.parse::<i64>().ok()?,
+            minutes.parse::<i64>().ok()?,
+            *seconds,
+        ),
+        _ => return None,
+    };
+    if hours < 0 || minutes < 0 || (parts.len() == 3 && minutes >= 60) {
+        return None;
+    }
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let seconds = seconds.parse::<i64>().ok()?;
+    if !(0..60).contains(&seconds)
+        || fraction.len() > 3
+        || !fraction.bytes().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let millis = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().ok()? * 10i64.pow(3 - fraction.len() as u32)
+    };
+    hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?
+        .checked_mul(1_000_000)?
+        .checked_add(millis * 1000)
+}
+struct Authority {
+    parent: File,
+    parent_path: PathBuf,
+    parent_id: (u64, u64),
+    media: File,
+    media_name: OsString,
+    media_id: String,
+    stem: OsString,
+}
+impl Authority {
+    fn capture(path: &Path, media: File) -> Result<Self> {
+        let parent_path = path.parent().ok_or("Media path has no parent")?.to_owned();
+        let media_name = path
+            .file_name()
+            .ok_or("Media path has no filename")?
+            .to_os_string();
+        let stem = path
+            .file_stem()
+            .ok_or("Media path has no stem")?
+            .to_os_string();
+        let parent = open_directory(&parent_path)?;
+        let metadata = parent.metadata().map_err(io_error)?;
+        let media_meta = media.metadata().map_err(io_error)?;
+        if !media_meta.is_file() {
+            return Err("Lyrics require a regular media source".into());
+        }
+        let authority = Self {
+            parent,
+            parent_path,
+            parent_id: (metadata.dev(), metadata.ino()),
+            media,
+            media_name,
+            media_id: identity(&media_meta),
+            stem,
+        };
+        authority.validate()?;
+        Ok(authority)
+    }
+    fn validate(&self) -> Result<()> {
+        let parent = open_directory(&self.parent_path)?;
+        let metadata = parent.metadata().map_err(io_error)?;
+        if (metadata.dev(), metadata.ino()) != self.parent_id {
+            return Err("Media parent directory changed".into());
+        }
+        let named = open_at(&self.parent, &self.media_name).map_err(io_error)?;
+        if identity(&named.metadata().map_err(io_error)?) != self.media_id
+            || identity(&self.media.metadata().map_err(io_error)?) != self.media_id
+        {
+            return Err("Media source changed; local lyrics were discarded".into());
+        }
+        Ok(())
+    }
+    fn candidate_names(&self) -> [OsString; 3] {
+        [".lrc", ".LRC", ".txt"].map(|extension| {
+            let mut name = self.stem.clone();
+            name.push(extension);
+            name
+        })
+    }
+    fn load(&self) -> Result<Option<Loaded>> {
+        self.validate()?;
+        for name in self.candidate_names() {
+            let file = match open_at(&self.parent, &name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(error)),
+            };
+            let metadata = file.metadata().map_err(io_error)?;
+            if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+                return Err("Local lyrics must be a regular file no larger than 256 KiB".into());
+            }
+            let expected = identity(&metadata);
+            let mut bytes = Vec::new();
+            (&file)
+                .take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(io_error)?;
+            let document = Arc::new(
+                if Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension == "txt")
+                {
+                    parse_plain(&bytes)?
+                } else {
+                    parse(&bytes)?
+                },
+            );
+            let loaded = Loaded {
+                name,
+                file,
+                identity: expected,
+                document,
+            };
+            loaded.validate(self)?;
+            return Ok(Some(loaded));
+        }
+        Ok(None)
+    }
+}
+struct Loaded {
+    name: OsString,
+    file: File,
+    identity: String,
+    document: Arc<Document>,
+}
+impl Loaded {
+    fn validate(&self, authority: &Authority) -> Result<()> {
+        authority.validate()?;
+        for name in authority.candidate_names() {
+            if name == self.name {
+                break;
+            }
+            match open_at(&authority.parent, &name) {
+                Ok(_) => return Err("Preferred local lyrics changed".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        let named = open_at(&authority.parent, &self.name).map_err(io_error)?;
+        if identity(&named.metadata().map_err(io_error)?) != self.identity
+            || identity(&self.file.metadata().map_err(io_error)?) != self.identity
+        {
+            return Err("Local lyrics changed while reading".into());
+        }
+        Ok(())
+    }
+}
+fn open_directory(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(io_error)
+}
+fn open_at(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
+    let name = CString::new(name.as_bytes())?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn io_error(error: std::io::Error) -> String {
+    format!("Local lyrics unavailable: {error}")
+}
+
+pub enum Request {
+    Load { id: u64, path: PathBuf, media: File },
+    Refresh(u64),
+}
+pub enum Reply {
+    Ready(u64, Arc<Document>),
+    Missing(u64),
+    Unavailable(u64, String),
+}
+pub fn spawn() -> std::io::Result<(mpsc::SyncSender<Request>, mpsc::Receiver<Reply>)> {
+    let (requests, receiver) = mpsc::sync_channel(2);
+    let (sender, replies) = mpsc::sync_channel(2);
+    std::thread::Builder::new()
+        .name("jwm-music-lyrics".into())
+        .spawn(move || {
+            let mut session: Option<(u64, Authority, Option<Loaded>)> = None;
+            while let Ok(first) = receiver.recv() {
+                let mut load = None;
+                let mut refresh = None;
+                for request in std::iter::once(first).chain(receiver.try_iter().take(2)) {
+                    match request {
+                        Request::Load { .. } => {
+                            load = Some(request);
+                            refresh = None;
+                        }
+                        Request::Refresh(id) => refresh = Some(id),
+                    }
+                }
+                if let Some(Request::Load { id, path, media }) = load {
+                    match Authority::capture(&path, media) {
+                        Ok(authority) => session = Some((id, authority, None)),
+                        Err(error) => {
+                            session = None;
+                            if sender.send(Reply::Unavailable(id, error)).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                } else if session
+                    .as_ref()
+                    .is_none_or(|(id, _, _)| Some(*id) != refresh)
+                {
+                    continue;
+                }
+                let Some((id, authority, loaded)) = session.as_mut() else {
+                    continue;
+                };
+                if loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.validate(authority).is_ok())
+                {
+                    continue;
+                }
+                match authority.load() {
+                    Ok(Some(new)) => {
+                        let document = Arc::clone(&new.document);
+                        *loaded = Some(new);
+                        if sender.send(Reply::Ready(*id, document)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        *loaded = None;
+                        if sender.send(Reply::Missing(*id)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        *loaded = None;
+                        if sender.send(Reply::Unavailable(*id, error)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok((requests, replies))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    fn root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("jwm-lyrics-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+    #[test]
+    fn timestamps_offset_duplicates_plain_and_bom_are_real_data() {
+        let document=parse(b"\xef\xbb\xbf[ar:Artist]\r\n[OFFSET:+500]\n[00:01.50][00:03.000]First\n[00:01.50]Translation\n[00:04.5]\n").unwrap();
+        let Document::Timed(cues) = &document else {
+            panic!("timed");
+        };
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].start_us, 1_000_000);
+        assert_eq!(cues[0].text.as_ref(), "First\nTranslation");
+        assert_eq!(document.active(999_999), None);
+        assert_eq!(document.active(1_000_000), Some(0));
+        assert_eq!(document.active(2_500_000), Some(1));
+        assert_eq!(document.active(4_000_000), Some(2));
+        assert!(cues[2].text.is_empty());
+        let Document::Plain(plain) = parse("Plain verse\n\nSecond verse".as_bytes()).unwrap()
+        else {
+            panic!("plain");
+        };
+        assert_eq!(plain, "Plain verse\n\nSecond verse");
+        let utf16: Vec<_> = [0xff, 0xfe]
+            .into_iter()
+            .chain(
+                "[01:02:03.456]中文"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        let Document::Timed(cues) = parse(&utf16).unwrap() else {
+            panic!("utf16");
+        };
+        assert_eq!(cues[0].start_us, 3_723_456_000);
+        assert_eq!(cues[0].text.as_ref(), "中文");
+        let early = parse(b"[offset:3000]\n[00:01]old\n[00:02]current\n[00:04]future").unwrap();
+        assert_eq!(early.active(0), Some(1));
+    }
+    #[test]
+    fn malformed_and_expanding_inputs_have_explicit_budgets() {
+        assert!(parse(b"[00:60]bad").is_err());
+        assert!(parse(b"[offset:999999999999999]x").is_err());
+        assert!(parse(&vec![b'a'; MAX_BYTES + 1]).is_err());
+        assert!(parse(&[0xff, 0xfe, 1]).is_err());
+        let line = format!("{}{}\n", "[00:01]".repeat(64), "x".repeat(6000));
+        assert!(parse(line.repeat(3).as_bytes()).is_err());
+        assert!(
+            parse(format!("[00:01]{}\n[00:01]{}", "x".repeat(5000), "y".repeat(5000)).as_bytes())
+                .is_err()
+        );
+    }
+    #[test]
+    fn pinned_media_and_sidecar_refuse_replacements_and_symlinks() {
+        let root = root("authority");
+        let song = root.join("song.wav");
+        let lrc = root.join("song.lrc");
+        std::fs::write(&song, b"pinned media").unwrap();
+        std::fs::write(&lrc, b"[00:01]original").unwrap();
+        let authority = Authority::capture(&song, File::open(&song).unwrap()).unwrap();
+        let loaded = authority.load().unwrap().unwrap();
+        loaded.validate(&authority).unwrap();
+        let replacement = root.join("new.lrc");
+        std::fs::write(&replacement, b"[00:01]replacement").unwrap();
+        std::fs::rename(replacement, &lrc).unwrap();
+        assert!(loaded.validate(&authority).is_err());
+        let new = authority.load().unwrap().unwrap();
+        let Document::Timed(cues) = new.document.as_ref() else {
+            panic!("timed");
+        };
+        assert_eq!(cues[0].text.as_ref(), "replacement");
+        std::fs::remove_file(&lrc).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", &lrc).unwrap();
+        assert!(authority.load().is_err());
+        let replacement = root.join("new.wav");
+        std::fs::write(&replacement, b"replacement media").unwrap();
+        std::fs::rename(replacement, &song).unwrap();
+        assert!(authority.validate().is_err());
+        drop(loaded);
+        drop(new);
+        drop(authority);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn execute_only_parent_uses_name_authority_without_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = root("execute-only");
+        let parent = root.join("album");
+        std::fs::create_dir(&parent).unwrap();
+        let song = parent.join("song.wav");
+        std::fs::write(&song, b"media").unwrap();
+        std::fs::write(parent.join("song.lrc"), b"[00:00]Allowed").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let authority = Authority::capture(&song, File::open(&song).unwrap()).unwrap();
+        assert!(authority.load().unwrap().is_some());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        drop(authority);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn directory_replacement_and_nonregular_lyrics_are_refused() {
+        let root = root("parent");
+        let parent = root.join("album");
+        std::fs::create_dir(&parent).unwrap();
+        let song = parent.join("song.wav");
+        std::fs::write(&song, b"media").unwrap();
+        let authority = Authority::capture(&song, File::open(&song).unwrap()).unwrap();
+        std::fs::create_dir(parent.join("song.lrc")).unwrap();
+        assert!(authority.load().is_err());
+        std::fs::remove_dir(parent.join("song.lrc")).unwrap();
+        let fifo = CString::new(parent.join("song.lrc").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(authority.load().is_err());
+        std::fs::rename(&parent, root.join("old-album")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(authority.validate().is_err());
+        drop(authority);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn worker_tracks_latest_source_and_refreshes_without_indexing() {
+        let root = root("worker");
+        let first = root.join("first.wav");
+        let second = root.join("second.wav");
+        for (path, text) in [(&first, "plain one"), (&second, "plain two")] {
+            std::fs::write(path, b"audio").unwrap();
+            std::fs::write(path.with_extension("txt"), text).unwrap();
+        }
+        let (requests, replies) = spawn().unwrap();
+        requests
+            .send(Request::Load {
+                id: 1,
+                path: first.clone(),
+                media: File::open(&first).unwrap(),
+            })
+            .unwrap();
+        requests
+            .send(Request::Load {
+                id: 2,
+                path: second.clone(),
+                media: File::open(&second).unwrap(),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match replies.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Reply::Ready(2, doc) => {
+                    assert!(matches!(doc.as_ref(),Document::Plain(text) if text=="plain two"));
+                    break;
+                }
+                _ => assert!(std::time::Instant::now() < deadline),
+            }
+        }
+        std::fs::write(second.with_extension("txt"), "changed plain two").unwrap();
+        requests.send(Request::Refresh(2)).unwrap();
+        assert!(
+            matches!(replies.recv_timeout(Duration::from_secs(1)).unwrap(),Reply::Ready(2,doc) if matches!(doc.as_ref(),Document::Plain(text) if text=="changed plain two"))
+        );
+        std::fs::write(second.with_extension("lrc"), "[00:00]NEW_TIMED").unwrap();
+        requests.send(Request::Refresh(2)).unwrap();
+        assert!(
+            matches!(replies.recv_timeout(Duration::from_secs(1)).unwrap(),Reply::Ready(2,doc) if matches!(doc.as_ref(),Document::Timed(cues) if cues[0].text.as_ref()=="NEW_TIMED"))
+        );
+        drop(requests);
+        drop(replies);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

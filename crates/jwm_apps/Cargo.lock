@@ -1257,6 +1257,7 @@ dependencies = [
  "image",
  "jwm_content_core",
  "jwm_content_image",
+ "jwm_content_recent",
  "jwm_ipc_client",
  "jwm_markdown",
  "libc",
@@ -1285,6 +1286,14 @@ dependencies = [
  "rustix 1.1.6",
  "sha2",
  "zune-jpeg",
+]
+
+[[package]]
+name = "jwm_content_recent"
+version = "0.1.0"
+dependencies = [
+ "jwm_content_core",
+ "rustix 1.1.6",
 ]
 
 [[package]]
