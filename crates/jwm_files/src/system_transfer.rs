@@ -433,8 +433,17 @@ mod tests {
             let drag = gtk::DragSource::new();
             drag.set_actions(gdk::DragAction::COPY);
             let source = PathBuf::from(&source);
-            drag.connect_prepare(move |_, _, _| {
-                provider(std::slice::from_ref(&source), false).ok()
+            drag.connect_prepare(move |_, x, y| {
+                let transfer = provider(std::slice::from_ref(&source), false);
+                eprintln!(
+                    "external URI source prepare at ({x:.1}, {y:.1}), provider={}",
+                    transfer.is_ok()
+                );
+                transfer.ok()
+            });
+            drag.connect_drag_begin(|_, _| eprintln!("external URI source drag began"));
+            drag.connect_drag_end(|_, _, delete| {
+                eprintln!("external URI source drag ended, delete={delete}")
             });
             label.add_controller(drag);
             let window = gtk::ApplicationWindow::builder()
@@ -519,7 +528,7 @@ mod tests {
             ])
             .env("JWM_FILE_EXTERNAL_DRAG_SOURCE", &source)
             .env("JWM_FILE_EXTERNAL_DRAG_READY", &ready)
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
             .spawn()
             .unwrap();
         let app = gtk::Application::builder()
@@ -556,15 +565,25 @@ mod tests {
                 glib::timeout_future(Duration::from_millis(200)).await;
                 let primary = primary_view(destination_window.upcast_ref()).unwrap();
                 let destination = target.join(source.file_name().unwrap());
-                for drop_widget in [drop_label.upcast_ref::<gtk::Widget>(), primary.upcast_ref()] {
+                for (stage, drop_widget) in [
+                    ("drop strip", drop_label.upcast_ref::<gtk::Widget>()),
+                    ("main viewport", primary.upcast_ref()),
+                ] {
                     if destination.exists() {
                         std::fs::remove_file(&destination).unwrap();
                         glib::timeout_future(Duration::from_millis(450)).await;
                     }
                     let bounds = drop_widget.compute_bounds(&destination_window).unwrap();
                     let (tx, ty) = destination_window.surface_transform();
-                    let x = 650 + (bounds.x() + bounds.width() / 2.0 - tx as f32).round() as i32;
-                    let y = 50 + (bounds.y() + bounds.height() / 2.0 - ty as f32).round() as i32;
+                    let cx = bounds.x() + bounds.width() / 2.0;
+                    let cy = bounds.y() + bounds.height() / 2.0;
+                    let x = 650 + (cx - tx as f32).round() as i32;
+                    let y = 50 + (cy - ty as f32).round() as i32;
+                    let picked = destination_window.pick(cx as f64, cy as f64, gtk::PickFlags::DEFAULT)
+                        .map(|widget| format!("{}:{}", widget.type_().name(), widget.widget_name()));
+                    eprintln!("external URI {stage}: {bounds:?}, gtk pick {picked:?}, root ({x}, {y})");
+                    eprintln!("source X11 geometry: {}", xd(&["getwindowgeometry", "--shell", &source_window]));
+                    eprintln!("target X11 geometry: {}", xd(&["getwindowgeometry", "--shell", &target_window]));
                     xd(&["mousemove", "225", "205"]);
                     xd(&["mousedown", "1"]);
                     for step in 1..=12 {
@@ -579,7 +598,10 @@ mod tests {
                     while !destination.exists() && Instant::now() < deadline {
                         glib::timeout_future(Duration::from_millis(25)).await;
                     }
-                    assert_eq!(std::fs::read(&destination).unwrap(), b"external URI exact payload");
+                    let bytes = std::fs::read(&destination).unwrap_or_else(|error| {
+                        panic!("external URI {stage} did not copy at root ({x}, {y}), GTK pick {picked:?}: {error}")
+                    });
+                    assert_eq!(bytes, b"external URI exact payload", "{stage} copied the wrong bytes");
                     assert_eq!(std::fs::read(&source).unwrap(), b"external URI exact payload");
                 }
                 println!("GTK4 external URI drag: another process copied the exact native path through drop strip and main viewport and preserved the source");
