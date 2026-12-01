@@ -4,7 +4,10 @@ use crate::{
     archive::archive_sibling_name,
     copy::{Staging, content_observation, fd_path},
 };
-use flate2::{Compression, write::GzEncoder};
+use flate2::{
+    Compression,
+    write::{DeflateEncoder, GzEncoder},
+};
 use rustix::{
     fd::OwnedFd,
     fs::{self, Dir, Mode, OFlags, ResolveFlags},
@@ -14,7 +17,7 @@ use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
@@ -122,15 +125,7 @@ fn observed(entry: &FileEntry) -> io::Result<FileIdentity> {
         .ok_or_else(|| io::Error::other("无法确认选中项的身份"))
 }
 
-/// Compress a committed selection in its held parent. Publication is atomic and
-/// never replaces a sibling. Call on a worker thread.
-pub fn create_tar_gz(
-    parent: &DirectoryHandle,
-    displayed_parent: &Path,
-    entries: &[FileEntry],
-    cancel: &Cancellation,
-) -> io::Result<OsString> {
-    check(cancel)?;
+fn validate_selection(entries: &[FileEntry]) -> io::Result<()> {
     if entries.is_empty() || entries.len() > COPY_BATCH_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -149,23 +144,15 @@ pub fn create_tar_gz(
             ));
         }
     }
-    let stage = Staging::create(parent).map_err(io::Error::other)?;
-    let mut writer = ArchiveWriter {
-        tar: tar::Builder::new(GzEncoder::new(&stage.file, Compression::fast())),
-        cancel,
-        members: 0,
-        bytes: 0,
-    };
-    for entry in entries {
-        let pin =
-            parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
-        writer.append(pin, Path::new(&entry.name), 1)?;
-    }
-    writer.tar.into_inner()?.finish()?;
-    stage.file.sync_all()?;
-    for entry in entries {
-        parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
-    }
+    Ok(())
+}
+
+fn publish_archive(
+    stage: Staging,
+    entries: &[FileEntry],
+    suffix: &str,
+    cancel: &Cancellation,
+) -> io::Result<OsString> {
     let stem = if entries.len() == 1 {
         &entries[0].name
     } else {
@@ -173,7 +160,7 @@ pub fn create_tar_gz(
     };
     for attempt in 1..=u16::MAX {
         check(cancel)?;
-        let name = archive_sibling_name(stem, ".tar.gz", attempt);
+        let name = archive_sibling_name(stem, suffix, attempt);
         match stage.publish(&name) {
             Ok(()) => return Ok(name),
             Err(Errno::EXIST) => continue,
@@ -184,6 +171,364 @@ pub fn create_tar_gz(
         io::ErrorKind::AlreadyExists,
         "无法分配新的压缩包名称",
     ))
+}
+
+/// Compress a committed selection in its held parent. Publication is atomic and
+/// never replaces a sibling. Call on a worker thread.
+pub fn create_tar_gz(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+) -> io::Result<OsString> {
+    check(cancel)?;
+    validate_selection(entries)?;
+    let stage = Staging::create(parent).map_err(io::Error::other)?;
+    {
+        let mut writer = ArchiveWriter {
+            tar: tar::Builder::new(GzEncoder::new(&stage.file, Compression::fast())),
+            cancel,
+            members: 0,
+            bytes: 0,
+        };
+        for entry in entries {
+            let pin = parent.pin_listed_item(
+                displayed_parent,
+                &entry.name,
+                observed(entry)?,
+                entry.kind,
+            )?;
+            writer.append(pin, Path::new(&entry.name), 1)?;
+        }
+        writer.tar.into_inner()?.finish()?;
+    }
+    stage.file.sync_all()?;
+    for entry in entries {
+        parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
+    }
+    publish_archive(stage, entries, ".tar.gz", cancel)
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in bytes {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn dos_timestamp(unix_secs: i64) -> (u16, u16) {
+    // Convert Unix epoch seconds to UTC calendar date for DOS ZIP headers.
+    let clamped = unix_secs.clamp(315_532_800, 4_354_819_199); // 1980-01-01 .. 2107-12-31
+    let days = clamped.div_euclid(86_400);
+    let secs_of_day = clamped.rem_euclid(86_400) as u32;
+    let hour = (secs_of_day / 3600) as u16;
+    let minute = ((secs_of_day % 3600) / 60) as u16;
+    let second = ((secs_of_day % 60) / 2) as u16;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u16;
+    let year = (if month <= 2 { y + 1 } else { y }).clamp(1980, 2107) as u16;
+
+    let dos_time = (hour << 11) | (minute << 5) | second;
+    let dos_date = ((year - 1980) << 9) | (month << 5) | day;
+    (dos_time, dos_date)
+}
+
+struct ZipRecord {
+    name: Vec<u8>,
+    flags: u16,
+    method: u16,
+    dos_time: u16,
+    dos_date: u16,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    external_attr: u32,
+    local_header_offset: u32,
+}
+
+struct ZipWriter<'a> {
+    out: &'a mut File,
+    cancel: &'a Cancellation,
+    records: Vec<ZipRecord>,
+    total_uncompressed: u64,
+}
+
+impl ZipWriter<'_> {
+    fn write_entry(&mut self, pin: OwnedFd, rel_path: &Path, depth: usize) -> io::Result<()> {
+        check(self.cancel)?;
+        if self.records.len() >= 65_535 || depth > 128 {
+            return Err(io::Error::other("ZIP 归档超过条目数量或目录深度限制"));
+        }
+        let pin = File::from(pin);
+        let before = fs::fstat(&pin)?;
+        let meta = pin.metadata()?;
+        let (dos_time, dos_date) = dos_timestamp(before.st_mtime);
+        let mut raw_name = rel_path.as_os_str().as_bytes().to_vec();
+        if meta.is_dir() && !raw_name.ends_with(b"/") {
+            raw_name.push(b'/');
+        }
+        if raw_name.len() > 4095 {
+            return Err(io::Error::other("归档中的路径过长"));
+        }
+        let flags = if std::str::from_utf8(&raw_name).is_ok() {
+            0x0800u16 // UTF-8 filename flag
+        } else {
+            0u16
+        };
+
+        let header_offset = self.out.stream_position()?;
+        let local_header_offset = u32::try_from(header_offset)
+            .map_err(|_| io::Error::other("ZIP 归档体积超过 4 GiB 限制"))?;
+
+        if meta.is_file() {
+            let expected_len = meta.len();
+            let uncompressed_size = u32::try_from(expected_len)
+                .map_err(|_| io::Error::other("单个文件超过 ZIP32 4 GiB 限制"))?;
+            self.total_uncompressed = self.total_uncompressed.saturating_add(expected_len);
+            if self.total_uncompressed > 4 * (1u64 << 30) {
+                return Err(io::Error::other("ZIP 归档未压缩总大小超过 4 GiB 限制"));
+            }
+            let method = if expected_len == 0 { 0u16 } else { 8u16 };
+            let external_attr = (0o100_000 | (meta.mode() & 0o777)) << 16;
+            self.write_local_header(&raw_name, flags, method, dos_time, dos_date, 0, 0, 0)?;
+
+            let data_start = self.out.stream_position()?;
+            let mut crc = 0u32;
+            let mut read_total = 0u64;
+            if expected_len > 0 {
+                let mut source = CancellableFile {
+                    file: File::open(fd_path(&pin))?,
+                    cancel: self.cancel,
+                };
+                let mut encoder = DeflateEncoder::new(&mut *self.out, Compression::fast());
+                let mut buf = [0u8; 32 * 1024];
+                loop {
+                    check(self.cancel)?;
+                    let n = source.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_total = read_total.saturating_add(n as u64);
+                    if read_total > expected_len {
+                        return Err(io::Error::other("压缩期间源文件长度发生变化"));
+                    }
+                    crc = crc32_update(crc, &buf[..n]);
+                    encoder.write_all(&buf[..n])?;
+                }
+                encoder.finish()?;
+                if read_total != expected_len {
+                    return Err(io::Error::other("压缩期间源文件长度发生变化"));
+                }
+            }
+            let data_end = self.out.stream_position()?;
+            let compressed_size = u32::try_from(data_end - data_start)
+                .map_err(|_| io::Error::other("ZIP 归档体积超过 4 GiB 限制"))?;
+
+            // Patch CRC32, compressed size, and uncompressed size in Local File Header.
+            self.out.seek(SeekFrom::Start(header_offset + 14))?;
+            self.out.write_all(&crc.to_le_bytes())?;
+            self.out.write_all(&compressed_size.to_le_bytes())?;
+            self.out.write_all(&uncompressed_size.to_le_bytes())?;
+            self.out.seek(SeekFrom::Start(data_end))?;
+
+            self.records.push(ZipRecord {
+                name: raw_name,
+                flags,
+                method,
+                dos_time,
+                dos_date,
+                crc32: crc,
+                compressed_size,
+                uncompressed_size,
+                external_attr,
+                local_header_offset,
+            });
+        } else if meta.is_dir() {
+            let external_attr = ((0o040_000 | (meta.mode() & 0o777)) << 16) | 0x10;
+            self.write_local_header(&raw_name, flags, 0, dos_time, dos_date, 0, 0, 0)?;
+            self.records.push(ZipRecord {
+                name: raw_name,
+                flags,
+                method: 0,
+                dos_time,
+                dos_date,
+                crc32: 0,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                external_attr,
+                local_header_offset,
+            });
+            let dir = File::open(fd_path(&pin))?;
+            for entry in Dir::read_from(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                let child = fs::openat2(
+                    &dir,
+                    name,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+                )?;
+                self.write_entry(
+                    child,
+                    &rel_path.join(OsStr::from_bytes(name.to_bytes())),
+                    depth + 1,
+                )?;
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "归档仅支持普通文件和文件夹：{}",
+                    crate::display_native_name(rel_path.as_os_str())
+                ),
+            ));
+        }
+
+        if content_observation(&before) != content_observation(&fs::fstat(&pin)?) {
+            return Err(io::Error::other("压缩期间源文件或文件夹发生变化"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_local_header(
+        &mut self,
+        name: &[u8],
+        flags: u16,
+        method: u16,
+        dos_time: u16,
+        dos_date: u16,
+        crc32: u32,
+        compressed: u32,
+        uncompressed: u32,
+    ) -> io::Result<()> {
+        self.out.write_all(&0x0403_4b50u32.to_le_bytes())?;
+        self.out.write_all(&20u16.to_le_bytes())?; // version needed: 2.0
+        self.out.write_all(&flags.to_le_bytes())?;
+        self.out.write_all(&method.to_le_bytes())?;
+        self.out.write_all(&dos_time.to_le_bytes())?;
+        self.out.write_all(&dos_date.to_le_bytes())?;
+        self.out.write_all(&crc32.to_le_bytes())?;
+        self.out.write_all(&compressed.to_le_bytes())?;
+        self.out.write_all(&uncompressed.to_le_bytes())?;
+        self.out.write_all(&(name.len() as u16).to_le_bytes())?;
+        self.out.write_all(&0u16.to_le_bytes())?; // extra length
+        self.out.write_all(name)?;
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let cd_offset = u32::try_from(self.out.stream_position()?)
+            .map_err(|_| io::Error::other("ZIP 归档体积超过 4 GiB 限制"))?;
+        for record in &self.records {
+            self.out.write_all(&0x0201_4b50u32.to_le_bytes())?;
+            self.out.write_all(&((3u16 << 8) | 20u16).to_le_bytes())?; // Unix + 2.0
+            self.out.write_all(&20u16.to_le_bytes())?; // version needed: 2.0
+            self.out.write_all(&record.flags.to_le_bytes())?;
+            self.out.write_all(&record.method.to_le_bytes())?;
+            self.out.write_all(&record.dos_time.to_le_bytes())?;
+            self.out.write_all(&record.dos_date.to_le_bytes())?;
+            self.out.write_all(&record.crc32.to_le_bytes())?;
+            self.out.write_all(&record.compressed_size.to_le_bytes())?;
+            self.out
+                .write_all(&record.uncompressed_size.to_le_bytes())?;
+            self.out
+                .write_all(&(record.name.len() as u16).to_le_bytes())?;
+            self.out.write_all(&0u16.to_le_bytes())?; // extra len
+            self.out.write_all(&0u16.to_le_bytes())?; // comment len
+            self.out.write_all(&0u16.to_le_bytes())?; // disk number
+            self.out.write_all(&0u16.to_le_bytes())?; // internal attrs
+            self.out.write_all(&record.external_attr.to_le_bytes())?;
+            self.out
+                .write_all(&record.local_header_offset.to_le_bytes())?;
+            self.out.write_all(&record.name)?;
+        }
+        let cd_end = self.out.stream_position()?;
+        let cd_size = u32::try_from(cd_end - u64::from(cd_offset))
+            .map_err(|_| io::Error::other("ZIP 中央目录超过 4 GiB 限制"))?;
+        let count = self.records.len() as u16;
+        self.out.write_all(&0x0605_4b50u32.to_le_bytes())?;
+        self.out.write_all(&0u16.to_le_bytes())?; // disk
+        self.out.write_all(&0u16.to_le_bytes())?; // cd start disk
+        self.out.write_all(&count.to_le_bytes())?;
+        self.out.write_all(&count.to_le_bytes())?;
+        self.out.write_all(&cd_size.to_le_bytes())?;
+        self.out.write_all(&cd_offset.to_le_bytes())?;
+        self.out.write_all(&0u16.to_le_bytes())?; // comment len
+        self.out.flush()?;
+        Ok(())
+    }
+}
+
+/// Compress a committed selection into a sibling `.zip` archive in its held
+/// parent using pure Rust Deflate streaming. Publication is atomic and never
+/// replaces an existing entry. Call on a worker thread.
+pub fn create_zip(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+) -> io::Result<OsString> {
+    check(cancel)?;
+    validate_selection(entries)?;
+    let mut stage = Staging::create(parent).map_err(io::Error::other)?;
+    {
+        let mut writer = ZipWriter {
+            out: &mut stage.file,
+            cancel,
+            records: Vec::new(),
+            total_uncompressed: 0,
+        };
+        for entry in entries {
+            let pin = parent.pin_listed_item(
+                displayed_parent,
+                &entry.name,
+                observed(entry)?,
+                entry.kind,
+            )?;
+            writer.write_entry(pin, Path::new(&entry.name), 1)?;
+        }
+        writer.finish()?;
+    }
+    stage.file.sync_all()?;
+    for entry in entries {
+        parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
+    }
+    publish_archive(stage, entries, ".zip", cancel)
 }
 
 #[cfg(test)]
@@ -286,5 +631,61 @@ mod tests {
             io::ErrorKind::Interrupted
         );
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn create_zip_round_trips_preview_extraction_empty_dirs_and_conflicts() {
+        let folder = Folder::new();
+        let held = DirectoryHandle::open(&folder.0).unwrap();
+        let dir = folder.0.join("文档");
+        fs::create_dir_all(dir.join("空目录")).unwrap();
+        fs::write(dir.join("hello.txt"), b"Hello ZIP world!\n".repeat(64)).unwrap();
+        fs::write(folder.0.join("empty.bin"), b"").unwrap();
+        fs::write(folder.0.join("归档.zip"), b"keep existing").unwrap();
+
+        let selected: Vec<_> = folder
+            .list()
+            .into_iter()
+            .filter(|e| e.name != OsStr::new("归档.zip"))
+            .collect();
+        let archive_name =
+            create_zip(&held, &folder.0, &selected, &Cancellation::default()).unwrap();
+        assert_eq!(archive_name, OsStr::new("归档 (2).zip"));
+        assert_eq!(
+            fs::read(folder.0.join("归档.zip")).unwrap(),
+            b"keep existing"
+        );
+
+        let zip_entry = folder
+            .list()
+            .into_iter()
+            .find(|e| e.name == archive_name)
+            .unwrap();
+        let preview = crate::read_archive_preview(
+            &held,
+            &folder.0,
+            &archive_name,
+            zip_entry.identity.unwrap(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(preview.format, "ZIP");
+        assert!(preview.total_entries >= 4);
+
+        let extracted_name = crate::extract_archive(
+            &held,
+            &folder.0,
+            &archive_name,
+            zip_entry.identity.unwrap(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let out = folder.0.join(&extracted_name);
+        assert!(out.join("文档/空目录").is_dir());
+        assert_eq!(
+            fs::read(out.join("文档/hello.txt")).unwrap(),
+            b"Hello ZIP world!\n".repeat(64)
+        );
+        assert_eq!(fs::read(out.join("empty.bin")).unwrap(), b"");
     }
 }

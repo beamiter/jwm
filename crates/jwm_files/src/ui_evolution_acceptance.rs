@@ -324,3 +324,250 @@ fn native_files_evolution_covers_new_file_rename_states_archive_preview_sha256_a
         "GTK4 evolution acceptance: new file, smart rename, visual states, archive preview, SHA-256, comparison controls, and shortcuts passed"
     );
 }
+
+#[test]
+#[ignore = "requires a private X11 or native Wayland display; run in its own process"]
+fn native_files_round2_covers_zip_symlink_permissions_preview_tools_zoom_and_tabs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let sub = fixture.0.join("nested");
+    let other = fixture.0.join("other-tab");
+    fs::create_dir(&sub).unwrap();
+    fs::create_dir(&other).unwrap();
+    let target_doc = sub.join("target.txt");
+    fs::write(&target_doc, b"alpha line\nbeta target\nalpha again\n").unwrap();
+    let script = fixture.0.join("tool.sh");
+    fs::write(&script, b"#!/bin/sh\necho alpha\necho Alpha\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(other.join("marker.txt"), b"other tab").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.Round2Acceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &fixture.0, &fixture.0, &[], &buffer);
+    let window = app.active_window().unwrap();
+
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    let status: gtk::Label = named(window.upcast_ref(), "jwm-files-directory-status");
+
+    until(
+        || window.is_mapped() && model.n_items() == 3,
+        "round2 initial listing mapped",
+    );
+    assert_eq!(status.text(), "3 项");
+    let tip = status.tooltip_text().unwrap_or_default();
+    assert!(
+        tip.contains("2 个文件夹") && tip.contains("1 个文件"),
+        "got {tip}"
+    );
+
+    let rank = |name: &str| {
+        (0..model.n_items())
+            .find(|i| model.native_name_at(*i).as_deref() == Some(std::ffi::OsStr::new(name)))
+            .unwrap_or_else(|| panic!("missing row {name}"))
+    };
+
+    // 1. Compress folder + file into .zip and verify auto-reveal & archive preview filter.
+    selection.select_item(rank("nested"), true);
+    selection.select_item(rank("tool.sh"), false);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.create-zip", None).unwrap();
+    until(
+        || {
+            fixture.0.join("归档.zip").is_file()
+                && selection.selected() != gtk::INVALID_LIST_POSITION
+                && model.native_name_at(selection.selected()).as_deref()
+                    == Some(std::ffi::OsStr::new("归档.zip"))
+        },
+        "zip archive created and auto-revealed",
+    );
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.quick-preview", None).unwrap();
+    let preview_window = || {
+        app.windows()
+            .into_iter()
+            .find(|win| win.is_mapped() && win.title().as_deref() == Some("JWM Files · Preview"))
+    };
+    until(|| preview_window().is_some(), "zip preview opened");
+    let preview = preview_window().unwrap();
+    let archive_filter: gtk::SearchEntry =
+        named(preview.upcast_ref(), "jwm-files-preview-archive-filter");
+    let preview_text = |win: &gtk::Window| {
+        descendants(win.upcast_ref())
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::TextView>().ok())
+            .unwrap()
+    };
+    until(
+        || {
+            archive_filter.is_visible() && {
+                let buf = preview_text(&preview).buffer();
+                buf.text(&buf.start_iter(), &buf.end_iter(), false)
+                    .contains("target.txt")
+            }
+        },
+        "zip preview rendered with archive filter",
+    );
+    archive_filter.set_text("tool.sh");
+    until(
+        || {
+            let buf = preview_text(&preview).buffer();
+            let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+            text.contains("tool.sh") && !text.contains("target.txt")
+        },
+        "archive filter narrowed entries live",
+    );
+    preview.close();
+    until(|| preview_window().is_none(), "zip preview closed");
+
+    // 2. Text Quick Preview wrap toggle & in-preview search.
+    selection.select_item(rank("tool.sh"), true);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.quick-preview", None).unwrap();
+    until(|| preview_window().is_some(), "text preview opened");
+    let preview = preview_window().unwrap();
+    let wrap_toggle: gtk::ToggleButton = named(preview.upcast_ref(), "jwm-files-preview-wrap");
+    let find_toggle: gtk::Button = named(preview.upcast_ref(), "jwm-files-preview-find-toggle");
+    let find_entry: gtk::SearchEntry = named(preview.upcast_ref(), "jwm-files-preview-find-entry");
+    let find_count: gtk::Label = named(preview.upcast_ref(), "jwm-files-preview-find-count");
+    until(
+        || wrap_toggle.is_visible() && find_toggle.is_visible(),
+        "text preview tools shown",
+    );
+    wrap_toggle.set_active(false);
+    assert_eq!(preview_text(&preview).wrap_mode(), gtk::WrapMode::None);
+    find_toggle.emit_clicked();
+    find_entry.set_text("alpha");
+    until(
+        || find_count.text() == "1/2",
+        "in-preview text search counted case-insensitive matches",
+    );
+    preview.close();
+    until(|| preview_window().is_none(), "text preview closed");
+
+    // 3. Create symlink via dialog, auto-reveal it, then follow with reveal-symlink-target.
+    selection.unselect_all();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.new-symlink", None).unwrap();
+    let symlink_dialog = || {
+        gtk::Window::list_toplevels().into_iter().find_map(|win| {
+            let dialog = win.downcast::<gtk::Dialog>().ok()?;
+            (dialog.is_mapped() && dialog.title().as_deref() == Some("JWM Files · New Symlink"))
+                .then_some(dialog)
+        })
+    };
+    until(|| symlink_dialog().is_some(), "new symlink dialog opened");
+    let dialog = symlink_dialog().unwrap();
+    let link_name: gtk::Entry = named(dialog.upcast_ref(), "jwm-files-symlink-name");
+    let link_target: gtk::Entry = named(dialog.upcast_ref(), "jwm-files-symlink-target");
+    link_name.set_text("jump-target");
+    link_target.set_text("nested/target.txt");
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            fixture.0.join("jump-target").symlink_metadata().is_ok()
+                && selection.selected() != gtk::INVALID_LIST_POSITION
+                && model.native_name_at(selection.selected()).as_deref()
+                    == Some(std::ffi::OsStr::new("jump-target"))
+        },
+        "symlink created and auto-revealed",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.reveal-symlink-target", None).unwrap();
+    let nested_title = crate::browser_title(fs::canonicalize(&sub).unwrap().as_os_str());
+    until(
+        || {
+            window.title().as_deref() == Some(nested_title.as_str())
+                && selection.selected() != gtk::INVALID_LIST_POSITION
+                && model.native_name_at(selection.selected()).as_deref()
+                    == Some(std::ffi::OsStr::new("target.txt"))
+        },
+        "reveal-symlink-target opened target folder and selected target.txt",
+    );
+
+    // Return to fixture root for permissions, zoom, and new-tab checks.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+    let root_title = crate::browser_title(fixture.0.as_os_str());
+    until(
+        || window.title().as_deref() == Some(root_title.as_str()) && model.n_items() == 5,
+        "returned to fixture root",
+    );
+
+    // 4. Properties permission editing toggles executable bit on disk and updates detail label.
+    selection.select_item(rank("tool.sh"), true);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.item-properties", None).unwrap();
+    let prop_window = || {
+        app.windows()
+            .into_iter()
+            .find(|win| win.is_mapped() && win.title().as_deref() == Some("JWM Files · Properties"))
+    };
+    until(|| prop_window().is_some(), "properties window opened");
+    let props = prop_window().unwrap();
+    let exec_check: gtk::CheckButton = named(props.upcast_ref(), "jwm-files-permissions-exec");
+    let apply_btn: gtk::Button = named(props.upcast_ref(), "jwm-files-permissions-apply");
+    let detail: gtk::Label = named(props.upcast_ref(), "jwm-files-property-detail");
+    until(
+        || exec_check.is_visible() && !exec_check.is_active() && !apply_btn.is_sensitive(),
+        "permissions section initialized for 0644 script",
+    );
+    exec_check.set_active(true);
+    assert!(apply_btn.is_sensitive());
+    apply_btn.emit_clicked();
+    until(
+        || {
+            fs::metadata(&script).unwrap().mode() & 0o777 == 0o744
+                && detail.text().contains("0744（rwxr--r--）")
+        },
+        "permissions updated on disk and in detail label",
+    );
+    props.close();
+    until(|| prop_window().is_none(), "properties window closed");
+
+    // 5. Icon Grid zoom updates indicator and tile icon size live.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    let grid: gtk::GridView = named(window.upcast_ref(), "jwm-files-grid");
+    let view_menu: gtk::MenuButton = named(window.upcast_ref(), "jwm-files-view-menu");
+    let zoom_reset: gtk::Button = named(
+        view_menu.popover().unwrap().upcast_ref(),
+        "jwm-files-zoom-reset",
+    );
+    until(|| grid.is_mapped(), "grid view mapped");
+    assert_eq!(zoom_reset.label().as_deref(), Some("100%"));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-in", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("150%"));
+    until(
+        || {
+            descendants(grid.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == "jwm-files-grid-icon" && w.size_request() == (84, 84))
+        },
+        "grid icons scaled up to 150%",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-out", None).unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-out", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("75%"));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-reset", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("100%"));
+
+    // 6. Open path in a new tab (backing breadcrumb & sidebar middle-click).
+    let bytes = other.as_os_str().as_encoded_bytes().to_vec();
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.open-path-in-tab",
+        Some(&bytes.to_variant()),
+    )
+    .unwrap();
+    let other_title = crate::browser_title(other.as_os_str());
+    until(
+        || window.title().as_deref() == Some(other_title.as_str()) && model.n_items() == 1,
+        "open-path-in-tab opened other directory in new tab",
+    );
+
+    window.close();
+    println!(
+        "GTK4 round2 acceptance: zip creation, archive filter, text find/wrap, symlink create+reveal, permissions edit, grid zoom, and open-path-in-tab passed"
+    );
+}

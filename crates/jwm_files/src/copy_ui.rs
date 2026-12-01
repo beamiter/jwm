@@ -1721,6 +1721,7 @@ pub(super) fn install(
 
     files.append(Some("新建文件夹…（Ctrl+Shift+N）"), Some("win.new-folder"));
     files.append(Some("新建文件…（Ctrl+Alt+N）"), Some("win.new-file"));
+    files.append(Some("新建符号链接…"), Some("win.new-symlink"));
     files.append(Some("打开选中项目"), Some("win.open-selection"));
     files.append(Some("打开方式…（Ctrl+Alt+O）"), Some("win.open-with"));
     files.append(Some("快速预览（空格）"), Some("win.quick-preview"));

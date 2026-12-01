@@ -18,22 +18,24 @@ pub(super) const COMPRESS: &str = "压缩";
 pub(super) enum Action {
     Extract,
     Compress,
+    CompressZip,
 }
 
 impl Action {
-    pub(super) const ALL: [Self; 2] = [Self::Extract, Self::Compress];
+    pub(super) const ALL: [Self; 3] = [Self::Extract, Self::Compress, Self::CompressZip];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Extract => "extract-archive",
             Self::Compress => "create-tar-gz",
+            Self::CompressZip => "create-zip",
         }
     }
 
     fn operation(self) -> &'static str {
         match self {
             Self::Extract => EXTRACT,
-            Self::Compress => COMPRESS,
+            Self::Compress | Self::CompressZip => COMPRESS,
         }
     }
 
@@ -52,7 +54,7 @@ impl Action {
                     && entry.identity.is_some()
                     && archive_output_name(&entry.name).is_some()
             }
-            Self::Compress => selection::positions(selected).all(|position| {
+            Self::Compress | Self::CompressZip => selection::positions(selected).all(|position| {
                 let entry = &entries[position as usize];
                 matches!(entry.kind, FileKind::Regular | FileKind::Directory)
                     && entry.identity.is_some()
@@ -64,6 +66,7 @@ impl Action {
         let label = match self {
             Self::Extract => "解压到当前文件夹",
             Self::Compress => "压缩为 .tar.gz",
+            Self::CompressZip => "压缩为 .zip",
         };
         menu.append(Some(label), Some(&format!("{group}.{}", self.name())));
     }
@@ -83,7 +86,9 @@ impl Action {
         if !self.accepts(&browser.entries, &selected) {
             return Err(match self {
                 Self::Extract => "请选择一个支持解压的压缩文件。".into(),
-                Self::Compress => format!("请选择 1 至 {COPY_BATCH_LIMIT} 个普通文件或文件夹。"),
+                Self::Compress | Self::CompressZip => {
+                    format!("请选择 1 至 {COPY_BATCH_LIMIT} 个普通文件或文件夹。")
+                }
             });
         }
         let entries: Vec<_> = selection::positions(&selected)
@@ -136,6 +141,9 @@ impl Action {
                     }
                     Self::Compress => {
                         jwm_file_core::create_tar_gz(&parent, &path, &entries, cancel)
+                    }
+                    Self::CompressZip => {
+                        jwm_file_core::create_zip(&parent, &path, &entries, cancel)
                     }
                 };
                 result.map(MutationOutcome::ArchiveOutput).map_err(|error| {

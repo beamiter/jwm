@@ -10,6 +10,7 @@ pub(super) struct Toolbar {
     pub(super) file_actions: gtk::MenuButton,
     pub(super) hidden: gtk::ToggleButton,
     pub(super) view_toggle: gtk::ToggleButton,
+    pub(super) zoom_reset: gtk::Button,
 }
 
 fn command(icon: &str, action: &str, label: &str, shortcut: &str) -> gtk::Button {
@@ -20,13 +21,17 @@ fn command(icon: &str, action: &str, label: &str, shortcut: &str) -> gtk::Button
     button
 }
 
-fn view_menu(hidden: &gtk::ToggleButton, icons: &gtk::ToggleButton) -> gtk::MenuButton {
+fn view_menu(
+    hidden: &gtk::ToggleButton,
+    icons: &gtk::ToggleButton,
+) -> (gtk::MenuButton, gtk::Button) {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    container.set_margin_top(4);
+    container.set_margin_bottom(4);
+    container.set_margin_start(4);
+    container.set_margin_end(4);
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     controls.set_widget_name("jwm-files-view-controls");
-    controls.set_margin_top(4);
-    controls.set_margin_bottom(4);
-    controls.set_margin_start(4);
-    controls.set_margin_end(4);
     let modes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     modes.add_css_class("linked");
     let list = gtk::ToggleButton::with_label("列表");
@@ -43,6 +48,30 @@ fn view_menu(hidden: &gtk::ToggleButton, icons: &gtk::ToggleButton) -> gtk::Menu
     modes.append(icons);
     controls.append(&modes);
     controls.append(hidden);
+    container.append(&controls);
+
+    let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    zoom_row.add_css_class("jwm-zoom-bar");
+    let zoom_label = gtk::Label::new(Some("图标大小"));
+    zoom_label.add_css_class("dim-label");
+    zoom_label.set_xalign(0.0);
+    zoom_label.set_hexpand(true);
+    let zoom_controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    zoom_controls.set_widget_name("jwm-files-zoom-controls");
+    zoom_controls.add_css_class("linked");
+    let zoom_out = command("zoom-out-symbolic", "win.zoom-out", "缩小图标", "Ctrl+-");
+    let zoom_reset = gtk::Button::with_label("100%");
+    zoom_reset.set_widget_name("jwm-files-zoom-reset");
+    zoom_reset.add_css_class("jwm-numeric");
+    zoom_reset.set_action_name(Some("win.zoom-reset"));
+    zoom_reset.set_tooltip_text(Some("重置图标大小（Ctrl+0）"));
+    let zoom_in = command("zoom-in-symbolic", "win.zoom-in", "放大图标", "Ctrl+=");
+    zoom_controls.append(&zoom_out);
+    zoom_controls.append(&zoom_reset);
+    zoom_controls.append(&zoom_in);
+    zoom_row.append(&zoom_label);
+    zoom_row.append(&zoom_controls);
+    container.append(&zoom_row);
 
     let menu = gio::Menu::new();
     let item = gio::MenuItem::new(None, None);
@@ -57,7 +86,7 @@ fn view_menu(hidden: &gtk::ToggleButton, icons: &gtk::ToggleButton) -> gtk::Menu
     menu.append_section(None, &layout);
 
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    assert!(popover.add_child(&controls, "view-switches"));
+    assert!(popover.add_child(&container, "view-switches"));
     for toggle in [&list, icons] {
         let weak = popover.downgrade();
         toggle.connect_clicked(move |_| {
@@ -72,7 +101,7 @@ fn view_menu(hidden: &gtk::ToggleButton, icons: &gtk::ToggleButton) -> gtk::Menu
         .popover(&popover)
         .build();
     button.set_widget_name("jwm-files-view-menu");
-    button
+    (button, zoom_reset)
 }
 
 impl Toolbar {
@@ -151,7 +180,8 @@ impl Toolbar {
         let view_toggle = gtk::ToggleButton::with_label("图标");
         view_toggle.set_active(show_icons);
         view_toggle.set_tooltip_text(Some("图标视图（Ctrl+2）"));
-        container.append(&view_menu(&hidden, &view_toggle));
+        let (view_menu_button, zoom_reset) = view_menu(&hidden, &view_toggle);
+        container.append(&view_menu_button);
         let file_actions = gtk::MenuButton::builder()
             .label("操作")
             .tooltip_text("文件、标签页和工具")
@@ -165,6 +195,7 @@ impl Toolbar {
             file_actions,
             hidden,
             view_toggle,
+            zoom_reset,
         }
     }
 }
