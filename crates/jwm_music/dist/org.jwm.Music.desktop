@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=JWM Music
+Comment=Browse your local music library and play audio
+Exec=jwm-music %f
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/x-wav;audio/wav;audio/aac;audio/mp4;audio/x-aiff;audio/x-ms-wma;
+StartupNotify=true

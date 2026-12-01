@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=JWM Video
+Comment=Play local videos
+Exec=jwm-video -- %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;
+StartupNotify=true
+DBusActivatable=false
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Exec=jwm-video

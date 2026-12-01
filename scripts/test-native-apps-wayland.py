@@ -119,11 +119,11 @@ def main():
                 run("swaymsg", '[app_id="org.jwm.Notes"] focus')
                 type_keys("-d", "10", "原生 Wayland")
                 directory = work / "data/jwm/notes"
-                wait(lambda: any(path.read_text() == "原生 Wayland" for path in directory.glob("*.txt")),
+                wait(lambda: any(path.read_text() == "原生 Wayland" for path in directory.glob("*.md")),
                      "Wayland Unicode input and autosave")
                 type_keys("-M", "ctrl", "-k", "a", "-k", "c", "-m", "ctrl", "-k", "End",
                           "-k", "Return", "-M", "ctrl", "-k", "v", "-m", "ctrl")
-                wait(lambda: any(path.read_text() == "原生 Wayland\n原生 Wayland" for path in directory.glob("*.txt")),
+                wait(lambda: any(path.read_text() == "原生 Wayland\n原生 Wayland" for path in directory.glob("*.md")),
                      "Wayland clipboard")
                 capture("notes")
                 type_keys("-M", "ctrl", "-k", "w", "-m", "ctrl")

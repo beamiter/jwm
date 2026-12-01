@@ -326,6 +326,12 @@ local function items()
             list[#list+1] = {label=track.title or track.lang or ('Subtitle '..id),
                 current=track.selected, action=function() mp.set_property_number('sid', id) end}
         end
+        list[#list+1] = {label='Subtitles earlier  ·  −0.10 s',
+            action=function() mp.set_property_number('sub-delay', number('sub-delay',0)-0.1) end}
+        list[#list+1] = {label='Subtitles later  ·  +0.10 s',
+            action=function() mp.set_property_number('sub-delay', number('sub-delay',0)+0.1) end}
+        list[#list+1] = {label='Reset subtitle delay',
+            action=function() mp.set_property_number('sub-delay',0) end}
         return list
     elseif panel == 'Audio tracks' then
         local list = {}
@@ -681,7 +687,7 @@ draw = function()
             button(x+rw-47,y+286,32,24,'down',function() page(1) end,'Next page')
             text(x+16,y+291,string.format('%d–%d / %d',offset+1,math.min(offset+PAGE_ROWS,#list),#list),11,C.muted)
         end
-        local hint = panel=='Subtitles' and 'J: cycle   V: visibility   Z/X: delay'
+        local hint = panel=='Subtitles' and string.format('Delay: %+.2f s   ·   Z/X: adjust   V: visibility', number('sub-delay',0))
             or panel=='Playback' and 'Queue order and playback direction are separate'
             or panel=='Settings' and 'Bars: Auto / Always / Hidden · H restores'
             or '↑ / ↓: select    Enter: apply    Esc: close'
@@ -776,7 +782,7 @@ mp.add_key_binding('mouse_leave','jwm-pointer-leave',function()
 end)
 for _,property in ipairs({'osd-dimensions','playlist','track-list','sid','aid','hwdec','pause','fullscreen',
     'idle-active','duration','volume','mute','speed','ontop','sub-visibility','window-maximized',
-    'loop-file','loop-playlist','shuffle','play-direction','playlist-pos'}) do
+    'loop-file','loop-playlist','shuffle','play-direction','playlist-pos','sub-delay'}) do
     mp.observe_property(property,'native',draw)
 end
 -- Decoder position updates can arrive at video frame rate. Ten UI updates per

@@ -21,6 +21,8 @@ accessibility = ["dep:accesskit", "dep:accesskit_winit"]
 accesskit = { version = "=0.24.1", optional = true }
 accesskit_winit = { version = "=0.32.2", optional = true, default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
 jwm_ipc_client = { path = "../jwm_ipc_client" }
+jwm_content_core = { path = "../jwm_content_core" }
+jwm_content_image = { path = "../jwm_content_image", features = ["disk-cache"] }
 serde_json = "1"
 cairo-rs = "0.22.9"
 pango = "0.22.9"

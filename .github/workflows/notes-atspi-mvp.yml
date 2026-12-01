@@ -7,6 +7,8 @@ on:
       - 'scripts/notes-atspi/**'
       - 'scripts/ci-install-deps.sh'
       - 'crates/jwm_apps/**'
+      - 'crates/jwm_content_core/**'
+      - 'crates/jwm_content_image/**'
       - 'crates/jwm_ipc_client/**'
       - 'crates/jwm_ipc_transport/**'
 

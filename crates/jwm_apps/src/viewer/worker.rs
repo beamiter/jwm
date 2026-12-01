@@ -1,0 +1,767 @@
+//! The viewer's untrusted codec runs in the executable's worker mode.
+#[cfg(test)]
+use super::DecodedImage;
+use super::{
+    PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage, PreparedPixels, decode_source,
+    prepare_image,
+};
+#[cfg(not(test))]
+use super::{open_image_file, verify_image_source};
+use jwm_content_core::FileVersion;
+use jwm_content_image::disk_cache::MAX_RASTER_BYTES;
+#[cfg(not(test))]
+use jwm_content_image::disk_cache::RasterCache;
+use jwm_content_image::{
+    IMAGE_PREVIEW_BYTE_LIMIT, ImageSamples, PreviewFormat, SampleLayout, decode_viewer_samples,
+};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitCode, ExitStatus, Stdio},
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+const WORKER_OPTION: &str = "--isolated-image-decode";
+const IMAGE: &[u8; 4] = b"IMG1";
+const ERROR: &[u8; 4] = b"ERR1";
+const GRAY: &[u8; 4] = b"RAW1";
+const GRAY_ALPHA: &[u8; 4] = b"RAW2";
+const RGB: &[u8; 4] = b"RAW3";
+const RGBA: &[u8; 4] = b"RAW4";
+const MAX_ERROR_BYTES: usize = 1024;
+const FULL_PIXEL_BYTES: u64 = 256 * 1024 * 1024;
+const HEADER_BYTES: u64 = 12;
+const MAX_WORKERS: usize = 8;
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerSlot;
+
+impl WorkerSlot {
+    fn acquire() -> Result<Self, String> {
+        ACTIVE_WORKERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_WORKERS).then_some(active + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| "图片解码器繁忙，请稍后重试。".into())
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        ACTIVE_WORKERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn decode_for_view(
+    path: &Path,
+    speculative_budget: Option<u64>,
+    cancelled: &AtomicBool,
+) -> Result<(PreparedImage, FileVersion), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消图片解码。".into());
+    }
+    let (source, version) = open_image_file(path)?;
+    let cache =
+        if speculative_budget.is_none() && version.byte_len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64 {
+            RasterCache::for_user().and_then(|cache| {
+                image_format(&source)
+                    .ok()
+                    .flatten()
+                    .map(|format| (cache, format))
+            })
+        } else {
+            None
+        };
+    if let Some((cache, format)) = &cache
+        && let Some(samples) = cache.load_original(version, *format)
+    {
+        verify_image_source(&source, path, version)?;
+        if std::env::var_os("JWM_IMAGE_DISK_CACHE_TRACE").is_some_and(|value| value == "1") {
+            eprintln!("JWM Viewer image disk cache hit");
+        }
+        return Ok((prepare_samples(samples)?, version));
+    }
+    let frame = decode_isolated(
+        &source,
+        path.extension().unwrap_or_default(),
+        speculative_budget,
+        cache.is_some(),
+        cancelled,
+    )?;
+    verify_image_source(&source, path, version)?;
+    let output = match frame {
+        Frame::Cairo(image) => image,
+        Frame::Samples(samples) => {
+            if let Some((cache, format)) = cache
+                && !cancelled.load(Ordering::Relaxed)
+            {
+                cache.store_original(version, format, &samples);
+            }
+            prepare_samples(samples)?
+        }
+    };
+    Ok((output, version))
+}
+
+#[cfg(test)]
+pub(super) fn decode_for_view(
+    path: &Path,
+    speculative_budget: Option<u64>,
+    _cancelled: &AtomicBool,
+) -> Result<(PreparedImage, FileVersion), String> {
+    super::decode_versioned_image(path, speculative_budget)
+        .map(|(image, version)| (prepare_image(image), version))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn decode_isolated(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    speculative_budget: Option<u64>,
+    cache_samples: bool,
+    cancelled: &AtomicBool,
+) -> Result<Frame, String> {
+    let slot = WorkerSlot::acquire()?;
+    let clone_source = source.try_clone().map_err(|error| error.to_string())?;
+    let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
+    let child_output = output.try_clone().map_err(|error| error.to_string())?;
+    let duration = if speculative_budget.is_some() { 3 } else { 8 };
+    let deadline = Instant::now() + Duration::from_secs(duration);
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .arg(WORKER_OPTION)
+        .arg(std::process::id().to_string())
+        .arg(speculative_budget.map_or_else(|| "full".into(), |bytes| bytes.to_string()))
+        .arg(extension);
+    if cache_samples {
+        command.arg("cache-samples");
+    }
+    let child = command
+        .stdin(Stdio::from(clone_source))
+        .stdout(Stdio::from(child_output))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("无法启动独立图片解码器：{error}"))?;
+    let status = wait_for_decoder(child, slot, deadline, cancelled)?;
+    if !status.success() {
+        return Err(format!("图片解码器异常终止（{status}）。"));
+    }
+    seal_output(&output).map_err(|error| format!("无法确认解码缓冲区：{error}"))?;
+    output.rewind().map_err(|error| error.to_string())?;
+    let length = output.metadata().map_err(|error| error.to_string())?.len();
+    let max_pixels = speculative_budget.map_or(FULL_PIXEL_BYTES, |bytes| {
+        (bytes / 2).min(PREFETCH_IMAGE_BYTES)
+    });
+    let (width, height, layout) = read_header(&mut output, length, max_pixels)?;
+    if let Some(layout) = layout {
+        if !cache_samples {
+            return Err("图片解码器返回了意外的像素布局。".into());
+        }
+        let mut bytes = vec![0; (length - HEADER_BYTES) as usize];
+        output
+            .read_exact(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        return Ok(Frame::Samples(ImageSamples {
+            width,
+            height,
+            layout,
+            bytes,
+        }));
+    }
+    let pixels = MappedPixels::new(&output, length as usize).map_err(|error| error.to_string())?;
+    Ok(Frame::Cairo(PreparedImage {
+        width,
+        height,
+        pixels: PreparedPixels::Mapping(pixels),
+    }))
+}
+
+enum Frame {
+    Cairo(PreparedImage),
+    Samples(ImageSamples),
+}
+
+fn output_file() -> io::Result<File> {
+    // SAFETY: a successful memfd_create returns a newly owned, close-on-exec descriptor.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"jwm-image-pixels".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) struct MappedPixels {
+    base: NonNull<u8>,
+    length: usize,
+}
+
+impl MappedPixels {
+    // Private because the caller must have validated the reply length and
+    // sealed the file against writes and shrinking before entering here.
+    fn new(output: &File, length: usize) -> io::Result<Self> {
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                output.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(base) = NonNull::new(mapped.cast::<u8>()) else {
+            unsafe { libc::munmap(mapped, length) };
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        };
+        Ok(Self { base, length })
+    }
+
+    fn payload_len(&self) -> usize {
+        self.length - HEADER_BYTES as usize
+    }
+}
+
+// SAFETY: the mapping is uniquely owned, and all mutation requires &mut self.
+unsafe impl Send for MappedPixels {}
+
+impl AsRef<[u8]> for MappedPixels {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: this live mapping contains the verified header and payload.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.base.as_ptr().add(HEADER_BYTES as usize),
+                self.payload_len(),
+            )
+        }
+    }
+}
+
+impl AsMut<[u8]> for MappedPixels {
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: caller holds the sole mutable borrow of a writable MAP_PRIVATE payload.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.base.as_ptr().add(HEADER_BYTES as usize),
+                self.payload_len(),
+            )
+        }
+    }
+}
+
+impl Drop for MappedPixels {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.length) };
+    }
+}
+
+fn seal_output(output: &File) -> io::Result<()> {
+    let result = unsafe {
+        libc::fcntl(
+            output.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wait_for_decoder(
+    mut child: Child,
+    slot: WorkerSlot,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<ExitStatus, String> {
+    let reason = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break "已取消图片解码。".into();
+        }
+        if Instant::now() >= deadline {
+            break "图片解码超时，请重试或选择较小的图片。".into();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(error) => break format!("无法确认图片解码结果：{error}"),
+        }
+    };
+    let _ = child.kill();
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // A detached filesystem can leave a killed process in kernel I/O.
+        // Return the deadline to the viewer and keep that worker's slot until
+        // the kernel lets it exit so repeated clicks cannot grow the backlog.
+        std::thread::spawn(move || {
+            let _slot = slot;
+            let _ = child.wait();
+        });
+    }
+    Err(reason)
+}
+
+fn read_header(
+    source: &mut impl Read,
+    length: u64,
+    max_pixels: u64,
+) -> Result<(u32, u32, Option<SampleLayout>), String> {
+    let invalid = || "图片解码器返回了无效数据。".to_string();
+    let mut header = [0_u8; HEADER_BYTES as usize];
+    source.read_exact(&mut header).map_err(|_| invalid())?;
+    let first = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let second = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    match &header[..4] {
+        tag if tag == ERROR
+            && second == 0
+            && first as usize <= MAX_ERROR_BYTES
+            && length == HEADER_BYTES + u64::from(first) =>
+        {
+            let mut bytes = vec![0; first as usize];
+            source.read_exact(&mut bytes).map_err(|_| invalid())?;
+            Err(String::from_utf8(bytes).map_err(|_| invalid())?)
+        }
+        tag if (1..=32768).contains(&first) && (1..=32768).contains(&second) => {
+            let layout = match tag {
+                tag if tag == IMAGE => None,
+                tag if tag == GRAY => Some(SampleLayout::Gray),
+                tag if tag == GRAY_ALPHA => Some(SampleLayout::GrayAlpha),
+                tag if tag == RGB => Some(SampleLayout::Rgb),
+                tag if tag == RGBA => Some(SampleLayout::Rgba),
+                _ => return Err(invalid()),
+            };
+            let size = u64::from(first)
+                * u64::from(second)
+                * layout.map_or(4, SampleLayout::channels) as u64;
+            if size > max_pixels
+                || length != HEADER_BYTES + size
+                || (layout.is_some() && size > MAX_RASTER_BYTES as u64)
+            {
+                return Err(invalid());
+            }
+            Ok((first, second, layout))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[doc(hidden)]
+pub fn decode_worker_entry() -> Option<ExitCode> {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next()?.ne(WORKER_OPTION) {
+        return None;
+    }
+    let Some((parent, budget, extension, cache_samples)) = parse_args(arguments) else {
+        return Some(ExitCode::FAILURE);
+    };
+    // SAFETY: this entry point owns its inherited stdin. The viewing process
+    // passed only a readable regular file opened and verified off the UI thread.
+    let source = unsafe { File::from_raw_fd(libc::STDIN_FILENO) };
+    let mut output = io::stdout().lock();
+    let result = (|| {
+        let metadata = source.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("解码器需要普通文件描述符。".into());
+        }
+        restrict_worker(parent, budget).map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        if budget.is_none()
+            && metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
+            && let Some(samples) = decode_common(&source, metadata.len() as usize)?
+        {
+            if cache_samples && samples.bytes.len() <= MAX_RASTER_BYTES {
+                return Ok(Frame::Samples(samples));
+            }
+            return prepare_samples(samples).map(Frame::Cairo);
+        }
+        let format = image::ImageFormat::from_extension(extension);
+        decode_source(&source, format, budget)
+            .map(prepare_image)
+            .map(Frame::Cairo)
+    })();
+    Some(if write_output(&mut output, result).is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn image_format(source: &File) -> io::Result<Option<PreviewFormat>> {
+    // Probe actual bytes rather than trusting a chosen filename or extension.
+    let mut signature = [0; 8];
+    match source.read_exact_at(&mut signature, 0) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(if &signature == b"\x89PNG\r\n\x1a\n" {
+        Some(PreviewFormat::Png)
+    } else if signature.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(PreviewFormat::Jpeg)
+    } else {
+        None
+    })
+}
+
+fn decode_common(mut source: &File, length: usize) -> Result<Option<ImageSamples>, String> {
+    let Some(format) = image_format(source).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(length);
+    source
+        .take(IMAGE_PREVIEW_BYTE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    source.rewind().map_err(|error| error.to_string())?;
+    Ok(decode_viewer_samples(&bytes, format, &|| false).ok())
+}
+
+fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
+    let ImageSamples {
+        width,
+        height,
+        layout,
+        bytes,
+    } = samples;
+    // Wrap the normalized raster without an intermediate RGBA copy. The
+    // existing opaque RGB path writes Cairo pixels directly.
+    let image =
+        match layout {
+            SampleLayout::Gray => image::ImageBuffer::from_raw(width, height, bytes)
+                .map(image::DynamicImage::ImageLuma8),
+            SampleLayout::GrayAlpha => image::ImageBuffer::from_raw(width, height, bytes)
+                .map(image::DynamicImage::ImageLumaA8),
+            SampleLayout::Rgb => image::ImageBuffer::from_raw(width, height, bytes)
+                .map(image::DynamicImage::ImageRgb8),
+            SampleLayout::Rgba => image::ImageBuffer::from_raw(width, height, bytes)
+                .map(image::DynamicImage::ImageRgba8),
+        };
+    image
+        .map(prepare_image)
+        .ok_or_else(|| "图片解码器返回了无效数据。".into())
+}
+
+fn parse_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<(libc::pid_t, Option<u64>, PathBuf, bool)> {
+    let parent = args.next()?.to_str()?.parse::<libc::pid_t>().ok()?;
+    let budget_arg = args.next()?;
+    let budget = match budget_arg.to_str()? {
+        "full" => None,
+        bytes => Some(
+            bytes
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n <= PREFETCH_WORKING_BYTES)?,
+        ),
+    };
+    let extension = PathBuf::from(args.next()?);
+    let cache_samples = match args.next() {
+        None => false,
+        Some(arg) if arg == "cache-samples" && budget.is_none() => true,
+        Some(_) => return None,
+    };
+    (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, cache_samples))
+}
+
+fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::Result<()> {
+    match result {
+        Ok(Frame::Cairo(image)) => write_packet(
+            output,
+            IMAGE,
+            image.width,
+            image.height,
+            image.pixels.as_ref(),
+        ),
+        Ok(Frame::Samples(samples)) => {
+            let tag = match samples.layout {
+                SampleLayout::Gray => GRAY,
+                SampleLayout::GrayAlpha => GRAY_ALPHA,
+                SampleLayout::Rgb => RGB,
+                SampleLayout::Rgba => RGBA,
+            };
+            write_packet(output, tag, samples.width, samples.height, &samples.bytes)
+        }
+        Err(message) => {
+            let mut length = message.len().min(MAX_ERROR_BYTES);
+            while !message.is_char_boundary(length) {
+                length -= 1;
+            }
+            write_packet(
+                output,
+                ERROR,
+                length as u32,
+                0,
+                &message.as_bytes()[..length],
+            )
+        }
+    }
+}
+
+fn write_packet(
+    output: &mut impl Write,
+    tag: &[u8; 4],
+    first: u32,
+    second: u32,
+    bytes: &[u8],
+) -> io::Result<()> {
+    output.write_all(tag)?;
+    output.write_all(&first.to_le_bytes())?;
+    output.write_all(&second.to_le_bytes())?;
+    output.write_all(bytes)?;
+    output.flush()
+}
+
+fn restrict_worker(parent: libc::pid_t, budget: Option<u64>) -> io::Result<()> {
+    // SAFETY: no user pointers are supplied and the descriptors above stderr
+    // are not part of the protocol.
+    unsafe {
+        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0))?;
+        if libc::getppid() != parent {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0_u32) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let max_pixels = budget.map_or(FULL_PIXEL_BYTES, |bytes| {
+        (bytes / 2).min(PREFETCH_IMAGE_BYTES)
+    });
+    lower_limit(
+        libc::RLIMIT_FSIZE,
+        HEADER_BYTES + max_pixels.max(MAX_ERROR_BYTES as u64),
+    )?;
+    lower_limit(
+        libc::RLIMIT_AS,
+        if budget.is_some() { 256 } else { 512 } * 1024 * 1024,
+    )?;
+    lower_limit(libc::RLIMIT_CPU, if budget.is_some() { 2 } else { 7 })?;
+    lower_limit(libc::RLIMIT_CORE, 0)?;
+    restrict_syscalls()
+}
+
+fn check(result: libc::c_int) -> io::Result<()> {
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn lower_limit(resource: libc::__rlimit_resource_t, maximum: libc::rlim_t) -> io::Result<()> {
+    // SAFETY: valid writable rlimit for the duration of both calls.
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        check(libc::getrlimit(resource, &mut limit))?;
+        limit.rlim_max = limit.rlim_max.min(maximum);
+        limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+        check(libc::setrlimit(resource, &limit))
+    }
+}
+
+fn restrict_syscalls() -> io::Result<()> {
+    const LOAD_WORD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    const EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => 0xc000_003e,
+        "aarch64" => 0xc000_00b7,
+        _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+    };
+    let statement = |code, k| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    // struct seccomp_data starts with the syscall number followed by AUDIT_ARCH.
+    let mut filter = vec![
+        statement(LOAD_WORD, 4),
+        libc::sock_filter {
+            code: EQUAL,
+            jt: 1,
+            jf: 0,
+            k: arch,
+        },
+        statement(RETURN, libc::SECCOMP_RET_KILL_PROCESS),
+        statement(LOAD_WORD, 0),
+    ];
+    // No network sockets, pathname opening, process creation or descriptor
+    // acquisition. The pure Rust decoders use read/seek and anonymous memory.
+    for syscall in [
+        libc::SYS_read,
+        libc::SYS_readv,
+        libc::SYS_write,
+        libc::SYS_writev,
+        libc::SYS_lseek,
+        libc::SYS_pread64,
+        libc::SYS_close,
+        libc::SYS_mmap,
+        libc::SYS_mremap,
+        libc::SYS_munmap,
+        libc::SYS_mprotect,
+        libc::SYS_brk,
+        libc::SYS_madvise,
+        libc::SYS_futex,
+        libc::SYS_clock_gettime,
+        libc::SYS_sched_yield,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_getrandom,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_sigaltstack,
+        libc::SYS_restart_syscall,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ] {
+        filter.push(libc::sock_filter {
+            code: EQUAL,
+            jt: 0,
+            jf: 1,
+            k: syscall as u32,
+        });
+        filter.push(statement(RETURN, libc::SECCOMP_RET_ALLOW));
+    }
+    filter.push(statement(
+        RETURN,
+        libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    ));
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies a valid filter program during the syscall.
+    unsafe {
+        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+        check(libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &program,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_signature_routes_original_pixels_through_the_common_decoder() {
+        let mut input = output_file().unwrap();
+        let rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([2, 4, 6, 255]));
+        rgba.write_to(&mut input, image::ImageFormat::Png).unwrap();
+        let length = input.metadata().unwrap().len() as usize;
+        input.rewind().unwrap();
+        let raster = prepare_samples(decode_common(&input, length).unwrap().unwrap()).unwrap();
+        assert_eq!((raster.width, raster.height), (2, 1));
+        assert_eq!(&raster.pixels.as_ref()[..4], &0xff02_0406_u32.to_ne_bytes());
+        assert_eq!(input.stream_position().unwrap(), 0);
+    }
+
+    #[test]
+    fn malformed_reply_cannot_allocate_untrusted_dimensions_or_accept_trailing_bytes() {
+        let mut reply = Vec::new();
+        reply.extend_from_slice(IMAGE);
+        reply.extend_from_slice(&32768_u32.to_le_bytes());
+        reply.extend_from_slice(&32768_u32.to_le_bytes());
+        assert!(read_header(&mut reply.as_slice(), HEADER_BYTES, FULL_PIXEL_BYTES).is_err());
+        let mut reply = Vec::new();
+        write_output(
+            &mut reply,
+            Ok(Frame::Cairo(PreparedImage::from(DecodedImage {
+                pixels: vec![0; 4],
+                width: 1,
+                height: 1,
+            }))),
+        )
+        .unwrap();
+        reply.push(1);
+        assert!(read_header(&mut reply.as_slice(), reply.len() as u64, FULL_PIXEL_BYTES).is_err());
+    }
+
+    #[test]
+    fn mapped_surface_retains_pixels_after_closing_the_sealed_descriptor() {
+        let mut output = output_file().unwrap();
+        let color = 0xff12_3456_u32.to_ne_bytes();
+        write_packet(&mut output, IMAGE, 1, 1, &color).unwrap();
+        seal_output(&output).unwrap();
+        output.rewind().unwrap();
+        let size = output.metadata().unwrap().len();
+        let (width, height, layout) = read_header(&mut output, size, FULL_PIXEL_BYTES).unwrap();
+        assert!(layout.is_none());
+        let pixels = MappedPixels::new(&output, size as usize).unwrap();
+        drop(output);
+        let mut surface = super::super::surface(PreparedImage {
+            pixels: PreparedPixels::Mapping(pixels),
+            width,
+            height,
+        })
+        .unwrap();
+        assert_eq!(&*surface.data().unwrap(), &color);
+        surface.data().unwrap()[0] = 0x01;
+        assert_eq!(surface.data().unwrap()[0], 0x01);
+    }
+
+    #[test]
+    fn decoding_deadline_kills_the_child() {
+        let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let start = Instant::now();
+        assert!(matches!(
+            wait_for_decoder(child, WorkerSlot::acquire().unwrap(), start + Duration::from_millis(30),
+                             &AtomicBool::new(false)),
+            Err(error) if error.contains("超时")
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn codec_filter_refuses_new_paths_and_sockets() {
+        const CHILD: &str = "JWM_TEST_IMAGE_FILTER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            restrict_syscalls().unwrap();
+            assert_eq!(
+                File::open("/dev/null").unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert_eq!(socket, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            return;
+        }
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "viewer::worker::tests::codec_filter_refuses_new_paths_and_sockets"
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "jwm_mpris"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+gio = "0.22.11"
+glib = "0.22.11"
+
+[profile.dev]
+debug = 0

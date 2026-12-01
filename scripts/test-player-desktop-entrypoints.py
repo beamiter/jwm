@@ -49,6 +49,10 @@ def property_get(env, interface, name):
     return gdbus(env, 'org.freedesktop.DBus.Properties.Get', interface, name)
 
 
+def playback_position(env):
+    match = re.search(r'<(?:int64 )?(\d+)>', property_get(env, PLAYER, 'Position'))
+    return int(match[1]) if match else 0
+
 
 def unique_owner(env):
     result = gdbus(env, 'org.freedesktop.DBus.GetNameOwner', NAME,
@@ -217,6 +221,21 @@ def check_desktop(binary, work, mode, real_mpv):
                  lambda: expected[1] in property_get(env, PLAYER, 'Metadata'))
             assert queue(), 'Next unexpectedly changed queue order'
             check_warm_video(env, work, output)
+        else:
+            previous_owner = unique_owner(env)
+            surface = wait('mapped Video window', lambda: player_window(env))
+            assert gdbus(env, f'{PLAYER}.Seek', '8000000')
+            wait('8-second seek on the first launch', lambda: playback_position(env) > 7000000)
+            subprocess.run(['xdotool', 'windowfocus', str(surface[0]), 'key', 'q'],
+                           env=env, check=True, timeout=3)
+            wait('native quit releases the player bus name', lambda: unique_owner(env) is None)
+            with output.open('a') as log:
+                subprocess.run(['gio', 'launch', str(desktop), str(files[0])], env=env,
+                               stdout=log, stderr=log, timeout=5, check=True)
+            new_owner = wait('reopened Video desktop entry', lambda: unique_owner(env))
+            assert new_owner != previous_owner
+            wait('resume after native quit', lambda: playback_position(env) > 7000000, timeout=4)
+            print('Video desktop entry: native quit and relaunch restored its playback position')
         print(f'{desktop.name}: actual {mode} route, decoded synthetic media, queue verified')
     except Exception:
         if output.is_file():

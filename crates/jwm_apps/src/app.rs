@@ -44,6 +44,8 @@ enum Action {
     Close,
     Search,
     RefreshNotebook,
+    Backlinks,
+    FollowLink,
     ReloadExternal,
     Find,
     FindSelection,
@@ -180,10 +182,35 @@ impl App {
     }
     pub fn poll_search(&mut self) -> bool {
         match &mut self.document {
-            Document::Notes(notes) => notes.poll_search(),
+            Document::Notes(notes) => {
+                let changed = notes.poll_search() | notes.poll_knowledge();
+                if let Some(backlinks) = notes.knowledge_focus.take() {
+                    self.focus = if backlinks {
+                        Focus::Results
+                    } else {
+                        Focus::Editor
+                    };
+                    self.result_path = None;
+                }
+                changed
+            }
             Document::Image(_) => false,
         }
     }
+    pub fn apply_knowledge_clipboard(&mut self, clipboard: &mut Option<arboard::Clipboard>) {
+        if let Document::Notes(notes) = &mut self.document
+            && let Some(link) = notes.knowledge_clipboard.take()
+        {
+            let result = clipboard
+                .as_mut()
+                .ok_or_else(|| "剪贴板不可用。".to_owned())
+                .and_then(|clipboard| clipboard.set_text(link).map_err(|e| e.to_string()));
+            if let Err(error) = result {
+                self.error(error);
+            }
+        }
+    }
+
     pub fn loading(&self) -> bool {
         matches!(&self.document,Document::Image(v) if v.loading())
     }
@@ -465,6 +492,20 @@ impl App {
                 Action::RefreshNotebook,
                 false,
             );
+        }
+        if matches!(&self.document, Document::Notes(n) if n.managed) {
+            for (x, label, action) in [
+                (488., "反向链接", Action::Backlinks),
+                (610., "打开链接", Action::FollowLink),
+            ] {
+                self.text_button(
+                    cr,
+                    Rect::new(x, ui::header() + 6., 110., ui::tools() - 12.),
+                    label,
+                    action,
+                    false,
+                );
+            }
         }
         if matches!(&self.document, Document::Notes(n) if !n.managed) {
             self.button(
@@ -992,10 +1033,24 @@ impl App {
     fn picker(&mut self, mode: PickerMode) {
         self.dialog_focus = None;
         let path = match (&self.document, &mode) {
-            (Document::Notes(n), PickerMode::Save(_)) => gio::glib::home_dir().join(format!(
-                "{}.txt",
-                crate::note_title(&n.editor.text).replace(['/', '\\'], "_")
-            )),
+            (Document::Notes(n), PickerMode::Save(_)) => {
+                let source = n.document.as_ref().and_then(|d| d.file.path());
+                let extension = source
+                    .as_ref()
+                    .and_then(|path| path.extension())
+                    .filter(|extension| {
+                        ["md", "markdown"]
+                            .iter()
+                            .any(|supported| extension.eq_ignore_ascii_case(supported))
+                    })
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or(if n.managed { "md" } else { "txt" });
+                gio::glib::home_dir().join(format!(
+                    "{}.{}",
+                    crate::note_title(&n.editor.text).replace(['/', '\\'], "_"),
+                    extension
+                ))
+            }
             (Document::Notes(n), _) => n
                 .document
                 .as_ref()
@@ -1118,6 +1173,25 @@ impl App {
             } else {
                 PickerMode::Images
             }),
+            Action::Backlinks => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.show_backlinks() {
+                        Ok(()) => {
+                            self.focus = Focus::Results;
+                            self.result_path = None;
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
+            Action::FollowLink => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.follow_knowledge_link() {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
             Action::Save => {
                 if let Document::Notes(n) = &mut self.document
                     && let Err(error) = n.save_with_refresh()
@@ -1703,6 +1777,58 @@ impl App {
                 }
             }
             return;
+        }
+        if mods.control_key()
+            && !mods.alt_key()
+            && !mods.super_key()
+            && let Document::Notes(notes) = &mut self.document
+        {
+            let key = match &event.logical_key {
+                Key::Character(key) => key.to_lowercase(),
+                _ => String::new(),
+            };
+            let result = if mods.shift_key() && key == "l" {
+                Some(if event.repeat {
+                    Ok(())
+                } else {
+                    clipboard
+                        .as_mut()
+                        .ok_or_else(|| "剪贴板不可用。".to_owned())
+                        .and_then(|clipboard| {
+                            notes.copy_knowledge_link().and_then(|link| {
+                                if link.is_empty() {
+                                    Ok(())
+                                } else {
+                                    clipboard.set_text(link).map_err(|e| e.to_string())
+                                }
+                            })
+                        })
+                })
+            } else if mods.shift_key() && key == "b" {
+                self.focus = Focus::Results;
+                Some(if event.repeat {
+                    Ok(())
+                } else {
+                    notes.show_backlinks()
+                })
+            } else if !mods.shift_key()
+                && event.logical_key == Key::Named(NamedKey::Enter)
+                && self.focus == Focus::Editor
+            {
+                Some(if event.repeat {
+                    Ok(())
+                } else {
+                    notes.follow_knowledge_link()
+                })
+            } else {
+                None
+            };
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    self.error(error);
+                }
+                return;
+            }
         }
         let character = if let Key::Character(key) = &event.logical_key {
             key.to_lowercase()
@@ -2558,6 +2684,32 @@ mod tests {
             ));
             ready.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(app.poll_search());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_defaults_follow_markdown_source_and_notebook_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-save-as-extension-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (source, managed, expected) in [
+            ("legacy.txt", false, "txt"),
+            ("legacy.txt", true, "md"),
+            ("source.md", false, "md"),
+            ("source.MARKDOWN", false, "MARKDOWN"),
+        ] {
+            let path = dir.join(source);
+            std::fs::write(&path, "Title").unwrap();
+            let mut app = App::new(true, vec![path]).unwrap();
+            if let Document::Notes(notes) = &mut app.document {
+                notes.managed = managed;
+            }
+            app.picker(PickerMode::Save(false));
+            let Some(Dialog::Picker(picker)) = app.dialog else {
+                panic!("Missing picker")
+            };
+            assert!(picker.path.text.ends_with(&format!("Title.{expected}")));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

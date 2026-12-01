@@ -237,6 +237,16 @@ impl Worker {
             }
             if let Some(status) = mpv.child.try_wait().map_err(|e| e.to_string())? {
                 return if status.success() {
+                    // Native window close can exit before we process the
+                    // already-written end-file event and its final position.
+                    if mpv.resume.is_some() {
+                        for _ in 0..128 {
+                            let Ok(Some(message)) = mpv.next_message() else {
+                                break;
+                            };
+                            mpv.event(&message);
+                        }
+                    }
                     Ok(())
                 } else {
                     Err(format!("mpv exited with {status}"))
@@ -319,6 +329,9 @@ struct Mpv {
     _ui: Option<super::ui::Script>,
     eva_receipts: EvaReceipts,
     last_open_command_id: Option<u64>,
+    mode: Mode,
+    resume: Option<super::resume::Store>,
+    allow_resume: bool,
 }
 
 // Keep IPC away from stdin: graphics/device initialization in mpv can close
@@ -361,6 +374,18 @@ fn spawn_decoder(mut command: Command, child_socket: UnixStream) -> std::io::Res
 
 impl Mpv {
     fn spawn(state: SharedState, mode: Mode, headless: bool) -> Result<Self, String> {
+        let resume = (!headless && mode == Mode::Video)
+            .then(super::resume::Store::for_user)
+            .flatten();
+        Self::spawn_with_resume(state, mode, headless, resume)
+    }
+
+    fn spawn_with_resume(
+        state: SharedState,
+        mode: Mode,
+        headless: bool,
+        resume: Option<super::resume::Store>,
+    ) -> Result<Self, String> {
         let (socket, child_socket) = UnixStream::pair().map_err(|e| e.to_string())?;
         socket
             .set_read_timeout(Some(Duration::from_millis(25)))
@@ -395,6 +420,13 @@ impl Mpv {
             "--input-default-bindings=yes",
             "--input-vo-keyboard=yes",
         ]);
+        // Keep the audio output open across Music queue boundaries even when
+        // adjacent tracks have different formats. mpv reconfigures its filters.
+        if mode == Mode::Music {
+            command.arg("--gapless-audio=yes");
+        }
+        // Keep JWM playback history independent of the user's mpv profile.
+        command.args(["--resume-playback=no", "--save-position-on-quit=no"]);
         command.arg(format!("--script={}", ui.path().display()));
         // Leave audio-display at mpv's version-specific default: old mpv
         // calls it `attachment`, newer mpv `embedded-first`. Both show art.
@@ -422,6 +454,9 @@ impl Mpv {
             _ui: Some(ui),
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
+            mode,
+            resume,
+            allow_resume: !headless,
         })
     }
 
@@ -430,6 +465,21 @@ impl Mpv {
     }
 
     fn event(&mut self, message: &Value) {
+        if message["event"] == "start-file" {
+            if let Some(store) = &mut self.resume {
+                store.deactivate();
+            }
+        }
+        if message["event"] == "end-file" {
+            let state = self.snapshot();
+            if let Some(store) = &mut self.resume {
+                if message["reason"] == "eof" {
+                    store.finished();
+                } else if message["reason"] == "quit" {
+                    store.save(state.position_us);
+                }
+            }
+        }
         self.load_refresh.event(message["event"].as_str());
         match message["event"].as_str() {
             Some("seek") => self.seek_pending = true,
@@ -602,6 +652,34 @@ impl Mpv {
             self.load_refresh.failure = None;
             self.load_refresh.retry_after = None;
             self.load_refresh.failures = 0;
+            drop(state);
+            if self.resume.is_some() {
+                let tracks = self.command(json!(["get_property", "track-list"]))?;
+                let has_video = tracks.as_array().is_some_and(|tracks| {
+                    tracks
+                        .iter()
+                        .any(|track| track["type"] == "video" && track["albumart"] != true)
+                });
+                if !has_video {
+                    self.resume.as_mut().unwrap().deactivate();
+                    return Ok(());
+                }
+                let path = self.command(json!(["get_property", "path"]))?;
+                if self.load_refresh.generation != generation || self.load_refresh.exhausted {
+                    continue;
+                }
+                let position = self
+                    .resume
+                    .as_mut()
+                    .and_then(|store| store.activate(path.as_str().unwrap_or_default()));
+                if let Some(position) = position {
+                    self.command(json!([
+                        "seek",
+                        position as f64 / 1_000_000.0,
+                        "absolute+exact"
+                    ]))?;
+                }
+            }
             return Ok(());
         }
         Err("player load kept changing during capability refresh".into())
@@ -653,6 +731,25 @@ impl Mpv {
             return Err(
                 "playlist paths exceed the 128 KiB limit; replace the playlist to open more".into(),
             );
+        }
+        if !open.enqueue {
+            check_action_deadline(Instant::now(), deadline)?;
+            if (open.mode == Mode::Music) != (self.mode == Mode::Music) {
+                let setting = if open.mode == Mode::Music {
+                    "yes"
+                } else {
+                    "weak"
+                };
+                self.command(json!(["set_property", "gapless-audio", setting]))?;
+            }
+            self.mode = open.mode;
+            if self.allow_resume {
+                if open.mode == Mode::Video && self.resume.is_none() {
+                    self.resume = super::resume::Store::for_user();
+                } else if open.mode != Mode::Video {
+                    self.resume = None;
+                }
+            }
         }
         let idle = self.get("idle-active")?.as_bool().unwrap_or(true);
         let start_enqueued = if open.enqueue && idle {
@@ -938,11 +1035,18 @@ impl Mpv {
                 if rate < 0.0 && state.loaded && !state.seekable {
                     return Err("reverse playback requires a seekable file".into());
                 }
-                self.command(json!([
+                if let Err(error) = self.command(json!([
                     "set_property",
                     "play-direction",
                     if rate < 0.0 { "backward" } else { "forward" }
-                ]))?;
+                ])) {
+                    if error != "mpv: property not found" {
+                        return Err(error);
+                    }
+                    if rate < 0.0 {
+                        return Err("this mpv build does not support reverse playback".into());
+                    }
+                }
                 self.command(json!(["set_property", "speed", rate.abs()]))
                     .map(|_| ())
             }
@@ -973,7 +1077,20 @@ impl Mpv {
                 .command(json!(["set_property", "fullscreen", fullscreen]))
                 .map(|_| ()),
             Action::Raise => self.raise(),
-            Action::Quit => self.send(json!(["quit"])).map(|_| ()),
+            Action::Quit => {
+                let generation = self.load_refresh.generation;
+                let position = self
+                    .command(json!(["get_property", "time-pos"]))
+                    .ok()
+                    .and_then(|value| super::model::microseconds(&value));
+                if self.load_refresh.generation == generation {
+                    if let (Some(store), Some(position)) = (&mut self.resume, position) {
+                        store.save(position);
+                        store.deactivate();
+                    }
+                }
+                self.send(json!(["quit"])).map(|_| ())
+            }
         }
     }
 }
@@ -1310,6 +1427,9 @@ ipc.sendall(b'{"error":"success"}\n')
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
+            mode: Mode::Auto,
+            resume: None,
+            allow_resume: false,
         };
         let filename = "/tmp/音乐 \"q\"\n${title}.flac";
         let server = std::thread::spawn(move || {
@@ -1353,6 +1473,9 @@ ipc.sendall(b'{"error":"success"}\n')
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
+            mode: Mode::Auto,
+            resume: None,
+            allow_resume: false,
         };
         assert_eq!(
             mpv.next_message().unwrap_err().kind(),
@@ -1380,6 +1503,9 @@ ipc.sendall(b'{"error":"success"}\n')
             _ui: None,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
+            mode: Mode::Auto,
+            resume: None,
+            allow_resume: false,
         };
         let server = std::thread::spawn(move || {
             let mut peer = BufReader::new(peer);
@@ -1591,13 +1717,26 @@ ipc.sendall(b'{"error":"success"}\n')
             .await
             .unwrap();
         wait_for(&controller, |s| s.position_us > 2_200_000).await;
-        controller.submit(Action::Rate(-1.0)).await.unwrap();
-        wait_for(&controller, |s| s.playback_rate() == -1.0).await;
-        controller.submit(Action::Play).await.unwrap();
-        wait_for(&controller, |s| {
-            s.status() == "Playing" && s.position_us < 1_900_000
-        })
-        .await;
+        match controller.submit(Action::Rate(-1.0)).await {
+            Ok(()) => {
+                wait_for(&controller, |s| s.playback_rate() == -1.0).await;
+                controller.submit(Action::Play).await.unwrap();
+                wait_for(&controller, |s| {
+                    s.status() == "Playing" && s.position_us < 1_900_000
+                })
+                .await;
+            }
+            Err(error) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("does not support reverse playback")
+                );
+                assert!(controller.snapshot().playback_rate() > 0.0);
+            }
+        }
+        controller.submit(Action::Rate(1.25)).await.unwrap();
+        wait_for(&controller, |s| s.playback_rate() == 1.25).await;
         controller.submit(Action::Rate(1.0)).await.unwrap();
         wait_for(&controller, |s| s.playback_rate() == 1.0).await;
         controller.submit(Action::Shuffle(true)).await.unwrap();
@@ -1714,6 +1853,196 @@ ipc.sendall(b'{"error":"success"}\n')
             .unwrap()
             .unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_mpv_music_gapless_queue_advances_without_another_open() {
+        if std::env::var_os("RUN_JWM_MPV_TESTS").is_none() {
+            return;
+        }
+        let directory =
+            std::env::temp_dir().join(format!("jwm-music-gapless-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut files = Vec::new();
+        for (name, rate) in [("first.wav", "44100"), ("second.wav", "48000")] {
+            let path = directory.join(name);
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-ar",
+                    rate,
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            files.push(path.to_str().unwrap().to_owned());
+        }
+        let mut decoder =
+            Mpv::spawn(Arc::new(Mutex::new(State::default())), Mode::Music, true).unwrap();
+        assert_eq!(decoder.get("gapless-audio").unwrap(), json!(true));
+        decoder
+            .open(
+                Open {
+                    files: files.clone(),
+                    enqueue: false,
+                    mode: Mode::Video,
+                },
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(decoder.get("gapless-audio").unwrap(), json!("weak"));
+        decoder
+            .open(
+                Open {
+                    files: files.clone(),
+                    enqueue: false,
+                    mode: Mode::Music,
+                },
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(decoder.get("gapless-audio").unwrap(), json!(true));
+        drop(decoder);
+        let (controller, worker) = Controller::new();
+        let done = worker.spawn_inner(
+            Open {
+                files: files.clone(),
+                enqueue: false,
+                mode: Mode::Music,
+            },
+            true,
+        );
+        wait_for(&controller, |state| state.path == files[0] && state.loaded).await;
+        wait_for(&controller, |state| {
+            state.path == files[1] && state.loaded && state.position_us > 0
+        })
+        .await;
+        assert_eq!(controller.snapshot().playlist.len(), 2);
+        assert_eq!(controller.snapshot().error, None);
+        controller.submit(Action::Quit).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn real_mpv_video_resume_survives_quit_and_rejects_replacement() {
+        if std::env::var_os("RUN_JWM_MPV_TESTS").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("jwm-video-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let movie = root.join("movie.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=64x64:rate=10:duration=15",
+                    "-c:v",
+                    "mpeg4",
+                    "-pix_fmt",
+                    "yuv420p"
+                ])
+                .arg(&movie)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let start = || {
+            let mut decoder = Mpv::spawn_with_resume(
+                Arc::new(Mutex::new(State::default())),
+                Mode::Video,
+                true,
+                super::super::resume::Store::new(root.join("state")),
+            )
+            .unwrap();
+            for (id, property) in ["path", "time-pos", "seekable", "duration", "pause"]
+                .iter()
+                .enumerate()
+            {
+                decoder
+                    .command(json!(["observe_property", id + 1, property]))
+                    .unwrap();
+            }
+            decoder
+                .open(
+                    Open {
+                        files: vec![movie.to_str().unwrap().into()],
+                        enqueue: false,
+                        mode: Mode::Video,
+                    },
+                    Instant::now() + REQUEST_TIMEOUT,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let _ = decoder.get("seekable");
+                let _ = decoder.refresh_loaded_properties();
+                let loaded = decoder.snapshot().loaded && decoder.load_refresh.pending.is_none();
+                if loaded {
+                    decoder
+                        .command(json!(["set_property", "pause", true]))
+                        .unwrap();
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            decoder
+        };
+        let mut decoder = start();
+        decoder
+            .command(json!(["seek", 6, "absolute+exact"]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while decoder.get("time-pos").unwrap().as_f64().unwrap_or(0.0) < 5.5 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        decoder
+            .action(Action::Quit, Instant::now() + REQUEST_TIMEOUT)
+            .unwrap();
+        drop(decoder);
+        let mut decoder = start();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while decoder.get("time-pos").unwrap().as_f64().unwrap_or(0.0) < 5.5 {
+            assert!(Instant::now() < deadline, "saved position was not restored");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        decoder
+            .action(Action::Quit, Instant::now() + REQUEST_TIMEOUT)
+            .unwrap();
+        drop(decoder);
+        let replacement = root.join("replacement.mp4");
+        std::fs::copy(&movie, &replacement).unwrap();
+        std::fs::rename(replacement, &movie).unwrap();
+        let mut decoder = start();
+        assert!(decoder.get("time-pos").unwrap().as_f64().unwrap_or(0.0) < 2.0);
+        drop(decoder);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

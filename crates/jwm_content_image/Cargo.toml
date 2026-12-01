@@ -1,0 +1,26 @@
+[package]
+name = "jwm_content_image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+native-jpeg = []
+disk-cache = ["dep:jwm_content_core", "dep:rustix", "dep:sha2"]
+
+[dependencies]
+png = { version = "=0.18.1", default-features = false }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jwm_content_core = { path = "../jwm_content_core", optional = true }
+rustix = { version = "1.1.5", features = ["fs", "process"], optional = true }
+sha2 = { version = "0.10.9", optional = true }
+
+[build-dependencies]
+cc = "=1.11.3"
+pkg-config = "=0.3.34"

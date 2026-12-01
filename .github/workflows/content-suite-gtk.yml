@@ -1,0 +1,92 @@
+name: Native GTK content applications
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/content-suite-gtk.yml'
+      - 'crates/jwm_music/**'
+      - 'crates/jwm_mpris/**'
+      - 'crates/jwm_video/**'
+      - 'scripts/install-native-apps.sh'
+      - 'scripts/test-native-content-install.py'
+      - 'scripts/test-content-gstreamer.py'
+      - 'scripts/ci-install-deps.sh'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/content-suite-gtk.yml'
+      - 'crates/jwm_music/**'
+      - 'crates/jwm_mpris/**'
+      - 'crates/jwm_video/**'
+      - 'scripts/install-native-apps.sh'
+      - 'scripts/test-native-content-install.py'
+      - 'scripts/test-content-gstreamer.py'
+      - 'scripts/ci-install-deps.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: content-suite-gtk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gtk-gstreamer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/content-media
+      RUSTUP_TOOLCHAIN: "1.92.0"
+      GIO_USE_VFS: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GTK, GStreamer and isolated desktop dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg xvfb xauth xdotool dbus-x11 \
+            desktop-file-utils python3-pyatspi at-spi2-core imagemagick
+      - name: Select fixed app compiler
+        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            crates/jwm_music -> ../../target/content-media
+            crates/jwm_video -> ../../target/content-media
+      - name: Format, lint and validate desktop entries
+        run: |
+          cargo fmt --manifest-path crates/jwm_music/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/jwm_mpris/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/jwm_video/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path crates/jwm_music/Cargo.toml --all-targets --features gtk-app -- -D warnings
+          cargo clippy --locked --manifest-path crates/jwm_mpris/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/jwm_video/Cargo.toml --all-targets -- -D warnings
+          desktop-file-validate crates/jwm_music/dist/org.jwm.Music.desktop crates/jwm_video/dist/org.jwm.Video.desktop
+      - name: Exercise library and actual GStreamer playback
+        run: |
+          mkdir -p artifacts/content-suite
+          set -o pipefail
+          cargo test --locked --manifest-path crates/jwm_mpris/Cargo.toml
+          dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
+            --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
+          dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --test native_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video.log
+          cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+          cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \
+            2>&1 | tee artifacts/content-suite/music-gtk.log
+          /usr/bin/python3 crates/jwm_video/tests/gtk-mpris.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
+            2>&1 | tee artifacts/content-suite/video-mpris.log
+          python3 scripts/test-content-gstreamer.py --output-dir artifacts/content-suite/gstreamer
+          /usr/bin/python3 scripts/test-native-content-install.py --target-dir "$GITHUB_WORKSPACE/target" \
+            2>&1 | tee artifacts/content-suite/native-install.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: content-suite-gtk-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/content-suite
+          if-no-files-found: ignore

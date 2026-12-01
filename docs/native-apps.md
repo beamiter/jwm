@@ -36,9 +36,14 @@ support. File drops use the window backend's drop events.
 Run `jwm-notes` for the notebook, or `jwm-notes -- FILE…` to edit text files.
 The notebook stores individual UTF-8 files under
 `$XDG_DATA_HOME/jwm/notes` (normally `~/.local/share/jwm/notes`), with private
-file permissions. Titles come from the first nonempty line. Changes save after
+file permissions. New notes use Markdown (`.md`). The notebook also discovers
+existing `.txt` and `.markdown` files, with case-insensitive extensions. Titles
+come from the first nonempty line. Changes save after
 700 ms of inactivity, and before switching notes or closing. Search matches the
 full text. Delete moves a note to the system trash after confirmation.
+
+Save As preserves an opened Markdown file’s extension and defaults new managed
+notes to `.md`. External plain text files default to `.txt`.
 
 Externally opened files use explicit save and prompt before closing unsaved
 changes. Saving checks the file's etag to detect external modifications;
@@ -48,10 +53,54 @@ normalize unrelated lines in mixed LF/CRLF files. Enter follows the current
 line's terminator, or inherits the preceding line's terminator on an unterminated
 last line. Without an existing line break it defaults to LF. Invalid UTF-8,
 directories and files over 8 MiB are rejected. Automatic note saves use atomic replacement and
-retain a previous version as a `~` backup beside the file.
+retain a previous version as a `~` backup beside the file. In-place saves
+confirm file and directory sync before marking the editor clean. If confirmation
+fails, the editor keeps the pending changes available for retry or recovery.
+
+Portable tags use standalone Markdown comments, for example
+`<!-- jwm-tags: work, 中文 -->`. Edit the footer in the normal source editor and
+save as usual. Ctrl+F accepts leading filters such as `tag:work tag:中文 invoice`.
+Every named tag must match, and the remaining text uses the existing
+case-insensitive literal substring search. Queries without leading tag filters
+retain that ordinary full-text behavior. Tag names use letters, numbers, combining accent marks and
+`-`, `_`, `/`, `.` with at most 64 characters each. Matching ignores case.
+Duplicate names collapse. A document supports at most 64 distinct tags.
+Malformed metadata lines, fenced/inline code examples and unsupported names
+contribute no tags. An invalid `tag:` query yields no results. The existing
+background search worker reads current files, so edits outside Notes take effect
+on the next search or F5 refresh. Metadata remains in the Markdown file through
+renames, moves and copying.
+
+The notebook supports stable wiki links. Ctrl+Shift+L explicitly appends a
+`<!-- jwm-document-id: 32-hex-digits -->` metadata footer when needed and copies
+`[[id:…|title]]` to the clipboard. Paste that link into another note and press
+Ctrl+Enter with the caret inside it to open its target. Ctrl+Shift+B shows notes
+that contain links to the current document in the result list. Enter opens a
+selected result. Markdown bytes preceding the added footer are preserved.
+
+Document IDs travel with Markdown through renames, moves and version control.
+Targets must remain within the notebook root, including its subfolders. A copied
+note with the same ID creates an explicit ambiguity error. Remove the copied
+note’s ID footer and generate a fresh link for its new identity. Missing targets,
+malformed IDs and incomplete indexes produce errors. The explicit actions rebuild
+and persist `.jwm-knowledge-index.json`, bounded to 2048 notes, 32 MiB of text,
+8192 directory entries and 16 subfolder levels. Symlinks are excluded. The snapshot
+is derived data. Each action enumerates the current scope on a bounded background
+worker. The persisted snapshot reuses parsed IDs and links only for files whose
+device, inode, length, modification time and change time match. Changed, added,
+removed and moved notes are reconciled on the next action. Invalid JSON or older
+snapshots are rebuilt. One knowledge worker and one latest pending request are
+allowed. Editing, navigation or closing cancels obsolete requests, and results
+are checked against the current document version and editor revision before
+changing navigation or the clipboard. Saves keep their existing ordered durability
+confirmation. Fenced and inline code examples are excluded from knowledge links
+and document-ID metadata.
 
 | Shortcut | Action |
 | --- | --- |
+| Ctrl+Shift+L | Copy stable wiki link, adding document metadata on first use |
+| Ctrl+Enter | Follow stable wiki link at the caret |
+| Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+N | New note |
 | Ctrl+O | Open text file in another window |
 | Ctrl+S | Save |
@@ -98,7 +147,31 @@ Run `jwm-image-viewer -- FILE…`, use Ctrl+O, or drop files onto its window.
 Opening one file also lists supported images in its directory; opening several
 files browses only those files. Directory scanning and image decoding happen on
 a worker thread. Rapid navigation keeps one active decoder and coalesces pending
-requests. The viewer applies EXIF orientation and limits images to 64 million pixels with a 256 MiB decoder allocation budget.
+requests. The viewer applies EXIF orientation and limits images to 64 million
+pixels and 256 MiB of application-managed decode, rotation and conversion pixel
+buffers. It rechecks the source file on completion. The worker prefetches up to
+two neighboring images within a 64 MiB speculative pixel budget and validates a
+cached image against the current file before displaying it.
+
+`JWM_IMAGE_DISK_CACHE=1` enables a shared raster disk cache in the viewer and
+Files. Compatible PNG/JPEG originals can be reused across process launches.
+Quick Preview and thumbnails also store fitted rasters by exact decode recipe.
+Each application opens and revalidates the source before presenting cached
+pixels. Corrupt records are discarded and written again on a later decode.
+
+Cached pixels remain in the private `jwm-image-rasters-v1` directory under
+`$XDG_CACHE_HOME` or `~/.cache`. The directory is limited to 128 MiB and
+256 records, with at most 4 MiB of pixels per record. Applications continue
+through the memory/decode path when disk persistence is disabled or unavailable.
+
+The normal viewer passes a verified read-only file descriptor to a separate
+Linux decoder process. It bounds CPU, address space and reply size, rejects
+opening additional paths and sockets, and cancels obsolete decode requests. The
+parent seals the result buffer and checks dimensions and byte length before
+mapping the pixels privately into Cairo. Compatible static PNG and JPEG
+share their decode implementation with Files Quick Preview. The sandbox runs
+on Linux x86-64 and AArch64 with seccomp
+and close-range support. Current verification covers Linux x86-64.
 PNG, JPEG, WebP, GIF, BMP, TIFF, ICO and PNM/PPM/PGM/PBM/PAM are supported.
 Animated formats display their first frame. Rotation changes only the view.
 
@@ -142,6 +215,12 @@ requiring sudo, run `bash scripts/install-native-apps.sh`. This installs binarie
 to `~/.local/bin`, desktop entries to the user's applications directory, and
 sets JWM-specific text/image defaults. Use `--debug` for a development build.
 
+Add `--with-media` to install the native GTK4/GStreamer
+[Music](../crates/jwm_music/README.md) and [Video](../crates/jwm_video/README.md)
+desktop entries as well. These entries are offered in application menus and
+file manager Open With lists. The media build requires GTK4/GStreamer
+development packages, playback plugins and `ffprobe` for catalog metadata.
+
 ## Verification
 
 Run the data-model/editor tests and isolated native-window regressions:
@@ -153,7 +232,7 @@ python3 scripts/test-native-apps-wayland.py --scale 1
 python3 scripts/test-native-apps-wayland.py --scale 2
 ```
 
-The X11 test needs Xvfb, xdotool, ImageMagick and Pillow; the Wayland test needs
+The X11 test needs Xvfb, xdotool, xclip, ImageMagick and Pillow; the Wayland test needs
 Sway, wtype, grim and Pillow. Each creates a private display, session bus and
 application-data directory, and never controls an existing desktop.
 

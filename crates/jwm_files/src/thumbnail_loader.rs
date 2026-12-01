@@ -1,4 +1,5 @@
 //! Bounded CPU thumbnail decoding. The owner presents accepted replies on GTK.
+use jwm_content_core::ByteCache;
 use jwm_file_core::{
     Cancellation, DirectoryHandle, FileIdentity, PreviewError, PreviewFormat, PreviewSize,
     PreviewVersion, decode_preview_image,
@@ -197,10 +198,16 @@ struct Cached {
     raster: Raster,
 }
 
-#[derive(Default)]
 struct Cache {
-    entries: VecDeque<Cached>,
-    bytes: usize,
+    entries: ByteCache<Cached>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: ByteCache::new(CACHE_BYTES, CACHE_ENTRIES),
+        }
+    }
 }
 
 impl Cache {
@@ -209,38 +216,27 @@ impl Cache {
             .entries
             .iter()
             .position(|entry| &entry.target == target && entry.version == version)?;
-        let cached = self.entries.remove(index)?;
-        let raster = cached.raster.clone();
-        self.entries.push_back(cached);
-        Some(raster)
+        Some(self.entries.touch(index)?.raster.clone())
     }
 
     fn insert(&mut self, target: Target, version: PreviewVersion, raster: Raster) {
         let weight = raster.rgba.len();
-        if weight > CACHE_BYTES {
+        if !self.entries.can_hold(weight) {
             return;
         }
         self.entries.retain(|entry| {
-            let same_file = entry.target.parent == target.parent
+            !(entry.target.parent == target.parent
                 && entry.target.path == target.path
-                && entry.target.name == target.name;
-            if same_file {
-                self.bytes -= entry.raster.rgba.len();
-            }
-            !same_file
+                && entry.target.name == target.name)
         });
-        while self.bytes + weight > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES {
-            let Some(entry) = self.entries.pop_front() else {
-                break;
-            };
-            self.bytes -= entry.raster.rgba.len();
-        }
-        self.bytes += weight;
-        self.entries.push_back(Cached {
-            target,
-            version,
-            raster,
-        });
+        self.entries.insert(
+            Cached {
+                target,
+                version,
+                raster,
+            },
+            weight,
+        );
     }
 }
 
@@ -261,16 +257,24 @@ fn load(
         source.verify(cancel)?;
         raster
     } else {
-        let bytes = source.read_image_bytes(cancel)?;
-        let decoded = decode_preview_image(
-            &bytes,
-            request.format,
-            PreviewSize::Fit {
-                width: target.size,
-                height: target.size,
-            },
-            cancel,
-        )?;
+        let size = PreviewSize::Fit {
+            width: target.size,
+            height: target.size,
+        };
+        let disk = source.image_disk_cache();
+        let cached = match disk.as_ref() {
+            Some(cache) => cache.load(request.format, size, cancel)?,
+            None => None,
+        };
+        let decoded = if let Some(cached) = cached {
+            cached
+        } else {
+            let bytes = source.read_image_bytes(cancel)?;
+            match disk.as_ref() {
+                Some(cache) => cache.decode(&bytes, request.format, size, cancel)?,
+                None => decode_preview_image(&bytes, request.format, size, cancel)?,
+            }
+        };
         Raster {
             width: decoded.image.width,
             height: decoded.image.height,
@@ -534,10 +538,10 @@ mod tests {
                 },
             );
         }
-        assert!(cache.bytes <= CACHE_BYTES);
+        assert!(cache.entries.bytes() <= CACHE_BYTES);
         assert!(cache.entries.len() <= CACHE_ENTRIES);
         assert_eq!(
-            cache.bytes,
+            cache.entries.bytes(),
             cache
                 .entries
                 .iter()

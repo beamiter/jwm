@@ -1,0 +1,126 @@
+use crate::Engine;
+use gstreamer::prelude::ElementExtManual;
+use gtk::prelude::*;
+use jwm_mpris::{Command, Controls, Snapshot};
+use std::cell::RefCell;
+
+/// One service follows the active video window, avoiding duplicate object
+/// registrations when the GTK application owns multiple independent players.
+pub struct MediaControls {
+    active: RefCell<Option<(Engine, gtk::glib::WeakRef<gtk::Window>)>>,
+    quit: Box<dyn Fn()>,
+}
+
+impl MediaControls {
+    pub fn new(quit: impl Fn() + 'static) -> Self {
+        Self {
+            active: RefCell::new(None),
+            quit: Box::new(quit),
+        }
+    }
+
+    pub fn deactivate(&self, engine: &Engine) {
+        let mut active = self.active.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|(current, _)| std::sync::Arc::ptr_eq(&current.inner, &engine.inner))
+        {
+            *active = None;
+        }
+    }
+
+    pub fn activate(&self, engine: &Engine, window: &impl IsA<gtk::Window>) {
+        *self.active.borrow_mut() = Some((engine.clone(), window.as_ref().downgrade()));
+    }
+}
+
+impl Controls for MediaControls {
+    fn snapshot(&self) -> Snapshot {
+        let active = self.active.borrow();
+        let Some((engine, _window)) = active
+            .as_ref()
+            .filter(|(_, window)| window.upgrade().is_some())
+        else {
+            return Snapshot::default();
+        };
+        let source = engine.inner.source.lock().ok();
+        let Some(source) = source.as_deref().and_then(Option::as_ref) else {
+            return Snapshot::default();
+        };
+        let mut seek = gstreamer::query::Seeking::new(gstreamer::Format::Time);
+        let can_seek = engine.inner.pipeline.query(&mut seek) && seek.result().0;
+        let duration = engine.duration();
+        Snapshot {
+            status: if engine.is_playing() {
+                "Playing"
+            } else if engine.is_paused() {
+                "Paused"
+            } else {
+                "Stopped"
+            },
+            track_id: Some(format!(
+                "/org/jwm/Video/process_{}/track_{}",
+                std::process::id(),
+                source.id
+            )),
+            uri: gtk::gio::File::for_path(&source.path).uri().to_string(),
+            title: source
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            length_us: (duration > 0.).then_some((duration * 1_000_000.) as i64),
+            position_us: (engine.position() * 1_000_000.) as i64,
+            volume: engine.inner.pipeline.property("volume"),
+            can_play: true,
+            can_seek,
+            ..Default::default()
+        }
+    }
+
+    fn command(&self, command: Command) -> Result<(), String> {
+        if matches!(command, Command::Quit) {
+            (self.quit)();
+            return Ok(());
+        }
+        let active = self.active.borrow();
+        let (engine, window) = active.as_ref().ok_or("No active video window")?;
+        if window.upgrade().is_none() {
+            return Err("Video window was closed".into());
+        }
+        match command {
+            Command::Play => engine.play(),
+            Command::Pause => {
+                if engine.is_playing() {
+                    engine.pause()
+                } else {
+                    Ok(())
+                }
+            }
+            Command::Toggle => {
+                if engine.is_playing() {
+                    engine.pause()
+                } else {
+                    engine.play()
+                }
+            }
+            Command::Stop => engine.stop(),
+            Command::SeekTo(position) => engine.seek(position as f64 / 1_000_000.),
+            Command::Volume(volume) => {
+                if !volume.is_finite() || !(0. ..=1.).contains(&volume) {
+                    return Err("Invalid volume".into());
+                }
+                engine.inner.pipeline.set_property("volume", volume);
+                Ok(())
+            }
+            Command::Raise => {
+                if let Some(window) = window.upgrade() {
+                    window.present();
+                }
+                Ok(())
+            }
+            Command::Quit => unreachable!(),
+        }
+    }
+}

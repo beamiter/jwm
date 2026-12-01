@@ -1,5 +1,6 @@
 use crate::neighbors_until_cancelled;
 use cairo::{Format, ImageSurface};
+use jwm_content_core::{ByteCache, FileVersion};
 use std::{
     fs::{self, File, OpenOptions},
     io::BufReader,
@@ -12,21 +13,26 @@ use std::{
     },
 };
 
+mod worker;
+pub use worker::decode_worker_entry;
+
 pub struct DecodedImage {
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
 }
 
-fn open_image_file(path: &Path) -> Result<File, String> {
-    let ordinary_file = |metadata: fs::Metadata| {
+const CHANGED_IMAGE: &str = "图片在载入期间已更改，请重新打开。";
+
+fn open_image_file(path: &Path) -> Result<(File, FileVersion), String> {
+    let ordinary_version = |metadata: fs::Metadata| {
         if metadata.is_file() {
-            Ok(())
+            Ok(FileVersion::from(&metadata))
         } else {
             Err("请选择普通图片文件。".to_string())
         }
     };
-    ordinary_file(fs::metadata(path).map_err(|error| error.to_string())?)?;
+    let selected = ordinary_version(fs::metadata(path).map_err(|error| error.to_string())?)?;
     // A replacement between metadata and open may no longer be a file.
     // In particular, opening a FIFO without a writer must not stall this
     // window's single decoder. Validate the already opened descriptor.
@@ -35,8 +41,21 @@ fn open_image_file(path: &Path) -> Result<File, String> {
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .map_err(|error| error.to_string())?;
-    ordinary_file(file.metadata().map_err(|error| error.to_string())?)?;
-    Ok(file)
+    let opened = ordinary_version(file.metadata().map_err(|error| error.to_string())?)?;
+    if selected != opened {
+        return Err(CHANGED_IMAGE.into());
+    }
+    Ok((file, opened))
+}
+
+fn verify_image_source(file: &File, path: &Path, version: FileVersion) -> Result<(), String> {
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    if FileVersion::from(&opened) != version
+        || !fs::metadata(path).is_ok_and(|current| FileVersion::from(&current) == version)
+    {
+        return Err(CHANGED_IMAGE.into());
+    }
+    Ok(())
 }
 
 /// Decoding and directory scanning run off the UI thread. Cap allocations so
@@ -46,9 +65,31 @@ pub fn decode(path: &Path) -> Result<DecodedImage, String> {
 }
 
 fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
+    decode_versioned_image(path, None).map(|(image, _)| image)
+}
+
+fn decode_versioned_image(
+    path: &Path,
+    speculative_budget: Option<u64>,
+) -> Result<(image::DynamicImage, FileVersion), String> {
+    let (source, version) = open_image_file(path)?;
+    let image = decode_source(
+        &source,
+        image::ImageFormat::from_path(path).ok(),
+        speculative_budget,
+    )?;
+    verify_image_source(&source, path, version)?;
+    Ok((image, version))
+}
+
+fn decode_source(
+    source: &File,
+    format: Option<image::ImageFormat>,
+    speculative_budget: Option<u64>,
+) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
-    let mut reader = image::ImageReader::new(BufReader::new(open_image_file(path)?));
-    if let Ok(format) = image::ImageFormat::from_path(path) {
+    let mut reader = image::ImageReader::new(BufReader::new(source));
+    if let Some(format) = format {
         reader.set_format(format);
     }
     let mut reader = reader
@@ -57,7 +98,7 @@ fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(speculative_budget.unwrap_or(256 * 1024 * 1024));
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
@@ -65,10 +106,72 @@ fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
         return Err("图片超过 6400 万像素，请选择较小的图片。".into());
     }
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;
+    validate_pixel_working_set(
+        width,
+        height,
+        decoder.total_bytes(),
+        decoder.color_type(),
+        orientation,
+    )?;
+    let output_bytes = u64::from(width) * u64::from(height) * 4;
+    if speculative_budget.is_some_and(|budget| {
+        output_bytes > PREFETCH_IMAGE_BYTES
+            || output_bytes * 2 > budget
+            || pixel_working_set(
+                width,
+                height,
+                decoder.total_bytes(),
+                decoder.color_type(),
+                orientation,
+            ) > budget
+    }) {
+        return Err("图片超出预取内存预算。".into());
+    }
     let mut image =
         image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
     image.apply_orientation(orientation);
     Ok(image)
+}
+
+// Decoder limits exclude the conversion and orientation buffers that we own.
+// Bound their simultaneous pixel storage before allocating the decoded image.
+fn validate_pixel_working_set(
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+    color: image::ColorType,
+    orientation: image::metadata::Orientation,
+) -> Result<(), String> {
+    if pixel_working_set(width, height, decoded_bytes, color, orientation) > 256 * 1024 * 1024 {
+        return Err("图片解码和显示所需的像素内存超过 256 MiB，请选择较小的图片。".into());
+    }
+    Ok(())
+}
+
+fn pixel_working_set(
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+    color: image::ColorType,
+    orientation: image::metadata::Orientation,
+) -> u64 {
+    use image::metadata::Orientation;
+    let rgba_bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    // DynamicImage::into_rgba8 moves an existing RGBA8 buffer, and the
+    // subsequent Cairo conversion premultiplies it in place.
+    let conversion_bytes = if color == image::ColorType::Rgba8 {
+        decoded_bytes
+    } else {
+        decoded_bytes.saturating_add(rgba_bytes)
+    };
+    let orientation_bytes = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => decoded_bytes.saturating_mul(2),
+        _ => decoded_bytes,
+    };
+    conversion_bytes.max(orientation_bytes)
 }
 
 fn decoded_rgba(image: image::DynamicImage) -> DecodedImage {
@@ -92,7 +195,7 @@ fn prepare_image(image: image::DynamicImage) -> PreparedImage {
         let value = u32::from_be_bytes([255, r, g, b]);
         pixels.extend_from_slice(&value.to_ne_bytes());
     }
-    PreparedImage(DecodedImage {
+    PreparedImage::from(DecodedImage {
         pixels,
         width,
         height,
@@ -100,7 +203,72 @@ fn prepare_image(image: image::DynamicImage) -> PreparedImage {
 }
 
 // Only worker-prepared native-endian pixels may cross into the Cairo path.
-struct PreparedImage(DecodedImage);
+struct PreparedImage {
+    pixels: PreparedPixels,
+    width: u32,
+    height: u32,
+}
+
+enum PreparedPixels {
+    Heap(Vec<u8>),
+    Mapping(worker::MappedPixels),
+}
+
+impl AsRef<[u8]> for PreparedPixels {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Mapping(bytes) => bytes.as_ref(),
+        }
+    }
+}
+
+impl AsMut<[u8]> for PreparedPixels {
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Mapping(bytes) => bytes.as_mut(),
+        }
+    }
+}
+
+impl From<DecodedImage> for PreparedImage {
+    fn from(image: DecodedImage) -> Self {
+        Self {
+            pixels: PreparedPixels::Heap(image.pixels),
+            width: image.width,
+            height: image.height,
+        }
+    }
+}
+
+const PREFETCH_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const PREFETCH_WORKING_BYTES: u64 = 64 * 1024 * 1024;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedImage {
+    path: PathBuf,
+    version: FileVersion,
+    image: PreparedImage,
+}
+
+impl CachedImage {
+    fn bytes(&self) -> usize {
+        self.image.pixels.as_ref().len()
+    }
+
+    fn is_current(&self) -> bool {
+        open_image_file(&self.path).is_ok_and(|(file, version)| {
+            version == self.version && verify_image_source(&file, &self.path, version).is_ok()
+        })
+    }
+}
+
+struct PrefetchWorker {
+    generation: u64,
+    receiver: Receiver<Option<CachedImage>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 type LoadResult = (Result<PreparedImage, String>, Option<PathBuf>, u64);
 struct ScanWorker {
@@ -134,6 +302,7 @@ pub(crate) struct Viewer {
     pub message: String,
     generation: u64,
     worker: Option<Receiver<LoadResult>>,
+    decode_cancelled: Option<Arc<AtomicBool>>,
     pending: Option<(PathBuf, bool, u64)>,
     scanner: Option<ScanWorker>,
     // The current single-file request owns a future scan before its
@@ -141,6 +310,9 @@ pub(crate) struct Viewer {
     scan_after_decode: bool,
     pending_scan: Option<(PathBuf, u64)>,
     deferred_navigation: DeferredNavigation,
+    cache: ByteCache<CachedImage>,
+    prefetch: Option<PrefetchWorker>,
+    prefetch_attempted: Vec<PathBuf>,
 }
 impl Viewer {
     pub fn new(paths: Vec<PathBuf>) -> Self {
@@ -159,11 +331,15 @@ impl Viewer {
                     .into(),
             generation: 0,
             worker: None,
+            decode_cancelled: None,
             pending: None,
             scanner: None,
             scan_after_decode: false,
             pending_scan: None,
             deferred_navigation: DeferredNavigation::default(),
+            cache: ByteCache::new(CACHE_BYTES, 2),
+            prefetch: None,
+            prefetch_attempted: Vec::new(),
         };
         this.open(paths);
         this
@@ -172,6 +348,7 @@ impl Viewer {
         if paths.is_empty() {
             return;
         }
+        self.cache.clear();
         self.paths = paths;
         self.index = 0;
         self.load(true);
@@ -216,6 +393,13 @@ impl Viewer {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
+        if let Some(cancelled) = &self.decode_cancelled {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(prefetch) = &self.prefetch {
+            prefetch.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.prefetch_attempted.clear();
         self.scan_after_decode = scan && self.paths.len() == 1;
         self.pending = Some((path.clone(), self.scan_after_decode, self.generation));
         self.pending_scan = None;
@@ -237,8 +421,15 @@ impl Viewer {
         };
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.decode_cancelled = Some(Arc::clone(&cancelled));
+        let cache_index = self.cache.iter().position(|entry| entry.path == path);
+        let cached = cache_index.and_then(|index| self.cache.remove(index));
         std::thread::spawn(move || {
-            let image = decode_image(&path).map(prepare_image);
+            let image = match cached {
+                Some(cached) if cached.is_current() => Ok(cached.image),
+                _ => worker::decode_for_view(&path, None, &cancelled).map(|(image, _)| image),
+            };
             let _ = tx.send((image, scan.then_some(path), generation));
         });
     }
@@ -281,11 +472,81 @@ impl Viewer {
         }
     }
     pub fn loading(&self) -> bool {
-        self.worker.is_some() || self.scanner.is_some()
+        self.worker.is_some() || self.scanner.is_some() || self.prefetch.is_some()
     }
     pub fn poll(&mut self) -> bool {
         let decoded = self.poll_decode();
-        self.poll_scan() || decoded
+        let scanned = self.poll_scan();
+        self.poll_prefetch();
+        self.start_prefetch();
+        scanned || decoded
+    }
+    fn poll_prefetch(&mut self) {
+        let Some(worker) = &self.prefetch else {
+            return;
+        };
+        let result = match worker.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            result => result,
+        };
+        let generation = worker.generation;
+        self.prefetch = None;
+        if generation == self.generation
+            && let Ok(Some(entry)) = result
+        {
+            let bytes = entry.bytes();
+            self.cache.insert(entry, bytes);
+        }
+    }
+    fn start_prefetch(&mut self) {
+        if self.prefetch.is_some()
+            || self.worker.is_some()
+            || self.image.is_none()
+            || self.scan_after_decode
+            || self.discovering_neighbors()
+            || self.paths.len() < 2
+        {
+            return;
+        }
+        let neighbors = [
+            Self::wrapped_index(self.index, 1, self.paths.len()),
+            Self::wrapped_index(self.index, -1, self.paths.len()),
+        ];
+        self.cache.retain(|entry| {
+            neighbors
+                .iter()
+                .any(|&index| self.paths[index] == entry.path)
+        });
+        let path = neighbors
+            .iter()
+            .map(|&index| &self.paths[index])
+            .find(|path| {
+                !self.prefetch_attempted.contains(path)
+                    && !self.cache.iter().any(|entry| &entry.path == *path)
+            })
+            .cloned();
+        let Some(path) = path else {
+            return;
+        };
+        self.prefetch_attempted.push(path.clone());
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.prefetch = Some(PrefetchWorker {
+            generation: self.generation,
+            receiver: rx,
+            cancelled: Arc::clone(&cancelled),
+        });
+        let budget = PREFETCH_WORKING_BYTES - self.cache.bytes() as u64;
+        std::thread::spawn(move || {
+            let result = worker::decode_for_view(&path, Some(budget), &cancelled)
+                .ok()
+                .map(|(image, version)| CachedImage {
+                    path,
+                    version,
+                    image,
+                });
+            let _ = tx.send(result);
+        });
     }
     fn poll_decode(&mut self) -> bool {
         let Some(worker) = &self.worker else {
@@ -296,6 +557,7 @@ impl Viewer {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(_) => {
                 self.worker = None;
+                self.decode_cancelled = None;
                 if self.pending.is_none() {
                     // The current decode will never produce a scan. An older
                     // worker's failure must not abandon the pending open.
@@ -308,6 +570,7 @@ impl Viewer {
             }
         };
         self.worker = None;
+        self.decode_cancelled = None;
         let (decoded, scan, generation) = result;
         if generation != self.generation {
             self.start();
@@ -473,6 +736,13 @@ impl Viewer {
 }
 fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
     for p in decoded.pixels.as_chunks_mut::<4>().0 {
+        if p[3] == 255 {
+            #[cfg(target_endian = "little")]
+            p.swap(0, 2);
+            #[cfg(target_endian = "big")]
+            p.rotate_right(1);
+            continue;
+        }
         let a = u32::from(p[3]);
         let value = (a << 24)
             | ((u32::from(p[0]) * a / 255) << 16)
@@ -480,10 +750,10 @@ fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
             | (u32::from(p[2]) * a / 255);
         p.copy_from_slice(&value.to_ne_bytes());
     }
-    PreparedImage(decoded)
+    decoded.into()
 }
 
-fn surface(PreparedImage(decoded): PreparedImage) -> Result<ImageSurface, String> {
+fn surface(decoded: PreparedImage) -> Result<ImageSurface, String> {
     ImageSurface::create_for_data(
         decoded.pixels,
         Format::ARgb32,
@@ -494,9 +764,212 @@ fn surface(PreparedImage(decoded): PreparedImage) -> Result<ImageSurface, String
     .map_err(|e| e.to_string())
 }
 
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        if let Some(cancelled) = &self.decode_cancelled {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(prefetch) = &self.prefetch {
+            prefetch.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cached_image(path: &Path) -> CachedImage {
+        let (image, version) = decode_versioned_image(path, None).unwrap();
+        CachedImage {
+            path: path.to_owned(),
+            version,
+            image: prepare_image(image),
+        }
+    }
+
+    #[test]
+    fn cached_pixels_are_moved_and_replacements_are_decoded_again() {
+        let path =
+            std::env::temp_dir().join(format!("jwm-viewer-cache-{}.png", std::process::id()));
+        image::RgbaImage::new(3, 2).save(&path).unwrap();
+        let mut viewer = Viewer::new(Vec::new());
+        let cached = cached_image(&path);
+        let allocation = cached.image.pixels.as_ref().as_ptr() as usize;
+        let weight = cached.bytes();
+        assert!(viewer.cache.insert(cached, weight));
+        viewer.paths.push(path.clone());
+        viewer.load(false);
+        let (result, _, _) = viewer
+            .worker
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            result.unwrap().pixels.as_ref().as_ptr() as usize,
+            allocation,
+            "cache hits transfer the original allocation"
+        );
+        assert!(viewer.cache.is_empty());
+
+        let cached = cached_image(&path);
+        let weight = cached.bytes();
+        assert!(viewer.cache.insert(cached, weight));
+        let replacement = path.with_extension("new.png");
+        image::RgbaImage::new(7, 4).save(&replacement).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        viewer.load(false);
+        let (result, _, _) = viewer
+            .worker
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let image = result.unwrap();
+        assert_eq!(
+            (image.width, image.height),
+            (7, 4),
+            "replacement invalidates cached pixels"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn neighbor_prefetch_settles_with_two_bounded_entries() {
+        use std::time::{Duration, Instant};
+        let directory =
+            std::env::temp_dir().join(format!("jwm-viewer-prefetch-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|index| directory.join(format!("{index}.png")))
+            .collect();
+        for path in &paths {
+            image::RgbaImage::new(3, 2).save(path).unwrap();
+        }
+        let mut viewer = Viewer::new(paths.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while viewer.loading() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!viewer.loading());
+        assert_eq!(viewer.cache.len(), 2);
+        assert!(viewer.cache.iter().all(|entry| entry.path != paths[0]));
+        assert!(viewer.cache.iter().map(CachedImage::bytes).sum::<usize>() <= CACHE_BYTES);
+        assert_eq!(viewer.prefetch_attempted.len(), 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn speculative_budget_is_checked_before_pixel_payload_and_old_results_are_dropped() {
+        let path = std::env::temp_dir().join(format!(
+            "jwm-viewer-prefetch-budget-{}.ppm",
+            std::process::id()
+        ));
+        fs::write(&path, b"P6\n3000 2000\n255\n").unwrap();
+        assert!(
+            matches!(decode_versioned_image(&path, Some(32 * 1024 * 1024)),
+            Err(message) if message.contains("预取内存预算"))
+        );
+        fs::remove_file(path).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "jwm-viewer-prefetch-stale-{}.png",
+            std::process::id()
+        ));
+        image::RgbaImage::new(1, 1).save(&path).unwrap();
+        let mut viewer = Viewer::new(Vec::new());
+        let (tx, rx) = mpsc::channel();
+        viewer.prefetch = Some(PrefetchWorker {
+            generation: viewer.generation,
+            receiver: rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        viewer.generation = viewer.generation.wrapping_add(1);
+        assert!(tx.send(Some(cached_image(&path))).is_ok());
+        viewer.poll_prefetch();
+        assert!(viewer.cache.is_empty() && viewer.prefetch.is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn working_set_includes_conversion_and_orientation_buffers() {
+        use image::ColorType::{Rgb8, Rgba8, Rgba16};
+        use image::metadata::Orientation;
+        let budget = 256 * 1024 * 1024;
+        assert!(
+            validate_pixel_working_set(4096, 4096, 4096 * 4096 * 8, Rgba16, Orientation::Rotate90)
+                .is_ok()
+        );
+        assert!(
+            validate_pixel_working_set(8192, 8192, budget, Rgba8, Orientation::NoTransforms)
+                .is_ok()
+        );
+        assert!(
+            validate_pixel_working_set(8192, 8192, budget, Rgba8, Orientation::Rotate90).is_err()
+        );
+        // A high-depth image fits together with Cairo pixels, but rotation
+        // requires two high-depth buffers alive at once.
+        assert!(
+            validate_pixel_working_set(
+                4096,
+                4096,
+                160 * 1024 * 1024,
+                Rgba16,
+                Orientation::NoTransforms
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_pixel_working_set(
+                4096,
+                4096,
+                160 * 1024 * 1024,
+                Rgba16,
+                Orientation::Rotate90
+            )
+            .is_err()
+        );
+        assert!(validate_pixel_working_set(1, 1, u64::MAX, Rgb8, Orientation::Rotate90).is_err());
+    }
+
+    #[test]
+    fn source_verification_detects_descriptor_changes_and_replacement() {
+        let dir = std::env::temp_dir().join(format!("jwm-viewer-version-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("image.png");
+        fs::write(&path, b"original").unwrap();
+        let (source, version) = open_image_file(&path).unwrap();
+        assert!(verify_image_source(&source, &path, version).is_ok());
+        fs::write(&path, b"longer content").unwrap();
+        assert_eq!(
+            verify_image_source(&source, &path, version),
+            Err(CHANGED_IMAGE.into())
+        );
+
+        let (source, version) = open_image_file(&path).unwrap();
+        let replacement = dir.join("replacement.png");
+        fs::write(&replacement, b"longer content").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            verify_image_source(&source, &path, version),
+            Err(CHANGED_IMAGE.into())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_pnm_is_rejected_before_reading_pixel_payload() {
+        let path =
+            std::env::temp_dir().join(format!("jwm-viewer-memory-{}.ppm", std::process::id()));
+        // RGB decoding alone fits the decoder's allocation limit, while the
+        // RGB buffer plus Cairo output exceeds the viewer's pixel budget.
+        fs::write(&path, b"P6\n8192 8192\n255\n").unwrap();
+        let result = decode(&path);
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(message) if message.contains("256 MiB")));
+    }
 
     #[test]
     fn prepared_rgb_and_alpha_match_the_reference_rgba_conversion() {
@@ -510,13 +983,13 @@ mod tests {
             image::DynamicImage::ImageRgb8(rgb),
             image::DynamicImage::ImageRgba8(rgba),
         ] {
-            let expected = prepare_surface_pixels(decoded_rgba(source.clone())).0;
-            let actual = prepare_image(source).0;
+            let expected = prepare_surface_pixels(decoded_rgba(source.clone()));
+            let actual = prepare_image(source);
             assert_eq!(
                 (actual.width, actual.height),
                 (expected.width, expected.height)
             );
-            assert_eq!(actual.pixels, expected.pixels);
+            assert_eq!(actual.pixels.as_ref(), expected.pixels.as_ref());
         }
     }
 
@@ -843,7 +1316,7 @@ mod tests {
         assert_eq!(viewer.index, 1);
         assert_eq!(viewer.collection_status(), "2 / 2");
         assert_eq!(viewer.dimensions(), (1., 3.));
-        assert!(!viewer.loading());
+        assert!(viewer.worker.is_none() && viewer.scanner.is_none());
     }
 
     #[test]
@@ -893,7 +1366,7 @@ mod tests {
         assert_eq!(viewer.index, 0);
         assert_eq!(viewer.collection_status(), "1 / 2");
         assert_eq!(viewer.dimensions(), (4., 1.));
-        assert!(!viewer.loading());
+        assert!(viewer.worker.is_none() && viewer.scanner.is_none());
     }
 
     #[test]
@@ -954,7 +1427,7 @@ mod tests {
             viewer.poll();
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(!viewer.loading());
+        assert!(viewer.worker.is_none() && viewer.scanner.is_none());
         assert_eq!(viewer.paths, paths);
         assert_eq!(viewer.dimensions(), (7., 2.));
 

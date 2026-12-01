@@ -1,0 +1,1362 @@
+use gtk::prelude::*;
+use jwm_music::{Library, QueueEntry, QueuePlayback, Track, audio::Engine};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+struct NowPlaying {
+    id: u64,
+    path: String,
+}
+#[derive(Clone, Copy)]
+struct NavigationProof {
+    current: i64,
+    neighbor: i64,
+    checked: Instant,
+}
+#[derive(Clone, Copy)]
+struct RestoreSeek {
+    generation: u64,
+    position: i64,
+    requested: bool,
+    started: Instant,
+    target_state: &'static str,
+}
+struct MusicControls {
+    engine: Rc<Engine>,
+    current: Rc<RefCell<Option<NowPlaying>>>,
+    generation: Rc<Cell<u64>>,
+    window: gtk::glib::WeakRef<gtk::ApplicationWindow>,
+    queue_active: Rc<Cell<Option<i64>>>,
+    next_proof: Rc<Cell<Option<NavigationProof>>>,
+    previous_proof: Rc<Cell<Option<NavigationProof>>>,
+    pending_transport: Rc<Cell<Option<(u64, &'static str)>>>,
+    jobs: mpsc::SyncSender<PlaybackJob>,
+    closing: Rc<Cell<bool>>,
+    restore_seek: Rc<Cell<Option<RestoreSeek>>>,
+}
+impl jwm_mpris::Controls for MusicControls {
+    fn snapshot(&self) -> jwm_mpris::Snapshot {
+        let current = self.current.borrow();
+        let metadata = self.engine.metadata();
+        let duration = self.engine.duration();
+        let mut snapshot = jwm_mpris::Snapshot {
+            status: self.engine.status(),
+            position_us: (self.engine.position() * 1_000_000.) as i64,
+            volume: self.engine.current_volume(),
+            can_play: self.engine.can_play(),
+            can_seek: self.engine.can_seek(),
+            length_us: (duration > 0. && duration < i64::MAX as f64 / 1_000_000.)
+                .then_some((duration * 1_000_000.) as i64),
+            ..Default::default()
+        };
+        if let Some(current) = current.as_ref() {
+            snapshot.track_id = Some(format!("/org/jwm/Music/track_{}", current.id));
+            snapshot.uri = gtk::gio::File::for_path(&current.path).uri().to_string();
+            snapshot.title = if metadata.title.is_empty() {
+                PathBuf::from(&current.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                metadata.title
+            };
+            snapshot.artists = if metadata.artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![metadata.artist]
+            };
+            snapshot.album = metadata.album;
+        }
+        snapshot
+    }
+    fn can_go_previous(&self) -> bool {
+        !self.closing.get()
+            && self.pending_transport.get().is_none()
+            && self.previous_proof.get().is_some_and(|proof| {
+                self.queue_active.get() == Some(proof.current)
+                    && proof.neighbor < proof.current
+                    && proof.checked.elapsed() < Duration::from_millis(1500)
+            })
+    }
+    fn previous(&self) -> Result<(), String> {
+        if !self.can_go_previous() {
+            return Err("No retrievable preceding queued track".into());
+        }
+        let before = self.queue_active.get().ok_or("No active music queue")?;
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.previous_proof.set(None);
+        self.next_proof.set(None);
+        self.pending_transport
+            .set(Some((generation, self.engine.status())));
+        if self
+            .jobs
+            .try_send(PlaybackJob::QueuePrevious(generation, before))
+            .is_err()
+        {
+            self.pending_transport.set(None);
+            return Err("Queue is busy. Try again.".into());
+        }
+        Ok(())
+    }
+    fn can_go_next(&self) -> bool {
+        !self.closing.get()
+            && self.pending_transport.get().is_none()
+            && self.next_proof.get().is_some_and(|proof| {
+                self.queue_active.get() == Some(proof.current)
+                    && proof.neighbor > proof.current
+                    && proof.checked.elapsed() < Duration::from_millis(1500)
+            })
+    }
+    fn next(&self) -> Result<(), String> {
+        if !self.can_go_next() {
+            return Err("No retrievable following queued track".into());
+        }
+        let after = self.queue_active.get().ok_or("No active music queue")?;
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.next_proof.set(None);
+        self.pending_transport
+            .set(Some((generation, self.engine.status())));
+        if self
+            .jobs
+            .try_send(PlaybackJob::QueueNext(generation, after))
+            .is_err()
+        {
+            self.pending_transport.set(None);
+            return Err("Queue is busy. Try again.".into());
+        }
+        Ok(())
+    }
+    fn command(&self, command: jwm_mpris::Command) -> Result<(), String> {
+        use jwm_mpris::Command;
+        if self.closing.get() && !matches!(command, Command::Raise | Command::Quit) {
+            return Err("Queued playback is being saved before closing".into());
+        }
+        match command {
+            Command::Play => {
+                if let Some(mut restore) = self.restore_seek.get() {
+                    restore.target_state = "Playing";
+                    self.restore_seek.set(Some(restore));
+                    return Ok(());
+                }
+                if let Some((id, _)) = self.pending_transport.get() {
+                    self.pending_transport.set(Some((id, "Playing")));
+                }
+                self.engine.play()
+            }
+            Command::Pause => {
+                if let Some(mut restore) = self.restore_seek.get() {
+                    restore.target_state = "Paused";
+                    self.restore_seek.set(Some(restore));
+                    return Ok(());
+                }
+                if let Some((id, _)) = self.pending_transport.get() {
+                    self.pending_transport.set(Some((id, "Paused")));
+                }
+                if self.engine.status() == "Stopped" {
+                    Ok(())
+                } else {
+                    self.engine.pause()
+                }
+            }
+            Command::Toggle => {
+                if let Some(mut restore) = self.restore_seek.get() {
+                    restore.target_state = if restore.target_state == "Playing" {
+                        "Paused"
+                    } else {
+                        "Playing"
+                    };
+                    self.restore_seek.set(Some(restore));
+                    return Ok(());
+                }
+                if let Some((id, state)) = self.pending_transport.get() {
+                    self.pending_transport.set(Some((
+                        id,
+                        if state == "Playing" {
+                            "Paused"
+                        } else {
+                            "Playing"
+                        },
+                    )));
+                }
+                if self.engine.playing() {
+                    self.engine.pause()
+                } else {
+                    self.engine.play()
+                }
+            }
+            Command::Stop => {
+                self.restore_seek.set(None);
+                self.generation.set(self.generation.get().wrapping_add(1));
+                self.pending_transport.set(None);
+                self.engine.stop();
+                Ok(())
+            }
+            Command::SeekTo(position) => {
+                self.restore_seek.set(None);
+                self.engine.seek(position as f64 / 1_000_000.)
+            }
+            Command::Volume(volume) => {
+                self.engine.volume(volume);
+                Ok(())
+            }
+            Command::Raise => {
+                if let Some(window) = self.window.upgrade() {
+                    window.present();
+                }
+                Ok(())
+            }
+            Command::Quit => {
+                let window = self.window.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+}
+enum Job {
+    Query(u64, String),
+    Add(PathBuf),
+    Scan(PathBuf),
+    Remove(PathBuf),
+}
+enum PlaybackJob {
+    Play(u64, PathBuf),
+    Open(u64, PathBuf),
+    QueueAdd(PathBuf),
+    QueueRemove(i64),
+    QueueClear,
+    QueuePlay(u64, Option<i64>),
+    QueueNext(u64, i64),
+    QueuePrevious(u64, i64),
+    QueueRead,
+    NavigationProbe(i64),
+    Checkpoint(QueuePlayback, bool),
+}
+enum Event {
+    Results(u64, Vec<Track>),
+    Roots(Vec<PathBuf>),
+    Changed(String),
+    Error(String),
+    Audio(
+        u64,
+        std::fs::File,
+        String,
+        Option<(i64, i64)>,
+        Option<QueuePlayback>,
+    ),
+    CheckpointDone(bool, Result<bool, String>),
+    Queue(Vec<QueueEntry>, String),
+    QueueEnded(u64),
+    NavigationProof(i64, Option<i64>, Option<i64>, Instant),
+    PlaybackError(u64, String),
+}
+fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Arc<AtomicBool>) {
+    let mut library = match Library::open_default() {
+        Ok(library) => Some(library),
+        Err(error) => {
+            if events.send(Event::Error(error.to_string())).is_err() {
+                return;
+            }
+            None
+        }
+    };
+    if let Some(library) = &library {
+        if events
+            .send(Event::Roots(library.roots().unwrap_or_default()))
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(tracks) = library.search("", 50)
+            && events.send(Event::Results(0, tracks)).is_err()
+        {
+            return;
+        }
+    }
+    while let Ok(job) = jobs.recv() {
+        let Some(library) = library.as_mut() else {
+            if events.send(Event::Error("Music library is unavailable. Check the state directory permissions and restart.".into())).is_err() { return; }
+            continue;
+        };
+        let result = match job {
+            Job::Query(id, query) => library
+                .search(&query, 50)
+                .map(|tracks| Event::Results(id, tracks)),
+            Job::Add(path) => library
+                .add_root(&path)
+                .map(|_| Event::Changed("Folder added. Select it and scan to index music.".into())),
+            Job::Remove(path) => library
+                .remove_root(&path)
+                .map(|_| Event::Changed("Folder removed from the library".into())),
+            Job::Scan(path) => library.scan(&path, &cancel).map(|summary| {
+                Event::Changed(format!(
+                    "Indexed {}, unchanged {}, removed {}, rejected {}",
+                    summary.indexed, summary.unchanged, summary.removed, summary.rejected
+                ))
+            }),
+        };
+        let changed = matches!(&result, Ok(Event::Changed(_)));
+        let event = result.unwrap_or_else(|error| Event::Error(error.to_string()));
+        if events.send(event).is_err() {
+            return;
+        }
+        if changed
+            && events
+                .send(Event::Roots(library.roots().unwrap_or_default()))
+                .is_err()
+        {
+            return;
+        }
+    }
+}
+fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<Event>) {
+    let mut library = Library::open_default();
+    if let Ok(library) = &library
+        && let Ok(queue) = library.queue()
+        && events.send(Event::Queue(queue, String::new())).is_err()
+    {
+        return;
+    }
+    if let Ok(library) = &library {
+        match library.restore_queue_playback() {
+            Ok(Some((saved, path, file))) => {
+                if events
+                    .send(Event::Audio(
+                        0,
+                        file,
+                        path.display().to_string(),
+                        Some((saved.queue_id, saved.session_epoch)),
+                        Some(saved),
+                    ))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(None) => (),
+            Err(error) => {
+                if events
+                    .send(Event::Error(format!(
+                        "Saved queued playback unavailable: {error}"
+                    )))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+    while let Ok(job) = jobs.recv() {
+        if let PlaybackJob::Checkpoint(saved, closing) = job {
+            let result = match library.as_mut() {
+                Ok(library) => library
+                    .save_queue_playback(&saved)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if events.send(Event::CheckpointDone(closing, result)).is_err() {
+                return;
+            }
+            continue;
+        }
+        let request_generation = match &job {
+            PlaybackJob::Play(id, _)
+            | PlaybackJob::Open(id, _)
+            | PlaybackJob::QueuePlay(id, _)
+            | PlaybackJob::QueueNext(id, _)
+            | PlaybackJob::QueuePrevious(id, _) => Some(*id),
+            _ => None,
+        };
+        let result = match job {
+            PlaybackJob::Open(id, path) => direct_open(id, path),
+            job => match library.as_mut() {
+                Ok(library) => queue_job(library, job),
+                Err(error) => Err(error.to_string().into()),
+            },
+        };
+        let audio = matches!(&result, Ok(Event::Audio(_, _, _, Some(_), _)));
+        if events
+            .send(result.unwrap_or_else(|error| match request_generation {
+                Some(id) => Event::PlaybackError(id, error.to_string()),
+                None => Event::Error(error.to_string()),
+            }))
+            .is_err()
+        {
+            return;
+        }
+        if audio
+            && let Ok(library) = &library
+            && let Ok(queue) = library.queue()
+            && events.send(Event::Queue(queue, String::new())).is_err()
+        {
+            return;
+        }
+    }
+}
+fn queue_job(library: &mut Library, job: PlaybackJob) -> jwm_music::Result<Event> {
+    match job {
+        PlaybackJob::Play(id, path) => library
+            .open_track(&path)
+            .map(|file| Event::Audio(id, file, path.display().to_string(), None, None)),
+        PlaybackJob::QueuePlay(generation, selected) => {
+            let source = library.open_queued_session(selected)?;
+            Ok(Event::Audio(
+                generation,
+                source.file,
+                source.path.display().to_string(),
+                Some((source.id, source.session_epoch)),
+                None,
+            ))
+        }
+        PlaybackJob::QueuePrevious(generation, before) => match library.previous_queued(before)? {
+            Some(previous) => {
+                queue_job(library, PlaybackJob::QueuePlay(generation, Some(previous)))
+            }
+            None => Err("No preceding queued track".into()),
+        },
+        PlaybackJob::QueueNext(generation, after) => match library.next_queued(after)? {
+            Some(next) => queue_job(library, PlaybackJob::QueuePlay(generation, Some(next))),
+            None => Ok(Event::QueueEnded(generation)),
+        },
+        PlaybackJob::QueueAdd(path) => {
+            library.enqueue(&path)?;
+            Ok(Event::Queue(
+                library.queue()?,
+                "Track added to queue".into(),
+            ))
+        }
+        PlaybackJob::QueueRemove(id) => {
+            library.remove_queued(id)?;
+            Ok(Event::Queue(
+                library.queue()?,
+                "Track removed from queue".into(),
+            ))
+        }
+        PlaybackJob::QueueClear => {
+            library.clear_queue()?;
+            Ok(Event::Queue(Vec::new(), "Queue cleared".into()))
+        }
+        PlaybackJob::NavigationProbe(after) => {
+            let next = library
+                .next_queued(after)?
+                .filter(|next| library.queued_available(*next));
+            let previous = library
+                .previous_queued(after)?
+                .filter(|id| library.queued_available(*id));
+            Ok(Event::NavigationProof(
+                after,
+                previous,
+                next,
+                Instant::now(),
+            ))
+        }
+        PlaybackJob::QueueRead => Ok(Event::Queue(library.queue()?, String::new())),
+        PlaybackJob::Checkpoint(_, _) => unreachable!("Checkpoint handled by playback worker"),
+        PlaybackJob::Open(_, _) => unreachable!("Explicit opens bypass the catalog"),
+    }
+}
+fn direct_open(id: u64, path: PathBuf) -> jwm_music::Result<Event> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err("Choose a local regular audio file".into());
+    }
+    Ok(Event::Audio(
+        id,
+        file,
+        path.display().to_string(),
+        None,
+        None,
+    ))
+}
+type ExternalOpen = Box<dyn Fn(PathBuf)>;
+fn main() -> gtk::glib::ExitCode {
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Music")
+        .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    let external: Rc<RefCell<Option<ExternalOpen>>> = Rc::new(RefCell::new(None));
+    {
+        let external = Rc::clone(&external);
+        app.connect_activate(move |app| {
+            if let Some(window) = app.active_window() {
+                window.present();
+                return;
+            }
+            *external.borrow_mut() = Some(open(app));
+        });
+    }
+    app.connect_open(move |app, files, _| {
+        if app.active_window().is_none() {
+            *external.borrow_mut() = Some(open(app));
+        }
+        if let Some(window) = app.active_window() {
+            window.present();
+        }
+        if let Some(path) = files.first().and_then(|file| file.path())
+            && let Some(open) = external.borrow().as_ref()
+        {
+            open(path);
+        }
+    });
+    app.run()
+}
+fn open(app: &gtk::Application) -> ExternalOpen {
+    let engine = match Engine::new(false) {
+        Ok(engine) => Rc::new(engine),
+        Err(error) => {
+            eprintln!("Cannot start JWM Music audio engine: {error}");
+            return Box::new(|_| ());
+        }
+    };
+    let (jobs, requests) = mpsc::sync_channel(8);
+    let (play_jobs, playback_requests) = mpsc::sync_channel(8);
+    let (events, replies) = mpsc::sync_channel(16);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let playback_events = events.clone();
+    std::thread::spawn(move || playback_worker(playback_requests, playback_events));
+    std::thread::spawn(move || worker(requests, events, worker_cancelled));
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("JWM Music")
+        .default_width(840)
+        .default_height(640)
+        .build();
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    layout.set_margin_top(16);
+    layout.set_margin_bottom(16);
+    layout.set_margin_start(16);
+    layout.set_margin_end(16);
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search titles, artists, albums or paths"));
+    let search_label = gtk::Label::new(Some("_Search music"));
+    search_label.set_use_underline(true);
+    search_label.set_xalign(0.);
+    search_label.set_mnemonic_widget(Some(&search));
+    layout.append(&search_label);
+    layout.append(&search);
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let roots = gtk::DropDown::from_strings(&[]);
+    roots.set_hexpand(true);
+    roots.set_tooltip_text(Some("Explicitly added music folders"));
+    let add = gtk::Button::with_label("Add folder");
+    let scan = gtk::Button::with_label("Scan folder");
+    let remove = gtk::Button::with_label("Remove folder");
+    let cancel = gtk::Button::with_label("Cancel scan");
+    for widget in [&add, &scan, &remove, &cancel] {
+        toolbar.append(widget);
+    }
+    layout.append(&roots);
+    layout.append(&toolbar);
+    let list = gtk::ListBox::new();
+    list.set_activate_on_single_click(false);
+    list.set_focusable(true);
+    let library_label = gtk::Label::new(Some("_Library"));
+    library_label.set_use_underline(true);
+    library_label.set_xalign(0.);
+    library_label.set_mnemonic_widget(Some(&list));
+    layout.append(&library_label);
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .child(&list)
+        .build();
+    layout.append(&scroll);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let play = gtk::Button::with_label("Play / Pause");
+    let stop = gtk::Button::with_label("Stop");
+    let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+    seek.set_draw_value(false);
+    seek.set_hexpand(true);
+    let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.01);
+    volume.set_value(1.);
+    volume.set_width_request(120);
+    volume.set_tooltip_text(Some("Volume"));
+    controls.append(&play);
+    controls.append(&stop);
+    controls.append(&seek);
+    controls.append(&volume);
+    layout.append(&controls);
+    let queue_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let enqueue = gtk::Button::with_label("Add selected to queue");
+    let queue_play = gtk::Button::with_label("Play queue");
+    let queue_next = gtk::Button::with_label("Next queued");
+    let queue_previous = gtk::Button::with_label("Previous queued");
+    let queue_remove = gtk::Button::with_label("Remove queued");
+    let queue_clear = gtk::Button::with_label("Clear queue");
+    for button in [
+        &enqueue,
+        &queue_play,
+        &queue_previous,
+        &queue_next,
+        &queue_remove,
+        &queue_clear,
+    ] {
+        queue_header.append(button);
+    }
+    layout.append(&queue_header);
+    let queue_list = gtk::ListBox::new();
+    queue_list.set_activate_on_single_click(false);
+    let queue_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(100)
+        .max_content_height(180)
+        .child(&queue_list)
+        .build();
+    layout.append(&queue_scroll);
+    let status = gtk::Label::new(Some(
+        "Add a music folder, then scan it. Double-click a track to play.",
+    ));
+    status.set_wrap(true);
+    status.set_xalign(0.);
+    layout.append(&status);
+    window.set_child(Some(&layout));
+    let tracks: Rc<RefCell<Vec<Track>>> = Rc::new(RefCell::new(Vec::new()));
+    let root_paths = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+    let generation = Rc::new(Cell::new(0u64));
+    let play_generation = Rc::new(Cell::new(0u64));
+    let current = Rc::new(RefCell::new(None));
+    let queue_entries = Rc::new(RefCell::new(Vec::<QueueEntry>::new()));
+    let queue_active = Rc::new(Cell::new(None::<i64>));
+    let queue_epoch = Rc::new(Cell::new(None::<i64>));
+    let next_proof = Rc::new(Cell::new(None::<NavigationProof>));
+    let previous_proof = Rc::new(Cell::new(None::<NavigationProof>));
+    let pending_transport = Rc::new(Cell::new(None::<(u64, &'static str)>));
+    let mut last_probe = Instant::now() - Duration::from_secs(1);
+    let restore_seek = Rc::new(Cell::new(None::<RestoreSeek>));
+    let closing = Rc::new(Cell::new(false));
+    let close_ready = Rc::new(Cell::new(false));
+    let mut last_checkpoint = Instant::now();
+    let media_controls = Rc::new(MusicControls {
+        engine: Rc::clone(&engine),
+        current: Rc::clone(&current),
+        generation: Rc::clone(&play_generation),
+        window: window.downgrade(),
+        queue_active: Rc::clone(&queue_active),
+        next_proof: Rc::clone(&next_proof),
+        previous_proof: Rc::clone(&previous_proof),
+        pending_transport: Rc::clone(&pending_transport),
+        jobs: play_jobs.clone(),
+        closing: Rc::clone(&closing),
+        restore_seek: Rc::clone(&restore_seek),
+    });
+    let mpris = jwm_mpris::Service::new(
+        "org.mpris.MediaPlayer2.jwm_music",
+        "JWM Music",
+        "org.jwm.Music",
+        media_controls.clone(),
+    )
+    .map_err(|error| eprintln!("System media controls unavailable: {error}"))
+    .ok();
+    let pending_query = Rc::new(RefCell::new(None::<String>));
+    let pending_seek = Rc::new(Cell::new(None::<f64>));
+    let updating_seek = Rc::new(Cell::new(false));
+    {
+        let generation = Rc::clone(&generation);
+        let pending = Rc::clone(&pending_query);
+        let list = list.clone();
+        search.connect_changed(move |search| {
+            list.set_sensitive(false);
+            generation.set(generation.get().wrapping_add(1));
+            *pending.borrow_mut() = Some(search.text().to_string());
+        });
+    }
+    {
+        let jobs = jobs.clone();
+        let status = status.clone();
+        let weak = window.downgrade();
+        add.connect_clicked(move |_| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let chooser = gtk::FileChooserNative::new(
+                Some("Add music folder"),
+                Some(&window),
+                gtk::FileChooserAction::SelectFolder,
+                Some("Add folder"),
+                Some("Cancel"),
+            );
+            let jobs = jobs.clone();
+            let status = status.clone();
+            chooser.connect_response(move |chooser, response| {
+                if response == gtk::ResponseType::Accept
+                    && let Some(path) = chooser.file().and_then(|file| file.path())
+                    && jobs.try_send(Job::Add(path)).is_err()
+                {
+                    status.set_text("Library is busy. Try adding the folder again.");
+                }
+                chooser.destroy();
+            });
+            chooser.show();
+        });
+    }
+    for (button, scanning) in [(&scan, true), (&remove, false)] {
+        let jobs = jobs.clone();
+        let cancelled = Arc::clone(&cancelled);
+        let paths = Rc::clone(&root_paths);
+        let roots = roots.clone();
+        let status = status.clone();
+        button.connect_clicked(move |_| {
+            let Some(path) = paths.borrow().get(roots.selected() as usize).cloned() else {
+                status.set_text("Add and select a music folder first");
+                return;
+            };
+            if scanning {
+                cancelled.store(false, Ordering::Relaxed);
+            }
+            let job = if scanning {
+                Job::Scan(path)
+            } else {
+                Job::Remove(path)
+            };
+            if jobs.try_send(job).is_err() {
+                status.set_text("Library is busy. Try again.");
+            } else if scanning {
+                status.set_text("Scanning music in the background…");
+            }
+        });
+    }
+    {
+        let cancelled = Arc::clone(&cancelled);
+        cancel.connect_clicked(move |_| cancelled.store(true, Ordering::Relaxed));
+    }
+    {
+        let jobs = play_jobs.clone();
+        let tracks = Rc::clone(&tracks);
+        let generation = Rc::clone(&play_generation);
+        let pending_transport = Rc::clone(&pending_transport);
+        let status = status.clone();
+        list.connect_row_activated(move |_, row| {
+            let tracks = tracks.borrow();
+            let Some(track) = tracks.get(row.index() as usize) else {
+                return;
+            };
+            generation.set(generation.get().wrapping_add(1));
+            pending_transport.set(None);
+            if jobs
+                .try_send(PlaybackJob::Play(
+                    generation.get(),
+                    PathBuf::from(&track.path),
+                ))
+                .is_err()
+            {
+                status.set_text("Library is busy. Try playing the track again.");
+            }
+        });
+    }
+    {
+        let list = list.clone();
+        let tracks = Rc::clone(&tracks);
+        let jobs = play_jobs.clone();
+        let status = status.clone();
+        enqueue.connect_clicked(move |_| {
+            if !list.is_sensitive() {
+                status.set_text("Wait for the current search results");
+                return;
+            }
+            let Some(row) = list.selected_row() else {
+                status.set_text("Select a library track to add");
+                return;
+            };
+            if let Some(track) = tracks.borrow().get(row.index() as usize)
+                && jobs
+                    .try_send(PlaybackJob::QueueAdd(PathBuf::from(&track.path)))
+                    .is_err()
+            {
+                status.set_text("Queue is busy. Try again.");
+            }
+        });
+    }
+    // The same button action is reachable from the library using Ctrl+Return.
+    {
+        let enqueue = enqueue.clone();
+        let play = play.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if key == gtk::gdk::Key::Return
+                && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            {
+                enqueue.emit_clicked();
+                gtk::glib::Propagation::Stop
+            } else if key == gtk::gdk::Key::p
+                && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            {
+                play.emit_clicked();
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(keys);
+    }
+    {
+        let jobs = play_jobs.clone();
+        let generation = Rc::clone(&play_generation);
+        let pending_transport = Rc::clone(&pending_transport);
+        let list = queue_list.clone();
+        let entries = Rc::clone(&queue_entries);
+        let status = status.clone();
+        queue_play.connect_clicked(move |_| {
+            generation.set(generation.get().wrapping_add(1));
+            pending_transport.set(None);
+            let selected = list.selected_row().and_then(|row| {
+                entries
+                    .borrow()
+                    .get(row.index() as usize)
+                    .map(|entry| entry.id)
+            });
+            let job = PlaybackJob::QueuePlay(generation.get(), selected);
+            if jobs.try_send(job).is_err() {
+                status.set_text("Queue is busy. Try again.");
+            }
+        });
+    }
+    {
+        let controls = Rc::clone(&media_controls);
+        let status = status.clone();
+        queue_previous.connect_clicked(move |_| {
+            if let Err(error) = jwm_mpris::Controls::previous(controls.as_ref()) {
+                status.set_text(&error);
+            }
+        });
+    }
+    {
+        let controls = Rc::clone(&media_controls);
+        let status = status.clone();
+        queue_next.connect_clicked(move |_| {
+            if let Err(error) = jwm_mpris::Controls::next(controls.as_ref()) {
+                status.set_text(&error);
+            }
+        });
+    }
+    {
+        let jobs = play_jobs.clone();
+        let generation = Rc::clone(&play_generation);
+        let pending_transport = Rc::clone(&pending_transport);
+        let entries = Rc::clone(&queue_entries);
+        let status = status.clone();
+        queue_list.connect_row_activated(move |_, row| {
+            if let Some(entry) = entries.borrow().get(row.index() as usize) {
+                generation.set(generation.get().wrapping_add(1));
+                pending_transport.set(None);
+                if jobs
+                    .try_send(PlaybackJob::QueuePlay(generation.get(), Some(entry.id)))
+                    .is_err()
+                {
+                    status.set_text("Queue is busy. Try again.");
+                }
+            }
+        });
+    }
+    {
+        let jobs = play_jobs.clone();
+        let list = queue_list.clone();
+        let entries = Rc::clone(&queue_entries);
+        let status = status.clone();
+        queue_remove.connect_clicked(move |_| {
+            if let Some(id) = list.selected_row().and_then(|row| {
+                entries
+                    .borrow()
+                    .get(row.index() as usize)
+                    .map(|entry| entry.id)
+            }) {
+                if jobs.try_send(PlaybackJob::QueueRemove(id)).is_err() {
+                    status.set_text("Queue is busy. Try again.");
+                }
+            } else {
+                status.set_text("Select a queued track to remove");
+            }
+        });
+    }
+    {
+        let jobs = play_jobs.clone();
+        let active = Rc::clone(&queue_active);
+        let status = status.clone();
+        queue_clear.connect_clicked(move |_| {
+            if jobs.try_send(PlaybackJob::QueueClear).is_err() {
+                status.set_text("Queue is busy. Try again.");
+            } else {
+                active.set(None);
+            }
+        });
+    }
+    {
+        let controls = Rc::clone(&media_controls);
+        let status = status.clone();
+        let list = list.clone();
+        let tracks = Rc::clone(&tracks);
+        let jobs = play_jobs.clone();
+        play.connect_clicked(move |_| {
+            if !controls.engine.can_play() && !list.is_sensitive() {
+                status.set_text("Wait for the current search results");
+                return;
+            }
+            if !controls.engine.can_play()
+                && let Some(track) = list.selected_row().and_then(|row| {
+                    tracks
+                        .borrow()
+                        .get(row.index() as usize)
+                        .map(|track| track.path.clone())
+                })
+            {
+                let id = controls.generation.get().wrapping_add(1);
+                controls.generation.set(id);
+                controls.pending_transport.set(None);
+                if jobs
+                    .try_send(PlaybackJob::Play(id, PathBuf::from(track)))
+                    .is_err()
+                {
+                    status.set_text("Playback is busy. Try again.");
+                }
+                return;
+            }
+            if let Err(error) =
+                jwm_mpris::Controls::command(controls.as_ref(), jwm_mpris::Command::Toggle)
+            {
+                status.set_text(&error);
+            }
+        });
+    }
+    {
+        let engine = Rc::clone(&engine);
+        let generation = Rc::clone(&play_generation);
+        let pending_transport = Rc::clone(&pending_transport);
+        let restore_seek = Rc::clone(&restore_seek);
+        stop.connect_clicked(move |_| {
+            generation.set(generation.get().wrapping_add(1));
+            pending_transport.set(None);
+            restore_seek.set(None);
+            engine.stop();
+        });
+    }
+    {
+        let engine = Rc::clone(&engine);
+        volume.connect_value_changed(move |slider| engine.volume(slider.value()));
+    }
+    {
+        let pending = Rc::clone(&pending_seek);
+        let updating = Rc::clone(&updating_seek);
+        seek.connect_value_changed(move |slider| {
+            if !updating.get() {
+                pending.set(Some(slider.value()));
+            }
+        });
+    }
+    {
+        let cancelled = Arc::clone(&cancelled);
+        let engine = Rc::clone(&engine);
+        let active = Rc::clone(&queue_active);
+        let queue_epoch = Rc::clone(&queue_epoch);
+        let closing = Rc::clone(&closing);
+        let ready = Rc::clone(&close_ready);
+        let restore = Rc::clone(&restore_seek);
+        let jobs = play_jobs.clone();
+        let status = status.clone();
+        let layout = layout.clone();
+        window.connect_close_request(move |_| {
+            if ready.get() || active.get().is_none() || restore.get().is_some() || !engine.settled()
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                engine.stop();
+                return gtk::glib::Propagation::Proceed;
+            }
+            if closing.get() {
+                return gtk::glib::Propagation::Stop;
+            }
+            let checkpoint = QueuePlayback {
+                queue_id: active.get().unwrap(),
+                session_epoch: queue_epoch.get().unwrap_or(-1),
+                position_us: (engine.position() * 1_000_000.) as i64,
+                state: engine.status().into(),
+            };
+            if jobs
+                .try_send(PlaybackJob::Checkpoint(checkpoint, true))
+                .is_err()
+            {
+                status.set_text("Playback is busy. Try closing again.");
+                return gtk::glib::Propagation::Stop;
+            }
+            closing.set(true);
+            layout.set_sensitive(false);
+            let _ = engine.pause();
+            status.set_text("Saving queued playback…");
+            gtk::glib::Propagation::Stop
+        });
+    }
+    let external_jobs = play_jobs.clone();
+    let external_generation = Rc::clone(&play_generation);
+    let external_transport = Rc::clone(&pending_transport);
+    let external_status = status.clone();
+    let weak = window.downgrade();
+    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+        if weak.upgrade().is_none() {
+            return gtk::glib::ControlFlow::Break;
+        }
+        let query = pending_query.borrow_mut().take();
+        if let Some(query) = query
+            && let Err(error) = jobs.try_send(Job::Query(generation.get(), query))
+        {
+            let job = match error {
+                mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+            };
+            if let Job::Query(_, query) = job {
+                *pending_query.borrow_mut() = Some(query);
+            }
+        }
+        for _ in 0..16 {
+            let Ok(event) = replies.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Results(id, found) if id == generation.get() => {
+                    while let Some(child) = list.first_child() {
+                        list.remove(&child);
+                    }
+                    for track in &found {
+                        let title = if track.title.is_empty() {
+                            PathBuf::from(&track.path)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            track.title.clone()
+                        };
+                        let label = gtk::Label::new(Some(&format!(
+                            "{}\n{}  ·  {}",
+                            title, track.artist, track.album
+                        )));
+                        label.set_xalign(0.);
+                        label.set_margin_top(8);
+                        label.set_margin_bottom(8);
+                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        label.set_tooltip_text(Some(&track.path));
+                        list.append(&label);
+                    }
+                    *tracks.borrow_mut() = found;
+                    list.select_row(list.row_at_index(0).as_ref());
+                    list.set_sensitive(true);
+                }
+                Event::Roots(paths) => {
+                    let selected = root_paths.borrow().get(roots.selected() as usize).cloned();
+                    let names: Vec<_> = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    roots.set_model(Some(&gtk::StringList::new(
+                        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )));
+                    if let Some(index) = selected
+                        .and_then(|selected| paths.iter().position(|path| *path == selected))
+                    {
+                        roots.set_selected(index as u32);
+                    }
+                    *root_paths.borrow_mut() = paths;
+                }
+                Event::Changed(message) => {
+                    let _ = play_jobs.try_send(PlaybackJob::QueueRead);
+                    status.set_text(&message);
+                    *pending_query.borrow_mut() = Some(search.text().to_string());
+                }
+                Event::Queue(entries, message) => {
+                    next_proof.set(None);
+                    previous_proof.set(None);
+                    last_probe = Instant::now() - Duration::from_secs(1);
+                    let selected = queue_list.selected_row().and_then(|row| {
+                        queue_entries
+                            .borrow()
+                            .get(row.index() as usize)
+                            .map(|entry| entry.id)
+                    });
+                    while let Some(child) = queue_list.first_child() {
+                        queue_list.remove(&child);
+                    }
+                    for entry in &entries {
+                        let title = if entry.title.is_empty() {
+                            entry.path.clone()
+                        } else {
+                            entry.title.clone()
+                        };
+                        let label = gtk::Label::new(Some(&format!(
+                            "{}{}{}",
+                            if entry.current { "▶ " } else { "" },
+                            title,
+                            if entry.unchanged {
+                                ""
+                            } else {
+                                " — changed; add again"
+                            }
+                        )));
+                        label.set_xalign(0.);
+                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        label.set_tooltip_text(Some(&entry.path));
+                        queue_list.append(&label);
+                    }
+                    queue_list.unselect_all();
+                    let selected = selected.or_else(|| {
+                        entries
+                            .iter()
+                            .find(|entry| entry.current)
+                            .map(|entry| entry.id)
+                    });
+                    if let Some(index) =
+                        selected.and_then(|id| entries.iter().position(|entry| entry.id == id))
+                    {
+                        queue_list.select_row(queue_list.row_at_index(index as i32).as_ref());
+                    }
+                    *queue_entries.borrow_mut() = entries;
+                    if !message.is_empty() {
+                        status.set_text(&message);
+                    }
+                }
+                Event::NavigationProof(after, previous, next, checked)
+                    if queue_active.get() == Some(after) =>
+                {
+                    previous_proof.set(previous.map(|next| NavigationProof {
+                        current: after,
+                        neighbor: next,
+                        checked,
+                    }));
+                    next_proof.set(next.map(|next| NavigationProof {
+                        current: after,
+                        neighbor: next,
+                        checked,
+                    }));
+                }
+                Event::PlaybackError(id, message) if id == play_generation.get() => {
+                    pending_transport.set(None);
+                    next_proof.set(None);
+                    previous_proof.set(None);
+                    status.set_text(&message);
+                }
+                Event::QueueEnded(id) if id == play_generation.get() => {
+                    pending_transport.set(None);
+                    engine.stop();
+                    queue_active.set(None);
+                    status.set_text("Queue finished");
+                }
+                Event::CheckpointDone(true, result) => {
+                    closing.set(false);
+                    match result {
+                        Ok(_) => {
+                            close_ready.set(true);
+                            if let Some(window) = weak.upgrade() {
+                                window.close();
+                            }
+                            return gtk::glib::ControlFlow::Break;
+                        }
+                        Err(error) => {
+                            close_ready.set(true);
+                            layout.set_sensitive(true);
+                            status.set_text(&format!(
+                                "Could not save playback: {error}. Close again to exit."
+                            ));
+                        }
+                    }
+                }
+                Event::CheckpointDone(false, result) => {
+                    if result.is_ok() && !closing.get() {
+                        close_ready.set(false);
+                    }
+                }
+                Event::Error(message) => status.set_text(&message),
+                Event::Audio(id, file, path, queued, saved)
+                    if id == play_generation.get() && !closing.get() =>
+                {
+                    if let Some(saved) = saved {
+                        let transport = if saved.state == "Stopped" {
+                            "Stopped"
+                        } else {
+                            "Paused"
+                        };
+                        pending_transport.set(Some((id, transport)));
+                        if saved.position_us > 0 && transport != "Stopped" {
+                            restore_seek.set(Some(RestoreSeek {
+                                generation: id,
+                                position: saved.position_us,
+                                requested: false,
+                                started: Instant::now(),
+                                target_state: "Paused",
+                            }));
+                        }
+                    }
+                    queue_active.set(queued.map(|(id, _)| id));
+                    queue_epoch.set(queued.map(|(_, epoch)| epoch));
+                    let transport = pending_transport
+                        .take()
+                        .filter(|(generation, _)| *generation == id)
+                        .map(|(_, state)| state)
+                        .unwrap_or("Playing");
+                    next_proof.set(None);
+                    previous_proof.set(None);
+                    last_probe = Instant::now() - Duration::from_secs(1);
+                    match engine.open_in_state(file, transport) {
+                        Ok(()) => {
+                            *current.borrow_mut() = Some(NowPlaying {
+                                id,
+                                path: path.clone(),
+                            });
+                            status.set_text(&path);
+                        }
+                        Err(error) => status.set_text(&error),
+                    }
+                }
+                _ => (),
+            }
+        }
+        if let Some(mut restore) = restore_seek.get() {
+            if restore.generation != play_generation.get() {
+                restore_seek.set(None);
+            } else if restore.started.elapsed() > Duration::from_secs(5) {
+                restore_seek.set(None);
+                engine.stop();
+                status.set_text("Saved playback position could not be restored");
+            } else if !restore.requested && engine.can_seek() {
+                if restore.position as f64 >= engine.duration() * 1_000_000. {
+                    restore_seek.set(None);
+                    engine.stop();
+                    status.set_text("Saved queued track was already at its end");
+                } else {
+                    match engine.seek(restore.position as f64 / 1_000_000.) {
+                        Ok(()) => {
+                            restore.requested = true;
+                            restore_seek.set(Some(restore));
+                        }
+                        Err(error) => {
+                            restore_seek.set(None);
+                            engine.stop();
+                            status.set_text(&error);
+                        }
+                    }
+                }
+            } else if restore.requested
+                && ((engine.position() * 1_000_000.) as i64).abs_diff(restore.position) <= 300_000
+            {
+                restore_seek.set(None);
+                if restore.target_state == "Playing"
+                    && let Err(error) = engine.play()
+                {
+                    status.set_text(&error);
+                }
+            }
+        }
+        if last_checkpoint.elapsed() >= Duration::from_secs(1)
+            && !closing.get()
+            && restore_seek.get().is_none()
+            && engine.settled()
+        {
+            if let Some(id) = queue_active.get() {
+                let saved = QueuePlayback {
+                    queue_id: id,
+                    session_epoch: queue_epoch.get().unwrap_or(-1),
+                    position_us: (engine.position() * 1_000_000.) as i64,
+                    state: engine.status().into(),
+                };
+                let _ = play_jobs.try_send(PlaybackJob::Checkpoint(saved, false));
+            }
+            last_checkpoint = Instant::now();
+        }
+        let was_playing = engine.playing();
+        if let Some(message) = engine.poll() {
+            status.set_text(&message);
+        }
+        if engine.take_finished()
+            && was_playing
+            && restore_seek.get().is_none()
+            && let Some(after) = queue_active.get()
+        {
+            play_generation.set(play_generation.get().wrapping_add(1));
+            pending_transport.set(Some((play_generation.get(), "Playing")));
+            if play_jobs
+                .try_send(PlaybackJob::QueueNext(play_generation.get(), after))
+                .is_err()
+            {
+                pending_transport.set(None);
+                status.set_text("Queue is busy. Select Next queued to continue.");
+            }
+        }
+        if let Some(seconds) = pending_seek.take() {
+            restore_seek.set(None);
+            match engine.seek(seconds) {
+                Ok(()) => {
+                    if let Some(service) = &mpris {
+                        service.expect_seek((seconds * 1_000_000.) as i64);
+                    }
+                }
+                Err(error) => status.set_text(&error),
+            }
+        }
+        if last_probe.elapsed() >= Duration::from_millis(500) {
+            if let Some(after) = queue_active.get() {
+                let _ = play_jobs.try_send(PlaybackJob::NavigationProbe(after));
+            }
+            last_probe = Instant::now();
+        }
+        queue_next.set_sensitive(jwm_mpris::Controls::can_go_next(media_controls.as_ref()));
+        queue_previous.set_sensitive(jwm_mpris::Controls::can_go_previous(
+            media_controls.as_ref(),
+        ));
+        if let Some(service) = &mpris {
+            service.publish();
+        }
+        if (volume.value() - engine.current_volume()).abs() > 0.0001 {
+            volume.set_value(engine.current_volume());
+        }
+        updating_seek.set(true);
+        seek.set_range(0., engine.duration().max(1.));
+        seek.set_value(engine.position());
+        updating_seek.set(false);
+        play.set_label(if engine.playing() { "Pause" } else { "Play" });
+        gtk::glib::ControlFlow::Continue
+    });
+    window.present();
+    Box::new(move |path| {
+        external_generation.set(external_generation.get().wrapping_add(1));
+        external_transport.set(None);
+        if external_jobs
+            .try_send(PlaybackJob::Open(external_generation.get(), path))
+            .is_err()
+        {
+            external_status.set_text("Library is busy. Try opening the file again.");
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_open_is_independent_of_catalog_and_refuses_nonregular_files() {
+        let root = std::env::temp_dir().join(format!("jwm-music-direct-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("unindexed.wav");
+        std::fs::write(&path, b"explicit user file").unwrap();
+        assert!(matches!(
+            direct_open(1, path.clone()),
+            Ok(Event::Audio(1, _, _, None, None))
+        ));
+        let link = root.join("link.wav");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(direct_open(2, link).is_err());
+        assert!(direct_open(3, root.clone()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

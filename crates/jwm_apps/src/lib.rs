@@ -50,7 +50,12 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
 
 pub fn note_title(text: &str) -> String {
     text.lines()
-        .find(|line| !line.trim().is_empty())
+        .find(|line| {
+            !line.trim().is_empty()
+                && !((line.starts_with("<!-- jwm-document-id: ")
+                    || line.starts_with("<!-- jwm-tags: "))
+                    && line.ends_with(" -->"))
+        })
         .map(|line| line.trim().chars().take(48).collect())
         .unwrap_or_else(|| "未命名备忘录".into())
 }

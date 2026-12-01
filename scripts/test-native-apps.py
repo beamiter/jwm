@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native Cairo windows on private Xvfb and D-Bus sessions.
 
-Requires Xvfb, xdotool, xprop (x11-utils), ImageMagick, D-Bus, cc and Pillow. Never
+Requires Xvfb, xdotool, xprop (x11-utils), xclip, ImageMagick, D-Bus, cc and Pillow. Never
 uses the user's display, session bus, notes, or application defaults. Build the
 apps before running.
 """
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def require_tools():
     # Check before starting any session: a missing probe must not look like an
     # application that never created its window.
-    for tool in ("dbus-run-session", "Xvfb", "xdotool", "xprop", "import", "cc"):
+    for tool in ("dbus-run-session", "Xvfb", "xdotool", "xprop", "xclip", "import", "cc"):
         if not shutil.which(tool):
             raise SystemExit(f"Required tool unavailable: {tool}")
 
@@ -89,7 +89,9 @@ def main():
                     args.evidence_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(work / "apps.log", args.evidence_dir / "apps.log")
                     subprocess.run(["import", "-window", "root", str(args.evidence_dir / "failure.png")], env=env)
-                saved = {str(path.relative_to(work)): path.read_text() for path in work.glob("data/jwm/notes/*.txt")}
+                saved = {str(path.relative_to(work)): path.read_text(errors="replace")
+                         for path in work.glob("data/jwm/notes/*")
+                         if path.is_file() and path.suffix.lower() in (".txt", ".md", ".markdown")}
                 owned = [(process.pid, process.poll(), Path(process.args[0]).name)
                          for process in processes[-12:]]
                 try:
@@ -171,13 +173,13 @@ def main():
                 focus(notes_window)
                 type_text("Shopping\nmilk")
                 notes_dir = work / "data/jwm/notes"
-                wait(lambda: any(path.read_text() == "Shopping\nmilk" for path in notes_dir.glob("*.txt")),
+                wait(lambda: any(path.read_text() == "Shopping\nmilk" for path in notes_dir.glob("*.md")),
                      "Notebook did not automatically save")
                 key("ctrl+a", "ctrl+c", "ctrl+End", "Return", "ctrl+v")
-                wait(lambda: any(path.read_text() == "Shopping\nmilk\nShopping\nmilk" for path in notes_dir.glob("*.txt")),
+                wait(lambda: any(path.read_text() == "Shopping\nmilk\nShopping\nmilk" for path in notes_dir.glob("*.md")),
                      "Clipboard copy/paste failed")
                 key("ctrl+z", "ctrl+z")
-                wait(lambda: any(path.read_text() == "Shopping\nmilk" for path in notes_dir.glob("*.txt")),
+                wait(lambda: any(path.read_text() == "Shopping\nmilk" for path in notes_dir.glob("*.md")),
                      "Undo did not restore the note")
                 # Desktop activation must focus the existing notebook.
                 activated = launch("jwm-notes")
@@ -185,8 +187,8 @@ def main():
                 assert len(command("xdotool", "search", "--onlyvisible", "--class", "org.jwm.Notes").splitlines()) == 1
                 key("ctrl+n")
                 type_text("Second note")
-                wait(lambda: len(list(notes_dir.glob("*.txt"))) == 2 and
-                     any(path.read_text() == "Second note" for path in notes_dir.glob("*.txt")),
+                wait(lambda: len(list(notes_dir.glob("*.md"))) == 2 and
+                     any(path.read_text() == "Second note" for path in notes_dir.glob("*.md")),
                      "New note did not save independently")
                 if args.evidence_dir:
                     args.evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -202,7 +204,7 @@ def main():
 
                 # Managed notes offer the same guarded recovery automatically
                 # after a debounce; no explicit Ctrl+S is sent in this case.
-                primary = next(path for path in notes_dir.glob("*.txt") if path.read_text() == "Second note")
+                primary = next(path for path in notes_dir.glob("*.md") if path.read_text() == "Second note")
                 existing = primary.with_name(f"{primary.stem} (恢复副本){primary.suffix}")
                 # Launch before putting any other note into the notebook: the
                 # notebook opens the newest available note by default.
@@ -297,22 +299,96 @@ def main():
                 assert changed.read_text() == f"Updated {token}"
                 print("Managed Notes result switch, saved source and refreshed external note: PASS", flush=True)
 
-                before_new = set(notes_dir.glob("*.txt"))
+                before_new = set(notes_dir.glob("*.md"))
                 key("End")
                 type_text(" dirty")
                 key("ctrl+n")
 
                 def created_note():
-                    added = set(notes_dir.glob("*.txt")) - before_new
+                    added = set(notes_dir.glob("*.md")) - before_new
                     return next(iter(added)) if len(added) == 1 else None
 
                 created = wait(created_note, "Filtered Ctrl+N did not create exactly one note")
                 assert changed.read_bytes() == f"Updated {token} dirty".encode()
+                assert created.suffix == ".md"
                 assert created.read_bytes() == b"", "New notebook file was not empty"
                 type_text("Fresh editor accepts input")
                 wait(lambda: created.read_bytes() == b"Fresh editor accepts input",
                      "Ctrl+N did not return focus to the new note editor")
-                assert set(notes_dir.glob("*.txt")) - before_new == {created}
+                assert set(notes_dir.glob("*.md")) - before_new == {created}
+                key("ctrl+shift+l")
+                wait(lambda: "<!-- jwm-document-id: " in created.read_text(),
+                     "Copy Link did not persist a stable document ID")
+                identified = created.read_text()
+                identity = re.search(r"<!-- jwm-document-id: ([0-9a-f]{32}) -->", identified).group(1)
+                expected_link = f"[[id:{identity}|Fresh editor accepts input]]"
+
+                def published_clipboard():
+                    try:
+                        copied = command("xclip", "-selection", "clipboard", "-out", timeout=1)
+                        return copied if copied == expected_link else None
+                    except subprocess.TimeoutExpired:
+                        return False
+
+                # The footer is durable before indexing finishes. Only the
+                # actual clipboard response proves the copy worker was applied.
+                observed_link = wait(published_clipboard, "Stable wiki link was not published to CLIPBOARD")
+                if args.evidence_dir:
+                    (args.evidence_dir / "notes-knowledge-clipboard.txt").write_text(observed_link)
+                assert created.read_text().count("<!-- jwm-document-id: ") == 1
+                before_source = set(notes_dir.glob("*.md"))
+                key("ctrl+n")
+                type_text("Knowledge source\n")
+                key("ctrl+v")
+                def knowledge_source():
+                    paths = set(notes_dir.glob("*.md")) - before_source
+                    return next(iter(paths)) if len(paths) == 1 else None
+                source = wait(knowledge_source, "Knowledge source was not created")
+                wait(lambda: "[[id:" in source.read_text(), "Stable wiki link did not paste/save")
+                key("ctrl+End", "ctrl+Return")
+                wait(lambda: find_window(command, "Fresh editor accepts input.*JWM 备忘录") == notes_window,
+                     "Follow stable wiki link did not open the target")
+                key("ctrl+shift+b")
+
+                def painted_backlink_results():
+                    frame = screenshot(notes_window, timeout=2)
+                    # Default isolated chrome puts the body at y=108. A
+                    # completed backlink view paints the ID query and one
+                    # source row, with no second row. Pending/old results
+                    # cannot satisfy all three content witnesses.
+                    def bright(rect):
+                        return sum(min(pixel) > 200 for pixel in frame.crop(rect).getdata())
+                    return (bright((20, 128, 220, 150)) > 15
+                            and bright((20, 176, 220, 204)) > 15
+                            and bright((20, 224, 220, 252)) == 0)
+
+                wait(painted_backlink_results, "Backlink query and sole result did not paint")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-backlinks-ready.png")
+                key("Down", "Return")
+                wait(lambda: find_window(command, "Knowledge source.*JWM 备忘录") == notes_window,
+                     "Backlinks did not navigate to the source")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-knowledge.png")
+                print("Notes stable wiki link creation, clipboard follow and backlink navigation: PASS", flush=True)
+                key("ctrl+End")
+                type_text("\n<!-- jwm-tags: work -->\n")
+                wait(lambda: "<!-- jwm-tags: work -->" in source.read_text(), "Portable tags did not save")
+                decoy = notes_dir / "tag-code-decoy.md"
+                decoy.write_text("Knowledge decoy\n```markdown\n<!-- jwm-tags: work -->\n```\n")
+                key("ctrl+f", "ctrl+a")
+                type_text("Knowledge decoy")
+                key("Down", "Return")
+                wait(lambda: find_window(command, "Knowledge decoy.*JWM 备忘录") == notes_window,
+                     "Normal notebook Ctrl+F search changed its literal semantics")
+                key("ctrl+f", "ctrl+a")
+                type_text("tag:work knowledge")
+                key("Down", "Return")
+                wait(lambda: find_window(command, "Knowledge source.*JWM 备忘录") == notes_window,
+                     "Tag-filtered search failed or included code-example metadata")
+                if args.evidence_dir:
+                    screenshot(notes_window).save(args.evidence_dir / "notes-tags.png")
+                print("Notes portable tag save, ordinary Ctrl+F and tag-filtered navigation excluding code examples: PASS", flush=True)
                 key("ctrl+w")
                 wait(lambda: notebook.poll() is not None, "Notebook result and creation smoke did not close")
                 print("Managed Notes dirty Ctrl+N with active filter, exact saved bytes and editor focus: PASS",
@@ -324,7 +400,7 @@ def main():
                 manual_source = notes_dir / "manual-save-source.txt"
                 manual_source.write_text("Manual save original")
                 # Make it newest independently of the runner's wall clock.
-                newest = max(p.stat().st_mtime_ns for p in notes_dir.glob("*.txt"))
+                newest = max(p.stat().st_mtime_ns for p in notes_dir.iterdir() if p.is_file())
                 os.utime(manual_source, ns=(newest + 1, newest + 1))
                 armed = work / "manual-save-scan-armed"
                 entered = work / "manual-save-scan-entered"
@@ -359,6 +435,38 @@ def main():
                     release.touch()
                 print("Notes manual save persisted and accepted close while the notebook scan was held: PASS",
                       flush=True)
+
+                # The knowledge worker enumerates via an opened directory FD.
+                # The gate resolves that FD path and holds only this fixture.
+                manual_source.write_text("Knowledge held")
+                knowledge_arm = work / "knowledge-arm"
+                knowledge_entered = work / "knowledge-entered"
+                knowledge_release = work / "knowledge-release"
+                knowledge_env = dict(env, LD_PRELOAD=str(scan_gate),
+                                     JWM_TEST_SCAN_DIRECTORY=str(notes_dir),
+                                     JWM_TEST_SCAN_ARM=str(knowledge_arm),
+                                     JWM_TEST_SCAN_ENTERED=str(knowledge_entered),
+                                     JWM_TEST_SCAN_RELEASE=str(knowledge_release))
+                held = subprocess.Popen([binary_dir / "jwm-notes"], env=knowledge_env,
+                                        stdout=log, stderr=log)
+                processes.append(held)
+                try:
+                    held_window = window("Knowledge held.*JWM 备忘录")
+                    focus(held_window)
+                    knowledge_arm.touch()
+                    key("ctrl+shift+l")
+                    wait(knowledge_entered.exists, "Knowledge index did not reach the held scan")
+                    type_text("Held input")
+                    key("ctrl+s")
+                    wait(lambda: "Held input" in manual_source.read_text(),
+                         "Knowledge scan blocked input or saving")
+                    key("ctrl+w")
+                    wait(lambda: held.poll() is not None,
+                         "Knowledge scan blocked clean window close")
+                    assert held.returncode == 0
+                finally:
+                    knowledge_release.touch()
+                print("Notes accepted edits, explicit save and close during a held knowledge scan: PASS", flush=True)
 
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"

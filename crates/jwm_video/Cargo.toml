@@ -1,0 +1,28 @@
+[package]
+name = "jwm-video"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Native GTK4 and GStreamer video player"
+
+[workspace]
+exclude = ["vendor/gst-plugin-gtk4"]
+
+[dependencies]
+serde_json = "1"
+gst-plugin-gtk4 = { version = "=0.15.2", default-features = false, features = ["static", "x11glx", "x11egl", "waylandegl"] }
+jwm_mpris = { path = "../jwm_mpris" }
+jwm_content_core = { path = "../jwm_content_core" }
+libc = "0.2"
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+gtk = { package = "gtk4", version = "0.11.4" }
+gstreamer = { version = "0.25", features = ["v1_20"] }
+gstreamer-app = { version = "0.25", features = ["v1_20"] }
+gstreamer-video = { version = "0.25", features = ["v1_20"] }
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+gst-plugin-gtk4 = { path = "vendor/gst-plugin-gtk4" }

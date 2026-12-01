@@ -1,0 +1,78 @@
+# JWM Music library
+
+An opt-in local audio catalog with a persistent SQLite WAL database and FTS5 search. The reusable Rust `Library` API and `jwm-music-library` command share registration, indexing, querying and removal behavior.
+
+Build and use the command from the repository root. Install `ffprobe` for metadata extraction.
+
+```sh
+cargo build --release --manifest-path crates/jwm_music/Cargo.toml
+crates/jwm_music/target/release/jwm-music-library add-root "$HOME/Music"
+crates/jwm_music/target/release/jwm-music-library scan "$HOME/Music"
+crates/jwm_music/target/release/jwm-music-library search 'artist words'
+crates/jwm_music/target/release/jwm-music-library roots
+crates/jwm_music/target/release/jwm-music-library remove-root "$HOME/Music"
+```
+
+The default database resides in `$XDG_STATE_HOME/jwm/music/library.sqlite3`, falling back to `$HOME/.local/state/jwm/music/library.sqlite3`. Its directory must be private and owned by the current user. Use `--database PATH` before a command to select a separate database. Commands print JSON. Query text matches literal words across the observed title, artist, album and full path, with at most 50 CLI results.
+
+Adding a root records explicit scan consent. Scanning runs on demand and compares device, inode, size, modification and change timestamps to reuse unchanged metadata. Completed scans replace changed metadata and remove absent tracks. Cancelling or failing a scan rolls its database changes back. Removing a root deletes the catalog entries and preserves the audio files, including when the root directory has already disappeared.
+
+Directory traversal uses opened parent descriptors, refuses symlinks and skips other devices. Metadata extraction receives an opened regular file through standard input. `ffprobe` uses local file protocols, a three-second timeout, a 64 KiB output limit, 512 MiB address-space limit and two-second CPU limit. It extracts actual embedded title, artist, album and duration. Missing tags remain empty. Up to 32 extraction diagnostics accompany a scan result.
+
+Each scan permits 100,000 visited entries and 64 directory levels. The library permits eight nonoverlapping roots. Queries accept at most 4096 bytes and return up to 200 records through the Rust API. Indexed files are observations whose paths can change after a scan. Playback and mutations must revalidate current paths. Live filesystem watching, artwork, named playlists and playback history remain future integrations.
+
+Run the tests with FFmpeg installed. They exercise real audio metadata and separate command processes.
+
+```sh
+cargo test --manifest-path crates/jwm_music/Cargo.toml
+cargo clippy --manifest-path crates/jwm_music/Cargo.toml --all-targets -- -D warnings
+```
+
+## Native application
+
+Build the GTK4 application with GStreamer playback enabled.
+
+```sh
+cargo build --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+crates/jwm_music/target/debug/jwm-music
+crates/jwm_music/target/debug/jwm-music /absolute/path/to/song.flac
+```
+
+Use Add folder, select a folder, and Scan folder to populate the persistent library. Search runs on a bounded background worker and discards older query results. Double-click a result or press Enter on its row to play it. Playback revalidates the indexed file version, then retains its opened descriptor through the GStreamer audio pipeline. Play/pause, stop, seek and volume controls use the actual engine. Cancel scan rolls back the current catalog update. Removing a folder preserves its audio files.
+
+Explicit local file opens through the CLI or GIO play independently of catalog registration. The desktop entry in `dist/org.jwm.Music.desktop` supports the normal local file activation route. Each explicit source must be a regular file and its final symlink is refused. URI activation reuses the existing native window.
+
+GTK4 and GStreamer development libraries are required for the feature build, with runtime GStreamer audio decoders and an audio output service for audible playback. The engine regression uses a silent fakesink. Run the native catalog smoke test on a private display and bus with Python AT-SPI bindings installed.
+
+```sh
+cargo test --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py
+```
+
+## System media controls
+
+The GTK application exports `org.mpris.MediaPlayer2.jwm_music`. Desktop media controllers can read actual playback status, position, volume and current GStreamer metadata. Play, pause, toggle, stop/restart, seek, identity-bound SetPosition, Raise and Quit control the native engine. Standard PropertiesChanged and observed Seeked signals accompany changes. Every loaded source receives a new object-path track ID, so a delayed SetPosition for the previous source has no effect.
+
+The shared `jwm_mpris` crate uses the application's GLib main context. It is included by `gtk-app`, preserving the independent catalog and `audio` feature builds. The private-display GTK smoke also verifies MPRIS metadata, properties, controls, signals, stale track IDs and clean Quit through an owned session bus. Physical media keys, desktop-shell presentation and audio hardware remain desktop acceptance items.
+
+## Durable queue
+
+Select a library row and use Add selected to queue or Ctrl+Enter. Queued items are shown below the playback controls. Play queue starts the selected queued row, or the retained cursor when no row has been selected. Next queued advances, while Remove queued and Clear queue edit the stored order. End-of-stream automatically opens the following queued item through the same version checks and native engine.
+
+The SQLite version-two migration adds an ordered queue and selected cursor while preserving existing version-one catalogs. At most 512 items are retained, with duplicate tracks allowed. Queue rows reference indexed tracks and capture their file version at enqueue time. A changed file is refused even after the catalog has been rescanned, until it is removed and added again. Deleted tracks and removed roots cascade out of the queue. Removing a queued item preserves its audio file.
+
+Restart restores the queued order and cursor with a retained checkpoint when available. Selecting Play queue opens the selected cursor from the beginning, while Play resumes the restored source. Explicitly opened local files and ordinary single-track library activation use transient playback and suspend automatic queue advancement while preserving the stored queue. The GUI queue controls and end-of-stream path implement queue navigation. MPRIS Next uses the same guarded queue path as Next queued. Previous uses the same guarded queue path in reverse.
+
+The native smoke test covers Ctrl+Enter enqueue, actual first-track EOS and second-track playback, unique MPRIS track IDs, clean app restart, restored queue/cursor and paused playback position. Catalog tests cover version-one migration, duplicate order, the 512-item limit, reopen, stale file versions and root-removal cascades.
+
+MPRIS CanGoNext uses a background preflight of the immediately following queued source, including catalog scope and saved/current file identities. It refreshes every 500 ms and expires after 1.5 seconds. Next performs the source check again before opening it. An unavailable or changed following source disables the capability, with playback left on the current track. Next preserves paused and stopped transport states. Ctrl+P plays the selected library result when no source is open, and otherwise toggles the current source. Ctrl+Enter adds the selected result to the queue.
+
+## Playback restart recovery
+
+The base catalog remains at schema version two for package rollback compatibility. Additive playback tables use independent extension bookkeeping and bind each queued-source checkpoint to a monotonic session epoch. Development version-three and version-four catalogs migrate back to base version two while retaining valid playback data. Cursor mutations by the older application also advance the epoch and invalidate extended playback, including replay of the same row. Reopening the same queued row starts a new epoch and rejects checkpoints still in flight from its previous playback session. The native application checkpoints observed position and transport state on the background worker once a second and waits for a final save acknowledgment during normal close. Updates are accepted only for the current cursor, active session epoch and same scoped file version. Deleted queue entries or roots remove their playback record through foreign keys.
+
+A saved paused source reopens paused at its position. A source saved while playing reopens paused at its position, with Play continuing it after the seek completes. A stopped source retains its zero-position stopped state. Restore waits for actual seeking capability and validates its observed result. Sources replaced on disk are refused. Restore at an already completed track does not start another queued item. Explicit file activation and single-track library playback remain transient and preserve the prior indexed-queue checkpoint.
+
+Previous queued and MPRIS Previous preserve the current playing, paused or stopped transport state and use the same catalog/file validation as Next. Navigation capabilities refresh from bounded background checks of both neighboring queue entries.
+
+The private GTK/bus acceptance includes native Previous, MPRIS Previous/Next, actual paused-time restore, playing-state checkpoint recovery without autoplay, explicit-file privacy, source replacement rejection and process-name release. Native gapless handover remains pending. Current queue advancement reopens the guarded source after EOS.

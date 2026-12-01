@@ -2268,7 +2268,7 @@ mod tests {
         }
         let _cleanup = Cleanup(directory.clone());
         let bytes =
-            include_bytes!("../../jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg");
+            include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg");
         fs::write(directory.join("frame.jpg"), bytes).unwrap();
         let metadata = fs::metadata(directory.join("frame.jpg")).unwrap();
         let target = Target {

@@ -1,0 +1,1045 @@
+#[cfg(feature = "audio")]
+pub mod audio;
+// Persistent, explicitly scoped local Music catalog. Index rows are observations,
+// never authority to modify or play a file without checking its current path.
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const MAX_ROOTS: i64 = 8;
+const MAX_ENTRIES: usize = 100_000;
+const MAX_DEPTH: usize = 64;
+const MAX_QUERY: usize = 4096;
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS roots(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS tracks(id INTEGER PRIMARY KEY,root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+path TEXT NOT NULL UNIQUE,identity TEXT NOT NULL,title TEXT NOT NULL,artist TEXT NOT NULL,album TEXT NOT NULL,duration REAL);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title,artist,album,path,content='tracks',content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END;
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path); END;
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path);
+INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END;
+CREATE TABLE IF NOT EXISTS queue_items(id INTEGER PRIMARY KEY AUTOINCREMENT,track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS queue_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),cursor INTEGER REFERENCES queue_items(id) ON DELETE SET NULL);
+INSERT OR IGNORE INTO queue_state(singleton,cursor) VALUES(1,NULL);
+PRAGMA user_version=2;
+"#;
+
+#[derive(Debug, Serialize)]
+pub struct Track {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_seconds: Option<f64>,
+}
+#[derive(Debug, Serialize)]
+pub struct QueueEntry {
+    pub id: i64,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub current: bool,
+    pub unchanged: bool,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct QueuePlayback {
+    pub queue_id: i64,
+    pub session_epoch: i64,
+    pub position_us: i64,
+    pub state: String,
+}
+pub struct QueuedSource {
+    pub id: i64,
+    pub session_epoch: i64,
+    pub path: PathBuf,
+    pub file: std::fs::File,
+}
+#[derive(Default, Debug, Serialize)]
+pub struct ScanSummary {
+    pub visited: usize,
+    pub unchanged: usize,
+    pub indexed: usize,
+    pub rejected: usize,
+    pub removed: usize,
+    pub diagnostics: Vec<String>,
+}
+pub struct Library {
+    connection: Connection,
+}
+impl Library {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > 4 {
+            return Err("Music library was created by a newer version".into());
+        }
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        let extension = playback_extension_version(&connection)?;
+        if extension > 1 {
+            return Err("Playback state was created by a newer version".into());
+        }
+        if version != 2 || extension != 1 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let extension = playback_extension_version(&transaction)?;
+            if version > 4 || extension > 1 {
+                return Err("Music library was created by a newer version".into());
+            }
+            if version < 2 {
+                transaction.execute_batch(SCHEMA)?;
+            }
+            if version >= 3 && !table_exists(&transaction, "queue_playback")? {
+                return Err("Unrecognized development playback schema".into());
+            }
+            if version == 4 && !table_exists(&transaction, "queue_session")? {
+                return Err("Development playback session data is missing".into());
+            }
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS queue_playback(singleton INTEGER PRIMARY KEY CHECK(singleton=1),queue_id INTEGER NOT NULL REFERENCES queue_items(id) ON DELETE CASCADE,position_us INTEGER NOT NULL CHECK(position_us>=0),state TEXT NOT NULL CHECK(state IN ('Playing','Paused','Stopped')));
+                CREATE TABLE IF NOT EXISTS queue_session(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch INTEGER NOT NULL CHECK(epoch>=0 AND typeof(epoch)='integer'));
+                INSERT OR IGNORE INTO queue_session VALUES(1,0);")?;
+            let has_epoch = {
+                let mut columns = transaction.prepare("PRAGMA table_info(queue_playback)")?;
+                let columns = columns
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                columns.iter().any(|column| column == "session_epoch")
+            };
+            if !has_epoch {
+                transaction.execute_batch("ALTER TABLE queue_playback ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0;")?;
+            }
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS jwm_music_extensions(name TEXT PRIMARY KEY,version INTEGER NOT NULL);
+                INSERT INTO jwm_music_extensions(name,version) VALUES('playback',1) ON CONFLICT(name) DO UPDATE SET version=excluded.version;
+                CREATE TRIGGER IF NOT EXISTS jwm_music_playback_cursor AFTER UPDATE OF cursor ON queue_state BEGIN
+                    SELECT CASE WHEN (SELECT epoch FROM queue_session WHERE singleton=1)>=9223372036854775807 THEN RAISE(ABORT,'Queue session limit reached') END;
+                    UPDATE queue_session SET epoch=epoch+1 WHERE singleton=1;
+                    DELETE FROM queue_playback;
+                END;
+                PRAGMA user_version=2;")?;
+            transaction.commit()?;
+        }
+        Ok(Self { connection })
+    }
+    pub fn open_default() -> Result<Self> {
+        let root = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })
+            .ok_or("HOME or an absolute XDG_STATE_HOME is required")?;
+        let directory = root.join("jwm/music");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let metadata = std::fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(
+                "Music state directory must be private and owned by the current user".into(),
+            );
+        }
+        Self::open(&directory.join("library.sqlite3"))
+    }
+    pub fn roots(&self) -> Result<Vec<PathBuf>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT path FROM roots ORDER BY path")?;
+        let paths = statement.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(paths.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    /// Explicit opt-in only. No home-directory or mount scanning is implicit.
+    pub fn add_root(&mut self, root: &Path) -> Result<()> {
+        let root = std::fs::canonicalize(root)?;
+        if !root.is_dir() {
+            return Err("Music root must be a directory".into());
+        }
+        let root_text = root.to_str().ok_or("Music roots require UTF-8 paths")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut statement = transaction.prepare("SELECT path FROM roots")?;
+        let existing = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        if existing.iter().any(|path| Path::new(path) == root) {
+            return Ok(());
+        }
+        if existing.len() as i64 >= MAX_ROOTS {
+            return Err("Music root limit is eight".into());
+        }
+        if existing
+            .iter()
+            .any(|path| root.starts_with(path) || Path::new(path).starts_with(&root))
+        {
+            return Err("Music roots must not overlap".into());
+        }
+        transaction.execute("INSERT INTO roots(path) VALUES(?1)", [root_text])?;
+        transaction.commit()?;
+        Ok(())
+    }
+    pub fn remove_root(&mut self, root: &Path) -> Result<bool> {
+        // Keep removal possible after the original directory has disappeared.
+        let root = absolute_path(root)?;
+        Ok(self.connection.execute(
+            "DELETE FROM roots WHERE path=?1",
+            [root.to_str().ok_or("Root must be UTF-8")?],
+        )? > 0)
+    }
+    /// Open only the exact regular file version currently present in the catalog.
+    pub fn open_track(&self, path: &Path) -> Result<std::fs::File> {
+        let expected: String = self.connection.query_row(
+            "SELECT identity FROM tracks WHERE path=?1",
+            [path.to_str().ok_or("Track path must be UTF-8")?],
+            |row| row.get(0),
+        )?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || identity(&metadata) != expected {
+            return Err("Track changed since indexing; scan the library again".into());
+        }
+        Ok(file)
+    }
+    pub fn queue(&self) -> Result<Vec<QueueEntry>> {
+        let mut statement = self.connection.prepare("SELECT q.id,t.path,t.title,t.artist,coalesce(q.id=s.cursor,0),q.identity=t.identity FROM queue_items q JOIN tracks t ON t.id=q.track_id CROSS JOIN queue_state s ORDER BY q.id LIMIT 512")?;
+        Ok(statement
+            .query_map([], |row| {
+                Ok(QueueEntry {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    title: row.get(2)?,
+                    artist: row.get(3)?,
+                    current: row.get(4)?,
+                    unchanged: row.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    pub fn enqueue(&mut self, path: &Path) -> Result<i64> {
+        let file = self.open_track(path)?;
+        let observed = identity(&file.metadata()?);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 =
+            transaction.query_row("SELECT count(*) FROM queue_items", [], |row| row.get(0))?;
+        if count >= 512 {
+            return Err("Music queue is limited to 512 entries".into());
+        }
+        let (track, expected): (i64, String) = transaction.query_row(
+            "SELECT id,identity FROM tracks WHERE path=?1",
+            [path.to_str().ok_or("Track path must be UTF-8")?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if observed != expected {
+            return Err("Track changed before it could be queued; scan again".into());
+        }
+        transaction.execute(
+            "INSERT INTO queue_items(track_id,identity) VALUES(?1,?2)",
+            params![track, expected],
+        )?;
+        let id = transaction.last_insert_rowid();
+        transaction.commit()?;
+        Ok(id)
+    }
+    pub fn remove_queued(&mut self, id: i64) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM queue_items WHERE id=?1", [id])?;
+        Ok(())
+    }
+    pub fn clear_queue(&mut self) -> Result<()> {
+        self.connection.execute("DELETE FROM queue_items", [])?;
+        Ok(())
+    }
+    /// Returns an opened, version-checked queue source and records its cursor.
+    /// None selects the persisted cursor, falling back to the first queued item.
+    pub fn open_queued(&mut self, selected: Option<i64>) -> Result<(i64, PathBuf, std::fs::File)> {
+        let source = self.open_queued_session(selected)?;
+        Ok((source.id, source.path, source.file))
+    }
+    pub fn open_queued_session(&mut self, selected: Option<i64>) -> Result<QueuedSource> {
+        let selected = match selected {
+            Some(id) => id,
+            None => self
+                .connection
+                .query_row(
+                    "SELECT coalesce(cursor,(SELECT min(id) FROM queue_items)) FROM queue_state",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .ok_or("Music queue is empty")?,
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (path, file) = queued_source(&transaction, selected)?;
+        transaction.execute(
+            "UPDATE queue_state SET cursor=?1 WHERE singleton=1",
+            [selected],
+        )?;
+        let epoch = transaction.query_row(
+            "SELECT epoch FROM queue_session WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        transaction.commit()?;
+        Ok(QueuedSource {
+            id: selected,
+            session_epoch: epoch,
+            path,
+            file,
+        })
+    }
+    pub fn save_queue_playback(&mut self, playback: &QueuePlayback) -> Result<bool> {
+        if playback.position_us < 0
+            || !matches!(playback.state.as_str(), "Playing" | "Paused" | "Stopped")
+        {
+            return Err("Invalid queued playback checkpoint".into());
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cursor: Option<i64> = transaction.query_row(
+            "SELECT cursor FROM queue_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let epoch: i64 = transaction.query_row(
+            "SELECT epoch FROM queue_session WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if cursor != Some(playback.queue_id) || epoch != playback.session_epoch {
+            return Ok(false);
+        }
+        let _ = queued_source(&transaction, playback.queue_id)?;
+        let position = if playback.state == "Stopped" {
+            0
+        } else {
+            playback.position_us
+        };
+        transaction.execute("INSERT INTO queue_playback(singleton,queue_id,position_us,state,session_epoch) VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET queue_id=excluded.queue_id,position_us=excluded.position_us,state=excluded.state,session_epoch=excluded.session_epoch",params![playback.queue_id,position,playback.state,playback.session_epoch])?;
+        transaction.commit()?;
+        Ok(true)
+    }
+    pub fn restore_queue_playback(
+        &self,
+    ) -> Result<Option<(QueuePlayback, PathBuf, std::fs::File)>> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let saved=transaction.query_row("SELECT p.queue_id,p.position_us,p.state,p.session_epoch FROM queue_playback p JOIN queue_state s ON s.cursor=p.queue_id JOIN queue_session e ON e.epoch=p.session_epoch WHERE p.singleton=1",[],|row|Ok(QueuePlayback {queue_id:row.get(0)?,position_us:row.get(1)?,state:row.get(2)?,session_epoch:row.get(3)?})).optional()?;
+        let Some(saved) = saved else {
+            return Ok(None);
+        };
+        if saved.position_us < 0
+            || !matches!(saved.state.as_str(), "Playing" | "Paused" | "Stopped")
+        {
+            return Err("Invalid stored playback state".into());
+        }
+        let (path, file) = queued_source(&transaction, saved.queue_id)?;
+        transaction.commit()?;
+        Ok(Some((saved, path, file)))
+    }
+    pub fn queued_available(&self, id: i64) -> bool {
+        queued_source(&self.connection, id).is_ok()
+    }
+    pub fn previous_queued(&self, before: i64) -> Result<Option<i64>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM queue_items WHERE id<?1 ORDER BY id DESC LIMIT 1",
+                [before],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub fn next_queued(&self, after: i64) -> Result<Option<i64>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM queue_items WHERE id>?1 ORDER BY id LIMIT 1",
+                [after],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        if query.len() > MAX_QUERY {
+            return Err("Music query exceeds 4096 bytes".into());
+        }
+        let limit = limit.clamp(1, 200) as i64;
+        let columns = "t.path,t.title,t.artist,t.album,t.duration";
+        let sql = if query.trim().is_empty() {
+            format!("SELECT {columns} FROM tracks t ORDER BY t.path LIMIT ?2")
+        } else {
+            format!(
+                "SELECT {columns} FROM search JOIN tracks t ON t.id=search.rowid WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2"
+            )
+        };
+        // Treat user input as literal words, never raw FTS operators.
+        let terms = query
+            .split_whitespace()
+            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map(params![terms, limit], |row| {
+            Ok(Track {
+                path: row.get(0)?,
+                title: row.get(1)?,
+                artist: row.get(2)?,
+                album: row.get(3)?,
+                duration_seconds: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    /// Complete scans commit atomically. Cancellation, inaccessible directories,
+    /// identity changes and budget exhaustion leave the previous catalog intact.
+    pub fn scan(&mut self, root: &Path, cancelled: &AtomicBool) -> Result<ScanSummary> {
+        let root = std::fs::canonicalize(root)?;
+        let root_text = root.to_str().ok_or("Root must be UTF-8")?;
+        let root_metadata = std::fs::metadata(&root)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let root_id: i64 = transaction
+            .query_row("SELECT id FROM roots WHERE path=?1", [root_text], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or("Music root has not been explicitly added")?;
+        transaction.execute_batch("CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY); DELETE FROM scan_seen;")?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        if !Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err("ffprobe is unavailable".into());
+        }
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&root)?;
+        if identity(&directory.metadata()?) != identity(&root_metadata) {
+            return Err("Music root changed before scanning".into());
+        }
+        let mut scan = Scan {
+            transaction: &transaction,
+            root_id,
+            device: root_metadata.dev(),
+            cancelled,
+            summary: ScanSummary::default(),
+        };
+        scan.visit(directory, &root, 0)?;
+        let mut summary = scan.summary;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
+            return Err("Music root changed during scan; retry".into());
+        }
+        summary.removed = transaction.execute(
+            "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
+            [root_id],
+        )?;
+        transaction.commit()?;
+        Ok(summary)
+    }
+}
+struct Scan<'a, 'b> {
+    transaction: &'a rusqlite::Transaction<'b>,
+    root_id: i64,
+    device: u64,
+    cancelled: &'a AtomicBool,
+    summary: ScanSummary,
+}
+impl Scan<'_, '_> {
+    fn visit(&mut self, directory: std::fs::File, display: &Path, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err("Music scan depth budget exceeded".into());
+        }
+        let listing = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        for entry in std::fs::read_dir(listing)? {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err("Music scan cancelled".into());
+            }
+            let entry = entry?;
+            self.summary.visited += 1;
+            if self.summary.visited > MAX_ENTRIES {
+                return Err("Music scan entry budget exceeded".into());
+            }
+            let kind = entry.file_type()?;
+            if kind.is_symlink() || !(kind.is_dir() || kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let c_name = std::ffi::CString::new(name.as_bytes())?;
+            // Resolve each immediate child against its opened parent; never
+            // follow a replaced directory pathname or a late final symlink.
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let metadata = file.metadata()?;
+            if metadata.dev() != self.device {
+                continue;
+            }
+            let path = display.join(name);
+            if metadata.is_dir() {
+                self.visit(file, &path, depth + 1)?;
+                continue;
+            }
+            if !metadata.is_file() || !audio_extension(&path) {
+                continue;
+            }
+            let Some(path_text) = path.to_str() else {
+                self.summary.rejected += 1;
+                continue;
+            };
+            if path_text.len() > 16_384 {
+                self.summary.rejected += 1;
+                continue;
+            }
+            let observed = identity(&metadata);
+            if identity(&std::fs::symlink_metadata(&path)?) != observed {
+                return Err("Audio pathname changed during scan; retry".into());
+            }
+            let prior: Option<String> = self
+                .transaction
+                .query_row(
+                    "SELECT identity FROM tracks WHERE root_id=?1 AND path=?2",
+                    params![self.root_id, path_text],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if prior.as_deref() == Some(&observed) {
+                self.transaction
+                    .execute("INSERT INTO scan_seen VALUES(?1)", [path_text])?;
+                self.summary.unchanged += 1;
+                continue;
+            }
+            let track = probe(&path, &file, self.cancelled);
+            if identity(&file.metadata()?) != observed
+                || identity(&std::fs::symlink_metadata(&path)?) != observed
+            {
+                return Err(
+                    "Audio file changed during metadata extraction; scan rolled back".into(),
+                );
+            }
+            match track {
+                Ok(track) => {
+                    self.transaction.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,artist=excluded.artist,album=excluded.album,duration=excluded.duration", params![self.root_id,path_text,observed,track.title,track.artist,track.album,track.duration_seconds])?;
+                    self.transaction
+                        .execute("INSERT INTO scan_seen VALUES(?1)", [path_text])?;
+                    self.summary.indexed += 1;
+                }
+                Err(error) => {
+                    self.summary.rejected += 1;
+                    if self.summary.diagnostics.len() < 32 {
+                        self.summary.diagnostics.push(
+                            format!("{}: {}", path.display(), error)
+                                .chars()
+                                .take(1024)
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+fn playback_extension_version(connection: &Connection) -> Result<i64> {
+    if !table_exists(connection, "jwm_music_extensions")? {
+        return Ok(0);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT version FROM jwm_music_extensions WHERE name='playback'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+fn queued_source(connection: &Connection, selected: i64) -> Result<(PathBuf, std::fs::File)> {
+    let (path,expected,current):(String,String,String) = connection.query_row(
+        "SELECT t.path,q.identity,t.identity FROM queue_items q JOIN tracks t ON t.id=q.track_id WHERE q.id=?1",
+        [selected], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+    if expected != current {
+        return Err("Queued track changed since it was added; remove and add it again".into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || identity(&metadata) != expected {
+        return Err("Queued track changed on disk; scan and add it again".into());
+    }
+    Ok((PathBuf::from(path), file))
+}
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("Use the registered absolute root path".into());
+    }
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+fn identity(m: &std::fs::Metadata) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    )
+}
+fn audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp3"
+                    | "flac"
+                    | "ogg"
+                    | "opus"
+                    | "m4a"
+                    | "aac"
+                    | "wav"
+                    | "wma"
+                    | "aiff"
+                    | "aif"
+                    | "alac"
+                    | "wv"
+                    | "ape"
+                    | "mp2"
+                    | "mka"
+                    | "tta"
+            )
+        })
+}
+fn probe(path: &Path, file: &std::fs::File, cancelled: &AtomicBool) -> Result<Track> {
+    let mut command = Command::new("ffprobe");
+    command
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-show_entries",
+            "format=duration:format_tags=title,artist,album:stream=codec_type",
+            "-of",
+            "json",
+        ])
+        .arg("/proc/self/fd/0")
+        .stdin(Stdio::from(file.try_clone()?))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            let memory = libc::rlimit {
+                rlim_cur: 512 * 1024 * 1024,
+                rlim_max: 512 * 1024 * 1024,
+            };
+            let cpu = libc::rlimit {
+                rlim_cur: 2,
+                rlim_max: 2,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
+                || libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let output = child.stdout.take().ok_or("Missing metadata pipe")?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        output.take(65537).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline || cancelled.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("Audio metadata extraction timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let bytes = reader.join().map_err(|_| "Metadata reader failed")??;
+    if !status.success() || bytes.len() > 65536 {
+        return Err("Audio metadata extraction failed or exceeded its budget".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if !value["streams"]
+        .as_array()
+        .is_some_and(|streams| streams.iter().any(|stream| stream["codec_type"] == "audio"))
+    {
+        return Err("File has no audio stream".into());
+    }
+    let tags = &value["format"]["tags"];
+    let tag = |key: &str| {
+        tags.as_object()
+            .and_then(|tags| tags.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)))
+            .and_then(|(_, value)| value.as_str())
+            .unwrap_or_default()
+            .chars()
+            .take(4096)
+            .collect::<String>()
+    };
+    let duration = value["format"]["duration"]
+        .as_str()
+        .and_then(|text| text.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0);
+    Ok(Track {
+        path: path.to_string_lossy().into_owned(),
+        title: tag("title"),
+        artist: tag("artist"),
+        album: tag("album"),
+        duration_seconds: duration,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wave(path: &Path, title: &str) {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=0.2",
+                    "-metadata",
+                    &format!("title={title}"),
+                    "-metadata",
+                    "artist=JWM Test"
+                ])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    #[test]
+    fn incremental_metadata_reopen_delete_scope_and_concurrent_read() {
+        let root = std::env::temp_dir().join(format!("jwm-music-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let music = root.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let database = root.join("library.sqlite3");
+        let mut library = Library::open(&database).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(library.scan(&music, &cancelled).is_err());
+        library.add_root(&music).unwrap();
+        assert!(library.add_root(&root).is_err());
+        let track = music.join("first.wav");
+        wave(&track, "First Song");
+        let outside = root.join("outside.wav");
+        wave(&outside, "Private Outside");
+        std::os::unix::fs::symlink(&outside, music.join("link.wav")).unwrap();
+        std::fs::write(music.join("broken.wav"), b"invalid audio bytes").unwrap();
+        let summary = library.scan(&music, &cancelled).unwrap();
+        assert_eq!(summary.rejected, 1);
+        assert_eq!(summary.diagnostics.len(), 1);
+        assert_eq!(summary.indexed, 1);
+        assert!(library.open_track(&track).is_ok());
+        assert_eq!(library.search("JWM", 50).unwrap().len(), 1);
+        assert!(library.search("Outside", 50).unwrap().is_empty());
+        assert_eq!(library.scan(&music, &cancelled).unwrap().unchanged, 1);
+        drop(library);
+        let mut library = Library::open(&database).unwrap();
+        assert_eq!(library.search("First", 50).unwrap()[0].title, "First Song");
+        let reader = Library::open(&database).unwrap();
+        wave(&track, "Changed Song");
+        assert!(library.open_track(&track).is_err());
+        let concurrent = Library::open(&database).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let thread_stop = stop.clone();
+        let thread_ready = ready.clone();
+        let background = std::thread::spawn(move || {
+            thread_ready.wait();
+            let mut reads = 0;
+            while !thread_stop.load(Ordering::Relaxed) {
+                let tracks = concurrent.search("JWM", 10).unwrap();
+                assert_eq!(tracks.len(), 1);
+                assert!(["First Song", "Changed Song"].contains(&tracks[0].title.as_str()));
+                reads += 1;
+            }
+            reads
+        });
+        ready.wait();
+        assert_eq!(library.scan(&music, &cancelled).unwrap().indexed, 1);
+        stop.store(true, Ordering::Relaxed);
+        assert!(background.join().unwrap() > 0);
+        assert_eq!(reader.search("First", 50).unwrap()[0].title, "Changed Song");
+        assert_eq!(reader.search("Changed", 50).unwrap().len(), 1);
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(library.scan(&music, &cancelled).is_err());
+        assert_eq!(reader.search("Changed", 50).unwrap().len(), 1);
+        cancelled.store(false, Ordering::Relaxed);
+        std::fs::remove_file(&track).unwrap();
+        assert_eq!(library.scan(&music, &cancelled).unwrap().removed, 1);
+        assert!(reader.search("", 50).unwrap().is_empty());
+        std::fs::remove_dir_all(&music).unwrap();
+        assert!(library.remove_root(&music).unwrap());
+        assert!(library.roots().unwrap().is_empty());
+        drop(reader);
+        drop(library);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn durable_order_cursor_duplicates_and_identity_scope_are_preserved() {
+        let root = std::env::temp_dir().join(format!("jwm-music-queue-{}", std::process::id()));
+        let music = root.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let path = music.join("one.wav");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=mono",
+                    "-t",
+                    "0.1"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let db = root.join("library.sqlite3");
+        // Open an actual version-one catalog to exercise nondestructive migration.
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(
+            SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS queue_items")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        old.execute_batch("PRAGMA user_version=1;").unwrap();
+        old.execute(
+            "INSERT INTO roots(path) VALUES(?1)",
+            [music.to_str().unwrap()],
+        )
+        .unwrap();
+        let root_id = old.last_insert_rowid();
+        old.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(?1,?2,?3,'Existing title','','',0.1)",params![root_id,path.to_str().unwrap(),identity(&std::fs::metadata(&path).unwrap())]).unwrap();
+        drop(old);
+        let mut library = Library::open(&db).unwrap();
+        assert_eq!(library.search("Existing", 10).unwrap().len(), 1);
+        library.add_root(&music).unwrap();
+        library.scan(&music, &AtomicBool::new(false)).unwrap();
+        let first = library.enqueue(&path).unwrap();
+        let second = library.enqueue(&path).unwrap();
+        assert_eq!(library.next_queued(first).unwrap(), Some(second));
+        assert_eq!(library.previous_queued(second).unwrap(), Some(first));
+        assert_eq!(library.previous_queued(first).unwrap(), None);
+        assert!(library.queued_available(second));
+        let (id, _, file) = library.open_queued(Some(second)).unwrap();
+        assert_eq!(id, second);
+        drop(file);
+        drop(library);
+        let mut library = Library::open(&db).unwrap();
+        let queue = library.queue().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].id, first);
+        assert!(queue[1].current);
+        assert_eq!(library.open_queued(None).unwrap().0, second);
+        let mut saved = QueuePlayback {
+            queue_id: second,
+            session_epoch: library
+                .connection
+                .query_row("SELECT epoch FROM queue_session", [], |row| row.get(0))
+                .unwrap(),
+            position_us: 80_000,
+            state: "Paused".into(),
+        };
+        assert!(library.save_queue_playback(&saved).unwrap());
+        assert!(
+            !library
+                .save_queue_playback(&QueuePlayback {
+                    queue_id: first,
+                    ..saved.clone()
+                })
+                .unwrap()
+        );
+        // Old application A updates the cursor even when replaying the same row.
+        assert_eq!(
+            library
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        library
+            .connection
+            .execute(
+                "UPDATE queue_state SET cursor=?1 WHERE singleton=1",
+                [second],
+            )
+            .unwrap();
+        assert!(library.restore_queue_playback().unwrap().is_none());
+        assert!(!library.save_queue_playback(&saved).unwrap());
+        saved.session_epoch = library
+            .connection
+            .query_row("SELECT epoch FROM queue_session", [], |row| row.get(0))
+            .unwrap();
+        assert!(library.save_queue_playback(&saved).unwrap());
+        // Adopt a development version-four catalog without losing its checkpoint.
+        library.connection.execute_batch("DROP TRIGGER jwm_music_playback_cursor;DROP TABLE jwm_music_extensions;PRAGMA user_version=4;").unwrap();
+        drop(library);
+        let library = Library::open(&db).unwrap();
+        assert_eq!(
+            library
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            library
+                .restore_queue_playback()
+                .unwrap()
+                .unwrap()
+                .0
+                .position_us,
+            80_000
+        );
+        // Version-three catalogs have playback data but no session epoch.
+        library.connection.execute_batch("DROP TRIGGER jwm_music_playback_cursor;DROP TABLE jwm_music_extensions;ALTER TABLE queue_playback DROP COLUMN session_epoch;DROP TABLE queue_session;PRAGMA user_version=3;").unwrap();
+        drop(library);
+        let mut library = Library::open(&db).unwrap();
+        let (restored, _, _) = library.restore_queue_playback().unwrap().unwrap();
+        saved.session_epoch = restored.session_epoch;
+        assert_eq!(restored.position_us, 80_000);
+        assert_eq!(restored.state, "Paused");
+        assert_eq!(restored.queue_id, second);
+        assert!(
+            library
+                .save_queue_playback(&QueuePlayback {
+                    state: "Stopped".into(),
+                    ..saved.clone()
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            library
+                .restore_queue_playback()
+                .unwrap()
+                .unwrap()
+                .0
+                .position_us,
+            0
+        );
+        assert!(library.save_queue_playback(&saved).unwrap());
+        let replay = library.open_queued_session(Some(second)).unwrap();
+        assert!(!library.save_queue_playback(&saved).unwrap());
+        assert!(library.restore_queue_playback().unwrap().is_none());
+        saved.session_epoch = replay.session_epoch;
+        assert!(library.save_queue_playback(&saved).unwrap());
+        let mut added = Vec::new();
+        for _ in 2..512 {
+            added.push(library.enqueue(&path).unwrap());
+        }
+        assert_eq!(library.queue().unwrap().len(), 512);
+        assert!(library.enqueue(&path).is_err());
+        for id in added {
+            library.remove_queued(id).unwrap();
+        }
+        let replacement = music.join("replacement.wav");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(library.open_queued(Some(first)).is_err());
+        assert!(!library.queued_available(second));
+        assert!(library.restore_queue_playback().is_err());
+        library.scan(&music, &AtomicBool::new(false)).unwrap();
+        assert!(!library.queue().unwrap()[0].unchanged);
+        assert!(library.open_queued(Some(first)).is_err());
+        assert!(library.enqueue(&root.join("outside.wav")).is_err());
+        library.remove_queued(first).unwrap();
+        assert_eq!(library.queue().unwrap().len(), 1);
+        library.remove_root(&music).unwrap();
+        assert!(library.queue().unwrap().is_empty());
+        assert!(library.open_queued(None).is_err());
+        assert!(library.restore_queue_playback().unwrap().is_none());
+        drop(library);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

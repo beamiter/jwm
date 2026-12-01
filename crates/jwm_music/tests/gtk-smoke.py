@@ -1,0 +1,302 @@
+#!/usr/bin/python3
+"""Run inside xvfb-run and dbus-run-session, with isolated library state."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sqlite3
+import tempfile
+import time
+import pyatspi
+from gi.repository import Gio, GLib
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--bin-dir", type=Path)
+args = parser.parse_args()
+target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[1] / "target"))
+binary_dir = (args.bin_dir or target / "debug").resolve()
+with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
+    root = Path(temporary)
+    music = root / "audio"
+    music.mkdir()
+    runtime = root / "runtime"
+    runtime.mkdir(mode=0o700)
+    environment = {
+        **os.environ,
+        "XDG_STATE_HOME": str(root / "state"),
+        "XDG_RUNTIME_DIR": str(runtime),
+        "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_CACHE_HOME": str(root / "cache"),
+        "GIO_USE_VFS": "local",
+        "GTK_USE_PORTAL": "0",
+        "GTK_A11Y": "atspi",
+        "NO_AT_BRIDGE": "0",
+        "GDK_BACKEND": "x11",
+        "GST_PLUGIN_FEATURE_RANK": "pulsesink:0,alsasink:0,osssink:0,oss4sink:0,jackaudiosink:0,openalsink:0,decklinkaudiosink:0",
+    }
+    for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        environment.pop(name, None)
+    wave = music / "fixture.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "10", "-metadata", "title=Native Library Fixture", str(wave)], check=True)
+    queue_first = music / "queue-first.wav"
+    queue_second = music / "queue-second.wav"
+    for path,title,duration in [(queue_first,"Queue First","2"),(queue_second,"Queue Second","4")]:
+        subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","anullsrc=r=44100:cl=mono","-t",duration,"-metadata",f"title={title}",str(path)],check=True)
+    subprocess.run([str(binary_dir / "jwm-music-library"), "add-root", str(music)], env=environment, check=True, stdout=subprocess.DEVNULL)
+    log = (root / "music.log").open("w+")
+    process = subprocess.Popen([str(binary_dir / "jwm-music")], env=environment, stdout=log, stderr=log)
+    def nodes():
+        pending = [pyatspi.Registry.getDesktop(0)]
+        found = []
+        while pending and len(found) < 1000:
+            node = pending.pop()
+            found.append(node)
+            try:
+                pending.extend(node[index] for index in range(min(node.childCount, 100)))
+            except Exception:
+                pass
+        return found
+    def library_only(all_nodes,title):
+        for node in all_nodes:
+            if node.getRoleName()=="list" and node.name=="Library" and node.childCount==1:
+                row=node[0]
+                return row.childCount==1 and row[0].name.startswith(title+"\n")
+        return False
+    def wait(predicate):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            assert process.poll() is None, "Music exited"
+            try:
+                result = predicate(nodes())
+            except Exception:
+                result = None
+            if result:
+                return result
+            time.sleep(0.1)
+        log.flush()
+        log.seek(0)
+        raise AssertionError("GTK state not observed\n" + log.read() + "\n" + str([(node.getRoleName(),node.name) for node in nodes()]))
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    destination = "org.mpris.MediaPlayer2.jwm_music"
+    object_path = "/org/mpris/MediaPlayer2"
+    player_interface = "org.mpris.MediaPlayer2.Player"
+    signals = []
+    def received(_connection, _sender, _path, _interface, name, parameters, _data):
+        signals.append((name, parameters.unpack()))
+    subscription = bus.signal_subscribe(None,None,None,object_path,None,Gio.DBusSignalFlags.NONE,received,None)
+    def call(interface,method,parameters=None):
+        return bus.call_sync(destination,object_path,interface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
+    def property_value(name):
+        return call("org.freedesktop.DBus.Properties","Get",GLib.Variant("(ss)",(player_interface,name))).get_child_value(0).get_variant()
+    def media_wait(predicate):
+        deadline = time.monotonic()+8
+        while time.monotonic() < deadline:
+            context = GLib.MainContext.default()
+            for _ in range(100):
+                if not context.pending(): break
+                context.iteration(False)
+            try:
+                if predicate(): return
+            except (GLib.Error, AttributeError):
+                pass
+            time.sleep(0.05)
+        log.flush();log.seek(0)
+        with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as debug:
+            queue_debug=debug.execute("SELECT q.id,t.path,q.identity=t.identity FROM queue_items q JOIN tracks t ON t.id=q.track_id").fetchall()
+        raise AssertionError("Expected MPRIS engine state not observed\n"+log.read()+"\n"+str(queue_debug)+"\n"+str([(node.getRoleName(),node.name) for node in nodes()]))
+    try:
+        button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Scan folder"), None))
+        assert button.queryAction().doAction(0)
+        wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
+        search = wait(lambda all_nodes: next((node for node in all_nodes if node.getRoleName() in ("text", "entry")), None))
+        search.queryEditableText().setTextContents("NeverMatchingMusicTerm")
+        wait(lambda all_nodes: not any("Native Library Fixture" in node.name for node in all_nodes))
+        search.queryEditableText().setTextContents("Native")
+        wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
+        label = wait(lambda all_nodes: next((node for node in all_nodes if "Native Library Fixture" in node.name),None))
+        identifier = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()[0]
+        subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+p"],check=True)
+        wait(lambda all_nodes: any(node.name == "Pause" for node in all_nodes))
+        def advancing(all_nodes):
+            for node in all_nodes:
+                if node.getRoleName() == "slider":
+                    value = node.queryValue()
+                    if value.maximumValue >= 9 and value.currentValue > 0.1:
+                        return True
+            return False
+        wait(advancing)
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
+        metadata = property_value("Metadata")
+        track_id = metadata.lookup_value("mpris:trackid",None)
+        assert track_id.get_type_string() == "o"
+        assert metadata.lookup_value("mpris:length",None).unpack() >= 9_000_000
+        assert metadata.lookup_value("xesam:url",None).unpack() == wave.as_uri()
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:title",None).unpack() == "Native Library Fixture")
+        call(player_interface,"Pause")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        call(player_interface,"SetPosition",GLib.Variant("(ox)",(track_id.unpack(),3_000_000)))
+        media_wait(lambda: 2_900_000 <= property_value("Position").unpack() <= 3_200_000)
+        media_wait(lambda: any(name == "Seeked" and 2_900_000 <= values[0] <= 3_200_000 for name,values in signals))
+        call(player_interface,"SetPosition",GLib.Variant("(ox)",("/org/jwm/Music/stale",7_000_000)))
+        assert 2_900_000 <= property_value("Position").unpack() <= 3_200_000
+        call(player_interface,"Seek",GLib.Variant("(x)",(-1_000_000,)))
+        media_wait(lambda: 1_900_000 <= property_value("Position").unpack() <= 2_200_000)
+        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(player_interface,"Volume",GLib.Variant("d",0.32))))
+        media_wait(lambda: abs(property_value("Volume").unpack()-0.32) < 0.001)
+        try:
+            call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(player_interface,"Volume",GLib.Variant("d",float("nan")))))
+            raise AssertionError("Non-finite volume must be rejected")
+        except GLib.Error:
+            pass
+        assert abs(property_value("Volume").unpack()-0.32) < 0.001
+        call(player_interface,"Stop")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
+        call(player_interface,"Play")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
+        assert property_value("Position").unpack() < 2_000_000
+        call(player_interface,"PlayPause")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        call(player_interface,"PlayPause")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
+        call("org.mpris.MediaPlayer2","Raise")
+        media_wait(lambda: any(name == "PropertiesChanged" and values[1].get("PlaybackStatus") == "Paused" for name,values in signals))
+        stop = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Stop"),None))
+        assert stop.queryAction().doAction(0)
+        wait(lambda all_nodes: any(node.name == "Play" for node in all_nodes))
+        explicit = root / "outside.wav"
+        explicit.write_bytes(wave.read_bytes())
+        subprocess.run([str(binary_dir / "jwm-music"), str(explicit)],env=environment,check=True,timeout=10)
+        wait(lambda all_nodes: any(node.name == "Pause" for node in all_nodes))
+        wait(advancing)
+        windows = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()
+        assert len(windows) == 1, "Explicit file launch should reuse the existing window"
+        output = subprocess.check_output([str(binary_dir / "jwm-music-library"),"search","outside"],env=environment,text=True)
+        assert output.strip() == "[]", "Explicit playback must not opt a new folder into indexing"
+        new_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
+        assert new_track != track_id.unpack()
+        call(player_interface,"Stop")
+        def queue_state():
+            with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
+                return database.execute("SELECT count(*) FROM queue_items").fetchone()[0],database.execute("SELECT cursor FROM queue_state").fetchone()[0]
+        for title,count in [("Queue First",1),("Queue Second",2)]:
+            search.queryEditableText().setTextContents(title)
+            wait(lambda all_nodes: library_only(all_nodes,title))
+            subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+Return"],check=True)
+            media_wait(lambda: queue_state()[0] == count)
+        queue_button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Play queue"),None))
+        assert queue_button.queryAction().doAction(0)
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
+        queue_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
+        media_wait(lambda: property_value("CanGoNext").unpack())
+        call(player_interface,"Pause")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        offline = root / "temporarily-offline"
+        music.rename(offline)
+        media_wait(lambda: not property_value("CanGoNext").unpack())
+        call(player_interface,"Next")
+        assert property_value("Metadata").lookup_value("mpris:trackid",None).unpack() == queue_track
+        offline.rename(music)
+        media_wait(lambda: property_value("CanGoNext").unpack())
+        call(player_interface,"Next")
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_second.as_uri())
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        media_wait(lambda: not property_value("CanGoNext").unpack())
+        media_wait(lambda: property_value("CanGoPrevious").unpack())
+        call(player_interface,"Previous")
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack()==queue_first.as_uri())
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused")
+        media_wait(lambda: not property_value("CanGoPrevious").unpack())
+        media_wait(lambda: property_value("CanGoNext").unpack())
+        call(player_interface,"Next")
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack()==queue_second.as_uri())
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused")
+        media_wait(lambda: not property_value("CanGoNext").unpack())
+        media_wait(lambda: property_value("CanGoPrevious").unpack())
+        previous_button=wait(lambda all_nodes:next((node for node in all_nodes if node.name=="Previous queued"),None))
+        assert previous_button.queryAction().doAction(0)
+        media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==queue_first.as_uri())
+        media_wait(lambda:property_value("PlaybackStatus").unpack()=="Paused" and property_value("CanGoNext").unpack())
+        call(player_interface,"Next")
+        media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==queue_second.as_uri())
+        media_wait(lambda:not property_value("CanGoNext").unpack())
+        last_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
+        call(player_interface,"Next")
+        assert property_value("Metadata").lookup_value("mpris:trackid",None).unpack() == last_track
+        # Native Play queue selects the retained first row; Next while stopped
+        # changes its source without starting playback.
+        assert queue_button.queryAction().doAction(0)
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
+        media_wait(lambda: property_value("CanGoNext").unpack())
+        call(player_interface,"Stop")
+        call(player_interface,"Next")
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_second.as_uri())
+        assert property_value("PlaybackStatus").unpack() == "Stopped"
+        call(player_interface,"Play")
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
+        # Finally prove the automatic EOS route independently of Next.
+        assert queue_button.queryAction().doAction(0)
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
+        queue_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_second.as_uri())
+        media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing" and property_value("Position").unpack() > 50_000)
+        assert property_value("Metadata").lookup_value("mpris:trackid",None).unpack() != queue_track
+        call(player_interface,"Pause")
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused")
+        resume_track=property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
+        call(player_interface,"SetPosition",GLib.Variant("(ox)",(resume_track,1_500_000)))
+        media_wait(lambda: 1_400_000 <= property_value("Position").unpack() <=1_700_000)
+        saved_cursor = queue_state()[1]
+        call("org.mpris.MediaPlayer2","Quit")
+        assert process.wait(timeout=5) == 0
+        process = subprocess.Popen([str(binary_dir / "jwm-music")], env=environment,stdout=log,stderr=log)
+        wait(lambda all_nodes: any("▶ Queue Second" in node.name for node in all_nodes))
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused" and 1_400_000<=property_value("Position").unpack()<=1_800_000)
+        assert queue_state() == (2,saved_cursor)
+        def checkpoint():
+            with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
+                return database.execute("SELECT queue_id,position_us,state FROM queue_playback").fetchone()
+        paused_checkpoint=checkpoint()
+        assert paused_checkpoint[0]==saved_cursor and paused_checkpoint[2]=="Paused"
+        # Playing checkpoints restore paused until explicit transport approval.
+        call(player_interface,"Play")
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Playing" and property_value("Position").unpack()>1_650_000)
+        call("org.mpris.MediaPlayer2","Quit")
+        assert process.wait(timeout=8)==0
+        playing_checkpoint=checkpoint()
+        assert playing_checkpoint[2]=="Playing" and playing_checkpoint[1]>1_600_000
+        process = subprocess.Popen([str(binary_dir / "jwm-music")],env=environment,stdout=log,stderr=log)
+        media_wait(lambda: property_value("PlaybackStatus").unpack()=="Paused" and abs(property_value("Position").unpack()-playing_checkpoint[1])<300_000)
+        # An explicit out-of-library source must preserve the queue checkpoint.
+        subprocess.run([str(binary_dir / "jwm-music"),str(explicit)],env=environment,check=True,timeout=10)
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack()==explicit.as_uri())
+        before_explicit_quit=checkpoint()
+        call("org.mpris.MediaPlayer2","Quit")
+        assert process.wait(timeout=8)==0
+        assert checkpoint()==before_explicit_quit
+        # A saved position at EOF must remain stopped instead of autoplaying.
+        with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
+            database.execute("UPDATE queue_playback SET position_us=4000000,state='Paused'")
+        process=subprocess.Popen([str(binary_dir / "jwm-music")],env=environment,stdout=log,stderr=log)
+        wait(lambda all_nodes:any("already at its end" in node.name for node in all_nodes))
+        assert property_value("PlaybackStatus").unpack()=="Stopped"
+        call("org.mpris.MediaPlayer2","Quit")
+        assert process.wait(timeout=8)==0
+        # Replacement of the saved source prevents unsafe restoration.
+        replacement=queue_second.with_name("replacement.wav")
+        replacement.write_bytes(queue_second.read_bytes())
+        replacement.replace(queue_second)
+        process=subprocess.Popen([str(binary_dir / "jwm-music")],env=environment,stdout=log,stderr=log)
+        wait(lambda all_nodes:any("Saved queued playback unavailable" in node.name for node in all_nodes))
+        assert property_value("PlaybackStatus").unpack()=="Stopped"
+        assert not property_value("CanPlay").unpack()
+        call("org.mpris.MediaPlayer2","Quit")
+        assert process.wait(timeout=8)==0
+        assert not bus.call_sync("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","NameHasOwner",GLib.Variant("(s)",(destination,)),None,Gio.DBusCallFlags.NONE,3000,None).unpack()[0]
+        assert all("Position" not in values[1] for name,values in signals if name == "PropertiesChanged")
+        print("PASS GTK/MPRIS Previous/Next, EOS, identity-bound time/state restore, safe restart and transient-file privacy")
+    finally:
+        bus.signal_unsubscribe(subscription)
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        log.close()

@@ -137,9 +137,9 @@ pub use native_display::{display_contains, display_native_name, fold_display_que
 pub use permissions::{PermissionError, current_effective_uid, set_permissions_at};
 #[cfg(target_os = "linux")]
 pub use preview::{
-    IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewDecodeTimings, PreviewError, PreviewFormat,
-    PreviewSize, PreviewSource, PreviewVersion, SizedImagePreview, TEXT_PREVIEW_LIMIT, TextPreview,
-    WAVE_PREVIEW_BYTE_LIMIT, WavePreview, decode_preview_image,
+    IMAGE_PREVIEW_BYTE_LIMIT, ImageDiskCache, ImagePreview, PreviewDecodeTimings, PreviewError,
+    PreviewFormat, PreviewSize, PreviewSource, PreviewVersion, SizedImagePreview,
+    TEXT_PREVIEW_LIMIT, TextPreview, WAVE_PREVIEW_BYTE_LIMIT, WavePreview, decode_preview_image,
 };
 #[cfg(target_os = "linux")]
 pub use rename::{RenameError, RenameReceipt};

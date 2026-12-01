@@ -1,0 +1,58 @@
+name: Content suite candidate lifecycle
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/jwm_apps/**'
+      - 'crates/jwm_content_core/**'
+      - 'crates/jwm_markdown/**'
+      - 'crates/jwm_music/**'
+      - 'crates/jwm_video/**'
+      - 'crates/jwm_mpris/**'
+      - 'scripts/*content-suite*.py'
+      - '.github/workflows/content-suite-release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  user-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/content-suite-release
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install runtime, build and private GUI probe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libcairo2-dev libpango1.0-dev \
+            libglib2.0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+            xvfb xdotool x11-utils imagemagick python3-pil dbus-x11 fonts-noto-cjk ffmpeg
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Build the four real release applications
+        run: |
+          cargo build --locked --release --manifest-path crates/jwm_apps/Cargo.toml --bins
+          cargo build --locked --release --manifest-path crates/jwm_music/Cargo.toml --features gtk-app --bin jwm-music
+          cargo build --locked --release --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
+      - name: Verify reproducible archives, private user upgrade and rollback
+        run: |
+          /usr/bin/python3 scripts/test-content-suite-release.py \
+            --output-dir artifacts/content-suite-release --build-profile release --require-music-playback-table \
+            --jwm-notes "$CARGO_TARGET_DIR/release/jwm-notes" \
+            --jwm-image-viewer "$CARGO_TARGET_DIR/release/jwm-image-viewer" \
+            --jwm-music "$CARGO_TARGET_DIR/release/jwm-music" \
+            --jwm-video "$CARGO_TARGET_DIR/release/jwm-video"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: content-suite-candidate-lifecycle
+          path: artifacts/content-suite-release

@@ -549,6 +549,28 @@ local ok,err=pcall(function()
     key('jwm-panel-keys','ESC')
     bindings.s(); key('jwm-panel-keys','ENTER')
     assert(props.sid=='no','reopening with subtitles Off preserves Off')
+    -- Delay actions remain reachable alongside track selection and reflect
+    -- external keyboard/IPC changes while the panel is open.
+    props['sub-delay']=0.35
+    observers['sub-delay']()
+    assert(overlay.data:find('Delay: +0.35 s',1,true))
+    key('jwm-panel-keys','END')
+    key('jwm-panel-keys','UP')
+    key('jwm-panel-keys','ENTER')
+    assert(math.abs(props['sub-delay']-0.45)<0.000001,'later advances delay by 100 ms')
+    assert(overlay.data:find('Delay: +0.45 s',1,true))
+    key('jwm-panel-keys','UP')
+    key('jwm-panel-keys','ENTER')
+    assert(math.abs(props['sub-delay']-0.35)<0.000001,'earlier reduces delay by 100 ms')
+    props['sub-delay']=0
+    key('jwm-panel-keys','ENTER')
+    assert(math.abs(props['sub-delay']+0.1)<0.000001,'delay supports negative offsets')
+    assert(overlay.data:find('Delay: -0.10 s',1,true))
+    key('jwm-panel-keys','END')
+    key('jwm-panel-keys','ENTER')
+    assert(props['sub-delay']==0,'reset restores exact zero')
+    assert(props.sid=='no' and props.pause and props['time-pos']==30,
+        'delay actions preserve track selection, pause and playback position')
     key('jwm-panel-keys','ESC')
     props.pause=false
     -- Custom transport controls must apply real playback commands.

@@ -3,7 +3,9 @@
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(jwm_scaled_jpeg)");
     println!("cargo:rerun-if-changed=src/scaled_jpeg.c");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    if std::env::var_os("CARGO_FEATURE_NATIVE_JPEG").is_none()
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+    {
         return;
     }
     let jpeg = match pkg_config::Config::new()

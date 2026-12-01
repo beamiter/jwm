@@ -200,3 +200,11 @@ After hardware validation, replace nested/CI footage in `video-demo/` with a
 short **real DRM/KMS** capture that shows: cold start, Shell Hub audio switch,
 screenshot to clipboard, and a cube/expose transition — then link it from the
 README.
+
+## Optional native content suite
+
+[Content suite packaging](content-suite.md) provides an independent deterministic
+archive and user installation lifecycle for Image Viewer, Notes, Music and Video.
+Its private acceptance probe executes all four supplied real applications through
+installation, version switching and rollback while preserving user data and MIME
+preferences.

@@ -1,5 +1,6 @@
-use super::{ImagePreview, PreviewDecodeTimings, PreviewError, check_image_size, ensure_active};
-use crate::Cancellation;
+use super::{
+    ImageDecodeError, ImagePreview, PreviewDecodeTimings, check_image_size, ensure_active,
+};
 use std::time::Instant;
 
 use std::ffi::{c_int, c_void};
@@ -18,17 +19,17 @@ unsafe extern "C" {
 }
 extern "C" fn cancelled(token: *const c_void) -> c_int {
     // SAFETY: a synchronous C call holds the borrow and never retains the pointer.
-    let cancel = unsafe { &*token.cast::<Cancellation>() };
-    c_int::from(cancel.check().is_err())
+    let cancel = unsafe { &*token.cast::<&dyn Fn() -> bool>() };
+    c_int::from((**cancel)())
 }
 
 pub(super) fn reduced_jpeg(
     bytes: &[u8],
     source: (u32, u32),
     requested: (u32, u32),
-    cancel: &Cancellation,
+    cancel: &dyn Fn() -> bool,
     timings: &mut PreviewDecodeTimings,
-) -> Result<Option<ImagePreview>, PreviewError> {
+) -> Result<Option<ImagePreview>, ImageDecodeError> {
     let (source_w, source_h) = source;
     let Some(denominator) = [8, 4, 2]
         .into_iter()
@@ -57,7 +58,7 @@ pub(super) fn reduced_jpeg(
             rgba.as_mut_ptr(),
             rgba.len(),
             cancelled,
-            std::ptr::from_ref(cancel).cast(),
+            std::ptr::from_ref(&cancel).cast(),
         )
     };
     timings.decode += start.elapsed();
@@ -68,7 +69,7 @@ pub(super) fn reduced_jpeg(
             height,
             rgba,
         })),
-        3 => Err(PreviewError::Cancelled),
+        3 => Err(ImageDecodeError::Cancelled),
         // Preserve the established strict decoder's error/format handling if
         // the optional backend fails or encounters a non-single-scan input.
         _ => Ok(None),
@@ -89,7 +90,7 @@ mod tests {
             rows.set(rows.get() + 1);
             c_int::from(rows.get() == 3)
         }
-        let bytes = include_bytes!("../../tests/fixtures/preview-oriented-quadrants.jpg");
+        let bytes = include_bytes!("../tests/fixtures/preview-oriented-quadrants.jpg");
         let mut rgba = vec![0xa5; 16 * 8 * 4];
         let rows = Cell::new(0u32);
         // SAFETY: input is a 64×32 JPEG; the output holds the entire 1/4 raster.

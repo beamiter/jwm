@@ -102,7 +102,7 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     fs::write(first.join(raw), PNG).unwrap();
     fs::write(
         first.join("landscape.jpg"),
-        include_bytes!("../../jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg"),
+        include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
     )
     .unwrap();
     fs::write(first.join("交付文件.zip"), b"archive fixture").unwrap();

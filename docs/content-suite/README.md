@@ -1,0 +1,140 @@
+# JWM Content Suite 落地与验收
+
+范围为 Image Viewer、Music、Notes、Video 四个原生应用及其 Files 集成。 [原始方案](https://chatgpt.com/share/6b0eb0dc-2c34-83e9-b6a0-3427d1368ef4)
+
+[验收矩阵](acceptance-matrix.json)保留方案的 P0–P5、16 个交付边界和各应用指标。实现状态按源码记录。兼容性、性能和发布门禁需检查运行环境及原始证据。
+
+## Master 基线
+
+审计以 `c71033bbca5a648967f834fab51853a44ff1baac` 为基线。
+
+| 范围 | 已有实现 | 方案差距 |
+| --- | --- | --- |
+| Image Viewer | 独立 `jwm-image-viewer`。异步解码、EXIF 方向、目录导航、HiDPI 原始像素与 X11/Wayland 回归 | 隔离进程、缩放解码、分块、ICC、HDR、图库和编辑 |
+| Music | `jwm-player --music`。mpv 进程、队列、D-Bus/MPRIS 和桌面入口。Shell Hub 提供后台扫描的本地音乐选择器 | GStreamer 独立音频引擎、SQLite 增量音乐库、专辑组织、智能列表、重启恢复 |
+| Notes | 独立 `jwm-notes`。原生 UTF-8 编辑、Markdown 渲染、文件冲突保护和自动保存 | 稳定文档和块 ID、事务化增量保存、索引、附件、历史和链接关系 |
+| Video | `jwm-player --video`。mpv 硬解选择、轨道、变速和队列 | GStreamer 管线、独立应用、持久历史、硬件回退与音画同步验收 |
+| 共享体验 | Notes 和 Viewer 复用 Cairo/Pango 组件。Music 和 Video 共用 mpv/Lua 界面。Files 使用 GTK4 | 四应用共用 GTK4 组件、主题、快捷键、状态和无障碍契约 |
+| Files 与索引 | GIO 文件关联、JWM 会话 MIME 默认项、只读 Quick Preview 和内存 SQLite/FTS5 文件名索引 | 预览与正式应用共享解码和缓存，统一最近记录、可恢复的增量内容索引 |
+
+Files 已有绑定目录 FD 和文件身份的 Quick Preview 源。JPEG 使用缩放解码并记录阶段耗时，PNG 和 PCM WAV 有独立资源限制。GTK 缩略图和预览缓存采用文件版本键。Notes 与 Files 已共用 `jwm_markdown`。这些边界提供抽取入口。抽取时保留各场景的像素、取消、内存和文件授权语义。
+
+## P0 依赖边界
+
+`jwm_content_core` 是独立 Rust 包，首个共享类型是 `FileVersion`。它将设备号、inode、长度和纳秒级修改时间、状态改变时间组成同一版本键。Files Quick Preview 继续持有安全打开的源，Image Viewer 在打开和解码完成时复核来源，Notes 继续将版本与 GIO etag 共同用于冲突保护。调用方负责打开方式、身份授权和写入策略。
+
+Music 和 Video 已有独立 GTK4/GStreamer 入口与专用引擎。现有 mpv 播放器拥有 MPRIS、队列及设备回退的验收。独立应用仍需补齐这些场景与系统控件集成。两套入口通过已有的 GIO 与桌面文件机制打开本地资源。 [Music](../../crates/jwm_music/README.md) · [Video](../../crates/jwm_video/README.md)
+
+P0 后续包括共享的有界缓存、持久索引和设计组件。先测量真实打开路径与资源，再配置尺寸、解码预算和索引范围。P1–P4 各自维护功能、格式、失败恢复和性能回归。P5 负责整合后的用户会话、真实设备、安装与回滚。
+
+## 可运行验收
+
+在仓库根目录构建应用并跑独立包测试。
+
+```sh
+cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
+cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
+(umask 077 && cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml)
+RUN_JWM_MPV_TESTS=1 cargo test --locked -p jwm-bridge --bin jwm-player
+cargo build --locked -p jwm-bridge --bin jwm-player
+```
+
+原生 UI、桌面入口与播放测试使用独立会话和合成文件。
+
+```sh
+python3 scripts/test-native-apps.py --evidence-dir artifacts/content-suite/x11
+python3 scripts/test-native-apps-wayland.py --scale 1 --evidence-dir artifacts/content-suite/wayland
+python3 scripts/test-native-apps-wayland.py --scale 2 --evidence-dir artifacts/content-suite/wayland
+mpv --no-config --vo=null --ao=null --idle=yes --script=bridge/src/player/ui_test.lua
+python3 scripts/test-player-desktop-entrypoints.py target/debug/jwm-player
+python3 scripts/test-media-defaults.py
+python3 scripts/test-content-gstreamer.py --output-dir artifacts/content-suite/gstreamer
+```
+
+保留原始日志、运行命令、测试数据规模、可执行文件哈希、源提交和硬件环境。隔离 X11/Wayland、空音频输出、软件解码和真实设备分别记录。冷启动与热启动目标分别采样。连续播放记录帧率、丢帧、音画时差、CPU、GPU 与内存时序。
+
+GStreamer 探针验证生成的 PCM WAV 与 H.264/AAC MP4 可由指定软件解码器完整送入空输出。该探针为管线迁移提供运行时依赖证据。应用内播放和物理输出分别验收。
+
+## 首批验收记录
+
+2026-12-01 在实现提交 `ff583ede283a54fcd0e092e610ab46d9fc7bd5f7` 运行。主机为 Ubuntu 22.04、Linux 6.8、Intel i9-14900K。原生应用和 Files 使用 Rust 1.92.0，播放器使用仓库 stable 工具链。隔离测试使用 Xvfb、Sway 1.7/Pixman、mpv 0.34.1 和 GStreamer 1.20.3。
+
+| 验证 | 结果 |
+| --- | --- |
+| Image Viewer 与 Notes | 106 项单测通过，私有 X11、Wayland 1× 和 2× 通过 |
+| Files | Core 286 项通过、17 项跳过；索引 19 项通过；GTK 139 项通过、83 项原生场景等待独立环境 |
+| Music 与 Video | 启用真实 mpv 的 35 项播放器测试通过。两种 GIO 入口、暖切换、字幕偏移、自动进轨及视频窗口退出后续播通过 |
+| Bridge | 强制私有 D-Bus 的完整目标测试通过，94 项 bridge 测试与 35 项播放器测试 |
+| GStreamer | PCM WAV 与 H.264/AAC MP4 的软件管线通过，实际收到空输出的音频缓冲和视频帧并到达 EOS |
+
+本机的原始日志与哈希回执位于 `artifacts/content-suite`。Files Core 的私有目录夹具需在私有 umask 下运行。当前测量范围为功能和软件管线，性能分位数、物理输出、解码设备、掉电与发布回滚仍待验收。
+
+## 第二批验收记录
+
+| 范围 | 隔离验证 |
+| --- | --- |
+| Image Viewer | 真实解码子进程覆盖八种格式、坏文件和预算错误。测试验证超时回收、路径与套接字限制、子进程输出边界，原生 X11 与 Wayland 1×、2× 通过 |
+| Notes | 原生 X11 覆盖复制稳定 ID 链接、打开目标、反向链接；单测覆盖重启、移动至子目录与重复 ID |
+| Music | 独立 SQLite WAL/FTS5 目录跨进程保留。原生 GTK 验证后台扫描、搜索、键盘选曲、播放时钟、停止及窗口复用 |
+| Video | 原生 GTK/GStreamer 验证实际纹理、跳转、双音轨、内外字幕像素、外置字幕加载后的音轨和暂停位置、坏文件及 EOS |
+| 安装与激活 | 临时用户目录实际构建五个二进制，四个 GTK/Cairo 应用入口通过桌面文件校验。GIO 启动 Music 并为 Video 打开带空格文件名，截取实际解码画面 |
+
+在私有显示和总线上运行新媒体用例。当前本地验证环境为 GTK 4.6.9、GStreamer 1.20.3 和 Rust 1.92.0。
+
+```sh
+cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py
+xvfb-run -a dbus-run-session -- cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+  --test native_playback -- --ignored --nocapture
+/usr/bin/python3 scripts/test-native-content-install.py
+```
+
+首内容比较使用 `c326b532` 和 `88cdb6b0` 的独立开发构建、热文件缓存、每次新进程、私有 Xvfb 和屏幕像素观察。绑定 CPU 6–11 的交错复测中，每个应用及版本有 16 个样本，失败为零。该样本数下 P95 和 P99 均取最大样本。
+
+| 应用 | 基线 P50 / P95 / P99 | 候选 P50 / P95 / P99 |
+| --- | --- | --- |
+| Image Viewer | 168.20 / 194.11 / 194.11 ms | 192.03 / 240.42 / 240.42 ms |
+| Notes | 125.16 / 244.67 / 244.67 ms | 123.69 / 165.43 / 165.43 ms |
+
+首次未绑核批次的 Viewer P95 为 328.44 → 707.09 ms，Notes 为 429.12 → 506.78 ms。两批样本均保存在 `artifacts/content-suite/second`。Viewer 的候选耗时有所增加，详细归因及冷启动、真实显示、发布构建和 60 分钟内存目标待验收。
+
+## 第三批验收记录
+
+| 项目 | 实现与验证 |
+| --- | --- |
+| 共享解码与缓存 | Files Quick Preview 与缩略图继续使用缩放 JPEG 和有界 PNG 路径。Viewer 的兼容静态 PNG/JPEG 走同一解码库，保留 PNG 原始通道参与 Cairo 转换。三个入口共用按字节和条目淘汰的内存缓存实现。各入口在复用前复核文件版本 |
+| Image Viewer | 解码父进程验证并私有映射密封的结果缓冲，Cairo 可在关闭 FD 后继续使用像素。受限子进程协议、常见图像格式、原始像素以及隔离 X11/Wayland 通过 |
+| Notes | 后台知识索引复用持久化的未变化记录。验收覆盖外部修改、重命名和后台扫描期间继续编辑、保存及关闭。Ctrl+F 支持前置 `tag:名称` 过滤，忽略代码示例里的标签和链接 |
+| 音频队列 | Music 的 SQLite 队列持久化顺序与游标，重启恢复为停止状态。实际 GTK 验收覆盖入队、EOS 自动进轨、重开和继续队列；失效文件版本拒绝播放。MPRIS Next 在后一项有效时可用，保持暂停和停止状态 |
+| 桌面媒体控制 | 两个 GTK 媒体应用复用独立 MPRIS 服务。私有 D-Bus 验收覆盖真实媒体元数据、状态、跳转、Seeked、音量和退出。Video 还验证了新进程通过原生按钮恢复本地视频位置 |
+| NVDEC | RTX 4090 D、驱动 570.153.02、GStreamer 1.20.3。在明确选择 `nvh264dec` 的 Video 原生门禁中，实际工厂与 NV12 caps 均有回读，GTK 显示 320×180、20 fps 样本的正确像素，暂停跳转和 EOS 通过 |
+
+Files 私有 X11 像素验收覆盖坏文件、反向导航和关闭重开。Ubuntu 22.04 的 Python 3.10 运行该现存探针时由启动器提供了等价的流式 SHA-256 辅助函数。原始记录位于 `artifacts/content-suite/third`。
+
+第三批安装复测还覆盖私有会话总线结束时的清理。MPRIS 在注册对象的同一连接上请求名称，连接断开后停止发信号。两个实际应用的私有总线回归和安装启动复测均通过，独立断线测试记录在 `mpris-disconnect.log`。
+
+独立 4K60 H.264 离屏对照使用 3840×2160、180 帧的自建视频，统一经过 RGBA 转换后送入空输出。两次 NVDEC 和两次软件解码均交付 180 帧并到达 EOS。NVDEC 总 CPU 时间为 2.89–2.95 秒，软件为 3.59–3.68 秒。NVDEC 墙钟耗时 3.48–3.49 秒，软件为 2.14–2.15 秒。本次观察包含管线启动和 CPU 像素转换，GTK 的持续 4K60 呈现、零拷贝和物理设备矩阵仍待验证。
+
+Viewer 直接转换正常 PNG 通道后，交错开发构建的热缓存首内容中位数为 160.15 ms，基线为 184.33 ms。两轮各版本 16 样本的 P95 波动较大，原始记录保存在 `first-content` 和 `first-content-optimized`。冷启动、正式发布构建及稳定性仍有独立门禁。
+
+## 第四批验收记录
+
+| 项目 | 本轮范围 |
+| --- | --- |
+| 跨进程图像缓存 | 私有 X11 启动独立 Viewer 和 Files 进程，双向复用同一 PNG 光栅并检查实际像素；替换源文件后获得新像素。单测覆盖校验损坏、权限、忙锁、空间与淘汰，JPEG 缩略图按精确解码配方缓存 |
+| Music | GTK 和 MPRIS Previous 复用同一队列导航。恢复状态含曲目、位置和播放状态，过期会话写回被拒绝。私有桌面验收覆盖停播、暂停、恢复、源文件替换及显式文件打开 |
+| Video | 原生 GTK paintable 支持共享 GLMemory。隔离 X11 测试注入 GL 失败，观察到保留系统内存 BGRA 的回退并继续解码。RTX 4090 D、驱动 570.153.02 的私有 Sway GLES2 环境中，H.264 样本从 NVDEC 的 NV12 GLMemory 到 GTK 的 RGBA GLMemory，验证了 3840×2160、60 fps、6 秒、360 帧、零丢帧和 EOS |
+| 发布路径 | 可选套件包含四个独立原生二进制、桌面入口及安装器。私有用户目录验收覆盖版本原子切换、校验失败、路径冲突、升级、回滚及卸载后保留笔记、音乐库和 MIME 配置。 [打包说明](../../packaging/content-suite.md) |
+
+正式优化构建比较 `fce780e3` 与 `11a74d2c`，各应用及版本 24 个热缓存新进程样本。私有 Xvfb 从首个实际内容像素取样，图像磁盘缓存关闭。
+
+| 应用 | 基线 P50 / P95 / P99 | 候选 P50 / P95 / P99 |
+| --- | --- | --- |
+| Image Viewer | 91.66 / 118.76 / 160.58 ms | 93.76 / 113.97 / 117.00 ms |
+| Notes | 112.09 / 130.33 / 134.75 ms | 120.81 / 143.12 / 144.99 ms |
+
+原始记录位于 `artifacts/content-suite/fourth`。GPU 验证覆盖单设备上的短时 H.264 4K60 路径。物理刷新、其他 GPU 和编解码器、冷启动和长时间稳定性仍有独立门禁。
+
+使用 `fce780e3` 的旧版正式构建和 `c7027174` 的候选正式构建完成了 33 项生命周期检查。四个二进制在两个版本中均不同，安装、升级和回滚共验证了 12 次实际 GIO 原生窗口启动。Music 的新播放记录进入扩展表，基础库保持 `user_version=2`。在候选程序实际初始化扩展后，回滚到旧版，旧版命令行仍能查询同一条真实索引曲目。
+
+候选包和 SHA-256 文件位于 `artifacts/content-suite/fourth/verified-release`，同一输入连续打包的结果一致。生命周期 JSON 位于 `artifacts/content-suite/fourth/final-lifecycle/report.json`。GPU 字幕验收也保留了 GLMemory 与合成元数据，并通过实际字形像素验证，记录见 `video-gpu-wayland/presentation.json`。

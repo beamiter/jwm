@@ -13,10 +13,17 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
       - 'scripts/ci-install-deps.sh'
+      - 'crates/jwm_content_core/**'
+      - 'crates/jwm_content_image/**'
+      - 'crates/jwm_apps/src/viewer.rs'
+      - 'crates/jwm_apps/src/viewer/**'
+      - 'crates/jwm_apps/Cargo.toml'
+      - 'crates/jwm_apps/Cargo.lock'
       - 'crates/jwm_file_core/**'
       - 'crates/jwm_file_index/**'
       - 'crates/jwm_files/**'
       - 'scripts/test-files-terminal-wayland.py'
+      - 'scripts/test-shared-image-disk-cache.py'
       - 'crates/jwm_markdown/**'
   push:
     branches: [master, ci/rust-preflight]
@@ -29,10 +36,17 @@ on:
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
       - 'scripts/ci-install-deps.sh'
+      - 'crates/jwm_content_core/**'
+      - 'crates/jwm_content_image/**'
+      - 'crates/jwm_apps/src/viewer.rs'
+      - 'crates/jwm_apps/src/viewer/**'
+      - 'crates/jwm_apps/Cargo.toml'
+      - 'crates/jwm_apps/Cargo.lock'
       - 'crates/jwm_file_core/**'
       - 'crates/jwm_file_index/**'
       - 'crates/jwm_files/**'
       - 'scripts/test-files-terminal-wayland.py'
+      - 'scripts/test-shared-image-disk-cache.py'
       - 'crates/jwm_markdown/**'
 
 permissions:
@@ -79,6 +93,10 @@ jobs:
           components: rustfmt, clippy
       - name: Install the native JPEG development library
         run: bash scripts/ci-install-deps.sh libjpeg-dev
+      - name: Exercise the shared bounded image decoder and cache
+        run: |
+          cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
+          cargo test --locked --manifest-path crates/jwm_content_image/Cargo.toml --features native-jpeg,disk-cache
       - name: Check and test the isolated core
         working-directory: crates/jwm_file_core
         run: |
@@ -393,7 +411,7 @@ jobs:
           git rev-parse --verify "${base}^{commit}" >/dev/null
           if git diff --quiet "$base" HEAD -- \
             .github/workflows/file-workspace.yml \
-            crates/jwm_files/{Cargo.toml,Cargo.lock} crates/jwm_file_core/{Cargo.toml,Cargo.lock} \
+            crates/jwm_content_core crates/jwm_content_image crates/jwm_files/{Cargo.toml,Cargo.lock} crates/jwm_file_core/{Cargo.toml,Cargo.lock} \
             crates/jwm_files/tests/nemo-bookmark-pilot.py \
             crates/jwm_files/src/{gtk_bookmarks.rs,gtk_bookmarks,main.rs,native_path.rs,wake.rs} \
             crates/jwm_file_core/src/{lib.rs,mkdir.rs,preview.rs,watch.rs}; then
@@ -562,9 +580,10 @@ jobs:
           if git diff --quiet "$base" HEAD -- \
             .github/workflows/file-workspace.yml \
             crates/jwm_files/Cargo.toml crates/jwm_files/Cargo.lock \
-            crates/jwm_file_core \
+            crates/jwm_content_core crates/jwm_content_image crates/jwm_file_core \
             crates/jwm_files/src/main.rs ':(glob)crates/jwm_files/src/preview*' ':(glob)crates/jwm_files/src/preview*/**' \
-            crates/jwm_files/examples/preview-stages.rs \
+            crates/jwm_files/examples/preview-stages.rs scripts/test-shared-image-disk-cache.py \
+            crates/jwm_apps/Cargo.toml crates/jwm_apps/Cargo.lock ':(glob)crates/jwm_apps/src/viewer*' ':(glob)crates/jwm_apps/src/viewer/**' \
             ':(glob)crates/jwm_files/tests/*preview*'; then
             echo 'compare=false' >> "$GITHUB_OUTPUT"
           else
@@ -577,6 +596,17 @@ jobs:
         working-directory: crates/jwm_files
         timeout-minutes: 10
         run: cargo build --release --locked --bin jwm-files --example preview-stages
+      - name: Verify the cross-process image disk cache
+        if: steps.preview-changes.outputs.compare == 'true'
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh libxkbcommon-dev libxkbcommon-x11-0
+          cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --bin jwm-image-viewer \
+            --target-dir "$RUNNER_TEMP/content-image-viewer"
+          /usr/bin/python3 scripts/test-shared-image-disk-cache.py \
+            --viewer "$RUNNER_TEMP/content-image-viewer/debug/jwm-image-viewer" \
+            --files "$PWD/crates/jwm_files/target/debug/jwm-files" \
+            --output-dir "$RUNNER_TEMP/preview-receipts/cache-interop"
       - name: Validate painted image content in the private X11 Quick Preview pilot
         working-directory: crates/jwm_files
         timeout-minutes: 5

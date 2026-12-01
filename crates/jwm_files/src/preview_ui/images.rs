@@ -1,11 +1,11 @@
 use super::{Completion, Target, Trace};
 use gtk4::glib;
+use jwm_content_core::ByteCache;
 use jwm_file_core::{
     Cancellation, FileIdentity, PreviewError, PreviewFormat, PreviewSize, PreviewVersion,
     decode_preview_image,
 };
 use std::{
-    collections::VecDeque,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -62,22 +62,22 @@ struct Key {
 }
 
 pub(super) struct Cache {
-    budget: usize,
-    entries: VecDeque<(Key, Raster)>,
-    bytes: usize,
+    entries: ByteCache<(Key, Raster)>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            bytes: 0,
-            budget: FIT_BUDGET,
-        }
+        Self::new(FIT_BUDGET)
     }
 }
 
 impl Cache {
+    fn new(budget: usize) -> Self {
+        Self {
+            entries: ByteCache::new(budget, MAX_FIT_ENTRIES),
+        }
+    }
+
     fn get(&mut self, key: &Key) -> Option<Raster> {
         let index = self
             .entries
@@ -93,36 +93,24 @@ impl Cache {
             })
             .min_by_key(|(_, (_, image))| image.bytes.len())
             .map(|(index, _)| index)?;
-        let entry = self.entries.remove(index)?;
-        let raster = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(raster)
+        Some(self.entries.touch(index)?.1.clone())
     }
 
     fn insert(&mut self, key: Key, raster: Raster) {
         let weight = raster.bytes.len();
-        if weight > self.budget {
+        if !self.entries.can_hold(weight) {
             return;
         }
         self.entries.retain(|(old, image)| {
             // A larger raster of the same source also satisfies every smaller
             // viewport. Release the superseded pixels before enforcing LRU so
             // resizing one image does not evict unrelated files unnecessarily.
-            let keep = old.location != key.location
+            old.location != key.location
                 || (old.version == key.version
                     && old != &key
-                    && (image.width > raster.width || image.height > raster.height));
-            if !keep {
-                self.bytes -= image.bytes.len();
-            }
-            keep
+                    && (image.width > raster.width || image.height > raster.height))
         });
-        while self.bytes + weight > self.budget || self.entries.len() >= MAX_FIT_ENTRIES {
-            let (_, image) = self.entries.pop_front().expect("nonempty preview cache");
-            self.bytes -= image.bytes.len();
-        }
-        self.bytes += weight;
-        self.entries.push_back((key, raster));
+        self.entries.insert((key, raster), weight);
     }
 }
 
@@ -249,7 +237,7 @@ impl Loaded {
                 "cache_store",
                 format_args!(
                     "resident_bytes={} entries={}",
-                    cache.bytes,
+                    cache.entries.bytes(),
                     cache.entries.len()
                 ),
             );
@@ -299,29 +287,52 @@ impl Load<'_> {
                 cache_key: None,
             });
         }
-        let prefetch_start = Instant::now();
-        let shared = match self.prefetch.filter(|p| p.matches(self.target)) {
-            Some(job) => job.join(version, self.cancel)?,
+        let disk = source.image_disk_cache();
+        let cached = match disk.as_ref() {
+            Some(cache) => cache.load(format, self.size, self.cancel)?,
             None => None,
         };
-        let prefetch_wait_us = prefetch_start.elapsed().as_micros();
-        let read_start = Instant::now();
-        let bytes = if let Some(bytes) = shared {
-            source.verify(self.cancel)?;
-            self.trace.mark("prefetch_hit");
-            bytes
+        let decoded = if let Some(cached) = cached {
+            let current = self.target.parent.open_preview_source(
+                &self.target.path,
+                &self.target.name,
+                self.target.identity,
+                self.cancel,
+            )?;
+            if current.version() != version {
+                return Err(PreviewError::Changed);
+            }
+            current.verify(self.cancel)?;
+            self.trace.mark("disk_cache_hit");
+            cached
         } else {
-            Arc::new(source.read_image_bytes(self.cancel)?)
+            let prefetch_start = Instant::now();
+            let shared = match self.prefetch.filter(|p| p.matches(self.target)) {
+                Some(job) => job.join(version, self.cancel)?,
+                None => None,
+            };
+            let prefetch_wait_us = prefetch_start.elapsed().as_micros();
+            let read_start = Instant::now();
+            let bytes = if let Some(bytes) = shared {
+                source.verify(self.cancel)?;
+                self.trace.mark("prefetch_hit");
+                bytes
+            } else {
+                Arc::new(source.read_image_bytes(self.cancel)?)
+            };
+            self.trace.fields(
+                "read_end",
+                format_args!(
+                    "bytes={} read_us={} prefetch_wait_us={prefetch_wait_us}",
+                    bytes.len(),
+                    read_start.elapsed().as_micros()
+                ),
+            );
+            match disk.as_ref() {
+                Some(cache) => cache.decode(&bytes, format, self.size, self.cancel)?,
+                None => decode_preview_image(&bytes, format, self.size, self.cancel)?,
+            }
         };
-        self.trace.fields(
-            "read_end",
-            format_args!(
-                "bytes={} read_us={} prefetch_wait_us={prefetch_wait_us}",
-                bytes.len(),
-                read_start.elapsed().as_micros()
-            ),
-        );
-        let decoded = decode_preview_image(&bytes, format, self.size, self.cancel)?;
         self.trace.fields(
             "decode_end",
             format_args!(
@@ -499,8 +510,8 @@ mod tests {
             cache.insert(fit_key(&target, size.0, size.1), raster);
             let expected = neighbor_bytes + (size.0 * size.1 * 4) as usize;
             assert_eq!(live.load(Ordering::SeqCst), expected);
-            assert_eq!(cache.bytes, expected);
-            assert!(cache.bytes <= FIT_BUDGET);
+            assert_eq!(cache.entries.bytes(), expected);
+            assert!(cache.entries.bytes() <= FIT_BUDGET);
         }
         // Do not touch the neighbor during growth: refreshing its LRU position
         // would conceal the original redundant-raster eviction regression.
@@ -554,8 +565,8 @@ mod tests {
         load(&targets[MAX_FIT_ENTRIES]);
         let mut cache = cache.lock().unwrap();
         assert_eq!(cache.entries.len(), MAX_FIT_ENTRIES);
-        assert_eq!(cache.bytes, MAX_FIT_ENTRIES * 2 * 4);
-        assert!(cache.bytes < FIT_BUDGET);
+        assert_eq!(cache.entries.bytes(), MAX_FIT_ENTRIES * 2 * 4);
+        assert!(cache.entries.bytes() < FIT_BUDGET);
         assert!(cache.get(&fit_key(&targets[1], 64, 64)).is_none());
         assert_eq!(
             cache
@@ -573,10 +584,7 @@ mod tests {
         let small = fixture.target("small.png");
         let large = fixture.target("large.png");
         let live = Arc::new(AtomicUsize::new(0));
-        let mut cache = Cache {
-            budget: 64,
-            ..Cache::default()
-        };
+        let mut cache = Cache::new(64);
         cache.insert(
             fit_key(&small, 2, 1),
             counted_raster(&small, (2, 1), (2, 1), [1, 2, 3, 255], &live),
@@ -586,7 +594,7 @@ mod tests {
             counted_raster(&large, (8, 4), (8, 4), [4, 5, 6, 255], &live),
         );
         assert_eq!(live.load(Ordering::SeqCst), 8);
-        assert_eq!(cache.bytes, 8);
+        assert_eq!(cache.entries.bytes(), 8);
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.get(&fit_key(&large, 8, 4)).is_none());
         assert_eq!(
@@ -634,14 +642,14 @@ mod tests {
             .accept(&cache, original.trace);
         assert_eq!(first.bytes, second.bytes);
         assert_ne!(cached.bytes.as_ptr(), second.bytes.as_ptr());
-        assert_eq!(cache.lock().unwrap().bytes, 8);
+        assert_eq!(cache.lock().unwrap().entries.bytes(), 8);
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
         cancel.cancel();
         assert!(matches!(
             fit.run(PreviewFormat::Png),
             Err(PreviewError::Cancelled)
         ));
-        assert_eq!(cache.lock().unwrap().bytes, 8);
+        assert_eq!(cache.lock().unwrap().entries.bytes(), 8);
     }
 
     #[test]
@@ -742,10 +750,7 @@ mod tests {
     #[test]
     fn fit_budget_evicts_the_least_recently_used_pixels() {
         let fixture = Fixture::new();
-        let cache = Mutex::new(Cache {
-            budget: 16,
-            ..Cache::default()
-        });
+        let cache = Mutex::new(Cache::new(16));
         let cancel = Cancellation::default();
         let load = |target: &Target| {
             Load {
@@ -771,7 +776,7 @@ mod tests {
         let original_b = load(&b);
         assert_eq!(load(&a).bytes.as_ptr(), original_a.bytes.as_ptr());
         load(&c);
-        assert_eq!(cache.lock().unwrap().bytes, 16);
+        assert_eq!(cache.lock().unwrap().entries.bytes(), 16);
         assert_eq!(load(&a).bytes.as_ptr(), original_a.bytes.as_ptr());
         assert_ne!(load(&b).bytes.as_ptr(), original_b.bytes.as_ptr());
         assert_eq!(cache.lock().unwrap().entries.len(), 2);

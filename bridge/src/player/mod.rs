@@ -2,6 +2,7 @@ mod backend;
 mod cli;
 mod eva;
 mod model;
+mod resume;
 mod service;
 mod theme;
 mod ui;

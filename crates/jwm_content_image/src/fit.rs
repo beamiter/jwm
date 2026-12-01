@@ -1,12 +1,11 @@
-use super::{ImagePreview, PreviewError, PreviewSize, ensure_active};
-use crate::Cancellation;
+use super::{ImageDecodeError, ImagePreview, PreviewSize, ensure_active};
 
 impl PreviewSize {
     /// Compute the pixel raster for an already oriented source, preserving
     /// aspect ratio and never enlarging small images.
-    pub fn dimensions(self, width: u32, height: u32) -> Result<(u32, u32), PreviewError> {
+    pub fn dimensions(self, width: u32, height: u32) -> Result<(u32, u32), ImageDecodeError> {
         if width == 0 || height == 0 {
-            return Err(PreviewError::ImageLimit);
+            return Err(ImageDecodeError::ImageLimit);
         }
         let Self::Fit {
             width: max_w,
@@ -16,7 +15,7 @@ impl PreviewSize {
             return Ok((width, height));
         };
         if max_w == 0 || max_h == 0 {
-            return Err(PreviewError::ImageLimit);
+            return Err(ImageDecodeError::ImageLimit);
         }
         if width <= max_w && height <= max_h {
             return Ok((width, height));
@@ -43,8 +42,8 @@ pub(super) fn fit_image(
     image: ImagePreview,
     width: u32,
     height: u32,
-    cancel: &Cancellation,
-) -> Result<ImagePreview, PreviewError> {
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
     resample::<false>(image, width, height, cancel)
 }
 
@@ -55,8 +54,8 @@ pub(super) fn fit_opaque_image(
     image: ImagePreview,
     width: u32,
     height: u32,
-    cancel: &Cancellation,
-) -> Result<ImagePreview, PreviewError> {
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
     resample::<true>(image, width, height, cancel)
 }
 
@@ -64,8 +63,8 @@ fn resample<const OPAQUE: bool>(
     image: ImagePreview,
     width: u32,
     height: u32,
-    cancel: &Cancellation,
-) -> Result<ImagePreview, PreviewError> {
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
     if (width, height) == (image.width, image.height) {
         return Ok(image);
     }
@@ -139,7 +138,7 @@ mod tests {
 
     #[test]
     fn opaque_filter_matches_alpha_reference_for_odd_edges_and_thin_images() {
-        let cancel = Cancellation::default();
+        let cancel = || false;
         // Nonuniform pixels expose rounding, edge weights and transposition.
         for source_w in 1..=13 {
             for source_h in 1..=11 {
@@ -180,7 +179,7 @@ mod tests {
             },
             2,
             1,
-            &Cancellation::default(),
+            &|| false,
         )
         .unwrap();
         assert_eq!(out.rgba, [0, 0, 255, 43, 0, 204, 51, 213]);

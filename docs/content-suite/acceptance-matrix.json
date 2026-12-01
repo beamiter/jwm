@@ -1,0 +1,599 @@
+{
+  "schema_version": 1,
+  "source": "https://chatgpt.com/share/6b0eb0dc-2c34-83e9-b6a0-3427d1368ef4",
+  "baseline_commit": "c71033bbca5a648967f834fab51853a44ff1baac",
+  "states": [
+    "missing",
+    "partial",
+    "implemented"
+  ],
+  "verification_levels": [
+    "source",
+    "isolated",
+    "real_device"
+  ],
+  "work": [
+    {
+      "id": "CONTENT-001",
+      "phase": "P0",
+      "area": "Content Core",
+      "implementation": "partial",
+      "requirements": [
+        "File identity and change watcher",
+        "Bounded workers and cancellation",
+        "Independent application, engine and UI boundaries",
+        "Consistent errors and permission handling"
+      ],
+      "evidence": [
+        "crates/jwm_content_core/src/lib.rs",
+        "crates/jwm_file_core/src/watch.rs",
+        "crates/jwm_content_image/Cargo.toml",
+        "crates/jwm_mpris/Cargo.toml"
+      ]
+    },
+    {
+      "id": "CONTENT-002",
+      "phase": "P0",
+      "area": "Design System",
+      "implementation": "partial",
+      "requirements": [
+        "Common GTK4 components, themes and responsive layout",
+        "Header, sidebar, toolbar, context menu and command palette",
+        "Preferences, notifications, empty/loading/error states",
+        "Keyboard, mouse, touch, focus, accessibility, HiDPI and multiple windows"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/ui.rs",
+        "crates/jwm_apps/src/theme.rs",
+        "bridge/src/player/ui.lua"
+      ]
+    },
+    {
+      "id": "CONTENT-003",
+      "phase": "P0",
+      "area": "Cache Engine",
+      "implementation": "partial",
+      "requirements": [
+        "Bounded LRU and quotas",
+        "Shared decoded thumbnail and preview caching",
+        "Memory and disk tiers with identity and version invalidation",
+        "Corruption rebuild and disk-full downgrade"
+      ],
+      "evidence": [
+        "crates/jwm_files/src/preview_ui/images.rs",
+        "crates/jwm_files/src/thumbnail_loader.rs",
+        "crates/jwm_content_core/src/byte_cache.rs",
+        "crates/jwm_content_image/src/disk_cache.rs",
+        "scripts/test-shared-image-disk-cache.py"
+      ]
+    },
+    {
+      "id": "CONTENT-004",
+      "phase": "P0",
+      "area": "Content Index",
+      "implementation": "partial",
+      "requirements": [
+        "SQLite WAL, incremental updates and recovery",
+        "Content metadata and FTS5 across application scopes",
+        "Unified search, per-root limits and opt-out"
+      ],
+      "evidence": [
+        "crates/jwm_file_index/src/lib.rs",
+        "crates/jwm_file_index/src/schema.sql",
+        "crates/jwm_music/src/lib.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-005",
+      "phase": "P1",
+      "area": "Image Engine",
+      "implementation": "partial",
+      "requirements": [
+        "Off-thread decode, screen-size decode and cancellation",
+        "EXIF orientation, GPS, timestamp, ICC, HDR and color management",
+        "Isolated decoder with resource limits",
+        "Tiled large image rendering and animated formats"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/viewer.rs",
+        "crates/jwm_file_core/src/preview.rs",
+        "crates/jwm_apps/src/viewer/worker.rs",
+        "crates/jwm_apps/tests/image_decode_worker.rs",
+        "crates/jwm_content_image/src/lib.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-006",
+      "phase": "P1",
+      "area": "Image Viewer",
+      "implementation": "partial",
+      "requirements": [
+        "Navigation, fullscreen, zoom, pan, rotate and flip",
+        "Grid, masonry, filmstrip and visible-first thumbnails",
+        "Bounded neighbor prefetch, cache and original pixels",
+        "Metadata search, non-destructive crop and editing"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/viewer.rs",
+        "scripts/test-native-apps.py",
+        "scripts/test-native-apps-wayland.py",
+        "scripts/test-shared-image-disk-cache.py"
+      ]
+    },
+    {
+      "id": "CONTENT-007",
+      "phase": "P2",
+      "area": "Video Engine",
+      "implementation": "partial",
+      "requirements": [
+        "GStreamer source, demux, decoder, audio, renderer and subtitle pipeline",
+        "VA-API, V4L2 and NVDEC with software fallback",
+        "A/V sync and measured hardware/format matrix",
+        "Network source handling, HDR and color management"
+      ],
+      "evidence": [
+        "bridge/src/player/backend.rs",
+        "scripts/test-player-desktop-entrypoints.py",
+        "scripts/test-content-gstreamer.py",
+        "crates/jwm_video/src/lib.rs",
+        "crates/jwm_video/tests/native_playback.rs",
+        "crates/jwm_video/tests/hardware_playback.rs",
+        "crates/jwm_video/tests/presentation.rs",
+        "crates/jwm_video/tests/wayland-presentation.py"
+      ]
+    },
+    {
+      "id": "CONTENT-008",
+      "phase": "P2",
+      "area": "Video Player",
+      "implementation": "partial",
+      "requirements": [
+        "Native player, tracks and external subtitles with delay",
+        "Speed, frame stepping, AB loop, queue and playback history",
+        "Restart resume, screenshots and thumbnails"
+      ],
+      "evidence": [
+        "bridge/src/player/ui.lua",
+        "bridge/src/player/ui_test.lua",
+        "bridge/src/player/resume.rs",
+        "scripts/test-player-desktop-entrypoints.py",
+        "crates/jwm_video/src/main.rs",
+        "crates/jwm_video/dist/org.jwm.Video.desktop",
+        "crates/jwm_video/src/resume.rs",
+        "crates/jwm_video/tests/gtk-mpris.py",
+        "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
+      ]
+    },
+    {
+      "id": "CONTENT-009",
+      "phase": "P3",
+      "area": "Audio Engine",
+      "implementation": "partial",
+      "requirements": [
+        "GTK-independent GStreamer playback engine",
+        "Gapless, crossfade, ReplayGain, EQ and normalization",
+        "Audio device compatibility, recovery and media lifecycle"
+      ],
+      "evidence": [
+        "bridge/src/player/backend.rs",
+        "bridge/src/player/service.rs",
+        "crates/jwm_music/src/audio.rs",
+        "crates/jwm_mpris/src/lib.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-010",
+      "phase": "P3",
+      "area": "Music Library",
+      "implementation": "partial",
+      "requirements": [
+        "Opt-in incremental library scan and SQLite search",
+        "Track tags, embedded art, album/artist/genre grouping",
+        "Favorites, history, playlists and duplicate or missing tag discovery",
+        "100K indexing and million-track browsing evidence"
+      ],
+      "evidence": [
+        "src/jwm/features/media_library.rs",
+        "src/jwm/features/media_playback.rs",
+        "crates/jwm_music/src/lib.rs",
+        "crates/jwm_music/tests/cli.rs",
+        "crates/jwm_music/tests/gtk-smoke.py"
+      ]
+    },
+    {
+      "id": "CONTENT-011",
+      "phase": "P3",
+      "area": "Music Player",
+      "implementation": "partial",
+      "requirements": [
+        "Independent Music app entry and queue",
+        "MPRIS, media keys, notifications and background playback",
+        "Local LRC lyrics, playback queue and position restoration"
+      ],
+      "evidence": [
+        "bridge/dist/jwm-player.desktop",
+        "bridge/src/player/model.rs",
+        "bridge/src/player/service.rs",
+        "crates/jwm_music/src/app.rs",
+        "crates/jwm_music/dist/org.jwm.Music.desktop",
+        "crates/jwm_music/src/lib.rs",
+        "crates/jwm_music/tests/gtk-smoke.py",
+        "crates/jwm_mpris/src/lib.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-012",
+      "phase": "P4",
+      "area": "Notes Model",
+      "implementation": "partial",
+      "requirements": [
+        "Markdown exchange with stable document and block IDs and AST",
+        "Atomic incremental persistence and crash recovery",
+        "External-edit conflicts, content-addressed attachments and version history"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/notes.rs",
+        "crates/jwm_markdown/src/lib.rs",
+        "crates/jwm_apps/src/notes_knowledge.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-013",
+      "phase": "P4",
+      "area": "Notes Editor",
+      "implementation": "partial",
+      "requirements": [
+        "Source, block editing and live preview",
+        "Common Markdown, code highlighting, formulas and Mermaid",
+        "Notebook, folders, tags, templates, journal and quick capture"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/editor.rs",
+        "crates/jwm_apps/src/preview.rs",
+        "scripts/test-native-apps.py",
+        "crates/jwm_apps/src/notes_knowledge.rs"
+      ]
+    },
+    {
+      "id": "CONTENT-014",
+      "phase": "P4",
+      "area": "Notes Knowledge",
+      "implementation": "partial",
+      "requirements": [
+        "Persistent full-text, fuzzy and filtered search",
+        "Stable backlinks and relationship graph across rename and move",
+        "Local APIs and optional scoped, auditable, reversible AI capabilities"
+      ],
+      "evidence": [
+        "crates/jwm_apps/src/notes.rs",
+        "crates/jwm_apps/src/notes_knowledge.rs",
+        "scripts/test-native-apps.py"
+      ]
+    },
+    {
+      "id": "CONTENT-015",
+      "phase": "P5",
+      "area": "Files Integration",
+      "implementation": "partial",
+      "requirements": [
+        "Image, audio, video and Markdown handlers, context menus and URI drag and drop",
+        "Shared file identity and cancel-safe read-only Quick Preview",
+        "Shared decoder and thumbnail cache; unified recent content"
+      ],
+      "evidence": [
+        "crates/jwm_file_core/src/preview.rs",
+        "scripts/test-media-defaults.py",
+        "scripts/test-player-desktop-entrypoints.py",
+        "scripts/install-native-apps.sh",
+        "scripts/test-native-content-install.py",
+        "crates/jwm_content_image/src/lib.rs",
+        "crates/jwm_files/src/thumbnail_loader.rs",
+        "scripts/test-shared-image-disk-cache.py"
+      ]
+    },
+    {
+      "id": "CONTENT-016",
+      "phase": "P5",
+      "area": "System Integration",
+      "implementation": "partial",
+      "requirements": [
+        "Unified shortcuts, multi-window/workspace recovery and offline workflows",
+        "X11 and Wayland real-device acceptance, packaging and rollback",
+        "Per-app architecture/security/performance reports",
+        "Optional local content intelligence, OCR, music cleanup and video scene search"
+      ],
+      "evidence": [
+        "scripts/test-install-lifecycle.sh",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/content-suite-gtk.yml",
+        "scripts/benchmark-content-native.py",
+        "crates/jwm_mpris/src/interfaces.xml",
+        "crates/jwm_video/tests/gtk-mpris.py",
+        ".github/workflows/content-suite-release.yml",
+        "scripts/package-content-suite.py",
+        "scripts/install-content-suite.py",
+        "scripts/test-content-suite-release.py"
+      ]
+    }
+  ],
+  "performance": [
+    {
+      "application": "image-viewer",
+      "metric": "cold_start",
+      "p95_ms_limit": 500,
+      "status": "unverified"
+    },
+    {
+      "application": "image-viewer",
+      "metric": "image_switch",
+      "p95_ms_limit": 50,
+      "status": "unverified"
+    },
+    {
+      "application": "image-viewer",
+      "metric": "neighbor_switch",
+      "p95_ms_limit": 100,
+      "status": "unverified"
+    },
+    {
+      "application": "image-viewer",
+      "metric": "thumbnail_first_screen",
+      "p95_ms_limit": 300,
+      "status": "unverified"
+    },
+    {
+      "application": "image-viewer",
+      "metric": "open_4k",
+      "p95_ms_limit": 500,
+      "status": "unverified"
+    },
+    {
+      "application": "music",
+      "metric": "cold_start",
+      "p95_ms_limit": 500,
+      "status": "unverified"
+    },
+    {
+      "application": "music",
+      "metric": "local_search",
+      "p95_ms_limit": 100,
+      "status": "unverified"
+    },
+    {
+      "application": "music",
+      "metric": "local_play_start",
+      "p95_ms_limit": 300,
+      "status": "unverified"
+    },
+    {
+      "application": "notes",
+      "metric": "cold_start",
+      "p95_ms_limit": 500,
+      "status": "unverified"
+    },
+    {
+      "application": "notes",
+      "metric": "note_open",
+      "p95_ms_limit": 100,
+      "status": "unverified"
+    },
+    {
+      "application": "notes",
+      "metric": "input_response",
+      "p95_ms_limit": 16,
+      "status": "unverified"
+    },
+    {
+      "application": "notes",
+      "metric": "autosave_confirmation",
+      "p95_ms_limit": 200,
+      "status": "unverified"
+    },
+    {
+      "application": "notes",
+      "metric": "full_text_search",
+      "p95_ms_limit": 100,
+      "status": "unverified"
+    },
+    {
+      "application": "video",
+      "metric": "cold_start",
+      "p95_ms_limit": 700,
+      "status": "unverified"
+    },
+    {
+      "application": "video",
+      "metric": "seek",
+      "p95_ms_limit": 300,
+      "status": "unverified"
+    }
+  ],
+  "additional_performance": [
+    {
+      "application": "image-viewer",
+      "metric": "continuous_browsing_memory",
+      "duration_minutes": 60,
+      "example_max_growth_percent": 10,
+      "status": "unverified"
+    },
+    {
+      "application": "music",
+      "metric": "library_scaling",
+      "background_index_tracks": 100000,
+      "search_and_browse_tracks": 1000000,
+      "status": "unverified"
+    },
+    {
+      "application": "video",
+      "metric": "sustained_playback",
+      "minimum_fps_by_source": {
+        "1080p60": 60,
+        "4K60_with_supported_hardware": 60
+      },
+      "maximum_steady_av_offset_ms": 40,
+      "status": "unverified"
+    },
+    {
+      "application": "video",
+      "metric": "hardware_cpu_vs_software_and_long_session_memory",
+      "status": "unverified"
+    },
+    {
+      "application": "all",
+      "metric": "warm_start_interaction_cpu_gpu_rss_and_scaling",
+      "status": "unverified"
+    }
+  ],
+  "format_targets": {
+    "image-viewer": [
+      "JPEG",
+      "PNG",
+      "WebP",
+      "AVIF",
+      "TIFF",
+      "RAW",
+      "HDR",
+      "animated images"
+    ],
+    "music": [
+      "MP3",
+      "FLAC",
+      "AAC",
+      "Opus",
+      "WAV",
+      "ID3",
+      "Vorbis Comments",
+      "LRC"
+    ],
+    "notes": [
+      "Markdown",
+      "code blocks",
+      "tables",
+      "math",
+      "Mermaid",
+      "attachments"
+    ],
+    "video": [
+      "MP4",
+      "MKV",
+      "WebM",
+      "MOV",
+      "AVI",
+      "external subtitles",
+      "HDR"
+    ]
+  },
+  "cross_app_gates": [
+    {
+      "id": "functional-and-formats",
+      "requirements": [
+        "Feature matrix",
+        "Real codec/container acceptance",
+        "Offline keyboard, touch and mouse workflows"
+      ],
+      "status": "partial"
+    },
+    {
+      "id": "fault-recovery",
+      "requirements": [
+        "Process kill",
+        "Database damage",
+        "Disk full",
+        "External rename/replacement",
+        "Symlinks and permissions",
+        "Network mount interruption",
+        "Cache rebuild",
+        "Upgrade and concurrent windows"
+      ],
+      "status": "partial"
+    },
+    {
+      "id": "performance",
+      "requirements": [
+        "Cold and warm samples",
+        "P50/P95/P99",
+        "Raw successes and failures",
+        "Previous version comparison",
+        "Long-run memory",
+        "A/V and hardware decode evidence"
+      ],
+      "status": "partial"
+    },
+    {
+      "id": "device-and-ux",
+      "requirements": [
+        "Physical X11/Wayland",
+        "Input, audio outputs and GPUs",
+        "Accessible navigation",
+        "Theme, scale and displays",
+        "Unified shortcut coverage"
+      ],
+      "status": "unverified"
+    },
+    {
+      "id": "release-and-rollback",
+      "requirements": [
+        "Independent binaries and business cores",
+        "File associations and system integration",
+        "Automated tests and architecture/security/performance reports",
+        "Install/uninstall and release rollback on recorded candidate"
+      ],
+      "status": "partial"
+    }
+  ],
+  "evidence_required": [
+    "source_commit",
+    "system_and_device",
+    "dataset_and_size",
+    "sample_count",
+    "raw_logs",
+    "failures",
+    "p50_p95_p99_if_latency",
+    "previous_version_delta_if_performance"
+  ],
+  "isolated_probes": [
+    {
+      "id": "gtk-media",
+      "tool": ".github/workflows/content-suite-gtk.yml",
+      "scope": "GStreamer playback, GTK controls, catalog, GIO activation and optional private user install",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-first-content",
+      "tool": "scripts/benchmark-content-native.py",
+      "scope": "Warm-cache fresh-process software capture of the first image and note content",
+      "product_status": "unverified"
+    },
+    {
+      "id": "gtk-mpris-and-local-resume",
+      "tool": "crates/jwm_video/tests/gtk-mpris.py",
+      "scope": "Private X11/D-Bus transport and real local-file process restart",
+      "product_status": "partial"
+    },
+    {
+      "id": "h264-hardware-factory",
+      "tool": "crates/jwm_video/tests/hardware_playback.rs",
+      "scope": "RTX 4090 D NVDEC H.264 decode plus GTK pixel, seek and EOS witnesses",
+      "product_status": "partial"
+    },
+    {
+      "id": "cross-process-raster-cache",
+      "tool": "scripts/test-shared-image-disk-cache.py",
+      "scope": "Independent Viewer/Files processes with reciprocal PNG pixel hits and replacement invalidation",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-gpu-4k60",
+      "tool": "crates/jwm_video/tests/wayland-presentation.py",
+      "scope": "RTX 4090 D H.264 NVDEC and shared GTK GLMemory, 360 frames on an owned headless Wayland compositor",
+      "product_status": "partial"
+    },
+    {
+      "id": "local-content-suite-release",
+      "tool": "scripts/test-content-suite-release.py",
+      "scope": "Reproducible archive, isolated user installation, native desktop activation, distinct-binary upgrade and rollback, uninstall",
+      "product_status": "partial"
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,10 @@ DIR *opendir(const char *name) {
     const char *entered = getenv("JWM_TEST_SCAN_ENTERED");
     const char *release = getenv("JWM_TEST_SCAN_RELEASE");
     const char *arm = getenv("JWM_TEST_SCAN_ARM");
-    if (target && entered && release && !strcmp(name, target)
+    char resolved[PATH_MAX];
+    int matches = target && (!strcmp(name, target)
+        || (realpath(name, resolved) && !strcmp(resolved, target)));
+    if (matches && entered && release
         && (!arm || access(arm, F_OK) == 0)) {
         hold(entered, release);
     }

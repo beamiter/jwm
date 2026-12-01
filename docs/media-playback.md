@@ -54,6 +54,13 @@ arguments. Paths are passed as arguments, never evaluated as shell commands.
 The helper reuses one player per D-Bus session; ordinary opens replace the
 queue, while `--enqueue` appends. With no files it opens or raises the player.
 
+Music keeps mpv's audio output open when advancing through its queue. Video
+remembers where a local clip was paused or playing when the player was closed.
+Reopening the same file through the Video entry resumes from the saved position.
+The record is cleared at the end of the clip. Replacing or editing the file
+invalidates the old position. The record stays in the user's private JWM state
+directory under `$XDG_STATE_HOME/jwm/player/video`.
+
 File-manager associations and MPRIS cover WAV (including the canonical
 `audio/vnd.wave` type), MP3/MP2, FLAC, Ogg/Vorbis/Opus/Speex, AAC/M4A/M4B/ALAC,
 AIFF/AIFC, WMA, APE, WavPack, TTA, Musepack, Matroska audio, AU, CAF, AMR,
@@ -111,6 +118,10 @@ For a clip with more than one audio track, choose **Settings → Audio tracks**
 or press **Ctrl+Alt+A**. The picker identifies tracks by number and shows
 their language and title when present, so duplicate titles can be distinguished.
 Switching tracks keeps the current file, queue and playback position.
+
+The **Subtitles** panel displays the current delay and can move subtitles
+earlier or later in 100 ms steps, or reset the delay. Keyboard adjustments
+using **Z/X** also update the displayed offset.
 
 Opening **Queue** brings the playing entry into view, without interrupting
 playback. Use the arrow keys to browse, Page Up/Down to change pages, and

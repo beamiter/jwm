@@ -2560,6 +2560,7 @@ dependencies = [
  "jwm_ipc_transport",
  "libc 0.2.191",
  "log",
+ "serde",
  "serde_json",
  "tokio",
  "zbus",

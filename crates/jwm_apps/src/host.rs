@@ -356,6 +356,8 @@ impl ApplicationHandler<UserEvent> for Host {
                 if let Some(native) = self.windows.get_mut(&id)
                     && native.app.poll_search()
                 {
+                    native.app.apply_knowledge_clipboard(&mut self.clipboard);
+                    native.window.set_title(&native.app.title());
                     native.window.request_redraw();
                 }
             }
