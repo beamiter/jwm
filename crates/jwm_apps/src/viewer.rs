@@ -136,6 +136,9 @@ pub(crate) struct Viewer {
     worker: Option<Receiver<LoadResult>>,
     pending: Option<(PathBuf, bool, u64)>,
     scanner: Option<ScanWorker>,
+    // The current single-file request owns a future scan before its
+    // decoder has produced the path to pass to the scan worker.
+    scan_after_decode: bool,
     pending_scan: Option<(PathBuf, u64)>,
     deferred_navigation: DeferredNavigation,
 }
@@ -158,6 +161,7 @@ impl Viewer {
             worker: None,
             pending: None,
             scanner: None,
+            scan_after_decode: false,
             pending_scan: None,
             deferred_navigation: DeferredNavigation::default(),
         };
@@ -180,7 +184,7 @@ impl Viewer {
             .unwrap_or_else(|| "图片查看器".into())
     }
     pub fn navigate(&mut self, direction: isize) {
-        if self.discovering_neighbors() {
+        if self.scan_after_decode || self.discovering_neighbors() {
             self.deferred_navigation.steps =
                 self.deferred_navigation.steps.saturating_add(direction);
         } else if self.paths.len() > 1 {
@@ -188,7 +192,7 @@ impl Viewer {
         }
     }
     pub fn jump_to_endpoint(&mut self, last: bool) {
-        if self.discovering_neighbors() {
+        if self.scan_after_decode || self.discovering_neighbors() {
             self.deferred_navigation = DeferredNavigation {
                 endpoint: Some(last),
                 steps: 0,
@@ -212,7 +216,8 @@ impl Viewer {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
-        self.pending = Some((path.clone(), scan && self.paths.len() == 1, self.generation));
+        self.scan_after_decode = scan && self.paths.len() == 1;
+        self.pending = Some((path.clone(), self.scan_after_decode, self.generation));
         self.pending_scan = None;
         self.deferred_navigation = DeferredNavigation::default();
         if let Some(scanner) = &self.scanner {
@@ -291,7 +296,13 @@ impl Viewer {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(_) => {
                 self.worker = None;
-                self.message = "图片解码失败".into();
+                if self.pending.is_none() {
+                    // The current decode will never produce a scan. An older
+                    // worker's failure must not abandon the pending open.
+                    self.scan_after_decode = false;
+                    self.deferred_navigation = DeferredNavigation::default();
+                    self.message = "图片解码失败".into();
+                }
                 self.start();
                 return true;
             }
@@ -302,6 +313,7 @@ impl Viewer {
             self.start();
             return true;
         }
+        self.scan_after_decode = false;
         match decoded.and_then(surface) {
             Ok(image) => {
                 self.image = Some(image);
@@ -643,6 +655,84 @@ mod tests {
         assert_eq!(viewer.scale(10., 10.), 40.);
         viewer.zoom_by(0.8, 10., 10.);
         assert_eq!(viewer.scale(10., 10.), 32.);
+    }
+
+    #[test]
+    fn navigation_before_first_decode_is_replayed_after_discovery() {
+        let mut viewer = Viewer::new(Vec::new());
+        let selected = PathBuf::from("selected.png");
+        let next = PathBuf::from("up-next.png");
+
+        let (_decoder_tx, decoder_rx) = mpsc::channel();
+        viewer.worker = Some(decoder_rx);
+        viewer.open(vec![selected.clone()]);
+        assert!(viewer.pending.as_ref().is_some_and(|job| job.1));
+        assert!(viewer.image.is_none());
+        assert!(viewer.scanner.is_none() && viewer.pending_scan.is_none());
+        viewer.navigate(1);
+
+        let (scan_tx, scan_rx) = mpsc::channel();
+        viewer.scanner = Some(ScanWorker {
+            generation: viewer.generation,
+            receiver: scan_rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        viewer.pending.take();
+        deliver_decoded(&mut viewer, 3, None);
+        assert!(viewer.poll());
+        assert_eq!(viewer.dimensions(), (3., 1.));
+        assert_eq!(viewer.title(), "selected.png");
+
+        let (_decode_tx, decode_rx) = mpsc::channel();
+        viewer.worker = Some(decode_rx);
+        scan_tx
+            .send((vec![selected.clone(), next], selected))
+            .unwrap();
+        assert!(viewer.poll());
+        assert_eq!(viewer.title(), "up-next.png");
+    }
+
+    #[test]
+    fn current_decode_disconnect_discards_deferred_navigation() {
+        let mut viewer = Viewer::new(Vec::new());
+        viewer.paths = vec![PathBuf::from("disconnected.png")];
+        viewer.scan_after_decode = true;
+        let (tx, rx) = mpsc::channel();
+        viewer.worker = Some(rx);
+        viewer.jump_to_endpoint(true);
+        assert_eq!(viewer.deferred_navigation.endpoint, Some(true));
+        drop(tx);
+        assert!(viewer.poll());
+        assert!(!viewer.scan_after_decode);
+        assert_eq!(viewer.deferred_navigation.endpoint, None);
+        assert!(!viewer.loading());
+        viewer.navigate(1);
+        assert_eq!(viewer.deferred_navigation.steps, 0);
+    }
+
+    #[test]
+    fn superseded_decode_disconnect_does_not_drop_new_navigation() {
+        let mut viewer = Viewer::new(Vec::new());
+        let (old_tx, old_rx) = mpsc::channel();
+        viewer.worker = Some(old_rx);
+        viewer.open(vec![PathBuf::from("queued.png")]);
+        viewer.navigate(1);
+        drop(old_tx);
+        assert!(viewer.poll_decode());
+        assert!(viewer.scan_after_decode);
+        assert!(viewer.worker.is_some());
+        assert_eq!(viewer.deferred_navigation.steps, 1);
+        assert_eq!(viewer.message, "正在载入图片…");
+
+        viewer.open(
+            ["replacement-1.png", "replacement-2.png"]
+                .map(PathBuf::from)
+                .to_vec(),
+        );
+        assert!(!viewer.scan_after_decode);
+        assert_eq!(viewer.deferred_navigation.steps, 0);
+        viewer.navigate(1);
+        assert_eq!(viewer.title(), "replacement-2.png");
     }
 
     #[test]

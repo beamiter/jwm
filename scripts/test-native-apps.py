@@ -992,6 +992,44 @@ def main():
                 print("Viewer kept Right during held discovery and rendered the next image: PASS",
                       flush=True)
 
+                # This time hold the source file open itself, before any
+                # frame or directory scan. The picker is a visible event-loop
+                # acknowledgement independent of the loading image.
+                entered, release = work / "decode-entered", work / "decode-release"
+                decode_env = dict(env, LD_PRELOAD=str(scan_gate), JWM_TEST_DECODE_FILE=str(red),
+                                  JWM_TEST_DECODE_ENTERED=str(entered),
+                                  JWM_TEST_DECODE_RELEASE=str(release))
+                decoding = subprocess.Popen([binary_dir / "jwm-image-viewer", "--", red],
+                                            env=decode_env, stdout=log, stderr=log)
+                processes.append(decoding)
+                try:
+                    decode_window = window("held-red.png.*JWM 图片查看器")
+                    wait(entered.exists, "Viewer did not reach the held initial decode")
+                    focus(decode_window)
+                    initial = screenshot(decode_window, timeout=2)
+                    shade_at = (initial.width - 16, 10)
+                    normal = sum(initial.getpixel(shade_at))
+                    assert normal > 0, "Viewer did not paint its loading window"
+                    assert center_color(decode_window) not in [(240, 20, 20), (20, 20, 240)]
+                    assert command("xdotool", "getwindowfocus") == decode_window
+                    command("xdotool", "key", "--clearmodifiers", "Right", "ctrl+o", timeout=2)
+
+                    def visibly_in_picker():
+                        return sum(screenshot(decode_window, timeout=2).getpixel(shade_at)) < .6 * normal
+
+                    wait(visibly_in_picker, "Picker did not acknowledge keys before initial decode")
+                    command("xdotool", "key", "--clearmodifiers", "Escape", timeout=2)
+                    wait(lambda: not visibly_in_picker(), "Picker did not close before initial decode")
+                finally:
+                    release.touch()
+                window("held-blue.png.*JWM 图片查看器")
+                wait(lambda: center_color(decode_window) == (20, 20, 240),
+                     "Right before the first frame did not reach the next image")
+                close_button(decode_window)
+                wait(lambda: decoding.poll() is not None, "Initial decode viewer did not close")
+                print("Viewer kept Right before the first frame and rendered the next image: PASS",
+                      flush=True)
+
                 jpeg = images / "oriented.jpg"
                 exif = Image.Exif()
                 exif[274] = 6  # Rotate the stored landscape 90° clockwise.
