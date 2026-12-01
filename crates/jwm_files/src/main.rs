@@ -1985,7 +1985,7 @@ fn open_window_for_tabs(
             }
         }
     });
-    index_search_ui::install(&window, &state, &status, move |folder, request| {
+    index_search_ui::install(&window, &state, &status, &views, move |folder, request| {
         submit_reveal(folder, None, request, false);
     });
     app.set_accels_for_action("win.search-subdirectories", &["<Control><Shift>f"]);

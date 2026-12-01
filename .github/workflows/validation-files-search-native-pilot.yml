@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/validation-files-search-native-pilot.yml'
       - 'crates/jwm_files/src/bench_ui.rs'
+      - 'crates/jwm_files/src/index_search_ui.rs'
+      - 'crates/jwm_files/src/main.rs'
       - 'crates/jwm_files/tests/search-native-pilot-x11.sh'
 permissions:
   contents: read
