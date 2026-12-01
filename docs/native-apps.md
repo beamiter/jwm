@@ -66,10 +66,16 @@ retain that ordinary full-text behavior. Tag names use letters, numbers, combini
 `-`, `_`, `/`, `.` with at most 64 characters each. Matching ignores case.
 Duplicate names collapse. A document supports at most 64 distinct tags.
 Malformed metadata lines, fenced/inline code examples and unsupported names
-contribute no tags. An invalid `tag:` query yields no results. The existing
-background search worker reads current files, so edits outside Notes take effect
-on the next search or F5 refresh. Metadata remains in the Markdown file through
-renames, moves and copying.
+contribute no tags. An invalid `tag:` query yields no results. Metadata remains
+in the Markdown file through renames, moves and copying.
+
+Notebook search updates a private SQLite FTS5 index on a background worker.
+The index lives in `$XDG_CACHE_HOME/jwm/notes-search` (normally
+`~/.cache/jwm/notes-search`) and can be rebuilt from the Markdown files. Each
+search checks current file versions, refreshes changed content and removes stale
+entries. Very short searches scan cached text. If the cache is unavailable,
+search scans the notebook files. Notes checks a result's file version again
+when opening it.
 
 The notebook supports stable wiki links. Ctrl+Shift+L explicitly appends a
 `<!-- jwm-document-id: 32-hex-digits -->` metadata footer when needed and copies
@@ -173,7 +179,20 @@ share their decode implementation with Files Quick Preview. The sandbox runs
 on Linux x86-64 and AArch64 with seccomp
 and close-range support. Current verification covers Linux x86-64.
 PNG, JPEG, WebP, GIF, BMP, TIFF, ICO and PNM/PPM/PGM/PBM/PAM are supported.
-Animated formats display their first frame. Rotation changes only the view.
+Animated formats display their first frame. Rotation and mirroring change only
+the view.
+
+Use **G** for the thumbnail grid or **T** for the filmstrip. The grid scrolls
+with the wheel. Its arrow keys, Page Up/Down and Home/End move focus without
+decoding a full-size image. Enter or a click opens the chosen tile. Escape
+returns to the current image. On the filmstrip, click a tile or scroll over
+the strip to move between images.
+
+At most two thumbnail workers prioritize visible items, cancel obsolete pages,
+and use the decoder sandbox. Thumbnails are at most 192 pixels on their longest edge.
+Compatible JPEGs can use reduced decoding when the native JPEG backend is
+available. The viewer periodically rechecks the visible page's file versions
+and uses at most 12 MiB for its in-memory thumbnail cache.
 
 | Shortcut | Action |
 | --- | --- |
@@ -185,6 +204,8 @@ Animated formats display their first frame. Rotation changes only the view.
 | 1 | Original size (one image pixel per backing pixel, including HiDPI) |
 | F / 0 | Fit to window |
 | R | Rotate clockwise |
+| H / V | Mirror horizontally / vertically in the view |
+| G / T | Toggle grid / filmstrip |
 | F11 / Escape | Toggle / leave fullscreen |
 | Ctrl + scroll | Zoom around the pointer; image edges limit panning |
 | Drag image or two-axis scroll | Pan a zoomed image |

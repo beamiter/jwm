@@ -5,7 +5,7 @@ use crate::{
     editor::Editor,
     notes::{ConflictTarget, Notes, SaveError},
     ui::{self, Icon, Rect},
-    viewer::Viewer,
+    viewer::{GridMove, Viewer},
 };
 use gio::prelude::*;
 use std::{
@@ -38,6 +38,10 @@ enum Action {
     Actual,
     Fit,
     Rotate,
+    Gallery,
+    Filmstrip,
+    Mirror(bool),
+    ImageTile(usize, PathBuf),
     Fullscreen,
     Minimize,
     Maximize,
@@ -436,7 +440,7 @@ impl App {
                 }
             }
             Document::Image(v) => {
-                let loaded = v.image.is_some();
+                let loaded = v.image.is_some() && !v.gallery.grid;
                 let multiple = v.paths.len() > 1;
                 tools.extend([
                     (Icon::Previous, Action::Previous, "上一张 (←)", multiple),
@@ -452,6 +456,38 @@ impl App {
                     (Icon::Fit, Action::Fit, "适应窗口 (F)", loaded),
                     (Icon::Rotate, Action::Rotate, "顺时针旋转 (R)", loaded),
                     (Icon::Fullscreen, Action::Fullscreen, "全屏 (F11)", true),
+                    (
+                        Icon::Gallery,
+                        Action::Gallery,
+                        if v.gallery.grid {
+                            "返回图片 (G)"
+                        } else {
+                            "图片网格 (G)"
+                        },
+                        !v.paths.is_empty(),
+                    ),
+                    (
+                        Icon::Filmstrip,
+                        Action::Filmstrip,
+                        if v.gallery.strip {
+                            "隐藏胶片栏 (T)"
+                        } else {
+                            "显示胶片栏 (T)"
+                        },
+                        !v.paths.is_empty() && !v.gallery.grid,
+                    ),
+                    (
+                        Icon::FlipHorizontal,
+                        Action::Mirror(true),
+                        "水平翻转 (H)",
+                        loaded,
+                    ),
+                    (
+                        Icon::FlipVertical,
+                        Action::Mirror(false),
+                        "垂直翻转 (V)",
+                        loaded,
+                    ),
                 ]);
             }
         }
@@ -738,46 +774,81 @@ impl App {
                 }
             }
             Document::Image(v) => {
-                v.set_device_scale(cr.target().device_scale().0);
-                v.clamp_pan(body.w, body.h);
-                if let Some(image) = &v.image {
-                    let (w, h) = v.dimensions();
-                    let scale = v.scale(body.w, body.h);
-                    let _ = cr.save();
-                    cr.rectangle(body.x, body.y, body.w, body.h);
-                    cr.clip();
-                    let center =
-                        v.paint_center((body.w / 2. + v.pan.0, body.y + body.h / 2. + v.pan.1));
-                    cr.translate(center.0, center.1);
-                    cr.scale(scale, scale);
-                    cr.rotate(v.rotation as f64 * std::f64::consts::FRAC_PI_2);
-                    cr.translate(-(image.width() as f64) / 2., -(image.height() as f64) / 2.);
-                    let _ = cr.set_source_surface(image, 0., 0.);
-                    cr.source().set_filter(if v.actual_pixels() {
-                        cairo::Filter::Nearest
-                    } else {
-                        cairo::Filter::Bilinear
-                    });
-                    let _ = cr.paint();
-                    let _ = cr.restore();
+                let count = v.paths.len();
+                let gallery_area = if v.gallery.grid {
+                    Some(body)
+                } else {
+                    v.gallery.strip_area(body, count)
+                };
+                let photo_area = v.gallery.photo_area(body, count);
+                if v.gallery.grid {
                     v.status = format!(
-                        "{}  ·  {} × {}  ·  {}  ·  {}",
-                        v.collection_status(),
-                        w as u32,
-                        h as u32,
-                        if v.fit {
-                            "适应窗口".into()
-                        } else {
-                            format!("{:.0}%", v.zoom * 100.)
-                        },
-                        v.paths[v.index].display()
+                        "图片网格 · {} / {} · Enter 打开 · Esc 返回",
+                        (v.gallery.cursor + 1).min(count),
+                        count
                     );
                 } else {
-                    let layout = ui::layout(cr, &v.message, 14., (width - 100.).max(1.), true);
-                    layout.set_alignment(pango::Alignment::Center);
-                    ui::color(cr, ui::muted());
-                    cr.move_to(50., body.y + (body.h - layout.pixel_size().1 as f64) / 2.);
-                    pangocairo::functions::show_layout(cr, &layout);
+                    let body = photo_area;
+                    v.set_device_scale(cr.target().device_scale().0);
+                    v.clamp_pan(body.w, body.h);
+                    if let Some(image) = &v.image {
+                        let (w, h) = v.dimensions();
+                        let scale = v.scale(body.w, body.h);
+                        let _ = cr.save();
+                        cr.rectangle(body.x, body.y, body.w, body.h);
+                        cr.clip();
+                        let center =
+                            v.paint_center((body.w / 2. + v.pan.0, body.y + body.h / 2. + v.pan.1));
+                        cr.translate(center.0, center.1);
+                        cr.scale(scale, scale);
+                        cr.rotate(v.rotation as f64 * std::f64::consts::FRAC_PI_2);
+                        cr.scale(
+                            if v.flip_x { -1. } else { 1. },
+                            if v.flip_y { -1. } else { 1. },
+                        );
+                        cr.translate(-(image.width() as f64) / 2., -(image.height() as f64) / 2.);
+                        let _ = cr.set_source_surface(image, 0., 0.);
+                        cr.source().set_filter(if v.actual_pixels() {
+                            cairo::Filter::Nearest
+                        } else {
+                            cairo::Filter::Bilinear
+                        });
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                        v.status = format!(
+                            "{}  ·  {} × {}  ·  {}  ·  {}",
+                            v.collection_status(),
+                            w as u32,
+                            h as u32,
+                            if v.fit {
+                                "适应窗口".into()
+                            } else {
+                                format!("{:.0}%", v.zoom * 100.)
+                            },
+                            v.paths[v.index].display()
+                        );
+                    } else {
+                        let layout = ui::layout(cr, &v.message, 14., (width - 100.).max(1.), true);
+                        layout.set_alignment(pango::Alignment::Center);
+                        ui::color(cr, ui::muted());
+                        cr.move_to(50., body.y + (body.h - layout.pixel_size().1 as f64) / 2.);
+                        pangocairo::functions::show_layout(cr, &layout);
+                    }
+                }
+                if let Some(area) = gallery_area {
+                    for cell in v.gallery.draw(cr, area, &v.paths, v.index, self.pointer) {
+                        let path = v.paths[cell.index].clone();
+                        self.hits.push(Hit {
+                            rect: cell.area,
+                            label: path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            action: Action::ImageTile(cell.index, path),
+                        });
+                    }
+                } else {
+                    v.gallery.hide();
                 }
             }
         }
@@ -1348,13 +1419,20 @@ impl App {
                         _ => Ok(()),
                     },
                     Document::Image(v) => {
+                        let area = v.gallery.photo_area(body, v.paths.len());
                         match action {
+                            Action::Previous if v.gallery.grid => {
+                                v.gallery.move_cursor(GridMove::Left, body, v.paths.len())
+                            }
+                            Action::Next if v.gallery.grid => {
+                                v.gallery.move_cursor(GridMove::Right, body, v.paths.len())
+                            }
                             Action::Previous => v.navigate(-1),
                             Action::Next => v.navigate(1),
                             Action::First => v.jump_to_endpoint(false),
                             Action::Last => v.jump_to_endpoint(true),
-                            Action::ZoomIn => v.zoom_at(1.25, body.w, body.h, (0., 0.)),
-                            Action::ZoomOut => v.zoom_at(0.8, body.w, body.h, (0., 0.)),
+                            Action::ZoomIn => v.zoom_at(1.25, area.w, area.h, (0., 0.)),
+                            Action::ZoomOut => v.zoom_at(0.8, area.w, area.h, (0., 0.)),
                             Action::Actual => {
                                 v.fit = false;
                                 v.zoom = 1.;
@@ -1364,7 +1442,17 @@ impl App {
                                 v.fit = true;
                                 v.pan = (0., 0.);
                             }
-                            Action::Rotate => v.rotate_clockwise(body.w, body.h),
+                            Action::Rotate => v.rotate_clockwise(area.w, area.h),
+                            Action::Mirror(horizontal) if !v.gallery.grid => {
+                                v.mirror(horizontal, area.w, area.h)
+                            }
+                            Action::Gallery if !v.paths.is_empty() => {
+                                v.gallery.toggle_grid(v.index, body, v.paths.len())
+                            }
+                            Action::Filmstrip if !v.paths.is_empty() && !v.gallery.grid => {
+                                v.gallery.toggle_strip()
+                            }
+                            Action::ImageTile(index, path) => v.open_tile(index, &path),
                             _ => (),
                         }
                         Ok(())
@@ -1406,7 +1494,10 @@ impl App {
         if self.dialog.is_some() {
             return false;
         }
-        if self.body().contains(x, y) && matches!(self.document, Document::Image(_)) {
+        let body = self.body();
+        if matches!(&self.document, Document::Image(v)
+            if !v.gallery.grid && v.gallery.photo_area(body, v.paths.len()).contains(x, y))
+        {
             self.dragging = true;
             return false;
         }
@@ -1484,6 +1575,23 @@ impl App {
                 }
             }
             Document::Image(v) => {
+                let (x, y) = self.pointer;
+                if v.gallery.grid {
+                    if body.contains(x, y) && !mods.control_key() {
+                        v.gallery.scroll(dy, body, v.paths.len());
+                    }
+                    return;
+                }
+                if let Some(strip) = v.gallery.strip_area(body, v.paths.len())
+                    && strip.contains(x, y)
+                {
+                    let direction = if dx.abs() > dy.abs() { dx } else { dy };
+                    if direction.is_finite() && direction != 0. && !mods.control_key() {
+                        v.navigate(if direction > 0. { -1 } else { 1 });
+                    }
+                    return;
+                }
+                let body = v.gallery.photo_area(body, v.paths.len());
                 if mods.control_key() {
                     if dy == 0. {
                         return;
@@ -1914,6 +2022,42 @@ impl App {
             }
             return;
         }
+        let body = self.body();
+        if let Document::Image(v) = &mut self.document
+            && v.gallery.grid
+            && mods.is_empty()
+        {
+            let motion = match event.logical_key {
+                Key::Named(NamedKey::ArrowLeft) => Some(GridMove::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(GridMove::Right),
+                Key::Named(NamedKey::ArrowUp) => Some(GridMove::Up),
+                Key::Named(NamedKey::ArrowDown) => Some(GridMove::Down),
+                Key::Named(NamedKey::PageUp) => Some(GridMove::PageUp),
+                Key::Named(NamedKey::PageDown) => Some(GridMove::PageDown),
+                Key::Named(NamedKey::Home) => Some(GridMove::First),
+                Key::Named(NamedKey::End) => Some(GridMove::Last),
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    let index = v.gallery.cursor;
+                    if let Some(path) = v.paths.get(index).cloned() {
+                        v.open_tile(index, &path);
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    v.gallery.close_grid();
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(motion) = motion {
+                v.gallery.move_cursor(motion, body, v.paths.len());
+                return;
+            }
+            if !matches!(character.as_str(), "g") && event.logical_key != Key::Named(NamedKey::F11)
+            {
+                return;
+            }
+        }
         let action = match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => Some(Action::Previous),
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
@@ -1932,6 +2076,10 @@ impl App {
                 "1" => Some(Action::Actual),
                 "f" | "0" => Some(Action::Fit),
                 "r" => Some(Action::Rotate),
+                "h" if mods.is_empty() && !event.repeat => Some(Action::Mirror(true)),
+                "v" if mods.is_empty() && !event.repeat => Some(Action::Mirror(false)),
+                "g" if mods.is_empty() && !event.repeat => Some(Action::Gallery),
+                "t" if mods.is_empty() && !event.repeat => Some(Action::Filmstrip),
                 _ => None,
             },
         };

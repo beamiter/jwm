@@ -1,9 +1,7 @@
 //! The viewer's untrusted codec runs in the executable's worker mode.
-#[cfg(test)]
-use super::DecodedImage;
 use super::{
-    PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage, PreparedPixels, decode_source,
-    prepare_image,
+    DecodedImage, PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage, PreparedPixels,
+    decode_source, prepare_image, prepare_surface_pixels,
 };
 #[cfg(not(test))]
 use super::{open_image_file, verify_image_source};
@@ -13,6 +11,7 @@ use jwm_content_image::disk_cache::MAX_RASTER_BYTES;
 use jwm_content_image::disk_cache::RasterCache;
 use jwm_content_image::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImageSamples, PreviewFormat, SampleLayout, decode_viewer_samples,
+    decode_viewer_thumbnail,
 };
 use std::{
     fs::File,
@@ -37,15 +36,40 @@ const MAX_ERROR_BYTES: usize = 1024;
 const FULL_PIXEL_BYTES: u64 = 256 * 1024 * 1024;
 const HEADER_BYTES: u64 = 12;
 const MAX_WORKERS: usize = 8;
+const BACKGROUND_WORKERS: usize = 6;
+const THUMBNAIL_EDGE: u32 = 192;
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Display,
+    CacheSamples,
+    Thumbnail,
+}
+
+impl Purpose {
+    fn output_bytes(self, budget: Option<u64>) -> u64 {
+        if self == Self::Thumbnail {
+            return u64::from(THUMBNAIL_EDGE).pow(2) * 4;
+        }
+        budget.map_or(FULL_PIXEL_BYTES, |bytes| {
+            (bytes / 2).min(PREFETCH_IMAGE_BYTES)
+        })
+    }
+}
 
 struct WorkerSlot;
 
 impl WorkerSlot {
-    fn acquire() -> Result<Self, String> {
+    fn acquire(background: bool) -> Result<Self, String> {
+        let limit = if background {
+            BACKGROUND_WORKERS
+        } else {
+            MAX_WORKERS
+        };
         ACTIVE_WORKERS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_WORKERS).then_some(active + 1)
+                (active < limit).then_some(active + 1)
             })
             .map(|_| Self)
             .map_err(|_| "图片解码器繁忙，请稍后重试。".into())
@@ -68,17 +92,17 @@ pub(super) fn decode_for_view(
         return Err("已取消图片解码。".into());
     }
     let (source, version) = open_image_file(path)?;
-    let cache =
-        if speculative_budget.is_none() && version.byte_len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64 {
-            RasterCache::for_user().and_then(|cache| {
-                image_format(&source)
-                    .ok()
-                    .flatten()
-                    .map(|format| (cache, format))
-            })
-        } else {
-            None
-        };
+    let cache = if speculative_budget.is_none()
+        && version.byte_len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
+        && let Some(cache) = RasterCache::for_user()
+    {
+        image_format(&source)
+            .ok()
+            .flatten()
+            .map(|format| (cache, format))
+    } else {
+        None
+    };
     if let Some((cache, format)) = &cache
         && let Some(samples) = cache.load_original(version, *format)
     {
@@ -92,7 +116,11 @@ pub(super) fn decode_for_view(
         &source,
         path.extension().unwrap_or_default(),
         speculative_budget,
-        cache.is_some(),
+        if cache.is_some() {
+            Purpose::CacheSamples
+        } else {
+            Purpose::Display
+        },
         cancelled,
     )?;
     verify_image_source(&source, path, version)?;
@@ -110,6 +138,35 @@ pub(super) fn decode_for_view(
     Ok((output, version))
 }
 
+#[cfg(not(test))]
+pub(super) fn thumbnail(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(PreparedImage, FileVersion), String> {
+    let (source, version) = open_image_file(path)?;
+    let frame = decode_isolated(
+        &source,
+        path.extension().unwrap_or_default(),
+        None,
+        Purpose::Thumbnail,
+        cancelled,
+    )?;
+    verify_image_source(&source, path, version)?;
+    match frame {
+        Frame::Cairo(image) => Ok((image, version)),
+        Frame::Samples(_) => Err("缩略图像素格式无效。".into()),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn thumbnail(
+    path: &Path,
+    _cancelled: &AtomicBool,
+) -> Result<(PreparedImage, FileVersion), String> {
+    super::decode_versioned_image(path, None)
+        .map(|(image, version)| (reduce_thumbnail(image), version))
+}
+
 #[cfg(test)]
 pub(super) fn decode_for_view(
     path: &Path,
@@ -125,14 +182,18 @@ fn decode_isolated(
     source: &File,
     extension: &std::ffi::OsStr,
     speculative_budget: Option<u64>,
-    cache_samples: bool,
+    purpose: Purpose,
     cancelled: &AtomicBool,
 ) -> Result<Frame, String> {
-    let slot = WorkerSlot::acquire()?;
+    let slot = WorkerSlot::acquire(speculative_budget.is_some() || purpose == Purpose::Thumbnail)?;
     let clone_source = source.try_clone().map_err(|error| error.to_string())?;
     let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
     let child_output = output.try_clone().map_err(|error| error.to_string())?;
-    let duration = if speculative_budget.is_some() { 3 } else { 8 };
+    let duration = if speculative_budget.is_some() || purpose == Purpose::Thumbnail {
+        3
+    } else {
+        8
+    };
     let deadline = Instant::now() + Duration::from_secs(duration);
     let binary = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(binary);
@@ -142,8 +203,14 @@ fn decode_isolated(
         .arg(std::process::id().to_string())
         .arg(speculative_budget.map_or_else(|| "full".into(), |bytes| bytes.to_string()))
         .arg(extension);
-    if cache_samples {
-        command.arg("cache-samples");
+    match purpose {
+        Purpose::Display => {}
+        Purpose::CacheSamples => {
+            command.arg("cache-samples");
+        }
+        Purpose::Thumbnail => {
+            command.arg("thumbnail");
+        }
     }
     let child = command
         .stdin(Stdio::from(clone_source))
@@ -158,12 +225,10 @@ fn decode_isolated(
     seal_output(&output).map_err(|error| format!("无法确认解码缓冲区：{error}"))?;
     output.rewind().map_err(|error| error.to_string())?;
     let length = output.metadata().map_err(|error| error.to_string())?.len();
-    let max_pixels = speculative_budget.map_or(FULL_PIXEL_BYTES, |bytes| {
-        (bytes / 2).min(PREFETCH_IMAGE_BYTES)
-    });
+    let max_pixels = purpose.output_bytes(speculative_budget);
     let (width, height, layout) = read_header(&mut output, length, max_pixels)?;
     if let Some(layout) = layout {
-        if !cache_samples {
+        if purpose != Purpose::CacheSamples {
             return Err("图片解码器返回了意外的像素布局。".into());
         }
         let mut bytes = vec![0; (length - HEADER_BYTES) as usize];
@@ -367,7 +432,7 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
     if arguments.next()?.ne(WORKER_OPTION) {
         return None;
     }
-    let Some((parent, budget, extension, cache_samples)) = parse_args(arguments) else {
+    let Some((parent, budget, extension, purpose)) = parse_args(arguments) else {
         return Some(ExitCode::FAILURE);
     };
     // SAFETY: this entry point owns its inherited stdin. The viewing process
@@ -379,12 +444,30 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
         if !metadata.is_file() {
             return Err("解码器需要普通文件描述符。".into());
         }
-        restrict_worker(parent, budget).map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        restrict_worker(parent, budget, purpose)
+            .map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        if purpose == Purpose::Thumbnail {
+            if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
+                && let Some((format, bytes)) = read_common(&source, metadata.len() as usize)?
+                && let Ok(image) =
+                    decode_viewer_thumbnail(&bytes, format, THUMBNAIL_EDGE, &|| false)
+            {
+                return Ok(Frame::Cairo(prepare_surface_pixels(DecodedImage {
+                    pixels: image.rgba,
+                    width: image.width,
+                    height: image.height,
+                })));
+            }
+            let format = image::ImageFormat::from_extension(extension);
+            return decode_source(&source, format, None)
+                .map(reduce_thumbnail)
+                .map(Frame::Cairo);
+        }
         if budget.is_none()
             && metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
             && let Some(samples) = decode_common(&source, metadata.len() as usize)?
         {
-            if cache_samples && samples.bytes.len() <= MAX_RASTER_BYTES {
+            if purpose == Purpose::CacheSamples && samples.bytes.len() <= MAX_RASTER_BYTES {
                 return Ok(Frame::Samples(samples));
             }
             return prepare_samples(samples).map(Frame::Cairo);
@@ -418,7 +501,10 @@ fn image_format(source: &File) -> io::Result<Option<PreviewFormat>> {
     })
 }
 
-fn decode_common(mut source: &File, length: usize) -> Result<Option<ImageSamples>, String> {
+fn read_common(
+    mut source: &File,
+    length: usize,
+) -> Result<Option<(PreviewFormat, Vec<u8>)>, String> {
     let Some(format) = image_format(source).map_err(|error| error.to_string())? else {
         return Ok(None);
     };
@@ -428,7 +514,20 @@ fn decode_common(mut source: &File, length: usize) -> Result<Option<ImageSamples
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     source.rewind().map_err(|error| error.to_string())?;
-    Ok(decode_viewer_samples(&bytes, format, &|| false).ok())
+    Ok(Some((format, bytes)))
+}
+
+fn decode_common(source: &File, length: usize) -> Result<Option<ImageSamples>, String> {
+    Ok(read_common(source, length)?
+        .and_then(|(format, bytes)| decode_viewer_samples(&bytes, format, &|| false).ok()))
+}
+
+fn reduce_thumbnail(image: image::DynamicImage) -> PreparedImage {
+    if image.width() > THUMBNAIL_EDGE || image.height() > THUMBNAIL_EDGE {
+        prepare_image(image.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE))
+    } else {
+        prepare_image(image)
+    }
 }
 
 fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
@@ -458,7 +557,7 @@ fn prepare_samples(samples: ImageSamples) -> Result<PreparedImage, String> {
 
 fn parse_args(
     mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<(libc::pid_t, Option<u64>, PathBuf, bool)> {
+) -> Option<(libc::pid_t, Option<u64>, PathBuf, Purpose)> {
     let parent = args.next()?.to_str()?.parse::<libc::pid_t>().ok()?;
     let budget_arg = args.next()?;
     let budget = match budget_arg.to_str()? {
@@ -471,12 +570,13 @@ fn parse_args(
         ),
     };
     let extension = PathBuf::from(args.next()?);
-    let cache_samples = match args.next() {
-        None => false,
-        Some(arg) if arg == "cache-samples" && budget.is_none() => true,
+    let purpose = match args.next() {
+        None => Purpose::Display,
+        Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
+        Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
         Some(_) => return None,
     };
-    (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, cache_samples))
+    (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, purpose))
 }
 
 fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::Result<()> {
@@ -527,7 +627,7 @@ fn write_packet(
     output.flush()
 }
 
-fn restrict_worker(parent: libc::pid_t, budget: Option<u64>) -> io::Result<()> {
+fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -> io::Result<()> {
     // SAFETY: no user pointers are supplied and the descriptors above stderr
     // are not part of the protocol.
     unsafe {
@@ -539,9 +639,7 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    let max_pixels = budget.map_or(FULL_PIXEL_BYTES, |bytes| {
-        (bytes / 2).min(PREFETCH_IMAGE_BYTES)
-    });
+    let max_pixels = purpose.output_bytes(budget);
     lower_limit(
         libc::RLIMIT_FSIZE,
         HEADER_BYTES + max_pixels.max(MAX_ERROR_BYTES as u64),
@@ -550,7 +648,14 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>) -> io::Result<()> {
         libc::RLIMIT_AS,
         if budget.is_some() { 256 } else { 512 } * 1024 * 1024,
     )?;
-    lower_limit(libc::RLIMIT_CPU, if budget.is_some() { 2 } else { 7 })?;
+    lower_limit(
+        libc::RLIMIT_CPU,
+        if budget.is_some() || purpose == Purpose::Thumbnail {
+            2
+        } else {
+            7
+        },
+    )?;
     lower_limit(libc::RLIMIT_CORE, 0)?;
     restrict_syscalls()
 }
@@ -726,7 +831,7 @@ mod tests {
         let pid = child.id() as libc::pid_t;
         let start = Instant::now();
         assert!(matches!(
-            wait_for_decoder(child, WorkerSlot::acquire().unwrap(), start + Duration::from_millis(30),
+            wait_for_decoder(child, WorkerSlot::acquire(false).unwrap(), start + Duration::from_millis(30),
                              &AtomicBool::new(false)),
             Err(error) if error.contains("超时")
         ));

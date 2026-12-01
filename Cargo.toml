@@ -237,10 +237,11 @@ egl = { version = "0.2.7", optional = true }
 # 1.7.1 raises its build-only quick-xml dependency to the security-fixed 0.41
 # line (RUSTSEC-2026-0194/0195).
 xcb = { version = "1.7.1", features = ["as-raw-xcb-connection", "xkb", "composite", "shape", "randr", "damage", "present", "xfixes", "screensaver"], optional = true }
-# ChaCha20-Poly1305 for the remote transport record layer. Pure Rust and
-# no_std-capable: it adds no C toolchain or system dependency to the helper.
-snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"], optional = true }
+# Noise for the remote handshake. Snow 0.10.3 uses the curve25519-dalek
+# 5.1 series with the fix for RUSTSEC-2026-0620.
+snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"], optional = true }
 zeroize = { version = "1.8", optional = true }
+# ChaCha20-Poly1305 for the remote transport record layer, without system dependencies.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]

@@ -218,22 +218,31 @@ fn valid_tag(tag: &str) -> bool {
         })
 }
 
-pub(super) fn matches_query(text: &str, query: &str) -> bool {
+pub(super) fn query_text(query: &str) -> Option<&str> {
     let mut remainder = query;
-    let mut required = Vec::new();
     while let Some(tag) = remainder.strip_prefix("tag:") {
         let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
-        let value = &tag[..end];
-        if !valid_tag(value) {
-            return false;
+        if !valid_tag(&tag[..end]) {
+            return None;
         }
-        required.push(value);
         remainder = tag[end..].trim_start();
     }
-    if !required.is_empty() {
+    Some(remainder)
+}
+
+pub(super) fn matches_query(text: &str, query: &str) -> bool {
+    let Some(remainder) = query_text(query) else {
+        return false;
+    };
+    let mut filters = query;
+    if filters != remainder {
         let available = tags(text);
-        if !required.iter().all(|tag| available.contains(*tag)) {
-            return false;
+        while let Some(tag) = filters.strip_prefix("tag:") {
+            let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            if !available.contains(&tag[..end]) {
+                return false;
+            }
+            filters = tag[end..].trim_start();
         }
     }
     remainder.is_empty() || text.to_lowercase().contains(remainder)
@@ -523,6 +532,14 @@ impl Index {
             return Err("链接目标在读取期间已改变，请重试。".into());
         }
         Ok((document, text))
+    }
+
+    pub fn backlink_versions(&self, id: &str) -> HashMap<PathBuf, FileVersion> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.links.iter().any(|link| link == id))
+            .map(|entry| (entry.path.clone(), entry.version))
+            .collect()
     }
 
     pub fn backlinks(&self, id: &str) -> Vec<(PathBuf, String)> {

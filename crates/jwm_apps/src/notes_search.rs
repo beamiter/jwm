@@ -1,0 +1,839 @@
+//! Persistent FTS5 candidates with source reconciliation and opened-path witnesses.
+use super::{MAX_TEXT_BYTES, knowledge, read_limited};
+use jwm_content_core::FileVersion;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const APPLICATION_ID: i64 = 0x4a574e53;
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS scope(root BLOB NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY,path BLOB UNIQUE NOT NULL,stamp TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,normalized TEXT NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS document_search USING fts5(normalized,content=documents,content_rowid=id,tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS document_insert AFTER INSERT ON documents BEGIN
+ INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END;
+CREATE TRIGGER IF NOT EXISTS document_delete AFTER DELETE ON documents BEGIN
+ INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized); END;
+CREATE TRIGGER IF NOT EXISTS document_update AFTER UPDATE ON documents BEGIN
+ INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized);
+ INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END;";
+
+#[derive(Default)]
+pub(super) struct Metrics {
+    pub observed: usize,
+    pub read_files: usize,
+    pub reused: usize,
+    pub fts_used: bool,
+    pub elapsed_ms: f64,
+}
+
+pub(super) struct Snapshot {
+    pub rows: super::NotesRows,
+    pub versions: HashMap<PathBuf, FileVersion>,
+    pub root_identity: (u64, u64),
+    pub index_error: Option<String>,
+    pub metrics: Metrics,
+}
+impl Snapshot {
+    fn empty(identity: (u64, u64)) -> Self {
+        Self {
+            rows: Vec::new(),
+            versions: HashMap::new(),
+            root_identity: identity,
+            index_error: None,
+            metrics: Metrics::default(),
+        }
+    }
+    pub fn metrics_json(&self) -> serde_json::Value {
+        serde_json::json!({"observed": self.metrics.observed, "read_files": self.metrics.read_files,
+            "reused": self.metrics.reused, "fts_used": self.metrics.fts_used,
+            "elapsed_ms": self.metrics.elapsed_ms, "matches": self.rows.len(), "fallback": self.index_error})
+    }
+}
+
+fn stamp(metadata: &fs::Metadata) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+fn directory(root: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Err("笔记目录不可用。".into());
+    }
+    Ok(file)
+}
+fn check_root(root: &Path, identity: (u64, u64)) -> Result<(), String> {
+    let metadata = fs::metadata(root).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || FileVersion::from(&metadata).identity() != identity {
+        return Err("笔记目录在搜索期间已被替换，请重试。".into());
+    }
+    Ok(())
+}
+
+/// Open only normal descendants of the selected directory, without following
+/// intermediate or final symlinks. Callers retain this descriptor while reading.
+pub(super) fn open_member(root: &Path, identity: (u64, u64), path: &Path) -> Result<File, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "搜索结果超出笔记目录。")?;
+    let mut parent = directory(root)?;
+    if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
+        return Err("搜索结果所属目录已被替换。".into());
+    }
+    let parts: Vec<_> = relative.components().collect();
+    for (index, component) in parts.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return Err("无效的笔记路径。".into());
+        };
+        let anchored = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+        let flags = libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if index + 1 == parts.len() {
+                0
+            } else {
+                libc::O_DIRECTORY
+            };
+        parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(anchored)
+            .map_err(|e| e.to_string())?;
+    }
+    if parts.is_empty() || !parent.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("搜索结果不是普通笔记文件。".into());
+    }
+    check_root(root, identity)?;
+    Ok(parent)
+}
+
+fn walk(
+    root: &Path,
+    opened: &File,
+    depth: usize,
+    cancelled: &AtomicBool,
+    visit: &mut impl FnMut(PathBuf, PathBuf, fs::Metadata) -> Result<(), String>,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err("笔记子目录超过 16 层。".into());
+    }
+    let before = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?);
+    let anchored = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+    for entry in fs::read_dir(&anchored).map_err(|e| e.to_string())? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("搜索已取消。".into());
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = root.join(entry.file_name());
+        let anchored_path = anchored.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&anchored_path).map_err(|e| e.to_string())?;
+        if metadata.is_dir() {
+            if entry.file_name().as_bytes().starts_with(b".") {
+                continue;
+            }
+            let child = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&anchored_path)
+                .map_err(|e| e.to_string())?;
+            walk(&path, &child, depth + 1, cancelled, visit)?;
+        } else if metadata.is_file()
+            && metadata.len() <= MAX_TEXT_BYTES
+            && path.extension().is_some_and(|extension| {
+                ["txt", "md", "markdown"]
+                    .iter()
+                    .any(|value| extension.eq_ignore_ascii_case(value))
+            })
+        {
+            visit(path, anchored_path, metadata)?;
+        }
+    }
+    if FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?) != before {
+        return Err("笔记目录在搜索期间发生变化，请重试。".into());
+    }
+    Ok(())
+}
+
+fn read_note(path: &Path, expected: &fs::Metadata) -> Result<Option<String>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || FileVersion::from(&metadata) != FileVersion::from(expected) {
+        return Err("笔记在搜索期间已被替换。".into());
+    }
+    let content = read_limited(&file)?;
+    if FileVersion::from(&file.metadata().map_err(|e| e.to_string())?)
+        != FileVersion::from(expected)
+    {
+        return Err("笔记在读取期间已被修改。".into());
+    }
+    Ok(String::from_utf8(content).ok())
+}
+
+pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result<Snapshot, String> {
+    let started = Instant::now();
+    let opened = directory(root)?;
+    let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
+    let mut snapshot = Snapshot::empty(identity);
+    let mut rows = Vec::new();
+    walk(
+        root,
+        &opened,
+        0,
+        cancelled,
+        &mut |path, anchored, metadata| {
+            snapshot.metrics.observed += 1;
+            snapshot.metrics.read_files += 1;
+            if let Some(body) = read_note(&anchored, &metadata)?
+                && knowledge::matches_query(&body, query)
+            {
+                snapshot
+                    .versions
+                    .insert(path.clone(), FileVersion::from(&metadata));
+                rows.push((
+                    path,
+                    crate::note_title(&body),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    check_root(root, identity)?;
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    snapshot.rows = rows
+        .into_iter()
+        .filter_map(|(path, title, _, _)| {
+            let opened = open_member(root, identity, &path).ok()?;
+            let current = FileVersion::from(&opened.metadata().ok()?);
+            (snapshot.versions.get(&path) == Some(&current)).then_some((path, title))
+        })
+        .collect();
+    snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    Ok(snapshot)
+}
+
+pub(super) fn cache_path(root: &Path, cache: &Path) -> PathBuf {
+    cache.join(format!(
+        "fts-v1-{:x}.sqlite3",
+        Sha256::digest(root.as_os_str().as_bytes())
+    ))
+}
+
+fn indexed(
+    root: &Path,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Snapshot, String> {
+    let started = Instant::now();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(cache)
+        .map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(cache).map_err(|e| e.to_string())?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("全文索引缓存目录必须由当前用户私有持有。".into());
+    }
+    let path = cache_path(root, cache);
+    let owned = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    let metadata = owned.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("全文索引缓存不是私有普通文件。".into());
+    }
+    let mut connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|e| e.to_string())?;
+    connection
+        .busy_timeout(Duration::from_millis(500))
+        .map_err(|e| e.to_string())?;
+    let marker: i64 = connection
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let tables: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if marker != APPLICATION_ID && !(marker == 0 && tables == 0) {
+        return Err("已有缓存缺少 Notes 索引身份，已保留。".into());
+    }
+    connection.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA max_page_count=262144; PRAGMA journal_mode=WAL;").map_err(|e| e.to_string())?;
+    let interrupt = cancelled.clone();
+    connection
+        .progress_handler(1000, Some(move || interrupt.load(Ordering::Relaxed)))
+        .map_err(|e| e.to_string())?;
+    let opened = directory(root)?;
+    let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
+    let mut snapshot = Snapshot::empty(identity);
+    let transaction = connection.transaction().map_err(|e| e.to_string())?;
+    let schema_version: i64 = transaction
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if schema_version > 1 {
+        return Err("全文索引缓存来自更新版本，已保留。".into());
+    }
+    let objects: i64 = transaction.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN('scope','documents','document_search','document_insert','document_delete','document_update')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let definition: Option<String> = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='document_search'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let trigram = definition
+        .as_ref()
+        .is_some_and(|definition| definition.contains("tokenize='trigram'"));
+    if marker != APPLICATION_ID || schema_version != 1 || objects != 6 || !trigram {
+        if definition.is_some() && !trigram {
+            transaction
+                .execute_batch("DROP TABLE document_search")
+                .map_err(|e| e.to_string())?;
+        }
+        transaction
+            .execute_batch(SCHEMA)
+            .map_err(|e| e.to_string())?;
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .map_err(|e| e.to_string())?;
+        transaction
+            .pragma_update(None, "user_version", 1)
+            .map_err(|e| e.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO document_search(document_search) VALUES('rebuild')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    let scope: Option<(Vec<u8>, String, String)> = transaction
+        .query_row("SELECT root,device,inode FROM scope LIMIT 1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let current_scope = (
+        root.as_os_str().as_bytes().to_vec(),
+        identity.0.to_string(),
+        identity.1.to_string(),
+    );
+    if scope.as_ref() != Some(&current_scope) {
+        transaction
+            .execute_batch("DELETE FROM documents; DELETE FROM scope;")
+            .map_err(|e| e.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO scope VALUES(?1,?2,?3)",
+                params![current_scope.0, current_scope.1, current_scope.2],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    transaction
+        .execute_batch("CREATE TEMP TABLE observed(path BLOB PRIMARY KEY);")
+        .map_err(|e| e.to_string())?;
+    let mut lookup = transaction
+        .prepare("SELECT stamp FROM documents WHERE path=?1")
+        .map_err(|e| e.to_string())?;
+    let mut upsert = transaction.prepare("INSERT INTO documents(path,stamp,title,body,normalized,modified,nanos) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,title=excluded.title,body=excluded.body,normalized=excluded.normalized,modified=excluded.modified,nanos=excluded.nanos").map_err(|e| e.to_string())?;
+    let mut observed = transaction
+        .prepare("INSERT INTO observed VALUES(?1)")
+        .map_err(|e| e.to_string())?;
+    walk(
+        root,
+        &opened,
+        0,
+        &cancelled,
+        &mut |path, anchored, metadata| {
+            snapshot.metrics.observed += 1;
+            let path_bytes = path.as_os_str().as_bytes();
+            let version = stamp(&metadata);
+            let previous: Option<String> = lookup
+                .query_row([path_bytes], |row| row.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if previous.as_deref() == Some(&version) {
+                snapshot.metrics.reused += 1;
+            } else {
+                snapshot.metrics.read_files += 1;
+                let Some(body) = read_note(&anchored, &metadata)? else {
+                    return Ok(());
+                };
+                upsert
+                    .execute(params![
+                        path_bytes,
+                        version,
+                        crate::note_title(&body),
+                        body,
+                        body.to_lowercase(),
+                        metadata.mtime(),
+                        metadata.mtime_nsec()
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+            observed.execute([path_bytes]).map_err(|e| e.to_string())?;
+            Ok(())
+        },
+    )?;
+    drop(lookup);
+    drop(upsert);
+    drop(observed);
+    let missing: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE path NOT IN(SELECT path FROM observed))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if missing {
+        transaction
+            .execute(
+                "DELETE FROM documents WHERE path NOT IN(SELECT path FROM observed)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    let text = knowledge::query_text(query).unwrap_or("");
+    snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
+    let sql = if snapshot.metrics.fts_used {
+        "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
+    } else {
+        "SELECT path,title,body,stamp FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
+    };
+    let expression = format!("\"{}\"", text.replace('"', "\"\""));
+    let mut statement = transaction.prepare(sql).map_err(|e| e.to_string())?;
+    let mut rows = statement.query([expression]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("搜索已取消。".into());
+        }
+        let body: String = row.get(2).map_err(|e| e.to_string())?;
+        if !knowledge::matches_query(&body, query) {
+            continue;
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            row.get::<_, Vec<u8>>(0).map_err(|e| e.to_string())?,
+        ));
+        let Ok(file) = open_member(root, identity, &path) else {
+            continue;
+        };
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if stamp(&metadata) != row.get::<_, String>(3).map_err(|e| e.to_string())? {
+            continue;
+        }
+        snapshot
+            .versions
+            .insert(path.clone(), FileVersion::from(&metadata));
+        snapshot
+            .rows
+            .push((path, row.get(1).map_err(|e| e.to_string())?));
+    }
+    drop(rows);
+    drop(statement);
+    check_root(root, identity)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("搜索已取消。".into());
+    }
+    transaction.commit().map_err(|e| e.to_string())?;
+    snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    Ok(snapshot)
+}
+
+pub(super) fn scan(
+    root: &Path,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Snapshot, String> {
+    let started = Instant::now();
+    let mut result = match indexed(root, cache, query, cancelled.clone()) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) if !cancelled.load(Ordering::Relaxed) => {
+            direct(root, query, &cancelled).map(|mut snapshot| {
+                snapshot.index_error = Some(error);
+                snapshot
+            })
+        }
+        Err(error) => Err(error),
+    };
+    if let Ok(snapshot) = &mut result {
+        snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    }
+    if std::env::var_os("JWM_NOTES_SEARCH_TRACE").is_some() {
+        match &result {
+            Ok(snapshot) => eprintln!("JWM_NOTES_SEARCH {}", snapshot.metrics_json()),
+            Err(error) => eprintln!("JWM_NOTES_SEARCH_ERROR {error}"),
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "jwm-notes-fts-{name}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(root.join("notes")).unwrap();
+            Self(root)
+        }
+        fn root(&self) -> PathBuf {
+            self.0.join("notes")
+        }
+        fn cache(&self) -> PathBuf {
+            self.0.join("cache")
+        }
+        fn scan(&self, query: &str) -> Snapshot {
+            scan(
+                &self.root(),
+                &self.cache(),
+                query,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn actual_trigram_index_preserves_substring_punctuation_unicode_and_portable_tags() {
+        let fixture = Fixture::new("semantics");
+        fs::write(
+            fixture.root().join("a.md"),
+            "Project Ω\nNeedle x=1 \"quote\" 中文文档\n<!-- jwm-tags: Work, 中文 -->\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.root().join("b.txt"),
+            "Other\nneedle  with spaces\n```md\n<!-- jwm-tags: work -->\n```\n",
+        )
+        .unwrap();
+        fs::create_dir(fixture.root().join("nested")).unwrap();
+        fs::write(
+            fixture.root().join("nested/note.md"),
+            "Nested\n[[id:0123456789abcdef0123456789abcdef|needle]]\n",
+        )
+        .unwrap();
+        fs::write(fixture.root().join("invalid.txt"), b"invalid \xff").unwrap();
+        let outside = fixture.0.join("outside.md");
+        fs::write(&outside, "needle outside must stay out").unwrap();
+        std::os::unix::fs::symlink(&outside, fixture.root().join("alias.md")).unwrap();
+        for query in [
+            "needle",
+            "eed",
+            "a",
+            "中文",
+            "中文文档",
+            "x=1",
+            "\"quote\"",
+            "needle  with spaces",
+            "[[id:",
+            "tag:work needle",
+            "tag:中文",
+            "tag:",
+        ] {
+            let snapshot = fixture.scan(query);
+            assert!(
+                snapshot.index_error.is_none(),
+                "{query:?}: {:?}",
+                snapshot.index_error
+            );
+            let direct = direct(&fixture.root(), query, &AtomicBool::new(false)).unwrap();
+            assert_eq!(snapshot.rows, direct.rows, "{query:?}");
+            assert!(
+                snapshot
+                    .rows
+                    .iter()
+                    .all(|(path, _)| path != &fixture.root().join("alias.md"))
+            );
+        }
+        let snapshot = fixture.scan("needle");
+        assert!(snapshot.metrics.fts_used);
+        let database = cache_path(&fixture.root(), &fixture.cache());
+        let connection = Connection::open(&database).unwrap();
+        let definition: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='document_search'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(definition.contains("fts5") && definition.contains("trigram"));
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM document_search WHERE document_search MATCH '\"needle\"'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn missing_fts_table_rebuilds_from_cached_content_without_false_empty_results() {
+        let fixture = Fixture::new("fts-repair");
+        fs::write(fixture.root().join("note.md"), "Title\nNeedle preserved").unwrap();
+        assert_eq!(fixture.scan("needle").rows.len(), 1);
+        let database = cache_path(&fixture.root(), &fixture.cache());
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch("DROP TABLE document_search")
+            .unwrap();
+        let repaired = fixture.scan("needle");
+        assert!(repaired.index_error.is_none());
+        assert!(repaired.metrics.fts_used);
+        assert_eq!(repaired.metrics.read_files, 0);
+        assert_eq!(repaired.rows.len(), 1);
+    }
+
+    #[test]
+    fn restart_reuses_unchanged_content_and_reconciles_edit_rename_delete_and_cancel() {
+        let fixture = Fixture::new("incremental");
+        let first = fixture.root().join("first.md");
+        let second = fixture.root().join("second.md");
+        fs::write(&first, "Target1\nneedle").unwrap();
+        fs::write(&second, "Second\nbeta").unwrap();
+        assert!(
+            scan(
+                &fixture.root(),
+                &fixture.cache(),
+                "needle",
+                Arc::new(AtomicBool::new(true))
+            )
+            .is_err()
+        );
+        let initial = fixture.scan("needle");
+        assert!(
+            initial.index_error.is_none(),
+            "cancelled first initialization must remain recoverable"
+        );
+        assert_eq!(initial.metrics.read_files, 2);
+        let warm = fixture.scan("needle");
+        assert_eq!(warm.metrics.read_files, 0);
+        assert_eq!(warm.metrics.reused, 2);
+        let modified = first.metadata().unwrap().modified().unwrap();
+        fs::write(&first, "Target2\nneedle").unwrap();
+        File::open(&first)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let changed = fixture.scan("target2");
+        assert_eq!(changed.metrics.read_files, 1);
+        assert_eq!(changed.rows[0].1, "Target2");
+        let renamed = fixture.root().join("renamed.md");
+        fs::rename(&first, &renamed).unwrap();
+        assert_eq!(fixture.scan("needle").rows[0].0, renamed);
+        fs::remove_file(&second).unwrap();
+        assert!(fixture.scan("beta").rows.is_empty());
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(scan(&fixture.root(), &fixture.cache(), "needle", cancel).is_err());
+        assert_eq!(fixture.scan("needle").metrics.read_files, 0);
+        let connection = Connection::open(cache_path(&fixture.root(), &fixture.cache())).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM documents", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn cache_conflicts_and_corruption_fall_back_without_touching_source_or_foreign_files() {
+        let fixture = Fixture::new("cache-guard");
+        fs::write(fixture.root().join("note.md"), "Local needle").unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(fixture.cache())
+            .unwrap();
+        let outside = fixture.0.join("foreign.sqlite3");
+        fs::write(&outside, "foreign data preserved").unwrap();
+        let database = cache_path(&fixture.root(), &fixture.cache());
+        std::os::unix::fs::symlink(&outside, &database).unwrap();
+        let fallback = fixture.scan("needle");
+        assert!(fallback.index_error.is_some());
+        assert_eq!(fallback.rows.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "foreign data preserved"
+        );
+        assert!(database.is_symlink());
+        fs::remove_file(&database).unwrap();
+        let normal = fixture.scan("needle");
+        assert!(normal.index_error.is_none());
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .write_all(b"damaged header")
+            .unwrap();
+        let corrupt = fixture.scan("needle");
+        assert!(corrupt.index_error.is_some());
+        assert_eq!(corrupt.rows, normal.rows);
+    }
+
+    #[test]
+    #[ignore = "scoped performance measurement with 1000 owned notes and raw samples"]
+    fn benchmark_persistent_fts_1000_notes() {
+        let fixture = Fixture::new("benchmark");
+        for index in 0..1000 {
+            let token = if index % 50 == 0 {
+                "targettoken"
+            } else {
+                "ordinary"
+            };
+            fs::write(
+                fixture.root().join(format!("{index:04}.md")),
+                format!(
+                    "Notebook {index}\n{}\n{token}\n<!-- jwm-tags: work -->\n",
+                    "stable local text ".repeat(60)
+                ),
+            )
+            .unwrap();
+        }
+        let corpus_bytes: u64 = fs::read_dir(fixture.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let load_before = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        let initial = fixture.scan("targettoken");
+        assert!(initial.index_error.is_none());
+        for _ in 0..5 {
+            fixture.scan("targettoken");
+        }
+        let mut samples = Vec::new();
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            let result = scan(
+                &fixture.root(),
+                &fixture.cache(),
+                "targettoken",
+                Arc::new(AtomicBool::new(false)),
+            );
+            let elapsed = started.elapsed().as_secs_f64() * 1000.;
+            match result {
+                Ok(snapshot) if snapshot.index_error.is_none() && snapshot.metrics.fts_used && snapshot.metrics.read_files == 0 && snapshot.metrics.observed == 1000 && snapshot.metrics.reused == 1000 && snapshot.rows.len() == 20 => {
+                    times.push(elapsed);
+                    samples.push(serde_json::json!({"status":"passed", "elapsed_ms":elapsed, "metrics":snapshot.metrics_json()}));
+                }
+                Ok(snapshot) => samples.push(serde_json::json!({"status":"failed", "elapsed_ms":elapsed, "metrics":snapshot.metrics_json()})),
+                Err(error) => samples.push(serde_json::json!({"status":"failed", "elapsed_ms":elapsed, "error":error})),
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let percentile = |value: f64| {
+            if times.is_empty() {
+                None
+            } else {
+                times
+                    .get((times.len() as f64 * value).ceil() as usize - 1)
+                    .copied()
+            }
+        };
+        let model = fs::read_to_string("/proc/cpuinfo")
+            .unwrap_or_default()
+            .lines()
+            .find(|line| line.starts_with("model name"))
+            .unwrap_or("unavailable")
+            .to_owned();
+        let source_hash = format!(
+            "{:x}",
+            Sha256::digest(
+                [
+                    include_bytes!("notes_search.rs").as_slice(),
+                    include_bytes!("notes.rs").as_slice(),
+                    include_bytes!("notes_knowledge.rs").as_slice(),
+                    include_bytes!("../Cargo.lock").as_slice()
+                ]
+                .concat()
+            )
+        );
+        eprintln!(
+            "NOTES_FTS_BENCHMARK {}",
+            serde_json::json!({"scope":"backend reconciliation plus literal FTS query; 1000 owned 1KiB notes; warm filesystem cache; fresh connection each query", "profile":if cfg!(debug_assertions) {"debug"} else {"release"}, "corpus_bytes":corpus_bytes, "sqlite":rusqlite::version(), "load_before":load_before, "load_after":fs::read_to_string("/proc/loadavg").unwrap_or_default(), "cgroup_cpu_max":fs::read_to_string("/sys/fs/cgroup/cpu.max").unwrap_or_default(), "cgroup_memory_max":fs::read_to_string("/sys/fs/cgroup/memory.max").unwrap_or_default(), "cpu":model, "architecture":std::env::consts::ARCH, "kernel":fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(), "memory":fs::read_to_string("/proc/meminfo").unwrap_or_default(), "source_sha256":source_hash, "initial_index_ms":initial.metrics.elapsed_ms, "warmups":5, "samples":samples, "successful_samples":times.len(), "percentiles":"nearest rank, successful samples", "p50_ms":percentile(0.50), "p95_ms":percentile(0.95), "p99_ms":percentile(0.99)})
+        );
+        assert_eq!(times.len(), 30);
+    }
+}

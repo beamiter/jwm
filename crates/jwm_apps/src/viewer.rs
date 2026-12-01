@@ -13,7 +13,9 @@ use std::{
     },
 };
 
+mod gallery;
 mod worker;
+pub(crate) use gallery::GridMove;
 pub use worker::decode_worker_entry;
 
 pub struct DecodedImage {
@@ -297,9 +299,12 @@ pub(crate) struct Viewer {
     pub zoom: f64,
     device_scale: f64,
     pub rotation: u8,
+    pub flip_x: bool,
+    pub flip_y: bool,
     pub pan: (f64, f64),
     pub status: String,
     pub message: String,
+    pub(crate) gallery: gallery::Gallery,
     generation: u64,
     worker: Option<Receiver<LoadResult>>,
     decode_cancelled: Option<Arc<AtomicBool>>,
@@ -324,11 +329,14 @@ impl Viewer {
             zoom: 1.,
             device_scale: 1.,
             rotation: 0,
+            flip_x: false,
+            flip_y: false,
             pan: (0., 0.),
             status: String::new(),
             message:
                 "打开或拖入图片\nCtrl+O 打开 · ← → 切换 · Home/End 首末 · F 适应窗口 · F11 全屏"
                     .into(),
+            gallery: gallery::Gallery::new(),
             generation: 0,
             worker: None,
             decode_cancelled: None,
@@ -351,6 +359,8 @@ impl Viewer {
         self.cache.clear();
         self.paths = paths;
         self.index = 0;
+        self.gallery.close_grid();
+        self.gallery.reset(0);
         self.load(true);
     }
     pub fn title(&self) -> String {
@@ -386,6 +396,25 @@ impl Viewer {
         if target != self.index {
             self.index = target;
             self.load(false);
+        }
+    }
+
+    pub(crate) fn open_tile(&mut self, target: usize, path: &Path) {
+        if self
+            .paths
+            .get(target)
+            .is_some_and(|current| current == path)
+        {
+            if self.gallery.grid {
+                self.gallery.close_grid();
+            }
+            if target == self.index {
+                // An explicit open can refer to a file that was replaced
+                // while its gallery page was on screen.
+                self.load(false);
+            } else {
+                self.select(target);
+            }
         }
     }
     fn load(&mut self, scan: bool) {
@@ -472,14 +501,18 @@ impl Viewer {
         }
     }
     pub fn loading(&self) -> bool {
-        self.worker.is_some() || self.scanner.is_some() || self.prefetch.is_some()
+        self.worker.is_some()
+            || self.scanner.is_some()
+            || self.prefetch.is_some()
+            || self.gallery.loading()
     }
     pub fn poll(&mut self) -> bool {
         let decoded = self.poll_decode();
         let scanned = self.poll_scan();
+        let thumbnail = self.gallery.poll();
         self.poll_prefetch();
         self.start_prefetch();
-        scanned || decoded
+        scanned || decoded || thumbnail
     }
     fn poll_prefetch(&mut self) {
         let Some(worker) = &self.prefetch else {
@@ -581,6 +614,8 @@ impl Viewer {
             Ok(image) => {
                 self.image = Some(image);
                 self.rotation = 0;
+                self.flip_x = false;
+                self.flip_y = false;
                 self.fit = true;
                 self.pan = (0., 0.);
             }
@@ -613,6 +648,7 @@ impl Viewer {
             {
                 self.paths = paths;
                 self.index = index;
+                self.gallery.reset(index);
                 let anchor = match request.endpoint {
                     Some(true) => self.paths.len() - 1,
                     Some(false) => 0,
@@ -691,6 +727,23 @@ impl Viewer {
         // Rotate the pan with the pixels so the same image point stays at
         // the viewport center, unless an image edge has to be clamped.
         self.pan = (-self.pan.1, self.pan.0);
+        self.clamp_pan(width, height);
+    }
+
+    pub(crate) fn mirror(&mut self, horizontal: bool, width: f64, height: f64) {
+        if self.image.is_none() {
+            return;
+        }
+        if horizontal ^ (self.rotation % 2 == 1) {
+            self.flip_x = !self.flip_x;
+        } else {
+            self.flip_y = !self.flip_y;
+        }
+        if horizontal {
+            self.pan.0 = -self.pan.0;
+        } else {
+            self.pan.1 = -self.pan.1;
+        }
         self.clamp_pan(width, height);
     }
 

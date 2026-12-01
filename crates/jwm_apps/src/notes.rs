@@ -1,9 +1,13 @@
 #[path = "notes_knowledge.rs"]
 mod knowledge;
+#[path = "notes_search.rs"]
+mod search;
 use crate::{editor::Editor, note_title};
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
+use std::collections::HashMap;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -413,36 +417,16 @@ type NotesRows = Vec<(PathBuf, String)>;
 pub(crate) type SearchWake = Arc<dyn Fn() + Send + Sync>;
 
 struct ActiveSearch {
-    result: Receiver<NotesRows>,
+    result: Receiver<Result<search::Snapshot, String>>,
     cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 fn scan_rows(directory: &Path, query: &str, cancelled: impl Fn() -> bool) -> NotesRows {
-    let mut entries: Vec<_> = std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .take_while(|_| !cancelled())
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.path().extension().is_some_and(|extension| {
-                ["txt", "md", "markdown"]
-                    .iter()
-                    .any(|supported| extension.eq_ignore_ascii_case(supported))
-            })
-        })
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if !meta.is_file() || meta.len() > MAX_TEXT_BYTES {
-                return None;
-            }
-            let bytes = read_limited(std::fs::File::open(e.path()).ok()?).ok()?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            knowledge::matches_query(text, query)
-                .then(|| (e.path(), note_title(text), meta.modified().ok()))
-        })
-        .collect();
-    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    entries.into_iter().map(|(p, t, _)| (p, t)).collect()
+    let flag = AtomicBool::new(cancelled());
+    search::direct(directory, query, &flag)
+        .map(|snapshot| snapshot.rows)
+        .unwrap_or_default()
 }
 
 enum KnowledgeAction {
@@ -463,6 +447,26 @@ struct KnowledgeWorker {
     cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+struct SearchTestCache(PathBuf);
+#[cfg(test)]
+impl SearchTestCache {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "jwm-notes-test-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+#[cfg(test)]
+impl Drop for SearchTestCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) struct Notes {
     pub document: Option<TextFile>,
     pub editor: Editor,
@@ -471,12 +475,16 @@ pub(crate) struct Notes {
     pub find: crate::find::Find,
     pub directory: PathBuf,
     pub rows: NotesRows,
+    row_versions: HashMap<PathBuf, FileVersion>,
+    row_scope: Option<(u64, u64)>,
     query_text: String,
     query_generation: u64,
     // A list refresh can preserve a settled filter without blanking its visible list.
     painted_refresh: bool,
     search_wake: Option<SearchWake>,
     search_active: Option<ActiveSearch>,
+    #[cfg(test)]
+    search_test_cache: Arc<SearchTestCache>,
     pending_search: Option<String>,
     knowledge_active: Option<KnowledgeWorker>,
     knowledge_pending: Option<KnowledgeRequest>,
@@ -502,11 +510,15 @@ impl Notes {
             find: crate::find::Find::default(),
             directory: glib::user_data_dir().join("jwm/notes"),
             rows: vec![],
+            row_versions: HashMap::new(),
+            row_scope: None,
             query_text: String::new(),
             query_generation: 0,
             painted_refresh: false,
             search_wake: None,
             search_active: None,
+            #[cfg(test)]
+            search_test_cache: Arc::new(SearchTestCache::new()),
             pending_search: None,
             knowledge_active: None,
             knowledge_pending: None,
@@ -692,6 +704,16 @@ impl Notes {
         self.painted_refresh = keep_painted && self.search_pending();
     }
     pub fn open_result(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.row_versions.contains_key(&path)
+            && self
+                .document
+                .as_ref()
+                .and_then(|document| document.file.path())
+                .as_ref()
+                != Some(&path)
+        {
+            return self.open_indexed_result(path);
+        }
         // Keep save and load ordered; only the notebook scan belongs off
         // the input loop. If a save succeeded but loading failed, still
         // refresh so the saved title and modification time can be shown.
@@ -788,8 +810,17 @@ impl Notes {
         self.advance_query();
         self.pending_search = None;
         self.cancel_scan();
-        let rows = scan_rows(&self.directory, &self.search.text.to_lowercase(), || false);
-        self.publish_rows(rows);
+        match search::direct(
+            &self.directory,
+            &self.search.text.to_lowercase(),
+            &AtomicBool::new(false),
+        ) {
+            Ok(snapshot) => self.publish_snapshot(snapshot),
+            Err(error) => {
+                self.publish_rows(Vec::new());
+                self.status = error;
+            }
+        }
     }
 
     pub fn painted_refresh(&self) -> bool {
@@ -848,6 +879,17 @@ impl Notes {
         self.start_scan();
     }
 
+    fn search_cache_directory(&self) -> PathBuf {
+        #[cfg(test)]
+        {
+            self.search_test_cache.0.clone()
+        }
+        #[cfg(not(test))]
+        {
+            glib::user_cache_dir().join("jwm/notes-search")
+        }
+    }
+
     fn start_scan(&mut self) {
         if self.search_active.is_some() {
             return;
@@ -863,11 +905,16 @@ impl Notes {
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
         let directory = self.directory.clone();
+        let cache = self.search_cache_directory();
+        #[cfg(test)]
+        let cache_lease = self.search_test_cache.clone();
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
             .name("jwm-notes-search".into())
             .spawn(move || {
-                let rows = scan_rows(&directory, &query, || worker_flag.load(Ordering::Relaxed));
+                #[cfg(test)]
+                let _cache_lease = cache_lease;
+                let rows = search::scan(&directory, &cache, &query, worker_flag);
                 // Publish before waking the event loop. A closed window owns no receiver.
                 let _ = tx.send(rows);
                 wake();
@@ -898,13 +945,64 @@ impl Notes {
             return !self.search_pending();
         }
         match result {
-            Some(rows) => self.publish_rows(rows),
+            Some(Ok(snapshot)) => self.publish_snapshot(snapshot),
+            Some(Err(error)) => {
+                self.publish_rows(Vec::new());
+                self.status = error;
+            }
             None => self.refresh(),
         }
         true
     }
 
+    fn publish_snapshot(&mut self, snapshot: search::Snapshot) {
+        let error = snapshot.index_error.clone();
+        self.publish_rows(snapshot.rows);
+        self.row_versions = snapshot.versions;
+        self.row_scope = Some(snapshot.root_identity);
+        if let Some(error) = error {
+            self.status = format!("全文索引暂不可用，已使用文件扫描：{error}");
+        }
+    }
+
+    pub(crate) fn open_indexed_result(&mut self, path: PathBuf) -> Result<(), String> {
+        let expected = self
+            .row_versions
+            .get(&path)
+            .copied()
+            .ok_or("搜索结果已过期，请刷新。")?;
+        let identity = self.row_scope.ok_or("搜索目录已过期，请刷新。")?;
+        self.persist().map_err(SaveError::message)?;
+        let opened = search::open_member(&self.directory, identity, &path)?;
+        if FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?) != expected {
+            return Err("搜索结果已被修改或替换，请刷新。".into());
+        }
+        // GIO reads the pinned descriptor, then retains the logical path for
+        // the existing identity/etag save guard. No second path read is needed.
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+        let (mut document, text) = TextFile::load(gio::File::for_path(pinned))?;
+        if document.stamp != expected {
+            return Err("搜索结果在读取期间已改变。".into());
+        }
+        let current = search::open_member(&self.directory, identity, &path)?;
+        if FileVersion::from(&current.metadata().map_err(|e| e.to_string())?) != expected {
+            return Err("搜索结果在读取期间已被替换。".into());
+        }
+        document.file = gio::File::for_path(&path);
+        self.adopt_document(document, text);
+        self.refresh_notebook();
+        Ok(())
+    }
+
     fn publish_rows(&mut self, rows: NotesRows) {
+        // A refreshed result set invalidates hit regions from the prior frame,
+        // including when the query text stayed the same.
+        self.query_generation = self
+            .query_generation
+            .checked_add(1)
+            .expect("search generations exhausted");
+        self.row_versions.clear();
+        self.row_scope = None;
         self.painted_refresh = false;
         self.rows = rows;
         self.list_scroll = self
@@ -1075,6 +1173,13 @@ impl Notes {
                 self.backlinks_target = Some(id.clone());
                 self.advance_query();
                 self.publish_rows(index.backlinks(&id));
+                self.row_versions = index.backlink_versions(&id);
+                self.row_scope = Some(
+                    FileVersion::from(
+                        &std::fs::metadata(&self.directory).map_err(|e| e.to_string())?,
+                    )
+                    .identity(),
+                );
                 self.list_scroll = 0.;
                 self.status = format!("{} 篇笔记链接到当前文档 · Ctrl+F 搜索", self.rows.len());
                 self.knowledge_focus = Some(true);
@@ -1280,6 +1385,61 @@ mod tests {
         );
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_query_refresh_invalidates_prior_result_generation() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-note-search-generation-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("current.md");
+        std::fs::write(&current, "Current needle").unwrap();
+        let mut notes = Notes::new(Some(current)).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        let generation = notes.current_rows().unwrap();
+        notes.refresh();
+        assert_ne!(notes.current_rows(), Some(generation));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_activation_rejects_replaced_and_symlink_targets_and_keeps_saved_source() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-note-index-identity-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("current.md");
+        let target = dir.join("target.md");
+        std::fs::write(&current, "Current").unwrap();
+        std::fs::write(&target, "Target needle").unwrap();
+        let mut notes = Notes::new(Some(current.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.refresh();
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, "External replacement needle").unwrap();
+        std::fs::rename(replacement, &target).unwrap();
+        notes.editor.insert("Saved ");
+        notes.edited();
+        assert!(notes.open_indexed_result(target.clone()).is_err());
+        assert_eq!(notes.editor.text, "Saved Current");
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "Saved Current");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "External replacement needle"
+        );
+        notes.refresh();
+        let outside = dir.with_extension("outside.md");
+        std::fs::write(&outside, "Outside must not open").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        assert!(notes.open_indexed_result(target).is_err());
+        assert_eq!(notes.editor.text, "Saved Current");
+        std::fs::remove_file(outside).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

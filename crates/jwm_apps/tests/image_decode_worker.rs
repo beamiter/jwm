@@ -5,15 +5,19 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-fn worker(path: &Path, extension: &str, budget: &str) -> Output {
+fn request(path: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_jwm-image-viewer"))
         .env_clear()
         .arg("--isolated-image-decode")
         .arg(std::process::id().to_string())
-        .args([budget, extension])
+        .args(args)
         .stdin(Stdio::from(File::open(path).unwrap()))
         .output()
         .unwrap()
+}
+
+fn worker(path: &Path, extension: &str, budget: &str) -> Output {
+    request(path, &[budget, extension])
 }
 
 #[test]
@@ -65,4 +69,14 @@ fn installed_entry_decodes_supported_formats_from_descriptors_and_bounds_replies
     let output = worker(&source, "ppm", "full");
     assert!(output.status.success() && output.stdout.starts_with(b"ERR1"));
     assert!(output.stdout.len() <= 1036);
+
+    let wide = directory.join("wide.png");
+    image::RgbImage::from_pixel(640, 320, image::Rgb([0x23, 0x45, 0x67]))
+        .save(&wide)
+        .unwrap();
+    let thumb = request(&wide, &["full", "png", "thumbnail"]);
+    assert!(thumb.status.success());
+    assert_eq!(&thumb.stdout[..12], b"IMG1\xc0\0\0\0\x60\0\0\0");
+    assert_eq!(thumb.stdout.len(), 12 + 192 * 96 * 4);
+    assert_eq!(&thumb.stdout[12..16], &0xff234567_u32.to_ne_bytes());
 }

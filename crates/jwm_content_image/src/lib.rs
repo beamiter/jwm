@@ -309,7 +309,6 @@ pub fn decode_viewer_samples(
     }
 }
 
-#[cfg(all(feature = "disk-cache", target_os = "linux"))]
 fn fit_viewer_samples(
     samples: ImageSamples,
     size: PreviewSize,
@@ -328,6 +327,27 @@ fn fit_viewer_samples(
             ..Default::default()
         },
     })
+}
+
+pub fn decode_viewer_thumbnail(
+    bytes: &[u8],
+    format: PreviewFormat,
+    edge: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let size = PreviewSize::Fit {
+        width: edge,
+        height: edge,
+    };
+    match format {
+        PreviewFormat::Png => {
+            Ok(
+                fit_viewer_samples(decode_viewer_samples(bytes, format, cancel)?, size, cancel)?
+                    .image,
+            )
+        }
+        PreviewFormat::Jpeg => Ok(decode_sized_jpeg(bytes, size, Consumer::Viewer, cancel)?.image),
+    }
 }
 
 #[cfg(test)]

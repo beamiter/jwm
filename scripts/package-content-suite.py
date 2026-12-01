@@ -98,6 +98,8 @@ def main():
             "This archive contains dynamically linked Linux application executables.\n"
             "Install Python 3, Cairo, Pango, GLib/GIO, GTK4 >= 4.6, GStreamer >= 1.20,\n"
             "appropriate GStreamer codec plugins, fonts, and X11 or Wayland runtime libraries.\n"
+            "On Debian and Ubuntu, Video subtitle text rendering requires gstreamer1.0-x.\n"
+            "Image Viewer builds with native JPEG support require the libjpeg runtime.\n"
             "Music library metadata extraction also uses ffprobe. Formats depend on system plugins.\n"
             "Managed installation requires Linux renameat2 exchange/no-replace support.\n"
             "MPL-2.0 gst-plugin-gtk4 source, local changes and license accompany this archive.\n\n"

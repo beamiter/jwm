@@ -194,6 +194,10 @@ pub(crate) enum Icon {
     ZoomOut,
     Actual,
     Fit,
+    Gallery,
+    Filmstrip,
+    FlipHorizontal,
+    FlipVertical,
     Rotate,
     Fullscreen,
     Minimize,
@@ -290,6 +294,27 @@ pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
             path(&[(15., 9.), (18., 6.), (18., 18.)]);
             path(&[(11., 9.), (12., 9.)]);
             path(&[(11., 15.), (12., 15.)]);
+        }
+        Icon::Gallery => {
+            rect(3., 3., 7., 7.);
+            rect(14., 3., 7., 7.);
+            rect(3., 14., 7., 7.);
+            rect(14., 14., 7., 7.);
+        }
+        Icon::Filmstrip => {
+            rect(3., 5., 18., 14.);
+            path(&[(9., 5.), (9., 19.)]);
+            path(&[(15., 5.), (15., 19.)]);
+        }
+        Icon::FlipHorizontal => {
+            path(&[(12., 3.), (12., 21.)]);
+            path(&[(9., 6.), (4., 12.), (9., 18.)]);
+            path(&[(15., 6.), (20., 12.), (15., 18.)]);
+        }
+        Icon::FlipVertical => {
+            path(&[(3., 12.), (21., 12.)]);
+            path(&[(6., 9.), (12., 4.), (18., 9.)]);
+            path(&[(6., 15.), (12., 20.), (18., 15.)]);
         }
         Icon::Fit | Icon::Fullscreen => {
             path(&[(3., 9.), (3., 3.), (9., 3.)]);

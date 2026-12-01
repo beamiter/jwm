@@ -46,9 +46,9 @@ jobs:
           persist-credentials: false
       - name: Install GTK, GStreamer and isolated desktop dependencies
         run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg xvfb xauth xdotool dbus-x11 \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x ffmpeg xvfb xauth xdotool dbus-x11 \
             desktop-file-utils python3-pyatspi at-spi2-core imagemagick
       - name: Select fixed app compiler
         run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
@@ -70,7 +70,10 @@ jobs:
         run: |
           mkdir -p artifacts/content-suite
           set -o pipefail
+          gst-inspect-1.0 subparse >/dev/null
+          gst-inspect-1.0 textoverlay >/dev/null
           cargo test --locked --manifest-path crates/jwm_mpris/Cargo.toml
+          cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --lib
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
             --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \

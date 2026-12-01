@@ -80,7 +80,8 @@
       "evidence": [
         "crates/jwm_file_index/src/lib.rs",
         "crates/jwm_file_index/src/schema.sql",
-        "crates/jwm_music/src/lib.rs"
+        "crates/jwm_music/src/lib.rs",
+        "crates/jwm_apps/src/notes_search.rs"
       ]
     },
     {
@@ -117,7 +118,8 @@
         "crates/jwm_apps/src/viewer.rs",
         "scripts/test-native-apps.py",
         "scripts/test-native-apps-wayland.py",
-        "scripts/test-shared-image-disk-cache.py"
+        "scripts/test-shared-image-disk-cache.py",
+        "scripts/test-native-image-gallery.py"
       ]
     },
     {
@@ -267,6 +269,7 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
+        "crates/jwm_apps/src/notes_search.rs",
         "scripts/test-native-apps.py"
       ]
     },
@@ -581,6 +584,18 @@
       "id": "cross-process-raster-cache",
       "tool": "scripts/test-shared-image-disk-cache.py",
       "scope": "Independent Viewer/Files processes with reciprocal PNG pixel hits and replacement invalidation",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-image-gallery",
+      "tool": "scripts/test-native-image-gallery.py",
+      "scope": "Owned X11 first-page paint for 72-item PNG and 4K JPEG galleries, keyboard and filmstrip selection, source replacement and mirror pixels",
+      "product_status": "partial"
+    },
+    {
+      "id": "notes-persistent-fts",
+      "tool": "crates/jwm_apps/src/notes_search.rs",
+      "scope": "Warm backend search of 1000 notes with a fresh SQLite connection per query, plus Ctrl+F and persisted reuse verified under owned X11",
       "product_status": "partial"
     },
     {

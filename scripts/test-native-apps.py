@@ -350,11 +350,11 @@ def main():
                      "Follow stable wiki link did not open the target")
                 key("ctrl+shift+b")
 
-                def painted_backlink_results():
+                def painted_single_search_result():
                     frame = screenshot(notes_window, timeout=2)
                     # Default isolated chrome puts the body at y=108. A
-                    # completed backlink view paints the ID query and one
-                    # source row, with no second row. Pending/old results
+                    # completed single-result view paints its query and one
+                    # matching row, with no second row. Pending/old results
                     # cannot satisfy all three content witnesses.
                     def bright(rect):
                         return sum(min(pixel) > 200 for pixel in frame.crop(rect).getdata())
@@ -362,7 +362,7 @@ def main():
                             and bright((20, 176, 220, 204)) > 15
                             and bright((20, 224, 220, 252)) == 0)
 
-                wait(painted_backlink_results, "Backlink query and sole result did not paint")
+                wait(painted_single_search_result, "Backlink query and sole result did not paint")
                 if args.evidence_dir:
                     screenshot(notes_window).save(args.evidence_dir / "notes-backlinks-ready.png")
                 key("Down", "Return")
@@ -378,17 +378,30 @@ def main():
                 decoy.write_text("Knowledge decoy\n```markdown\n<!-- jwm-tags: work -->\n```\n")
                 key("ctrl+f", "ctrl+a")
                 type_text("Knowledge decoy")
+                wait(painted_single_search_result, "Literal query and sole result did not paint")
                 key("Down", "Return")
                 wait(lambda: find_window(command, "Knowledge decoy.*JWM 备忘录") == notes_window,
                      "Normal notebook Ctrl+F search changed its literal semantics")
                 key("ctrl+f", "ctrl+a")
                 type_text("tag:work knowledge")
+                wait(painted_single_search_result, "Tag query and sole result did not paint")
                 key("Down", "Return")
                 wait(lambda: find_window(command, "Knowledge source.*JWM 备忘录") == notes_window,
                      "Tag-filtered search failed or included code-example metadata")
                 if args.evidence_dir:
                     screenshot(notes_window).save(args.evidence_dir / "notes-tags.png")
                 print("Notes portable tag save, ordinary Ctrl+F and tag-filtered navigation excluding code examples: PASS", flush=True)
+                if env.get("JWM_NOTES_SEARCH_TRACE"):
+                    import json
+                    log.flush()
+                    trace_text = (work / "apps.log").read_text()
+                    traces = [json.loads(line.split(" ", 1)[1]) for line in trace_text.splitlines()
+                              if line.startswith("JWM_NOTES_SEARCH ")]
+                    assert any(trace["fts_used"] and trace["fallback"] is None for trace in traces)
+                    assert any(trace["reused"] > 0 and trace["read_files"] == 0 for trace in traces)
+                    if args.evidence_dir:
+                        (args.evidence_dir / "notes-fts-trace.log").write_text(trace_text)
+                    print("Notes normal search used real FTS5 and reused persisted unchanged content: PASS", flush=True)
                 key("ctrl+w")
                 wait(lambda: notebook.poll() is not None, "Notebook result and creation smoke did not close")
                 print("Managed Notes dirty Ctrl+N with active filter, exact saved bytes and editor focus: PASS",

@@ -3,7 +3,9 @@
 The optional archive packages Image Viewer, Notes, Music and Video independently
 of the full JWM desktop/session bundle. It uses the current native binaries and
 system runtime libraries. Music and Video require GTK4 and GStreamer. Codec
-plugins, fonts and ffprobe remain system dependencies. The archive contains its
+plugins, fonts and ffprobe remain system dependencies. On Debian and Ubuntu,
+install `gstreamer1.0-x` for Video subtitle text rendering. Image Viewer builds
+with native JPEG support also require the libjpeg runtime. The archive contains its
 runtime requirements, desktop entries, license and a user installer. It preserves
 the MPL-2.0 license for the statically included gst-plugin-gtk4 component and
 bundles its complete vendored source, including local patches, in a reproducible
