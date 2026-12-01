@@ -55,7 +55,7 @@ fn show(
     anchor: gtk::gdk::Rectangle,
 ) {
     let selected = selection.selection().copy();
-    let (scope, kind, can_duplicate, can_open_tabs) = {
+    let (scope, kind, can_duplicate, can_open_tabs, archive_actions) = {
         let browser = state.borrow();
         let Some(scope) = Scope::observe(&browser, model) else {
             return;
@@ -79,6 +79,10 @@ fn show(
                     let entry = &browser.entries[position as usize];
                     entry.kind == FileKind::Directory && entry.identity.is_some()
                 }),
+            crate::archive_ui::Action::ALL
+                .into_iter()
+                .filter(|command| command.accepts(&browser.entries, &selected))
+                .collect::<Vec<_>>(),
         )
     };
     let single = selected.size() == 1;
@@ -108,6 +112,10 @@ fn show(
         sections.push(open);
     }
     let files = gio::Menu::new();
+    for command in archive_actions {
+        names.push(command.name());
+        command.append(&files, "row");
+    }
     files.append(Some("复制"), Some("row.copy-file"));
     files.append(Some("剪切"), Some("row.cut-file"));
     if !single {
@@ -421,6 +429,112 @@ mod tests {
         ]);
         run(&["click", "3"]);
         until(|| mapped_menu(window).is_some());
+    }
+
+    #[test]
+    #[ignore = "requires private X11 display and xdotool"]
+    fn archive_row_actions_refresh_list_and_round_trip_in_grid() {
+        gtk::init().unwrap();
+        let fixture = std::env::temp_dir().join(format!("jwm-extract-menu-{}", std::process::id()));
+        fs::create_dir(&fixture).unwrap();
+        let source = fixture.join("browse");
+        fs::create_dir(&source).unwrap();
+        fs::write(fixture.join("内容.txt"), b"archived contents").unwrap();
+        let archive = source.join("样例.tar.gz");
+        assert!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&fixture)
+                .arg("内容.txt")
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(source.join("普通.txt"), b"plain text").unwrap();
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ArchiveAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let buffer = crate::copy_ui::CopyBuffer::default();
+        crate::open_window(&app, &source, &fixture, &[], &buffer);
+        let window = app.active_window().unwrap();
+        until(|| window.is_mapped());
+        let id = run(&[
+            "search",
+            "--onlyvisible",
+            "--pid",
+            &std::process::id().to_string(),
+            "--name",
+            "^JWM Files · ",
+        ]);
+        let toggle = descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+            .find(|toggle| toggle.label().as_deref() == Some("图标"))
+            .unwrap();
+        let extract = "row.extract-archive";
+        let extract_label = "解压到当前文件夹";
+        for (icons, archive_name, output_name, marker, contents) in [
+            (
+                false,
+                "样例.tar.gz",
+                "样例",
+                "内容.txt",
+                b"archived contents".as_slice(),
+            ),
+            (
+                true,
+                "普通.txt.tar.gz",
+                "普通.txt (2)",
+                "普通.txt",
+                b"plain text".as_slice(),
+            ),
+        ] {
+            toggle.set_active(icons);
+            click(&window, id.trim(), "普通.txt");
+            let menu = mapped_menu(&window).unwrap();
+            let model = menu.menu_model().unwrap();
+            assert!(!menu_has(&model, extract_label, extract));
+            assert!(menu_has(&model, "压缩为 .tar.gz", "row.create-tar-gz"));
+            if icons {
+                menu.activate_action("row.create-tar-gz", None).unwrap();
+            } else {
+                menu.popdown();
+            }
+            until(|| menu.menu_model().is_none());
+
+            click(&window, id.trim(), archive_name);
+            let menu = mapped_menu(&window).unwrap();
+            assert!(menu_has(
+                &menu.menu_model().unwrap(),
+                extract_label,
+                extract
+            ));
+            menu.activate_action(extract, None).unwrap();
+            let directory_label = if icons {
+                output_name.to_owned()
+            } else {
+                format!("▸ {output_name}")
+            };
+            until(|| {
+                descendants(window.upcast_ref()).iter().any(|widget| {
+                    widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                        label.is_mapped() && label.text() == directory_label.as_str()
+                    })
+                })
+            });
+            assert_eq!(
+                fs::read(source.join(output_name).join(marker)).unwrap(),
+                contents
+            );
+        }
+        assert_eq!(fs::read(source.join("普通.txt")).unwrap(), b"plain text");
+        window.close();
+        fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]

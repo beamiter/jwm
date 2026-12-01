@@ -171,6 +171,9 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked row_context::tests::native_secondary_click_preserves_groups_and_rejects_stale_actions -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked row_context::tests::archive_row_actions_refresh_list_and_round_trip_in_grid -- --exact --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked folder_context_acceptance::native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions -- --exact --ignored --nocapture

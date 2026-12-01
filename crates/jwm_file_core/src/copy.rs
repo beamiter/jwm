@@ -19,7 +19,7 @@ use std::{
 };
 
 mod portable;
-pub(crate) use portable::preserve_metadata;
+pub(crate) use portable::{Namespace, Staging, preserve_metadata};
 
 #[cfg(test)]
 pub(crate) mod publication_probe {
@@ -365,7 +365,7 @@ fn check(cancel: &Cancellation) -> Result<(), CopyError> {
     cancel.check().map_err(|_| CopyError::Cancelled)
 }
 
-fn fd_path(file: &impl AsRawFd) -> String {
+pub(crate) fn fd_path(file: &impl AsRawFd) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 

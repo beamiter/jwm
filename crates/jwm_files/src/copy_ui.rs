@@ -1691,6 +1691,7 @@ pub(super) fn install(
 ) {
     let menu = gio::Menu::new();
     let files = gio::Menu::new();
+    let archives = gio::Menu::new();
     let tabs = gio::Menu::new();
     let places = gio::Menu::new();
     let trash = gio::Menu::new();
@@ -1703,6 +1704,7 @@ pub(super) fn install(
     files.append(Some("重命名…（F2）"), Some("win.rename"));
     files.append(Some("批量重命名…"), Some("win.batch-rename"));
     files.append(Some("撤销重命名（Ctrl+Z）"), Some("win.undo-rename"));
+    crate::archive_ui::install(window, &archives, state, selection, status);
 
     tabs.append(Some("新建标签页（Ctrl+T）"), Some("win.new-tab"));
     tabs.append(Some("切换标签页（Ctrl+Shift+L）"), Some("win.switch-tabs"));
@@ -1802,6 +1804,8 @@ pub(super) fn install(
                         transfer.cancel.cancel();
                         browser.wake.signal();
                         let text = match work.operation {
+                            crate::archive_ui::EXTRACT => "正在取消解压…",
+                            crate::archive_ui::COMPRESS => "正在取消压缩…",
                             MOVE_OPERATION | crate::trash_move_ui::OPERATION => "正在取消移动…",
                             crate::rename_batch_ui::OPERATION
                             | crate::rename_undo_ui::OPERATION => "正在取消重命名…",
@@ -1822,6 +1826,7 @@ pub(super) fn install(
     files.append_section(None, &clipboard);
     let items = gio::Menu::new();
     items.append_submenu(Some("文件操作"), &files);
+    items.append_submenu(Some("压缩与解压"), &archives);
     crate::selection_actions::append_menu(&items);
     items.append_submenu(Some("回收站"), &trash);
     menu.append_section(None, &items);

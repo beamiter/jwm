@@ -1,3 +1,4 @@
+mod archive_ui;
 mod batch_copy_picker;
 mod batch_copy_result;
 #[cfg(all(test, target_os = "linux"))]
@@ -392,6 +393,7 @@ struct MutationWork {
 
 enum MutationOutcome {
     FileOperation,
+    ArchiveOutput(OsString),
     NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
@@ -2852,6 +2854,7 @@ fn open_window_for_tabs(
             let mut batch = None;
             let mut tree = None;
             let mut actual_target = work.directory_identity;
+            let mut archive_output = None;
             let mut managed_copy = None;
             let mut move_status = None;
             let mut trash_unverified = None;
@@ -2879,6 +2882,10 @@ fn open_window_for_tabs(
                             ),
                         );
                     }
+                    None
+                }
+                MutationOutcome::ArchiveOutput(name) => {
+                    archive_output = Some(work.path.join(name));
                     None
                 }
                 MutationOutcome::CopyAsSibling(name) => Some(name),
@@ -2957,7 +2964,10 @@ fn open_window_for_tabs(
                     .as_ref()
                     .is_some_and(|p| p.identity() == actual_target);
             let batch = batch.map(Rc::new);
-            if let Some(receipt) = managed_copy {
+            if let Some(output) = archive_output {
+                let output = trash_ui::display_path(output.as_os_str());
+                copy_ui::notice(&copy_status, &format!("已{}到：{output}", work.operation));
+            } else if let Some(receipt) = managed_copy {
                 copy_ui::notice(&copy_status, &copy_ui::managed_copy_notice(receipt));
             } else if let Some(report) = &batch {
                 copy_ui::notice(&copy_status, &report.summary);
@@ -3063,7 +3073,7 @@ fn open_window_for_tabs(
             browser
                 .mutation
                 .as_ref()
-                .and_then(|work| work.copy.as_ref()),
+                .and_then(|work| work.copy.as_ref().map(|copy| (copy, work.operation))),
         );
         if browser.pending.is_none()
             && browser.mutation.is_none()
