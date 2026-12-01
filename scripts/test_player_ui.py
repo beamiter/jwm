@@ -298,6 +298,7 @@ class PlayerUI(unittest.TestCase):
         screenshot = os.environ.get('JWM_UI_SCREENSHOT')
         if screenshot:
             self.command('screenshot-to-file', screenshot, 'window')
+        self.assert_seek_precision()
         self.command('quit')
         self.mpv.wait(3)
         self.log.seek(0)
@@ -305,6 +306,135 @@ class PlayerUI(unittest.TestCase):
         self.assertNotIn('Lua error', log)
         self.assertNotIn('stack traceback', log)
         self.assertEqual(self.mpv.returncode, 0)
+
+    def native_seek_key(self, key):
+        # Deliver the chord through the X server, not mpv's IPC key injection.
+        environment = {**os.environ, 'DISPLAY': self.display_name}
+        windows = subprocess.check_output([
+            'xdotool', 'search', '--onlyvisible', '--pid', str(self.mpv.pid)],
+            env=environment, text=True, timeout=3).splitlines()
+        self.assertEqual(len(windows), 1, f'expected one visible mpv window: {windows}')
+        subprocess.run(['xdotool', 'windowfocus', '--sync', windows[0]],
+                       env=environment, check=True, timeout=3)
+        subprocess.run(['xdotool', 'key', '--clearmodifiers', 'ctrl+shift+' + key],
+                       env=environment, check=True, timeout=3)
+
+    def assert_seek_precision(self):
+        # Distinct consecutive real frames, not just a mocked command or FPS guess.
+        clip = self.path / 'frames.mkv'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=24:duration=6', '-c:v', 'mpeg4', '-g', '1',
+                        str(clip)], check=True)
+        self.command('set_property', 'fullscreen', False)
+        self.command('set_property', 'pause', True)
+        self.command('set_property', 'speed', 1)
+        self.command('loadfile', str(clip), 'replace')
+        self.wait('path', lambda value: value == str(clip))
+        self.wait('duration', lambda value: value == 6)
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .01)
+        self.click(738, 582)  # Full -> 100ms
+        self.drag(487, 564, 499, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2.2) < .05)
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .01)
+        self.native_seek_key('Down')  # 100ms -> Frame by actual X11 input
+
+        def frame_bytes(name):
+            filename = self.path / name
+            filename.unlink(missing_ok=True)
+            self.command('screenshot-to-file', str(filename), 'video')
+            return filename.read_bytes()
+
+        old = frame_bytes('before-step.png')
+        self.native_seek_key('Right')
+        self.wait('time-pos', lambda value: value is not None and abs(value - (2 + 1/24)) < .009)
+        self.wait('pause', bool)
+        following = frame_bytes('following-frame.png')
+        self.assertNotEqual(following, old)
+        self.drag(487, 564, 479, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .009)
+        self.assertEqual(frame_bytes('backward-drag.png'), old)
+        self.drag(487, 564, 495, 564)
+        self.wait('time-pos', lambda value: value is not None and abs(value - (2 + 1/24)) < .009)
+        self.wait('pause', bool)
+        self.assertEqual(frame_bytes('forward-drag.png'), following)
+
+        # Its two last frames sit closer together than the nominal 24-fps period.
+        # A nominal-FPS boundary guard drops the last frame on this fixture.
+        tail = self.path / 'variable-rate-tail.mkv'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=24:duration=6', '-vf',
+                        "settb=1/1000,setpts='if(eq(N,142),5970,if(eq(N,143),5990,N*1000/24))'",
+                        '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
+                        '-c:v', 'libx264', '-g', '1', str(tail)], check=True)
+        self.command('loadfile', str(tail), 'replace')
+        self.command('loadfile', str(clip), 'append')
+        self.wait('path', lambda value: value == str(tail))
+        self.wait('playlist-count', lambda value: value == 2)
+        # mpv publishes path and playlist before initializing the new demuxer.
+        # The previous clip was paused at 2.04 s; wait for a new displayed start.
+        self.wait('time-pos', lambda value: value is not None and 0 <= value < .25)
+        self.wait('seekable', bool)
+        self.wait('seeking', lambda value: value is False)
+        self.wait('pause', bool)
+        self.command('set_property', 'keep-open', 'no')
+        self.command('set_property', 'loop-file', 'inf')
+        self.command('seek', 5.97, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
+        self.wait('seeking', lambda value: value is False)
+        self.wait('pause', bool)
+        prior = frame_bytes('vfr-before.png')
+        self.native_seek_key('Right')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.99) < .006)
+        self.wait('pause', bool)
+        last = frame_bytes('vfr-last.png')
+        self.assertNotEqual(last, prior)
+        self.wait('loop-file', lambda value: value in ('inf', True))
+        self.wait('keep-open', lambda value: value in ('no', False))
+        for loop_file in ('inf', 'no'):
+            self.command('set_property', 'loop-file', loop_file)
+            self.native_seek_key('Right')
+            self.wait('pause', bool)
+            self.wait('keep-open', lambda value: value in ('no', False))
+            time.sleep(.15)  # allow an erroneous EOF repeat/queue transition
+            self.assertEqual(self.command('get_property', 'path'), str(tail))
+            self.assertEqual(self.command('get_property', 'playlist-pos'), 0)
+            self.assertEqual(frame_bytes(f'vfr-no-advance-{loop_file}.png'), last)
+        self.native_seek_key('Left')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
+        self.wait('seeking', lambda value: value is False)
+        self.wait('pause', bool)
+        # The seek PTS can be published before the new frame reaches the VO.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            backward = frame_bytes('vfr-back-from-end.png')
+            if backward == prior:
+                break
+            time.sleep(.04)
+        else:
+            self.fail(f'VFR back-step did not present the preceding frame: '
+                      f'prior={len(prior)} last={len(last)} '
+                      f'actual={len(backward)} is_last={backward == last}')
+        # Normal, unpaused playback must still continue into the queued clip.
+        self.command('set_property', 'pause', False)
+        self.wait('path', lambda value: value == str(clip))
+        self.command('set_property', 'pause', True)
+
+        audio = self.path / 'precise-audio.wav'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:sample_rate=48000:duration=6', str(audio)], check=True)
+        self.command('loadfile', str(audio), 'replace')
+        self.wait('path', lambda value: value == str(audio))
+        self.wait('track-list', lambda values: any(t['type'] == 'audio' for t in values or []))
+        self.command('seek', 2, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
+        self.native_seek_key('Right')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2.01) < .006)
+        self.native_seek_key('Left')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.assert_lua_healthy()
 
     def wait_queue_focus_pixel(self, selected_row):
         # Compare two footer-free row interiors, outside the labels, checkmarks,

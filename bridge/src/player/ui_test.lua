@@ -2,13 +2,15 @@
 local real = require 'mp'
 local utils = require 'mp.utils'
 local bindings, messages, groups, observers, commands, pending, timers = {}, {}, {}, {}, {}, {}, {}
+local defer_frame_step, one_shots = false, {}
 local modern_theme_properties, legacy_theme_writes = true, 0
 local queue_writes, reject_playlist_position, reject_playlist_current = {}, false, false
 local playlist_snapshot_hook, playlist_snapshot_reads, after_queue_position, after_queue_current
 local mouse_x, mouse_y, now, osd_w, osd_h = 0, 0, 0, 960, 600
 local props = {playlist={}, ['track-list']={}, sid='no', hwdec='auto-safe', fullscreen=false,
     ['idle-active']=false, seekable=true, ['play-direction']='forward', shuffle=false,
-    duration=120, ['time-pos']=30, volume=50, speed=1}
+    duration=120, ['time-pos']=30, volume=50, speed=1,
+    ['keep-open']='no', ['keep-open-pause']='yes', ['loop-file']='no', ['ab-loop-count']='inf'}
 for i=1,300 do props.playlist[i]={id=i,filename='/music/Track '..i..'.flac',current=i==1,playing=i==1} end
 local overlay = {update=function() end,remove=function() end}
 local function snapshot(value)
@@ -135,6 +137,11 @@ local mock = {
         commands[#commands+1]=args
         if args[1]=='cycle' then set(args[2],not props[args[2]]) end
         if args[1]=='seek' then set('time-pos',args[2]) end
+        if args[1]=='frame-step' then
+            assert(props['keep-open']=='always' and props['loop-file']=='no'
+                and props['ab-loop-count']=='0','step cannot run unsheltered')
+            set('pause',not defer_frame_step)
+        end
         if args[1]=='playlist-move' then
             local from,to=args[2]+1,args[3]+1
             local entry=table.remove(props.playlist,from)
@@ -155,6 +162,7 @@ local mock = {
     add_key_binding=function(key,name,cb) bindings[key]=cb end,
     observe_property=function(name,kind,cb) observers[name]=cb end,
     add_periodic_timer=function(_,cb) timers[#timers+1]=cb end,
+    add_timeout=function(_,cb) one_shots[#one_shots+1]=cb end,
     register_script_message=function(name,cb) messages[name]=cb end,
     register_event=function() end,
 }
@@ -562,6 +570,81 @@ local ok,err=pcall(function()
     pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
     pointer(20,400); key('jwm-panel-mouse','MBTN_LEFT',{event='up'})
     assert(props['time-pos']==0,'seek drag clamps to start')
+    props['time-pos']=30
+    click(738,582)
+    assert(overlay.data:find('100ms',1,true))
+    pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    assert(props['time-pos']==30,'fine scrub anchors instead of jumping')
+    pointer(499,564); assert(math.abs(props['time-pos']-30.2)<.0001)
+    pointer(481,564); key('jwm-panel-mouse','MBTN_LEFT',{event='up'})
+    assert(math.abs(props['time-pos']-29.9)<.0001)
+    props['track-list']={{type='video',id=1,selected=true}}
+    bindings['Ctrl+Shift+DOWN']()
+    assert(overlay.data:find('Frame',1,true))
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(commands[#commands][1]=='frame-step')
+    bindings['Ctrl+Shift+LEFT']()
+    assert(commands[#commands][1]=='frame-back-step')
+    pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    pointer(495,564)
+    assert(commands[#commands][1]=='frame-step')
+    now=now+.05
+    pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='up'})
+    assert(commands[#commands][1]=='frame-back-step')
+    local prior_time=props['time-pos']
+    props['time-pos']=119.97; props['container-fps']=24
+    props['loop-file']='inf'; defer_frame_step=true
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(commands[#commands][1]=='frame-step','VFR tail may have another frame')
+    assert(props['keep-open']=='always' and props['loop-file']=='no' and not props.pause)
+    local step_count=#commands
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(#commands==step_count,'wait for the active native frame step')
+    set('pause',true)
+    assert(props['keep-open']=='no' and props['loop-file']=='inf' and props['ab-loop-count']=='inf')
+    local old_poll=one_shots[#one_shots]
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(not props.pause and props['keep-open']=='always')
+    props.pause=true -- native false/true coalesced; no property callback
+    old_poll()
+    assert(props['keep-open']=='always','a stale timer cannot restore a newer step')
+    one_shots[#one_shots]()
+    assert(props['keep-open']=='no' and props['loop-file']=='inf','coalesced pause is restored')
+    step_count=#commands
+    props['eof-reached']=true
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(#commands==step_count,'do not step forward past EOF')
+    bindings['Ctrl+Shift+LEFT']()
+    assert(commands[#commands][1]=='frame-back-step','can back-step from held EOF')
+    props['eof-reached']=false
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(not props.pause and props['keep-open']=='always','decoder step is still pending')
+    local canceled_poll=one_shots[#one_shots]
+    bindings['Ctrl+Shift+DOWN']() -- Frame -> Full
+    bindings['Ctrl+Shift+LEFT']() -- ordinary seek cancels a pending frame step
+    assert(commands[#commands][1]=='seek' and props.pause,'the replacement seek stays paused')
+    assert(props['keep-open']=='no' and props['loop-file']=='inf','the replacement seek restores EOF options')
+    local poll_count=#one_shots
+    canceled_poll()
+    assert(#one_shots==poll_count,'the canceled step cannot schedule another poll')
+    bindings['Ctrl+Shift+DOWN'](); bindings['Ctrl+Shift+DOWN']()
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(commands[#commands][1]=='frame-step' and not props.pause,'a later frame step is accepted')
+    set('pause',true)
+    props['loop-file']='no'; defer_frame_step=false
+    props['time-pos']=prior_time
+    props['track-list']={{type='video',id=1,selected=true,albumart=true}}
+    observers['track-list']()
+    assert(overlay.data:find('10ms',1,true),'cover art is not moving video')
+    bindings['Ctrl+Shift+RIGHT']()
+    assert(math.abs(props['time-pos']-29.91)<.0001)
+    props.seekable=false
+    local command_count=#commands
+    bindings['Ctrl+Shift+LEFT']()
+    assert(#commands==command_count,'unseekable input must not emit a seek')
+    props.seekable=true
+    bindings['Ctrl+Shift+DOWN']()
+    assert(overlay.data:find('Full',1,true))
     click(886,568); key('jwm-panel-keys','DOWN'); key('jwm-panel-keys','ENTER')
     assert(props.speed==.75); key('jwm-panel-keys','ESC')
     click(928,568); assert(props.fullscreen)

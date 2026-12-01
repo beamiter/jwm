@@ -10,6 +10,7 @@ local panel, offset, selected = nil, 0, 1
 local queue_selection_id
 local regions, width, height = {}, 960, 600
 local active, dragging, chooser = false, nil, nil
+local seek_precision, frame_step_options = 1, nil
 local pointer_present = false
 local bar_modes = {top='Auto', bottom='Auto'}
 local restore_modes = {top='Auto', bottom='Auto'}
@@ -232,6 +233,132 @@ local function toggle_direction()
     if from_start then mp.set_property('pause',paused and 'yes' or 'no') end
     if not ok then mp.osd_message('Playback direction unavailable: '..tostring(err),3); return end
     mp.osd_message(backward and 'Forward playback' or 'Reverse playback',2); draw()
+end
+local function moving_video()
+    for _, track in ipairs(mp.get_property_native('track-list', {})) do
+        if track.type=='video' and track.selected then
+            return not track.image and not track.albumart
+        end
+    end
+    return false
+end
+local function precision_label()
+    if seek_precision==1 then return 'Full' end
+    if seek_precision==2 then return '100ms' end
+    return moving_video() and 'Frame' or '10ms'
+end
+local function can_scrub()
+    return not idle() and number('duration')>0 and mp.get_property_native('seekable',false)
+end
+local function cycle_seek_precision()
+    if not can_scrub() then return end
+    seek_precision = seek_precision % 3 + 1
+    draw()
+end
+local function finish_frame_step()
+    local options = frame_step_options
+    frame_step_options = nil
+    for _, item in ipairs(options or {}) do
+        -- Do not clobber an intervening change from the user or another client.
+        if mp.get_property(item[1])==item[2] then mp.set_property(item[1],item[3]) end
+    end
+end
+local function exact_time(target)
+    if frame_step_options then
+        -- A regular seek supersedes a native step before it can re-pause.
+        -- Hold pause before releasing the EOF protection for that step.
+        if not mp.set_property('pause','yes') then return false end
+        finish_frame_step()
+    end
+    -- Keep time-based adjustments inside this file rather than advancing the queue.
+    local end_time = math.max(0,number('duration')-.001)
+    return mp.commandv('seek',clamp(target,0,end_time),'absolute+exact')
+end
+local function check_frame_step(options)
+    -- mpv property changes may coalesce when a step re-pauses before the
+    -- observer sees the brief unpause. Stop polling when this step is gone.
+    if frame_step_options~=options then return end
+    if mp.get_property_native('pause',false) then
+        finish_frame_step()
+    else
+        mp.add_timeout(.04,function() check_frame_step(options) end)
+    end
+end
+local function frame_nudge(direction)
+    if mp.get_property_native('seeking',false) then return false end
+    if frame_step_options then
+        if not mp.get_property_native('pause',false) then return false end
+        finish_frame_step()
+    end
+    if direction<0 and number('time-pos')<=.0005 then return false end
+    local playback_direction = playing_backward() and -direction or direction
+    if playback_direction<0 then return mp.commandv('frame-back-step') end
+    if mp.get_property_native('eof-reached',false) then return false end
+    -- mpv briefly plays to show the next decoded frame and may hit EOF first.
+    -- Protect this one step without using nominal FPS (VFR, retimed video).
+    -- mpv processes file and A/B loops before keep-open, so defer those too.
+    frame_step_options = {}
+    for _, item in ipairs({{'keep-open','always'},{'keep-open-pause','yes'},
+            {'loop-file','no'},{'ab-loop-count','0'}}) do
+        local previous = mp.get_property(item[1])
+        if not previous then finish_frame_step(); return false end
+        if previous~=item[2] then
+            if not mp.set_property(item[1],item[2]) then finish_frame_step(); return false end
+            item[3] = previous
+            frame_step_options[#frame_step_options+1] = item
+        end
+    end
+    local advanced = mp.commandv('frame-step')
+    if not advanced then
+        finish_frame_step()
+    elseif frame_step_options then
+        check_frame_step(frame_step_options)
+    end
+    return advanced
+end
+local function nudge_seek(direction)
+    if not can_scrub() then return end
+    if seek_precision==3 and moving_video() then
+        frame_nudge(direction)
+    else
+        local seconds = seek_precision==1 and 5 or seek_precision==2 and .1 or .01
+        exact_time(number('time-pos')+direction*seconds)
+    end
+    draw()
+end
+local function start_seek_drag(x, sx, sw)
+    if not can_scrub() then return end
+    if seek_precision==1 then
+        local function seek_at(next_x)
+            if can_scrub() then exact_time(clamp((next_x-sx)/sw,0,1)*number('duration')) end
+        end
+        seek_at(x)
+        return seek_at
+    end
+    local origin_x, origin_time = x, number('time-pos')
+    if seek_precision==3 and moving_video() then
+        local last_step = -math.huge
+        return function(next_x)
+            local delta = next_x-origin_x
+            if math.abs(delta)<6 or not can_scrub() or not moving_video() then return end
+            local now = mp.get_time()
+            -- Do not pile decoder operations up when the pointer moves quickly.
+            if now-last_step<.04 then return end
+            if frame_nudge(delta>0 and 1 or -1) then
+                origin_x, last_step = next_x, now
+            end
+        end
+    end
+    local seconds = seek_precision==2 and .1 or .01
+    local previous = 0
+    return function(next_x)
+        if not can_scrub() then return end
+        local delta = (next_x-origin_x)/6
+        local steps = delta<0 and math.ceil(delta) or math.floor(delta)
+        if steps~=previous then
+            if exact_time(origin_time+steps*seconds) then previous = steps end
+        end
+    end
 end
 local function step_queue(delta)
     local list=mp.get_property_native('playlist',{})
@@ -535,8 +662,8 @@ draw = function()
             circle(x+12*s,y+12*s,3*s,color); circle(x+12*s,y+12*s,1.5*s,C.panel)
         end
     end
-    local function region(x,y,rw,rh,callback,tip,drag)
-        regions[#regions+1] = {x=x,y=y,w=rw,h=rh,action=callback,tip=tip,drag=drag}
+    local function region(x,y,rw,rh,callback,tip,drag,begin_drag)
+        regions[#regions+1] = {x=x,y=y,w=rw,h=rh,action=callback,tip=tip,drag=drag,begin_drag=begin_drag}
     end
     local function button(x,y,rw,rh,name,callback,tip,chosen)
         local over = px>=x and px<=x+rw and py>=y and py<=y+rh
@@ -636,15 +763,23 @@ draw = function()
         rect(sx,bottom+12,sw,2.6,C.line,0,1)
         rect(sx,bottom+12,sw*fraction,2.6,C.blue,0,1)
         circle(sx+sw*fraction,bottom+13.3,3.3,'EBD1DF')
-        text(sx-3,bottom+22,clock(position)..' / '..clock(duration),10.5,C.muted)
-        local function seek(x)
-            if duration>0 then mp.commandv('seek',clamp((x-sx)/sw,0,1)*duration,'absolute+exact') end
+        local position_text = clock(position)
+        if seek_precision~=1 then
+            position_text = position_text..string.format('.%03d',math.floor(math.max(position,0)*1000)%1000)
         end
-        region(sx-6,bottom+3,sw+12,20,seek,'Seek',true)
-        if px>=sx and px<=sx+sw and py>=bottom+3 and py<=bottom+23 and duration>0 then
-            local tx = clamp(px,sx+22,sx+sw-22)
-            rect(tx-27,bottom-25,54,24,C.panel,0,5)
-            text(tx,bottom-13,clock(clamp((px-sx)/sw,0,1)*duration),11,C.white,5)
+        text(sx-3,bottom+22,position_text..' / '..clock(duration),10.5,C.muted)
+        if can_scrub() then
+            region(sx-6,bottom+3,sw+12,18,nil,'Seek',true,function(x) return start_seek_drag(x,sx,sw) end)
+            local label, bx = precision_label(), sx+sw-60
+            button(bx,bottom+22,60,20,nil,cycle_seek_precision,
+                'Seek precision · Cycle: Ctrl+Shift+↓ · Step: Ctrl+Shift+←/→',seek_precision~=1)
+            text(bx+30,bottom+32,label,10.5,C.white,5)
+            if px>=sx and px<=sx+sw and py>=bottom+3 and py<=bottom+21 then
+                local tx = clamp(px,sx+35,sx+sw-35)
+                rect(tx-42,bottom-25,84,24,C.panel,0,5)
+                local tip = seek_precision==1 and clock(clamp((px-sx)/sw,0,1)*duration) or position_text
+                text(tx,bottom-13,tip,11,C.white,5)
+            end
         end
     end
     if panel then
@@ -709,7 +844,10 @@ local function mouse_down()
     local r = hit()
     if r then
         local x=pointer()
-        if r.drag then dragging=r; r.action(x) else r.action() end
+        if r.begin_drag then
+            local action = r.begin_drag(x)
+            if action then dragging={action=action} end
+        elseif r.drag then dragging=r; r.action(x) else r.action() end
     end
     draw()
 end
@@ -747,6 +885,11 @@ mp.set_key_bindings({
 mp.add_key_binding('l','jwm-queue',function() toggle('Queue') end)
 mp.add_key_binding('s','jwm-subtitles',function() toggle('Subtitles') end)
 mp.add_key_binding('Ctrl+Alt+a','jwm-audio-tracks',function() toggle('Audio tracks') end)
+mp.add_key_binding('Ctrl+Shift+DOWN','jwm-seek-precision',cycle_seek_precision)
+mp.add_key_binding('Ctrl+Shift+LEFT','jwm-seek-back',function() nudge_seek(-1) end)
+mp.add_key_binding('Ctrl+Shift+RIGHT','jwm-seek-forward',function() nudge_seek(1) end)
+mp.register_event('start-file',function() dragging=nil; finish_frame_step() end)
+mp.register_event('end-file',finish_frame_step)
 mp.add_key_binding('Ctrl+o','jwm-open',open_files)
 mp.add_key_binding('Ctrl+p','jwm-playback',function() toggle('Playback') end)
 mp.add_key_binding('r','jwm-repeat',cycle_repeat)
@@ -774,11 +917,15 @@ mp.add_key_binding('mouse_leave','jwm-pointer-leave',function()
     for _,bar in ipairs({'top','bottom'}) do near_edge[bar]=false; revealed[bar]=-math.huge end
     draw()
 end)
-for _,property in ipairs({'osd-dimensions','playlist','track-list','sid','aid','hwdec','pause','fullscreen',
+for _,property in ipairs({'osd-dimensions','playlist','track-list','sid','aid','hwdec','fullscreen',
     'idle-active','duration','volume','mute','speed','ontop','sub-visibility','window-maximized',
     'loop-file','loop-playlist','shuffle','play-direction','playlist-pos'}) do
     mp.observe_property(property,'native',draw)
 end
+mp.observe_property('pause','native',function()
+    if frame_step_options and mp.get_property_native('pause',false) then finish_frame_step() end
+    draw()
+end)
 -- Decoder position updates can arrive at video frame rate. Ten UI updates per
 -- second keep the timeline moving without rebuilding chrome for every frame.
 local last_progress=-math.huge
