@@ -1,6 +1,8 @@
 //! A small semantic tree for Notes. Document values and destructive actions are
 //! intentionally not exposed by this adapter.
-use super::{Action, App, CONFLICT_ACTIONS, CONFLICT_DESCRIPTION, CONFLICT_TITLE, Document, Focus};
+use super::{
+    Action, App, CONFLICT_ACTIONS, CONFLICT_DESCRIPTION, CONFLICT_TITLE, Dialog, Document, Focus,
+};
 use accesskit::{Action as Request, ActionRequest, Node, NodeId, Role, Tree, TreeId, TreeUpdate};
 use std::{collections::HashMap, path::PathBuf};
 
@@ -12,10 +14,13 @@ const MODAL: NodeId = NodeId(4);
 const REFRESH: NodeId = NodeId(5);
 const RELOAD: NodeId = NodeId(6);
 
+type PaletteControls = (u64, u64, Vec<(NodeId, Action)>);
+
 pub(crate) struct Semantics {
     rows: HashMap<PathBuf, NodeId>,
     row_generation: Option<u64>,
     conflict_controls: Option<(u64, [NodeId; CONFLICT_ACTIONS.len()])>,
+    palette_controls: Option<PaletteControls>,
     next_id: u64,
     previous: Option<Vec<(NodeId, Node)>>,
 }
@@ -26,6 +31,7 @@ impl Default for Semantics {
             rows: HashMap::new(),
             row_generation: None,
             conflict_controls: None,
+            palette_controls: None,
             next_id: 7,
             previous: None,
         }
@@ -47,7 +53,14 @@ impl Semantics {
     }
 
     pub(crate) fn update(&mut self, app: &App, scale: f64) -> TreeUpdate {
-        let mut root = named(Role::Window, "JWM Notes");
+        let mut root = named(
+            Role::Window,
+            if matches!(app.document, Document::Notes(_)) {
+                "JWM Notes"
+            } else {
+                "JWM Image Viewer"
+            },
+        );
         let mut children = Vec::new();
         let mut nodes = Vec::new();
         let mut focus = ROOT;
@@ -64,7 +77,73 @@ impl Semantics {
             let mut modal = named(Role::Dialog, "备忘录对话框");
             modal.set_modal();
             focus = MODAL;
-            if let Some(revision) = conflict {
+            if let Some(Dialog::Palette(palette)) = &app.dialog {
+                modal.set_label("命令面板");
+                let key = (palette.session, palette.query.revision);
+                if self
+                    .palette_controls
+                    .as_ref()
+                    .is_none_or(|(session, revision, controls)| {
+                        (*session, *revision) != key
+                            || controls.iter().map(|(_, action)| action).ne(app
+                                .hits
+                                .iter()
+                                .filter(|hit| {
+                                    matches!(
+                                        hit.action,
+                                        Action::PaletteExecute(..)
+                                            | Action::PaletteField
+                                            | Action::Cancel
+                                    )
+                                })
+                                .map(|hit| &hit.action))
+                    })
+                {
+                    let controls = app
+                        .hits
+                        .iter()
+                        .filter(|hit| {
+                            matches!(
+                                hit.action,
+                                Action::PaletteExecute(..) | Action::PaletteField | Action::Cancel
+                            )
+                        })
+                        .map(|hit| {
+                            let id = NodeId(self.next_id);
+                            self.next_id += 1;
+                            (id, hit.action.clone())
+                        })
+                        .collect();
+                    self.palette_controls = Some((key.0, key.1, controls));
+                }
+                let controls = &self.palette_controls.as_ref().unwrap().2;
+                modal.set_children(controls.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+                for (id, action) in controls {
+                    let field = *action == Action::PaletteField;
+                    let hit = app.hits.iter().find(|hit| hit.action == *action);
+                    let mut node = named(
+                        if field { Role::TextInput } else { Role::Button },
+                        if field {
+                            "搜索命令"
+                        } else {
+                            hit.map_or("命令", |hit| hit.label.as_str())
+                        },
+                    );
+                    node.add_action(if field {
+                        Request::Focus
+                    } else {
+                        Request::Click
+                    });
+                    if field {
+                        node.set_value(palette.query.text.clone());
+                        focus = *id;
+                    }
+                    if let Some(hit) = hit {
+                        node.set_bounds(bounds(hit.rect, scale));
+                    }
+                    nodes.push((*id, node));
+                }
+            } else if let Some(revision) = conflict {
                 let (_, ids) = self.conflict_controls.get_or_insert_with(|| {
                     let ids = std::array::from_fn(|_| {
                         let id = NodeId(self.next_id);
@@ -199,6 +278,29 @@ impl Semantics {
         {
             return false;
         }
+        if let Some(Dialog::Palette(palette)) = &app.dialog {
+            let Some((session, revision, controls)) = &self.palette_controls else {
+                return false;
+            };
+            if (*session, *revision) != (palette.session, palette.query.revision) {
+                return false;
+            }
+            let Some((_, action)) = controls.iter().find(|(id, _)| *id == request.target_node)
+            else {
+                return false;
+            };
+            if !app.hits.iter().any(|hit| hit.action == *action) {
+                return false;
+            }
+            if *action == Action::PaletteField && request.action == Request::Focus {
+                return true;
+            }
+            if request.action != Request::Click || *action == Action::PaletteField {
+                return false;
+            }
+            app.action(action.clone());
+            return true;
+        }
         if app.dialog.is_some() {
             if !app.conflict_is_current() {
                 return false;
@@ -266,6 +368,45 @@ mod tests {
     use super::*;
     use gio::prelude::FileExt;
     use std::fs;
+
+    #[test]
+    fn viewer_palette_exposes_scoped_controls_and_rejects_stale_hits() {
+        let mut app = App::new(false, Vec::new()).unwrap();
+        app.action(Action::Palette);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 960., 680., false);
+        let mut semantics = Semantics::default();
+        let tree = semantics.update(&app, 1.);
+        assert!(tree.nodes.iter().any(
+            |(_, node)| node.role() == Role::TextInput && node.supports_action(Request::Focus)
+        ));
+        let stale = semantics
+            .palette_controls
+            .as_ref()
+            .unwrap()
+            .2
+            .iter()
+            .find(|(_, action)| matches!(action, Action::PaletteExecute(..)))
+            .unwrap()
+            .0;
+        app.ime("open".into(), true);
+        assert!(!semantics.action(&mut app, request(stale, Request::Click)));
+        app.draw(&cr, 960., 680., false);
+        semantics.update(&app, 1.);
+        let fresh = semantics
+            .palette_controls
+            .as_ref()
+            .unwrap()
+            .2
+            .iter()
+            .find(|(_, action)| matches!(action, Action::PaletteExecute(..)))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(fresh, Request::Click)));
+        assert!(matches!(app.dialog, Some(Dialog::Picker(_))));
+        assert!(!semantics.action(&mut app, request(fresh, Request::Click)));
+    }
 
     #[test]
     fn conflict_dialog_exposes_only_live_recovery_actions() {
@@ -380,6 +521,16 @@ mod tests {
             fs::read_to_string(&first).unwrap(),
             "Pending First title\nPRIVATE_FIRST_BODY"
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(&app.document, Document::Notes(notes) if notes.search_pending()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "result refresh timed out"
+            );
+            app.poll_search();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.draw(&cr, 960., 680., false);
         assert_eq!(semantics.update(&app, 1.).focus, EDITOR);
 
         // A save conflict must preserve the current unsaved document and not

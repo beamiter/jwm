@@ -927,6 +927,7 @@ dependencies = [
  "gtk4",
  "jwm_content_core",
  "jwm_content_recent",
+ "jwm_content_ui",
  "jwm_mpris",
  "libc",
  "rusqlite",
@@ -943,6 +944,14 @@ version = "0.1.0"
 dependencies = [
  "jwm_content_core",
  "rustix",
+]
+
+[[package]]
+name = "jwm_content_ui"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "jwm_content_core",
 ]
 
 [[package]]

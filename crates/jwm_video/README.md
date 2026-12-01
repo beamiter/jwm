@@ -308,3 +308,20 @@ The Rust gate verifies actual GTK/GSK red → green → blue pixels across EOS,
 pause/seek behavior, queue restoration and changed-file refusal. The isolated
 GTK gate drives normal multi-file Open, restore/next, native history activation,
 saved pause and clean Quit. These checks do not establish physical display timing.
+
+Press **Ctrl+K** in a Video window to search its command palette. Commands use
+English titles matching the app, with English and Chinese search aliases for
+playback, queue/history, opening files, screenshots, subtitles and A/B repeat.
+Only currently enabled controls are offered, and their enabled state is checked
+again before activation. Commands invoke the same GTK controls as direct clicks;
+file identity, decoder timeline and screenshot guards remain in force. Existing
+modal dialogs keep their keyboard context. Up/Down selects a result, Return
+activates it, and Escape closes the palette without acting.
+
+```sh
+python3 crates/jwm_video/tests/gtk-palette.py --binary /path/to/jwm-video
+```
+
+The owned-display gate uses real Ctrl+K, typed queries, Return and Escape. It
+checks pause and native frame-step results, unavailable frame commands during
+playback, chooser/modal behavior, history and clean Quit.

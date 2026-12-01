@@ -1,6 +1,7 @@
 //! Shared content primitives independent of windowing, UI and decoder stacks.
 
 mod byte_cache;
+pub mod commands;
 pub use byte_cache::ByteCache;
 
 #[cfg(unix)]

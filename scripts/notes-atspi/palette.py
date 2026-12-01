@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Live optional-adapter palette smoke on owned X11/D-Bus/XDG surfaces.
+
+Reuses probe.py's bounded traversal and independent GTK callback control.
+No speech, text-range editing, physical presentation or Wayland claim.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+import probe
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin-dir', type=Path, required=True)
+    parser.add_argument('--evidence-dir', type=Path, required=True)
+    parser.add_argument('--under-bus', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.under_bus:
+        return subprocess.call(['dbus-run-session', '--', sys.executable, __file__,
+                                *sys.argv[1:], '--under-bus'])
+    import gi
+    gi.require_version('Atspi', '2.0')
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import Atspi, Gio, GLib, GdkPixbuf
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    processes = []
+    with tempfile.TemporaryDirectory(prefix='jwm-palette-atspi-') as directory:
+        work = Path(directory)
+        env = dict(os.environ)
+        for name in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'NO_AT_BRIDGE',
+                     'AT_SPI_BUS_ADDRESS', 'GTK_MODULES', 'GTK_A11Y'):
+            env.pop(name, None)
+        for name, key in [('home', 'HOME'), ('data', 'XDG_DATA_HOME'),
+                          ('config', 'XDG_CONFIG_HOME'), ('cache', 'XDG_CACHE_HOME'),
+                          ('state', 'XDG_STATE_HOME'), ('run', 'XDG_RUNTIME_DIR')]:
+            (work / name).mkdir(mode=0o700)
+            env[key] = str(work / name)
+        env.update(JWM_ATSPI_ISOLATED='1', GSETTINGS_BACKEND='memory',
+                   WINIT_UNIX_BACKEND='x11', GDK_BACKEND='x11', XDG_SESSION_TYPE='x11')
+        log = (args.evidence_dir / 'processes.log').open('w')
+        read_fd, write_fd = os.pipe()
+        server = subprocess.Popen(['Xvfb', '-displayfd', str(write_fd), '-screen', '0',
+                                   '1280x900x24', '-nolisten', 'tcp'], pass_fds=(write_fd,),
+                                  stdout=log, stderr=log)
+        processes.append(server)
+        os.close(write_fd)
+        with os.fdopen(read_fd) as stream:
+            env['DISPLAY'] = ':' + stream.readline().strip()
+        # AT-SPI's client must use the same isolated display and runtime.
+        os.environ.update(env)
+
+        def cmd(*parts):
+            return subprocess.check_output(parts, env=env, text=True).strip()
+
+        def launch(*parts):
+            child = subprocess.Popen(parts, env=env, stdout=log, stderr=log)
+            processes.append(child)
+            return child
+
+        def application(pid):
+            desktop = Atspi.get_desktop(0)
+            desktop.clear_cache()
+            return next((node for node in probe.children(desktop)
+                         if node.get_process_id() == pid), None)
+
+        def find(pid, label, roles):
+            try:
+                return probe.named(application(pid), label, roles, fresh=True)
+            except probe.TreeTransition:
+                return None
+            except GLib.Error as error:
+                if probe.retired_atspi_node(error):
+                    return None
+                raise
+
+        def required(get, description):
+            result = probe.wait(get, 10)
+            if result is None:
+                raise probe.ProbeError(description)
+            return result
+
+        def window(pid):
+            try:
+                ids = cmd('xdotool', 'search', '--onlyvisible', '--pid', str(pid)).splitlines()
+                return ids[0] if len(ids) == 1 else None
+            except subprocess.CalledProcessError:
+                return None
+
+        def send(wid, *parts):
+            if cmd('xdotool', 'getwindowfocus') != wid:
+                raise probe.ProbeError('owned-window-lost-focus')
+            cmd('xdotool', *parts)
+
+        def capture(wid, name):
+            path = args.evidence_dir / name
+            cmd('import', '-window', wid, str(path))
+            return GdkPixbuf.Pixbuf.new_from_file(str(path))
+
+        def bounds(wid):
+            pix = capture(wid, 'viewer-current.png')
+            pixels, stride, channels = pix.get_pixels(), pix.get_rowstride(), pix.get_n_channels()
+            points = [(x, y) for y in range(pix.get_height()) for x in range(pix.get_width())
+                      if pixels[y*stride+x*channels] > 180
+                      and pixels[y*stride+x*channels+1] < 80
+                      and pixels[y*stride+x*channels+2] < 80]
+            return None if not points else (max(x for x, _ in points)-min(x for x, _ in points)+1,
+                                            max(y for _, y in points)-min(y for _, y in points)+1)
+
+        roles = Atspi.Role
+        try:
+            assert Atspi.init() == 0
+            Atspi.set_timeout(1500, 3000)
+            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            conn.call_sync('org.a11y.Bus', '/org/a11y/bus',
+                           'org.freedesktop.DBus.Properties', 'Set',
+                           GLib.Variant('(ssv)', ('org.a11y.Status', 'ScreenReaderEnabled',
+                                                 GLib.Variant('b', True))),
+                           None, Gio.DBusCallFlags.NONE, 3000, None)
+            receipt = work / 'gtk-action'
+            control = launch(sys.executable, str(Path(__file__).with_name('probe.py')),
+                             '--gtk', str(receipt))
+            button = required(lambda: find(control.pid, probe.CONTROL, {roles.PUSH_BUTTON}),
+                              'gtk-control-missing')
+            assert probe.activate(button)
+            required(lambda: receipt.exists() and receipt.read_text() == 'activated\n',
+                     'gtk-action-not-observed')
+            source = work / 'palette-note.md'
+            original = '# Heading\nbody\n'
+            source.write_text(original)
+            image = work / 'palette.png'
+            pix = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 400, 200)
+            pix.fill(0xf01414ff)
+            pix.savev(str(image), 'png', [], [])
+            results = []
+            for binary, fixture, query, title in [
+                ('jwm-notes', source, 'preview', '切换 Markdown 预览'),
+                ('jwm-image-viewer', image, 'rotate', '顺时针旋转图片')]:
+                child = launch(str(args.bin_dir.resolve() / binary), '--', str(fixture))
+                wid = required(lambda: window(child.pid), binary+'-window-missing')
+                cmd('xdotool', 'windowfocus', '--sync', wid)
+                if binary == 'jwm-image-viewer':
+                    send(wid, 'key', '1')
+                    required(lambda: bounds(wid) == (400, 200), 'viewer-initial-pixels')
+                before = capture(wid, binary+'-before.png').get_pixels()
+                send(wid, 'key', 'ctrl+k')
+                field = required(lambda: find(child.pid, '搜索命令', {roles.ENTRY, roles.TEXT}),
+                                 binary+'-query-missing')
+                assert field.get_component_iface().grab_focus()
+                required(lambda: field.get_state_set().contains(Atspi.StateType.FOCUSED),
+                         binary+'-query-focus-missing')
+                send(wid, 'type', '--clearmodifiers', '--delay', '30', query)
+                # The adapter exposes focus and named buttons, not AT-SPI text ranges.
+                # Filtering must remove the unrelated initial Open command.
+                required(lambda: find(child.pid, title, {roles.PUSH_BUTTON}) is not None
+                         and find(child.pid, '打开文件', {roles.PUSH_BUTTON}) is None,
+                         binary+'-filtered-results-missing')
+                result = required(lambda: find(child.pid, title, {roles.PUSH_BUTTON}),
+                                  binary+'-result-missing')
+                capture(wid, binary+'-palette.png')
+                assert probe.activate(result)
+                required(lambda: find(child.pid, '搜索命令', {roles.ENTRY, roles.TEXT}) is None,
+                         binary+'-palette-did-not-close')
+                if binary == 'jwm-image-viewer':
+                    required(lambda: bounds(wid) == (200, 400), 'viewer-rotation-not-painted')
+                else:
+                    required(lambda: find(child.pid, probe.EDITOR,
+                                          {roles.TEXT, roles.ENTRY, roles.DOCUMENT_TEXT}),
+                             'notes-editor-not-restored-after-command')
+                    required(lambda: capture(wid, 'notes-preview.png').get_pixels() != before,
+                             'notes-preview-not-painted')
+                    assert source.read_text() == original
+                    send(wid, 'key', 'ctrl+Home', 'Right', 'Right', 'Right', 'ctrl+k')
+                    required(lambda: find(child.pid, '搜索命令', {roles.ENTRY, roles.TEXT}),
+                             'notes-second-query-missing')
+                    send(wid, 'key', 'Escape', 'x', 'ctrl+s')
+                    required(lambda: source.read_text() == '# Hxeading\nbody\n',
+                             'notes-cursor-save-not-observed')
+                results.append({'app': binary, 'query': query, 'result': title,
+                                'atspi_activation': True, 'painted_state_change': True})
+                child.terminate()
+                child.wait(timeout=5)
+            report = {'backend': 'owned-X11', 'gtk_positive_control': 'action-observed',
+                      'cases': results, 'notes_cursor_and_save': True,
+                      'query_validation': 'focused platform typing and filtered semantic results',
+                      'atspi_text_ranges_and_editing': 'not-supported-by-current-adapter',
+                      'speech': 'not-tested', 'wayland': 'not-tested',
+                      'binary_sha256': {name: hashlib.sha256((args.bin_dir.resolve() / name).read_bytes()).hexdigest()
+                                        for name in ('jwm-notes', 'jwm-image-viewer')}}
+            (args.evidence_dir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
+        finally:
+            for child in reversed(processes):
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+            log.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

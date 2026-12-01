@@ -172,6 +172,31 @@ def main():
                 notes_window = window("JWM 备忘录")
                 focus(notes_window)
                 type_text("Shopping\nmilk")
+                key("Home")
+                before_palette = screenshot(notes_window)
+                key("ctrl+k")
+                type_text("preview")
+                if args.evidence_dir:
+                    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+                    screenshot(notes_window).save(args.evidence_dir / "notes-command-palette.png")
+                key("Escape")
+                key("x")
+                wait(lambda: any(path.read_text() == "Shopping\nxmilk" for path in (work / "data/jwm/notes").glob("*.md")),
+                     "Palette cancel did not preserve Notes cursor and dirty save")
+                key("BackSpace")
+                key("ctrl+k")
+                type_text("preview")
+                key("Return")
+                wait(lambda: ImageChops.difference(before_palette, screenshot(notes_window)).getbbox(),
+                     "Notes command palette did not change painted preview")
+                key("ctrl+k")
+                type_text("preview")
+                frame = screenshot(notes_window)
+                # First filtered row in the centered native command modal.
+                command("xdotool", "mousemove", "--window", notes_window,
+                        str(frame.width // 2), str((frame.height - min(frame.height - 48, 480)) // 2 + 122), "click", "1")
+                key("ctrl+End")
+                print("Notes command palette preview, mouse dispatch, Escape cursor and dirty save preservation: PASS", flush=True)
                 notes_dir = work / "data/jwm/notes"
                 wait(lambda: any(path.read_text() == "Shopping\nmilk" for path in notes_dir.glob("*.md")),
                      "Notebook did not automatically save")
@@ -1151,8 +1176,14 @@ def main():
                 wait(lambda: color_bounds(image_window)[0] > 400, "Fit-to-window did not render")
                 key("1")
                 wait(lambda: color_bounds(image_window) == (400, 200), "Original-size view is wrong")
-                key("r")
-                wait(lambda: color_bounds(image_window) == (200, 400), "Rotation did not swap image dimensions")
+                key("ctrl+k")
+                type_text("rotate")
+                key("Down", "Up")
+                if args.evidence_dir:
+                    screenshot(image_window).save(args.evidence_dir / "viewer-command-palette.png")
+                key("Return")
+                wait(lambda: color_bounds(image_window) == (200, 400), "Command palette rotation did not swap image dimensions")
+                print("Viewer command palette query, arrow selection and actual rotated pixels: PASS", flush=True)
                 key("plus")
                 wait(lambda: color_bounds(image_window) == (250, 500), "Zoom did not resize the image")
                 key("Right")
