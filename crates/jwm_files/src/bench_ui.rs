@@ -42,10 +42,12 @@ fn visit(widget: &gtk::Widget, accept: &mut impl FnMut(&gtk::Widget) -> bool) ->
     false
 }
 
+#[track_caller]
 fn until(ready: impl FnMut() -> bool) {
     wait_for(Duration::from_secs(8), ready);
 }
 
+#[track_caller]
 fn wait_for(timeout: Duration, mut ready: impl FnMut() -> bool) {
     let context = glib::MainContext::default();
     let end = Instant::now() + timeout;
@@ -865,19 +867,27 @@ fn scoped_duplicate_search_pilot() {
                 let target = root.join(relative);
                 let receipt = PathBuf::from(receipt);
                 assert!(receipt.is_absolute() && !receipt.exists());
+                eprintln!("native search stage: click second result");
                 let row = results.row_at_index(1).unwrap();
                 click(&panel, row.upcast_ref(), panel_title);
                 until(|| results.selected_row().as_ref() == Some(&row));
+                eprintln!("native search stage: target selected by native click");
                 let reveal = field("jwm-files-index-reveal")
                     .downcast::<gtk::Button>()
                     .unwrap();
                 until(|| reveal.is_mapped() && reveal.is_sensitive());
                 click(&panel, reveal.upcast_ref(), panel_title);
+                eprintln!(
+                    "native search stage: native reveal click sent; wait for containing folder"
+                );
                 let parent = target.parent().unwrap();
                 let parent_title = crate::browser_title(parent.as_os_str());
                 until(|| {
                     !panel.is_visible() && window.title().as_deref() == Some(parent_title.as_str())
                 });
+                eprintln!(
+                    "native search stage: containing folder confirmed; wait for mapped target"
+                );
                 let mut target_label = None;
                 until(|| {
                     visit(window.upcast_ref(), &mut |w| {
@@ -892,8 +902,12 @@ fn scoped_duplicate_search_pilot() {
                         }
                     })
                 });
+                eprintln!("native search stage: exact target mapped; send open input");
                 click(&window, &target_label.unwrap(), &parent_title);
                 xdo(&["key", "--clearmodifiers", "Return"]);
+                eprintln!(
+                    "native search stage: native Return sent; wait for external viewer paint proof"
+                );
                 until(|| receipt.is_file());
                 let proof = fs::read_to_string(&receipt).unwrap();
                 let (opened_path, visible_body) = proof.split_once('\n').expect("viewer proof");
