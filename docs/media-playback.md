@@ -118,6 +118,11 @@ Home/End to jump to the first or last row. If the queue is reordered while open,
 keyboard focus follows the same entry, including duplicate filenames.
 Browsing does not start another file;
 press Enter to play the chosen row or Escape to close the panel.
+If the selected entry disappears before the queue refreshes, Enter first
+refreshes the selection. The same rule applies to a newly populated empty
+queue. A removed entry is never recovered by matching its filename.
+See [queue identity acceptance](player-queue-identity.md) for the native
+interleaving tests, mpv command guards, and evidence boundaries.
 Settings includes hardware decoding, subtitle visibility/delay,
 always-on-top, and playback statistics. **Top bar** and **Bottom bar** each offer
 **Auto**, **Always**, and **Hidden** modes in Settings. Auto is the default in
