@@ -73,7 +73,9 @@ pub(super) struct Selection {
 
 impl Selection {
     pub fn centered(image: &ImageSurface) -> Self {
-        let extent = (image.width() as u32, image.height() as u32);
+        Self::centered_extent((image.width() as u32, image.height() as u32))
+    }
+    pub fn centered_extent(extent: (u32, u32)) -> Self {
         Self {
             pixels: Pixels::between(
                 (f64::from(extent.0) * 0.25, f64::from(extent.1) * 0.25),
@@ -219,8 +221,8 @@ impl CropPlan {
         self.rotation < 4
             && width > 0
             && height > 0
-            && x.checked_add(width).is_some_and(|end| end <= 32768)
-            && y.checked_add(height).is_some_and(|end| end <= 32768)
+            && x.checked_add(width).is_some_and(|end| end <= 65536)
+            && y.checked_add(height).is_some_and(|end| end <= 65536)
             && u64::from(width) * u64::from(height) * 4 <= MAX_EXPORT_BYTES
     }
 

@@ -908,19 +908,13 @@ impl App {
                     let body = photo_area;
                     v.set_device_scale(cr.target().device_scale().0);
                     v.clamp_pan(body.w, body.h);
-                    if let (Some(image), Some(transform)) = (&v.image, v.image_transform(body)) {
+                    if let (true, Some(transform)) = (v.image.is_some(), v.image_transform(body)) {
                         let (w, h) = v.dimensions();
                         let _ = cr.save();
                         cr.rectangle(body.x, body.y, body.w, body.h);
                         cr.clip();
                         cr.transform(transform);
-                        let _ = cr.set_source_surface(image, 0., 0.);
-                        cr.source().set_filter(if v.actual_pixels() {
-                            cairo::Filter::Nearest
-                        } else {
-                            cairo::Filter::Bilinear
-                        });
-                        let _ = cr.paint();
+                        v.paint_image(cr, body, transform);
                         let _ = cr.restore();
                         v.draw_crop(cr, body, &transform);
                         v.status = v.crop_status().unwrap_or_else(|| {

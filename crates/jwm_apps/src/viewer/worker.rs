@@ -50,10 +50,15 @@ enum Purpose {
     Thumbnail,
     Metadata,
     Crop(CropPlan),
+    Region(super::region::Plan),
 }
 
 impl Purpose {
     fn output_bytes(self, budget: Option<u64>) -> u64 {
+        if let Self::Region(plan) = self {
+            let (w, h) = plan.dimensions();
+            return u64::from(w) * u64::from(h) * 4;
+        }
         if let Self::Crop(plan) = self {
             let (width, height) = plan.dimensions();
             return u64::from(width) * u64::from(height) * 4;
@@ -118,6 +123,52 @@ pub(super) fn metadata_from_source(
     Ok(info)
 }
 
+pub(super) fn region(
+    source: &File,
+    plan: super::region::Plan,
+    cancelled: &AtomicBool,
+) -> Result<PreparedImage, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Region cancelled".into());
+    }
+    if !plan.valid() {
+        return Err("Region plan invalid".into());
+    }
+    #[cfg(not(test))]
+    {
+        match decode_isolated(
+            source,
+            std::ffi::OsStr::new(""),
+            None,
+            Purpose::Region(plan),
+            cancelled,
+        )? {
+            Frame::Cairo(image) => Ok(image),
+            _ => Err("Region decoder layout invalid".into()),
+        }
+    }
+    #[cfg(test)]
+    {
+        super::region::read(source, plan, 1024 * 1024, cancelled).map(prepare_surface_pixels)
+    }
+}
+fn overview(
+    source: File,
+    path: &Path,
+    version: FileVersion,
+    cancelled: &AtomicBool,
+) -> Result<(PreparedImage, FileVersion), String> {
+    let header = super::region::Header::probe(&source)?.ok_or("Region format changed")?;
+    let mut image = region(&source, header.overview(), cancelled)?;
+    verify_image_source(&source, path, version)?;
+    image.region = Some(Box::new(super::region::Source {
+        file: std::sync::Arc::new(source),
+        path: path.to_owned(),
+        version,
+        header,
+    }));
+    Ok((image, version))
+}
 #[cfg(not(test))]
 pub(super) fn crop(
     source: &File,
@@ -150,11 +201,62 @@ pub(super) fn crop(
     if cancelled.load(Ordering::Relaxed) {
         return Err("裁剪导出已取消。".into());
     }
+    if super::region::Header::probe(source)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return region_crop(
+            source,
+            plan,
+            cancelled,
+            source.metadata().map_err(|e| e.to_string())?.len(),
+        );
+    }
     plan.apply(&decode_source(
         source,
         image::ImageFormat::from_extension(extension),
         None,
     )?)
+}
+
+fn region_crop(
+    source: &File,
+    plan: CropPlan,
+    cancelled: &AtomicBool,
+    file_len: u64,
+) -> Result<ImageSamples, String> {
+    if !plan.valid() {
+        return Err("Crop bounds invalid".into());
+    }
+    let p = plan.pixels;
+    let decoded = super::region::read_with_len(
+        source,
+        super::region::Plan {
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+            step: 1,
+        },
+        16 * 1024 * 1024,
+        cancelled,
+        file_len,
+    )?;
+    let image = image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)
+            .ok_or("Region crop pixels invalid")?,
+    );
+    CropPlan {
+        pixels: super::crop::Pixels {
+            x: 0,
+            y: 0,
+            width: p.width,
+            height: p.height,
+        },
+        ..plan
+    }
+    .apply(&image)
 }
 
 struct WorkerSlot;
@@ -194,6 +296,16 @@ pub(super) fn decode_for_view(
     let (source, version) = open_image_file(path)?;
     if expected.is_some_and(|expected| expected != version) {
         return Err(super::CHANGED_IMAGE.into());
+    }
+    if speculative_budget.is_none()
+        && super::region::Header::probe(&source)
+            .ok()
+            .flatten()
+            .is_some_and(|header| {
+                u64::from(header.width) * u64::from(header.height) > 16 * 1024 * 1024
+            })
+    {
+        return overview(source, path, version, cancelled);
     }
     let cache = if speculative_budget.is_none()
         && version.byte_len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
@@ -276,11 +388,21 @@ pub(super) fn decode_for_view(
     path: &Path,
     speculative_budget: Option<u64>,
     expected: Option<FileVersion>,
-    _cancelled: &AtomicBool,
+    cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
     let (source, version) = open_image_file(path)?;
     if expected.is_some_and(|expected| expected != version) {
         return Err(super::CHANGED_IMAGE.into());
+    }
+    if speculative_budget.is_none()
+        && super::region::Header::probe(&source)
+            .ok()
+            .flatten()
+            .is_some_and(|header| {
+                u64::from(header.width) * u64::from(header.height) > 16 * 1024 * 1024
+            })
+    {
+        return overview(source, path, version, cancelled);
     }
     let image = decode_source(
         &source,
@@ -304,8 +426,10 @@ fn decode_isolated(
     let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
     let child_output = output.try_clone().map_err(|error| error.to_string())?;
     let duration = if speculative_budget.is_some()
-        || matches!(purpose, Purpose::Thumbnail | Purpose::Metadata)
-    {
+        || matches!(
+            purpose,
+            Purpose::Thumbnail | Purpose::Metadata | Purpose::Region(_)
+        ) {
         3
     } else {
         8
@@ -332,6 +456,9 @@ fn decode_isolated(
         }
         Purpose::Crop(plan) => {
             command.arg("crop").arg(plan.argument());
+        }
+        Purpose::Region(plan) => {
+            command.arg("region").arg(plan.argument());
         }
     }
     let child = command
@@ -376,6 +503,7 @@ fn decode_isolated(
     Ok(Frame::Cairo(PreparedImage {
         width,
         height,
+        region: None,
         pixels: PreparedPixels::Mapping(pixels),
     }))
 }
@@ -606,7 +734,26 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
                 .map(Frame::Metadata)
                 .map_err(|error| error.to_string());
         }
+        if let Purpose::Region(plan) = purpose {
+            return super::region::read_with_len(
+                &source,
+                plan,
+                1024 * 1024,
+                &AtomicBool::new(false),
+                metadata.len(),
+            )
+            .map(prepare_surface_pixels)
+            .map(Frame::Cairo);
+        }
         if let Purpose::Crop(plan) = purpose {
+            if super::region::Header::probe_size(&source, metadata.len())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return region_crop(&source, plan, &AtomicBool::new(false), metadata.len())
+                    .map(Frame::Samples);
+            }
             let image = if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
                 && let Some(samples) = decode_common(&source, metadata.len() as usize)?
             {
@@ -615,6 +762,28 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
                 decode_source(&source, image::ImageFormat::from_extension(extension), None)?
             };
             return plan.apply(&image).map(Frame::Samples);
+        }
+        if purpose == Purpose::Thumbnail
+            && let Some(header) = super::region::Header::probe_size(&source, metadata.len())
+                .ok()
+                .flatten()
+            && u64::from(header.width) * u64::from(header.height) > 16 * 1024 * 1024
+        {
+            let mut plan = header.overview();
+            while plan.width.div_ceil(plan.step) > THUMBNAIL_EDGE
+                || plan.height.div_ceil(plan.step) > THUMBNAIL_EDGE
+            {
+                plan.step *= 2;
+            }
+            return super::region::read_with_len(
+                &source,
+                plan,
+                u64::from(THUMBNAIL_EDGE).pow(2),
+                &AtomicBool::new(false),
+                metadata.len(),
+            )
+            .map(prepare_surface_pixels)
+            .map(Frame::Cairo);
         }
         if purpose == Purpose::Thumbnail {
             if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
@@ -747,6 +916,9 @@ fn parse_args(
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
         Some(arg) if arg == "metadata" && budget.is_none() => Purpose::Metadata,
+        Some(arg) if arg == "region" && budget.is_none() => {
+            Purpose::Region(super::region::Plan::parse(args.next()?.to_str()?)?)
+        }
         Some(arg) if arg == "crop" && budget.is_none() => {
             Purpose::Crop(CropPlan::parse(args.next()?.to_str()?)?)
         }
@@ -829,11 +1001,21 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
     )?;
     lower_limit(
         libc::RLIMIT_AS,
-        if budget.is_some() { 256 } else { 512 } * 1024 * 1024,
+        if budget.is_some() || matches!(purpose, Purpose::Region(_)) {
+            256
+        } else {
+            512
+        } * 1024
+            * 1024,
     )?;
     lower_limit(
         libc::RLIMIT_CPU,
-        if budget.is_some() || matches!(purpose, Purpose::Thumbnail | Purpose::Metadata) {
+        if budget.is_some()
+            || matches!(
+                purpose,
+                Purpose::Thumbnail | Purpose::Metadata | Purpose::Region(_)
+            )
+        {
             2
         } else {
             7
@@ -1015,6 +1197,7 @@ mod tests {
         let pixels = MappedPixels::new(&output, size as usize).unwrap();
         drop(output);
         let mut surface = super::super::surface(PreparedImage {
+            region: None,
             pixels: PreparedPixels::Mapping(pixels),
             width,
             height,

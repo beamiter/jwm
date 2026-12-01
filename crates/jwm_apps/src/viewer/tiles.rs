@@ -1,0 +1,436 @@
+//! Source-space tiles are chosen from the inverse current viewport, center first.
+use super::*;
+use region::{Plan, Source};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+struct Cell {
+    key: Plan,
+    extent: Plan,
+    image: ImageSurface,
+}
+struct Job {
+    key: Plan,
+    extent: Plan,
+    result: Receiver<Result<PreparedImage, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+pub(super) struct Tiles {
+    source: Source,
+    cells: VecDeque<Cell>,
+    visible: Vec<Plan>,
+    wanted: usize,
+    job: Option<Job>,
+    pub error: Option<String>,
+    last_check: Instant,
+    check: Option<Receiver<bool>>,
+}
+impl Tiles {
+    pub fn new(source: Source) -> Self {
+        Self {
+            source,
+            cells: VecDeque::new(),
+            visible: Vec::new(),
+            wanted: 0,
+            job: None,
+            error: None,
+            last_check: Instant::now(),
+            check: None,
+        }
+    }
+    pub fn extent(&self) -> (u32, u32) {
+        (self.source.header.width, self.source.header.height)
+    }
+    pub fn status(&self) -> String {
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        let ready = self
+            .visible
+            .iter()
+            .filter(|key| self.cells.iter().any(|cell| cell.key == **key))
+            .count();
+        format!(
+            "分区像素 {ready}/{}{}",
+            self.wanted,
+            if self.wanted > 48 {
+                " · 中心优先，视口缓存受限"
+            } else {
+                ""
+            }
+        )
+    }
+    fn start(&mut self) {
+        if self.job.is_some() || self.error.is_some() {
+            return;
+        }
+        let Some(key) = self
+            .visible
+            .iter()
+            .find(|key| !self.cells.iter().any(|cell| cell.key == **key))
+            .copied()
+        else {
+            return;
+        };
+        let step = key.step;
+        let x = key.x.saturating_sub(step);
+        let y = key.y.saturating_sub(step);
+        let (w, h) = self.extent();
+        let extent = Plan {
+            x,
+            y,
+            width: (key.x + key.width + step).min(w) - x,
+            height: (key.y + key.height + step).min(h) - y,
+            step,
+        };
+        let source = self.source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("viewer-region".into())
+            .spawn(move || {
+                let result = verify_image_source(&source.file, &source.path, source.version)
+                    .and_then(|()| worker::region(&source.file, extent, &flag))
+                    .and_then(|image| {
+                        verify_image_source(&source.file, &source.path, source.version)?;
+                        Ok(image)
+                    });
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => {
+                self.job = Some(Job {
+                    key,
+                    extent,
+                    result: rx,
+                    cancel,
+                })
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+    pub fn poll(&mut self) -> bool {
+        let checked = self
+            .check
+            .as_ref()
+            .and_then(|check| match check.try_recv() {
+                Ok(valid) => Some(valid),
+                Err(mpsc::TryRecvError::Disconnected) => Some(false),
+                Err(_) => None,
+            });
+        if let Some(valid) = checked {
+            self.check = None;
+            if !valid {
+                self.error = Some(CHANGED_IMAGE.into());
+                self.cells.clear();
+                self.job = None;
+                return true;
+            }
+        }
+        if self.check.is_none() && self.last_check.elapsed() > Duration::from_secs(1) {
+            self.last_check = Instant::now();
+            let source = self.source.clone();
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new()
+                .name("viewer-region-version".into())
+                .spawn(move || {
+                    let _ = tx.send(
+                        verify_image_source(&source.file, &source.path, source.version).is_ok(),
+                    );
+                })
+                .is_ok()
+            {
+                self.check = Some(rx);
+            }
+        }
+        let result = self
+            .job
+            .as_ref()
+            .and_then(|job| match job.result.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("分区解码器已关闭".into())),
+                Err(_) => None,
+            });
+        let Some(result) = result else {
+            self.start();
+            return false;
+        };
+        let job = self.job.take().unwrap();
+        match result.and_then(surface) {
+            Ok(image) => {
+                self.cells.push_back(Cell {
+                    key: job.key,
+                    extent: job.extent,
+                    image,
+                });
+                while self.cells.len() > 48 {
+                    self.cells.pop_front();
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.cells.clear();
+            }
+        }
+        self.start();
+        true
+    }
+    pub fn paint(&mut self, cr: &cairo::Context, area: Rect, transform: Matrix, device_scale: f64) {
+        let Ok(inverse) = transform.try_invert() else {
+            return;
+        };
+        let points = [
+            (area.x, area.y),
+            (area.x + area.w, area.y),
+            (area.x, area.y + area.h),
+            (area.x + area.w, area.y + area.h),
+        ]
+        .map(|(x, y)| inverse.transform_point(x, y));
+        let (w, h) = self.extent();
+        let x0 = points
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::INFINITY, f64::min)
+            .floor()
+            .clamp(0., w as f64) as u32;
+        let x1 = points
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .ceil()
+            .clamp(0., w as f64) as u32;
+        let y0 = points
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::INFINITY, f64::min)
+            .floor()
+            .clamp(0., h as f64) as u32;
+        let y1 = points
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .ceil()
+            .clamp(0., h as f64) as u32;
+        let scale = transform.xx().hypot(transform.yx()) * device_scale;
+        let mut step = 1;
+        while step < 1024 && (step * 2) as f64 * scale <= 1. {
+            step *= 2;
+        }
+        let edge = 512 * step;
+        let mut visible = Vec::new();
+        if x0 < x1 && y0 < y1 {
+            for y in (y0 / edge..=(y1 - 1) / edge).map(|i| i * edge) {
+                for x in (x0 / edge..=(x1 - 1) / edge).map(|i| i * edge) {
+                    visible.push(Plan {
+                        x,
+                        y,
+                        width: edge.min(w - x),
+                        height: edge.min(h - y),
+                        step,
+                    });
+                }
+            }
+        }
+        let center = ((x0 as f64 + x1 as f64) / 2., (y0 as f64 + y1 as f64) / 2.);
+        visible.sort_by(|a, b| {
+            let distance = |p: &Plan| {
+                (p.x as f64 + p.width as f64 / 2. - center.0).powi(2)
+                    + (p.y as f64 + p.height as f64 / 2. - center.1).powi(2)
+            };
+            distance(a).total_cmp(&distance(b))
+        });
+        self.wanted = visible.len();
+        visible.truncate(48);
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| !visible.contains(&job.key))
+        {
+            self.job = None;
+        }
+        self.visible = visible;
+        self.start();
+        for cell in &self.cells {
+            if cell.key.step != step {
+                continue;
+            }
+            let _ = cr.save();
+            cr.set_antialias(cairo::Antialias::None);
+            cr.rectangle(
+                cell.key.x as f64,
+                cell.key.y as f64,
+                cell.key.width as f64,
+                cell.key.height as f64,
+            );
+            cr.clip();
+            cr.translate(cell.extent.x as f64, cell.extent.y as f64);
+            cr.scale(step as f64, step as f64);
+            let _ = cr.set_source_surface(&cell.image, 0., 0.);
+            cr.source().set_extend(cairo::Extend::Pad);
+            cr.source().set_filter(if (scale - 1.).abs() < 1e-9 {
+                cairo::Filter::Nearest
+            } else {
+                cairo::Filter::Bilinear
+            });
+            let _ = cr.paint();
+            let _ = cr.restore();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_native_tile_is_the_visible_center_not_file_origin() {
+        let path =
+            std::env::temp_dir().join(format!("jwm-region-priority-{}.ppm", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = File::create(&path).unwrap();
+            file.write_all(b"P6\n16000 12000\n255\n").unwrap();
+            file.set_len(19 + 16000 * 12000 * 3).unwrap();
+        }
+        let (file, version) = open_image_file(&path).unwrap();
+        let header = region::Header::probe(&file).unwrap().unwrap();
+        let mut tiles = Tiles::new(Source {
+            file: Arc::new(file),
+            path: path.clone(),
+            version,
+            header,
+        });
+        let output = ImageSurface::create(Format::ARgb32, 960, 680).unwrap();
+        let cr = cairo::Context::new(&output).unwrap();
+        let mut transform = Matrix::identity();
+        transform.translate(480., 378.);
+        transform.translate(-8000., -6000.);
+        cr.transform(transform);
+        tiles.paint(&cr, Rect::new(0., 108., 960., 540.), transform, 1.);
+        let job = tiles.job.as_ref().unwrap();
+        assert_eq!(
+            job.key,
+            Plan {
+                x: 7680,
+                y: 5632,
+                width: 512,
+                height: 512,
+                step: 1
+            }
+        );
+        let cancelled = job.cancel.clone();
+        drop(tiles);
+        assert!(cancelled.load(Ordering::Relaxed));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn halo_tiles_match_whole_raster_bilinear_at_fractional_seams() {
+        let path = std::env::temp_dir().join(format!("jwm-region-seam-{}.ppm", std::process::id()));
+        let mut bytes = b"P6\n1024 512\n255\n".to_vec();
+        for y in 0..512 {
+            for x in 0..1024 {
+                bytes.extend_from_slice(&[if x < 512 { 0 } else { 255 }, (y % 251) as u8, 77]);
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+        let (file, version) = open_image_file(&path).unwrap();
+        let header = region::Header::probe(&file).unwrap().unwrap();
+        let source = Source {
+            file: Arc::new(file),
+            path: path.clone(),
+            version,
+            header,
+        };
+        let full = region::read(
+            &source.file,
+            Plan {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 512,
+                step: 1,
+            },
+            1024 * 1024,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let full = surface(prepare_surface_pixels(full)).unwrap();
+        let mut tiles = Tiles::new(source);
+        for x in [0, 512] {
+            let key = Plan {
+                x,
+                y: 0,
+                width: 512,
+                height: 512,
+                step: 1,
+            };
+            let extent = Plan {
+                x: x.saturating_sub(1),
+                y: 0,
+                width: 513,
+                height: 512,
+                step: 1,
+            };
+            let decoded = region::read(
+                &tiles.source.file,
+                extent,
+                1024 * 1024,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            tiles.cells.push_back(Cell {
+                key,
+                extent,
+                image: surface(prepare_surface_pixels(decoded)).unwrap(),
+            });
+        }
+        for scale in [0.7, 1., 1.5625] {
+            let mut reference = ImageSurface::create(Format::ARgb32, 800, 600).unwrap();
+            let mut actual = ImageSurface::create(Format::ARgb32, 800, 600).unwrap();
+            let mut matrix = Matrix::identity();
+            matrix.translate(400., 300.);
+            matrix.scale(scale, scale);
+            matrix.translate(-512., -256.);
+            {
+                let cr = cairo::Context::new(&reference).unwrap();
+                cr.transform(matrix);
+                let _ = cr.set_source_surface(&full, 0., 0.);
+                cr.source().set_filter(if scale == 1. {
+                    cairo::Filter::Nearest
+                } else {
+                    cairo::Filter::Bilinear
+                });
+                cr.source().set_extend(cairo::Extend::Pad);
+                cr.paint().unwrap();
+            }
+            {
+                let cr = cairo::Context::new(&actual).unwrap();
+                cr.transform(matrix);
+                let _ = cr.set_source_surface(&full, 0., 0.);
+                cr.source().set_filter(cairo::Filter::Bilinear);
+                cr.paint().unwrap();
+                tiles.paint(&cr, Rect::new(0., 0., 800., 600.), matrix, 1.);
+            }
+            let expected = reference.data().unwrap();
+            let actual = actual.data().unwrap();
+            for y in 200..400 {
+                for x in 390..410 {
+                    let p = (y * 800 + x) * 4;
+                    for channel in 0..4 {
+                        assert!(
+                            (expected[p + channel] as i16 - actual[p + channel] as i16).abs() <= 1,
+                            "seam at {x},{y} scale {scale}"
+                        );
+                    }
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+}

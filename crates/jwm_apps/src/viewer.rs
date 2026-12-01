@@ -16,7 +16,9 @@ use std::{
 mod crop;
 mod gallery;
 mod metadata;
+mod region;
 mod search;
+mod tiles;
 mod worker;
 pub(crate) use gallery::GridMove;
 pub(crate) use metadata::ImageMetadataView;
@@ -235,6 +237,7 @@ fn prepare_image(image: image::DynamicImage) -> PreparedImage {
 
 // Only worker-prepared native-endian pixels may cross into the Cairo path.
 struct PreparedImage {
+    region: Option<Box<region::Source>>,
     pixels: PreparedPixels,
     width: u32,
     height: u32,
@@ -266,6 +269,7 @@ impl AsMut<[u8]> for PreparedPixels {
 impl From<DecodedImage> for PreparedImage {
     fn from(image: DecodedImage) -> Self {
         Self {
+            region: None,
             pixels: PreparedPixels::Heap(image.pixels),
             width: image.width,
             height: image.height,
@@ -340,6 +344,7 @@ pub(crate) struct Viewer {
     pub paths: Arc<[PathBuf]>,
     pub index: usize,
     pub image: Option<ImageSurface>,
+    regions: Option<tiles::Tiles>,
     pub fit: bool,
     /// Manual zoom in backing pixels per source pixel.
     pub zoom: f64,
@@ -376,6 +381,7 @@ impl Viewer {
             paths: Arc::from([]),
             index: 0,
             image: None,
+            regions: None,
             fit: true,
             zoom: 1.,
             device_scale: 1.,
@@ -439,7 +445,12 @@ impl Viewer {
             path.clone(),
             version,
             self.generation,
-            (image.width(), image.height()),
+            self.regions
+                .as_ref()
+                .map_or((image.width(), image.height()), |regions| {
+                    let (w, h) = regions.extent();
+                    (w as i32, h as i32)
+                }),
         )
     }
 
@@ -529,6 +540,7 @@ impl Viewer {
         self.reset_crop();
         self.crop_notice = None;
         self.shown_version = None;
+        self.regions = None;
         if let Some(cancelled) = &self.decode_cancelled {
             cancelled.store(true, Ordering::Relaxed);
         }
@@ -618,10 +630,15 @@ impl Viewer {
                 .is_some_and(|(_, generation)| *generation == self.generation)
     }
     pub fn collection_status(&self) -> String {
-        if self.discovering_neighbors() {
+        let status = if self.discovering_neighbors() {
             "正在查找同目录图片…".into()
         } else {
             format!("{} / {}", self.index + 1, self.paths.len())
+        };
+        if let Some(regions) = &self.regions {
+            format!("{status} · {}", regions.status())
+        } else {
+            status
         }
     }
     pub fn loading(&self) -> bool {
@@ -632,13 +649,26 @@ impl Viewer {
             || self.crop_export.is_some()
     }
     pub fn poll(&mut self) -> bool {
+        let region_changed = self.regions.as_mut().is_some_and(tiles::Tiles::poll);
         let decoded = self.poll_decode();
         let scanned = self.poll_scan();
         let thumbnail = self.gallery.poll();
         let exported = self.poll_crop_export();
         self.poll_prefetch();
         self.start_prefetch();
-        scanned || decoded || thumbnail || exported
+        if self
+            .regions
+            .as_ref()
+            .and_then(|regions| regions.error.as_deref())
+            == Some(CHANGED_IMAGE)
+        {
+            self.reset_crop();
+            self.regions = None;
+            self.image = None;
+            self.shown_version = None;
+            self.message = CHANGED_IMAGE.into();
+        }
+        region_changed || scanned || decoded || thumbnail || exported
     }
     fn poll_prefetch(&mut self) {
         let Some(worker) = &self.prefetch else {
@@ -730,16 +760,21 @@ impl Viewer {
         };
         self.worker = None;
         self.decode_cancelled = None;
-        let (decoded, scan, generation) = result;
+        let (mut decoded, scan, generation) = result;
         if generation != self.generation {
             self.start();
             return true;
         }
         self.scan_after_decode = false;
+        let region = decoded
+            .as_mut()
+            .ok()
+            .and_then(|(image, _)| image.region.take());
         match decoded.and_then(|(image, version)| surface(image).map(|surface| (surface, version)))
         {
             Ok((image, version)) => {
                 self.image = Some(image);
+                self.regions = region.map(|source| tiles::Tiles::new(*source));
                 self.shown_version = version;
                 if let (Some(path), Some(version)) = (self.paths.get(self.index), version) {
                     jwm_content_recent::publish(
@@ -801,10 +836,16 @@ impl Viewer {
         let Some(image) = &self.image else {
             return (1., 1.);
         };
+        let (width, height) = self
+            .regions
+            .as_ref()
+            .map_or((image.width() as u32, image.height() as u32), |regions| {
+                regions.extent()
+            });
         if self.rotation.is_multiple_of(2) {
-            (image.width() as f64, image.height() as f64)
+            (width as f64, height as f64)
         } else {
-            (image.height() as f64, image.width() as f64)
+            (height as f64, width as f64)
         }
     }
 
@@ -823,13 +864,44 @@ impl Viewer {
             if self.flip_x { -1. } else { 1. },
             if self.flip_y { -1. } else { 1. },
         );
-        matrix.translate(
-            -f64::from(image.width()) / 2.,
-            -f64::from(image.height()) / 2.,
-        );
+        let (width, height) = self
+            .regions
+            .as_ref()
+            .map_or((image.width() as u32, image.height() as u32), |regions| {
+                regions.extent()
+            });
+        matrix.translate(-f64::from(width) / 2., -f64::from(height) / 2.);
         Some(matrix)
     }
 
+    pub fn paint_image(&mut self, context: &cairo::Context, area: Rect, transform: Matrix) {
+        let Some(image) = &self.image else {
+            return;
+        };
+        if let Some(regions) = &mut self.regions {
+            let _ = context.save();
+            let (w, h) = regions.extent();
+            context.rectangle(0., 0., w as f64, h as f64);
+            context.clip();
+            context.scale(
+                w as f64 / image.width() as f64,
+                h as f64 / image.height() as f64,
+            );
+            let _ = context.set_source_surface(image, 0., 0.);
+            context.source().set_extend(cairo::Extend::Pad);
+            let _ = context.paint();
+            let _ = context.restore();
+            regions.paint(context, area, transform, self.device_scale);
+        } else {
+            let _ = context.set_source_surface(image, 0., 0.);
+            context.source().set_filter(if self.actual_pixels() {
+                cairo::Filter::Nearest
+            } else {
+                cairo::Filter::Bilinear
+            });
+            let _ = context.paint();
+        }
+    }
     pub fn cropping(&self) -> bool {
         self.crop.is_some()
     }
@@ -845,7 +917,11 @@ impl Viewer {
             && self.shown_version.is_some()
             && !self.gallery.grid
         {
-            self.crop = Some(crop::Selection::centered(image));
+            self.crop = Some(if let Some(regions) = &self.regions {
+                crop::Selection::centered_extent(regions.extent())
+            } else {
+                crop::Selection::centered(image)
+            });
             self.crop_notice = None;
         }
     }
@@ -859,9 +935,13 @@ impl Viewer {
     }
 
     fn image_extent(&self) -> Option<(u32, u32)> {
-        self.image
-            .as_ref()
-            .map(|image| (image.width() as u32, image.height() as u32))
+        self.image.as_ref().map(|image| {
+            self.regions
+                .as_ref()
+                .map_or((image.width() as u32, image.height() as u32), |regions| {
+                    regions.extent()
+                })
+        })
     }
 
     pub fn crop_begin(&mut self, area: Rect, cursor: (f64, f64)) {
