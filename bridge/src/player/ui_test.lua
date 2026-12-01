@@ -4,18 +4,105 @@ local utils = require 'mp.utils'
 local bindings, messages, groups, observers, commands, pending, timers = {}, {}, {}, {}, {}, {}, {}
 local defer_frame_step, one_shots = false, {}
 local modern_theme_properties, legacy_theme_writes = true, 0
+local queue_writes, reject_playlist_position, reject_playlist_current = {}, false, false
+local playlist_snapshot_hook, playlist_snapshot_reads, after_queue_position, after_queue_current
 local mouse_x, mouse_y, now, osd_w, osd_h = 0, 0, 0, 960, 600
 local props = {playlist={}, ['track-list']={}, sid='no', hwdec='auto-safe', fullscreen=false,
     ['idle-active']=false, seekable=true, ['play-direction']='forward', shuffle=false,
     duration=120, ['time-pos']=30, volume=50, speed=1,
     ['keep-open']='no', ['keep-open-pause']='yes', ['loop-file']='no', ['ab-loop-count']='inf'}
-for i=1,300 do props.playlist[i]={id=i,filename='/music/Track '..i..'.flac',current=i==1} end
+for i=1,300 do props.playlist[i]={id=i,filename='/music/Track '..i..'.flac',current=i==1,playing=i==1} end
 local overlay = {update=function() end,remove=function() end}
+local function snapshot(value)
+    if type(value)~='table' then return value end
+    local copy={}
+    for key,item in pairs(value) do copy[key]=snapshot(item) end
+    return copy
+end
 local function set(name,value)
+    if name=='playlist-pos' or name=='playlist-current-pos' or name=='pause' then
+        queue_writes[#queue_writes+1]={name,value}
+    end
+    if name=='playlist-pos' and reject_playlist_position then return nil,'property unavailable' end
+    if name=='playlist-current-pos' and reject_playlist_current then return nil,'property unavailable' end
     if name=='pause' or name=='shuffle' then value=value=='yes' or value==true end
+    if name=='playlist-pos' or name=='playlist-current-pos' then
+        value=tonumber(value)
+        if not value then return nil,'invalid numeric value' end
+        -- mpv's same-position setter does not switch a different playing file.
+        local change_playing=name=='playlist-pos' and value~=props['playlist-pos']
+        props['playlist-pos']=value
+        for row,entry in ipairs(props.playlist) do
+            entry.current=row==value+1
+            if change_playing then entry.playing=row==value+1 end
+        end
+    end
     props[name]=value
     if observers[name] then observers[name]() end
     return true
+end
+local function core_queue_command(args)
+    assert(#args==5 and args[1]=='no-osd' and args[2]=='expand-properties' and args[3]=='set','guarded activation uses argument arrays')
+    local text=args[4]..' '..args[5]
+    local position,id=text:match('=playlist/(%d+)/id==(%d+)')
+    assert(position and id,'queue activation must use the core ID guard')
+    -- Evaluate only the documented subset used by the guarded commands.
+    -- Each command expands against one core snapshot, with no Lua observer
+    -- callbacks or external mutations between expansion and its property set.
+    local function condition(test)
+        local row,property,expected=test:match('^=playlist/(%d+)/([%a%-]+)==(%w+)$')
+        assert(row==position,'all queue conditions must guard the same index')
+        assert(property=='id' or property=='current' or property=='playing','unexpected queue condition')
+        local entry=props.playlist[tonumber(row)+1]
+        if property=='id' then
+            assert(expected==id,'all identity conditions must guard the same ID')
+            return entry and entry.id==tonumber(expected) or false
+        end
+        assert(expected=='yes','current and playing guards compare raw yes, not property presence')
+        return entry and entry[property]==true or false
+    end
+    local expand
+    expand=function(value)
+        local output={}
+        local cursor=1
+        while cursor<=#value do
+            local first=value:find('${',cursor,true)
+            if not first then output[#output+1]=value:sub(cursor); break end
+            output[#output+1]=value:sub(cursor,first-1)
+            local last,depth=first+2,1
+            while depth>0 and last<=#value do
+                if value:sub(last,last+1)=='${' then depth=depth+1; last=last+2
+                elseif value:sub(last,last)=='}' then depth=depth-1; last=last+1
+                else last=last+1 end
+            end
+            assert(depth==0,'balanced core property expansion')
+            local expression=value:sub(first+2,last-2)
+            if expression=='=pause' then output[#output+1]=props.pause and 'yes' or 'no'
+            else
+                local kind,test,payload=expression:match('^([?!])([^:]+):(.*)$')
+                assert(kind and test and payload,'only conditional expressions and raw pause are allowed')
+                local matches=condition(test)
+                if kind=='!' then matches=not matches end
+                if matches then output[#output+1]=expand(payload) end
+            end
+            cursor=last
+        end
+        return table.concat(output)
+    end
+    local property,value=expand(args[4]),expand(args[5])
+    assert(property=='playlist-pos' or property=='playlist-current-pos' or property=='pause','guarded command writes only queue position/current or pause')
+    commands[#commands+1]=args
+    local result,err=set(property,value)
+    if property=='playlist-current-pos' and after_queue_current then
+        local hook=after_queue_current
+        after_queue_current=nil
+        hook()
+    elseif property=='playlist-pos' and after_queue_position then
+        local hook=after_queue_position
+        after_queue_position=nil
+        hook()
+    end
+    return result,err
 end
 local mock = {
     create_osd_overlay=function() return overlay end,
@@ -23,7 +110,21 @@ local mock = {
     get_osd_size=function() return osd_w,osd_h end,
     get_mouse_pos=function() return mouse_x,mouse_y end,
     get_property=function(name,default) local v=props[name]; if v==nil then return default end; return v end,
-    get_property_native=function(name,default) local v=props[name]; if v==nil then return default,'unavailable' end; return v end,
+    -- mpv returns an independent native snapshot, not aliases into its queue.
+    get_property_native=function(name,default)
+        local value=props[name]
+        if value==nil then return default,'unavailable' end
+        local result=snapshot(value)
+        if name=='playlist' and playlist_snapshot_hook then
+            playlist_snapshot_reads=playlist_snapshot_reads-1
+            if playlist_snapshot_reads==0 then
+                local hook=playlist_snapshot_hook
+                playlist_snapshot_hook=nil
+                hook()
+            end
+        end
+        return result
+    end,
     set_property=set, set_property_number=set,
     set_property_native=function(name,value)
         assert(name=='user-data/jwm-player/theme-revision','use namespaced modern theme receipt')
@@ -31,7 +132,9 @@ local mock = {
         return set(name,value)
     end,
     commandv=function(...)
-        local args={...}; commands[#commands+1]=args
+        local args={...}
+        if args[1]=='no-osd' then return core_queue_command(args) end
+        commands[#commands+1]=args
         if args[1]=='cycle' then set(args[2],not props[args[2]]) end
         if args[1]=='seek' then set('time-pos',args[2]) end
         if args[1]=='frame-step' then
@@ -111,8 +214,10 @@ local ok,err=pcall(function()
     key('jwm-panel-keys','ESC'); assert(not groups['jwm-panel-keys'].enabled)
     -- A current entry beyond the first page is focused without writing to
     -- playback. Duplicate display names still represent distinct entries.
+    for _,entry in ipairs(props.playlist) do entry.playing=false end
     props.playlist[246].playing=true
     props.playlist[246].filename=props.playlist[1].filename
+    for row,entry in ipairs(props.playlist) do entry.current=row==1 end
     assert(props.playlist[1].current and props.playlist[1].id~=props.playlist[246].id)
     props['playlist-pos']=0
     props.pause=true
@@ -170,6 +275,225 @@ local ok,err=pcall(function()
     assert(props.pause and props['playlist-pos']==position,'Enter must not activate an as-yet-unseen fallback row')
     props.playlist[1]=removed
     observers.playlist()
+
+    -- Several mutations can be coalesced into one observer notification, or
+    -- an input can arrive before it. Neither changes the focused occurrence.
+    key('jwm-panel-keys','HOME')
+    local focused_id=props.playlist[1].id
+    props.pause=true
+    local writes_before=#queue_writes
+    for iteration,destination in ipairs({300,2,248,1,299,25}) do
+        local source_row
+        for row,entry in ipairs(props.playlist) do
+            if entry.id==focused_id then source_row=row; break end
+        end
+        table.insert(props.playlist,destination,table.remove(props.playlist,source_row))
+        if iteration%2==1 then observers.playlist() end
+    end
+    assert(#queue_writes==writes_before and props.pause,'continuous reorder must not write playback state')
+    key('jwm-panel-keys','ENTER')
+    assert(props['playlist-pos']==24 and props.playlist[25].id==focused_id,'Enter resolves the last position of the same ID')
+    table.insert(props.playlist,1,table.remove(props.playlist,25))
+    observers.playlist()
+
+    -- Removal before input requires a redraw without activation. A later
+    -- deliberate Enter may choose the now-visible replacement, even by name.
+    key('jwm-panel-keys','HOME')
+    local old=props.playlist[1]
+    local new={id=302,filename=old.filename}
+    props.playlist[1]=new
+    props.pause=true
+    writes_before=#queue_writes
+    key('jwm-panel-keys','ENTER')
+    assert(#queue_writes==writes_before and props.pause,'unseen same-name replacement must not receive Enter')
+    key('jwm-panel-keys','ENTER')
+    assert(props.playlist[props['playlist-pos']+1].id==new.id and not props.pause,'second Enter chooses the displayed replacement')
+    props.playlist[1]=old; observers.playlist()
+    props.playlist[1]=new; observers.playlist()
+    props.pause=true
+    key('jwm-panel-keys','ENTER')
+    assert(props.playlist[props['playlist-pos']+1].id==new.id and not props.pause,'observer-first replacement is already displayed')
+    props.playlist[1]=old; observers.playlist()
+
+    -- An unavailable position setter must never fall through to unpause.
+    key('jwm-panel-keys','HOME')
+    props.pause=true
+    position=props['playlist-pos']
+    writes_before=#queue_writes
+    reject_playlist_position=true
+    key('jwm-panel-keys','ENTER')
+    reject_playlist_position=false
+    assert(#queue_writes==writes_before+1 and queue_writes[#queue_writes][1]=='playlist-pos','failed position set must not attempt unpause')
+    assert(props.pause and props['playlist-pos']==position,'failed position set leaves playback untouched')
+
+    local function queue_flags(current_row,playing_row)
+        for row,entry in ipairs(props.playlist) do
+            entry.current=row==current_row
+            entry.playing=row==playing_row
+        end
+        props['playlist-pos']=current_row-1
+        props.pause=true
+    end
+    -- A selected current entry may differ from the decoder's playing entry.
+    -- mpv ignores a same-index playlist-pos write; clear only the stale current
+    -- pointer first, then require the intended ID to actually become playing.
+    queue_flags(1,2); key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    key('jwm-panel-keys','ENTER')
+    assert(props.playlist[1].current and props.playlist[1].playing and not props.pause,
+        'current != playing must switch the selected occurrence before unpausing')
+    assert(queue_writes[writes_before+1][1]=='playlist-current-pos'
+        and tonumber(queue_writes[writes_before+1][2])==-1,'clear only the stale current pointer')
+    queue_flags(1,1); key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    key('jwm-panel-keys','ENTER')
+    assert(#queue_writes==writes_before+2 and queue_writes[writes_before+1][1]=='playlist-pos',
+        'already-playing selection must not clear current or restart playback')
+
+    queue_flags(1,2); key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    reject_playlist_current=true
+    key('jwm-panel-keys','ENTER')
+    reject_playlist_current=false
+    assert(#queue_writes==writes_before+1 and queue_writes[#queue_writes][1]=='playlist-current-pos',
+        'failed current clear must stop before selection and unpause')
+    assert(props['playlist-pos']==0 and props.playlist[2].playing and props.pause,
+        'failed current clear preserves the actual playing occurrence')
+
+    writes_before=#queue_writes
+    reject_playlist_position=true
+    key('jwm-panel-keys','ENTER')
+    reject_playlist_position=false
+    assert(#queue_writes==writes_before+2 and queue_writes[#queue_writes][1]=='playlist-pos',
+        'position failure after clear must not attempt unpause')
+    assert(props['playlist-pos']==-1 and props.playlist[2].playing and props.pause,
+        'cleared current does not stop or resume the existing playing occurrence')
+
+    queue_flags(1,2); key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    after_queue_current=function() queue_flags(1,2) end
+    key('jwm-panel-keys','ENTER')
+    assert(not after_queue_current,'client recreation injected between clear and selection')
+    assert(#queue_writes==writes_before+2 and queue_writes[#queue_writes][1]=='playlist-pos'
+        and queue_writes[#queue_writes][2]=='','same-index race must fail numeric parsing instead of reporting selection success')
+    assert(props['playlist-pos']==0 and props.playlist[2].playing and not props.playlist[1].playing and props.pause,
+        'recreated stale current must not resume the other playing occurrence')
+    queue_flags(2,2); key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    playlist_snapshot_reads=2
+    playlist_snapshot_hook=function() queue_flags(1,2) end
+    key('jwm-panel-keys','ENTER')
+    assert(not playlist_snapshot_hook and #queue_writes==writes_before+1
+        and queue_writes[#queue_writes][2]=='','late current change must fail without a same-index no-op')
+    assert(props['playlist-pos']==0 and props.playlist[2].playing and props.pause)
+    queue_flags(1,1); key('jwm-panel-keys','HOME')
+
+    -- Inject the mutation after the action's fresh native snapshot has been
+    -- copied. The core condition must reject its now-outdated ID/index pair.
+    local function assert_pause_only_since(first)
+        for index=first+1,#queue_writes do
+            assert(queue_writes[index][1]=='pause' and (queue_writes[index][2]==true or queue_writes[index][2]=='yes'),
+                'invalidated activation may only preserve pause, never write a position or unpause')
+        end
+        assert(props.pause,'invalidated activation remains paused')
+    end
+    key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    playlist_snapshot_reads=2 -- items(), then the activation's fresh lookup
+    playlist_snapshot_hook=function()
+        table.insert(props.playlist,25,table.remove(props.playlist,1))
+        props['playlist-pos']=24
+    end
+    key('jwm-panel-keys','ENTER')
+    assert(not playlist_snapshot_hook,'reorder injected at the final lookup boundary')
+    assert(props.playlist[25].id==old.id and props['playlist-pos']==24,
+        'reorder between lookup and activation must not write the obsolete position')
+    assert_pause_only_since(writes_before)
+    table.insert(props.playlist,1,table.remove(props.playlist,25)); observers.playlist()
+
+    key('jwm-panel-keys','HOME')
+    props['playlist-pos']=1
+    for row,entry in ipairs(props.playlist) do entry.current=row==2 end
+    writes_before=#queue_writes
+    playlist_snapshot_reads=2
+    playlist_snapshot_hook=function() props.playlist[1]={id=306,filename=old.filename} end
+    key('jwm-panel-keys','ENTER')
+    assert(not playlist_snapshot_hook and props.playlist[1].id==306,'replacement injected after the lookup')
+    assert(props['playlist-pos']==1,'lookup-to-activation replacement must preserve the playing position')
+    assert_pause_only_since(writes_before)
+    props.playlist[1]=old; observers.playlist()
+
+    -- The second command independently checks both identity and the current
+    -- flag, since another client can edit the queue between the two commands.
+    key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    after_queue_position=function()
+        props.playlist[1]={id=307,filename=old.filename,current=true}
+    end
+    key('jwm-panel-keys','ENTER')
+    assert(not after_queue_position and queue_writes[writes_before+1][1]=='playlist-pos')
+    assert_pause_only_since(writes_before+1)
+    props.playlist[1]=old; observers.playlist()
+    key('jwm-panel-keys','HOME')
+    writes_before=#queue_writes
+    after_queue_position=function()
+        for row,entry in ipairs(props.playlist) do entry.current=row==2 end
+        props['playlist-pos']=1
+    end
+    key('jwm-panel-keys','ENTER')
+    assert(not after_queue_position and props['playlist-pos']==1 and not old.current)
+    assert_pause_only_since(writes_before+1)
+
+    -- A stale mouse region is a captured occurrence, including when the
+    -- entire queue is cleared or repopulated before its observer runs.
+    key('jwm-panel-keys','HOME'); pointer(700,128)
+    local saved_queue=props.playlist
+    props.playlist={}
+    writes_before=#queue_writes
+    key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    assert(#queue_writes==writes_before and props.pause,'cleared stale hit must not write playback state')
+    props.playlist=saved_queue; observers.playlist()
+    key('jwm-panel-keys','HOME'); pointer(700,128)
+    props.playlist={{id=303,filename=old.filename}}
+    writes_before=#queue_writes
+    key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
+    assert(#queue_writes==writes_before and props.pause,'repopulated stale hit must not play the new occurrence')
+
+    -- The empty UI has no selected identity. Insertion alone must not make
+    -- its first Enter activate a row that has never been rendered.
+    props.playlist={}; observers.playlist()
+    props['playlist-pos']=-1
+    props.playlist={{id=304,filename=old.filename}}
+    writes_before=#queue_writes
+    key('jwm-panel-keys','ENTER')
+    assert(#queue_writes==writes_before and props.pause and props['playlist-pos']==-1,'empty-to-insert Enter must only reveal the new row')
+    key('jwm-panel-keys','ENTER')
+    assert(props['playlist-pos']==0 and not props.pause,'newly displayed row accepts the next Enter')
+    props.pause=true
+    props.playlist={}; observers.playlist()
+    props.playlist={{id=305,filename=old.filename}}; observers.playlist()
+    key('jwm-panel-keys','ENTER')
+    assert(props['playlist-pos']==0 and not props.pause,'observed insertion is already eligible for Enter')
+
+    -- An entry without an identity cannot be recovered by table equality:
+    -- independent get_property_native calls never share the same Lua table.
+    props.playlist={{filename=old.filename}}; observers.playlist()
+    props.pause=true
+    writes_before=#queue_writes
+    key('jwm-panel-keys','ENTER')
+    assert(#queue_writes==writes_before and props.pause,'missing IDs fail closed instead of matching a row or filename')
+    for _,invalid_id in ipairs({-1,.5,math.huge,0/0,9007199254740992,'1; quit'}) do
+        props.playlist={{id=invalid_id,filename=old.filename}}; observers.playlist()
+        writes_before=#queue_writes
+        local command_count=#commands
+        key('jwm-panel-keys','ENTER')
+        assert(#queue_writes==writes_before and #commands==command_count and props.pause,'invalid IDs must never enter a core command')
+    end
+    props.playlist={{id=0,filename=old.filename}}; observers.playlist()
+    key('jwm-panel-keys','ENTER')
+    assert(props['playlist-pos']==0 and not props.pause,'numeric zero is a valid identity')
+    props.playlist=saved_queue; observers.playlist()
+    key('jwm-panel-keys','HOME')
 
     key('jwm-panel-keys','ESC'); assert(not groups['jwm-panel-keys'].enabled)
     props.playlist[246].playing=false

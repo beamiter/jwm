@@ -377,6 +377,48 @@ local function audio_label(track)
     if name and name ~= '' then label = label..' · '..name end
     return label
 end
+local function play_queue_entry(id)
+    -- Native playlist IDs are integers, not filenames or reusable positions.
+    -- Lua numbers cannot identify larger integers without loss of precision.
+    if type(id)~='number' or id<0 or id>9007199254740991 or id~=math.floor(id) then return end
+    for row,entry in ipairs(mp.get_property_native('playlist',{})) do
+        if entry.id==id then
+            local index=string.format('%.0f',row-1)
+            local condition='=playlist/'..index..'/id=='..string.format('%.0f',id)
+            local function choose(test,yes,no)
+                return '${?'..test..':'..yes..'}${!'..test..':'..no..'}'
+            end
+            local current='=playlist/'..index..'/current==yes'
+            local playing='=playlist/'..index..'/playing==yes'
+            if entry.current and not entry.playing then
+                -- Setting an already-current index is a no-op, even when a
+                -- different entry is playing. Clear only that stale current
+                -- pointer; this property does not stop the playing entry.
+                local property=choose(current,choose(playing,'pause','playlist-current-pos'),'pause')
+                local value=choose(current,choose(playing,'${=pause}','-1'),'${=pause}')
+                if not mp.commandv('no-osd','expand-properties','set',
+                    choose(condition,property,'pause'),choose(condition,value,'${=pause}')) then return end
+            end
+            -- A different client can edit the queue after our snapshot. mpv
+            -- expands these arguments and runs set under the same core lock.
+            -- On a mismatch only write pause back to itself: writing -1 back
+            -- to playlist-pos can stop a still-playing, non-current entry.
+            -- If another client recreates current != playing before this
+            -- operation, an empty numeric value fails without changing state.
+            -- Do not treat a same-index no-op as a successful file selection.
+            local position=choose(current,choose(playing,index,''),index)
+            local ok=mp.commandv('no-osd','expand-properties','set',
+                choose(condition,'playlist-pos','pause'),choose(condition,position,'${=pause}'))
+            if not ok then return end
+            -- Resume is a separate core operation: recheck the identity and
+            -- current flag. An intervening queue edit may leave playback
+            -- paused instead of applying this input to a replacement row.
+            mp.commandv('no-osd','expand-properties','set','pause',
+                choose(condition,choose(current,'no','${=pause}'),'${=pause}'))
+            return
+        end
+    end
+end
 local function items()
     if panel == 'Playback' then
         local shuffled=mp.get_property_native('shuffle',false)
@@ -400,19 +442,7 @@ local function items()
             local id = entry.id
             local _, name = utils.split_path(entry.filename or '')
             list[#list+1] = {label=entry.title or name, current=i==active_row, id=id,
-                action=function()
-                    -- A displayed row may outlive the playlist snapshot.
-                    -- Resolve it again instead of playing a replacement row.
-                    local current = mp.get_property_native('playlist', {})
-                    for row, value in ipairs(current) do
-                        if (id ~= nil and value.id == id) or (id == nil and row == i and value == entry) then
-                            if mp.set_property_number('playlist-pos', row - 1) then
-                                mp.set_property('pause', 'no')
-                            end
-                            return
-                        end
-                    end
-                end}
+                action=function() play_queue_entry(id) end}
         end
         return list
     elseif panel == 'Subtitles' then
@@ -470,7 +500,9 @@ local function remember_queue_selection(list)
     end
 end
 local function reconcile_selection(list)
-    local removed = false
+    -- An empty displayed queue has no identity. If an insertion arrives before
+    -- its observer, Enter must first reveal the new row instead of playing it.
+    local removed = panel=='Queue' and queue_selection_id==nil and #list>0
     if panel == 'Queue' and queue_selection_id ~= nil then
         removed = true
         for row, item in ipairs(list) do

@@ -13,6 +13,8 @@ on:
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
       - 'scripts/test_player_ui.py'
+      - 'scripts/test_player_queue_identity.py'
+      - 'scripts/fixtures/player_queue_identity.lua'
   push:
     branches: [master]
     paths:
@@ -25,6 +27,8 @@ on:
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
       - 'scripts/test_player_ui.py'
+      - 'scripts/test_player_queue_identity.py'
+      - 'scripts/fixtures/player_queue_identity.lua'
 
 permissions:
   contents: read
@@ -50,6 +54,19 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh dbus mpv ffmpeg
           bash scripts/ci-install-deps.sh xvfb xauth libxtst6 libglib2.0-bin xdotool x11-utils
+      - name: Check queue identity logic and real core interleavings
+        timeout-minutes: 3
+        env:
+          JWM_QUEUE_EVIDENCE_DIR: ${{ runner.temp }}/jwm-player-queue
+        run: |
+          mpv --version
+          timeout 20s mpv --no-config --vo=null --ao=null --idle=yes --script=bridge/src/player/ui_test.lua
+          /usr/bin/python3 scripts/test_player_queue_identity.py -v NativeCoreOrder
+      - name: Drive unwrapped queue identity interactions on private X11
+        timeout-minutes: 2
+        env:
+          JWM_QUEUE_EVIDENCE_DIR: ${{ runner.temp }}/jwm-player-queue
+        run: /usr/bin/python3 scripts/test_player_queue_identity.py -v QueueX11
       - name: Build the shipping player
         run: cargo build --manifest-path bridge/Cargo.toml --locked --bin jwm-player --target-dir target/player-desktop
       - name: Launch the Music and Video desktop entries with real GIO, player and mpv
@@ -62,3 +79,11 @@ jobs:
             PlayerUI.test_choose_audio_tracks_without_replacing_playback \
             PlayerUI.test_queue_keyboard_focus_and_endpoints_do_not_start_playback \
             PlayerUI.test_queue_subtitles_mouse_keyboard_and_decoder_fallback
+      - name: Preserve queue identity evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: player-queue-identity-${{ github.sha }}
+          path: ${{ runner.temp }}/jwm-player-queue
+          if-no-files-found: error
+          retention-days: 14
