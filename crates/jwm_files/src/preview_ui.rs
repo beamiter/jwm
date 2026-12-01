@@ -289,12 +289,18 @@ fn archive_summary(archive: &ArchivePreview) -> String {
     summary
 }
 
-fn archive_listing(archive: &ArchivePreview) -> String {
+fn archive_listing_filtered(archive: &ArchivePreview, query: &str) -> (String, usize) {
     if archive.entries.is_empty() {
-        return "（归档为空）".to_owned();
+        return ("（归档为空）".to_owned(), 0);
     }
+    let needle = query.trim().to_lowercase();
     let mut lines = Vec::with_capacity(archive.entries.len() + 2);
+    let mut matched = 0usize;
     for entry in &archive.entries {
+        if !needle.is_empty() && !entry.name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        matched += 1;
         let (badge, size) = match entry.kind {
             ArchiveEntryKind::Directory => ("目录", "—".to_owned()),
             ArchiveEntryKind::Regular => (
@@ -306,14 +312,75 @@ fn archive_listing(archive: &ArchivePreview) -> String {
         };
         lines.push(format!("[{badge}]  {size:>10}  {}", entry.name));
     }
-    if archive.truncated {
+    if matched == 0 {
+        return (format!("（未找到匹配“{query}”的归档条目）"), 0);
+    }
+    if archive.truncated && needle.is_empty() {
         lines.push(format!(
             "\n… 其余 {} 个条目已省略（只读预览上限 {} 项）",
             archive.total_entries.saturating_sub(archive.entries.len()),
             jwm_file_core::ARCHIVE_PREVIEW_LIMIT
         ));
     }
-    lines.join("\n")
+    (lines.join("\n"), matched)
+}
+
+fn find_text_matches(text: &str, query: &str) -> Vec<(i32, i32)> {
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<(char, i32)> = Vec::with_capacity(text.len());
+    for (index, ch) in text.chars().enumerate() {
+        let offset = index as i32;
+        for lower in ch.to_lowercase() {
+            folded.push((lower, offset));
+        }
+    }
+    if folded.len() < needle.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= folded.len() {
+        if needle
+            .iter()
+            .enumerate()
+            .all(|(j, &want)| folded[i + j].0 == want)
+        {
+            let start = folded[i].1;
+            let end = folded[i + needle.len() - 1].1 + 1;
+            matches.push((start, end));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+fn rotate_rgba(width: u32, height: u32, src: &[u8], turns: u8) -> (u32, u32, Vec<u8>) {
+    let turns = turns % 4;
+    let w = width as usize;
+    let h = height as usize;
+    if turns == 0 || src.len() != w.saturating_mul(h).saturating_mul(4) {
+        return (width, height, src.to_vec());
+    }
+    let (out_w, out_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+    let mut dst = vec![0u8; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match turns {
+                1 => (h - 1 - y, x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (y, w - 1 - x),
+            };
+            let s = (y * w + x) * 4;
+            let d = (ny * out_w + nx) * 4;
+            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    (out_w as u32, out_h as u32, dst)
 }
 
 fn wave_summary(wave: &WavePreview) -> String {
@@ -406,6 +473,116 @@ impl Generation {
 }
 
 #[derive(Clone)]
+struct StoredRaster {
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    bytes: glib::Bytes,
+}
+
+#[derive(Clone)]
+struct PreviewFind {
+    revealer: glib::WeakRef<gtk::Revealer>,
+    entry: glib::WeakRef<gtk::SearchEntry>,
+    count: glib::WeakRef<gtk::Label>,
+    matches: Rc<RefCell<Vec<(i32, i32)>>>,
+    current: Rc<Cell<Option<usize>>>,
+}
+
+impl PreviewFind {
+    fn reset(&self) {
+        self.matches.borrow_mut().clear();
+        self.current.set(None);
+        if let Some(entry) = self.entry.upgrade()
+            && !entry.text().is_empty()
+        {
+            entry.set_text("");
+        }
+        if let Some(count) = self.count.upgrade() {
+            count.set_text("");
+        }
+        if let Some(revealer) = self.revealer.upgrade() {
+            revealer.set_reveal_child(false);
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.revealer
+            .upgrade()
+            .is_some_and(|revealer| revealer.reveals_child())
+    }
+
+    fn has_focus(&self) -> bool {
+        self.entry.upgrade().is_some_and(|entry| entry.has_focus())
+    }
+
+    fn open(&self) {
+        if let Some(revealer) = self.revealer.upgrade() {
+            revealer.set_reveal_child(true);
+        }
+        if let Some(entry) = self.entry.upgrade() {
+            entry.grab_focus();
+            entry.select_region(0, -1);
+        }
+    }
+
+    fn run(&self, text: &gtk::TextView, query: &str) {
+        let buffer = text.buffer();
+        let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        let found = find_text_matches(all.as_str(), query);
+        let total = found.len();
+        *self.matches.borrow_mut() = found;
+        if query.is_empty() {
+            self.current.set(None);
+            if let Some(count) = self.count.upgrade() {
+                count.set_text("");
+            }
+            return;
+        }
+        if total == 0 {
+            self.current.set(None);
+            if let Some(count) = self.count.upgrade() {
+                count.set_text("无匹配");
+            }
+            return;
+        }
+        self.current.set(Some(0));
+        self.select_current(text);
+    }
+
+    fn step(&self, text: &gtk::TextView, forward: bool) {
+        let total = self.matches.borrow().len();
+        if total == 0 {
+            return;
+        }
+        let next = match self.current.get() {
+            Some(idx) if forward => (idx + 1) % total,
+            Some(idx) => (idx + total - 1) % total,
+            None => 0,
+        };
+        self.current.set(Some(next));
+        self.select_current(text);
+    }
+
+    fn select_current(&self, text: &gtk::TextView) {
+        let matches = self.matches.borrow();
+        let Some(index) = self.current.get().filter(|&i| i < matches.len()) else {
+            return;
+        };
+        let (start, end) = matches[index];
+        let buffer = text.buffer();
+        let mut s = buffer.iter_at_offset(start);
+        let e = buffer.iter_at_offset(end);
+        buffer.select_range(&s, &e);
+        text.scroll_to_iter(&mut s, 0.15, false, 0.0, 0.5);
+        if let Some(count) = self.count.upgrade() {
+            count.set_text(&format!("{}/{}", index + 1, matches.len()));
+        }
+    }
+}
+
+#[derive(Clone)]
 struct View {
     window_cookie: u64,
     window: glib::WeakRef<gtk::Window>,
@@ -414,6 +591,13 @@ struct View {
     previous: glib::WeakRef<gtk::Button>,
     next: glib::WeakRef<gtk::Button>,
     extract: glib::WeakRef<gtk::Button>,
+    copy_text: glib::WeakRef<gtk::Button>,
+    wrap_toggle: glib::WeakRef<gtk::ToggleButton>,
+    find_toggle: glib::WeakRef<gtk::Button>,
+    find: PreviewFind,
+    archive_filter_bar: glib::WeakRef<gtk::Box>,
+    archive_filter: glib::WeakRef<gtk::SearchEntry>,
+    archive: Rc<RefCell<Option<ArchivePreview>>>,
     notice: glib::WeakRef<gtk::Label>,
     text: glib::WeakRef<gtk::TextView>,
     text_scroll: glib::WeakRef<gtk::ScrolledWindow>,
@@ -430,10 +614,20 @@ struct ImageView {
     original: glib::WeakRef<gtk::Picture>,
     scroll: glib::WeakRef<gtk::ScrolledWindow>,
     size_button: glib::WeakRef<gtk::ToggleButton>,
+    rotate_box: glib::WeakRef<gtk::Box>,
+    rotation: Rc<Cell<u8>>,
+    fit_raster: Rc<RefCell<Option<StoredRaster>>>,
+    original_raster: Rc<RefCell<Option<StoredRaster>>>,
 }
 
 impl ImageView {
     fn clear(&self) {
+        self.rotation.set(0);
+        self.fit_raster.take();
+        self.original_raster.take();
+        if let Some(rotate_box) = self.rotate_box.upgrade() {
+            rotate_box.set_visible(false);
+        }
         if let Some(button) = self.size_button.upgrade() {
             button.set_visible(false);
             button.set_active(false);
@@ -459,6 +653,57 @@ impl ImageView {
         }
     }
 
+    fn texture_for(raster: &StoredRaster, turns: u8) -> gtk::gdk::MemoryTexture {
+        let turns = turns % 4;
+        if turns == 0 {
+            return gtk::gdk::MemoryTexture::new(
+                raster.width as i32,
+                raster.height as i32,
+                gtk::gdk::MemoryFormat::R8g8b8a8,
+                &raster.bytes,
+                raster.width as usize * 4,
+            );
+        }
+        let (w, h, rotated) =
+            rotate_rgba(raster.width, raster.height, raster.bytes.as_ref(), turns);
+        let bytes = glib::Bytes::from_owned(rotated);
+        gtk::gdk::MemoryTexture::new(
+            w as i32,
+            h as i32,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            w as usize * 4,
+        )
+    }
+
+    fn apply_rotation(&self) {
+        let turns = self.rotation.get() % 4;
+        if let Some(raster) = self.fit_raster.borrow().as_ref()
+            && let Some(fit) = self.fit.upgrade()
+        {
+            let texture = Self::texture_for(raster, turns);
+            fit.set_paintable(Some(&texture));
+        }
+        if let Some(raster) = self.original_raster.borrow().as_ref()
+            && let Some(original) = self.original.upgrade()
+        {
+            let (sw, sh) = if turns % 2 == 1 {
+                (raster.source_height as i32, raster.source_width as i32)
+            } else {
+                (raster.source_width as i32, raster.source_height as i32)
+            };
+            original.set_size_request(sw, sh);
+            let texture = Self::texture_for(raster, turns);
+            original.set_paintable(Some(&texture));
+        }
+    }
+
+    fn rotate(&self, delta: u8) {
+        self.rotation
+            .set((self.rotation.get().wrapping_add(delta)) % 4);
+        self.apply_rotation();
+    }
+
     fn fit_size(&self) -> Option<PreviewSize> {
         let area = self.viewport.upgrade()?;
         let scale = area.scale_factor() as u32;
@@ -480,17 +725,41 @@ impl ImageView {
         description: &str,
         original_request: bool,
     ) {
+        let stored = StoredRaster {
+            width: raster.width,
+            height: raster.height,
+            source_width: raster.source_width,
+            source_height: raster.source_height,
+            bytes: raster.bytes.clone(),
+        };
         let full = (raster.width, raster.height) == (raster.source_width, raster.source_height);
-        if let Some(original) = self.original.upgrade() {
-            original.set_size_request(raster.source_width as i32, raster.source_height as i32);
-            if full {
-                original.set_paintable(Some(texture));
+        let turns = self.rotation.get() % 4;
+        if full {
+            self.original_raster.replace(Some(stored.clone()));
+        }
+        if !original_request {
+            self.fit_raster.replace(Some(stored));
+        }
+        if turns != 0 {
+            self.apply_rotation();
+            if let Some(original) = self.original.upgrade() {
                 original.set_alternative_text(Some(description));
             }
-        }
-        if !original_request && let Some(fit) = self.fit.upgrade() {
-            fit.set_paintable(Some(texture));
-            fit.set_alternative_text(Some(description));
+            if !original_request && let Some(fit) = self.fit.upgrade() {
+                fit.set_alternative_text(Some(description));
+            }
+        } else {
+            if let Some(original) = self.original.upgrade() {
+                original.set_size_request(raster.source_width as i32, raster.source_height as i32);
+                if full {
+                    original.set_paintable(Some(texture));
+                    original.set_alternative_text(Some(description));
+                }
+            }
+            if !original_request && let Some(fit) = self.fit.upgrade() {
+                fit.set_paintable(Some(texture));
+                fit.set_alternative_text(Some(description));
+            }
         }
         if let Some(stack) = self.stack.upgrade() {
             stack.set_visible(true);
@@ -500,6 +769,9 @@ impl ImageView {
         }
         if let Some(button) = self.size_button.upgrade() {
             button.set_visible(true);
+        }
+        if let Some(rotate_box) = self.rotate_box.upgrade() {
+            rotate_box.set_visible(true);
         }
     }
 }
@@ -521,6 +793,32 @@ impl View {
             buffer.insert_markup(&mut buffer.start_iter(), markup);
         } else {
             buffer.set_text(&body.source.text);
+        }
+        if self.find.is_open()
+            && let Some(entry) = self.find.entry.upgrade()
+        {
+            self.find.run(&text, entry.text().as_str());
+        }
+    }
+
+    fn paint_archive(&self, query: &str) {
+        let archive = self.archive.borrow();
+        let (Some(archive), Some(notice), Some(text)) =
+            (archive.as_ref(), self.notice.upgrade(), self.text.upgrade())
+        else {
+            return;
+        };
+        let (listing, matched) = archive_listing_filtered(archive, query);
+        text.set_monospace(true);
+        text.buffer().set_text(&listing);
+        if query.trim().is_empty() {
+            notice.set_text(&archive_summary(archive));
+        } else {
+            notice.set_text(&format!(
+                "{} 归档 · 筛选显示 {matched} / {} 项",
+                archive.format,
+                archive.entries.len()
+            ));
         }
     }
 }
@@ -694,12 +992,31 @@ impl PreviewState {
             meta.set_visible(!meta_text.is_empty());
         }
         view.body.take();
+        view.archive.take();
+        view.find.reset();
+        if let Some(filter_bar) = view.archive_filter_bar.upgrade() {
+            filter_bar.set_visible(false);
+        }
+        if let Some(filter) = view.archive_filter.upgrade()
+            && !filter.text().is_empty()
+        {
+            filter.set_text("");
+        }
         if let Some(toggle) = view.source_toggle.upgrade() {
             toggle.set_visible(false);
             toggle.set_active(false);
         }
         if let Some(extract) = view.extract.upgrade() {
             extract.set_visible(false);
+        }
+        if let Some(copy_text) = view.copy_text.upgrade() {
+            copy_text.set_visible(false);
+        }
+        if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
+            wrap_toggle.set_visible(false);
+        }
+        if let Some(find_toggle) = view.find_toggle.upgrade() {
+            find_toggle.set_visible(false);
         }
         if let Some(notice) = view.notice.upgrade() {
             notice.set_text("正在读取预览…");
@@ -1030,6 +1347,26 @@ impl PreviewState {
                 if let Some(toggle) = view.source_toggle.upgrade() {
                     toggle.set_visible(result.rendered.is_some());
                 }
+                if let Some(copy_text) = view.copy_text.upgrade() {
+                    copy_text.set_visible(true);
+                }
+                if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
+                    wrap_toggle.set_visible(true);
+                }
+                if let Some(find_toggle) = view.find_toggle.upgrade() {
+                    find_toggle.set_visible(true);
+                }
+                if let Some(meta) = view.meta.upgrade() {
+                    let line_count = result.source.text.lines().count();
+                    let current = meta.text();
+                    let updated = if current.is_empty() {
+                        format!("{line_count} 行")
+                    } else {
+                        format!("{current} · {line_count} 行")
+                    };
+                    meta.set_text(&updated);
+                    meta.set_visible(true);
+                }
                 view.body.replace(Some(result));
                 view.paint_body(false);
             }
@@ -1044,14 +1381,17 @@ impl PreviewState {
                 }
             }
             Ok(PreviewPayload::Archive(archive)) => {
-                notice.set_text(&archive_summary(&archive));
                 if let Some(extract) = view.extract.upgrade() {
                     extract.set_visible(!archive.encrypted);
                 }
-                if let Some(text) = view.text.upgrade() {
-                    text.set_monospace(true);
-                    text.buffer().set_text(&archive_listing(&archive));
+                if let Some(copy_text) = view.copy_text.upgrade() {
+                    copy_text.set_visible(true);
                 }
+                if let Some(filter_bar) = view.archive_filter_bar.upgrade() {
+                    filter_bar.set_visible(!archive.entries.is_empty());
+                }
+                view.archive.replace(Some(archive));
+                view.paint_archive("");
             }
             Ok(PreviewPayload::Image(loaded, format)) => {
                 let image = loaded.accept(&self.cache.borrow(), trace);
@@ -1228,6 +1568,40 @@ impl PreviewState {
         let source_toggle = gtk::ToggleButton::with_label("查看源码");
         source_toggle.set_visible(false);
         bar.append(&source_toggle);
+        let wrap_toggle = gtk::ToggleButton::with_label("自动换行");
+        wrap_toggle.set_widget_name("jwm-files-preview-wrap");
+        wrap_toggle.set_active(true);
+        wrap_toggle.set_tooltip_text(Some("切换文本自动换行"));
+        wrap_toggle.set_visible(false);
+        bar.append(&wrap_toggle);
+        let find_toggle = gtk::Button::from_icon_name("edit-find-symbolic");
+        find_toggle.set_widget_name("jwm-files-preview-find-toggle");
+        find_toggle.set_tooltip_text(Some("在预览中查找（Ctrl+F）"));
+        crate::browser_chrome::accessible_text(&find_toggle, "在预览中查找", Some("Ctrl+F"));
+        find_toggle.set_visible(false);
+        bar.append(&find_toggle);
+        let copy_text = gtk::Button::from_icon_name("edit-copy-symbolic");
+        copy_text.set_widget_name("jwm-files-preview-copy");
+        copy_text.set_tooltip_text(Some("复制预览文本"));
+        crate::browser_chrome::accessible_text(&copy_text, "复制预览文本", None);
+        copy_text.set_visible(false);
+        bar.append(&copy_text);
+
+        let rotate_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        rotate_box.add_css_class("linked");
+        rotate_box.set_visible(false);
+        let rotate_left = gtk::Button::from_icon_name("object-rotate-left-symbolic");
+        rotate_left.set_widget_name("jwm-files-preview-rotate-left");
+        rotate_left.set_tooltip_text(Some("向左旋转 90°（仅预览，不修改文件）"));
+        crate::browser_chrome::accessible_text(&rotate_left, "向左旋转", None);
+        let rotate_right = gtk::Button::from_icon_name("object-rotate-right-symbolic");
+        rotate_right.set_widget_name("jwm-files-preview-rotate-right");
+        rotate_right.set_tooltip_text(Some("向右旋转 90°（仅预览，不修改文件）"));
+        crate::browser_chrome::accessible_text(&rotate_right, "向右旋转", None);
+        rotate_box.append(&rotate_left);
+        rotate_box.append(&rotate_right);
+        bar.append(&rotate_box);
+
         let image_size = gtk::ToggleButton::with_label("原始尺寸（100%）");
         image_size.set_tooltip_text(Some("按图像原始大小显示（GTK 逻辑像素）"));
         image_size.set_visible(false);
@@ -1275,6 +1649,48 @@ impl PreviewState {
         bar.append(&open_button);
         header.append(&bar);
         layout.append(&header);
+
+        let find_revealer = gtk::Revealer::new();
+        find_revealer.set_widget_name("jwm-files-preview-find");
+        find_revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        find_bar.add_css_class("jwm-preview-find-bar");
+        let find_entry = gtk::SearchEntry::new();
+        find_entry.set_widget_name("jwm-files-preview-find-entry");
+        find_entry.set_placeholder_text(Some("在预览中查找…"));
+        find_entry.set_hexpand(true);
+        let find_count = gtk::Label::new(None);
+        find_count.set_widget_name("jwm-files-preview-find-count");
+        find_count.add_css_class("dim-label");
+        find_count.add_css_class("jwm-numeric");
+        let find_nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        find_nav.add_css_class("linked");
+        let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
+        find_prev.set_tooltip_text(Some("上一个匹配（Shift+Enter）"));
+        let find_next = gtk::Button::from_icon_name("go-down-symbolic");
+        find_next.set_tooltip_text(Some("下一个匹配（Enter）"));
+        find_nav.append(&find_prev);
+        find_nav.append(&find_next);
+        let find_close = gtk::Button::from_icon_name("window-close-symbolic");
+        find_close.add_css_class("flat");
+        find_close.set_tooltip_text(Some("关闭查找（Esc）"));
+        find_bar.append(&find_entry);
+        find_bar.append(&find_count);
+        find_bar.append(&find_nav);
+        find_bar.append(&find_close);
+        find_revealer.set_child(Some(&find_bar));
+        layout.append(&find_revealer);
+
+        let archive_filter_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        archive_filter_bar.add_css_class("jwm-preview-find-bar");
+        archive_filter_bar.set_visible(false);
+        let archive_filter = gtk::SearchEntry::new();
+        archive_filter.set_widget_name("jwm-files-preview-archive-filter");
+        archive_filter.set_placeholder_text(Some("筛选归档条目（按路径名）…"));
+        archive_filter.set_hexpand(true);
+        archive_filter_bar.append(&archive_filter);
+        layout.append(&archive_filter_bar);
+
         let text = gtk::TextView::builder()
             .monospace(true)
             .editable(false)
@@ -1375,13 +1791,165 @@ impl PreviewState {
         let weak = window.downgrade();
         let choices = [
             source_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            wrap_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            find_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            copy_text.upcast_ref::<gtk::Widget>().downgrade(),
+            rotate_left.upcast_ref::<gtk::Widget>().downgrade(),
+            rotate_right.upcast_ref::<gtk::Widget>().downgrade(),
             image_size.upcast_ref::<gtk::Widget>().downgrade(),
             previous.upcast_ref::<gtk::Widget>().downgrade(),
             next.upcast_ref::<gtk::Widget>().downgrade(),
             extract.upcast_ref::<gtk::Widget>().downgrade(),
             open_button.upcast_ref::<gtk::Widget>().downgrade(),
         ];
+        let view = View {
+            window_cookie: cookie,
+            window: window.downgrade(),
+            heading: heading.downgrade(),
+            meta: meta.downgrade(),
+            previous: previous.downgrade(),
+            next: next.downgrade(),
+            extract: extract.downgrade(),
+            copy_text: copy_text.downgrade(),
+            wrap_toggle: wrap_toggle.downgrade(),
+            find_toggle: find_toggle.downgrade(),
+            find: PreviewFind {
+                revealer: find_revealer.downgrade(),
+                entry: find_entry.downgrade(),
+                count: find_count.downgrade(),
+                matches: Rc::default(),
+                current: Rc::default(),
+            },
+            archive_filter_bar: archive_filter_bar.downgrade(),
+            archive_filter: archive_filter.downgrade(),
+            archive: Rc::default(),
+            notice: notice.downgrade(),
+            text: text.downgrade(),
+            text_scroll: scroll.downgrade(),
+            image: ImageView {
+                viewport: area.downgrade(),
+                stack: image_stack.downgrade(),
+                fit: image_fit.downgrade(),
+                original: image_original.downgrade(),
+                scroll: image_scroll.downgrade(),
+                size_button: image_size.downgrade(),
+                rotate_box: rotate_box.downgrade(),
+                rotation: Rc::new(Cell::new(0)),
+                fit_raster: Rc::default(),
+                original_raster: Rc::default(),
+            },
+            source_toggle: source_toggle.downgrade(),
+            body: Rc::default(),
+        };
+
+        wrap_toggle.connect_toggled({
+            let text = text.downgrade();
+            move |toggle| {
+                if let Some(text) = text.upgrade() {
+                    text.set_wrap_mode(if toggle.is_active() {
+                        gtk::WrapMode::WordChar
+                    } else {
+                        gtk::WrapMode::None
+                    });
+                }
+            }
+        });
+        copy_text.connect_clicked({
+            let view = view.clone();
+            move |button| {
+                let copied = view
+                    .body
+                    .borrow()
+                    .as_ref()
+                    .map(|body| body.source.text.clone())
+                    .or_else(|| {
+                        view.text.upgrade().map(|text| {
+                            let buf = text.buffer();
+                            buf.text(&buf.start_iter(), &buf.end_iter(), false)
+                                .to_string()
+                        })
+                    });
+                if let Some(content) = copied {
+                    gtk::prelude::WidgetExt::display(button)
+                        .clipboard()
+                        .set_text(&content);
+                    button.set_icon_name("object-select-symbolic");
+                    let weak = button.downgrade();
+                    glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                        if let Some(button) = weak.upgrade() {
+                            button.set_icon_name("edit-copy-symbolic");
+                        }
+                    });
+                }
+            }
+        });
+        for (button, delta) in [(&rotate_left, 3u8), (&rotate_right, 1u8)] {
+            let image = view.image.clone();
+            button.connect_clicked(move |_| image.rotate(delta));
+        }
+        find_toggle.connect_clicked({
+            let find = view.find.clone();
+            move |_| {
+                if find.is_open() {
+                    find.reset();
+                } else {
+                    find.open();
+                }
+            }
+        });
+        find_close.connect_clicked({
+            let find = view.find.clone();
+            move |_| find.reset()
+        });
+        find_entry.connect_search_changed({
+            let (find, text) = (view.find.clone(), text.downgrade());
+            move |entry| {
+                if let Some(text) = text.upgrade() {
+                    find.run(&text, entry.text().as_str());
+                }
+            }
+        });
+        find_entry.connect_activate({
+            let (find, text) = (view.find.clone(), text.downgrade());
+            move |_| {
+                if let Some(text) = text.upgrade() {
+                    find.step(&text, true);
+                }
+            }
+        });
+        {
+            let find_keys = gtk::EventControllerKey::new();
+            let (find, text) = (view.find.clone(), text.downgrade());
+            find_keys.connect_key_pressed(move |_, key, _, modifiers| {
+                if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+                    && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                {
+                    if let Some(text) = text.upgrade() {
+                        find.step(&text, false);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            find_entry.add_controller(find_keys);
+        }
+        for (button, forward) in [(&find_prev, false), (&find_next, true)] {
+            let (find, text) = (view.find.clone(), text.downgrade());
+            button.connect_clicked(move |_| {
+                if let Some(text) = text.upgrade() {
+                    find.step(&text, forward);
+                }
+            });
+        }
+        archive_filter.connect_search_changed({
+            let view = view.clone();
+            move |entry| view.paint_archive(entry.text().as_str())
+        });
+
         let zoomed = image_size.downgrade();
+        let find_for_keys = view.find.clone();
+        let find_toggle_for_keys = find_toggle.downgrade();
+        let archive_filter_for_keys = archive_filter.downgrade();
         let preview = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, code, modifiers| {
             let generation = || {
@@ -1391,6 +1959,49 @@ impl PreviewState {
                     .unwrap_or(0)
             };
             race::popup_key(cookie, key, code, modifiers, generation);
+            if matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::F)
+                && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK,
+                )
+            {
+                if find_toggle_for_keys
+                    .upgrade()
+                    .is_some_and(|button| button.is_visible())
+                {
+                    find_for_keys.open();
+                    return glib::Propagation::Stop;
+                }
+                if let Some(filter) = archive_filter_for_keys
+                    .upgrade()
+                    .filter(|entry| entry.is_mapped())
+                {
+                    filter.grab_focus();
+                    filter.select_region(0, -1);
+                    return glib::Propagation::Stop;
+                }
+            }
+            let editing_search = find_for_keys.has_focus()
+                || archive_filter_for_keys
+                    .upgrade()
+                    .is_some_and(|entry| entry.has_focus());
+            if key == gtk::gdk::Key::Escape
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
+                )
+            {
+                if find_for_keys.is_open() {
+                    find_for_keys.reset();
+                    return glib::Propagation::Stop;
+                }
+                if let Some(filter) = archive_filter_for_keys
+                    .upgrade()
+                    .filter(|entry| entry.is_mapped() && !entry.text().is_empty())
+                {
+                    filter.set_text("");
+                    return glib::Propagation::Stop;
+                }
+            }
             let step_page = matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
                 && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.intersects(
@@ -1398,7 +2009,8 @@ impl PreviewState {
                         | gtk::gdk::ModifierType::SHIFT_MASK
                         | gtk::gdk::ModifierType::SUPER_MASK,
                 );
-            let step_arrow = matches!(key, gtk::gdk::Key::Left | gtk::gdk::Key::Right)
+            let step_arrow = !editing_search
+                && matches!(key, gtk::gdk::Key::Left | gtk::gdk::Key::Right)
                 && (modifiers == gtk::gdk::ModifierType::ALT_MASK
                     || (modifiers.is_empty()
                         && !zoomed
@@ -1411,10 +2023,11 @@ impl PreviewState {
                 }
                 return glib::Propagation::Stop;
             }
-            let focused_control = choices
-                .iter()
-                .filter_map(glib::WeakRef::upgrade)
-                .any(|button| button.is_mapped() && button.has_focus());
+            let focused_control = editing_search
+                || choices
+                    .iter()
+                    .filter_map(glib::WeakRef::upgrade)
+                    .any(|button| button.is_mapped() && button.has_focus());
             // Let GTK activate the focused control instead of closing the preview.
             let dismiss =
                 key == gtk::gdk::Key::Escape || (key == gtk::gdk::Key::space && !focused_control);
@@ -1432,28 +2045,6 @@ impl PreviewState {
         });
         window.add_controller(keys);
         race::observe_window(&window, cookie, 2);
-        let view = View {
-            window_cookie: cookie,
-            window: window.downgrade(),
-            heading: heading.downgrade(),
-            meta: meta.downgrade(),
-            previous: previous.downgrade(),
-            next: next.downgrade(),
-            extract: extract.downgrade(),
-            notice: notice.downgrade(),
-            text: text.downgrade(),
-            text_scroll: scroll.downgrade(),
-            image: ImageView {
-                viewport: area.downgrade(),
-                stack: image_stack.downgrade(),
-                fit: image_fit.downgrade(),
-                original: image_original.downgrade(),
-                scroll: image_scroll.downgrade(),
-                size_button: image_size.downgrade(),
-            },
-            source_toggle: source_toggle.downgrade(),
-            body: Rc::default(),
-        };
         source_toggle.connect_toggled({
             let view = view.clone();
             move |button| view.paint_body(button.is_active())
@@ -1637,6 +2228,25 @@ mod tests {
         let reopened = generation.next();
         assert!(!generation.accepts(latest));
         assert!(generation.accepts(reopened));
+    }
+
+    #[test]
+    fn text_find_and_rgba_rotation_handle_unicode_and_four_turns() {
+        let matches = find_text_matches("Alpha 中文 alpha BETA", "alpha");
+        assert_eq!(matches, vec![(0, 5), (9, 14)]);
+        assert!(find_text_matches("hello", "").is_empty());
+
+        // 2x1 RGBA image: pixel (0,0)=R, pixel (1,0)=G
+        let src = [255, 0, 0, 255, 0, 255, 0, 255];
+        let (w1, h1, r1) = rotate_rgba(2, 1, &src, 1);
+        assert_eq!((w1, h1), (1, 2));
+        assert_eq!(r1, [255, 0, 0, 255, 0, 255, 0, 255]);
+        let (w2, h2, r2) = rotate_rgba(w1, h1, &r1, 1);
+        assert_eq!((w2, h2), (2, 1));
+        assert_eq!(r2, [0, 255, 0, 255, 255, 0, 0, 255]);
+        let (w4, h4, r4) = rotate_rgba(w2, h2, &r2, 2);
+        assert_eq!((w4, h4), (2, 1));
+        assert_eq!(r4, src);
     }
 
     #[test]

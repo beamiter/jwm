@@ -108,6 +108,10 @@ fn show(
         names.push("open-with");
         open.append(Some("打开方式…"), Some("row.open-with"));
     }
+    if single && kind == FileKind::Symlink {
+        names.push("reveal-symlink-target");
+        open.append(Some("定位链接目标"), Some("row.reveal-symlink-target"));
+    }
     if open.n_items() != 0 {
         sections.push(open);
     }
@@ -132,6 +136,10 @@ fn show(
         }
         item.append(Some("重命名…"), Some("row.rename"));
         item.append(Some("复制完整路径"), Some("row.copy-item-path"));
+        if kind != FileKind::Other {
+            names.push("new-symlink");
+            item.append(Some("创建符号链接…"), Some("row.new-symlink"));
+        }
     }
     if can_duplicate {
         names.push("duplicate-file");

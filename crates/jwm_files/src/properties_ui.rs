@@ -1,6 +1,6 @@
 //! Read-only metadata for native items. Never follows the last symlink.
 use crate::{
-    browser_chrome, checksum_ui, device_release, directory_usage_ui, native_path,
+    browser_chrome, checksum_ui, device_release, directory_usage_ui, native_path, permissions_ui,
     row_model::FileRowModel, selection,
 };
 use gtk::prelude::*;
@@ -34,7 +34,7 @@ fn native_identity(info: &gio::FileInfo) -> Option<FileIdentity> {
     })
 }
 
-fn format_symbolic_mode(mode: u32) -> String {
+pub(super) fn format_symbolic_mode(mode: u32) -> String {
     let mut text = String::with_capacity(9);
     for (shift, special, upper, lower) in [
         (6, 0o4000u32, 'S', 's'),
@@ -172,6 +172,7 @@ fn append_item(
     gtk::Label,
     std::rc::Rc<directory_usage_ui::Section>,
     std::rc::Rc<checksum_ui::Section>,
+    std::rc::Rc<permissions_ui::Section>,
 ) {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     card.add_css_class("jwm-property-card");
@@ -227,8 +228,33 @@ fn append_item(
     card.append(&detail);
     let usage = directory_usage_ui::Section::attach(panel, &card, path);
     let checksum = checksum_ui::Section::attach(panel, &card, path);
+    let permissions = permissions_ui::Section::attach(panel, &card, path, &detail);
     layout.append(&card);
-    (detail, usage, checksum)
+    (detail, usage, checksum, permissions)
+}
+
+fn enable_sections(
+    info: &gio::FileInfo,
+    usage: &directory_usage_ui::Section,
+    checksum: &checksum_ui::Section,
+    permissions: &permissions_ui::Section,
+) {
+    if let Some(identity) = native_identity(info) {
+        let kind = info.file_type();
+        match kind {
+            gio::FileType::Directory => usage.enable(identity),
+            gio::FileType::Regular => checksum.enable(identity),
+            _ => {}
+        }
+        if matches!(kind, gio::FileType::Regular | gio::FileType::Directory)
+            && info.has_attribute("unix::mode")
+            && info.has_attribute("unix::uid")
+            && info.attribute_uint32("unix::uid") == jwm_file_core::current_effective_uid()
+        {
+            let mode = info.attribute_uint32("unix::mode") & 0o7777;
+            permissions.enable(identity, mode, kind == gio::FileType::Regular);
+        }
+    }
 }
 
 fn finish_panel(panel: &gtk::Window, layout: &gtk::Box) {
@@ -272,15 +298,9 @@ pub(super) fn show_resolved(
         if index != 0 {
             layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         }
-        let (detail, usage, checksum) = append_item(&panel, &layout, &path, grouped);
+        let (detail, usage, checksum, permissions) = append_item(&panel, &layout, &path, grouped);
         detail.set_text(&render(&info));
-        if let Some(identity) = native_identity(&info) {
-            match info.file_type() {
-                gio::FileType::Directory => usage.enable(identity),
-                gio::FileType::Regular => checksum.enable(identity),
-                _ => {}
-            }
-        }
+        enable_sections(&info, &usage, &checksum, &permissions);
     }
     finish_panel(&panel, &layout);
     panel.present();
@@ -297,7 +317,7 @@ pub(super) fn show(
         return false;
     }
     let (panel, layout) = panel(app, parent);
-    let (detail, usage, checksum) = append_item(&panel, &layout, path, false);
+    let (detail, usage, checksum, permissions) = append_item(&panel, &layout, path, false);
     finish_panel(&panel, &layout);
     let cancel = gio::Cancellable::new();
     panel.connect_close_request({
@@ -327,13 +347,7 @@ pub(super) fn show(
                     Ok(info)
                         if expected.is_none_or(|expected| identity_matches(&info, expected)) =>
                     {
-                        if let Some(identity) = native_identity(&info) {
-                            match info.file_type() {
-                                gio::FileType::Directory => usage.enable(identity),
-                                gio::FileType::Regular => checksum.enable(identity),
-                                _ => {}
-                            }
-                        }
+                        enable_sections(&info, &usage, &checksum, &permissions);
                         render(&info)
                     }
                     Ok(_) => CHANGED.to_owned(),
