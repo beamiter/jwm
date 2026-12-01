@@ -255,6 +255,12 @@ fn native_4k60_presentation_has_bounded_qos_and_real_pixels() {
     let mut eos = false;
     let mut first_frame_seconds = None;
     let mut last_sample = Instant::now();
+    let thumbnailer = std::env::var_os("JWM_VIDEO_THUMBNAIL_PROBE").map(|_| {
+        jwm_video::thumbnail::Thumbnailer::with_executable(env!("CARGO_BIN_EXE_jwm-video").into())
+            .unwrap()
+    });
+    let mut thumbnail_requested = false;
+    let mut thumbnail_probe = None;
     engine.open(&path).unwrap();
     while !eos && started.elapsed() < Duration::from_secs(25) {
         for _ in 0..8 {
@@ -280,11 +286,36 @@ fn native_4k60_presentation_has_bounded_qos_and_real_pixels() {
             picture.set_paintable(Some(&current));
             observed_paintable = current;
         }
+        if let Some(worker) = &thumbnailer {
+            if !thumbnail_requested && engine.decoded_frames() >= 60 {
+                worker.request(&engine, 3.).unwrap();
+                thumbnail_requested = true;
+            }
+            if let Some(frame) = worker.poll(&engine) {
+                let frame = frame.unwrap();
+                let index = (45 * 160 + 80) * 4;
+                assert!(
+                    frame.rgba[index] > 240
+                        && frame.rgba[index + 1] < 10
+                        && frame.rgba[index + 2] < 10
+                );
+                assert!((frame.actual_seconds - 3.).abs() < 0.04);
+                thumbnail_probe = Some(
+                    serde_json::json!({"requested":3,"actual":frame.actual_seconds,"rgb":&frame.rgba[index..index+3]}),
+                );
+            }
+        }
         if last_sample.elapsed() > Duration::from_millis(100) {
             peak_rss = peak_rss.max(rss());
             last_sample = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+    if thumbnailer.is_some() {
+        assert!(
+            thumbnail_probe.is_some(),
+            "independent 4K thumbnail must arrive during playback"
+        );
     }
     let wall = started.elapsed().as_secs_f64();
     let cpu_seconds = cpu() - cpu_start;
@@ -321,7 +352,7 @@ fn native_4k60_presentation_has_bounded_qos_and_real_pixels() {
         .get((intervals.len() * 95).div_ceil(100).saturating_sub(1))
         .copied();
     let decoder_memory = engine.decoder_memory_witness();
-    let mut report = serde_json::json!({"decoder_allocator_types":decoder_memory.0,"non_gl_decoder_buffers":decoder_memory.1,"fixture":{"width":3840,"height":2160,"fps":60,"frames":360,"seconds":6},
+    let mut report = serde_json::json!({"timeline_thumbnail":thumbnail_probe,"decoder_allocator_types":decoder_memory.0,"non_gl_decoder_buffers":decoder_memory.1,"fixture":{"width":3840,"height":2160,"fps":60,"frames":360,"seconds":6},
         "expected_decoder":expected,"active_decoders":capabilities.active_video_decoders,"decoder_caps":capabilities.active_video_decoder_caps,
         "sink_caps":engine.native_caps().map(|caps|caps.to_string()),"presentation":engine.presentation_description(),
         "wall_seconds":wall,"engine_construction_seconds":construction_seconds,"first_frame_seconds":first_frame_seconds,"process_cpu_seconds":cpu_seconds,"initial_rss_bytes":initial_rss,"peak_rss_bytes":peak_rss,

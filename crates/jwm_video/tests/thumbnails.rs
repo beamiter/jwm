@@ -1,0 +1,288 @@
+use jwm_video::{
+    Engine,
+    thumbnail::{Thumbnail, Thumbnailer},
+};
+use std::{
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+fn movie(path: &Path, color: &str) {
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:size=320x180:rate=30"),
+                "-t",
+                "4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+fn pump(engine: &Engine) {
+    for event in engine.events() {
+        event.unwrap();
+    }
+}
+fn until(engine: &Engine, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        pump(engine);
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("player readiness timed out")
+}
+fn preview(worker: &Thumbnailer, engine: &Engine) -> Thumbnail {
+    let began = Instant::now();
+    loop {
+        pump(engine);
+        if let Some(frame) = worker.poll(engine) {
+            return frame.unwrap();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "preview result timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn center(frame: &Thumbnail) -> [u8; 3] {
+    let i = (frame.height as usize / 2 * frame.width as usize + frame.width as usize / 2) * 4;
+    [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]
+}
+#[test]
+#[ignore = "requires ffmpeg and real GStreamer decoding"]
+fn pinned_worker_real_tiles_latest_request_and_source_guard() {
+    let root = std::env::temp_dir().join(format!("jwm-thumbnail-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let moviepath = root.join("tiles.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=320x180:rate=30:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:size=320x180:rate=30:duration=2",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[out]",
+                "-map",
+                "[out]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&moviepath)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let av = root.join("with-audio.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&moviepath)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-t",
+                "4"
+            ])
+            .arg(&av)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::rename(&av, &moviepath).unwrap();
+    let engine = Engine::new(true).unwrap();
+    engine.set_software_decoding(true).unwrap();
+    engine.open(&moviepath).unwrap();
+    until(&engine, || engine.decoded_frames() > 0);
+    engine.pause().unwrap();
+    until(&engine, || engine.is_paused());
+    engine.seek(0.5).unwrap();
+    until(&engine, || {
+        engine.is_paused() && (engine.position() - 0.5).abs() < 0.05
+    });
+    engine.set_playback_speed(2.).unwrap();
+    until(&engine, || {
+        engine.is_paused()
+            && engine
+                .last_sink_frame()
+                .is_some_and(|frame| (frame.rate - 2.).abs() < 0.001)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    pump(&engine);
+    let cue = root.join("selected.srt");
+    std::fs::write(&cue, b"1\n00:00:00,000 --> 00:00:04,000\nSELECTED CUE\n\n").unwrap();
+    engine.load_subtitle(&cue).unwrap();
+    until(&engine, || {
+        !engine.subtitles_loading() && engine.is_paused() && engine.last_sink_frame().is_some()
+    });
+    let began = Instant::now();
+    loop {
+        match engine.set_subtitle_delay(0.25) {
+            Ok(()) => break,
+            Err(error) if error.starts_with("Wait") && began.elapsed() < Duration::from_secs(4) => {
+                pump(&engine);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    pump(&engine);
+    let selected = engine.selected_subtitle();
+    let audio = engine.selected_audio();
+    let uri = engine.external_subtitle_uri();
+    assert!(selected.is_some());
+    assert_eq!(audio, 0);
+    let before = engine.position();
+    let mut worker = Thumbnailer::with_executable(env!("CARGO_BIN_EXE_jwm-video").into()).unwrap();
+    worker.request(&engine, 1.).unwrap();
+    let red = preview(&worker, &engine);
+    assert_eq!((red.width, red.height), (160, 90));
+    assert_eq!(red.rgba.len(), 57600);
+    assert!((red.actual_seconds - 1.).abs() < 0.04);
+    assert!(center(&red)[0] > 240 && center(&red)[2] < 10);
+    println!(
+        "THUMBNAIL red requested=1 actual={} rgb={:?}",
+        red.actual_seconds,
+        center(&red)
+    );
+    worker.request(&engine, 3.).unwrap();
+    let blue = preview(&worker, &engine);
+    assert!((blue.actual_seconds - 3.).abs() < 0.04);
+    assert!(center(&blue)[2] > 240 && center(&blue)[0] < 10);
+    println!(
+        "THUMBNAIL blue requested=3 actual={} rgb={:?}",
+        blue.actual_seconds,
+        center(&blue)
+    );
+    assert!(engine.is_paused());
+    assert_eq!(engine.playback_speed(), 2.);
+    assert_eq!(engine.selected_subtitle(), selected);
+    assert_eq!(engine.selected_audio(), audio);
+    assert_eq!(engine.external_subtitle_uri(), uri);
+    assert_eq!(engine.subtitle_delay(), 0.25);
+    assert!(
+        !red.rgba
+            .chunks_exact(4)
+            .any(|pixel| pixel[..3].iter().all(|channel| *channel > 200))
+    );
+    assert!(
+        (engine.position() - before).abs() < 0.05,
+        "main position changed {before}→{}",
+        engine.position()
+    );
+    worker.request(&engine, 3.).unwrap();
+    worker.request(&engine, 1.).unwrap();
+    assert!(center(&preview(&worker, &engine))[0] > 240);
+    worker.request(&engine, 3.).unwrap();
+    worker.cancel();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(worker.poll(&engine).is_none());
+    let old = engine.source_generation().unwrap();
+    let green = root.join("green.mp4");
+    movie(&green, "lime");
+    worker.request(&engine, 3.).unwrap();
+    engine.open(&green).unwrap();
+    until(&engine, || engine.decoded_frames() > 0);
+    assert!(engine.seek_for_source(old, 2.).is_err());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(worker.poll(&engine).is_none());
+    worker.request(&engine, 1.).unwrap();
+    let frame = preview(&worker, &engine);
+    assert!(center(&frame)[1] > 240 && center(&frame)[0] < 10);
+    engine.pause().unwrap();
+    until(&engine, || engine.is_paused());
+    let sleeper = root.join("sleep-worker");
+    std::fs::write(&sleeper, b"#!/bin/sh\nexec sleep 10\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bounded = Thumbnailer::with_executable(sleeper).unwrap();
+    bounded.request(&engine, 1.).unwrap();
+    let began = Instant::now();
+    let error = loop {
+        if let Some(result) = bounded.poll(&engine) {
+            break result.unwrap_err();
+        }
+        assert!(began.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(error.contains("timed out"));
+    println!("THUMBNAIL_BOUND timeout_ms={}", began.elapsed().as_millis());
+    let queued = Instant::now();
+    bounded.revalidate(&engine).unwrap();
+    assert!(queued.elapsed() < Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    bounded.shutdown();
+    assert!(began.elapsed() < Duration::from_millis(50));
+    assert!(bounded.request(&engine, 1.).is_err());
+    println!(
+        "THUMBNAIL_BOUND cancel_join_ms={}",
+        began.elapsed().as_millis()
+    );
+    let replacement = root.join("replacement.mp4");
+    movie(&replacement, "blue");
+    std::fs::rename(&replacement, &green).unwrap();
+    worker.request(&engine, 1.).unwrap();
+    let began = Instant::now();
+    loop {
+        if let Some(result) = worker.poll(&engine) {
+            assert!(result.is_err());
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.shutdown();
+    engine.shutdown().unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(root).unwrap();
+}

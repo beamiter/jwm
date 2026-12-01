@@ -398,3 +398,40 @@ GST_GL_WINDOW=invalid GIO_USE_VFS=local GTK_USE_PORTAL=0 \
 
 It requires an observable recovery diagnostic, negotiated host output, preserved
 playing state and actual green GTK/GSK pixels.
+
+Hover over the seek bar to preview an independently decoded 160×90 video frame.
+The popover shows the decoded media time. Hovering preserves the active player's
+position, rate, audio, subtitle selection and MPRIS identity. Preview tiles show
+raw video without subtitle overlays. Clicking the bar continues to use the normal
+seek action, bound to the source generation whose range was displayed.
+
+Each window has one extraction child, one latest queued request and one result.
+The same loaded Linux executable is launched through `/proc/self/exe`, so replacing
+its installation path does not substitute a different worker. The selected file
+is inherited as a descriptor. Its stored version and path are checked in the
+child before and after decoding. Source setup rejects a redirect away from that
+descriptor. Results carry generation/version tags, and a held tile is revalidated
+asynchronously. GTK request and delivery perform memory-only checks rather than
+filesystem metadata operations.
+
+Extraction is software-only and disables audio and subtitles. Output is bounded
+to 57,600 RGBA bytes, with a two-second deadline, two CPU seconds, 512 MiB data and
+2 GiB address limits. Cancellation keeps an exiting child in its slot until it
+retires. Window shutdown cancels and detaches the supervisor rather than waiting
+for filesystem I/O. The child has a private process group and parent-death signal.
+No thumbnail files or playback-history records are created by this feature.
+
+```sh
+GIO_USE_VFS=local cargo +1.92.0 test --locked \
+  --manifest-path crates/jwm_video/Cargo.toml --test thumbnails \
+  -- --ignored --nocapture
+python3 crates/jwm_video/tests/gtk-thumbnails.py --binary /path/to/jwm-video
+JWM_VIDEO_THUMBNAIL_PROBE=1 python3 crates/jwm_video/tests/wayland-presentation.py \
+  --test-target presentation --decoder nvh264sldec --expect-renderer NVIDIA \
+  --evidence-dir /tmp/video-thumbnail-4k
+```
+
+The owned GUI probe checks actual popover pixels separately from the paused
+background, executable replacement, changed-file invalidation and child-slot
+retirement. The optional 4K gate extracts a real thumbnail during native playback
+and retains the 360-frame, zero-drop and actual GL allocator requirements.
