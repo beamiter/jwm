@@ -292,7 +292,22 @@ local ok,err=pcall(function()
     assert(#commands==step_count,'do not step forward past EOF')
     bindings['Alt+LEFT']()
     assert(commands[#commands][1]=='frame-back-step','can back-step from held EOF')
-    props['eof-reached']=false; props['loop-file']='no'; defer_frame_step=false
+    props['eof-reached']=false
+    bindings['Alt+RIGHT']()
+    assert(not props.pause and props['keep-open']=='always','decoder step is still pending')
+    local canceled_poll=one_shots[#one_shots]
+    bindings['Ctrl+Alt+s']() -- Frame -> Full
+    bindings['Alt+LEFT']() -- ordinary seek cancels a pending frame step
+    assert(commands[#commands][1]=='seek' and props.pause,'the replacement seek stays paused')
+    assert(props['keep-open']=='no' and props['loop-file']=='inf','the replacement seek restores EOF options')
+    local poll_count=#one_shots
+    canceled_poll()
+    assert(#one_shots==poll_count,'the canceled step cannot schedule another poll')
+    bindings['Ctrl+Alt+s'](); bindings['Ctrl+Alt+s']()
+    bindings['Alt+RIGHT']()
+    assert(commands[#commands][1]=='frame-step' and not props.pause,'a later frame step is accepted')
+    set('pause',true)
+    props['loop-file']='no'; defer_frame_step=false
     props['time-pos']=prior_time
     props['track-list']={{type='video',id=1,selected=true,albumart=true}}
     observers['track-list']()

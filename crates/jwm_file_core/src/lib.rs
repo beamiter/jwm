@@ -34,6 +34,8 @@ mod move_intent;
 mod name_find;
 mod native_display;
 #[cfg(target_os = "linux")]
+mod permissions;
+#[cfg(target_os = "linux")]
 mod preview;
 #[cfg(target_os = "linux")]
 mod rename;
@@ -96,7 +98,7 @@ pub use copy_journal_storage::{
     select_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
 #[cfg(target_os = "linux")]
-pub use create_archive::create_tar_gz;
+pub use create_archive::{create_tar_gz, create_zip};
 pub use directory_order::DirectoryOrder;
 #[cfg(target_os = "linux")]
 pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
@@ -109,7 +111,10 @@ pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
 pub use local::{IndexedLocation, ListedDirectory, ObservedDirectory, ObservedListedDirectory};
 #[cfg(target_os = "linux")]
-pub use mkdir::{DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome, PinnedDocument};
+pub use mkdir::{
+    DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome, PinnedDocument,
+    ResolvedSymlinkTarget,
+};
 #[cfg(target_os = "linux")]
 pub use move_file::{
     FolderMoveError, FolderMoveOutcome, FolderMoveSource, MoveAcrossError, MoveAcrossOutcome,
@@ -128,6 +133,8 @@ pub use move_intent::{
 };
 pub use name_find::NameQuery;
 pub use native_display::{display_contains, display_native_name, fold_display_query};
+#[cfg(target_os = "linux")]
+pub use permissions::{PermissionError, current_effective_uid, set_permissions_at};
 #[cfg(target_os = "linux")]
 pub use preview::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewDecodeTimings, PreviewError, PreviewFormat,

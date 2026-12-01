@@ -490,7 +490,11 @@ owner and group, along with a one-click copy-path button. Symbolic links show
 their recorded targets. For a regular file, choose **计算 SHA-256** to compute
 its digest off the UI thread with identity verification, cancellation, and
 one-click copy; closing the panel or detaching the device cancels an active
-hash. For a group, Files reads and checks every selected item's
+hash. For owned regular files and directories, the panel also provides a safe
+permissions editor (quick **允许作为程序执行** toggle for files plus a 3×3
+Owner/Group/Others `rwx` matrix with live octal/symbolic preview) that applies
+standard mode bits off the UI thread after verifying file identity without
+following symlinks. For a group, Files reads and checks every selected item's
 identity before opening one panel. Changing the selection or leaving the
 current view cancels the pending group.
 
@@ -661,12 +665,14 @@ Files creates a folder beside the archive. For example, extracting
 and xz-compressed TAR archives. Password-protected ZIP archives require an
 external application.
 
-Select files or folders and choose **压缩为 .tar.gz** to create an archive in
-the current directory. A single selection supplies the archive name. Multiple
-selections produce `归档.tar.gz`. Hidden files and empty directories are
-included. Both operations support regular files and folders and report an
-error for links or special files. Use **取消** in the transfer queue to stop
-an active archive operation before publication.
+Select files or folders and choose **压缩为 .tar.gz** or **压缩为 .zip** to
+create an archive in the current directory. A single selection supplies the
+archive name. Multiple selections produce `归档.tar.gz` or `归档.zip`. Hidden
+files and empty directories are included. Both operations support regular files
+and folders, verify source identities, publish atomically without overwriting
+existing names, automatically reveal the created archive, and report an error
+for links or special files. Use **取消** in the transfer queue to stop an
+active archive operation before publication.
 
 ### Copy a folder
 
@@ -938,12 +944,16 @@ real terminal PTY and verify the held directory after a synthetic rename
 and replacement. These fixtures do not cover every configured terminal
 or physical Linux desktop.
 
-### New Folder and New Empty File
+### New Folder, New Empty File, and Symbolic Links
 
 **Ctrl+Shift+N** (toolbar, blank context menu, empty-folder view, or
-**操作 → 文件操作**) creates one named folder, and **Ctrl+Alt+N** creates one
-empty regular file (`O_CREAT | O_EXCL | O_NOFOLLOW`) in the currently opened
-Linux directory. Both dialogs show live inline validation hints for invalid
+**操作 → 文件操作**) creates one named folder, **Ctrl+Alt+N** creates one
+empty regular file (`O_CREAT | O_EXCL | O_NOFOLLOW`), and **新建符号链接…**
+(or **创建符号链接…** on a selected row) creates a symbolic link (`symlinkat`,
+never replacing existing entries) in the currently opened Linux directory.
+Right-clicking a symbolic link also offers **定位链接目标**, which resolves the
+target off the UI thread and opens its containing folder with the target
+selected. All creation dialogs show live inline validation hints for invalid
 characters or existing sibling names. A worker uses the same directory handle as
 the scan, rejects a path that no longer points to that directory, rejects
 multiple path components, and never replaces an existing item. After creation,
@@ -1137,7 +1147,9 @@ watchers remain independent; expanded tree branches are not live-watched.
 
 ### Breadcrumb and desktop places
 
-The confirmed directory is shown as clickable path segments. The ellipsis
+The confirmed directory is shown as clickable path segments. Middle-clicking a
+breadcrumb segment or sidebar place opens that directory in a new tab, and
+right-clicking a breadcrumb offers **在新标签页打开** and **复制路径**. The ellipsis
 opens older ancestors when the path is deep. Labels may be shortened, but
 clicks use the underlying native path. **Ctrl+L** opens the address editor.
 With the cursor at the end of the path, **Tab** completes a matching local
@@ -1174,7 +1186,9 @@ measure filesystem latency or the time to present a frame.
 
 ### List and icon views
 
-Use the **视图** menu or Ctrl+1 (list) and Ctrl+2 (icons). Ctrl+H toggles hidden files. Both
+Use the **视图** menu or Ctrl+1 (list) and Ctrl+2 (icons). Ctrl+H toggles hidden files.
+Use **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or the **视图** popover's zoom controls
+to switch icon grid density between 75%, 100%, and 150%. Both
 views share the selection and exact action paths. **视图 → 显示大小和修改时间**
 adds details columns to the list. File size is shown for regular files.
 
@@ -1281,7 +1295,9 @@ replaced or the browser left its tab or directory, open a new preview
 to start stepping again.
 
 Reading happens off the UI thread through the selected directory and
-file identities, without opening links or special files. UTF-8 files
+file identities, without opening links or special files. Text previews show
+line count in the header and offer one-click text copy, a **自动换行** toggle,
+and in-preview case-insensitive search (**Ctrl+F**). UTF-8 files
 ending in `.md` or `.markdown` use the same inert Markdown formatting
 as JWM Notes, and **查看源码** switches to the exact source prefix.
 With that button focused, Space switches between source and rendering.
@@ -1289,7 +1305,9 @@ HTML is escaped; links and images never load external resources. Other
 UTF-8 files, including TSX, remain plain text. Supported ZIP and TAR archives
 (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`) open a
 read-only bounded member listing (up to 500 entries) inside Quick Preview with
-a direct **解压到当前文件夹** button, without extracting files to disk.
+live path filtering and a direct **解压到当前文件夹** button, without extracting
+files to disk. Image previews also support non-destructive 90° in-memory
+rotation.
 The preview does not
 execute any file and reports when only a truncated prefix is shown.
 Image, WAV, and archive previews use separate format-specific paths. Video preview

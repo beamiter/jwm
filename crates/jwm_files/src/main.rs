@@ -55,6 +55,7 @@ mod path_completion;
 mod path_completion_acceptance;
 mod path_completion_ui;
 mod path_query;
+mod permissions_ui;
 mod popup_list;
 mod preview_race;
 mod preview_ui;
@@ -187,9 +188,9 @@ impl Browser {
         self.pending.as_ref().map_or_else(
             || self.current_tab_destination(),
             |(_, destination)| match destination {
-                Destination::Refresh { path, .. } | Destination::RefreshReveal { path, .. } => {
-                    Destination::Visit(path.clone())
-                }
+                Destination::Refresh { path, .. }
+                | Destination::RefreshReveal { path, .. }
+                | Destination::VisitReveal { path, .. } => Destination::Visit(path.clone()),
                 Destination::NewTab { .. }
                 | Destination::NewTabs { .. }
                 | Destination::RevealTab { .. } => self.current_tab_destination(),
@@ -414,6 +415,7 @@ enum MutationOutcome {
     ArchiveOutput(OsString),
     NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
     NewFile(jwm_file_core::MakeDirectoryOutcome, OsString),
+    NewSymlink(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
     MoveWithStaging(PathBuf),
@@ -810,6 +812,203 @@ fn show_name_dialog(
     dialog.present();
     name.grab_focus();
     name.select_region(0, selection_end);
+}
+
+fn show_symlink_dialog(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    status: &gtk::Label,
+    prefill_target: Option<OsString>,
+) {
+    let (path, parent, existing_names, show_hidden) = {
+        let mut browser = state.borrow_mut();
+        if browser.mutation.is_some() || browser.dialog_open {
+            status.set_text("正在处理文件，请稍候。");
+            return;
+        }
+        let Some(parent) = browser.parent.clone().filter(|_| browser.pending.is_none()) else {
+            status.set_text("请先打开一个可读目录。");
+            return;
+        };
+        if let Some(activation) = browser.activation.take() {
+            activation.cancel.cancel();
+        }
+        browser.dialog_open = true;
+        let existing: std::collections::HashSet<OsString> = browser
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        (
+            browser.path().clone(),
+            parent,
+            existing,
+            browser.show_hidden,
+        )
+    };
+    let dialog = gtk::Dialog::builder()
+        .title("JWM Files · New Symlink")
+        .transient_for(window)
+        .modal(true)
+        .default_width(460)
+        .build();
+    dialog.add_css_class("jwm-browser");
+    dialog.add_button("取消", gtk::ResponseType::Cancel);
+    let accept = dialog.add_button("创建符号链接", gtk::ResponseType::Accept);
+    accept.add_css_class("suggested-action");
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_spacing(10);
+
+    let where_label = gtk::Label::new(Some(&format!(
+        "位置：{}",
+        jwm_file_core::display_native_name(path.as_os_str())
+    )));
+    where_label.add_css_class("dim-label");
+    where_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    where_label.set_xalign(0.0);
+    content.append(&where_label);
+
+    let name_caption = gtk::Label::new(Some("链接名称"));
+    name_caption.set_xalign(0.0);
+    name_caption.add_css_class("heading");
+    content.append(&name_caption);
+    let name = gtk::Entry::builder()
+        .placeholder_text("输入新符号链接名称")
+        .activates_default(true)
+        .build();
+    name.set_widget_name("jwm-files-symlink-name");
+    content.append(&name);
+
+    let target_caption = gtk::Label::new(Some("指向目标（相对路径或绝对路径）"));
+    target_caption.set_xalign(0.0);
+    target_caption.add_css_class("heading");
+    content.append(&target_caption);
+    let target_entry = gtk::Entry::builder()
+        .placeholder_text("例如：../config.toml 或 /usr/bin/env")
+        .activates_default(true)
+        .build();
+    target_entry.set_widget_name("jwm-files-symlink-target");
+    if let Some(ref prefill) = prefill_target
+        && let Some(text) = prefill.to_str()
+    {
+        target_entry.set_text(text);
+        let suggested = format!("{text} (link)");
+        name.set_text(&suggested);
+    }
+    content.append(&target_entry);
+
+    let hint = gtk::Label::new(None);
+    hint.set_widget_name("jwm-files-name-hint");
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.add_css_class("jwm-dialog-hint");
+    hint.set_visible(false);
+    content.append(&hint);
+    {
+        let hint = hint.downgrade();
+        let existing_names = Rc::new(existing_names);
+        name.connect_changed(move |entry| {
+            let Some(hint) = hint.upgrade() else { return };
+            let text = entry.text();
+            let raw = text.as_str();
+            let os = std::ffi::OsStr::new(raw);
+            let (message, class) = if raw.is_empty() {
+                (None, None)
+            } else if raw == "." || raw == ".." || raw.contains('/') || raw.contains('\0') {
+                (
+                    Some("链接名称不能包含 /，也不能为 . 或 .."),
+                    Some("jwm-hint-error"),
+                )
+            } else if existing_names.contains(os) {
+                (
+                    Some("当前目录已有同名项目，提交不会覆盖。"),
+                    Some("jwm-hint-warning"),
+                )
+            } else if raw.starts_with('.') && !show_hidden {
+                (
+                    Some("以 . 开头的名称为隐藏项目，创建后会自动显示隐藏项。"),
+                    None,
+                )
+            } else {
+                (None, None)
+            };
+            hint.remove_css_class("jwm-hint-error");
+            hint.remove_css_class("jwm-hint-warning");
+            if let Some(class) = class {
+                hint.add_css_class(class);
+            }
+            hint.set_text(message.unwrap_or(""));
+            hint.set_visible(message.is_some());
+        });
+    }
+
+    let (state, status) = (state.clone(), status.clone());
+    let (name_for_response, target_for_response) = (name.clone(), target_entry.clone());
+    dialog.connect_response(move |dialog, decision| {
+        let link_name = OsString::from(name_for_response.text().as_str());
+        let link_target = OsString::from(target_for_response.text().as_str());
+        dialog.destroy();
+        {
+            let mut browser = state.borrow_mut();
+            browser.dialog_open = false;
+            browser.wake.signal();
+        }
+        if decision != gtk::ResponseType::Accept {
+            return;
+        }
+        let mut browser = state.borrow_mut();
+        if browser.mutation.is_some()
+            || browser.pending.is_some()
+            || browser.path() != &path
+            || browser
+                .parent
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &parent))
+        {
+            status.set_text("目录已变化，未执行文件操作。");
+            return;
+        }
+        let (send, reply) = mpsc::sync_channel(1);
+        let dir = parent.clone();
+        let original_path = path.clone();
+        let operation = "创建符号链接";
+        let wake = browser.wake.clone();
+        match thread::Builder::new()
+            .name("jwm-file-symlink".into())
+            .spawn(move || {
+                let _notify = SignalOnDrop(wake);
+                let result = dir
+                    .create_symlink_synced_at(&original_path, &link_name, &link_target)
+                    .map(|outcome| MutationOutcome::NewSymlink(outcome, link_name))
+                    .map_err(|error| match error {
+                        jwm_file_core::MakeDirectoryError::InvalidName => {
+                            "链接名称或目标无效：名称不能包含 /，且目标不能为空。".to_string()
+                        }
+                        other => format_create_error(other),
+                    });
+                let _ = send.send(result);
+            }) {
+            Ok(_) => {
+                browser.mutation = Some(MutationWork {
+                    directory_identity: parent.identity(),
+                    path: path.clone(),
+                    operation,
+                    reply,
+                    copy: None,
+                });
+                status.set_text("正在创建符号链接…");
+            }
+            Err(error) => status.set_text(&format!("无法启动{operation}：{error}")),
+        }
+    });
+    dialog.present();
+    name.grab_focus();
+    name.select_region(0, -1);
 }
 
 fn start_scan(state: &Shared, path: PathBuf, address: &gtk::Entry, status: &gtk::Label) {
@@ -1227,6 +1426,7 @@ fn open_window_for_tabs(
         file_actions,
         hidden,
         view_toggle,
+        zoom_reset,
     } = browser_toolbar::Toolbar::new(initial_show_hidden, initial_icons);
     window.add_action(&gio::PropertyAction::new("show-hidden", &hidden, "active"));
     app.set_accels_for_action("win.show-hidden", &["<Control>h"]);
@@ -1298,7 +1498,7 @@ fn open_window_for_tabs(
     list.set_widget_name("jwm-files-list");
     let folder_drop_tiles =
         row_drag_enabled.then(|| Rc::new(drop_copy_ui::FolderRowTargets::default()));
-    let grid = grid::new(
+    let (grid, grid_zoom) = grid::new(
         &window,
         &selection,
         &model,
@@ -1307,6 +1507,7 @@ fn open_window_for_tabs(
         folder_drop_tiles.clone(),
     );
     grid.set_widget_name("jwm-files-grid");
+    grid_zoom.install_actions(app, &window, &zoom_reset);
     for view in [list.upcast_ref::<gtk::Widget>(), grid.upcast_ref()] {
         let enter = gtk::EventControllerKey::new();
         enter.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1815,10 +2016,25 @@ fn open_window_for_tabs(
         &copy_status,
         &views,
     );
-    let breadcrumb = breadcrumb::Breadcrumb::new({
-        let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        move |path| start_scan(&state, path, &address, &status)
-    });
+    let breadcrumb = breadcrumb::Breadcrumb::with_new_tab(
+        {
+            let (state, address, status) = (state.clone(), address.clone(), status.clone());
+            move |path| start_scan(&state, path, &address, &status)
+        },
+        {
+            let window = window.downgrade();
+            move |path| {
+                if let Some(window) = window.upgrade() {
+                    let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &window,
+                        "win.open-path-in-tab",
+                        Some(&bytes.to_variant()),
+                    );
+                }
+            }
+        },
+    );
     location_bar.add_named(&breadcrumb.container, Some("path"));
     location_bar.set_visible_child_name("path");
     #[cfg(target_os = "linux")]
@@ -1865,12 +2081,33 @@ fn open_window_for_tabs(
     }
     {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        let locations = locations.clone();
+        let locations_mid = locations.clone();
+        let locations_click = locations.clone();
         places.connect_row_activated(move |_, row| {
-            if let Some((_, path)) = locations.get(row.index() as usize) {
+            if let Some((_, path)) = locations_click.get(row.index() as usize) {
                 start_scan(&state, path.clone(), &address, &status);
             }
         });
+        let middle = gtk::GestureClick::new();
+        middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+        let (places_ref, window_ref) = (places.downgrade(), window.downgrade());
+        middle.connect_pressed(move |gesture, _, _, y| {
+            let (Some(places), Some(window)) = (places_ref.upgrade(), window_ref.upgrade()) else {
+                return;
+            };
+            if let Some(row) = places.row_at_y(y as i32)
+                && let Some((_, path)) = locations_mid.get(row.index() as usize)
+            {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &window,
+                    "win.open-path-in-tab",
+                    Some(&bytes.to_variant()),
+                );
+            }
+        });
+        places.add_controller(middle);
     }
     {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
@@ -2103,6 +2340,125 @@ fn open_window_for_tabs(
     });
     window.add_action(&mkfile_action);
     app.set_accels_for_action("win.new-file", &["<Control><Alt>n"]);
+    let symlink_action = gtk::gio::SimpleAction::new("new-symlink", None);
+    {
+        let weak_window = window.downgrade();
+        let (state, status, selection) = (state.clone(), status.clone(), selection.clone());
+        symlink_action.connect_activate(move |_, _| {
+            if let Some(window) = weak_window.upgrade()
+                && !comparison::has_focus(&window)
+            {
+                let prefill = if selection.selection().size() == 1 {
+                    let browser = state.borrow();
+                    browser
+                        .entries
+                        .get(selection.selected() as usize)
+                        .map(|entry| entry.name.clone())
+                } else {
+                    None
+                };
+                show_symlink_dialog(&window, &state, &status, prefill);
+            }
+        });
+    }
+    window.add_action(&symlink_action);
+
+    let reveal_symlink = gtk::gio::SimpleAction::new("reveal-symlink-target", None);
+    {
+        let weak_window = window.downgrade();
+        let (state, selection, address, status, copy_status) = (
+            state.clone(),
+            selection.clone(),
+            address.clone(),
+            status.clone(),
+            copy_status.clone(),
+        );
+        reveal_symlink.connect_activate(move |_, _| {
+            let Some(window) = weak_window.upgrade() else {
+                return;
+            };
+            if comparison::has_focus(&window) || selection.selection().size() != 1 {
+                return;
+            }
+            let target = {
+                let browser = state.borrow();
+                if browser.pending.is_some() {
+                    return;
+                }
+                let Some(parent) = browser.parent.clone() else {
+                    return;
+                };
+                let Some(entry) = browser.entries.get(selection.selected() as usize) else {
+                    return;
+                };
+                if entry.kind != FileKind::Symlink {
+                    return;
+                }
+                let Some(identity) = entry.identity else {
+                    return;
+                };
+                (parent, browser.path().clone(), entry.name.clone(), identity)
+            };
+            let (parent, displayed, name, identity) = target;
+            let (send, receive) = futures_channel::oneshot::channel();
+            if thread::Builder::new()
+                .name("jwm-symlink-target".into())
+                .spawn(move || {
+                    let _ = send.send(parent.resolve_symlink_target(&displayed, &name, identity));
+                })
+                .is_err()
+            {
+                copy_ui::notice(&copy_status, "无法解析符号链接目标。");
+                return;
+            }
+            let (state, address, status, copy_status) = (
+                Rc::downgrade(&state),
+                address.downgrade(),
+                status.downgrade(),
+                copy_status.downgrade(),
+            );
+            glib::spawn_future_local(async move {
+                let Ok(result) = receive.await else {
+                    return;
+                };
+                let (Some(state), Some(address), Some(status), Some(copy_status)) = (
+                    state.upgrade(),
+                    address.upgrade(),
+                    status.upgrade(),
+                    copy_status.upgrade(),
+                ) else {
+                    return;
+                };
+                match result {
+                    Ok(resolved) => {
+                        copy_ui::notice(
+                            &copy_status,
+                            &format!(
+                                "已定位链接目标：{}",
+                                trash_ui::display_path(resolved.target.as_os_str())
+                            ),
+                        );
+                        request_scan(
+                            &state,
+                            Destination::VisitReveal {
+                                path: resolved.parent,
+                                name: resolved.name,
+                            },
+                            &address,
+                            &status,
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        copy_ui::notice(&copy_status, "符号链接目标不存在（已断开）。");
+                    }
+                    Err(error) => {
+                        copy_ui::notice(&copy_status, &format!("无法定位链接目标：{error}"));
+                    }
+                }
+            });
+        });
+    }
+    window.add_action(&reveal_symlink);
     let rename = gtk::gio::SimpleAction::new("rename", None);
     let weak_window = window.downgrade();
     let (rename_state, rename_status) = (state.clone(), status.clone());
@@ -2245,8 +2601,34 @@ fn open_window_for_tabs(
                     status.set_text(device_release::PREPARING);
                     return;
                 }
+                let open_path = if name == "open-path-in-tab" {
+                    #[cfg(unix)]
+                    let path = parameter
+                        .and_then(glib::Variant::get::<Vec<u8>>)
+                        .filter(|bytes| !bytes.is_empty())
+                        .map(|bytes| {
+                            use std::os::unix::ffi::OsStringExt;
+                            PathBuf::from(OsString::from_vec(bytes))
+                        });
+                    #[cfg(not(unix))]
+                    let path = parameter
+                        .and_then(glib::Variant::get::<Vec<u8>>)
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                    if path.as_deref().is_some_and(device_release::is_preparing) {
+                        status.set_text(device_release::PREPARING);
+                        return;
+                    }
+                    path
+                } else {
+                    None
+                };
                 let changed = match name {
                     "new-tab" => browser.tabs.new_next(),
+                    "open-path-in-tab" => {
+                        open_path.is_some_and(|path| browser.tabs.new_next_at(path))
+                    }
                     "duplicate-current-tab" => browser.tabs.duplicate_after(active),
                     "duplicate-tab-by-id" => {
                         tab_id.is_some_and(|id| browser.tabs.duplicate_after(id))
@@ -2287,7 +2669,7 @@ fn open_window_for_tabs(
                 };
                 if !changed {
                     match name {
-                        "new-tab" | "duplicate-current-tab" => {
+                        "new-tab" | "open-path-in-tab" | "duplicate-current-tab" => {
                             status.set_text("最多可打开 16 个标签页。");
                         }
                         "reopen-tab" | "reopen-closed-tab" if browser.tabs.is_full() => {
@@ -2340,6 +2722,7 @@ fn open_window_for_tabs(
         };
         for (name, accel) in [
             ("new-tab", "<Control>t"),
+            ("open-path-in-tab", ""),
             ("duplicate-current-tab", ""),
             ("duplicate-tab-by-id", ""),
             ("close-tab", "<Control>w"),
@@ -2363,6 +2746,7 @@ fn open_window_for_tabs(
                 | "toggle-pin-tab"
                 | "reopen-closed-tab" => Some(glib::VariantTy::UINT64),
                 "move-tab" => Some(glib::VariantTy::new("(ttb)").expect("tab move parameter")),
+                "open-path-in-tab" => Some(glib::VariantTy::new("ay").expect("tab path parameter")),
                 _ => None,
             };
             let action = gio::SimpleAction::new(name, parameter);
@@ -2596,6 +2980,7 @@ fn open_window_for_tabs(
                     };
                     let created_rows = match &requested {
                         Destination::RefreshReveal { name, .. }
+                        | Destination::VisitReveal { name, .. }
                             if snapshot.local_parent.is_some() =>
                         {
                             selection::reveal_rows(
@@ -2791,8 +3176,14 @@ fn open_window_for_tabs(
                         browser.disk_space.set_tooltip_text(Some(&format!(
                             "可用：{available} / 总计：{total}（已用 {used_pct}%）"
                         )));
+                        if used_pct >= 90 {
+                            browser.disk_space.add_css_class("jwm-disk-space-low");
+                        } else {
+                            browser.disk_space.remove_css_class("jwm-disk-space-low");
+                        }
                         browser.disk_space.set_visible(true);
                     } else {
+                        browser.disk_space.remove_css_class("jwm-disk-space-low");
                         browser.disk_space.set_visible(false);
                     }
                     if includes_hidden_outputs {
@@ -2805,6 +3196,38 @@ fn open_window_for_tabs(
                         && browser.parent.is_some()
                     {
                         browser.empty_folder.show(browser.show_hidden);
+                    }
+                    let (mut dirs, mut regulars, mut links, mut others) =
+                        (0usize, 0usize, 0usize, 0usize);
+                    for entry in browser.entries.iter() {
+                        match entry.kind {
+                            FileKind::Directory => dirs += 1,
+                            FileKind::Regular => regulars += 1,
+                            FileKind::Symlink => links += 1,
+                            FileKind::Other => others += 1,
+                        }
+                    }
+                    let mut breakdown = Vec::new();
+                    if dirs > 0 {
+                        breakdown.push(format!("{dirs} 个文件夹"));
+                    }
+                    if regulars > 0 {
+                        breakdown.push(format!("{regulars} 个文件"));
+                    }
+                    if links > 0 {
+                        breakdown.push(format!("{links} 个链接"));
+                    }
+                    if others > 0 {
+                        breakdown.push(format!("{others} 个其他项"));
+                    }
+                    if breakdown.is_empty() {
+                        status.set_tooltip_text(Some("当前目录没有可见项目"));
+                    } else {
+                        status.set_tooltip_text(Some(&format!(
+                            "共 {} 项（{}）",
+                            browser.entries.len(),
+                            breakdown.join("，")
+                        )));
                     }
                     let base = format!("{} 项", browser.entries.len());
                     let label = if snapshot.skipped_entries == 0 {
@@ -3142,6 +3565,21 @@ fn open_window_for_tabs(
                             &copy_status,
                             &format!(
                                 "文件已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
+                            ),
+                        );
+                    }
+                    created_output = Some(name);
+                    None
+                }
+                MutationOutcome::NewSymlink(outcome, name) => {
+                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
+                        outcome
+                    {
+                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
+                        copy_ui::notice(
+                            &copy_status,
+                            &format!(
+                                "符号链接已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
                             ),
                         );
                     }

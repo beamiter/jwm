@@ -26,6 +26,7 @@ fn create_menu(
         ("paste-file", "粘贴", &create_section),
         ("new-folder", "新建文件夹", &create_section),
         ("new-file", "新建文件…", &create_section),
+        ("new-symlink", "新建符号链接…", &create_section),
         ("folder-terminal", "在此处打开终端", &tools_section),
         ("refresh", "刷新", &tools_section),
     ];

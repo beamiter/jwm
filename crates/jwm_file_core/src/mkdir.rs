@@ -1,10 +1,11 @@
 use crate::{FileIdentity, FileKind};
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 /// A handle to the selected parent directory, not a path for later resolution.
 /// Relative mutations do not get redirected if the original path is replaced.
@@ -35,6 +36,14 @@ pub enum MakeDirectoryError {
     InvalidName,
     ParentChanged,
     Io(io::Error),
+}
+
+/// Resolved real target of a listed symbolic link for revealing in the browser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedSymlinkTarget {
+    pub parent: PathBuf,
+    pub name: OsString,
+    pub target: PathBuf,
 }
 
 /// Result of creating a child and attempting to sync its parent directory.
@@ -354,6 +363,76 @@ impl DirectoryHandle {
         )
         .map_err(|e| MakeDirectoryError::Io(e.into()))?;
         Ok(())
+    }
+
+    /// Require the displayed path to still resolve to this directory before
+    /// creating a single symbolic link without replacing existing entries.
+    pub fn create_symlink_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> Result<(), MakeDirectoryError> {
+        let current = Self::open(displayed_path).map_err(MakeDirectoryError::Io)?;
+        if current.identity() != self.identity() {
+            return Err(MakeDirectoryError::ParentChanged);
+        }
+        self.create_symlink(name, target)
+    }
+
+    /// Create one symbolic link and sync the held parent directory.
+    /// A sync error happens after creation and must not be retried blindly.
+    pub fn create_symlink_synced_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
+        self.create_symlink_at(displayed_path, name, target)?;
+        Ok(match self.sync_entries() {
+            Ok(()) => MakeDirectoryOutcome::Created,
+            Err(error) => MakeDirectoryOutcome::CreatedSyncUnconfirmed(error),
+        })
+    }
+
+    /// Create a single symbolic link relative to this pinned handle.
+    /// Never overwrites an existing entry.
+    pub fn create_symlink(&self, name: &OsStr, target: &OsStr) -> Result<(), MakeDirectoryError> {
+        if !single_name(name) || target.is_empty() || target.as_bytes().contains(&0) {
+            return Err(MakeDirectoryError::InvalidName);
+        }
+        fs::symlinkat(target, &self.fd, name).map_err(|e| MakeDirectoryError::Io(e.into()))
+    }
+
+    /// Verify a listed symbolic link and resolve its existing target path so
+    /// the UI can open the target's parent directory and select it.
+    pub fn resolve_symlink_target(
+        &self,
+        displayed_parent: &Path,
+        name: &OsStr,
+        expected: FileIdentity,
+    ) -> io::Result<ResolvedSymlinkTarget> {
+        let _pinned = self.pin_listed_item(displayed_parent, name, expected, FileKind::Symlink)?;
+        let raw_target = fs::readlinkat(&self.fd, name, Vec::new())?;
+        let target_os = OsStr::from_bytes(raw_target.as_bytes());
+        let target_path = Path::new(target_os);
+        let candidate = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            displayed_parent.join(target_path)
+        };
+        let canonical = std::fs::canonicalize(&candidate)?;
+        let (Some(parent), Some(leaf)) = (canonical.parent(), canonical.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symlink target is the filesystem root",
+            ));
+        };
+        Ok(ResolvedSymlinkTarget {
+            parent: parent.to_path_buf(),
+            name: leaf.to_os_string(),
+            target: canonical,
+        })
     }
 }
 

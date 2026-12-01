@@ -832,3 +832,58 @@ fn listed_folder_target_never_follows_an_alias_or_accepts_a_replacement() {
     assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
 }
+
+#[test]
+fn create_symlink_and_resolve_target_are_no_replace_and_identity_checked() {
+    let root = Fixture::new();
+    let sub = root.0.join("nested");
+    fs::create_dir(&sub).unwrap();
+    let target_file = sub.join("real.txt");
+    fs::write(&target_file, b"payload").unwrap();
+
+    let handle = DirectoryHandle::open(&root.0).unwrap();
+    assert!(matches!(
+        handle.create_symlink_synced_at(
+            &root.0,
+            OsStr::new("rel-link"),
+            OsStr::new("nested/real.txt")
+        ),
+        Ok(jwm_file_core::MakeDirectoryOutcome::Created)
+    ));
+    // Existing name is never replaced.
+    assert!(matches!(
+        handle.create_symlink_synced_at(&root.0, OsStr::new("rel-link"), OsStr::new("other")),
+        Err(MakeDirectoryError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    // Empty target or multi-segment link name is rejected.
+    assert!(matches!(
+        handle.create_symlink_synced_at(&root.0, OsStr::new("a/b"), OsStr::new("nested/real.txt")),
+        Err(MakeDirectoryError::InvalidName)
+    ));
+    assert!(matches!(
+        handle.create_symlink_synced_at(&root.0, OsStr::new("empty-target"), OsStr::new("")),
+        Err(MakeDirectoryError::InvalidName)
+    ));
+
+    let (parent, link_id) = scanned_child(&root, OsStr::new("rel-link"));
+    let resolved = parent
+        .resolve_symlink_target(&root.0, OsStr::new("rel-link"), link_id)
+        .unwrap();
+    assert_eq!(resolved.parent, fs::canonicalize(&sub).unwrap());
+    assert_eq!(resolved.name, OsStr::new("real.txt"));
+    assert_eq!(resolved.target, fs::canonicalize(&target_file).unwrap());
+
+    // Broken symlink returns NotFound cleanly.
+    handle
+        .create_symlink_synced_at(
+            &root.0,
+            OsStr::new("broken-link"),
+            OsStr::new("does-not-exist"),
+        )
+        .unwrap();
+    let (parent, broken_id) = scanned_child(&root, OsStr::new("broken-link"));
+    let err = parent
+        .resolve_symlink_target(&root.0, OsStr::new("broken-link"), broken_id)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}

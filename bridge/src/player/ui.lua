@@ -255,11 +255,6 @@ local function cycle_seek_precision()
     seek_precision = seek_precision % 3 + 1
     draw()
 end
-local function exact_time(target)
-    -- Keep time-based adjustments inside this file rather than advancing the queue.
-    local end_time = math.max(0,number('duration')-.001)
-    return mp.commandv('seek',clamp(target,0,end_time),'absolute+exact')
-end
 local function finish_frame_step()
     local options = frame_step_options
     frame_step_options = nil
@@ -267,6 +262,17 @@ local function finish_frame_step()
         -- Do not clobber an intervening change from the user or another client.
         if mp.get_property(item[1])==item[2] then mp.set_property(item[1],item[3]) end
     end
+end
+local function exact_time(target)
+    if frame_step_options then
+        -- A regular seek supersedes a native step before it can re-pause.
+        -- Hold pause before releasing the EOF protection for that step.
+        if not mp.set_property('pause','yes') then return false end
+        finish_frame_step()
+    end
+    -- Keep time-based adjustments inside this file rather than advancing the queue.
+    local end_time = math.max(0,number('duration')-.001)
+    return mp.commandv('seek',clamp(target,0,end_time),'absolute+exact')
 end
 local function check_frame_step(options)
     -- mpv property changes may coalesce when a step re-pauses before the

@@ -1,7 +1,7 @@
 //! Release this process's idle handles before handing a mount back to GIO.
 use crate::{
     Browser, Shared, checksum_ui, comparison, copy_ui, directory_usage_ui, grid_thumbnails,
-    index_search_ui, preview_ui, row_model::FileRowModel, trash_ui,
+    index_search_ui, permissions_ui, preview_ui, row_model::FileRowModel, trash_ui,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -268,6 +268,7 @@ fn paths(windows: &[Rc<Registered>]) -> HashSet<PathBuf> {
         .chain(index_search_ui::device_paths())
         .chain(directory_usage_ui::device_paths())
         .chain(checksum_ui::device_paths())
+        .chain(permissions_ui::device_paths())
         .collect()
 }
 
@@ -364,6 +365,7 @@ pub(super) async fn prepare(root: PathBuf, cancel: gio::Cancellable) -> Result<L
     index_search_ui::release_on_mount(&under);
     let mut releases = directory_usage_ui::release_on_mount(&under);
     releases.extend(checksum_ui::release_on_mount(&under));
+    releases.extend(permissions_ui::release_on_mount(&under));
     for browser in browsers {
         browser.release(&scope, &mut releases);
     }

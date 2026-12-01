@@ -35,10 +35,19 @@ pub(super) struct Breadcrumb {
     shown: RefCell<Option<PathBuf>>,
     compact: Cell<bool>,
     navigate: Navigate,
+    open_in_tab: Navigate,
 }
 
 impl Breadcrumb {
+    #[cfg(test)]
     pub(super) fn new(navigate: impl Fn(PathBuf) + 'static) -> Rc<Self> {
+        Self::with_new_tab(navigate, |_| {})
+    }
+
+    pub(super) fn with_new_tab(
+        navigate: impl Fn(PathBuf) + 'static,
+        open_in_tab: impl Fn(PathBuf) + 'static,
+    ) -> Rc<Self> {
         let container = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         container.set_hexpand(true);
         let children = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -65,6 +74,7 @@ impl Breadcrumb {
             shown: RefCell::new(None),
             compact: Cell::new(false),
             navigate: Rc::new(navigate),
+            open_in_tab: Rc::new(open_in_tab),
         });
         viewport.hadjustment().connect_page_size_notify({
             let weak = Rc::downgrade(&bar);
@@ -169,13 +179,79 @@ impl Breadcrumb {
         let name = gtk::Label::new(Some(&label(path)));
         name.set_max_width_chars(width);
         name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let displayed = jwm_file_core::display_native_name(path.as_os_str());
         let button = gtk::Button::builder()
             .child(&name)
-            .tooltip_text(jwm_file_core::display_native_name(path.as_os_str()))
+            .tooltip_text(format!(
+                "{displayed}\n中键：在新标签页打开 · 右键：更多操作"
+            ))
             .build();
         button.add_css_class("flat");
-        let (navigate, path) = (self.navigate.clone(), path.to_path_buf());
-        button.connect_clicked(move |_| navigate(path.clone()));
+        let (navigate, open_in_tab, path_buf) = (
+            self.navigate.clone(),
+            self.open_in_tab.clone(),
+            path.to_path_buf(),
+        );
+        button.connect_clicked({
+            let path = path_buf.clone();
+            move |_| navigate(path.clone())
+        });
+        let middle = gtk::GestureClick::new();
+        middle.set_button(gtk::gdk::BUTTON_MIDDLE);
+        middle.connect_pressed({
+            let (open_in_tab, path) = (open_in_tab.clone(), path_buf.clone());
+            move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                open_in_tab(path.clone());
+            }
+        });
+        button.add_controller(middle);
+
+        let secondary = gtk::GestureClick::new();
+        secondary.set_button(gtk::gdk::BUTTON_SECONDARY);
+        let weak_button = button.downgrade();
+        secondary.connect_pressed(move |gesture, _, _, _| {
+            let Some(button) = weak_button.upgrade() else {
+                return;
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            let popover = gtk::Popover::new();
+            popover.set_parent(&button);
+            let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            menu_box.add_css_class("jwm-crumb-popover");
+            let open_tab_btn = gtk::Button::with_label("在新标签页打开");
+            open_tab_btn.add_css_class("flat");
+            open_tab_btn.connect_clicked({
+                let (open_in_tab, path, popover) =
+                    (open_in_tab.clone(), path_buf.clone(), popover.downgrade());
+                move |_| {
+                    if let Some(popover) = popover.upgrade() {
+                        popover.popdown();
+                    }
+                    open_in_tab(path.clone());
+                }
+            });
+            let copy_btn = gtk::Button::with_label("复制路径");
+            copy_btn.add_css_class("flat");
+            copy_btn.connect_clicked({
+                let (path, popover) = (path_buf.clone(), popover.downgrade());
+                move |btn| {
+                    let text = crate::native_path::path_text(&path).0;
+                    gtk::prelude::WidgetExt::display(btn)
+                        .clipboard()
+                        .set_text(&text);
+                    if let Some(popover) = popover.upgrade() {
+                        popover.popdown();
+                    }
+                }
+            });
+            menu_box.append(&open_tab_btn);
+            menu_box.append(&copy_btn);
+            popover.set_child(Some(&menu_box));
+            popover.connect_closed(|p| p.unparent());
+            popover.popup();
+        });
+        button.add_controller(secondary);
         button
     }
 }
