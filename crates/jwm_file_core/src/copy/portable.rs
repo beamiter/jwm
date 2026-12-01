@@ -15,9 +15,9 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct Staging<'a> {
+pub(crate) struct Staging<'a> {
     parent: &'a DirectoryHandle,
-    pub(super) file: File,
+    pub(crate) file: File,
     name: Option<Namespace<'a>>,
 }
 
@@ -41,14 +41,14 @@ fn identity(stat: &Stat) -> FileIdentity {
     }
 }
 
-struct Namespace<'a> {
+pub(crate) struct Namespace<'a> {
     parent: &'a DirectoryHandle,
-    directory: DirectoryHandle,
+    pub(crate) directory: DirectoryHandle,
     name: OsString,
 }
 
 impl<'a> Namespace<'a> {
-    fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
+    pub(crate) fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
         for _ in 0..32 {
             let name = temporary_name();
             match fs::mkdirat(&parent.fd, &name, Mode::RWXU) {
@@ -96,7 +96,7 @@ impl Drop for Namespace<'_> {
 }
 
 impl<'a> Staging<'a> {
-    pub(super) fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
+    pub(crate) fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
         match fs::openat(
             &parent.fd,
             ".",
@@ -131,7 +131,7 @@ impl<'a> Staging<'a> {
         })
     }
 
-    pub(super) fn publish(&self, name: &OsStr) -> Result<(), Errno> {
+    pub(crate) fn publish(&self, name: &OsStr) -> Result<(), Errno> {
         match &self.name {
             None => fs::linkat(
                 CWD,

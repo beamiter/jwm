@@ -9,7 +9,7 @@ const NAME_CAP: usize = 255;
 pub(super) const COPY_NAMES: u8 = 32;
 const TAR_COMPRESSIONS: &[u8] = b"gz bz bz2 bz3 xz zst z lz lzma lrz lz4 lzo";
 
-fn prefix_within(bytes: &[u8], cap: usize) -> &[u8] {
+pub(super) fn prefix_within(bytes: &[u8], cap: usize) -> &[u8] {
     if bytes.len() <= cap {
         return bytes;
     }

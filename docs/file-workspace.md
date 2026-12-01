@@ -640,6 +640,22 @@ Removing a waiting item leaves the source and destination untouched.
 **取消** requests cancellation of the active transfer. Closing the window
 clears its pending queue.
 
+### Extract and create archives
+
+Right-click one ZIP or TAR archive in the list or grid and choose **解压到当前文件夹**.
+Files creates a folder beside the archive. For example, extracting
+`photos.tar.gz` creates `photos/`. If that name exists, Files tries
+`photos (2)/`. Extraction uses Python 3.8 or later and also reads gzip, bzip2
+and xz-compressed TAR archives. Password-protected ZIP archives require an
+external application.
+
+Select files or folders and choose **压缩为 .tar.gz** to create an archive in
+the current directory. A single selection supplies the archive name. Multiple
+selections produce `归档.tar.gz`. Hidden files and empty directories are
+included. Both operations support regular files and folders and report an
+error for links or special files. Use **取消** in the transfer queue to stop
+an active archive operation before publication.
+
 ### Copy a folder
 
 Folder copy plans include exact native names, regular files, directories,

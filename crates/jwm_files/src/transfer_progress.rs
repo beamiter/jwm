@@ -91,7 +91,7 @@ pub(super) struct Panel {
     container: gtk::Box,
     bar: gtk::ProgressBar,
     cancel: gtk::Button,
-    shown: Cell<Option<(Snapshot, bool)>>,
+    shown: Cell<Option<(Snapshot, bool, &'static str)>>,
 }
 
 impl Panel {
@@ -120,21 +120,28 @@ impl Panel {
         }
     }
 
-    pub(super) fn update(&self, transfer: Option<&Transfer>) {
-        let current =
-            transfer.map(|transfer| (transfer.progress.latest(), transfer.cancel.check().is_err()));
+    pub(super) fn update(&self, transfer: Option<(&Transfer, &'static str)>) {
+        let current = transfer.map(|(transfer, operation)| {
+            (
+                transfer.progress.latest(),
+                transfer.cancel.check().is_err(),
+                operation,
+            )
+        });
         let previous = self.shown.replace(current);
         if current == previous {
             return;
         }
-        let Some((snapshot, cancelling)) = current else {
+        let Some((snapshot, cancelling, operation)) = current else {
             self.container.set_visible(false);
             self.bar.set_fraction(0.0);
             return;
         };
         self.container.set_visible(true);
         self.cancel.set_sensitive(!cancelling);
-        if previous.is_none_or(|(prior, _)| prior.item != snapshot.item) {
+        if previous.is_none_or(|(prior, _, previous_op)| {
+            prior.item != snapshot.item || previous_op != operation
+        }) {
             self.bar.set_fraction(0.0);
         }
         if let CopyProgress::Staging { completed, total } = snapshot.phase {
@@ -146,7 +153,15 @@ impl Panel {
             };
             self.bar.set_fraction(fraction);
         }
-        self.bar.set_text(Some(&status_text(snapshot, cancelling)));
+        let text = match operation {
+            crate::archive_ui::EXTRACT | crate::archive_ui::COMPRESS
+                if !cancelling && snapshot.phase == CopyProgress::Preparing =>
+            {
+                format!("正在{operation}…")
+            }
+            _ => status_text(snapshot, cancelling),
+        };
+        self.bar.set_text(Some(&text));
     }
 }
 

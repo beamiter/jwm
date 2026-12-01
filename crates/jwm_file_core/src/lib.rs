@@ -2,6 +2,8 @@
 //! Providers may block; front ends must invoke them off the UI thread.
 
 #[cfg(target_os = "linux")]
+mod archive;
+#[cfg(target_os = "linux")]
 mod content_verify;
 #[cfg(target_os = "linux")]
 mod copy;
@@ -13,6 +15,8 @@ mod copy_journal;
 mod copy_journal_storage;
 #[cfg(target_os = "linux")]
 mod copy_names;
+#[cfg(target_os = "linux")]
+mod create_archive;
 mod directory_order;
 #[cfg(target_os = "linux")]
 mod directory_usage;
@@ -58,6 +62,8 @@ mod tree_copy_stage;
 mod watch;
 
 #[cfg(target_os = "linux")]
+pub use archive::{archive_output_name, extract_archive};
+#[cfg(target_os = "linux")]
 pub use content_verify::{
     ContentMatch, ContentSelection, ContentVerifyError, compare_regular_content,
 };
@@ -82,6 +88,8 @@ pub use copy_journal_storage::{
     prepare_managed_copy_journal, read_copy_journal, retire_managed_copy_journal,
     select_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
+#[cfg(target_os = "linux")]
+pub use create_archive::create_tar_gz;
 pub use directory_order::DirectoryOrder;
 #[cfg(target_os = "linux")]
 pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
