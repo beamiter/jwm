@@ -110,7 +110,9 @@
         "crates/jwm_apps/tests/image_decode_worker.rs",
         "crates/jwm_content_image/src/lib.rs",
         "crates/jwm_content_image/src/icc.rs",
-        "crates/jwm_content_metadata/src/lib.rs"
+        "crates/jwm_content_metadata/src/lib.rs",
+        "crates/jwm_apps/src/viewer/region.rs",
+        "crates/jwm_apps/src/viewer/tiles.rs"
       ]
     },
     {

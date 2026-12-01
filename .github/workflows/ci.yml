@@ -84,6 +84,11 @@ jobs:
           /usr/bin/python3 scripts/test-native-image-gallery.py \
             --viewer target/native-apps/debug/jwm-image-viewer \
             --output-dir artifacts/native-apps/gallery --trials 1
+      - name: Exercise large native Viewer regions and worker retirement
+        run: |
+          /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/regions
       - name: Exercise native live theme inheritance on a private IPC endpoint
         run: /usr/bin/python3 scripts/test-native-app-theme.py --evidence-dir artifacts/native-app-theme
       - name: Exercise native Wayland input and software surfaces at 1x and 2x
@@ -106,6 +111,7 @@ jobs:
             artifacts/native-apps/advanced-preview
             artifacts/native-apps/mermaid-*
             artifacts/native-apps/gallery
+            artifacts/native-apps/regions
             artifacts/native-app-theme/*.png
             artifacts/native-app-theme/*.log
           if-no-files-found: warn
