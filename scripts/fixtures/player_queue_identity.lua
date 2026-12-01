@@ -64,13 +64,21 @@ local function finish(ok, err)
     if finished then return end
     finished = true
     report.success, report.error = ok, err
-    snapshot('final')
-    local file = assert(io.open(output..'.tmp', 'w'))
-    file:write(utils.format_json(report))
-    file:close()
-    assert(os.rename(output..'.tmp', output))
+    local saved, save_error = pcall(function()
+        snapshot('final')
+        -- mpv returns (JSON, error). Only pass the JSON value to file:write.
+        local json, encode_error = utils.format_json(report)
+        assert(json, encode_error)
+        local file = assert(io.open(output..'.tmp', 'w'))
+        local written, write_error = file:write(json)
+        local closed, close_error = file:close()
+        assert(written, write_error)
+        assert(closed, close_error)
+        assert(os.rename(output..'.tmp', output))
+    end)
     if not ok then real.msg.error(tostring(err)) end
-    real.commandv('quit', ok and 0 or 1)
+    if not saved then real.msg.error('cannot save queue evidence: '..tostring(save_error)) end
+    real.commandv('quit', ok and saved and 0 or 1)
 end
 
 real.register_event('start-file', function(event)
