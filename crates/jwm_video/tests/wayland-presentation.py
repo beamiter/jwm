@@ -14,7 +14,7 @@ import tempfile
 import time
 
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--test-target",choices=("presentation","playback_controls","av_sync"),default="presentation")
+parser.add_argument("--test-target",choices=("presentation","playback_controls","av_sync","subtitle_delay"),default="presentation")
 parser.add_argument("--audio-device",default="hw:0,1")
 parser.add_argument("--decoder",required=True,help="Exact expected GStreamer hardware decoder factory")
 parser.add_argument("--render-device",type=Path,default=Path("/dev/dri/renderD128"))
@@ -99,7 +99,7 @@ with (evidence/"sway.log").open("w+") as log:
         print(observed.stdout,flush=True)
         command=["cargo","+1.92.0","test","--locked","--manifest-path",str(crate/"Cargo.toml"),
             "--test",args.test_target,"--","--ignored","--nocapture"]
-        report_path=evidence/("presentation.json" if args.test_target=="presentation" else "av-sync.json" if args.test_target=="av_sync" else "playback-controls.json")
+        report_path=evidence/{"presentation":"presentation.json","av_sync":"av-sync.json","playback_controls":"playback-controls.json","subtitle_delay":"subtitle-delay.json"}[args.test_target]
         report_path.unlink(missing_ok=True)
         result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=90)
         (evidence/"gate.log").write_text(result.stdout+result.stderr)

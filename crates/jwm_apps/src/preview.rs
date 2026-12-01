@@ -4,8 +4,18 @@ use crate::ui::{self, Rect};
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 pub(crate) fn markup(source: &str) -> String {
-    jwm_markdown::pango_markup(source, MAX_PREVIEW_BYTES)
-        .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
+    jwm_markdown::advanced_pango_markup(source, MAX_PREVIEW_BYTES, |html| {
+        html.trim_end_matches(['\r', '\n'])
+            .strip_prefix("<!-- jwm-block-id: ")
+            .and_then(|value| value.strip_suffix(" -->"))
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+    })
+    .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
 }
 
 struct ParsedMarkup {
@@ -94,6 +104,174 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn block_anchor_preview_hides_only_valid_standalone_top_level_markers() {
+        let marker = "<!-- jwm-block-id: 0123456789abcdef0123456789abcdef -->";
+        for block in [
+            "paragraph",
+            "# Heading",
+            "- one\n- two",
+            "> quote",
+            "```text\ncode\n```",
+            "    indented",
+            "a | b\n--|--\nc | d",
+            "---",
+        ] {
+            let source = format!("{marker}\n{block}");
+            assert_eq!(markup(&source), markup(block));
+            assert!(
+                jwm_markdown::pango_markup(&source, MAX_PREVIEW_BYTES)
+                    .unwrap()
+                    .contains("jwm-block-id")
+            );
+        }
+        for source in [
+            format!("text {marker} inline"),
+            format!("`{marker}`"),
+            format!("```markdown\n{marker}\n```"),
+            format!("> {marker}\n> quote"),
+            format!("- {marker}\n  text"),
+            "<!-- jwm-block-id: malformed -->".into(),
+            format!("{marker} trailing"),
+            format!(" {marker}"),
+            format!("{marker} "),
+            "<!-- jwm-block-id: ABCDEF0123456789abcdef0123456789 -->".into(),
+            "<script>bad</script>".into(),
+        ] {
+            assert_eq!(
+                markup(&source),
+                jwm_markdown::pango_markup(&source, MAX_PREVIEW_BYTES).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn highlighted_language_tokens_preserve_all_code_and_literal_fallbacks() {
+        for language in [
+            "rust",
+            "rs",
+            "python",
+            "py",
+            "javascript",
+            "typescript",
+            "c",
+            "cpp",
+            "java",
+            "go",
+            "json",
+            "sql",
+            "bash",
+            "sh",
+        ] {
+            let source = format!(
+                "```{language}\nlet α = 42; // <tag>&\n\"quoted \\\" string\" # comment\n```\n"
+            );
+            let (_, advanced, _) = pango::parse_markup(&markup(&source), '\0').unwrap();
+            let plain = jwm_markdown::pango_markup(&source, MAX_PREVIEW_BYTES).unwrap();
+            let (_, plain, _) = pango::parse_markup(&plain, '\0').unwrap();
+            assert_eq!(advanced, plain, "{language}");
+        }
+        for source in [
+            r"$\unknown{x}$",
+            r"$\frac{x}$",
+            r"$\text{<script>&}$",
+            "```mermaid\ngraph TD; A-->B\n```",
+            "`$x^2$`",
+            "```python\n# $x^2$\n```",
+        ] {
+            assert!(pango::parse_markup(&markup(source), '\0').is_ok());
+        }
+    }
+
+    #[test]
+    fn nested_exponent_and_denominator_have_distinct_painted_baselines() {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 120).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let layout = ui::layout(&cr, "", 18., 280., false);
+        layout.set_markup(&markup(r"$\frac{b^2}{2a}$"));
+        let text = layout.text();
+        let numerator = layout.index_to_pos(text.find('b').unwrap() as i32);
+        let exponent = layout.index_to_pos(text.find('2').unwrap() as i32);
+        let denominator = layout.index_to_pos(text.rfind('2').unwrap() as i32);
+        assert!(
+            exponent.y() < numerator.y(),
+            "exponent must be visibly above numerator"
+        );
+        assert!(
+            denominator.y() > numerator.y(),
+            "denominator must be visibly below numerator"
+        );
+    }
+
+    #[test]
+    fn advanced_formulas_and_code_shape_as_safe_pango_without_source_mutation() {
+        let formula = r"$$\frac{-b\pm\sqrt{b^2-4ac}}{2a}$$";
+        let source = format!(
+            "# Offline mathematics\n\nInline $E=mc^2$ and $x_i\\leq \\alpha$.\n\n{formula}\n\n```rust\nfn square(x: i32) -> i32 {{\n    // owned fixture\n    let message = \"<script>&\";\n    x * x + 42\n}}\n```\n"
+        );
+        let rendered = markup(&source);
+        let (_, text, _) = pango::parse_markup(&rendered, '\0').unwrap();
+        assert!(text.contains('√') && text.contains('⁄') && text.contains('±'));
+        assert!(text.contains("let message = \"<script>&\";"));
+        assert!(!text.contains("\\frac"));
+        assert!(rendered.contains("overline=\"single\""));
+        let mut preview = Preview::default();
+        for scale in [1., 2.] {
+            let width = 760;
+            let height = 540;
+            let mut surface = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                (width as f64 * scale) as i32,
+                (height as f64 * scale) as i32,
+            )
+            .unwrap();
+            surface.set_device_scale(scale, scale);
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.08, 0.09, 0.11);
+            cr.paint().unwrap();
+            preview.draw(&cr, Rect::new(20., 20., 720., 500.), &source, 1);
+            drop(cr);
+            let stride = surface.stride() as usize;
+            let image_width = surface.width() as usize;
+            let image_height = surface.height() as usize;
+            let pixels = surface.data().unwrap();
+            let accented = pixels
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    let color = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    let r = (color >> 16) & 255;
+                    let g = (color >> 8) & 255;
+                    let b = color & 255;
+                    r.max(g).max(b) - r.min(g).min(b) > 50 && r.max(g).max(b) > 150
+                })
+                .count();
+            assert!(accented > 100, "semantic code accents were not painted");
+            if let Some(directory) = std::env::var_os("JWM_MARKDOWN_RENDER_EVIDENCE") {
+                let directory = std::path::PathBuf::from(directory);
+                std::fs::create_dir_all(&directory).unwrap();
+                let mut ppm = format!("P6\n{image_width} {image_height}\n255\n").into_bytes();
+                for y in 0..image_height {
+                    for x in 0..image_width {
+                        let p = y * stride + x * 4;
+                        let color = u32::from_ne_bytes([
+                            pixels[p],
+                            pixels[p + 1],
+                            pixels[p + 2],
+                            pixels[p + 3],
+                        ]);
+                        ppm.extend_from_slice(&[
+                            (color >> 16) as u8,
+                            (color >> 8) as u8,
+                            color as u8,
+                        ]);
+                    }
+                }
+                std::fs::write(directory.join(format!("advanced-scale-{scale}.ppm")), ppm).unwrap();
+                std::fs::write(directory.join("fixture.md"), &source).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn markdown_styles_and_unicode_are_preserved() {
         let rendered = markup("# 标题\n\n**粗体** *斜体* `a < b`\n\n- [x] 完成");

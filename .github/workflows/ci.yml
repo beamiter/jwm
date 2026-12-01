@@ -64,12 +64,18 @@ jobs:
       - name: Format, lint and test
         run: |
           bash scripts/rust-preflight.sh native-apps
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path crates/jwm_content_metadata/Cargo.toml --target-dir target/native-apps
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path crates/jwm_markdown/Cargo.toml --target-dir target/native-apps
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
       - name: Exercise native Cairo windows on a private display
         env:
           JWM_NOTES_SEARCH_TRACE: '1'
         run: /usr/bin/python3 scripts/test-native-apps.py --evidence-dir artifacts/native-apps
+      - name: Exercise stable Notes block links
+        run: /usr/bin/python3 scripts/test-native-apps.py --blocks-only --evidence-dir artifacts/native-apps/blocks
+      - name: Exercise offline Notes math and code highlighting
+        run: /usr/bin/python3 scripts/test-native-apps.py --advanced-preview-only --evidence-dir artifacts/native-apps/advanced-preview
       - name: Exercise image grid, filmstrip and mirror controls
         run: |
           /usr/bin/python3 scripts/test-native-image-gallery.py \
@@ -91,6 +97,8 @@ jobs:
           path: |
             artifacts/native-apps/*.png
             artifacts/native-apps/*.log
+            artifacts/native-apps/blocks
+            artifacts/native-apps/advanced-preview
             artifacts/native-apps/gallery
             artifacts/native-app-theme/*.png
             artifacts/native-app-theme/*.log

@@ -17,6 +17,7 @@ pub enum Id {
     MarkB,
     ClearRepeat,
     Information,
+    ResetSubtitleDelay,
 }
 fn command(id: Id) -> Command<Id> {
     let (title, keywords): (&'static str, &'static [&'static str]) = match id {
@@ -39,6 +40,10 @@ fn command(id: Id) -> Command<Id> {
         ),
         Id::MarkB => ("Set repeat end B", &["repeat", "loop", "end", "循环终点"]),
         Id::ClearRepeat => ("Clear A–B repeat", &["repeat", "clear", "清除循环"]),
+        Id::ResetSubtitleDelay => (
+            "Reset subtitle delay",
+            &["subtitle", "delay", "reset", "字幕延迟", "重置字幕延迟"],
+        ),
         Id::Information => (
             "Playback information",
             &["information", "decoder", "capabilities", "播放信息"],

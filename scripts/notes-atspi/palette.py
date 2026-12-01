@@ -17,15 +17,44 @@ import time
 import probe
 
 
+def photo_fixture(path, container):
+    from PIL import Image, ImageCms, TiffImagePlugin
+
+    exif = Image.Exif()
+    exif[271] = "Fixture"
+    exif[272] = "Fixture Camera"
+    exif[274] = 6
+    exif[34665] = {
+        36867: "2024:02:29 08:09:10", 36881: "+11:00", 37521: "125", 42036: "35 mm",
+    }
+    exif[34853] = {
+        1: "S", 2: tuple(TiffImagePlugin.IFDRational(x) for x in (33, 51, 30)),
+        3: "E", 4: tuple(TiffImagePlugin.IFDRational(x) for x in (151, 12, 53)),
+    }
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    Image.new("RGB", (400, 200), (226, 20, 25)).save(
+        path, container, exif=exif, icc_profile=profile)
+    return len(profile)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--evidence-dir', type=Path, required=True)
+    parser.add_argument('--image-metadata', action='store_true')
     parser.add_argument('--under-bus', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.under_bus:
-        return subprocess.call(['dbus-run-session', '--', sys.executable, __file__,
-                                *sys.argv[1:], '--under-bus'])
+        with tempfile.TemporaryDirectory(prefix='jwm-atspi-bus-') as directory:
+            env = dict(os.environ, GIO_USE_VFS='local')
+            env.pop('AT_SPI_BUS_ADDRESS', None)
+            for key in ('HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+                        'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
+                path = Path(directory) / key
+                path.mkdir(mode=0o700)
+                env[key] = str(path)
+            return subprocess.call(['dbus-run-session', '--', sys.executable, __file__,
+                                    *sys.argv[1:], '--under-bus'], env=env)
     import gi
     gi.require_version('Atspi', '2.0')
     gi.require_version('GdkPixbuf', '2.0')
@@ -187,6 +216,59 @@ def main():
                                 'atspi_activation': True, 'painted_state_change': True})
                 child.terminate()
                 child.wait(timeout=5)
+            metadata_cases = []
+            if args.image_metadata:
+                for container, suffix in [('JPEG', 'jpg'), ('PNG', 'png')]:
+                    photo = work / ('metadata.' + suffix)
+                    icc_bytes = photo_fixture(photo, container)
+                    original = photo.read_bytes()
+                    child = launch(str(args.bin_dir.resolve() / 'jwm-image-viewer'),
+                                   '--', str(photo))
+                    wid = required(lambda: window(child.pid), 'metadata-window-missing')
+                    cmd('xdotool', 'windowfocus', '--sync', wid)
+                    required(lambda: bounds(wid) is not None, 'photo-not-painted')
+                    send(wid, 'key', '1')
+                    required(lambda: bounds(wid) == (200, 400), 'exif-oriented-photo-not-painted')
+                    if container == 'JPEG':
+                        send(wid, 'key', 'ctrl+k')
+                        required(lambda: find(child.pid, '搜索命令', {roles.ENTRY, roles.TEXT}),
+                                 'metadata-query-missing')
+                        send(wid, 'type', '--clearmodifiers', 'gps')
+                        command = required(lambda: find(child.pid, '查看图片信息', {roles.PUSH_BUTTON}),
+                                           'metadata-result-missing')
+                        assert probe.activate(command)
+                    else:
+                        send(wid, 'key', 'i')
+                    expected = [
+                        photo.name, container, '400 × 200', 'Fixture Camera', '35 mm',
+                        '2024-02-29 08:09:10.125 +11:00', 'EXIF 方向　6',
+                        '-33.858333, 151.214722', f'ICC　RGB · {icc_bytes} B',
+                    ]
+
+                    def description():
+                        dialog = find(child.pid, '图片信息', {roles.DIALOG})
+                        return dialog.get_description() if dialog is not None else None
+
+                    def verified():
+                        details = description()
+                        return details if details and all(x in details for x in expected) else None
+
+                    details = required(verified, container+' metadata fields missing')
+                    capture(wid, 'viewer-metadata-'+suffix+'.png')
+                    send(wid, 'key', 'Escape')
+                    required(lambda: description() is None, 'metadata-modal-did-not-close')
+                    assert photo.read_bytes() == original
+                    override = work / ('replacement.' + suffix)
+                    photo_fixture(override, container)
+                    os.replace(override, photo)
+                    send(wid, 'key', 'i')
+                    required(lambda: '图片在载入期间已更改' in (description() or ''),
+                             'metadata used replaced file rather than displayed version')
+                    assert 'Fixture Camera' not in description()
+                    metadata_cases.append({'format': container, 'fields': details,
+                                           'file_preserved': True, 'replacement_refused': True})
+                    child.terminate()
+                    child.wait(timeout=5)
             report = {'backend': 'owned-X11', 'gtk_positive_control': 'action-observed',
                       'cases': results, 'notes_cursor_and_save': True,
                       'query_validation': 'focused platform typing and filtered semantic results',
@@ -194,6 +276,8 @@ def main():
                       'speech': 'not-tested', 'wayland': 'not-tested',
                       'binary_sha256': {name: hashlib.sha256((args.bin_dir.resolve() / name).read_bytes()).hexdigest()
                                         for name in ('jwm-notes', 'jwm-image-viewer')}}
+            if metadata_cases:
+                report['image_metadata'] = metadata_cases
             (args.evidence_dir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
             print(json.dumps(report, ensure_ascii=False))
             return 0

@@ -129,6 +129,12 @@ fn native_caption_pixels(
         "subtitle metadata must remain available to GTK"
     );
     if std::env::var_os("JWM_VIDEO_REQUIRE_GL").is_some() {
+        let (memory, non_gl) = engine.decoder_memory_witness();
+        assert!(memory.is_some_and(
+            |types| !types.is_empty() && types.iter().all(|kind| kind.starts_with("GLMemory"))
+        ));
+        assert_eq!(non_gl, 0, "every decoded buffer must stay GPU-resident");
+
         assert!(
             caps.features(0)
                 .is_some_and(|features| features.contains("memory:GLMemory")),
@@ -314,7 +320,8 @@ fn native_4k60_presentation_has_bounded_qos_and_real_pixels() {
     let p95 = intervals
         .get((intervals.len() * 95).div_ceil(100).saturating_sub(1))
         .copied();
-    let mut report = serde_json::json!({"fixture":{"width":3840,"height":2160,"fps":60,"frames":360,"seconds":6},
+    let decoder_memory = engine.decoder_memory_witness();
+    let mut report = serde_json::json!({"decoder_allocator_types":decoder_memory.0,"non_gl_decoder_buffers":decoder_memory.1,"fixture":{"width":3840,"height":2160,"fps":60,"frames":360,"seconds":6},
         "expected_decoder":expected,"active_decoders":capabilities.active_video_decoders,"decoder_caps":capabilities.active_video_decoder_caps,
         "sink_caps":engine.native_caps().map(|caps|caps.to_string()),"presentation":engine.presentation_description(),
         "wall_seconds":wall,"engine_construction_seconds":construction_seconds,"first_frame_seconds":first_frame_seconds,"process_cpu_seconds":cpu_seconds,"initial_rss_bytes":initial_rss,"peak_rss_bytes":peak_rss,
@@ -351,6 +358,12 @@ fn native_4k60_presentation_has_bounded_qos_and_real_pixels() {
         );
     }
     if std::env::var_os("JWM_VIDEO_REQUIRE_GL").is_some() {
+        let (memory, non_gl) = engine.decoder_memory_witness();
+        assert!(memory.is_some_and(
+            |types| !types.is_empty() && types.iter().all(|kind| kind.starts_with("GLMemory"))
+        ));
+        assert_eq!(non_gl, 0, "every decoded buffer must stay GPU-resident");
+
         assert!(
             capabilities
                 .active_video_decoder_caps

@@ -193,6 +193,7 @@ pub(crate) enum Icon {
     ZoomIn,
     ZoomOut,
     Actual,
+    Information,
     Fit,
     Gallery,
     Filmstrip,
@@ -295,6 +296,11 @@ pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
             path(&[(15., 9.), (18., 6.), (18., 18.)]);
             path(&[(11., 9.), (12., 9.)]);
             path(&[(11., 15.), (12., 15.)]);
+        }
+        Icon::Information => {
+            cr.arc(12., 12., 8., 0., std::f64::consts::TAU);
+            path(&[(12., 11.), (12., 16.)]);
+            path(&[(12., 8.), (12., 8.4)]);
         }
         Icon::Gallery => {
             rect(3., 3., 7., 7.);

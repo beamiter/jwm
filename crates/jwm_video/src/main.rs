@@ -153,6 +153,15 @@ fn open_window(
     subtitles.set_hexpand(true);
     subtitles.append(Some("off"), "Off");
     let load_subtitles = gtk::Button::with_label("Load subtitles…");
+    let subtitle_delay = gtk::SpinButton::with_range(-60., 60., 0.1);
+    subtitle_delay.set_digits(3);
+    subtitle_delay.set_numeric(true);
+    subtitle_delay.set_tooltip_text(Some(
+        "Subtitle delay in seconds: positive later, negative earlier",
+    ));
+    let delay_label = gtk::Label::with_mnemonic("Subtitle _delay (s)");
+    delay_label.set_mnemonic_widget(Some(&subtitle_delay));
+    let reset_delay = gtk::Button::with_label("Reset subtitle delay");
     let information = gtk::Button::with_label("Playback information");
     let software = gtk::CheckButton::with_label("Software decoding on next open");
     tracks.append(&gtk::Label::new(Some("Audio")));
@@ -161,6 +170,12 @@ fn open_window(
     tracks.append(&subtitles);
     tracks.append(&load_subtitles);
     content.append(&tracks);
+    let subtitle_timing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    subtitle_timing.set_margin_start(12);
+    subtitle_timing.append(&delay_label);
+    subtitle_timing.append(&subtitle_delay);
+    subtitle_timing.append(&reset_delay);
+    content.append(&subtitle_timing);
     let playback = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     playback.set_margin_start(12);
     playback.set_margin_end(12);
@@ -427,10 +442,15 @@ fn open_window(
         let engine = engine.clone();
         let status = status.clone();
         let weak_window = window.downgrade();
+        let pending = Rc::new(RefCell::new(None::<gtk::FileChooserNative>));
         load_subtitles.connect_clicked(move |_| {
             let Some(window) = weak_window.upgrade() else {
                 return;
             };
+            if let Some(chooser) = pending.borrow().as_ref() {
+                chooser.show();
+                return;
+            }
             let chooser = gtk::FileChooserNative::new(
                 Some("Load subtitles"),
                 Some(&window),
@@ -440,6 +460,8 @@ fn open_window(
             );
             let engine = engine.clone();
             let status = status.clone();
+            *pending.borrow_mut() = Some(chooser.clone());
+            let pending = Rc::downgrade(&pending);
             chooser.connect_response(move |chooser, response| {
                 if response == gtk::ResponseType::Accept
                     && let Some(path) = chooser.file().and_then(|file| file.path())
@@ -448,8 +470,32 @@ fn open_window(
                     status.set_text(&error);
                 }
                 chooser.destroy();
+                if let Some(pending) = pending.upgrade() {
+                    pending.borrow_mut().take();
+                }
             });
             chooser.show();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        let updating = update_seek.clone();
+        subtitle_delay.connect_value_changed(move |spin| {
+            if !updating.get()
+                && let Err(error) = engine.set_subtitle_delay(spin.value())
+            {
+                status.set_text(&error);
+            }
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        reset_delay.connect_clicked(move |_| {
+            if let Err(error) = engine.set_subtitle_delay(0.) {
+                status.set_text(&error);
+            }
         });
     }
     {
@@ -495,7 +541,9 @@ fn open_window(
             let hardware = if report.registered_hardware_decoders.is_empty() { "None registered".into() } else { report.registered_hardware_decoders.join("\n") };
             let timeline = engine.timeline_capability().err().unwrap_or_else(||"Available".into());
             let pitch_filter=engine.pitch_filter().unwrap_or_else(||"No pitch-preserving filter available".into());
-            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nAudio pitch filter\n{pitch_filter}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
+            let (memory_types,non_gl_frames)=engine.decoder_memory_witness();
+            let actual_memory=memory_types.map(|types|types.join(", ")).unwrap_or_else(||"Waiting for decoded video buffers".into());
+            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nActual decoder allocator types\n{actual_memory}\nNon-GL decoded buffers in this source: {non_gl_frames}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nAudio pitch filter\n{pitch_filter}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
                 if active.is_empty() { "No active decoder" } else { &active },
                 report.negotiated_video_caps.as_deref().unwrap_or("No negotiated frames"),
                 engine.presentation_description(),
@@ -655,6 +703,7 @@ fn open_window(
             (Id::MarkB, mark_b.clone()),
             (Id::ClearRepeat, clear_repeat.clone()),
             (Id::Information, information.clone()),
+            (Id::ResetSubtitleDelay, reset_delay.clone()),
         ],
     );
     if let Some(path) = paths.first()
@@ -747,6 +796,20 @@ fn open_window(
                 .map_or_else(|| "off".into(), |index| index.to_string()),
         ));
         speed.set_value(engine.playback_speed());
+        let editing_delay = weak_window
+            .upgrade()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+            .is_some_and(|focus| focus == subtitle_delay || focus.is_ancestor(&subtitle_delay));
+        if !editing_delay || subtitle_delay.value() != engine.subtitle_delay() {
+            subtitle_delay.set_value(engine.subtitle_delay());
+        }
+        let delay_enabled = engine.timeline_capability().is_ok()
+            && !engine.subtitles_loading()
+            && !engine.resuming()
+            && engine.last_sink_frame().is_some()
+            && (engine.is_paused() || engine.is_playing());
+        subtitle_delay.set_sensitive(delay_enabled);
+        reset_delay.set_sensitive(delay_enabled && engine.subtitle_delay() != 0.);
         let timeline_error = engine.timeline_capability().err();
         let timeline = timeline_error.is_none();
         step.set_sensitive(

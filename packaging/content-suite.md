@@ -9,7 +9,8 @@ with native JPEG support also require the libjpeg runtime. The archive contains 
 runtime requirements, desktop entries, license and a user installer. It preserves
 the MPL-2.0 license for the statically included gst-plugin-gtk4 component and
 bundles its complete vendored source, including local patches, in a reproducible
-source tar. The existing image MIT notice is included as well.
+source tar. It also includes the image MIT notice and the BSD-2-Clause notices
+for the EXIF reader and its support crate.
 
 Build each application with its own locked manifest. Supply its actual binary
 path to the packager. Archive creation records binary hashes, the source revision

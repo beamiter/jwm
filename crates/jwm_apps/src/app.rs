@@ -6,7 +6,7 @@ use crate::{
     editor::Editor,
     notes::{AttachmentPreview, CaptureView, ConflictTarget, HistoryView, Notes, SaveError},
     ui::{self, Icon, Rect},
-    viewer::{GridMove, Viewer},
+    viewer::{GridMove, ImageMetadataView, Viewer},
 };
 use gio::prelude::*;
 use std::{
@@ -26,6 +26,7 @@ pub(crate) enum Document {
 enum Action {
     New,
     Palette,
+    CopyBlockLink,
     PaletteField,
     PaletteExecute(usize, u64, u64),
     CreateMenu,
@@ -54,6 +55,7 @@ enum Action {
     Rotate,
     Gallery,
     Filmstrip,
+    ImageMetadata,
     Mirror(bool),
     Crop,
     ExportCrop,
@@ -142,6 +144,7 @@ enum Dialog {
     Capture(Box<CaptureView>),
     CreateMenu,
     Palette(Box<palette::Palette>),
+    ImageMetadata(Box<ImageMetadataView>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -252,6 +255,7 @@ impl App {
 
     pub fn loading(&self) -> bool {
         matches!(&self.document,Document::Image(v) if v.loading())
+            || matches!(&self.dialog, Some(Dialog::ImageMetadata(view)) if view.loading())
     }
     pub fn show_error(&mut self, error: String) {
         self.error(error);
@@ -298,6 +302,14 @@ impl App {
             }
             Document::Image(v) => dirty = v.poll(),
             _ => (),
+        }
+        if let Some(Dialog::ImageMetadata(view)) = &mut self.dialog {
+            if matches!(&self.document, Document::Image(v) if v.owns_metadata_view(view)) {
+                dirty |= view.poll();
+            } else {
+                self.dialog = None;
+                dirty = true;
+            }
         }
         if Instant::now() >= self.next_blink {
             self.caret = !self.caret;
@@ -551,6 +563,12 @@ impl App {
                         v.can_export_crop(),
                     ));
                 }
+                tools.push((
+                    Icon::Information,
+                    Action::ImageMetadata,
+                    "图片信息 (I)",
+                    v.can_inspect_image(),
+                ));
             }
         }
         for (i, (icon, action, label, enabled)) in tools.into_iter().enumerate() {
@@ -981,6 +999,7 @@ impl App {
                     | Dialog::Attachment(_)
                     | Dialog::Capture(_)
                     | Dialog::Palette(_)
+                    | Dialog::ImageMetadata(_)
             )
         ) {
             (self.size.1 - 48.).min(480.)
@@ -1267,6 +1286,34 @@ impl App {
                 );
                 self.dialog = Some(Dialog::Attachment(preview));
             }
+            Dialog::ImageMetadata(view) => {
+                ui::text(
+                    cr,
+                    "图片信息",
+                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
+                    17.,
+                    ui::text_color(),
+                );
+                let filename = ui::layout(cr, &view.title, 14., r.w - 48., false);
+                filename.set_ellipsize(pango::EllipsizeMode::End);
+                ui::color(cr, ui::text_color());
+                cr.move_to(r.x + 24., r.y + 51.);
+                pangocairo::functions::show_layout(cr, &filename);
+                let details = ui::layout(cr, &view.details, 14., r.w - 48., true);
+                details.set_height(((r.h - 139.).max(24.) * pango::SCALE as f64) as i32);
+                details.set_ellipsize(pango::EllipsizeMode::End);
+                ui::color(cr, ui::muted());
+                cr.move_to(r.x + 24., r.y + 85.);
+                pangocairo::functions::show_layout(cr, &details);
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
+                    "关闭",
+                    Action::Cancel,
+                    true,
+                );
+                self.dialog = Some(Dialog::ImageMetadata(view));
+            }
             Dialog::History(view) => {
                 ui::text(
                     cr,
@@ -1425,6 +1472,7 @@ impl App {
             }
             Some(Dialog::History(_)) => vec![Action::Cancel],
             Some(Dialog::Attachment(_)) => vec![Action::Cancel],
+            Some(Dialog::ImageMetadata(_)) => vec![Action::Cancel],
             Some(Dialog::Capture(_)) => vec![Action::Cancel, Action::SaveCapture],
             Some(Dialog::Palette(view)) => view
                 .action()
@@ -1640,6 +1688,19 @@ impl App {
                     self.picker(PickerMode::CropExport);
                 }
             }
+            Action::ImageMetadata => {
+                if let Document::Image(v) = &self.document
+                    && v.can_inspect_image()
+                {
+                    match v.image_metadata() {
+                        Ok(view) => {
+                            self.dragging = false;
+                            self.dialog = Some(Dialog::ImageMetadata(Box::new(view)));
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
             Action::Backlinks => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.show_backlinks() {
@@ -1685,6 +1746,13 @@ impl App {
                         self,
                         self.palette_revision,
                     ))));
+                }
+            }
+            Action::CopyBlockLink => {
+                if let Document::Notes(notes) = &mut self.document
+                    && let Err(error) = notes.copy_block_link()
+                {
+                    self.error(error);
                 }
             }
             Action::PaletteField => (),
@@ -2511,7 +2579,9 @@ impl App {
                 }
                 match self.dialog {
                     Some(Dialog::Picker(_)) => self.action(Action::Accept),
-                    Some(Dialog::Error(_) | Dialog::Attachment(_)) => self.dialog = None,
+                    Some(Dialog::Error(_) | Dialog::Attachment(_) | Dialog::ImageMetadata(_)) => {
+                        self.dialog = None;
+                    }
                     _ => (),
                 }
                 return;
@@ -2793,6 +2863,7 @@ impl App {
                 "v" if mods.is_empty() && !event.repeat => Some(Action::Mirror(false)),
                 "g" if mods.is_empty() && !event.repeat => Some(Action::Gallery),
                 "t" if mods.is_empty() && !event.repeat => Some(Action::Filmstrip),
+                "i" if mods.is_empty() && !event.repeat => Some(Action::ImageMetadata),
                 _ => None,
             },
         };

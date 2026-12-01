@@ -105,7 +105,8 @@
         "crates/jwm_apps/src/viewer/worker.rs",
         "crates/jwm_apps/tests/image_decode_worker.rs",
         "crates/jwm_content_image/src/lib.rs",
-        "crates/jwm_content_image/src/icc.rs"
+        "crates/jwm_content_image/src/icc.rs",
+        "crates/jwm_content_metadata/src/lib.rs"
       ]
     },
     {
@@ -122,10 +123,12 @@
       "evidence": [
         "crates/jwm_apps/src/viewer.rs",
         "crates/jwm_apps/src/viewer/crop.rs",
+        "crates/jwm_apps/src/viewer/metadata.rs",
         "scripts/test-native-apps.py",
         "scripts/test-native-apps-wayland.py",
         "scripts/test-shared-image-disk-cache.py",
-        "scripts/test-native-image-gallery.py"
+        "scripts/test-native-image-gallery.py",
+        "scripts/notes-atspi/palette.py"
       ]
     },
     {
@@ -145,8 +148,11 @@
         "scripts/test-content-gstreamer.py",
         "crates/jwm_video/src/lib.rs",
         "crates/jwm_video/tests/native_playback.rs",
+        "crates/jwm_video/tests/native_fallback.rs",
         "crates/jwm_video/tests/hardware_playback.rs",
         "crates/jwm_video/tests/av_sync.rs",
+        "crates/jwm_video/src/subtitle_timing.rs",
+        "crates/jwm_video/tests/subtitle_delay.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/tests/presentation.rs",
         "crates/jwm_video/tests/wayland-presentation.py"
@@ -174,7 +180,9 @@
         "crates/jwm_video/src/queue.rs",
         "crates/jwm_video/tests/gtk-mpris.py",
         "crates/jwm_video/tests/gtk-queue.py",
+        "crates/jwm_video/tests/gtk-subtitle-delay.py",
         "crates/jwm_video/tests/queue_playback.rs",
+        "crates/jwm_video/tests/subtitle_delay.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
       ]
@@ -255,6 +263,7 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_markdown/src/lib.rs",
+        "crates/jwm_apps/src/notes_blocks.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
         "crates/jwm_apps/src/notes_history.rs",
         "crates/jwm_apps/src/notes_attachments.rs",
@@ -274,6 +283,8 @@
       "evidence": [
         "crates/jwm_apps/src/editor.rs",
         "crates/jwm_apps/src/preview.rs",
+        "crates/jwm_markdown/src/math.rs",
+        "crates/jwm_markdown/src/highlight.rs",
         "crates/jwm_apps/src/notes_productivity.rs",
         "scripts/test-native-apps.py",
         "crates/jwm_apps/src/notes_knowledge.rs"

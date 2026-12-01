@@ -1,5 +1,7 @@
 #[path = "notes_attachments.rs"]
 mod attachments;
+#[path = "notes_blocks.rs"]
+mod blocks;
 #[path = "notes_history.rs"]
 mod history;
 #[path = "notes_knowledge.rs"]
@@ -474,7 +476,7 @@ struct AttachmentWorker {
 
 enum KnowledgeAction {
     Copy { id: String, link: String },
-    Follow(String),
+    Follow { id: String, block: Option<String> },
     Backlinks(String),
 }
 struct KnowledgeRequest {
@@ -1633,15 +1635,46 @@ impl Notes {
         Ok(self.knowledge_clipboard.take().unwrap_or_default())
     }
 
+    pub(crate) fn copy_block_link(&mut self) -> Result<String, String> {
+        self.knowledge_scope()?;
+        let (mut text, cursor, block) = blocks::anchor(&self.editor.text, self.editor.cursor)?;
+        if knowledge::document_id(&text)?.is_none() {
+            text = knowledge::with_identity(&text, &knowledge::new_id()?);
+        }
+        let id = knowledge::document_id(&text)?.ok_or("无法生成文档 ID。")?;
+        if text != self.editor.text {
+            let anchor = self.editor.anchor;
+            let inserted = cursor - self.editor.cursor;
+            let insertion_start = blocks::resolve(&text, &block)?.start - inserted;
+            self.editor.select_all();
+            self.editor.insert(&text);
+            self.editor.cursor = cursor;
+            self.editor.anchor = if anchor >= insertion_start {
+                anchor + inserted
+            } else {
+                anchor
+            };
+            self.edited();
+        }
+        self.persist().map_err(SaveError::message)?;
+        let link = format!(
+            "[[id:{id}#{block}|{}]]",
+            self.title().replace(['|', '[', ']', '\n', '\r'], " ")
+        );
+        self.request_knowledge(KnowledgeAction::Copy { id, link })?;
+        Ok(self.knowledge_clipboard.take().unwrap_or_default())
+    }
+
     pub(crate) fn follow_knowledge_link(&mut self) -> Result<(), String> {
         self.knowledge_scope()?;
-        let id = knowledge::links(&self.editor.text)
+        let (_, id, block) = knowledge::link_targets(&self.editor.text)
             .into_iter()
-            .find(|(range, _)| range.start <= self.editor.cursor && self.editor.cursor <= range.end)
-            .map(|(_, id)| id)
+            .find(|(range, _, _)| {
+                range.start <= self.editor.cursor && self.editor.cursor <= range.end
+            })
             .ok_or("请将光标放在 [[id:…|标题]] 链接中。")?;
         self.persist().map_err(SaveError::message)?;
-        self.request_knowledge(KnowledgeAction::Follow(id))
+        self.request_knowledge(KnowledgeAction::Follow { id, block })
     }
 
     pub(crate) fn show_backlinks(&mut self) -> Result<(), String> {
@@ -1737,9 +1770,16 @@ impl Notes {
                 self.knowledge_clipboard = Some(link);
                 self.status = "稳定链接已复制 · Ctrl+Enter 打开链接 · Ctrl+Shift+B 反向链接".into();
             }
-            KnowledgeAction::Follow(id) => {
+            KnowledgeAction::Follow { id, block } => {
                 let (document, text) = index.open(&id)?;
+                let target = block
+                    .as_deref()
+                    .map(|block| blocks::resolve(&text, block))
+                    .transpose()?;
                 self.adopt_document(document, text);
+                if let Some(target) = target {
+                    self.editor.select(target);
+                }
                 self.refresh_notebook();
                 self.knowledge_focus = Some(false);
             }
@@ -2017,6 +2057,84 @@ mod tests {
         assert!(sync_saved_note(&path, version, b"retry").is_err());
         assert!(document.save("must preserve external").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stable_block_links_follow_edits_and_rename_without_adopting_ambiguous_target() {
+        let dir = std::env::temp_dir().join(format!("jwm-block-flow-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("target.md");
+        let source = dir.join("source.md");
+        std::fs::write(&target, "# Target\n\nNeedle paragraph\n").unwrap();
+        std::fs::write(&source, "Source\n").unwrap();
+        let mut notes = Notes::new(Some(target.clone())).unwrap();
+        notes.directory = dir.clone();
+        notes.managed = true;
+        notes.editor.cursor = notes.editor.text.find("Needle").unwrap() + 3;
+        notes.editor.anchor = notes.editor.cursor - 2;
+        let link = notes.copy_block_link().unwrap();
+        assert!(link.contains('#'));
+        assert_eq!(&notes.editor.text[notes.editor.selection()], "ee");
+        assert_eq!(notes.copy_block_link().unwrap(), link);
+        notes.editor.cursor = notes.editor.text.len();
+        notes.editor.anchor = notes.editor.cursor;
+        notes.editor.insert(&format!("\n\nSelf {link}"));
+        notes.edited();
+        notes.follow_knowledge_link().unwrap();
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            target
+        );
+        assert_eq!(
+            notes.editor.text[notes.editor.selection()].trim(),
+            "Needle paragraph"
+        );
+        notes.open_result(source.clone()).unwrap();
+        notes.editor.insert(&link);
+        notes.edited();
+        notes.persist().unwrap();
+        let moved = dir.join("renamed.md");
+        let saved = std::fs::read_to_string(&target).unwrap();
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::write(
+            &moved,
+            format!(
+                "Before\n\n{}",
+                saved.replace("Needle paragraph", "Needle edited paragraph")
+            ),
+        )
+        .unwrap();
+        notes.editor.cursor = 5;
+        notes.follow_knowledge_link().unwrap();
+        assert_eq!(notes.document.as_ref().unwrap().file.path().unwrap(), moved);
+        assert_eq!(
+            notes.editor.text[notes.editor.selection()].trim(),
+            "Needle edited paragraph"
+        );
+        notes.open_result(source.clone()).unwrap();
+        let duplicate = std::fs::read_to_string(&moved).unwrap();
+        let start = duplicate.find("<!-- jwm-block-id:").unwrap();
+        let end = duplicate[start..].find(" -->").unwrap() + start + 4;
+        std::fs::write(
+            &moved,
+            format!("{duplicate}\n{}\nDuplicate\n", &duplicate[start..end]),
+        )
+        .unwrap();
+        notes.editor.cursor = 5;
+        assert!(notes.follow_knowledge_link().is_err());
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            source
+        );
+        std::fs::write(&source, "external replacement").unwrap();
+        assert!(notes.copy_block_link().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "external replacement"
+        );
+        assert!(notes.dirty);
+        assert!(notes.knowledge_clipboard.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

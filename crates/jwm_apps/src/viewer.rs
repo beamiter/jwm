@@ -15,8 +15,10 @@ use std::{
 
 mod crop;
 mod gallery;
+mod metadata;
 mod worker;
 pub(crate) use gallery::GridMove;
+pub(crate) use metadata::ImageMetadataView;
 pub use worker::decode_worker_entry;
 
 pub struct DecodedImage {
@@ -413,6 +415,26 @@ impl Viewer {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "图片查看器".into())
+    }
+    pub(crate) fn can_inspect_image(&self) -> bool {
+        self.image.is_some() && self.shown_version.is_some() && !self.gallery.grid
+    }
+
+    pub(crate) fn image_metadata(&self) -> Result<ImageMetadataView, String> {
+        let unavailable = || "请先打开并等待图片载入。".to_owned();
+        let image = self.image.as_ref().ok_or_else(unavailable)?;
+        let version = self.shown_version.ok_or_else(unavailable)?;
+        let path = self.paths.get(self.index).ok_or_else(unavailable)?;
+        ImageMetadataView::start(
+            path.clone(),
+            version,
+            self.generation,
+            (image.width(), image.height()),
+        )
+    }
+
+    pub(crate) fn owns_metadata_view(&self, view: &ImageMetadataView) -> bool {
+        self.can_inspect_image() && self.generation == view.generation
     }
     pub fn navigate(&mut self, direction: isize) {
         if self.scan_after_decode || self.discovering_neighbors() {

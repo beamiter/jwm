@@ -493,15 +493,22 @@ mod tests {
         let replacement = fixture.0.join("replacement");
         fs::write(&replacement, b"other").unwrap();
         fs::rename(replacement, &source).unwrap();
-        let selected_digest = import(&fixture.0, fixture.identity(), &pinned).unwrap();
-        assert_eq!(
-            selected_digest,
-            format!("{:x}", Sha256::digest(b"selected"))
-        );
-        assert_eq!(
-            fs::read(fixture.0.join(DIRECTORY).join(selected_digest)).unwrap(),
-            b"selected"
-        );
+        let after_rename = FileVersion::from(&pinned.file.metadata().unwrap());
+        let selection = import(&fixture.0, fixture.identity(), &pinned);
+        // Renaming over a path can change the unlinked descriptor's ctime.
+        // Import accepts exactly the pinned version and reads its descriptor.
+        if after_rename == pinned.version {
+            let digest = selection.unwrap();
+            assert_eq!(digest, format!("{:x}", Sha256::digest(b"selected")));
+            assert_eq!(
+                fs::read(fixture.0.join(DIRECTORY).join(digest)).unwrap(),
+                b"selected"
+            );
+        } else {
+            assert!(selection.is_err());
+            assert!(!fixture.0.join(DIRECTORY).exists());
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"other");
         let mut oversized = OpenOptions::new().write(true).open(&source).unwrap();
         oversized.set_len(128 * 1024).unwrap();
         oversized.write_all(b"prefix").unwrap();

@@ -181,10 +181,12 @@ def main():
             # Freeze supplied artifacts and packaging inputs before checking
             # reproducibility, including when other workspace builds continue.
             snapshot = work / "packaging-source"
+            rust_notices = ("licenses/image-MIT.txt", "licenses/kamadak-exif-BSD-2-Clause.txt",
+                            "licenses/mutate_once-BSD-2-Clause.txt")
             relative_inputs = ["LICENSE", "scripts/package-content-suite.py", "scripts/install-content-suite.py",
                                "crates/jwm_apps/dist/org.jwm.Notes.desktop", "crates/jwm_apps/dist/org.jwm.ImageViewer.desktop",
                                "crates/jwm_music/dist/org.jwm.Music.desktop", "crates/jwm_video/dist/org.jwm.Video.desktop",
-                               "licenses/image-MIT.txt"]
+                               *rust_notices]
             relative_inputs.extend(str(path.relative_to(ROOT)) for path in
                                    (ROOT / "crates/jwm_video/vendor/gst-plugin-gtk4").rglob("*") if path.is_file())
             report["packaging_input_sha256"] = {}
@@ -309,6 +311,9 @@ def main():
                     bundle.extractall(destination, filter="data")
                 packages.append(next(destination.iterdir()))
             for package in packages:
+                for notice in rust_notices:
+                    if (package / "share" / notice).read_bytes() != (snapshot / notice).read_bytes():
+                        raise RuntimeError(f"Rust dependency notice was not preserved: {notice}")
                 license_path = package / "share/licenses/gst-plugin-gtk4/LICENSE-MPL-2.0"
                 if license_path.read_bytes() != (snapshot / "crates/jwm_video/vendor/gst-plugin-gtk4/LICENSE-MPL-2.0").read_bytes():
                     raise RuntimeError("Vendored MPL license was not preserved")
@@ -320,6 +325,7 @@ def main():
                             if not member or member.read() != (snapshot / relative).read_bytes():
                                 raise RuntimeError(f"Vendored source was not preserved: {relative}")
             report["vendored_mpl_license_and_source_preserved"] = True
+            report["rust_dependency_notices_preserved"] = True
             race_source = work / "source-copy-race"
             shutil.copytree(packages[0], race_source)
             race_state = work / "staging-race-state"
