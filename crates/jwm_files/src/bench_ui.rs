@@ -727,6 +727,26 @@ fn scoped_duplicate_search_pilot() {
         assert_eq!(xdo(&["getwindowpid", id]), pid);
         xdo(&["windowfocus", "--sync", id]);
         assert_eq!(xdo(&["getwindowfocus"]), id);
+        id.to_owned()
+    };
+    let click = |surface: &gtk::Window, widget: &gtk::Widget, title: &str| {
+        let id = focus(title);
+        let bounds = widget.compute_bounds(surface).expect("mapped click target");
+        let x = (bounds.x() + bounds.width() / 2.0).round();
+        let y = (bounds.y() + bounds.height() / 2.0).round();
+        let hit = surface
+            .pick(f64::from(x), f64::from(y), gtk::PickFlags::empty())
+            .expect("GTK target under click");
+        assert!(hit == *widget || hit.is_ancestor(widget));
+        xdo(&[
+            "mousemove",
+            "--window",
+            &id,
+            &x.to_string(),
+            &y.to_string(),
+            "click",
+            "1",
+        ]);
     };
     let clipboard = display.clipboard();
     let painted = |surface: &gtk::Window| {
@@ -836,6 +856,56 @@ fn scoped_duplicate_search_pilot() {
                     "GTK4 X11 recursive search keyboard: Ctrl+Shift+F and Return painted two exact Unicode paths; submit-to-rows-ms={:.3}",
                     display_ms(hits)
                 );
+            }
+            if keyboard
+                && let Some(receipt) = std::env::var_os("JWM_FILE_SEARCH_PILOT_VIEWER_RECEIPT")
+            {
+                // This branch is used only in a private profile with the proof viewer as default.
+                let (relative, expected_body) = expected[1];
+                let target = root.join(relative);
+                let receipt = PathBuf::from(receipt);
+                assert!(receipt.is_absolute() && !receipt.exists());
+                let row = results.row_at_index(1).unwrap();
+                click(&panel, row.upcast_ref(), panel_title);
+                until(|| results.selected_row().as_ref() == Some(&row));
+                let reveal = field("jwm-files-index-reveal")
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+                until(|| reveal.is_mapped() && reveal.is_sensitive());
+                click(&panel, reveal.upcast_ref(), panel_title);
+                let parent = target.parent().unwrap();
+                let parent_title = crate::browser_title(parent.as_os_str());
+                until(|| {
+                    !panel.is_visible() && window.title().as_deref() == Some(parent_title.as_str())
+                });
+                let mut target_label = None;
+                until(|| {
+                    visit(window.upcast_ref(), &mut |w| {
+                        let Some(label) = w.downcast_ref::<gtk::Label>() else {
+                            return false;
+                        };
+                        if label.is_mapped() && label.text().as_str() == "机房交接.txt" {
+                            target_label = Some(w.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                click(&window, &target_label.unwrap(), &parent_title);
+                xdo(&["key", "--clearmodifiers", "Return"]);
+                until(|| receipt.is_file());
+                let proof = fs::read_to_string(&receipt).unwrap();
+                let (opened_path, visible_body) = proof.split_once('\n').expect("viewer proof");
+                assert_eq!(Path::new(opened_path), target);
+                assert_eq!(visible_body.strip_suffix('\n'), Some(expected_body));
+                println!(
+                    "JWM native reveal/open pilot: shortcut-to-two-rows-ms={:.3}; shortcut-to-viewer-receipt-ms={:.3}; opened={relative}",
+                    display_ms(painted_at.saturating_duration_since(first)),
+                    display_ms(first.elapsed())
+                );
+                window.close();
+                return;
             }
             let want = (cycle + iteration) % expected.len();
             let (relative, expected_body) = expected[want];
