@@ -1,5 +1,4 @@
-//! A small semantic tree for Notes. Document values and destructive actions are
-//! intentionally not exposed by this adapter.
+//! Semantic navigation for the Notes and Viewer windows and their dialogs.
 use super::{
     Action, App, CONFLICT_ACTIONS, CONFLICT_DESCRIPTION, CONFLICT_TITLE, Dialog, Document, Focus,
 };
@@ -15,6 +14,58 @@ const REFRESH: NodeId = NodeId(5);
 const RELOAD: NodeId = NodeId(6);
 
 type PaletteControls = (u64, u64, Vec<(NodeId, Action)>);
+
+struct QueryDialog<'a> {
+    session: u64,
+    revision: u64,
+    title: &'static str,
+    field_label: &'static str,
+    value: &'a str,
+    field: Action,
+}
+
+impl QueryDialog<'_> {
+    fn includes(&self, action: &Action) -> bool {
+        if *action == self.field || *action == Action::Cancel {
+            return true;
+        }
+        match (&self.field, action) {
+            (Action::PaletteField, Action::PaletteExecute(_, session, revision))
+            | (Action::PhotoSearchField, Action::PhotoSearchHit(_, session, revision)) => {
+                (*session, *revision) == (self.session, self.revision)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn query_dialog(app: &App) -> Option<QueryDialog<'_>> {
+    let (session, query, title, field_label, field) = match &app.dialog {
+        Some(Dialog::Palette(view)) => (
+            view.session,
+            &view.query,
+            "命令面板",
+            "搜索命令",
+            Action::PaletteField,
+        ),
+        Some(Dialog::PhotoSearch(view)) => (
+            view.session,
+            &view.query,
+            "搜索图片",
+            "图片搜索",
+            Action::PhotoSearchField,
+        ),
+        _ => return None,
+    };
+    Some(QueryDialog {
+        session,
+        revision: query.revision,
+        title,
+        field_label,
+        value: &query.text,
+        field,
+    })
+}
 
 pub(crate) struct Semantics {
     rows: HashMap<PathBuf, NodeId>,
@@ -77,9 +128,12 @@ impl Semantics {
             let mut modal = named(Role::Dialog, "备忘录对话框");
             modal.set_modal();
             focus = MODAL;
-            if let Some(Dialog::Palette(palette)) = &app.dialog {
-                modal.set_label("命令面板");
-                let key = (palette.session, palette.query.revision);
+            if let Some(query) = query_dialog(app) {
+                modal.set_label(query.title);
+                let key = (query.session, query.revision);
+                if let Some(Dialog::PhotoSearch(view)) = &app.dialog {
+                    modal.set_description(view.status());
+                }
                 if self
                     .palette_controls
                     .as_ref()
@@ -88,29 +142,30 @@ impl Semantics {
                             || controls.iter().map(|(_, action)| action).ne(app
                                 .hits
                                 .iter()
-                                .filter(|hit| {
-                                    matches!(
-                                        hit.action,
-                                        Action::PaletteExecute(..)
-                                            | Action::PaletteField
-                                            | Action::Cancel
-                                    )
-                                })
+                                .filter(|hit| query.includes(&hit.action))
                                 .map(|hit| &hit.action))
                     })
                 {
+                    let previous = self
+                        .palette_controls
+                        .as_ref()
+                        .filter(|(session, _, _)| *session == key.0)
+                        .map(|(_, _, controls)| controls.as_slice())
+                        .unwrap_or_default();
+                    let next_id = &mut self.next_id;
                     let controls = app
                         .hits
                         .iter()
-                        .filter(|hit| {
-                            matches!(
-                                hit.action,
-                                Action::PaletteExecute(..) | Action::PaletteField | Action::Cancel
-                            )
-                        })
+                        .filter(|hit| query.includes(&hit.action))
                         .map(|hit| {
-                            let id = NodeId(self.next_id);
-                            self.next_id += 1;
+                            let id = previous
+                                .iter()
+                                .find_map(|(id, action)| (*action == hit.action).then_some(*id))
+                                .unwrap_or_else(|| {
+                                    let id = NodeId(*next_id);
+                                    *next_id += 1;
+                                    id
+                                });
                             (id, hit.action.clone())
                         })
                         .collect();
@@ -119,12 +174,12 @@ impl Semantics {
                 let controls = &self.palette_controls.as_ref().unwrap().2;
                 modal.set_children(controls.iter().map(|(id, _)| *id).collect::<Vec<_>>());
                 for (id, action) in controls {
-                    let field = *action == Action::PaletteField;
+                    let field = *action == query.field;
                     let hit = app.hits.iter().find(|hit| hit.action == *action);
                     let mut node = named(
                         if field { Role::TextInput } else { Role::Button },
                         if field {
-                            "搜索命令"
+                            query.field_label
                         } else {
                             hit.map_or("命令", |hit| hit.label.as_str())
                         },
@@ -135,7 +190,7 @@ impl Semantics {
                         Request::Click
                     });
                     if field {
-                        node.set_value(palette.query.text.clone());
+                        node.set_value(query.value);
                         focus = *id;
                     }
                     if let Some(hit) = hit {
@@ -262,6 +317,15 @@ impl Semantics {
                 focus = EDITOR;
             }
         }
+        if app.dialog.is_none()
+            && let Document::Image(viewer) = &app.document
+        {
+            root.set_description(if viewer.image.is_some() {
+                viewer.status.clone()
+            } else {
+                viewer.message.clone()
+            });
+        }
         root.set_children(children);
         nodes.push((ROOT, root));
         let initial = self.previous.is_none();
@@ -281,11 +345,11 @@ impl Semantics {
         {
             return false;
         }
-        if let Some(Dialog::Palette(palette)) = &app.dialog {
+        if let Some(query) = query_dialog(app) {
             let Some((session, revision, controls)) = &self.palette_controls else {
                 return false;
             };
-            if (*session, *revision) != (palette.session, palette.query.revision) {
+            if (*session, *revision) != (query.session, query.revision) {
                 return false;
             }
             let Some((_, action)) = controls.iter().find(|(id, _)| *id == request.target_node)
@@ -295,10 +359,10 @@ impl Semantics {
             if !app.hits.iter().any(|hit| hit.action == *action) {
                 return false;
             }
-            if *action == Action::PaletteField && request.action == Request::Focus {
+            if *action == query.field && request.action == Request::Focus {
                 return true;
             }
-            if request.action != Request::Click || *action == Action::PaletteField {
+            if request.action != Request::Click || *action == query.field {
                 return false;
             }
             app.action(action.clone());

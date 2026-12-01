@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,12 @@ import time
 import probe
 
 
-def photo_fixture(path, container):
+def photo_fixture(path, container, model="Fixture Camera", color=(226, 20, 25)):
     from PIL import Image, ImageCms, TiffImagePlugin
 
     exif = Image.Exif()
     exif[271] = "Fixture"
-    exif[272] = "Fixture Camera"
+    exif[272] = model
     exif[274] = 6
     exif[34665] = {
         36867: "2024:02:29 08:09:10", 36881: "+11:00", 37521: "125", 42036: "35 mm",
@@ -32,7 +33,7 @@ def photo_fixture(path, container):
         3: "E", 4: tuple(TiffImagePlugin.IFDRational(x) for x in (151, 12, 53)),
     }
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    Image.new("RGB", (400, 200), (226, 20, 25)).save(
+    Image.new("RGB", (400, 200), color).save(
         path, container, exif=exif, icc_profile=profile)
     return len(profile)
 
@@ -42,6 +43,7 @@ def main():
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--evidence-dir', type=Path, required=True)
     parser.add_argument('--image-metadata', action='store_true')
+    parser.add_argument('--image-search', action='store_true')
     parser.add_argument('--under-bus', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.under_bus:
@@ -269,6 +271,93 @@ def main():
                                            'file_preserved': True, 'replacement_refused': True})
                     child.terminate()
                     child.wait(timeout=5)
+            search_witness = None
+            if args.image_search:
+                from PIL import Image
+
+                catalog = work / 'search-catalog'
+                catalog.mkdir()
+                initial = catalog / 'first.jpg'
+                choice = catalog / 'wanted.png'
+                other = catalog / 'other.png'
+                unknown = catalog / 'no-metadata.png'
+                photo_fixture(initial, 'JPEG', model='Fixture Cedar')
+                photo_fixture(choice, 'PNG', model='Fixture Orchid', color=(20, 230, 25))
+                photo_fixture(other, 'PNG', model='Fixture Tulip', color=(20, 25, 230))
+                Image.new("RGB", (400, 200), (230, 190, 20)).save(unknown)
+                preserved = {path: path.read_bytes() for path in (initial, choice, other, unknown)}
+                owned_viewer = work / 'search-viewer'
+                shutil.copy2(args.bin_dir.resolve() / 'jwm-image-viewer', owned_viewer)
+                child = launch(str(owned_viewer), '--', *map(str, preserved))
+                wid = required(lambda: window(child.pid), 'photo-search-window-missing')
+                cmd('xdotool', 'windowfocus', '--sync', wid)
+                entry_roles = {roles.ENTRY, roles.TEXT}
+                row_roles = {roles.PUSH_BUTTON}
+
+                def current_image(component):
+                    pix = capture(wid, 'viewer-search-current.png')
+                    x, y = pix.get_width() // 2, pix.get_height() // 2 + 25
+                    i = y * pix.get_rowstride() + x * pix.get_n_channels()
+                    rgb = pix.get_pixels()[i:i + 3]
+                    return rgb[component] > 180 and all(
+                        rgb[index] < 90 for index in range(3) if index != component)
+
+                def begin_search(query):
+                    send(wid, 'key', 'ctrl+f')
+                    editor = required(lambda: find(child.pid, '图片搜索', entry_roles),
+                                      'photo-search-entry-missing')
+                    assert editor.get_component_iface().grab_focus()
+                    send(wid, 'type', '--clearmodifiers', query)
+                    return editor
+
+                def result_posted(name):
+                    dialog = find(child.pid, '搜索图片', {roles.DIALOG})
+                    if dialog is None or '已检查 4/4' not in dialog.get_description():
+                        return None
+                    return find(child.pid, name, row_roles)
+
+                required(lambda: current_image(0), 'photo-search-initial-pixels-missing')
+                new_executable = work / 'replacement-executable'
+                shutil.copy2(shutil.which('false'), new_executable)
+                os.replace(new_executable, owned_viewer)
+                editor = begin_search('CAMERA:orchid date:2024-02 gps:yes icc:rgb')
+                row = required(lambda: result_posted(choice.name), 'photo-metadata-query-missed')
+                assert editor.get_component_iface().grab_focus()
+                assert not find(child.pid, other.name, row_roles)
+                assert not find(child.pid, unknown.name, row_roles)
+                capture(wid, 'viewer-search-precise.png')
+                assert probe.activate(row)
+                required(lambda: current_image(1), 'selected-photo-pixels-missing')
+
+                begin_search('camera:orchid')
+                send(wid, 'key', 'ctrl+a')
+                send(wid, 'type', '--clearmodifiers', 'name:first')
+                required(lambda: result_posted(initial.name), 'latest-photo-query-missed')
+                assert not find(child.pid, choice.name, row_roles)
+                send(wid, 'key', 'Escape')
+                required(lambda: current_image(1), 'cancelling-photo-search-changed-picture')
+                assert all(path.read_bytes() == body for path, body in preserved.items())
+
+                begin_search('lens:35 camera:orchid')
+                stale = required(lambda: result_posted(choice.name), 'photo-version-query-missed')
+                replacement = catalog / 'replacement.png'
+                photo_fixture(replacement, 'PNG', model='Fixture Orchid', color=(20, 25, 230))
+                os.replace(replacement, choice)
+                assert probe.activate(stale)
+
+                def refused():
+                    owner = find(child.pid, 'JWM Image Viewer', {roles.FRAME, roles.WINDOW})
+                    return owner and '图片在载入期间已更改' in owner.get_description()
+
+                required(refused, 'photo-search-used-replacement')
+                assert not current_image(2)
+                capture(wid, 'viewer-search-replacement-refused.png')
+                search_witness = {'scope': 4, 'combined_metadata_query': True,
+                                  'opened_expected_pixels': True, 'latest_query_only': True,
+                                  'cancel_preserved_pixels': True, 'replacement_refused': True,
+                                  'pinned_worker_after_executable_replacement': True}
+                child.terminate()
+                child.wait(timeout=5)
             report = {'backend': 'owned-X11', 'gtk_positive_control': 'action-observed',
                       'cases': results, 'notes_cursor_and_save': True,
                       'query_validation': 'focused platform typing and filtered semantic results',
@@ -278,6 +367,8 @@ def main():
                                         for name in ('jwm-notes', 'jwm-image-viewer')}}
             if metadata_cases:
                 report['image_metadata'] = metadata_cases
+            if search_witness is not None:
+                report['image_search'] = search_witness
             (args.evidence_dir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
             print(json.dumps(report, ensure_ascii=False))
             return 0

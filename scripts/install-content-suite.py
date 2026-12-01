@@ -20,6 +20,12 @@ PAYLOAD = {"LICENSE", "RUNTIME.md", "install.py", "share/licenses/image-MIT.txt"
            "share/licenses/gst-plugin-gtk4/LICENSE-MPL-2.0", "share/doc/jwm-content/THIRD_PARTY.md",
            "share/source/gst-plugin-gtk4.tar.gz", *(f"bin/{app}" for app in APPS),
            *(f"share/applications/{desktop}" for desktop in APPS.values())}
+OPTIONAL_NOTICES = {"share/licenses/kamadak-exif-BSD-2-Clause.txt", "share/licenses/mutate_once-BSD-2-Clause.txt", "share/licenses/notes-mermaid-LICENSES.txt"}
+
+def payload_names(names, installed=False):
+    required=PAYLOAD | ({"manifest.json"} if installed else set())
+    return required <= set(names) <= required | OPTIONAL_NOTICES
+
 
 
 def digest(path):
@@ -64,7 +70,7 @@ def version_name(value):
 def validate_payload(source):
     manifest = load_json(source / "manifest.json")
     version_name(manifest.get("version"))
-    if type(manifest.get("format")) is not int or manifest["format"] != 1 or set(manifest.get("files", {})) != PAYLOAD:
+    if type(manifest.get("format")) is not int or manifest["format"] != 1 or not payload_names(manifest.get("files", {})):
         raise ValueError("Unsupported or incomplete content suite manifest")
     for relative, expected in manifest["files"].items():
         path = source / relative
@@ -83,7 +89,7 @@ def check_version(path):
     if type(receipt.get("format")) is not int or receipt["format"] != 1:
         raise ValueError(f"Unsupported installed receipt: {path}")
     expected = receipt.get("files", {})
-    if set(expected) != PAYLOAD | {"manifest.json"}:
+    if not payload_names(expected, installed=True):
         raise ValueError(f"Invalid installed receipt: {path}")
     actual = {str(file.relative_to(path)) for file in path.rglob("*") if file.is_file() or file.is_symlink()}
     directories = {str(directory.relative_to(path)) for directory in path.rglob("*") if directory.is_dir() and not directory.is_symlink()}
@@ -216,7 +222,7 @@ def install_version(source, state, manifest):
     temporary = state / "versions" / f".stage-{uuid.uuid4().hex}"
     temporary.mkdir(mode=0o700)
     try:
-        for relative in sorted(PAYLOAD | {"manifest.json"}):
+        for relative in sorted(set(manifest["files"]) | {"manifest.json"}):
             target = temporary / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, target)
@@ -242,7 +248,7 @@ def install_version(source, state, manifest):
                     line = "TryExec=" + desktop_string(str(executable))
                 rewritten.append(line)
             path.write_text("\n".join(rewritten) + "\n")
-        expected = {relative: digest(temporary / relative) for relative in PAYLOAD | {"manifest.json"}}
+        expected = {relative: digest(temporary / relative) for relative in set(manifest["files"]) | {"manifest.json"}}
         atomic_json(temporary / ".installed.json", {"format": 1, "files": expected})
         for relative in expected:
             with (temporary / relative).open("rb") as stream:

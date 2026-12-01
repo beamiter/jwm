@@ -1,4 +1,5 @@
 //! Inert, bounded Markdown rendering: no HTML, script, file or network execution.
+mod diagrams;
 use crate::ui::{self, Rect};
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
@@ -27,6 +28,8 @@ struct ParsedMarkup {
 pub(crate) struct Preview {
     pub enabled: bool,
     pub scroll: f64,
+    diagrams: Option<diagrams::Diagrams>,
+    diagram_revision: Option<u64>,
     scroll_limit: f64,
     page_height: f64,
     revision: Option<u64>,
@@ -34,6 +37,20 @@ pub(crate) struct Preview {
     layout: Option<(ui::TextLayoutKey, pango::Layout)>,
 }
 impl Preview {
+    pub fn poll(&mut self, revision: u64) -> bool {
+        if !self.enabled
+            || self
+                .diagrams
+                .as_ref()
+                .is_some_and(|diagrams| diagrams.revision != revision)
+        {
+            self.diagrams = None;
+            self.diagram_revision = None;
+            return false;
+        }
+        self.diagrams.as_mut().is_some_and(diagrams::Diagrams::poll)
+    }
+
     pub(crate) fn scroll_by(&mut self, delta: f64) {
         if delta.is_finite() {
             self.scroll = (self.scroll + delta).clamp(0., self.scroll_limit);
@@ -87,6 +104,32 @@ impl Preview {
     }
 
     pub fn draw(&mut self, cr: &cairo::Context, area: Rect, source: &str, revision: u64) {
+        if self.diagram_revision != Some(revision)
+            || self
+                .diagrams
+                .as_ref()
+                .is_some_and(|diagrams| !diagrams.current(cr, area.w, revision))
+        {
+            self.diagrams = None;
+            self.diagrams = diagrams::Diagrams::new(cr, area.w, source, revision);
+            self.diagram_revision = Some(revision);
+        }
+        if let Some(diagrams) = &self.diagrams {
+            self.page_height = area.h;
+            let at_end = self.scroll_limit > 0. && self.scroll >= self.scroll_limit - 0.5;
+            self.scroll_limit = (diagrams.height() - area.h).max(0.);
+            self.scroll = if at_end {
+                self.scroll_limit
+            } else {
+                self.scroll.clamp(0., self.scroll_limit)
+            };
+            let _ = cr.save();
+            cr.rectangle(area.x, area.y, area.w, area.h);
+            cr.clip();
+            diagrams.draw(cr, area.x, area.y - self.scroll);
+            let _ = cr.restore();
+            return;
+        }
         let layout = self.layout_for_draw(cr, area.w, source, revision);
         self.page_height = area.h;
         self.scroll_limit = (f64::from(layout.pixel_size().1) - area.h).max(0.);

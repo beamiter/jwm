@@ -1,0 +1,123 @@
+#!/usr/bin/python3
+"""Exercise native Video timeline previews on a private D-Bus and X11 session."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import shutil
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+if not args.private_bus_child:
+    with tempfile.TemporaryDirectory(prefix="jwm-video-session-") as session:
+        session_root=Path(session)
+        runtime=session_root/"runtime";runtime.mkdir(mode=0o700)
+        environment={**os.environ,"XDG_STATE_HOME":str(session_root/"state"),
+            "XDG_CONFIG_HOME":str(session_root/"config"),"XDG_DATA_HOME":str(session_root/"data"),"XDG_CACHE_HOME":str(session_root/"cache"),
+            "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
+            "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
+        try:
+            result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
+                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
+        finally:
+            # Portal and GVfs services may leave disconnected FUSE mounts
+            # after the private bus exits. Release only this test's mounts.
+            unmount=shutil.which("fusermount3") or shutil.which("fusermount")
+            if unmount:
+                for mount in ("doc", "gvfs"):
+                    subprocess.run([unmount, "-u", "-z", str(runtime / mount)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise SystemExit(result)
+
+import pyatspi
+from gi.repository import Gio, GLib, GdkPixbuf
+with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
+    root=Path(temporary);runtime=root/"runtime";runtime.mkdir(mode=0o700)
+    env={**os.environ,"XDG_RUNTIME_DIR":str(runtime),"XDG_STATE_HOME":str(root/"state"),"XDG_CONFIG_HOME":str(root/"config"),"XDG_DATA_HOME":str(root/"data"),"XDG_CACHE_HOME":str(root/"cache"),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0","GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11","GST_PLUGIN_FEATURE_RANK":"nvh264sldec:NONE,nvh264dec:NONE"}
+    for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
+    movie=root/"tiles.mp4"
+    subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=red:size=320x180:rate=30:duration=2","-f","lavfi","-i","color=c=blue:size=320x180:rate=30:duration=2","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0[out]","-map","[out]","-c:v","libx264","-preset","ultrafast","-g","30","-pix_fmt","yuv420p",str(movie)],check=True)
+    launcher=root/"jwm-video";shutil.copy2(args.binary,launcher)
+    log=(root/"video.log").open("w+");process=subprocess.Popen([str(launcher),"--",str(movie)],env=env,stdout=log,stderr=log)
+    bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination="org.mpris.MediaPlayer2.jwm_video";path="/org/mpris/MediaPlayer2";interface="org.mpris.MediaPlayer2.Player"
+    def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
+    def value(name):return call("org.freedesktop.DBus.Properties","Get",GLib.Variant("(ss)",(interface,name))).get_child_value(0).get_variant().unpack()
+    def nodes():
+        pending=[pyatspi.Registry.getDesktop(0)];found=[]
+        while pending and len(found)<1500:
+            node=pending.pop();found.append(node)
+            try:pending.extend(node[i] for i in range(min(node.childCount,100)))
+            except Exception:pass
+        return [node for node in found if node.get_process_id()==process.pid]
+    def children():
+        result=set()
+        for task in Path(f"/proc/{process.pid}/task").glob("*/children"):
+            try:result.update(map(int,task.read_text().split()))
+            except FileNotFoundError:pass
+        return result
+    maximum_children=0
+    def wait(predicate):
+        global maximum_children
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline:
+            assert process.poll() is None,"Video exited early"
+            maximum_children=max(maximum_children,len(children()));assert maximum_children<=1,"preview launched overlapping children"
+            for _ in range(100):
+                if not GLib.MainContext.default().pending():break
+                GLib.MainContext.default().iteration(False)
+            try:
+                result=predicate()
+                if result:return result
+            except GLib.Error:pass
+            time.sleep(.02)
+        log.flush();log.seek(0);raise AssertionError("Thumbnail UI timeout\n"+log.read())
+    def desktop_blue(name):
+        picture=root/(name+".png");subprocess.run(["import","-window","root",str(picture)],check=True)
+        image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels();blue=0;red=0
+        for y in range(image.get_height()):
+            for x in range(image.get_width()):
+                i=y*image.get_rowstride()+x*image.get_n_channels();r,g,b=pixels[i:i+3];blue+=b>220 and r<30 and g<30;red+=r>220 and g<30 and b<30
+        print(f"TIMELINE_WINDOW_PIXELS {name} blue={blue} red={red}",flush=True)
+        if os.environ.get("JWM_VIDEO_THUMB_GUI_EVIDENCE"):
+            destination=Path(os.environ["JWM_VIDEO_THUMB_GUI_EVIDENCE"]);destination.mkdir(parents=True,exist_ok=True);shutil.copyfile(picture,destination/picture.name)
+        return blue,red
+    def popup_red():
+        identifiers=subprocess.run(["xdotool","search","--onlyvisible","--name","^jwm-video$"],capture_output=True,text=True).stdout.split()
+        for identifier in identifiers:
+            data=dict(line.split("=",1) for line in subprocess.check_output(["xdotool","getwindowgeometry","--shell",identifier],text=True).splitlines())
+            if 160<=int(data["WIDTH"])<400 and 90<=int(data["HEIGHT"])<300:
+                picture=root/"popup.png";subprocess.run(["import","-window",identifier,str(picture)],check=True)
+                image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels();red=0
+                for y in range(image.get_height()):
+                    for x in range(image.get_width()):
+                        i=y*image.get_rowstride()+x*image.get_n_channels();r,g,b=pixels[i:i+3];red+=r>220 and g<30 and b<30
+                print(f"TIMELINE_POPUP red={red}",flush=True);return red
+        return 0
+    def move(ratio):
+        rect=slider.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
+        subprocess.run(["xdotool","mousemove","--sync",str(int(geometry["X"])+rect.x+int(rect.width*ratio)),str(int(geometry["Y"])+rect.y+rect.height//2)],check=True)
+    try:
+        wait(lambda:value("PlaybackStatus")=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus")=="Paused")
+        track=value("Metadata")["mpris:trackid"];call(interface,"SetPosition",GLib.Variant("(ox)",(track,500_000)));wait(lambda:abs(value("Position")-500_000)<50_000)
+        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))));wait(lambda:value("Rate")==2. and value("PlaybackStatus")=="Paused");time.sleep(.15)
+        held=value("Position");metadata=value("Metadata");slider=wait(lambda:next((n for n in nodes() if n.getRoleName()=="slider" and n.queryValue().maximumValue>3.),None))
+        main=subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Video$"],text=True).split()[0];geometry=dict(line.split("=",1) for line in subprocess.check_output(["xdotool","getwindowgeometry","--shell",main],text=True).splitlines())
+        subprocess.run(["xdotool","mousemove","0","0"],check=True);baseline=desktop_blue("before")
+        replacement=root/"replacement-launcher";replacement.write_text("#!/bin/sh\ntouch '"+str(root/"wrong-image")+"'\nexit 1\n");replacement.chmod(0o700);os.replace(replacement,launcher)
+        move(.75);wait(lambda:any(n.name.startswith("Preview 00:03.") for n in nodes()));shown=desktop_blue("hover-blue");assert shown[0]-baseline[0]>10_000 and shown[1]>50_000,(baseline,shown)
+        assert value("PlaybackStatus")=="Paused" and value("Rate")==2. and abs(value("Position")-held)<50_000 and value("Metadata")==metadata
+        assert not (root/"wrong-image").exists(),"worker followed the replaced launcher instead of the loaded executable"
+        subprocess.run(["xdotool","mousemove","0","0"],check=True);wait(lambda:not children());time.sleep(.1);hidden=desktop_blue("leave");assert abs(hidden[0]-baseline[0])<500
+        move(.25);wait(lambda:any(n.name.startswith("Preview 00:") and .7<float(n.name.split(":")[-1])<1.3 for n in nodes()));red=desktop_blue("hover-red");assert abs(red[0]-baseline[0])<500 and popup_red()>10_000
+        changed=root/"changed.mp4";changed.write_bytes(movie.read_bytes());os.replace(changed,movie)
+        wait(lambda:any("Video changed" in n.name for n in nodes()));cleared=desktop_blue("changed");assert abs(cleared[0]-baseline[0])<500
+        wait(lambda:not children());call("org.mpris.MediaPlayer2","Quit");code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f"Video exit {code}\n"+log.read()
+        print(f"PASS real hover red/blue pixels, no playback/metadata/rate mutation, pinned executable replacement, changed-source suppression, maximum children={maximum_children}, slots drained, Quit")
+    finally:
+        if process.poll() is None:process.terminate();process.wait(timeout=5)
+        log.close()

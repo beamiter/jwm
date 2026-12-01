@@ -170,6 +170,21 @@ reading are rejected. If edits exceed the save limit, saving reports an error
 without modifying the original/destination file or discarding the unsaved buffer.
 Shorten the content before retrying; oversized input is never silently truncated.
 
+Top-level fenced `mermaid` blocks render offline in the normal preview. The
+current renderer supports flowchart, sequence, class, ER and state diagrams;
+up to four diagrams are composed with the surrounding Markdown and share its
+scroll position. Editing, opening another note, hiding preview, resizing or
+changing display scale cancels obsolete work and invalidates its raster cache.
+Malformed, unsupported, forbidden or expired diagrams retain readable source
+in the preview. Rendering never changes note bytes or runs a browser/script.
+Interactive links and diagram configuration directives are disabled. Each
+request is limited to 64 KiB, 256 nodes, 512 edges and four million output pixels,
+with bounded worker time/memory. HTML/image output and external SVG resource
+resolution are rejected. This is a tested subset of Mermaid syntax, not full
+upstream conformance. The own-executable worker is Linux-specific and prepares
+bounded regular DejaVu/Noto CJK system fonts before denying further file and
+socket access; missing required fonts leaves the source fallback visible.
+
 This is Markdown rendering, **not TSX execution**. React/TSX live preview needs a
 separate isolated runtime and remains planned; the editor does not run project
 scripts, install npm dependencies or execute embedded JavaScript.

@@ -1,3 +1,4 @@
+pub use jwm_content_mermaid::worker_entry as mermaid_worker_entry;
 #[path = "notes_attachments.rs"]
 mod attachments;
 #[path = "notes_blocks.rs"]

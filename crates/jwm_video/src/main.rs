@@ -1,4 +1,5 @@
 mod palette;
+mod timeline;
 use gtk::prelude::*;
 use jwm_video::Engine;
 use std::cell::{Cell, RefCell};
@@ -6,6 +7,37 @@ use std::rc::Rc;
 use std::time::Duration;
 
 fn main() -> gtk::glib::ExitCode {
+    let args = std::env::args_os().collect::<Vec<_>>();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--thumbnail-worker" || arg == "--thumbnail-validate")
+    {
+        let result = if args.len() == 5 && args[1] == "--thumbnail-worker" {
+            args[2]
+                .to_str()
+                .zip(args[3].to_str())
+                .ok_or("Invalid preview arguments".to_owned())
+                .and_then(|(time, stamp)| {
+                    jwm_video::thumbnail::run_worker(time, stamp, std::path::Path::new(&args[4]))
+                })
+        } else if args.len() == 4 && args[1] == "--thumbnail-validate" {
+            args[2]
+                .to_str()
+                .ok_or("Invalid preview stamp".to_owned())
+                .and_then(|stamp| {
+                    jwm_video::thumbnail::run_validation(stamp, std::path::Path::new(&args[3]))
+                })
+        } else {
+            Err("Invalid preview arguments".into())
+        };
+        return match result {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Thumbnail worker: {error}");
+                gtk::glib::ExitCode::FAILURE
+            }
+        };
+    }
     let application = gtk::Application::builder()
         .application_id("org.jwm.Video")
         .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
@@ -204,7 +236,15 @@ fn open_window(
     decoding.append(&software);
     content.append(&decoding);
     content.append(&status);
+    let seek_source = Rc::new(Cell::new(None));
     window.set_child(Some(&content));
+    let timeline = match timeline::Timeline::install(&seek, &engine, seek_source.clone()) {
+        Ok(timeline) => Some(timeline),
+        Err(error) => {
+            status.set_text(&format!("Timeline preview unavailable: {error}"));
+            None
+        }
+    };
     {
         let engine = engine.clone();
         picture.add_tick_callback(move |picture, _| {
@@ -228,9 +268,10 @@ fn open_window(
     {
         let update_seek = Rc::clone(&update_seek);
         let pending_seek = Rc::clone(&pending_seek);
+        let seek_source = seek_source.clone();
         seek.connect_value_changed(move |seek| {
             if !update_seek.get() {
-                pending_seek.set(Some(seek.value()));
+                pending_seek.set(seek_source.get().map(|source| (source, seek.value())));
             }
         });
     }
@@ -510,12 +551,16 @@ fn open_window(
     {
         let engine = engine.clone();
         let controls = controls.clone();
+        let timeline = timeline.clone();
         window.connect_close_request(move |_| {
             if let Err(error) = engine.checkpoint() {
                 eprintln!("Playback position could not be saved: {error}");
             }
             if let Err(error) = engine.shutdown() {
                 eprintln!("Playback could not be shut down: {error}");
+            }
+            if let Some(timeline) = &timeline {
+                timeline.shutdown();
             }
             controls.deactivate(&engine);
             gtk::glib::Propagation::Proceed
@@ -747,8 +792,8 @@ fn open_window(
             shown_queue = queued;
         }
         engine.record_recent_open();
-        if let Some(position) = pending_seek.take() {
-            match engine.seek(position) {
+        if let Some((source, position)) = pending_seek.take() {
+            match engine.seek_for_source(source, position) {
                 Err(error) => status.set_text(&error),
                 Ok(()) => {
                     if let Some(service) = &service {
@@ -766,6 +811,7 @@ fn open_window(
         play.set_label(if engine.is_playing() { "Pause" } else { "Play" });
         let duration = engine.duration();
         update_seek.set(true);
+        seek_source.set(engine.source_generation());
         seek.set_range(0., duration.max(1.));
         seek.set_value(engine.position());
         load_subtitles.set_sensitive(

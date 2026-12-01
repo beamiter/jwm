@@ -1,0 +1,569 @@
+//! One bounded child and a latest-request mailbox. GTK only handles snapshots.
+use super::*;
+use std::{
+    io::{Read, Write},
+    os::unix::process::CommandExt,
+    process::{Command, Stdio},
+    sync::Condvar,
+    thread::{self, JoinHandle},
+};
+const WIDTH: u32 = 160;
+const HEIGHT: u32 = 90;
+const BYTES: usize = 160 * 90 * 4;
+const HEADER: usize = 24;
+const MAGIC: &[u8; 8] = b"JWMTILE1";
+const VALID: &[u8; 8] = b"JWMVALID";
+const CHANGED: &[u8; 8] = b"JWMVFAIL";
+#[derive(Debug)]
+pub struct Thumbnail {
+    pub source_id: u64,
+    pub requested_seconds: f64,
+    pub actual_seconds: f64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+struct Selection {
+    id: u64,
+    path: PathBuf,
+    version: FileVersion,
+    stamp: Vec<u8>,
+    file: File,
+}
+struct Request {
+    epoch: u64,
+    selection: Selection,
+    seconds: f64,
+    validation: bool,
+}
+struct ResultFrame {
+    epoch: u64,
+    id: u64,
+    version: FileVersion,
+    frame: Result<Thumbnail, String>,
+}
+#[derive(Default)]
+struct Mailbox {
+    request: Option<Request>,
+    result: Option<ResultFrame>,
+    closed: bool,
+}
+struct Shared {
+    mailbox: Mutex<Mailbox>,
+    wake: Condvar,
+    epoch: AtomicU64,
+    closed: AtomicBool,
+}
+pub struct Thumbnailer {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Engine {
+    pub fn source_generation(&self) -> Option<u64> {
+        self.inner
+            .source
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.id))
+    }
+    pub fn seek_for_source(&self, id: u64, seconds: f64) -> Result<(), String> {
+        if self.source_generation() != Some(id) {
+            return Err("The selected video changed before seeking".into());
+        }
+        self.seek(seconds)
+    }
+}
+fn snapshot(engine: &Engine) -> Result<Selection, String> {
+    let source = engine.inner.source.lock().map_err(|e| e.to_string())?;
+    let source = source.as_ref().ok_or("Open a video to preview")?;
+    Ok(Selection {
+        id: source.id,
+        path: source.path.clone(),
+        version: source.version,
+        stamp: source.stamp.clone(),
+        file: source.file.try_clone().map_err(|e| e.to_string())?,
+    })
+}
+fn publish(shared: &Shared, request: &Request, frame: Result<Thumbnail, String>) {
+    if shared.epoch.load(Ordering::Acquire) != request.epoch {
+        return;
+    }
+    let mut mailbox = shared.mailbox.lock().unwrap();
+    if !mailbox.closed {
+        mailbox.result = Some(ResultFrame {
+            epoch: request.epoch,
+            id: request.selection.id,
+            version: request.selection.version,
+            frame,
+        });
+    }
+}
+impl Thumbnailer {
+    pub fn new() -> Result<Self, String> {
+        Self::with_executable(PathBuf::from("/proc/self/exe"))
+    }
+    pub fn with_executable(executable: PathBuf) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let worker = shared.clone();
+        let thread = thread::Builder::new()
+            .name("video-thumbnail".into())
+            .spawn(move || {
+                loop {
+                    let request = {
+                        let mut m = worker.mailbox.lock().unwrap();
+                        while m.request.is_none() && !m.closed {
+                            m = worker.wake.wait(m).unwrap();
+                        }
+                        if m.closed {
+                            break;
+                        }
+                        m.request.take().unwrap()
+                    };
+                    let result = run_child(&executable, &request, &worker);
+                    if request.validation {
+                        if let Err(error) = result {
+                            publish(&worker, &request, Err(error));
+                        }
+                    } else {
+                        publish(
+                            &worker,
+                            &request,
+                            result.and_then(|bytes| decode_result(&request, bytes)),
+                        );
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+    pub fn request(&self, engine: &Engine, seconds: f64) -> Result<u64, String> {
+        if !seconds.is_finite()
+            || seconds < 0.
+            || gst::ClockTime::try_from_seconds_f64(seconds).is_err()
+        {
+            return Err("Preview time is outside the video".into());
+        }
+        if engine.decoded_frames() == 0 {
+            return Err("Wait for a displayed video".into());
+        }
+        let selection = snapshot(engine)?;
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut m = self.shared.mailbox.lock().map_err(|e| e.to_string())?;
+        if m.closed {
+            return Err("Timeline preview is closed".into());
+        }
+        m.result = None;
+        m.request = Some(Request {
+            epoch,
+            selection,
+            seconds,
+            validation: false,
+        });
+        self.shared.wake.notify_one();
+        Ok(epoch)
+    }
+    /// Coalesced, asynchronous validation of a depicted preview. No filesystem IO here.
+    pub fn revalidate(&self, engine: &Engine) -> Result<(), String> {
+        let selection = snapshot(engine)?;
+        let mut m = self.shared.mailbox.lock().map_err(|e| e.to_string())?;
+        if !m.closed && m.request.is_none() {
+            m.request = Some(Request {
+                epoch: self.shared.epoch.load(Ordering::Acquire),
+                selection,
+                seconds: 0.,
+                validation: true,
+            });
+            self.shared.wake.notify_one();
+        }
+        Ok(())
+    }
+    pub fn cancel(&self) {
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut m) = self.shared.mailbox.lock() {
+            m.request = None;
+            m.result = None;
+        }
+        self.shared.wake.notify_one();
+    }
+    pub fn poll(&self, engine: &Engine) -> Option<Result<Thumbnail, String>> {
+        let result = self.shared.mailbox.lock().ok()?.result.take()?;
+        let source = engine.inner.source.lock().ok()?;
+        let source = source.as_ref()?;
+        if result.epoch != self.shared.epoch.load(Ordering::Acquire)
+            || source.id != result.id
+            || source.version != result.version
+        {
+            return None;
+        }
+        Some(result.frame)
+    }
+    pub fn shutdown(&mut self) {
+        self.cancel();
+        self.shared.closed.store(true, Ordering::Release);
+        if let Ok(mut m) = self.shared.mailbox.lock() {
+            m.closed = true;
+        }
+        self.shared.wake.notify_one();
+        drop(self.thread.take());
+    }
+}
+impl Drop for Thumbnailer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+fn signal(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+    }
+}
+fn retire(mut child: std::process::Child) {
+    signal(&mut child);
+    let _ = thread::Builder::new()
+        .name("thumbnail-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(executable);
+    command.arg(if request.validation {
+        "--thumbnail-validate"
+    } else {
+        "--thumbnail-worker"
+    });
+    if !request.validation {
+        command.arg(request.seconds.to_string());
+    }
+    command
+        .arg(
+            request
+                .selection
+                .stamp
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
+        .arg(&request.selection.path)
+        .process_group(0)
+        .stdin(Stdio::from(
+            request
+                .selection
+                .file
+                .try_clone()
+                .map_err(|e| e.to_string())?,
+        ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("GST_DEBUG", "0")
+        .env("GST_REGISTRY_FORK", "no")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1");
+    let parent = std::process::id();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as i32 {
+                libc::_exit(125)
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Preview worker unavailable: {e}"))?;
+    let mut output = child.stdout.take().unwrap();
+    unsafe {
+        let flags = libc::fcntl(output.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+        {
+            retire(child);
+            return Err("Cannot read preview worker".into());
+        }
+    }
+    let max = if request.validation {
+        8
+    } else {
+        HEADER + BYTES
+    };
+    let mut bytes = Vec::with_capacity(max);
+    let mut chunk = [0; 8192];
+    let began = Instant::now();
+    let mut aborted = None;
+    let status = loop {
+        if shared.closed.load(Ordering::Acquire) {
+            retire(child);
+            return Err("Preview closed".into());
+        }
+        if aborted.is_none()
+            && (shared.epoch.load(Ordering::Acquire) != request.epoch
+                || began.elapsed() > Duration::from_secs(2))
+        {
+            signal(&mut child);
+            aborted = Some("Preview cancelled or timed out".to_owned());
+            if shared.epoch.load(Ordering::Acquire) == request.epoch {
+                publish(shared, request, Err(aborted.clone().unwrap()));
+            }
+        }
+        match output.read(&mut chunk) {
+            Ok(0) => (),
+            Ok(count) => {
+                if aborted.is_none() {
+                    if bytes.len() + count > max {
+                        signal(&mut child);
+                        aborted = Some("Preview worker exceeded its frame limit".into());
+                    } else {
+                        bytes.extend_from_slice(&chunk[..count]);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(e) => {
+                signal(&mut child);
+                aborted = Some(e.to_string());
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => (),
+            Err(error) => {
+                retire(child);
+                return Err(error.to_string());
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if let Some(error) = aborted {
+        return Err(error);
+    }
+    output
+        .take((max + 1 - bytes.len()) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes == CHANGED {
+        return Err("Video changed; reopen it to preview".into());
+    }
+    if !status.success() || bytes.len() != max || request.validation && bytes != VALID {
+        return Err("Preview could not be decoded or validated".into());
+    }
+    Ok(bytes)
+}
+fn decode_result(request: &Request, mut bytes: Vec<u8>) -> Result<Thumbnail, String> {
+    if bytes.len() != HEADER + BYTES || &bytes[..8] != MAGIC {
+        return Err("Invalid preview response".into());
+    }
+    let width = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    if width != WIDTH || height != HEIGHT {
+        return Err("Invalid preview dimensions".into());
+    }
+    let time = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    Ok(Thumbnail {
+        source_id: request.selection.id,
+        requested_seconds: request.seconds,
+        actual_seconds: time as f64 / 1e9,
+        width,
+        height,
+        rgba: bytes.split_off(HEADER),
+    })
+}
+fn limits() -> Result<(), String> {
+    for (resource, bound) in [
+        (libc::RLIMIT_AS, 2u64 * 1024 * 1024 * 1024),
+        (libc::RLIMIT_DATA, 512u64 * 1024 * 1024),
+        (libc::RLIMIT_CPU, 2u64),
+    ] {
+        let limit = libc::rlimit {
+            rlim_cur: bound,
+            rlim_max: bound,
+        };
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err("Cannot bound preview resources".into());
+        }
+    }
+    Ok(())
+}
+fn validate(file: &File, expected: &str, path: &Path) -> Result<(), String> {
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    let current = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let stamp = resume::stamp(&held)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if !held.is_file()
+        || !current.is_file()
+        || FileVersion::from(&held) != FileVersion::from(&current)
+        || stamp != expected
+    {
+        return Err("Video changed".into());
+    }
+    Ok(())
+}
+fn input(expected: &str, path: &Path) -> Result<File, String> {
+    use std::os::fd::FromRawFd;
+    limits()?;
+    let file = unsafe { File::from_raw_fd(0) };
+    if let Err(error) = validate(&file, expected, path) {
+        let _ = std::io::stdout().write_all(CHANGED);
+        return Err(error);
+    }
+    Ok(file)
+}
+pub fn run_validation(expected: &str, path: &Path) -> Result<(), String> {
+    let _file = input(expected, path)?;
+    std::io::stdout()
+        .write_all(VALID)
+        .map_err(|e| e.to_string())
+}
+pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), String> {
+    let seconds = seconds.parse::<f64>().map_err(|e| e.to_string())?;
+    if !seconds.is_finite() || seconds < 0. {
+        return Err("Invalid preview time".into());
+    }
+    let file = input(expected, path)?;
+    gst::init().map_err(|e| e.to_string())?;
+    let pipeline = gst::ElementFactory::make("playbin")
+        .build()
+        .map_err(|e| e.to_string())?;
+    pipeline.connect("source-setup", false, |values| {
+        if let Ok(source) = values[1].get::<gst::Element>() {
+            let permitted = source
+                .factory()
+                .is_some_and(|factory| factory.name() == "filesrc")
+                && source.property::<Option<String>>("location").as_deref()
+                    == Some("/proc/self/fd/0");
+            if !permitted {
+                source.set_locked_state(true);
+                source.post_error_message(gst::error_msg!(
+                    gst::ResourceError::NotAuthorized,
+                    ["Preview source must remain the pinned descriptor"]
+                ));
+            }
+        }
+        None
+    });
+    if let Ok(bin) = pipeline.clone().dynamic_cast::<gst::Bin>() {
+        bin.connect_deep_element_added(|_, _, element| {
+            if element
+                .factory()
+                .is_some_and(|factory| factory.name().starts_with("avdec_"))
+                && element.find_property("max-threads").is_some()
+            {
+                element.set_property("max-threads", 1i32);
+            }
+        });
+    }
+    let sink = gst_app::AppSink::builder()
+        .caps(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .field("width", WIDTH as i32)
+                .field("height", HEIGHT as i32)
+                .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                .build(),
+        )
+        .max_buffers(1)
+        .drop(true)
+        .sync(false)
+        .build();
+    pipeline.set_property("video-sink", &sink);
+    let flags = pipeline.property_value("flags");
+    let class = gtk::glib::FlagsClass::with_type(flags.type_()).ok_or("Missing playback flags")?;
+    let mut flags = flags;
+    for name in ["audio", "text", "vis"] {
+        flags = class
+            .unset_by_nick(flags, name)
+            .map_err(|_| "Missing preview flag")?;
+    }
+    flags = class
+        .set_by_nick(flags, "force-sw-decoders")
+        .map_err(|_| "No software preview decoder")?;
+    pipeline.set_property_from_value("flags", &flags);
+    pipeline.set_property(
+        "uri",
+        gtk::gio::File::for_path("/proc/self/fd/0").uri().as_str(),
+    );
+    let result = (|| {
+        pipeline
+            .set_state(gst::State::Paused)
+            .map_err(|e| e.to_string())?;
+        let began = Instant::now();
+        let pull = || -> Result<gst::Sample, String> {
+            loop {
+                if let Some(sample) = sink.try_pull_preroll(gst::ClockTime::from_mseconds(10)) {
+                    return Ok(sample);
+                }
+                if began.elapsed() > Duration::from_millis(1700) {
+                    return Err("Preview decode timeout".into());
+                }
+                if let Some(error) = pipeline
+                    .bus()
+                    .unwrap()
+                    .pop_filtered(&[gst::MessageType::Error])
+                {
+                    return Err(format!("{error:?}"));
+                }
+            }
+        };
+        drop(pull()?);
+        pipeline
+            .seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::try_from_seconds_f64(seconds).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        let sample = pull()?;
+        let info = gst_video::VideoInfo::from_caps(sample.caps().ok_or("Missing preview caps")?)
+            .map_err(|e| e.to_string())?;
+        if info.width() != WIDTH || info.height() != HEIGHT {
+            return Err("Invalid preview dimensions".into());
+        }
+        let buffer = sample.buffer().ok_or("Missing preview frame")?;
+        let time = sample
+            .segment()
+            .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+            .and_then(|s| s.to_stream_time(buffer.pts()))
+            .ok_or("Missing preview timestamp")?;
+        let frame = gst_video::VideoFrame::from_buffer_readable(buffer.to_owned(), &info)
+            .map_err(|_| "Preview frame could not be mapped".to_owned())?;
+        let data = frame.plane_data(0).map_err(|e| e.to_string())?;
+        let stride =
+            usize::try_from(frame.plane_stride()[0]).map_err(|_| "Invalid preview stride")?;
+        if stride < WIDTH as usize * 4
+            || data.len() < stride * (HEIGHT as usize - 1) + WIDTH as usize * 4
+        {
+            return Err("Invalid preview plane".into());
+        }
+        let mut rgba = Vec::with_capacity(BYTES);
+        for y in 0..HEIGHT as usize {
+            rgba.extend_from_slice(&data[y * stride..y * stride + WIDTH as usize * 4]);
+        }
+        if let Err(error) = validate(&file, expected, path) {
+            let _ = std::io::stdout().write_all(CHANGED);
+            return Err(error);
+        }
+        let mut out = std::io::stdout().lock();
+        out.write_all(MAGIC)
+            .and_then(|_| out.write_all(&WIDTH.to_le_bytes()))
+            .and_then(|_| out.write_all(&HEIGHT.to_le_bytes()))
+            .and_then(|_| out.write_all(&time.nseconds().to_le_bytes()))
+            .and_then(|_| out.write_all(&rgba))
+            .map_err(|e| e.to_string())
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    result
+}

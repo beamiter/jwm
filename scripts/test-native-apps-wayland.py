@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/native-apps/debug")
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--mermaid-only", action="store_true")
     parser.add_argument("--scale", type=int, choices=(1, 2), default=1)
     parser.add_argument("--under-bus", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -45,7 +46,8 @@ def main():
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"):
             env.pop(name, None)
         config = work / "sway.conf"
-        config.write_text(f"output HEADLESS-1 resolution {1280 * args.scale}x{900 * args.scale} scale {args.scale}\n"
+        config.write_text("xwayland disable\n"
+                          f"output HEADLESS-1 resolution {1280 * args.scale}x{900 * args.scale} scale {args.scale}\n"
                           "default_border none\nfocus_follows_mouse no\n")
         processes = []
         with (evidence / f"wayland-{args.scale}x.log").open("w+") as log:
@@ -114,6 +116,35 @@ def main():
                 env["SWAYSOCK"] = str(wait(lambda: next(runtime.glob("sway-ipc.*.sock"), None), "Sway socket"))
                 env["WAYLAND_DISPLAY"] = wait(lambda: next((p.name for p in runtime.glob("wayland-*")
                                                                            if p.is_socket()), None), "Wayland socket")
+                if args.mermaid_only:
+                    source=work/"mermaid.md"
+                    fixture="# Mermaid chapter\n\n```mermaid\nflowchart LR\n A[开始 Start] --> B{Decision}\n B -->|Yes| C[OK]\n B -->|No| D[Cancel]\n```\n\nBetween diagrams.\n\n```mermaid\nsequenceDiagram\n Alice->>Bob: Hello\n Bob-->>Alice: Reply\n```\n\n"+("Paragraph after diagram.\n\n"*35)+"# Final chapter\n"
+                    source.write_text(fixture)
+                    notes=launch(args.bin_dir/"jwm-notes","--",source)
+                    wait(lambda:window("org.jwm.Notes"),"Mermaid Notes app_id")
+                    run("swaymsg",'[app_id="org.jwm.Notes"] focus')
+                    type_keys("-M","ctrl","-M","shift","-k","p","-m","shift","-m","ctrl")
+                    def white_rows(name):
+                        image=Image.open(capture(name)).convert("RGB");s=args.scale
+                        crop=image.crop((image.width//2+24*s,110*s,image.width-24*s,image.height-40*s))
+                        return sum(1 for y in range(crop.height) if sum(1 for x in range(crop.width) if min(crop.getpixel((x,y)))>235)>crop.width*.7)
+                    wait(lambda:white_rows("mermaid-render")>350*args.scale,"Wayland Mermaid pixels")
+                    assert source.read_text()==fixture
+                    capture("mermaid-composed")
+                    type_keys("-k","F6","-k","End")
+                    wait(lambda:white_rows("mermaid-end")<5,"Wayland mixed preview scroll end")
+                    type_keys("-k","Home")
+                    wait(lambda:white_rows("mermaid-home")>50*args.scale,"Wayland cached diagram scroll home")
+                    type_keys("-k","F6")
+                    replacement="# Replaced chapter\n\nNo Mermaid remains."
+                    source.write_text(replacement)
+                    type_keys("-k","F5")
+                    wait(lambda:white_rows("mermaid-reset")<5,"Wayland revision discarded stale raster")
+                    assert source.read_text()==replacement
+                    type_keys("-M","ctrl","-k","w","-m","ctrl")
+                    wait(lambda:notes.poll() is not None,"Wayland Mermaid Notes close")
+                    print(f"Wayland {args.scale}x actual Mermaid pixels, mixed scroll, cache and revision reset: PASS",flush=True)
+                    return 0
                 notes = launch(args.bin_dir / "jwm-notes")
                 wait(lambda: window("org.jwm.Notes"), "Native notes app_id")
                 run("swaymsg", '[app_id="org.jwm.Notes"] focus')
@@ -144,6 +175,8 @@ def main():
                 last = work / "last red image.jpg"
                 exif = Image.Exif()
                 exif[274] = 6
+                exif[271] = "JWM Fixture"
+                exif[272] = "Wayland Orchid"
                 Image.new("RGB", (80, 120), (240, 20, 20)).save(last, quality=95, exif=exif)
                 viewer = launch(args.bin_dir / "jwm-image-viewer", "--", path, last)
                 wait(lambda: window("org.jwm.ImageViewer"), "Native viewer app_id")
@@ -166,6 +199,27 @@ def main():
                 wait(lambda: image_ratio("first-decoded", 2, 1), "Home decoded new image")
                 type_keys("1")
                 wait(lambda: image_bounds("first") == (400, 200), "Home image pixels")
+
+                type_keys("-M", "ctrl", "-k", "f", "-m", "ctrl")
+                type_keys("camera:orchid")
+
+                def open_search_result():
+                    if (window("org.jwm.ImageViewer") or {}).get("name", "").startswith(last.name):
+                        return True
+                    type_keys("-k", "Return")
+                    return False
+
+                wait(open_search_result, "Photo search opens the EXIF camera match")
+                wait(lambda: image_ratio("search-decoded", 3, 2), "Photo search decoded the target")
+                type_keys("1")
+                wait(lambda: image_bounds("search-target") == (120, 80),
+                     "Metadata search exact target pixels")
+                print(f"Wayland {args.scale}x Viewer metadata search opens actual matching pixels: PASS", flush=True)
+                type_keys("-k", "Home")
+                wait(lambda: window("org.jwm.ImageViewer")["name"].startswith(path.name), "Restore first image after search")
+                wait(lambda: image_ratio("after-search-first", 2, 1), "Restore first decoded image")
+                type_keys("1")
+                wait(lambda: image_bounds("after-search-first") == (400, 200), "Restore first image pixels")
                 if args.scale == 1:
                     # Keep the same window and zoom selection through both
                     # scale changes. Grim captures at the current output's

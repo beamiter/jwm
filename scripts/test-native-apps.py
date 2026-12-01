@@ -9,6 +9,8 @@ import argparse
 import io
 import os
 import re
+import signal
+import threading
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,6 +41,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/native-apps/debug")
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--mermaid-only", action="store_true", help="Exercise normal native Notes Mermaid composition")
     parser.add_argument("--advanced-preview-only", action="store_true", help="Exercise offline Notes math and code preview only")
     parser.add_argument("--blocks-only", action="store_true", help="Exercise stable Notes block links only")
     parser.add_argument("--under-bus", action="store_true", help=argparse.SUPPRESS)
@@ -178,6 +181,77 @@ def main():
                     max(y for _, y in points) - min(y for _, y in points) + 1
 
             try:
+                if args.mermaid_only:
+                    source=work / "mermaid.md"
+                    fixture="# Mermaid chapter\n\nBefore diagram.\n\n```mermaid\nflowchart LR\n A[开始 Start] --> B{Decision}\n B -->|Yes| C[OK]\n B -->|No| D[Cancel]\n```\n\nBetween diagrams.\n\n```mermaid\nsequenceDiagram\n Alice->>Bob: Hello\n Bob-->>Alice: Reply\n```\n\n" + ("Paragraph after diagram.\n\n"*30) + "# Final chapter\n"
+                    source.write_text(fixture)
+                    running_bin=work/"running-bin"/"jwm-notes";running_bin.parent.mkdir()
+                    shutil.copyfile(binary_dir/"jwm-notes",running_bin);running_bin.chmod(0o755)
+                    primary=subprocess.Popen([running_bin,"--",source],env=env,stdout=log,stderr=log);processes.append(primary)
+                    wid=window("mermaid.md.*JWM 备忘录");focus(wid)
+                    # Replace only this owned fixture's on-disk executable. The
+                    # worker must use the already loaded Notes image via procfs.
+                    replacement=running_bin.with_name("replacement");shutil.copyfile("/bin/false",replacement);replacement.chmod(0o755);replacement.replace(running_bin)
+                    def white_rows():
+                        frame=screenshot(wid);crop=frame.crop((frame.width//2+24,110,frame.width-24,frame.height-40))
+                        return sum(1 for y in range(crop.height) if sum(1 for x in range(crop.width) if min(crop.getpixel((x,y)))>235)>crop.width*.7)
+                    key("ctrl+shift+p")
+                    wait(lambda:white_rows()>250,"Normal Notes did not paint both composed Mermaid blocks")
+                    assert source.read_text()==fixture
+                    if args.evidence_dir:
+                        args.evidence_dir.mkdir(parents=True,exist_ok=True);screenshot(wid).save(args.evidence_dir/"notes-mermaid-composed.png")
+                    key("F6","End")
+                    wait(lambda:white_rows()<5,"Mixed Mermaid/text preview did not scroll to final chapter")
+                    if args.evidence_dir:screenshot(wid).save(args.evidence_dir/"notes-mermaid-scrolled.png")
+                    key("Home")
+                    wait(lambda:white_rows()>50,"Cached Mermaid pixels did not return after scrolling")
+                    key("F6")
+                    command("xdotool","windowsize",wid,"700","500")
+                    wait(lambda:screenshot(wid).width==700 and white_rows()>20,"Width-invalidated Mermaid did not render")
+                    if args.evidence_dir:screenshot(wid).save(args.evidence_dir/"notes-mermaid-resized.png")
+                    for family,code in [
+                        ("sequence","sequenceDiagram\n participant Alice\n participant Bob\n Alice->>Bob: Hello\n Bob-->>Alice: Reply\n"),
+                        ("class","classDiagram\n class Animal {\n +String name\n +speak()\n }\n class Dog\n Animal <|-- Dog\n"),
+                        ("er","erDiagram\n CUSTOMER ||--o{ ORDER : places\n CUSTOMER {\n string name\n }\n ORDER {\n int id\n }\n"),
+                        ("state","stateDiagram-v2\n [*] --> Idle\n Idle --> Running : start\n Running --> Idle : stop\n Running --> [*]\n")]:
+                        family_source="# "+family+" chapter\n\n```mermaid\n"+code+"```\n\nAfter diagram."
+                        source.write_text(family_source);key("F5")
+                        wait(lambda:white_rows()>30,"Normal Notes family did not paint: "+family)
+                        assert source.read_text()==family_source
+                        if args.evidence_dir:screenshot(wid).save(args.evidence_dir/("notes-mermaid-"+family+".png"))
+                    # Normal source edit invalidates the diagram epoch and all
+                    # old raster data, including a worker still preparing fonts.
+                    key("ctrl+a");type_text("# Replacement chapter\n\nNo diagram remains.");key("ctrl+s")
+                    wait(lambda:source.read_text()=="# Replacement chapter\n\nNo diagram remains." and white_rows()<5,"Stale Mermaid survived a source revision")
+                    if args.evidence_dir:screenshot(wid).save(args.evidence_dir/"notes-mermaid-reset.png")
+                    key("ctrl+a");type_text("# Forbidden\n\n```mermaid\nflowchart LR\n A-->B\n click A \"file:///etc/passwd\"\n```\n");key("ctrl+s")
+                    wait(lambda:source.read_text().startswith("# Forbidden"),"Forbidden fixture not saved")
+                    time.sleep(1)
+                    assert white_rows()<5,"Forbidden Mermaid was drawn instead of source fallback"
+                    if args.evidence_dir:screenshot(wid).save(args.evidence_dir/"notes-mermaid-source-fallback.png")
+                    held=[]
+                    def hold_next_worker():
+                        deadline=time.monotonic()+5
+                        while time.monotonic()<deadline:
+                            try:
+                                children=[pid for path in Path(f"/proc/{primary.pid}/task").glob("*/children") for pid in path.read_text().split()]
+                                for pid in children:
+                                    if b"--jwm-mermaid-worker" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                                        os.kill(int(pid),signal.SIGSTOP);held.append(int(pid));return
+                            except (FileNotFoundError,ProcessLookupError):pass
+                            time.sleep(.005)
+                    observer=threading.Thread(target=hold_next_worker,daemon=True);observer.start()
+                    source.write_text("# Held renderer\n\n```mermaid\nflowchart LR\n A[Old]-->B[Stale]\n```\n")
+                    key("F5")
+                    wait(lambda:held,"Owned Mermaid worker was not observed for cancellation fixture")
+                    key("ctrl+a");type_text("# After held worker\n\nSafe final.");key("ctrl+s")
+                    wait(lambda:source.read_text()=="# After held worker\n\nSafe final." and not Path(f"/proc/{held[0]}").exists() and white_rows()<5,
+                         "Held old renderer was not cancelled/reaped after source edit")
+                    observer.join(1)
+                    if args.evidence_dir:screenshot(wid).save(args.evidence_dir/"notes-mermaid-held-worker-cancelled.png")
+                    key("ctrl+w");wait(lambda:primary.poll() is not None,"Mermaid Notes did not close")
+                    print("Native Notes Mermaid composition, mixed scrolling, width cache, revision reset and exact source fallback: PASS",flush=True)
+                    return 0
                 if args.advanced_preview_only:
                     source = work / "advanced-preview.md"
                     fixture = "# Offline mathematics\n\nInline $E=mc^2$ and $x_i\\leq \\alpha$.\n\n$$\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\n```rust\nfn square(x: i32) -> i32 {\n    // owned fixture\n    let message = \"<script>&\";\n    x * x + 42\n}\n```\n"

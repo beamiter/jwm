@@ -14,10 +14,10 @@ const MAX_REQUESTS: usize = 4;
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 // A blocked filesystem can hold a parent thread before a child is started.
-struct ReadSlot;
+pub(super) struct ReadSlot;
 
 impl ReadSlot {
-    fn acquire() -> Result<Self, String> {
+    pub(super) fn acquire() -> Result<Self, String> {
         REQUESTS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_REQUESTS).then_some(count + 1)

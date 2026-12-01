@@ -1,12 +1,13 @@
 #[cfg(feature = "accessibility")]
 pub(crate) mod accessibility;
 mod palette;
+mod photo_search;
 
 use crate::{
     editor::Editor,
     notes::{AttachmentPreview, CaptureView, ConflictTarget, HistoryView, Notes, SaveError},
     ui::{self, Icon, Rect},
-    viewer::{GridMove, ImageMetadataView, Viewer},
+    viewer::{GridMove, ImageMetadataView, PhotoSearch, Viewer},
 };
 use gio::prelude::*;
 use std::{
@@ -56,6 +57,9 @@ enum Action {
     Gallery,
     Filmstrip,
     ImageMetadata,
+    SearchPhotos,
+    PhotoSearchField,
+    PhotoSearchHit(usize, u64, u64),
     Mirror(bool),
     Crop,
     ExportCrop,
@@ -145,6 +149,7 @@ enum Dialog {
     CreateMenu,
     Palette(Box<palette::Palette>),
     ImageMetadata(Box<ImageMetadataView>),
+    PhotoSearch(Box<PhotoSearch>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -216,8 +221,10 @@ impl App {
     pub fn poll_search(&mut self) -> bool {
         match &mut self.document {
             Document::Notes(notes) => {
-                let changed =
-                    notes.poll_search() | notes.poll_knowledge() | notes.poll_attachment();
+                let changed = notes.poll_search()
+                    | notes.poll_knowledge()
+                    | notes.poll_attachment()
+                    | notes.preview.poll(notes.editor.revision);
                 if let Some(backlinks) = notes.knowledge_focus.take() {
                     self.focus = if backlinks {
                         Focus::Results
@@ -256,6 +263,7 @@ impl App {
     pub fn loading(&self) -> bool {
         matches!(&self.document,Document::Image(v) if v.loading())
             || matches!(&self.dialog, Some(Dialog::ImageMetadata(view)) if view.loading())
+            || matches!(&self.dialog, Some(Dialog::PhotoSearch(view)) if view.loading())
     }
     pub fn show_error(&mut self, error: String) {
         self.error(error);
@@ -311,12 +319,23 @@ impl App {
                 dirty = true;
             }
         }
+        if let Some(Dialog::PhotoSearch(view)) = &mut self.dialog {
+            if matches!(&self.document, Document::Image(v) if v.owns_photo_search(view)) {
+                dirty |= view.poll();
+            } else {
+                self.dialog = None;
+                dirty = true;
+            }
+        }
         if Instant::now() >= self.next_blink {
             self.caret = !self.caret;
             self.next_blink = Instant::now() + Duration::from_millis(500);
             dirty |= self.focused
                 && (matches!(self.document, Document::Notes(_))
-                    || matches!(self.dialog, Some(Dialog::Picker(_))));
+                    || matches!(
+                        self.dialog,
+                        Some(Dialog::Picker(_) | Dialog::PhotoSearch(_))
+                    ));
         }
         dirty
     }
@@ -1000,6 +1019,7 @@ impl App {
                     | Dialog::Capture(_)
                     | Dialog::Palette(_)
                     | Dialog::ImageMetadata(_)
+                    | Dialog::PhotoSearch(_)
             )
         ) {
             (self.size.1 - 48.).min(480.)
@@ -1314,6 +1334,10 @@ impl App {
                 );
                 self.dialog = Some(Dialog::ImageMetadata(view));
             }
+            Dialog::PhotoSearch(mut view) => {
+                self.draw_photo_search(cr, r, &mut view);
+                self.dialog = Some(Dialog::PhotoSearch(view));
+            }
             Dialog::History(view) => {
                 ui::text(
                     cr,
@@ -1473,6 +1497,7 @@ impl App {
             Some(Dialog::History(_)) => vec![Action::Cancel],
             Some(Dialog::Attachment(_)) => vec![Action::Cancel],
             Some(Dialog::ImageMetadata(_)) => vec![Action::Cancel],
+            Some(Dialog::PhotoSearch(_)) => vec![Action::Cancel],
             Some(Dialog::Capture(_)) => vec![Action::Cancel, Action::SaveCapture],
             Some(Dialog::Palette(view)) => view
                 .action()
@@ -1701,6 +1726,35 @@ impl App {
                     }
                 }
             }
+            Action::SearchPhotos => {
+                if let Document::Image(viewer) = &self.document
+                    && viewer.can_search_photos()
+                {
+                    self.palette_revision = self
+                        .palette_revision
+                        .checked_add(1)
+                        .expect("search sessions exhausted");
+                    match viewer.photo_search(self.palette_revision) {
+                        Ok(view) => {
+                            self.dragging = false;
+                            self.dialog = Some(Dialog::PhotoSearch(Box::new(view)));
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
+            Action::PhotoSearchField => (),
+            Action::PhotoSearchHit(index, session, revision) => {
+                if let (Some(Dialog::PhotoSearch(view)), Document::Image(viewer)) =
+                    (&self.dialog, &mut self.document)
+                    && view.session == session
+                    && view.query.revision == revision
+                    && viewer.open_photo_search_hit(view, index)
+                {
+                    self.dialog = None;
+                    self.dragging = false;
+                }
+            }
             Action::Backlinks => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.show_backlinks() {
@@ -1857,7 +1911,10 @@ impl App {
                 }
             }
             Action::SaveAs(close) => self.picker(PickerMode::Save(close)),
-            Action::Cancel => self.dialog = None,
+            Action::Cancel => {
+                self.dialog = None;
+                self.dragging = false;
+            }
             Action::Accept => self.accept_picker(),
             Action::Discard => self.effects.push(Effect::Close),
             Action::SaveClose => {
@@ -2057,12 +2114,10 @@ impl App {
             .find(|h| h.rect.contains(x, y))
             .map(|h| h.action.clone())
         {
-            if action == Action::PaletteField {
-                if let Some(Dialog::Palette(view)) = &mut self.dialog {
-                    self.dialog_focus = None;
-                    view.query.click(x, y, mods.shift_key());
-                    self.dragging = true;
-                }
+            if matches!(action, Action::PaletteField | Action::PhotoSearchField) {
+                self.dialog_focus = None;
+                self.editor_click(x, y, mods.shift_key());
+                self.dragging = true;
                 return false;
             }
             if action == Action::CaptureField {
@@ -2111,6 +2166,10 @@ impl App {
             view.query.click(x, y, extend);
             return;
         }
+        if let Some(Dialog::PhotoSearch(view)) = &mut self.dialog {
+            view.query.click(x, y, extend);
+            return;
+        }
         if let Some(Dialog::Capture(view)) = &mut self.dialog {
             view.editor.click(x, y, extend);
             return;
@@ -2138,6 +2197,13 @@ impl App {
         let previous = self.pointer;
         self.pointer = (x, y);
         if self.dragging {
+            if matches!(
+                self.dialog,
+                Some(Dialog::Palette(_) | Dialog::PhotoSearch(_))
+            ) {
+                self.editor_click(x, y, true);
+                return;
+            }
             let body = self.body();
             match &mut self.document {
                 Document::Notes(_) => self.editor_click(x, y, true),
@@ -2178,6 +2244,12 @@ impl App {
         if let Some(Dialog::Palette(view)) = &mut self.dialog {
             if dy.is_finite() && dy != 0. {
                 view.move_selection(if dy > 0. { -3 } else { 3 });
+            }
+            return;
+        }
+        if let Some(Dialog::PhotoSearch(view)) = &mut self.dialog {
+            if dy.is_finite() && dy != 0. {
+                view.step(if dy > 0. { -3 } else { 3 });
             }
             return;
         }
@@ -2477,6 +2549,9 @@ impl App {
             }
             return;
         }
+        if self.photo_search_key(event, mods, clipboard) {
+            return;
+        }
         if let Some(Dialog::Palette(view)) = &mut self.dialog {
             match event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -2720,6 +2795,13 @@ impl App {
                         Action::Find
                     },
                 ),
+                "f" if !mods.shift_key()
+                    && !mods.alt_key()
+                    && !mods.super_key()
+                    && matches!(self.document, Document::Image(_)) =>
+                {
+                    Some(Action::SearchPhotos)
+                }
                 _ => None,
             }
         } else {
@@ -2879,6 +2961,7 @@ impl App {
             Some(Dialog::Picker(p)) => return Some(&mut p.path),
             Some(Dialog::Capture(view)) => return Some(&mut view.editor),
             Some(Dialog::Palette(view)) => return Some(&mut view.query),
+            Some(Dialog::PhotoSearch(view)) => return Some(&mut view.query),
             Some(_) => return None,
             None => (),
         }
@@ -2895,7 +2978,9 @@ impl App {
         }
     }
     pub fn ime(&mut self, text: String, commit: bool) {
-        let text = if self.focus == Focus::Find && self.dialog.is_none() {
+        let text = if (self.focus == Focus::Find && self.dialog.is_none())
+            || matches!(self.dialog, Some(Dialog::PhotoSearch(_)))
+        {
             text.replace(['\r', '\n'], "")
         } else {
             text
@@ -2921,6 +3006,12 @@ impl App {
         if commit
             && changed
             && let Some(Dialog::Palette(view)) = &mut self.dialog
+        {
+            view.refresh();
+        }
+        if commit
+            && changed
+            && let Some(Dialog::PhotoSearch(view)) = &mut self.dialog
         {
             view.refresh();
         }
@@ -2954,6 +3045,7 @@ impl App {
             Some(Dialog::Picker(_)) => 3,
             Some(Dialog::Capture(_)) => 5,
             Some(Dialog::Palette(_)) => 6,
+            Some(Dialog::PhotoSearch(_)) => 7,
             Some(_) => 0,
             None => match &self.document {
                 Document::Notes(_) => {
@@ -2979,6 +3071,9 @@ impl App {
         }
         if let Some(Dialog::Picker(p)) = &mut self.dialog {
             p.path.preedit.clear();
+        }
+        if let Some(Dialog::PhotoSearch(view)) = &mut self.dialog {
+            view.query.preedit.clear();
         }
     }
     pub fn dropped(&mut self, path: PathBuf) {

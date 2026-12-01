@@ -3,6 +3,7 @@ mod queue;
 pub mod resume;
 pub mod screenshot;
 mod subtitle_timing;
+pub mod thumbnail;
 use gst_video::VideoFrameExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
