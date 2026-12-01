@@ -930,14 +930,12 @@ fn scoped_duplicate_search_pilot() {
                 let focus_in_list = gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w| {
                     w == *list.upcast_ref::<gtk::Widget>() || w.is_ancestor(&list)
                 });
-                let selected = list
-                    .model()
-                    .unwrap()
-                    .downcast::<gtk::SingleSelection>()
-                    .unwrap()
-                    .selected();
+                let model = list.model().unwrap();
+                let selected = (0..model.n_items())
+                    .filter(|&position| model.is_selected(position))
+                    .collect::<Vec<_>>();
                 eprintln!(
-                    "native search stage: before Return, focus in list={focus_in_list}; selected index={selected}"
+                    "native search stage: before Return, focus in list={focus_in_list}; selected indices={selected:?}"
                 );
                 xdo(&["key", "--clearmodifiers", "Return"]);
                 eprintln!(
