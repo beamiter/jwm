@@ -809,6 +809,12 @@ impl Notes {
         }
         self.document = None;
         self.refresh();
+        if self.rows.is_empty() && !self.search.text.is_empty() {
+            // An exhausted search does not mean the notebook is empty.
+            self.search = Editor::default();
+            self.list_scroll = 0.;
+            self.refresh();
+        }
         if let Some((path, _)) = self.rows.first() {
             self.load(path.clone())?;
         } else {
@@ -827,6 +833,52 @@ impl Drop for Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_last_filtered_note_reuses_an_existing_note_outside_the_filter() {
+        let dir = std::env::temp_dir().join(format!("jwm-trash-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.txt");
+        std::fs::write(&existing, "Existing unfiltered note").unwrap();
+        let mut notes = Notes::new(Some(existing.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "No remaining match".into();
+        notes.refresh();
+        assert!(notes.rows.is_empty());
+        // Model the just-trashed note without invoking or touching system Trash.
+        notes.document = None;
+        notes.trash().unwrap();
+        let selected = notes.document.as_ref().unwrap().file.path().unwrap();
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            count, 1,
+            "filter miss should not create an unwanted blank note"
+        );
+        assert_eq!(selected, existing);
+        assert!(notes.search.text.is_empty());
+    }
+
+    #[test]
+    fn trash_preserves_a_filter_with_another_match() {
+        let dir = std::env::temp_dir().join(format!("jwm-trash-matches-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let matched = dir.join("match.txt");
+        let unmatched = dir.join("unmatched.txt");
+        std::fs::write(&matched, "Kept needle").unwrap();
+        std::fs::write(&unmatched, "Other note").unwrap();
+        let mut notes = Notes::new(Some(matched.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "needle".into();
+        notes.document = None;
+        notes.trash().unwrap();
+        assert_eq!(notes.document.as_ref().unwrap().file.path(), Some(matched));
+        assert_eq!(notes.search.text, "needle");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn new_note_saves_before_creation_and_refreshes_only_the_new_filter() {
