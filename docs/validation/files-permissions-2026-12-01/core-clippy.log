@@ -1,0 +1,19 @@
+    Checking cfg-if v1.0.5
+    Checking simd-adler32 v0.3.10
+    Checking adler2 v2.0.1
+    Checking crc32fast v1.5.3
+    Checking miniz_oxide v0.9.1
+    Checking libc v0.2.191
+    Checking bitflags v2.13.2
+   Compiling jwm_file_core v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_file_core)
+    Checking flate2 v1.1.10
+    Checking fdeflate v0.3.7
+    Checking filetime v0.2.29
+    Checking miniz_oxide v0.8.9
+    Checking linux-raw-sys v0.12.1
+    Checking zune-core v0.5.3
+    Checking zune-jpeg v0.5.15
+    Checking rustix v1.1.5
+    Checking png v0.18.1
+    Checking tar v0.4.46
+    Finished `dev` profile [unoptimized] target(s) in 10.98s

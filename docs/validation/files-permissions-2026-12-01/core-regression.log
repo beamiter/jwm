@@ -1,0 +1,272 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling jwm_file_core v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_file_core)
+    Finished `test` profile [unoptimized] target(s) in 10.09s
+     Running unittests src/lib.rs (/workspace/scratch/5ba3bb031af3/target-core/debug/deps/jwm_file_core-e2995282a6043548)
+
+running 248 tests
+test checksum::tests::file_sha256_verifies_identity_rejects_links_and_honors_cancellation ... ok
+test copy::portable::tests::portable_volume_copies_files_and_folders_without_overwrite ... ignored, requires a disposable mounted non-O_TMPFILE filesystem
+test content_verify::tests::content_compare_does_not_equate_later_writes_through_held_source ... ok
+test content_verify::tests::content_compare_checks_chunks_and_empty_files ... ok
+test copy::tests::managed_copy_directory_sync_failure_is_published_without_retry ... ok
+test copy::tests::managed_copy_rechecks_the_exact_link_after_directory_sync ... ok
+test copy::tests::managed_copy_full_journal_does_not_fallback_or_publish ... ok
+test copy::portable::tests::named_staging_keeps_conflicts_publishes_mode_and_cleans_cancelled_bytes ... ok
+test content_verify::tests::content_compare_refuses_equivalent_replacement_and_unsafe_leaf ... ok
+test content_verify::tests::content_compare_reports_cancel_and_read_failure_without_a_match ... ok
+test copy::tests::cancellation_between_chunks_and_source_size_changes_stop_copy ... ok
+test copy::tests::literal_copy_receipts_propagate_staged_regular_and_symlink_identity ... ok
+test copy::tests::keep_both_preserves_existing_entries_and_is_bounded ... ok
+test copy::tests::progress_tracks_sparse_logical_bytes_before_publication_and_can_cancel ... ok
+test copy::tests::prototype_copy_keeps_its_existing_directory_sync_contract ... ok
+test copy::tests::managed_copy_syncs_a_destination_on_another_device_without_source_removal ... ok
+test copy::tests::symlink_keep_both_preserves_raw_targets_collisions_and_name_bound ... ok
+test copy::tests::managed_copy_syncs_the_link_before_recording_publication ... ok
+test copy::tests::symlink_keep_both_rejects_replaced_destination_route_after_staging ... ok
+test copy::tests::tracked_copy_never_attributes_a_same_size_post_link_replacement ... ok
+test copy::tests::managed_copy_records_publication_only_in_its_own_namespace ... ok
+test copy::tests::tracked_copy_at_capacity_with_no_readable_intents_never_links ... ok
+test copy::tests::sibling_receipt_identity_survives_replacement_after_publication ... ok
+test copy::tests::symlink_keep_both_cancels_and_rejects_replaced_source_after_staging ... ok
+test copy::tests::tracked_copy_refuses_publication_if_intent_storage_is_unsafe ... ok
+test copy::tests::tracked_copy_cancellation_only_keeps_a_late_reserved_intent ... ok
+test copy::tests::tracked_copy_does_not_turn_an_observation_failure_into_retry ... ok
+test copy::tests::tracked_copy_records_the_exact_post_link_output ... ok
+test copy_batch::tests::batch_distinguishes_conflicts_cancelled_and_not_started ... ok
+test copy_journal::tests::copy_journal_accepts_only_a_bounded_absolute_parent_and_single_leaf ... ok
+test copy_journal::tests::copy_journal_rejects_truncation_oversize_and_malformed_frames ... ok
+test copy_journal::tests::copy_journal_review_never_changes_destination ... ok
+test copy_batch::tests::initially_cancelled_batch_never_starts_an_item ... ok
+test copy_journal_storage::managed::tests::managed_cleanup_refuses_a_replaced_retired_directory ... ok
+test copy_journal_storage::managed::tests::managed_cleanup_rejects_aliased_and_unexpected_retired_entries ... ok
+test copy_journal::tests::copy_journal_round_trips_raw_names_and_both_states ... ok
+test copy_journal_storage::managed::tests::managed_journal_refuses_foreign_artifacts_and_new_slot_identity ... ok
+test copy_batch::tests::revalidated_parent_failure_stops_the_batch ... ok
+test copy_batch::tests::late_cancellation_does_not_reclassify_publication ... ok
+test copy_journal_storage::managed::tests::managed_journal_refuses_stale_selection_after_publication ... ok
+test copy_batch::tests::batch_copies_regular_files_without_replacing_conflicts_or_touching_sources ... ok
+test copy_journal_storage::managed::tests::managed_cleanup_reports_pending_separately_and_preserves_reused_slot ... ok
+test copy_journal_storage::managed::tests::managed_journal_retirement_is_atomic_bounded_and_legacy_untouched ... ok
+test copy_batch::tests::batch_cancellation_at_each_side_of_real_publication_preserves_source_bytes ... ok
+test copy_journal_storage::managed::tests::managed_journal_matching_selection_rejects_old_row_and_active_writer ... ok
+test copy_journal_storage::managed::tests::managed_panel_snapshot_excludes_retirement_between_observations ... ok
+test copy_journal_storage::tests::journal_inspection_fresh_state_is_read_only ... ok
+test copy_journal_storage::tests::journal_inspection_at_capacity_can_have_zero_readable_records ... ok
+test copy_journal_storage::tests::journal_inspection_does_not_treat_an_aliased_root_as_empty ... ok
+test copy_journal_storage::tests::persistent_copy_journal_interrupted_copy_never_attributes_a_present_entry ... ok
+test copy_journal_storage::tests::journal_inspection_keeps_occupied_without_evidence_distinct ... ok
+test copy_journal_storage::tests::persistent_copy_journal_read_never_initializes ... ok
+test copy_journal_storage::tests::persistent_copy_journal_records_distinct_immutable_intents ... ok
+test copy_journal_storage::tests::persistent_copy_journal_rejects_oversized_records_without_writes ... ok
+test copy_names::tests::cap_is_enforced_without_splitting_a_valid_utf8_name ... ok
+test copy_journal_storage::tests::persistent_copy_journal_rejects_aliases_hardlinks_and_wrong_frames ... ok
+test copy_names::tests::copy_names_preserve_extensions_and_native_bytes ... ok
+test copy_journal_storage::tests::persistent_copy_journal_reserves_at_most_the_fixed_slots ... ok
+test create_archive::tests::compress_multiple_sources_preserves_empty_folders_native_names_and_conflicts ... ok
+test directory_usage::tests::permits_an_ancestor_alias_but_refuses_a_selected_directory_link ... ok
+test copy_names::tests::directory_copy_names_keep_dots_and_native_bytes_literal ... ok
+test create_archive::tests::unsupported_descendant_stale_selection_and_cancellation_leave_no_archive ... ok
+test directory_order::tests::every_order_keeps_directory_groups_known_values_and_native_ties ... ok
+test directory_usage::tests::counts_hidden_and_native_names_without_following_links_or_double_counting_bytes ... ok
+test index_walk::tests::indexed_directory_requires_exact_kind_and_refuses_leaf_or_parent_links ... ok
+test index_walk::tests::indexed_regular_is_checked_against_current_parent_and_item ... ok
+test index_walk::tests::omitted_mount_is_complete_but_a_discovery_error_is_not ... ok
+test directory_usage::tests::cancellation_root_replacement_and_resource_limit_are_explicit ... ok
+test index_walk::tests::wrong_root_identity_and_cancelled_scan_emit_no_rows ... ok
+test index_walk::tests::hidden_names_use_the_budget_without_becoming_results ... ok
+test local::observed_tests::actual_directory_inode_reuse_with_new_birth_is_rejected ... ignored, opt-in bounded proof using actual inode reuse on the fixture filesystem
+test index_walk::tests::bounded_index_walk_preserves_raw_keys_and_never_follows_links ... ok
+test index_walk::tests::refuses_a_symlink_as_an_explicit_root ... ok
+test index_walk::tests::replacing_the_displayed_root_discards_the_walk ... ok
+test local::observed_tests::listed_directory_rejects_parent_replacement_and_leaf_symlink_to_original_child ... ok
+test mkdir::tests::document_pins_follow_only_the_observed_regular_target_and_keep_it_alive ... ok
+test mkdir::tests::mkdir_sync_runs_only_after_creation_and_keeps_unconfirmed_folder ... ok
+test move_file::cross_mount::tests::cancelling_empty_folder_retirement_keeps_the_original_directory ... ok
+test index_walk::tests::capped_or_moved_directory_is_never_a_complete_index ... ok
+test move_file::cross_mount::tests::changed_tree_before_retirement_restores_source_without_deleting_members ... ok
+test local::progressive::tests::unknown_dirent_type_uses_the_nofollow_observation_for_sort_and_metadata ... ok
+test local::observed_tests::birth_witness_rejects_same_identity_mismatch_and_allows_directory_content_updates ... ok
+test move_file::cross_mount::tests::conflicting_restore_returns_exact_private_retirement_route_without_overwriting_original_name ... ok
+test move_file::cross_mount::tests::cross_volume_destination_edit_never_retires_source ... ok
+test move_file::cross_mount::tests::cross_volume_file_move_verifies_bytes_and_preserves_executable_mode ... ok
+test move_file::cross_mount::tests::cross_volume_conflict_and_late_cancel_keep_both_sources ... ok
+test move_file::cross_mount::tests::cross_volume_folder_progress_reports_aggregate_bytes_and_retirement ... ok
+test move_file::cross_mount::tests::cross_volume_folder_move_keeps_links_and_retires_only_verified_members ... ok
+test move_file::cross_mount::tests::cross_volume_symlink_move_retains_raw_target_without_following ... ok
+test checksum::tests::sha256_matches_nist_vectors_and_chunked_streaming ... ok
+test local::observed_tests::observed_listed_is_descriptor_free_and_rejects_replaced_real_leaf ... ok
+test move_file::cross_mount::tests::cross_volume_progress_reaches_verification_before_retirement_and_keeps_cancelled_source ... ok
+test move_file::cross_mount::tests::true_cross_volume_cancelled_retirement_returns_exact_original_routes_for_each_kind ... ok
+test move_file::cross_mount::tests::symlink_move_rechecks_displayed_destination_before_removing_source ... ok
+test move_file::cross_mount::tests::post_comparison_tree_edits_never_become_retirement_witnesses ... ok
+test directory_order::tests::merging_multiple_runs_is_complete_and_cancellation_never_returns_a_partial_order ... ok
+test move_file::folder::tests::folder_move_does_not_retry_or_rollback_unverified_publication ... ok
+test move_file::folder::tests::folder_move_refuses_cancellation_and_retains_nested_symlink ... ok
+test move_file::folder::tests::folder_move_keeps_occupied_target_and_refuses_descendant_parent ... ok
+test move_file::cross_mount::tests::verified_move_receipts_hold_exact_identity_for_all_kinds_and_devices ... ok
+test move_file::folder::tests::folder_move_preserves_raw_identity_hidden_bytes_and_empty_directories ... ok
+test move_file::folder::tests::folder_move_rejects_nonprivate_root_and_replaced_displayed_parent ... ok
+test move_file::folder::tests::folder_move_rejects_stale_leaf_and_has_no_cross_mount_fallback ... ok
+test move_file::tests::move_does_not_undo_when_the_destination_is_unverified_after_rename ... ok
+test move_file::cross_mount::tests::folder_move_keeps_native_destination_staging_routes_after_success_or_late_cancellation ... ok
+test move_file::tests::move_has_no_fallback_on_reported_cross_mount_or_early_cancel ... ok
+test move_file::tests::move_keeps_exact_native_identity_and_refuses_existing_symlink ... ok
+test move_file::tests::move_refuses_stale_source_and_group_writable_target ... ok
+test move_intent::storage::tests::move_intent_explicit_create_syncs_then_reopens_without_editing_endpoints ... ok
+test move_file::tests::move_refuses_symlink_source_and_replaced_destination ... ok
+test move_file::tests::move_verified_success_survives_late_cancellation_and_same_parent_is_rejected ... ok
+test move_intent::storage::tests::move_intent_killed_writer_child ... ignored, spawned only by the private interrupted-writer fixture
+test move_intent::storage::tests::move_intent_preserves_native_names_in_an_exact_bounded_frame ... ok
+test move_intent::storage::tests::move_intent_refuses_full_slots_without_reusing_foreign_names ... ok
+test move_intent::storage::tests::move_intent_rejects_aliased_state_and_stale_destination ... ok
+test move_intent::storage::tests::move_intent_writers_contend_at_the_same_source_root_and_release_on_error ... ok
+test move_intent::storage::tests::move_intent_sync_failure_keeps_record_and_retry_never_replaces_it ... ok
+test move_intent::storage::tests::move_inventory_distinguishes_free_unpublished_historical_and_foreign_slots ... ok
+test move_intent::storage::tests::move_inventory_does_not_create_state_and_rejects_untrusted_root ... ok
+test move_intent::storage::tests::move_review_rejects_stale_record_replaced_endpoint_and_cancelled_work ... ok
+test move_intent::storage::tests::move_review_reports_equal_or_different_without_editing_either_file ... ok
+test move_intent::storage::tests::move_inventory_lists_a_source_record_when_the_destination_is_gone ... ok
+test name_find::tests::returns_original_indices_for_literal_unicode_and_escaped_names ... ok
+test name_find::tests::queries_search_literal_display_escapes_without_decoding_native_bytes ... ok
+test native_display::tests::bare_and_explicit_quotes_search_the_same_display_text ... ok
+test permissions::acceptance::access_fallback_survives_concurrent_directory_replacement ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::access_fallback_survives_concurrent_parent_replacement ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test native_display::tests::invalid_sequences_replacement_characters_and_literal_escapes_stay_distinct ... ok
+test permissions::acceptance::access_fallback_survives_concurrent_regular_file_replacement ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test native_display::tests::valid_text_preserves_the_existing_character_escape_rules ... ok
+test permissions::acceptance::access_fallback_survives_concurrent_symlink_replacement ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::preserves_special_bits_and_reports_the_actual_pinned_mode ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::readable_fd_survives_concurrent_regular_file_and_symlink_replacement ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::rejects_regular_directory_dangling_and_chained_symlinks ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::rejects_replaced_identity_before_open_without_changing_either_file ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test permissions::acceptance::restores_zero_mode_file_and_directory_through_access_fallback ... ignored, requires non-root uid and zero effective capabilities; use tests/permissions-unprivileged.sh
+test preview::fit::tests::area_filter_keeps_hidden_color_out_of_transparent_edges ... ok
+test permissions::tests::updates_regular_directory_and_mode_zero_and_refuses_symlinks_or_stale_identity ... ok
+test move_file::cross_mount::tests::cross_volume_same_content_replacement_retains_source_without_locate_authority ... ok
+test preview::native_jpeg::tests::native_decoder_can_stop_between_output_scanlines ... ok
+test move_intent::storage::tests::move_inventory_marks_parent_mismatch_without_rebinding_or_freeing_slot ... ok
+test preview::tests::jpeg_exif_orientation_transforms_each_non_square_axis_and_mirror ... ok
+test preview::tests::fit_handles_transparency_no_upscale_and_zero_viewports ... ok
+test preview::tests::jpeg_fit_preserves_oriented_quadrants_and_original_dimensions ... ok
+test preview::tests::jpeg_quick_preview_decodes_progressive_gray_and_honors_orientation ... ok
+test preview::tests::static_png_returns_exact_straight_alpha_pixels ... ok
+test preview::tests::png_preview_rejects_bad_animation_oversize_and_cancelled_input ... ok
+test preview::tests::unusual_jpeg_colour_fallback_keeps_reference_alpha_filtering ... ok
+test preview::tests::text_preview_bounds_input_and_drops_only_truncated_utf8_tail ... ok
+test preview::wave::tests::wave_accepts_ffmpeg_classic_and_extensible_pcm ... ok
+test preview::wave::tests::wave_maps_packed_24_bit_pcm_to_the_existing_peak_scale ... ok
+test move_intent::storage::tests::move_intent_survives_writer_exit_and_releases_guard_without_reusing_slot ... ok
+test preview::wave::tests::wave_reads_little_endian_peaks_across_channels_and_skips_padded_chunks ... ok
+test preview::wave::tests::wave_refuses_invalid_lengths_formats_and_cancelled_reads ... ok
+test rename_batch::tests::chain_target_preflight_requires_the_original_prerequisite_identity_and_kind ... ok
+test rename_batch::tests::cycles_and_unchanged_selected_occupants_cannot_become_executable_plans ... ok
+test rename_batch::tests::executor_preserves_raw_identity_directories_and_links_without_overwriting ... ok
+test rename_batch::tests::executor_refuses_changed_sources_parent_and_cancel_without_rebinding ... ok
+test rename_batch::tests::failed_chain_prerequisite_blocks_only_followers_even_after_its_name_becomes_vacant ... ok
+test rename_batch::tests::numbering_assignment_stays_in_source_order_across_dependencies_and_unchanged_rows ... ok
+test rename_batch::tests::numbering_follows_prefix_and_preserves_raw_stems_extensions_and_minimum_width ... ok
+test rename_batch::tests::numbering_validates_the_entire_sequence_and_width_before_planning ... ok
+test rename_batch::tests::preview_marks_duplicate_targets_selected_names_invalid_and_unchanged ... ok
+test rename_batch::tests::preview_preserves_raw_bytes_extensions_hidden_names_and_literal_matches ... ok
+test rename_batch::tests::recorded_batch_conflicts_changed_sources_unchanged_and_cancel_have_no_receipts ... ok
+test rename_batch::tests::recorded_batch_undo_preserves_raw_names_kinds_and_original_identity ... ok
+test rename_batch::tests::recorded_undo_refuses_a_replaced_output_and_drops_unverified_receipt_authority ... ok
+test rename_batch::tests::target_inspection_reports_hidden_and_dangling_names_and_refuses_a_changed_parent ... ok
+test rename_batch::tests::a_conflicting_preview_refuses_the_whole_batch_before_any_rename ... ok
+test preview::wave::tests::wave_refuses_non_pcm_or_inconsistent_extensible_metadata ... ok
+test rename_batch::tests::acyclic_chain_executes_dependency_first_with_aligned_receipts_and_reverse_order_undo ... ok
+test scan_worker::tests::directory_release_waits_for_active_io_and_precedes_a_later_submission ... ok
+test rename::tests::receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds ... FAILED
+test scan_worker::tests::listed_directory_checks_after_queue_wait_and_never_publishes_a_prefix ... ok
+test scan_worker::tests::ordered_requests_sort_on_worker_and_discard_the_prior_generation_without_a_preview ... ok
+test scan_worker::tests::rapid_revisits_reject_queued_preview_late_preview_and_final_from_first_visit ... ok
+test scan_worker::tests::ready_hook_follows_reply_publication_and_ignores_superseded_scans ... ok
+test scan_worker::tests::superseded_running_and_queued_requests_never_reach_the_view ... ok
+test scan_worker::tests::observed_listed_companion_refusal_prevents_first_snapshot_publication ... ok
+test session_state_file::tests::default_state_components_are_created_only_for_explicit_save ... ok
+test scan_worker::tests::progressive_reply_directory_witness_survives_release_and_guards_later_reopen ... ok
+test session_state_file::tests::does_not_create_state_on_read_and_replaces_only_a_private_file ... ok
+test session_state_file::tests::refuses_symlink_replacement_and_does_not_touch_a_foreign_file ... ok
+test session_state_file::tests::view_preferences_only_repair_owned_malformed_records ... ok
+test session_state_file::tests::validates_kind_before_opening_the_record_for_data ... ok
+test scan_worker::tests::new_generation_invalidates_an_unread_full_snapshot ... ok
+test session_state_file::tests::view_preferences_roundtrip_patch_merge_and_tabs_are_independent ... ok
+test trash_info::tests::first_metadata_fields_and_compact_date_are_accepted ... ok
+test trash_info::tests::rejects_bad_dates_oversize_and_unsafe_destinations ... ok
+test trash_info::tests::trash_storage_key_bounds_payload_and_info_and_keeps_raw_prefix ... ok
+test trash_info::tests::restores_exact_original_path_bytes_without_treating_plus_as_space ... ok
+test trash_info::tests::trash_writer_rejects_unsafe_paths_bad_dates_and_encoded_oversize ... ok
+test trash_location::tests::home_resolution_is_read_only_and_uses_the_existing_ancestor_mount ... ok
+test trash_info::tests::trash_writer_round_trips_raw_path_without_extra_metadata_fields ... ok
+test trash_location::tests::volume_writer_selects_both_schemes_preserves_raw_paths_and_refuses_aliases ... ignored, requires a disposable mounted volume in JWM_FILE_TRASH_VOLUME
+test trash_write::restore_plan::metadata_tests::restore_metadata_accepts_exact_percent_escaped_native_bytes ... ok
+test trash_write::restore_plan::metadata_tests::restore_metadata_refuses_duplicate_path_even_if_stable ... ok
+test terminal_handoff::tests::handoff_wait_is_bounded_and_requires_exact_identity ... ok
+test session_state_file::tests::concurrent_view_patches_merge_with_separately_opened_descriptors ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_ambiguous_record_refuses_mutation_but_can_recover_copy ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_missing_parent_refuses_without_creation ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_preserves_inode_and_unrelated_entries ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_verified_payload_retains_reclaimed_trash_record ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_unverified_destination_preserves_metadata_without_rollback ... ok
+test trash_write::restore_plan::undo_tests::restored_receipt_uses_exact_prepared_parent_and_native_item_metadata ... ok
+test trash_write::restore_plan::undo_tests::undo_hard_link_witness_refuses_modified_payload_and_without_birth_time_is_strict ... ok
+test trash_write::restore_plan::undo_tests::undo_receipt_refuses_conflict_then_explicitly_restores_the_exact_native_item ... ok
+test trash_write::restore_plan::undo_tests::undo_receipts_restore_two_names_of_one_hard_linked_inode ... ok
+test trash_write::restore_plan::undo_tests::undo_receipts_preserve_directories_and_symbolic_links ... ok
+test trash_write::tests::directory_and_link_trash_refuse_a_same_kind_replacement_before_publish ... ok
+test trash_write::tests::home_trash_write_cancel_before_rename_preserves_source_and_leaves_no_reservation ... ok
+test trash_write::tests::explicit_initialization_accepts_a_fresh_or_partial_private_home ... ok
+test trash_write::restore_plan::undo_tests::undo_receipt_refuses_replaced_metadata_payload_and_original_parent ... ok
+test trash_write::tests::home_trash_write_rejects_replaced_source_before_initializing_home ... ok
+test trash_write::tests::home_trash_write_late_payload_conflict_keeps_source_and_unrelated_file ... ok
+test trash_write::tests::sidecar_reservation_does_not_pair_existing_payload_and_keeps_orphan_intent ... ok
+test trash_write::tests::trash_write_roots_do_not_initialize_missing_directories ... ok
+test trash_write::tests::trash_write_roots_reject_replaced_info_and_preserve_both_sentinels ... ok
+test trash_write::tests::unsuitable_existing_trash_child_prevents_creating_the_missing_sibling ... ok
+test trash_write::tests::trash_write_roots_refuse_aliases_and_group_writable_directories ... ok
+test tree_copy::tests::cancellation_from_tree_finalizing_callback_keeps_source_and_cleans_staging ... ok
+test tree_copy::tests::keep_both_folder_exhaustion_and_cancel_leave_no_partial_publication ... ok
+test tree_copy::tests::keep_both_folder_stages_once_and_preserves_native_collisions ... ok
+test tree_copy::tests::keep_both_folder_rejects_changed_source_and_descendant_target ... ok
+test tree_copy::tests::tree_copy_accepts_sparse_payload_larger_than_one_gibibyte ... ok
+test trash_write::restore_plan::mutation_tests::restore_original_late_conflict_cancel_and_metadata_change_are_non_destructive ... ok
+test tree_copy::tests::tree_copy_cleanup_leaves_untracked_stage_child_untouched ... ok
+test tree_copy::tests::tree_copy_cancellation_before_final_publication_has_no_visible_result ... ok
+test tree_copy::tests::tree_copy_keeps_late_target_conflict_and_cleans_its_own_stage ... ok
+test tree_copy::tests::tree_copy_publishes_complete_native_tree_and_never_changes_source ... ok
+test tree_copy::tests::tree_copy_refuses_source_changes_observed_after_staging ... ok
+test tree_copy::tests::tree_copy_reports_shared_target_policy_before_writing ... ok
+test tree_copy::tests::tree_progress_counts_logical_sparse_bytes_and_finalizes_before_publication ... ok
+test tree_copy_plan::tests::tree_copy_target_rechecks_identity_and_rejects_same_or_descendant ... ok
+test tree_copy_plan::tests::tree_plan_rejects_fifo_and_a_replaced_root ... ok
+test tree_copy_plan::tests::tree_plan_relative_budget_is_independent_of_absolute_root_length ... ok
+test tree_copy_plan::tests::tree_plan_retains_a_link_without_following_it ... ok
+test tree_copy_plan::tests::tree_plan_keeps_exact_names_empty_directories_and_hidden_entries ... ok
+test tree_copy_plan::tests::tree_plan_rejects_budgets_and_prior_cancellation_without_a_partial_result ... ok
+test watch::child_watch_tests::directory_permission_changes_refresh_the_selected_child ... ok
+test trash_write::tests::home_trash_write_initializes_fresh_home_and_keeps_distinct_raw_revisions ... ok
+test watch::child_watch_tests::overflow_without_a_name_rescans_and_never_masks_invalidation ... ok
+test watch::child_watch_tests::unrelated_child_respects_deadline_and_stop_wins_over_queued_change ... ok
+test create_archive::tests::create_zip_round_trips_preview_extraction_empty_dirs_and_conflicts ... ok
+test scan_worker::tests::directory_release_drops_unread_parent_and_watch_before_acknowledging ... ok
+test local::progressive::tests::merges_one_hundred_thousand_native_names_without_missing_any_row ... ok
+test name_find::tests::snapshot_query_cancels_and_does_not_cap_visible_match_positions ... ok
+test preview::fit::tests::opaque_filter_matches_alpha_reference_for_odd_edges_and_thin_images ... ok
+
+failures:
+
+---- rename::tests::receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds stdout ----
+
+thread 'rename::tests::receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds' (1175) panicked at src/rename.rs:268:67:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    rename::tests::receipt_metadata_preserves_raw_previous_name_identity_and_all_item_kinds
+
+test result: FAILED. 234 passed; 1 failed; 13 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+error: test failed, to rerun pass `--lib`

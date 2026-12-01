@@ -1,0 +1,32 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling libsqlite3-sys v0.40.0
+   Compiling gtk4-sys v0.11.5
+   Compiling jwm_file_core v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_file_core)
+   Compiling gdk4 v0.11.5
+   Compiling tar v0.4.46
+   Compiling png v0.18.1
+   Compiling field-offset v0.3.6
+   Compiling proc-macro-crate v3.5.0
+   Compiling memoffset v0.9.1
+   Compiling serde_core v1.0.229
+   Compiling graphene-rs v0.22.8
+   Compiling fallible-iterator v0.3.0
+   Compiling serde_json v1.0.154
+   Compiling serde v1.0.229
+   Compiling unicase v2.10.0
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling rusqlite v0.43.0
+   Compiling pulldown-cmark v0.13.6
+   Compiling gtk4-macros v0.11.5
+   Compiling gsk4 v0.11.5
+   Compiling zmij v1.0.23
+   Compiling serde_derive v1.0.229
+   Compiling itoa v1.0.18
+   Compiling gtk4 v0.11.4
+   Compiling jwm_file_index v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_file_index)
+   Compiling jwm_markdown v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_markdown)
+   Compiling jwm_files v0.1.0 (/workspace/scratch/5ba3bb031af3/jwm/crates/jwm_files)
+    Finished `test` profile [unoptimized] target(s) in 1m 37s
+  Executable unittests src/main.rs (/workspace/scratch/5ba3bb031af3/target-gtk/debug/deps/jwm_files-64144379fb40dd21)

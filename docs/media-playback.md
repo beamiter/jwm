@@ -84,12 +84,12 @@ elapsed/total time, subtitles, always-on-top, speed selection (**0.5×–2×**),
 and fullscreen. Seek hover shows the target time; dragging keeps control even
 when the pointer leaves the slider. The top bar provides **Open files**,
 **Queue**, **Subtitles**, **Settings**, and minimize/maximize/close controls.
-Click **Full / 100ms / Frame** below the timeline (or use **Ctrl+Alt+S**)
+Click **Full / 100ms / Frame** below the timeline (or use **Ctrl+Shift+↓**)
 to choose how the seek bar behaves. **Full** jumps to the clicked fraction.
 **100ms** drags relative to the current position, in 100 ms steps. In **Frame**
 mode, gentle horizontal dragging steps the real video forward or backward one
 frame at a time and leaves it paused. On audio-only media (including cover art)
-the last mode is labeled **10ms** and uses 10 ms time steps instead. **Alt+←/→**
+the last mode is labeled **10ms** and uses 10 ms time steps instead. **Ctrl+Shift+←/→**
 steps without dragging in the chosen mode (5 seconds in Full mode).
 Frame steps use mpv's native decoder; backward steps can be slower or limited
 by seeking support and filters.

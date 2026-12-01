@@ -579,11 +579,11 @@ local ok,err=pcall(function()
     pointer(481,564); key('jwm-panel-mouse','MBTN_LEFT',{event='up'})
     assert(math.abs(props['time-pos']-29.9)<.0001)
     props['track-list']={{type='video',id=1,selected=true}}
-    bindings['Ctrl+Alt+s']()
+    bindings['Ctrl+Shift+DOWN']()
     assert(overlay.data:find('Frame',1,true))
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(commands[#commands][1]=='frame-step')
-    bindings['Alt+LEFT']()
+    bindings['Ctrl+Shift+LEFT']()
     assert(commands[#commands][1]=='frame-back-step')
     pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='down'})
     pointer(495,564)
@@ -594,16 +594,16 @@ local ok,err=pcall(function()
     local prior_time=props['time-pos']
     props['time-pos']=119.97; props['container-fps']=24
     props['loop-file']='inf'; defer_frame_step=true
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(commands[#commands][1]=='frame-step','VFR tail may have another frame')
     assert(props['keep-open']=='always' and props['loop-file']=='no' and not props.pause)
     local step_count=#commands
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(#commands==step_count,'wait for the active native frame step')
     set('pause',true)
     assert(props['keep-open']=='no' and props['loop-file']=='inf' and props['ab-loop-count']=='inf')
     local old_poll=one_shots[#one_shots]
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(not props.pause and props['keep-open']=='always')
     props.pause=true -- native false/true coalesced; no property callback
     old_poll()
@@ -612,23 +612,23 @@ local ok,err=pcall(function()
     assert(props['keep-open']=='no' and props['loop-file']=='inf','coalesced pause is restored')
     step_count=#commands
     props['eof-reached']=true
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(#commands==step_count,'do not step forward past EOF')
-    bindings['Alt+LEFT']()
+    bindings['Ctrl+Shift+LEFT']()
     assert(commands[#commands][1]=='frame-back-step','can back-step from held EOF')
     props['eof-reached']=false
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(not props.pause and props['keep-open']=='always','decoder step is still pending')
     local canceled_poll=one_shots[#one_shots]
-    bindings['Ctrl+Alt+s']() -- Frame -> Full
-    bindings['Alt+LEFT']() -- ordinary seek cancels a pending frame step
+    bindings['Ctrl+Shift+DOWN']() -- Frame -> Full
+    bindings['Ctrl+Shift+LEFT']() -- ordinary seek cancels a pending frame step
     assert(commands[#commands][1]=='seek' and props.pause,'the replacement seek stays paused')
     assert(props['keep-open']=='no' and props['loop-file']=='inf','the replacement seek restores EOF options')
     local poll_count=#one_shots
     canceled_poll()
     assert(#one_shots==poll_count,'the canceled step cannot schedule another poll')
-    bindings['Ctrl+Alt+s'](); bindings['Ctrl+Alt+s']()
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+DOWN'](); bindings['Ctrl+Shift+DOWN']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(commands[#commands][1]=='frame-step' and not props.pause,'a later frame step is accepted')
     set('pause',true)
     props['loop-file']='no'; defer_frame_step=false
@@ -636,14 +636,14 @@ local ok,err=pcall(function()
     props['track-list']={{type='video',id=1,selected=true,albumart=true}}
     observers['track-list']()
     assert(overlay.data:find('10ms',1,true),'cover art is not moving video')
-    bindings['Alt+RIGHT']()
+    bindings['Ctrl+Shift+RIGHT']()
     assert(math.abs(props['time-pos']-29.91)<.0001)
     props.seekable=false
     local command_count=#commands
-    bindings['Alt+LEFT']()
+    bindings['Ctrl+Shift+LEFT']()
     assert(#commands==command_count,'unseekable input must not emit a seek')
     props.seekable=true
-    bindings['Ctrl+Alt+s']()
+    bindings['Ctrl+Shift+DOWN']()
     assert(overlay.data:find('Full',1,true))
     click(886,568); key('jwm-panel-keys','DOWN'); key('jwm-panel-keys','ENTER')
     assert(props.speed==.75); key('jwm-panel-keys','ESC')

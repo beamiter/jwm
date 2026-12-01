@@ -772,7 +772,7 @@ draw = function()
             region(sx-6,bottom+3,sw+12,18,nil,'Seek',true,function(x) return start_seek_drag(x,sx,sw) end)
             local label, bx = precision_label(), sx+sw-60
             button(bx,bottom+22,60,20,nil,cycle_seek_precision,
-                'Seek precision · Click to cycle · Alt+←/→',seek_precision~=1)
+                'Seek precision · Cycle: Ctrl+Shift+↓ · Step: Ctrl+Shift+←/→',seek_precision~=1)
             text(bx+30,bottom+32,label,10.5,C.white,5)
             if px>=sx and px<=sx+sw and py>=bottom+3 and py<=bottom+21 then
                 local tx = clamp(px,sx+35,sx+sw-35)
@@ -885,9 +885,9 @@ mp.set_key_bindings({
 mp.add_key_binding('l','jwm-queue',function() toggle('Queue') end)
 mp.add_key_binding('s','jwm-subtitles',function() toggle('Subtitles') end)
 mp.add_key_binding('Ctrl+Alt+a','jwm-audio-tracks',function() toggle('Audio tracks') end)
-mp.add_key_binding('Ctrl+Alt+s','jwm-seek-precision',cycle_seek_precision)
-mp.add_key_binding('Alt+LEFT','jwm-seek-back',function() nudge_seek(-1) end)
-mp.add_key_binding('Alt+RIGHT','jwm-seek-forward',function() nudge_seek(1) end)
+mp.add_key_binding('Ctrl+Shift+DOWN','jwm-seek-precision',cycle_seek_precision)
+mp.add_key_binding('Ctrl+Shift+LEFT','jwm-seek-back',function() nudge_seek(-1) end)
+mp.add_key_binding('Ctrl+Shift+RIGHT','jwm-seek-forward',function() nudge_seek(1) end)
 mp.register_event('start-file',function() dragging=nil; finish_frame_step() end)
 mp.register_event('end-file',finish_frame_step)
 mp.add_key_binding('Ctrl+o','jwm-open',open_files)

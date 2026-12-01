@@ -12,6 +12,7 @@ import re
 import select
 import shutil
 import socket
+import sys
 import subprocess
 import tempfile
 import time
@@ -145,6 +146,16 @@ def main():
             # against that final map before asserting baseline key delivery.
             msg("reload_config")
             focus(remote)
+            # The player must receive its precision chords with normal global
+            # grabs enabled. No passthrough and no custom replacement binds.
+            for sym in ("Down", "Left", "Right"):
+                before = received(remote_log, sym)
+                key("ctrl+shift+" + sym)
+                wait_for(lambda: received(remote_log, sym) >= before + 2)
+                assert focused(remote), sym
+            print("Default JWM X11 grabs deliver Ctrl+Shift+Down/Left/Right to the focused client")
+            if "--seek-precision-only" in sys.argv:
+                return
             key("alt+j")
             wait_for(lambda: focused(local))
             assert received(remote_log, "j") == 0

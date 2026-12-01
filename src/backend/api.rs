@@ -4195,7 +4195,8 @@ pub trait Backend:
     fn native_wayland_owner_tick(
         &mut self,
         _location: &dyn Fn(&dyn Backend, WindowId) -> Option<companion_protocol::OwnerLocation>,
-    ) {}
+    ) {
+    }
 
     /// Service private native recovery commands on the compositor thread.
     /// Only the authenticated x11rb observer implements a real enrollment.

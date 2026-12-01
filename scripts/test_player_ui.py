@@ -307,6 +307,18 @@ class PlayerUI(unittest.TestCase):
         self.assertNotIn('stack traceback', log)
         self.assertEqual(self.mpv.returncode, 0)
 
+    def native_seek_key(self, key):
+        # Deliver the chord through the X server, not mpv's IPC key injection.
+        environment = {**os.environ, 'DISPLAY': self.display_name}
+        windows = subprocess.check_output([
+            'xdotool', 'search', '--onlyvisible', '--pid', str(self.mpv.pid)],
+            env=environment, text=True, timeout=3).splitlines()
+        self.assertEqual(len(windows), 1, f'expected one visible mpv window: {windows}')
+        subprocess.run(['xdotool', 'windowfocus', '--sync', windows[0]],
+                       env=environment, check=True, timeout=3)
+        subprocess.run(['xdotool', 'key', '--clearmodifiers', 'ctrl+shift+' + key],
+                       env=environment, check=True, timeout=3)
+
     def assert_seek_precision(self):
         # Distinct consecutive real frames, not just a mocked command or FPS guess.
         clip = self.path / 'frames.mkv'
@@ -326,7 +338,7 @@ class PlayerUI(unittest.TestCase):
         self.wait('time-pos', lambda value: value is not None and abs(value - 2.2) < .05)
         self.command('seek', 2, 'absolute+exact')
         self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .01)
-        self.click(738, 582)  # 100ms -> Frame
+        self.native_seek_key('Down')  # 100ms -> Frame by actual X11 input
 
         def frame_bytes(name):
             filename = self.path / name
@@ -335,7 +347,7 @@ class PlayerUI(unittest.TestCase):
             return filename.read_bytes()
 
         old = frame_bytes('before-step.png')
-        self.command('keypress', 'Alt+RIGHT')
+        self.native_seek_key('Right')
         self.wait('time-pos', lambda value: value is not None and abs(value - (2 + 1/24)) < .009)
         self.wait('pause', bool)
         following = frame_bytes('following-frame.png')
@@ -373,7 +385,7 @@ class PlayerUI(unittest.TestCase):
         self.wait('seeking', lambda value: value is False)
         self.wait('pause', bool)
         prior = frame_bytes('vfr-before.png')
-        self.command('keypress', 'Alt+RIGHT')
+        self.native_seek_key('Right')
         self.wait('time-pos', lambda value: value is not None and abs(value - 5.99) < .006)
         self.wait('pause', bool)
         last = frame_bytes('vfr-last.png')
@@ -382,14 +394,14 @@ class PlayerUI(unittest.TestCase):
         self.wait('keep-open', lambda value: value in ('no', False))
         for loop_file in ('inf', 'no'):
             self.command('set_property', 'loop-file', loop_file)
-            self.command('keypress', 'Alt+RIGHT')
+            self.native_seek_key('Right')
             self.wait('pause', bool)
             self.wait('keep-open', lambda value: value in ('no', False))
             time.sleep(.15)  # allow an erroneous EOF repeat/queue transition
             self.assertEqual(self.command('get_property', 'path'), str(tail))
             self.assertEqual(self.command('get_property', 'playlist-pos'), 0)
             self.assertEqual(frame_bytes(f'vfr-no-advance-{loop_file}.png'), last)
-        self.command('keypress', 'Alt+LEFT')
+        self.native_seek_key('Left')
         self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
         self.wait('seeking', lambda value: value is False)
         self.wait('pause', bool)
@@ -417,9 +429,9 @@ class PlayerUI(unittest.TestCase):
         self.wait('track-list', lambda values: any(t['type'] == 'audio' for t in values or []))
         self.command('seek', 2, 'absolute+exact')
         self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
-        self.command('keypress', 'Alt+RIGHT')
+        self.native_seek_key('Right')
         self.wait('time-pos', lambda value: value is not None and abs(value - 2.01) < .006)
-        self.command('keypress', 'Alt+LEFT')
+        self.native_seek_key('Left')
         self.wait('time-pos', lambda value: value is not None and abs(value - 2) < .006)
         self.assertTrue(self.command('get_property', 'pause'))
         self.assert_lua_healthy()

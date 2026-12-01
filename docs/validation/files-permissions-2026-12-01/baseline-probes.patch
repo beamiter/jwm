@@ -1,0 +1,12 @@
+--- a/crates/jwm_file_core/src/permissions.rs
++++ b/crates/jwm_file_core/src/permissions.rs
+@@ -11,0 +12,3 @@
++#[cfg(test)]
++mod acceptance;
++
+@@ -90,0 +94,2 @@
++            #[cfg(test)]
++            acceptance::before_apply(acceptance::ApplyVia::ReadableFd);
+@@ -108,0 +114,2 @@
++            #[cfg(test)]
++            acceptance::before_apply(acceptance::ApplyVia::AccessFallback);

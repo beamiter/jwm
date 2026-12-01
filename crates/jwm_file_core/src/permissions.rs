@@ -1,13 +1,16 @@
 //! Safe Unix permission editing for owned local regular files and directories.
 //! Never follows the final path component and verifies file identity before
 //! and after applying mode bits.
-use crate::{DirectoryHandle, FileIdentity, copy::fd_path};
+use crate::{FileIdentity, copy::fd_path};
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags},
     io::Errno,
     process::geteuid,
 };
 use std::{fmt, io, path::Path};
+
+#[cfg(test)]
+mod acceptance;
 
 #[derive(Debug)]
 pub enum PermissionError {
@@ -88,25 +91,20 @@ pub fn set_permissions_at(
             if live.st_dev != expected.device || live.st_ino != expected.inode {
                 return Err(PermissionError::Changed);
             }
+            #[cfg(test)]
+            acceptance::before_apply(acceptance::ApplyVia::ReadableFd);
             fs::fchmod(&real_fd, mode).map_err(|error| PermissionError::Io(error.into()))?;
         }
         Err(Errno::ACCESS) => {
-            // Owned files with mode 0000 cannot be opened O_RDONLY. Pin parent,
-            // verify the exact leaf identity without following symlinks, and
-            // apply chmodat relative to the held parent directory.
-            let (Some(parent_path), Some(leaf)) = (path.parent(), path.file_name()) else {
-                return Err(PermissionError::InvalidMode);
-            };
-            let parent = DirectoryHandle::open(parent_path).map_err(PermissionError::Io)?;
-            let entry = fs::statat(&parent.fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| PermissionError::Io(error.into()))?;
-            if entry.st_dev != expected.device
-                || entry.st_ino != expected.inode
-                || FileType::from_raw_mode(entry.st_mode) != kind
-            {
-                return Err(PermissionError::Changed);
-            }
-            fs::chmodat(&parent.fd, leaf, mode, AtFlags::empty())
+            // A mode-0000 owner cannot reopen O_RDONLY, but can chmod the
+            // verified inode through its held O_PATH descriptor's procfs magic
+            // link. Never resolve the original parent/leaf again: a statat
+            // followed by chmodat would let a replacement (including a symlink)
+            // redirect the mutation. Keep `pin` alive through chmod and fstat.
+            // This also works without newer fchmodat2(AT_EMPTY_PATH) support.
+            #[cfg(test)]
+            acceptance::before_apply(acceptance::ApplyVia::AccessFallback);
+            fs::chmodat(fs::CWD, fd_path(&pin), mode, AtFlags::empty())
                 .map_err(|error| PermissionError::Io(error.into()))?;
         }
         Err(error) => return Err(PermissionError::Io(error.into())),

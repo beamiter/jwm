@@ -364,3 +364,290 @@ impl Section {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("jwm-permissions-ui-{}-{nonce}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Ok(entries) = fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        let _ =
+                            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[track_caller]
+    fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "permissions UI acceptance timed out: {reason}"
+            );
+            for _ in 0..16 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![widget.clone()];
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            found.extend(descendants(&widget));
+        }
+        found
+    }
+
+    fn named<T: IsA<gtk::Widget>>(root: &gtk::Widget, name: &str) -> T {
+        descendants(root)
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .and_then(|widget| widget.downcast::<T>().ok())
+            .unwrap_or_else(|| panic!("missing widget {name}"))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn identity(path: &Path) -> FileIdentity {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    struct Properties {
+        panel: gtk::Window,
+        section: gtk::Box,
+        exec: gtk::CheckButton,
+        expander: gtk::Expander,
+        checks: [gtk::CheckButton; 9],
+        apply: gtk::Button,
+        status: gtk::Label,
+        detail: gtk::Label,
+        preview: gtk::Label,
+    }
+
+    impl Properties {
+        fn open(app: &gtk::Application, path: &Path) -> Self {
+            assert!(crate::properties_ui::show(
+                app,
+                None,
+                path,
+                Some(identity(path))
+            ));
+            let panel = app
+                .windows()
+                .into_iter()
+                .find(|window| {
+                    window.is_visible()
+                        && window.title().as_deref() == Some("JWM Files · Properties")
+                })
+                .unwrap();
+            let detail: gtk::Label = named(panel.upcast_ref(), "jwm-files-property-detail");
+            until(
+                || panel.is_mapped() && !detail.text().contains("正在读取属性"),
+                "native Properties metadata loaded",
+            );
+            // GtkExpander keeps its child unparented while collapsed. Locate
+            // the real grid through the expander rather than the panel tree.
+            let expander: gtk::Expander =
+                named(panel.upcast_ref(), "jwm-files-permissions-expander");
+            let grid = expander.child().expect("advanced permission grid");
+            Self {
+                section: named(panel.upcast_ref(), "jwm-files-permissions-section"),
+                exec: named(panel.upcast_ref(), "jwm-files-permissions-exec"),
+                checks: std::array::from_fn(|index| named(&grid, BITS[index].1)),
+                expander,
+                apply: named(panel.upcast_ref(), "jwm-files-permissions-apply"),
+                status: named(panel.upcast_ref(), "jwm-files-permissions-status"),
+                preview: named(panel.upcast_ref(), "jwm-files-permissions-preview"),
+                detail,
+                panel,
+            }
+        }
+
+        fn select(&self, rwx: u32) {
+            self.expander.set_expanded(true);
+            for (check, (bit, _)) in self.checks.iter().zip(BITS) {
+                check.set_active(rwx & bit != 0);
+            }
+        }
+
+        fn apply_and_wait(&self, path: &Path, expected: u32) {
+            assert!(self.apply.is_sensitive());
+            self.apply.emit_clicked();
+            assert!(!self.apply.is_sensitive());
+            assert_eq!(self.status.text(), "正在应用权限…");
+            until(
+                || {
+                    self.status
+                        .text()
+                        .starts_with(&format!("已更新权限：{expected:04o}"))
+                },
+                "permission result delivered to native controls",
+            );
+            assert_eq!(mode(path), expected);
+            assert!(
+                self.detail
+                    .text()
+                    .contains(&format!("权限：{expected:04o}"))
+            );
+            assert!(
+                self.preview
+                    .text()
+                    .contains(&format!("目标权限：{expected:04o}"))
+            );
+            assert!(!self.apply.is_sensitive());
+            for (check, (bit, _)) in self.checks.iter().zip(BITS) {
+                assert_eq!(check.is_active(), expected & bit != 0);
+            }
+        }
+
+        fn close(&self) {
+            self.panel.close();
+            until(|| !self.panel.is_visible(), "Properties closed");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an unprivileged process and private GTK display; run in its own process"]
+    fn native_properties_permissions_restore_zero_reject_stale_and_links_and_close_safely() {
+        assert_ne!(
+            jwm_file_core::current_effective_uid(),
+            0,
+            "0000 recovery must be checked without root DAC bypass"
+        );
+        gtk::init().unwrap();
+        let fixture = Fixture::new();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.PermissionsAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+
+        let script = fixture.0.join("tool.sh");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        let props = Properties::open(&app, &script);
+        assert!(props.section.is_visible() && props.exec.is_visible());
+        assert!(!props.exec.is_active() && !props.apply.is_sensitive());
+        props.exec.set_active(true);
+        props.apply_and_wait(&script, 0o744);
+        props.select(0o755);
+        props.apply_and_wait(&script, 0o755);
+        props.exec.set_active(false);
+        props.apply_and_wait(&script, 0o644);
+        props.select(0);
+        props.apply_and_wait(&script, 0);
+        assert_eq!(
+            fs::File::open(&script).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        props.select(0o600);
+        props.apply_and_wait(&script, 0o600);
+        props.close();
+
+        let directory = fixture.0.join("locked-directory");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
+        let props = Properties::open(&app, &directory);
+        assert!(props.section.is_visible());
+        assert!(!props.exec.is_visible());
+        assert!(props.detail.text().contains("权限：0000"));
+        props.select(0o700);
+        props.apply_and_wait(&directory, 0o700);
+        props.close();
+
+        let stale = fixture.0.join("stale.txt");
+        fs::write(&stale, b"original").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        let props = Properties::open(&app, &stale);
+        let original = fixture.0.join("original.txt");
+        fs::rename(&stale, &original).unwrap();
+        fs::write(&stale, b"replacement").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o640)).unwrap();
+        props.select(0o700);
+        props.apply.emit_clicked();
+        until(
+            || props.status.text() == "目标项目已变化，请重新打开属性。",
+            "stale identity reported as an error",
+        );
+        assert_eq!(mode(&stale), 0o640);
+        assert_eq!(mode(&original), 0o644);
+        assert!(!props.status.text().contains("已更新权限"));
+        assert!(props.detail.text().contains("权限：0644"));
+        assert!(props.apply.is_sensitive());
+        props.close();
+
+        let link = fixture.0.join("alias");
+        symlink(&stale, &link).unwrap();
+        let props = Properties::open(&app, &link);
+        assert!(props.detail.text().contains("类型：符号链接"));
+        assert!(!props.section.is_visible());
+        assert!(!props.apply.is_sensitive());
+        assert_eq!(mode(&stale), 0o640);
+        props.close();
+
+        let pending = fixture.0.join("close-during-apply.txt");
+        fs::write(&pending, b"pending").unwrap();
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o000)).unwrap();
+        let props = Properties::open(&app, &pending);
+        props.select(0o600);
+        let detail_before = props.detail.text();
+        props.apply.emit_clicked();
+        assert_eq!(props.status.text(), "正在应用权限…");
+        let mut receipts = release_on_mount(&|path| path == pending);
+        assert_eq!(receipts.len(), 1);
+        let receipt = receipts.pop().unwrap();
+        // Close before the main context can deliver the worker result. Keep
+        // widget references to check that the closed panel is not repainted.
+        props.close();
+        until(
+            || receipt.try_recv().is_ok(),
+            "closed panel still releases its permission worker",
+        );
+        assert_eq!(mode(&pending), 0o600);
+        assert_eq!(props.status.text(), "正在应用权限…");
+        assert_eq!(props.detail.text(), detail_before);
+        assert!(!props.panel.is_visible());
+        assert!(!device_paths().contains(&pending));
+        println!(
+            "GTK permissions: execute controls, 0000 file/directory recovery, stale identity, hidden symlink editor, and close-before-completion passed"
+        );
+    }
+}
