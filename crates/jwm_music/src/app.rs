@@ -1,4 +1,5 @@
 use gtk::prelude::*;
+use jwm_music::gapless::{PreparedGapless, QueueToken};
 use jwm_music::{Library, QueueEntry, QueuePlayback, Track, audio::Engine};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -34,12 +35,25 @@ struct MusicControls {
     generation: Rc<Cell<u64>>,
     window: gtk::glib::WeakRef<gtk::ApplicationWindow>,
     queue_active: Rc<Cell<Option<i64>>>,
+    queue_epoch: Rc<Cell<Option<i64>>>,
     next_proof: Rc<Cell<Option<NavigationProof>>>,
     previous_proof: Rc<Cell<Option<NavigationProof>>>,
     pending_transport: Rc<Cell<Option<(u64, &'static str)>>>,
     jobs: mpsc::SyncSender<PlaybackJob>,
     closing: Rc<Cell<bool>>,
     restore_seek: Rc<Cell<Option<RestoreSeek>>>,
+}
+impl MusicControls {
+    fn suspend_queue(&self) {
+        self.queue_active.set(None);
+        self.queue_epoch.set(None);
+        self.restore_seek.set(None);
+        self.next_proof.set(None);
+        self.previous_proof.set(None);
+        if self.engine.disarm_gapless().is_err() {
+            self.engine.stop();
+        }
+    }
 }
 impl jwm_mpris::Controls for MusicControls {
     fn snapshot(&self) -> jwm_mpris::Snapshot {
@@ -227,6 +241,17 @@ impl jwm_mpris::Controls for MusicControls {
         }
     }
 }
+fn acknowledged_transport(
+    pending: &Cell<Option<(u64, &'static str)>>,
+    generation: u64,
+) -> Option<&'static str> {
+    let (requested, state) = pending.get()?;
+    if requested != generation {
+        return None;
+    }
+    pending.set(None);
+    Some(state)
+}
 enum Job {
     Query(u64, String),
     Add(PathBuf),
@@ -245,6 +270,8 @@ enum PlaybackJob {
     QueueRead,
     NavigationProbe(i64),
     Checkpoint(QueuePlayback, bool),
+    GaplessCommit(u64, QueueToken, i64),
+    QueueAutoNext(u64, QueueToken),
 }
 enum Event {
     Results(u64, Vec<Track>),
@@ -257,7 +284,10 @@ enum Event {
         String,
         Option<(i64, i64)>,
         Option<QueuePlayback>,
+        Option<PreparedGapless>,
     ),
+    GaplessCommitted(u64, i64, i64, Option<PreparedGapless>),
+    GaplessFailed(u64, String),
     CheckpointDone(bool, Result<bool, String>),
     Queue(Vec<QueueEntry>, String),
     QueueEnded(u64),
@@ -341,6 +371,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
                         path.display().to_string(),
                         Some((saved.queue_id, saved.session_epoch)),
                         Some(saved),
+                        None,
                     ))
                     .is_err()
                 {
@@ -373,12 +404,32 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
             }
             continue;
         }
+        if let PlaybackJob::GaplessCommit(generation, from, target) = job {
+            let event = match library.as_mut() {
+                Ok(library) => match library.commit_gapless(from, target) {
+                    Ok(epoch) => {
+                        let prepared = library
+                            .prepare_gapless(QueueToken { id: target, epoch })
+                            .ok()
+                            .flatten();
+                        Event::GaplessCommitted(generation, target, epoch, prepared)
+                    }
+                    Err(error) => Event::GaplessFailed(generation, error.to_string()),
+                },
+                Err(error) => Event::GaplessFailed(generation, error.to_string()),
+            };
+            if events.send(event).is_err() {
+                return;
+            }
+            continue;
+        }
         let request_generation = match &job {
             PlaybackJob::Play(id, _)
             | PlaybackJob::Open(id, _)
             | PlaybackJob::QueuePlay(id, _)
             | PlaybackJob::QueueNext(id, _)
-            | PlaybackJob::QueuePrevious(id, _) => Some(*id),
+            | PlaybackJob::QueuePrevious(id, _)
+            | PlaybackJob::QueueAutoNext(id, _) => Some(*id),
             _ => None,
         };
         let result = match job {
@@ -388,7 +439,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
                 Err(error) => Err(error.to_string().into()),
             },
         };
-        let audio = matches!(&result, Ok(Event::Audio(_, _, _, Some(_), _)));
+        let audio = matches!(&result, Ok(Event::Audio(_, _, _, Some(_), _, _)));
         if events
             .send(result.unwrap_or_else(|error| match request_generation {
                 Some(id) => Event::PlaybackError(id, error.to_string()),
@@ -411,16 +462,24 @@ fn queue_job(library: &mut Library, job: PlaybackJob) -> jwm_music::Result<Event
     match job {
         PlaybackJob::Play(id, path) => library
             .open_track(&path)
-            .map(|file| Event::Audio(id, file, path.display().to_string(), None, None)),
+            .map(|file| Event::Audio(id, file, path.display().to_string(), None, None, None)),
         PlaybackJob::QueuePlay(generation, selected) => {
             let source = library.open_queued_session(selected)?;
-            Ok(Event::Audio(
-                generation,
-                source.file,
-                source.path.display().to_string(),
-                Some((source.id, source.session_epoch)),
-                None,
-            ))
+            Ok(queued_audio(library, generation, source))
+        }
+        PlaybackJob::QueueAutoNext(generation, from) => {
+            match library.open_next_queued_session(from)? {
+                Some(source) => Ok(queued_audio(library, generation, source)),
+                None => {
+                    let _ = library.save_queue_playback(&QueuePlayback {
+                        queue_id: from.id,
+                        session_epoch: from.epoch,
+                        position_us: 0,
+                        state: "Stopped".into(),
+                    });
+                    Ok(Event::QueueEnded(generation))
+                }
+            }
         }
         PlaybackJob::QueuePrevious(generation, before) => match library.previous_queued(before)? {
             Some(previous) => {
@@ -466,8 +525,28 @@ fn queue_job(library: &mut Library, job: PlaybackJob) -> jwm_music::Result<Event
         }
         PlaybackJob::QueueRead => Ok(Event::Queue(library.queue()?, String::new())),
         PlaybackJob::Checkpoint(_, _) => unreachable!("Checkpoint handled by playback worker"),
+        PlaybackJob::GaplessCommit(_, _, _) => {
+            unreachable!("Gapless commit handled by playback worker")
+        }
         PlaybackJob::Open(_, _) => unreachable!("Explicit opens bypass the catalog"),
     }
+}
+fn queued_audio(library: &Library, generation: u64, source: jwm_music::QueuedSource) -> Event {
+    let prepared = library
+        .prepare_gapless(QueueToken {
+            id: source.id,
+            epoch: source.session_epoch,
+        })
+        .ok()
+        .flatten();
+    Event::Audio(
+        generation,
+        source.file,
+        source.path.display().to_string(),
+        Some((source.id, source.session_epoch)),
+        None,
+        prepared,
+    )
 }
 fn direct_open(id: u64, path: PathBuf) -> jwm_music::Result<Event> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -482,6 +561,7 @@ fn direct_open(id: u64, path: PathBuf) -> jwm_music::Result<Event> {
         id,
         file,
         path.display().to_string(),
+        None,
         None,
         None,
     ))
@@ -644,12 +724,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let closing = Rc::new(Cell::new(false));
     let close_ready = Rc::new(Cell::new(false));
     let mut last_checkpoint = Instant::now();
+    let end_after_commit = Cell::new(None::<u64>);
     let media_controls = Rc::new(MusicControls {
         engine: Rc::clone(&engine),
         current: Rc::clone(&current),
         generation: Rc::clone(&play_generation),
         window: window.downgrade(),
         queue_active: Rc::clone(&queue_active),
+        queue_epoch: Rc::clone(&queue_epoch),
         next_proof: Rc::clone(&next_proof),
         previous_proof: Rc::clone(&previous_proof),
         pending_transport: Rc::clone(&pending_transport),
@@ -739,6 +821,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     }
     {
         let jobs = play_jobs.clone();
+        let controls = Rc::clone(&media_controls);
         let tracks = Rc::clone(&tracks);
         let generation = Rc::clone(&play_generation);
         let pending_transport = Rc::clone(&pending_transport);
@@ -748,8 +831,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             let Some(track) = tracks.get(row.index() as usize) else {
                 return;
             };
+            controls.suspend_queue();
             generation.set(generation.get().wrapping_add(1));
-            pending_transport.set(None);
+            pending_transport.set(Some((generation.get(), "Playing")));
             if jobs
                 .try_send(PlaybackJob::Play(
                     generation.get(),
@@ -757,6 +841,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 ))
                 .is_err()
             {
+                pending_transport.set(None);
                 status.set_text("Library is busy. Try playing the track again.");
             }
         });
@@ -809,6 +894,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     }
     {
         let jobs = play_jobs.clone();
+        let engine = Rc::clone(&engine);
         let generation = Rc::clone(&play_generation);
         let pending_transport = Rc::clone(&pending_transport);
         let list = queue_list.clone();
@@ -816,7 +902,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let status = status.clone();
         queue_play.connect_clicked(move |_| {
             generation.set(generation.get().wrapping_add(1));
-            pending_transport.set(None);
+            let _ = engine.disarm_gapless();
+            pending_transport.set(Some((generation.get(), "Playing")));
             let selected = list.selected_row().and_then(|row| {
                 entries
                     .borrow()
@@ -825,6 +912,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             });
             let job = PlaybackJob::QueuePlay(generation.get(), selected);
             if jobs.try_send(job).is_err() {
+                pending_transport.set(None);
                 status.set_text("Queue is busy. Try again.");
             }
         });
@@ -849,6 +937,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     }
     {
         let jobs = play_jobs.clone();
+        let engine = Rc::clone(&engine);
         let generation = Rc::clone(&play_generation);
         let pending_transport = Rc::clone(&pending_transport);
         let entries = Rc::clone(&queue_entries);
@@ -856,11 +945,13 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         queue_list.connect_row_activated(move |_, row| {
             if let Some(entry) = entries.borrow().get(row.index() as usize) {
                 generation.set(generation.get().wrapping_add(1));
-                pending_transport.set(None);
+                let _ = engine.disarm_gapless();
+                pending_transport.set(Some((generation.get(), "Playing")));
                 if jobs
                     .try_send(PlaybackJob::QueuePlay(generation.get(), Some(entry.id)))
                     .is_err()
                 {
+                    pending_transport.set(None);
                     status.set_text("Queue is busy. Try again.");
                 }
             }
@@ -917,13 +1008,15 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                         .map(|track| track.path.clone())
                 })
             {
+                controls.suspend_queue();
                 let id = controls.generation.get().wrapping_add(1);
                 controls.generation.set(id);
-                controls.pending_transport.set(None);
+                controls.pending_transport.set(Some((id, "Playing")));
                 if jobs
                     .try_send(PlaybackJob::Play(id, PathBuf::from(track)))
                     .is_err()
                 {
+                    controls.pending_transport.set(None);
                     status.set_text("Playback is busy. Try again.");
                 }
                 return;
@@ -1002,6 +1095,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         });
     }
     let external_jobs = play_jobs.clone();
+    let external_controls = Rc::clone(&media_controls);
     let external_generation = Rc::clone(&play_generation);
     let external_transport = Rc::clone(&pending_transport);
     let external_status = status.clone();
@@ -1077,6 +1171,16 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     *pending_query.borrow_mut() = Some(search.text().to_string());
                 }
                 Event::Queue(entries, message) => {
+                    if let Some((from, target)) = engine.prepared_pair()
+                        && ![from, target].iter().all(|id| {
+                            entries
+                                .iter()
+                                .any(|entry| entry.id == *id && entry.unchanged)
+                        })
+                        && let Err(error) = engine.disarm_gapless()
+                    {
+                        status.set_text(&error);
+                    }
                     next_proof.set(None);
                     previous_proof.set(None);
                     last_probe = Instant::now() - Duration::from_secs(1);
@@ -1153,6 +1257,61 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     queue_active.set(None);
                     status.set_text("Queue finished");
                 }
+                Event::GaplessCommitted(id, target, epoch, prepared)
+                    if current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|source| source.id == id)
+                        && queue_active.get() == Some(target) =>
+                {
+                    queue_epoch.set(Some(epoch));
+                    let desired = acknowledged_transport(&pending_transport, id);
+                    let prepared = if pending_transport.get().is_none() {
+                        prepared
+                    } else {
+                        None
+                    };
+                    engine.bind_queue(QueueToken { id: target, epoch }, prepared);
+                    match desired {
+                        Some("Paused") if end_after_commit.get().is_none() => {
+                            let _ = engine.pause();
+                        }
+                        Some("Stopped") => engine.stop(),
+                        _ => (),
+                    }
+                    let ended = end_after_commit.take() == Some(play_generation.get());
+                    if ended && desired == Some("Playing") && !closing.get() {
+                        play_generation.set(play_generation.get().wrapping_add(1));
+                        pending_transport.set(Some((play_generation.get(), "Playing")));
+                        if play_jobs
+                            .try_send(PlaybackJob::QueueAutoNext(
+                                play_generation.get(),
+                                QueueToken { id: target, epoch },
+                            ))
+                            .is_err()
+                        {
+                            pending_transport.set(None);
+                            status.set_text("Queue is busy. Select Next queued to continue.");
+                        }
+                    }
+                    let _ = play_jobs.try_send(PlaybackJob::QueueRead);
+                }
+                Event::GaplessFailed(id, message)
+                    if current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|source| source.id == id)
+                        && queue_active.get().is_some()
+                        && queue_epoch.get().is_none() =>
+                {
+                    engine.stop();
+                    queue_active.set(None);
+                    queue_epoch.set(None);
+                    let _ = acknowledged_transport(&pending_transport, id);
+                    status.set_text(&format!(
+                        "Gapless queue transition was not committed: {message}"
+                    ));
+                }
                 Event::CheckpointDone(true, result) => {
                     closing.set(false);
                     match result {
@@ -1178,7 +1337,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     }
                 }
                 Event::Error(message) => status.set_text(&message),
-                Event::Audio(id, file, path, queued, saved)
+                Event::Audio(id, file, path, queued, saved, prepared)
                     if id == play_generation.get() && !closing.get() =>
                 {
                     if let Some(saved) = saved {
@@ -1198,6 +1357,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                             }));
                         }
                     }
+                    end_after_commit.set(None);
                     queue_active.set(queued.map(|(id, _)| id));
                     queue_epoch.set(queued.map(|(_, epoch)| epoch));
                     let transport = pending_transport
@@ -1208,7 +1368,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     next_proof.set(None);
                     previous_proof.set(None);
                     last_probe = Instant::now() - Duration::from_secs(1);
-                    match engine.open_in_state(file, transport) {
+                    let token = queued.map(|(id, epoch)| QueueToken { id, epoch });
+                    match engine.open_indexed(file, transport, token, prepared) {
                         Ok(()) => {
                             *current.borrow_mut() = Some(NowPlaying {
                                 id,
@@ -1278,19 +1439,57 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         if let Some(message) = engine.poll() {
             status.set_text(&message);
         }
-        if engine.take_finished()
-            && was_playing
-            && restore_seek.get().is_none()
-            && let Some(after) = queue_active.get()
-        {
-            play_generation.set(play_generation.get().wrapping_add(1));
-            pending_transport.set(Some((play_generation.get(), "Playing")));
-            if play_jobs
-                .try_send(PlaybackJob::QueueNext(play_generation.get(), after))
-                .is_err()
+        if let Some(handover) = engine.take_handover() {
+            if !closing.get()
+                && queue_active.get() == Some(handover.from.id)
+                && queue_epoch.get() == Some(handover.from.epoch)
             {
-                pending_transport.set(None);
-                status.set_text("Queue is busy. Select Next queued to continue.");
+                let generation = play_generation.get().wrapping_add(1);
+                play_generation.set(generation);
+                queue_active.set(Some(handover.target));
+                queue_epoch.set(None);
+                pending_transport.set(Some((generation, engine.status())));
+                *current.borrow_mut() = Some(NowPlaying {
+                    id: generation,
+                    path: handover.path.display().to_string(),
+                });
+                next_proof.set(None);
+                previous_proof.set(None);
+                if play_jobs
+                    .try_send(PlaybackJob::GaplessCommit(
+                        generation,
+                        handover.from,
+                        handover.target,
+                    ))
+                    .is_err()
+                {
+                    engine.stop();
+                    queue_active.set(None);
+                    pending_transport.set(None);
+                    status.set_text("Gapless queue commit is busy; playback stopped");
+                }
+            } else {
+                engine.stop();
+            }
+        }
+        if engine.take_finished() && was_playing && restore_seek.get().is_none() {
+            if let Some((id, epoch)) = queue_active.get().zip(queue_epoch.get()) {
+                if pending_transport.get().is_none() {
+                    play_generation.set(play_generation.get().wrapping_add(1));
+                    pending_transport.set(Some((play_generation.get(), "Playing")));
+                    if play_jobs
+                        .try_send(PlaybackJob::QueueAutoNext(
+                            play_generation.get(),
+                            QueueToken { id, epoch },
+                        ))
+                        .is_err()
+                    {
+                        pending_transport.set(None);
+                        status.set_text("Queue is busy. Select Next queued to continue.");
+                    }
+                }
+            } else if queue_active.get().is_some() && queue_epoch.get().is_none() {
+                end_after_commit.set(Some(play_generation.get()));
             }
         }
         if let Some(seconds) = pending_seek.take() {
@@ -1329,12 +1528,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     });
     window.present();
     Box::new(move |path| {
+        external_controls.suspend_queue();
         external_generation.set(external_generation.get().wrapping_add(1));
-        external_transport.set(None);
+        external_transport.set(Some((external_generation.get(), "Playing")));
         if external_jobs
             .try_send(PlaybackJob::Open(external_generation.get(), path))
             .is_err()
         {
+            external_transport.set(None);
             external_status.set_text("Library is busy. Try opening the file again.");
         }
     })
@@ -1344,6 +1545,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 mod tests {
     use super::*;
     #[test]
+    fn older_handover_ack_does_not_consume_new_transport_intent() {
+        let pending = Cell::new(Some((9, "Paused")));
+        assert_eq!(acknowledged_transport(&pending, 8), None);
+        assert_eq!(pending.get(), Some((9, "Paused")));
+        assert_eq!(acknowledged_transport(&pending, 9), Some("Paused"));
+        assert!(pending.get().is_none());
+    }
+    #[test]
     fn explicit_open_is_independent_of_catalog_and_refuses_nonregular_files() {
         let root = std::env::temp_dir().join(format!("jwm-music-direct-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1351,7 +1560,7 @@ mod tests {
         std::fs::write(&path, b"explicit user file").unwrap();
         assert!(matches!(
             direct_open(1, path.clone()),
-            Ok(Event::Audio(1, _, _, None, None))
+            Ok(Event::Audio(1, _, _, None, None, None))
         ));
         let link = root.join("link.wav");
         std::os::unix::fs::symlink(&path, &link).unwrap();

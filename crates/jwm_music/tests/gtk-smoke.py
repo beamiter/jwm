@@ -188,6 +188,14 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
         queue_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         media_wait(lambda: property_value("CanGoNext").unpack())
+        # An explicit source revokes a prepared automatic handover immediately.
+        subprocess.run([str(binary_dir / "jwm-music"),str(explicit)],env=environment,check=True,timeout=10)
+        media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==explicit.as_uri() and property_value("Position").unpack()>2_100_000)
+        assert not property_value("CanGoNext").unpack()
+        call(player_interface,"Stop")
+        assert queue_button.queryAction().doAction(0)
+        media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==queue_first.as_uri() and property_value("CanGoNext").unpack())
+        queue_track=property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         call(player_interface,"Pause")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
         offline = root / "temporarily-offline"

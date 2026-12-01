@@ -180,6 +180,7 @@
         "bridge/src/player/backend.rs",
         "bridge/src/player/service.rs",
         "crates/jwm_music/src/audio.rs",
+        "crates/jwm_music/src/gapless.rs",
         "crates/jwm_mpris/src/lib.rs"
       ]
     },
@@ -219,6 +220,7 @@
         "crates/jwm_music/src/app.rs",
         "crates/jwm_music/dist/org.jwm.Music.desktop",
         "crates/jwm_music/src/lib.rs",
+        "crates/jwm_music/src/gapless.rs",
         "crates/jwm_music/tests/gtk-smoke.py",
         "crates/jwm_mpris/src/lib.rs"
       ]
@@ -596,6 +598,12 @@
       "id": "notes-persistent-fts",
       "tool": "crates/jwm_apps/src/notes_search.rs",
       "scope": "Warm backend search of 1000 notes with a fresh SQLite connection per query, plus Ctrl+F and persisted reuse verified under owned X11",
+      "product_status": "partial"
+    },
+    {
+      "id": "music-pcm-gapless",
+      "tool": "crates/jwm_music/src/audio.rs",
+      "scope": "Exact nonrepeating PCM16 samples, frame counts and running time across compatible one- and two-channel WAV handovers in a real GStreamer appsink",
       "product_status": "partial"
     },
     {

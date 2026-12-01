@@ -145,6 +145,7 @@ Viewer 直接转换正常 PNG 通道后，交错开发构建的热缓存首内�
 | --- | --- |
 | Image Viewer | 私有 X11 验证图库可见页、键盘跨页打开、胶片条点击、退出图库时保留当前图片、外部替换后的刷新，以及旋转和翻转后的四象限像素。源图像哈希保持一致 |
 | Notes | Ctrl+F 使用持久 SQLite FTS5，保留普通字面搜索和标签过滤。私有 X11 验证查询、重新打开、索引复用和现有 wiki 链接。单测覆盖过时结果、缓存不可用和文件变化 |
+| Music | 兼容的本地队列使用同一播放管线衔接。GStreamer 的 appsink 对比逐样本 PCM 数据、帧数和播放时间戳。私有 GTK 验证显式打开文件会取消队列衔接。回归覆盖源替换、队列失效和停止或跳转时的清理 |
 
 图库采样使用优化构建、热文件缓存、每次新进程及私有 X11，从按下 G 到首次可见页 24 张缩略图的实际像素全部匹配。每个样本使用 72 张图片的目录。
 
@@ -155,4 +156,6 @@ Viewer 直接转换正常 PNG 通道后，交错开发构建的热缓存首内�
 
 Notes 的优化构建对 1,000 篇约 1 KiB 的独立笔记执行 30 次热缓存后端查询，每次重新打开 SQLite 连接并核对文件元数据。P50/P95/P99 为 5.50/5.89/6.14 ms，首次建索引为 194.87 ms。查询界面输入到呈现的延迟另行验收。
 
-原始样本分别位于 `artifacts/content-suite/fifth/gallery-parallel-png`、`gallery-parallel-jpeg` 和 `notes-fts-benchmark.log`。物理显示、冷缓存和更广格式待验收。
+Music 的七组 PCM16 WAV 夹具覆盖 8、44.1、48、96 和 192 kHz，包含单声道、立体声及带 50 ms 界面处理延迟的三曲队列。满足兼容条件的切换逐样本匹配源数据，播放时间戳连续。其他格式使用普通进轨。物理音频输出和压缩格式的无缝播放待验收。
+
+原始样本分别位于 `artifacts/content-suite/fifth/gallery-parallel-png`、`gallery-parallel-jpeg`、`notes-fts-benchmark.log` 和 `music-gapless`。物理显示、冷缓存和更广格式待验收。

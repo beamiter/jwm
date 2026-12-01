@@ -57,7 +57,7 @@ The shared `jwm_mpris` crate uses the application's GLib main context. It is inc
 
 ## Durable queue
 
-Select a library row and use Add selected to queue or Ctrl+Enter. Queued items are shown below the playback controls. Play queue starts the selected queued row, or the retained cursor when no row has been selected. Next queued advances, while Remove queued and Clear queue edit the stored order. End-of-stream automatically opens the following queued item through the same version checks and native engine.
+Select a library row and use Add selected to queue or Ctrl+Enter. Queued items are shown below the playback controls. Play queue starts the selected queued row, or the retained cursor when no row has been selected. Next queued advances, while Remove queued and Clear queue edit the stored order. Compatible prepared sources hand over through the native engine without a normal teardown. Other sources advance at end-of-stream through the same version checks.
 
 The SQLite version-two migration adds an ordered queue and selected cursor while preserving existing version-one catalogs. At most 512 items are retained, with duplicate tracks allowed. Queue rows reference indexed tracks and capture their file version at enqueue time. A changed file is refused even after the catalog has been rescanned, until it is removed and added again. Deleted tracks and removed roots cascade out of the queue. Removing a queued item preserves its audio file.
 
@@ -75,4 +75,18 @@ A saved paused source reopens paused at its position. A source saved while playi
 
 Previous queued and MPRIS Previous preserve the current playing, paused or stopped transport state and use the same catalog/file validation as Next. Navigation capabilities refresh from bounded background checks of both neighboring queue entries.
 
-The private GTK/bus acceptance includes native Previous, MPRIS Previous/Next, actual paused-time restore, playing-state checkpoint recovery without autoplay, explicit-file privacy, source replacement rejection and process-name release. Native gapless handover remains pending. Current queue advancement reopens the guarded source after EOS.
+The private GTK/bus acceptance includes native Previous, MPRIS Previous/Next, actual paused-time restore, playing-state checkpoint recovery without autoplay, explicit-file privacy, source replacement rejection and process-name release. Compatible indexed PCM WAV sources support the gapless handover described below. Other queue advancement reopens its guarded source after EOS.
+
+## Verified native gapless path
+
+The compatible path uses plain little-endian PCM16 RIFF/WAVE, one or two channels, matching sample rates from 8 kHz through 192 kHz, and sources at least 500 ms long. Header inspection uses bounded descriptor reads. The playback worker pre-opens the next indexed source and checks both queued file versions and the current cursor/session epoch. Its descriptor stays alive through `about-to-finish` URI selection and the new sink StreamStart group. The current pipeline stays running across that boundary.
+
+Before selecting the next URI, a nonwaiting SQLite transaction revalidates cursor, epoch, adjacency and file identity. The new cursor/epoch is committed after the new StreamStart is observed. Stop, explicit source selection, seeks and queue edits revoke speculative handover as appropriate. A seek that cancels an already accepted URI restores the current source and requested position. Explicitly opened files never arm queue handover. Stale epochs also reject ordinary automatic EOS fallback, and checkpoints continue to use the committed session epoch.
+
+Decoder priming can precede the app's StreamStart processing. A condition wait allows the bounded cursor commit/prefetch dispatch while decoded audio remains buffered, with a five-second ceiling and cancellation wakeups. Unsupported formats, incompatible caps, short sources, busy validation or missed preparation fall back to ordinary EOS navigation. Compressed formats and physical audio devices require separate gapless verification.
+
+The real appsink witness compares every decoded sample against deterministic nonrepeating source PCM, validates exact frame counts, checks sample-segment running-time continuity and measures actual buffer-delivery lateness. Current tests cover mono at 8/44.1/48/96/192 kHz, stereo at 44.1 kHz, and three compatible tracks with a simulated 50 ms app-dispatch delay. Their measured boundaries have zero running-time discontinuity, with no inserted or dropped frames. `GAPLESS_WITNESS` JSON lines record each case. Guard regressions cover source replacement, epoch revocation, writer contention, Stop, seek cancellation, late commit binding and incompatible-cap fallback.
+
+```sh
+cargo test --manifest-path crates/jwm_music/Cargo.toml --features audio gapless -- --nocapture
+```
