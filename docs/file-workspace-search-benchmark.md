@@ -90,3 +90,59 @@ All modes check identical corpus counts. The index modes also verify the two
 exact duplicate filenames after the timer stops. These timings overlap; the
 differences are diagnostic, not measured component durations. Do not compare
 them to input-to-paint or to a different file manager's search time.
+
+## Summarize comparable trial receipts
+
+Keep one UTF-8 JSON object per attempted trial, including failures and
+unsupported modes. Keep the original recording or trace behind each receipt.
+From the repository root:
+
+```sh
+python3 crates/jwm_files/tests/summarize-search-trials.py \
+  /tmp/jwm-search-100k/manifest.json trials.jsonl > search-summary.json
+```
+
+Each row needs a unique `trial` ID and these cohort fields: `app`,
+`app_version`, `os` (with version), `machine` (stable hardware/setup ID),
+`filesystem`, `display`, `locale`, `build`, `recording`, `surface`,
+`index_state`, `os_cache`, and `timeout_ms`. Use `unknown` for cache
+state when not verified; a fresh window is a surface condition, not
+evidence of a cold OS cache. An actual observation needs
+`evidence: "observed"` and a `receipt` reference to its recording or trace.
+Use `evidence: "synthetic"` for simulated inputs; these remain separate.
+
+Set `outcome` to `timeout` or `unsupported` when applicable. Otherwise use
+`observed` and record:
+
+- `scope` and `query` from the manifest, and
+  `mode: "recursive-filename-substring"`. Record the entire result set as
+  `result_paths`, using corpus-root-relative paths for in-scope rows and a
+  distinct reported path for an out-of-scope row. Record
+  `paths_distinguishable: true` only when the user could distinguish the two
+  paths in the tested interface.
+- `expected_target` from the trial instruction, `opened_path` actually
+  selected, and `opened_sha256` computed from the opened file's bytes
+  after viewing it. Do not infer the opened content from the search result
+  or reuse the expected hash as observation.
+- `first_correct_ms`, `both_correct_ms`, and `verified_open_ms` elapsed from
+  invoking search to the first correct visible row, both correct visible
+  and distinguishable rows, and the target's content visibly open,
+  respectively. Keep the Return-to-client-paint metric from the X11 pilot
+  separate; it is not this clock. Record `actions` and, if measured, a
+  separate `index_prep_ms` interval.
+
+Keep the scheduled sample counts and raw receipts with the report. The
+summary counts recorded trials, lists failures, and calculates median and
+nearest-rank P95 from successful trials only. Exit status 0 means all
+recorded trial rows passed, 1 means a report was emitted with trial failures
+or unsupported cases, and 2 means input was invalid. The 30-observation
+flag is only a sample-count check. It does not validate the referenced
+recordings or establish a comparative result. Compare only matched
+reference hardware, release builds, search modes, timing methods, index
+state, and any known OS cache state. Keep the Finder cohort separate.
+
+Run the receipt CLI regression tests with:
+
+```sh
+python3 crates/jwm_files/tests/test-summarize-search-trials.py -v
+```
