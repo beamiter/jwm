@@ -40,7 +40,7 @@ jobs:
       - name: Search, reveal, and open one exact duplicate in a private display
         run: |
           set -o pipefail
-          bash crates/jwm_files/tests/search-native-pilot-x11.sh "$JWM_FILES_TEST_BINARY" | tee "$RUNNER_TEMP/search-native-pilot.log"
+          bash crates/jwm_files/tests/search-native-pilot-x11.sh "$JWM_FILES_TEST_BINARY" 2>&1 | tee "$RUNNER_TEMP/search-native-pilot.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

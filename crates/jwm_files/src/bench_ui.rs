@@ -903,12 +903,55 @@ fn scoped_duplicate_search_pilot() {
                     })
                 });
                 eprintln!("native search stage: exact target mapped; send open input");
-                click(&window, &target_label.unwrap(), &parent_title);
+                let browser_widget = |name: &str| {
+                    let mut found = None;
+                    assert!(visit(window.upcast_ref(), &mut |w| {
+                        if w.widget_name().as_str() == name {
+                            found = Some(w.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }));
+                    found.unwrap()
+                };
+                let list = browser_widget("jwm-files-list")
+                    .downcast::<gtk::ListView>()
+                    .unwrap();
+                let status = browser_widget("jwm-files-directory-status")
+                    .downcast::<gtk::Label>()
+                    .unwrap();
+                list.connect_activate(|_, position| {
+                    eprintln!("native search stage: browser list activated position {position}");
+                });
+                let label = target_label.unwrap();
+                click(&window, &label, &parent_title);
+                painted(&window);
+                let focus_in_list = gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w| {
+                    w == *list.upcast_ref::<gtk::Widget>() || w.is_ancestor(&list)
+                });
+                let selected = list
+                    .model()
+                    .unwrap()
+                    .downcast::<gtk::SingleSelection>()
+                    .unwrap()
+                    .selected();
+                eprintln!(
+                    "native search stage: before Return, focus in list={focus_in_list}; selected index={selected}"
+                );
                 xdo(&["key", "--clearmodifiers", "Return"]);
                 eprintln!(
                     "native search stage: native Return sent; wait for external viewer paint proof"
                 );
-                until(|| receipt.is_file());
+                let mut last_status = String::new();
+                until(|| {
+                    let current = status.text();
+                    if current.as_str() != last_status {
+                        last_status = current.to_string();
+                        eprintln!("native search stage: browser status={last_status}");
+                    }
+                    receipt.is_file()
+                });
                 let proof = fs::read_to_string(&receipt).unwrap();
                 let (opened_path, visible_body) = proof.split_once('\n').expect("viewer proof");
                 assert_eq!(Path::new(opened_path), target);

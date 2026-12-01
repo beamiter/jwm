@@ -49,6 +49,7 @@ from gi.repository import GLib, Gtk
 Gtk.init()
 
 target = Path(sys.argv[1])
+print(f"proof viewer launched for {target}", file=sys.stderr, flush=True)
 root = Path(os.environ["JWM_FILE_SEARCH_PILOT_ROOT"])
 # Also allow alpha so a wrong duplicate produces evidence that the caller rejects.
 if target not in {root / f"projects/{group}/records/机房交接.txt" for group in ("alpha", "beta")}:
@@ -89,6 +90,15 @@ dbus-run-session --config-file "$profile/session.conf" -- \
     xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
     timeout --kill-after=5s 90s bash -eu -c '
         export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+        expected="$JWM_FILE_SEARCH_PILOT_ROOT/projects/beta/records/机房交接.txt"
+        preflight="${JWM_FILE_SEARCH_PILOT_VIEWER_RECEIPT}.preflight"
+        JWM_FILE_SEARCH_PILOT_VIEWER_RECEIPT="$preflight" gio open "$expected"
+        for ((attempt=0; attempt<100; attempt++)); do
+            [[ -s "$preflight" ]] && break
+            sleep 0.05
+        done
+        printf "%s\n%s\n" "$expected" beta-proof-7193 | cmp - "$preflight"
+        echo "Private proof viewer preflight: GIO launched the exact fixture and GTK painted it"
         exec "$1" --exact --ignored --nocapture bench_ui::scoped_duplicate_search_pilot
     ' bash "$binary"
 test -s "$JWM_FILE_SEARCH_PILOT_VIEWER_RECEIPT"
