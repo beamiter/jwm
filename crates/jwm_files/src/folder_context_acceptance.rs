@@ -497,6 +497,112 @@ fn native_keyboard_context_uses_the_primary_selection_and_empty_folder() {
 
 #[test]
 #[ignore = "requires a private X11 display and xdotool"]
+fn native_empty_folder_reveals_hidden_items_and_creates_a_folder() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("browse");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join(".notes"), b"private").unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.EmptyFolderAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &directory,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let (_, model) = primary(&window);
+    let panel = descendants(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "jwm-files-empty-folder")
+        .unwrap();
+    let title = descendants(&panel)
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Label>().ok())
+        .unwrap();
+    let button = |label: &str| {
+        descendants(&panel)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some(label))
+            .unwrap()
+    };
+    until(
+        || panel.is_mapped() && title.text() == "没有可见项目",
+        "hidden-only listing",
+    );
+
+    let id = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ]);
+    secondary_click(
+        &window,
+        id.trim(),
+        title.upcast_ref(),
+        gtk::graphene::Point::new(3.0, 3.0),
+    );
+    until(
+        || mapped_menu(&window, "jwm-files-folder-menu").is_some(),
+        "folder menu over empty panel",
+    );
+    mapped_menu(&window, "jwm-files-folder-menu")
+        .unwrap()
+        .popdown();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    until(
+        || current_view(&window).is::<gtk::GridView>() && panel.is_mapped(),
+        "grid empty state",
+    );
+    button("显示隐藏项").emit_clicked();
+    until(
+        || !panel.is_mapped() && has_name(&model, OsStr::new(".notes")),
+        "revealed hidden file",
+    );
+    fs::remove_file(directory.join(".notes")).unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.refresh", None).unwrap();
+    until(
+        || panel.is_mapped() && title.text() == "此文件夹为空",
+        "confirmed empty directory",
+    );
+    assert!(!button("显示隐藏项").is_mapped());
+    button("新建文件夹").emit_clicked();
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| {
+                let dialog = widget.downcast::<gtk::Dialog>().ok()?;
+                (dialog.is_mapped() && dialog.title().as_deref() == Some("JWM Files · New Folder"))
+                    .then_some(dialog)
+            })
+    };
+    until(|| dialog().is_some(), "new folder dialog from empty pane");
+    let dialog = dialog().unwrap();
+    let name = descendants(dialog.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    name.set_text("第一项");
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || !panel.is_mapped() && has_name(&model, OsStr::new("第一项")),
+        "first item replaces the empty state",
+    );
+    assert!(directory.join("第一项").is_dir());
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool"]
 fn native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions() {
     gtk::init().unwrap();
     let fixture = Fixture::new();

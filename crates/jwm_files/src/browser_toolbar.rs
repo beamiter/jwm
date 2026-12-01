@@ -1,0 +1,184 @@
+//! Primary navigation and presentation controls for the browser window.
+use crate::{navigation::Navigation, navigation_history, primary_list};
+use gtk4::{self as gtk, gio, prelude::*};
+
+pub(super) struct Toolbar {
+    pub(super) container: gtk::Box,
+    pub(super) location_bar: gtk::Stack,
+    pub(super) address: gtk::Entry,
+    pub(super) history: gtk::MenuButton,
+    pub(super) file_actions: gtk::MenuButton,
+    pub(super) hidden: gtk::ToggleButton,
+    pub(super) view_toggle: gtk::ToggleButton,
+}
+
+fn command(icon: &str, action: &str, label: &str, shortcut: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_action_name(Some(action));
+    button.set_tooltip_text(Some(&format!("{label}（{shortcut}）")));
+    crate::browser_chrome::accessible_text(&button, label, Some(shortcut));
+    button
+}
+
+fn view_menu(hidden: &gtk::ToggleButton, icons: &gtk::ToggleButton) -> gtk::MenuButton {
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    controls.set_widget_name("jwm-files-view-controls");
+    controls.set_margin_top(4);
+    controls.set_margin_bottom(4);
+    controls.set_margin_start(4);
+    controls.set_margin_end(4);
+    let modes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    modes.add_css_class("linked");
+    let list = gtk::ToggleButton::with_label("列表");
+    list.set_tooltip_text(Some("列表视图（Ctrl+1）"));
+    list.set_group(Some(icons));
+    list.set_action_name(Some("win.show-list"));
+    // Revealing files and enabling details can also switch the view directly.
+    icons
+        .bind_property("active", &list, "active")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    modes.append(&list);
+    modes.append(icons);
+    controls.append(&modes);
+    controls.append(hidden);
+
+    let menu = gio::Menu::new();
+    let item = gio::MenuItem::new(None, None);
+    item.set_attribute_value("custom", Some(&"view-switches".to_variant()));
+    menu.append_item(&item);
+    let preferences = gio::Menu::new();
+    primary_list::append_menu(&preferences);
+    preferences.append(Some("显示图片缩略图"), Some("win.grid-thumbnails"));
+    menu.append_section(None, &preferences);
+    let layout = gio::Menu::new();
+    layout.append(Some("显示侧栏"), Some("win.show-sidebar"));
+    menu.append_section(None, &layout);
+
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    assert!(popover.add_child(&controls, "view-switches"));
+    for toggle in [&list, icons] {
+        let weak = popover.downgrade();
+        toggle.connect_clicked(move |_| {
+            if let Some(popover) = weak.upgrade() {
+                popover.popdown();
+            }
+        });
+    }
+    let button = gtk::MenuButton::builder()
+        .label("视图")
+        .tooltip_text("切换视图、排序和显示选项")
+        .popover(&popover)
+        .build();
+    button.set_widget_name("jwm-files-view-menu");
+    button
+}
+
+impl Toolbar {
+    pub(super) fn new(show_hidden: bool, show_icons: bool) -> Self {
+        let container = gtk::Box::builder()
+            .spacing(8)
+            .accessible_role(gtk::AccessibleRole::Toolbar)
+            .build();
+        container.set_widget_name("jwm-files-toolbar");
+        crate::browser_chrome::accessible_text(&container, "文件浏览", None);
+
+        let sidebar = gtk::ToggleButton::new();
+        sidebar.set_widget_name("jwm-files-sidebar-toggle");
+        sidebar.set_icon_name("sidebar-show-symbolic");
+        sidebar.set_action_name(Some("win.show-sidebar"));
+        sidebar.set_tooltip_text(Some("显示或隐藏侧栏（F9）"));
+        crate::browser_chrome::accessible_text(&sidebar, "显示或隐藏侧栏", Some("F9"));
+        container.append(&sidebar);
+
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        navigation.add_css_class("linked");
+        let history = navigation_history::button();
+        history.set_icon_name("document-open-recent-symbolic");
+        crate::browser_chrome::accessible_text(&history, "目录历史", Some("Alt+↓"));
+        navigation.append(&command(
+            "go-previous-symbolic",
+            "win.back",
+            "后退",
+            "Alt+←",
+        ));
+        navigation.append(&command("go-next-symbolic", "win.forward", "前进", "Alt+→"));
+        navigation.append(&history);
+        navigation.append(&command("go-up-symbolic", "win.up", "上一级", "Alt+↑"));
+        container.append(&navigation);
+
+        let address = gtk::Entry::builder()
+            .hexpand(true)
+            .width_chars(8)
+            .placeholder_text("输入目录路径")
+            .tooltip_text("输入目录路径（Ctrl+L）")
+            .build();
+        let location_bar = gtk::Stack::builder()
+            .hexpand(true)
+            .hhomogeneous(false)
+            .vhomogeneous(true)
+            .build();
+        location_bar.set_widget_name("jwm-files-location-bar");
+        location_bar.add_named(&address, Some("entry"));
+        container.append(&location_bar);
+
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tools.add_css_class("linked");
+        tools.append(&command(
+            "edit-find-symbolic",
+            "win.find-in-folder",
+            "在当前目录查找",
+            "Ctrl+F",
+        ));
+        tools.append(&command(
+            "folder-new-symbolic",
+            "win.new-folder",
+            "新建文件夹",
+            "Ctrl+Shift+N",
+        ));
+        tools.append(&command(
+            "view-refresh-symbolic",
+            "win.refresh",
+            "刷新",
+            "F5",
+        ));
+        container.append(&tools);
+
+        let hidden = gtk::ToggleButton::with_label("隐藏项");
+        hidden.set_tooltip_text(Some("显示隐藏文件和文件夹（Ctrl+H）"));
+        hidden.set_active(show_hidden);
+        let view_toggle = gtk::ToggleButton::with_label("图标");
+        view_toggle.set_active(show_icons);
+        view_toggle.set_tooltip_text(Some("图标视图（Ctrl+2）"));
+        container.append(&view_menu(&hidden, &view_toggle));
+        let file_actions = gtk::MenuButton::builder()
+            .label("操作")
+            .tooltip_text("文件、标签页和工具")
+            .build();
+        container.append(&file_actions);
+        Self {
+            container,
+            location_bar,
+            address,
+            history,
+            file_actions,
+            hidden,
+            view_toggle,
+        }
+    }
+}
+
+pub(super) fn sync_navigation(window: &gtk::ApplicationWindow, navigation: &Navigation) {
+    for (name, enabled) in [
+        ("back", navigation.back().is_some()),
+        ("forward", navigation.forward().is_some()),
+    ] {
+        if let Some(action) = window
+            .lookup_action(name)
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(enabled);
+        }
+    }
+}

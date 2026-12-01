@@ -119,6 +119,7 @@ fn native_view_preferences_survive_new_windows_and_reload_without_reveal_writes(
     let source = home.join("source");
     fs::create_dir_all(&source).unwrap();
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    fs::write(source.join(".hidden"), b"hidden").unwrap();
     fs::write(source.join("a-small"), [0u8; 10]).unwrap();
     fs::write(source.join("z-large"), [0u8; 2048]).unwrap();
     view_preferences::initialize_for_test(Some(home.clone()), Some(state.clone()));
@@ -210,10 +211,45 @@ fn native_view_preferences_survive_new_windows_and_reload_without_reveal_writes(
         primary(&second).1.native_name_at(0).as_deref(),
         Some(std::ffi::OsStr::new("z-large"))
     );
-    // Distinct windows edit distinct fields without reverting each other's current preferences.
-    icons(&second).emit_clicked();
+    let views = descendants(second.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "jwm-files-view-menu")
+        .unwrap()
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    let choices = descendants(views.upcast_ref());
+    let choice = |label: &str| {
+        choices
+            .iter()
+            .find_map(|widget| {
+                let toggle = widget.downcast_ref::<gtk::ToggleButton>()?;
+                (toggle.label().as_deref() == Some(label)).then_some(toggle)
+            })
+            .unwrap()
+    };
+    views.popup();
+    until(|| choice("列表").is_mapped(), "view choices opened");
+    assert!(choice("列表").is_active());
+    choice("隐藏项").emit_clicked();
     until(
-        || icons(&second).is_active() && view_preferences::is_idle(),
+        || primary(&second).1.n_items() == 3,
+        "view menu shows hidden file",
+    );
+    action(&second, "win.show-hidden");
+    until(
+        || primary(&second).1.n_items() == 2,
+        "hidden shortcut and menu agree",
+    );
+    assert!(!choice("隐藏项").is_active());
+    // Distinct windows edit distinct fields without reverting each other's current preferences.
+    choice("图标").emit_clicked();
+    until(
+        || {
+            icons(&second).is_active()
+                && !choice("列表").is_active()
+                && !choice("图标").is_mapped()
+                && view_preferences::is_idle()
+        },
         "toolbar grid preference saved",
     );
     sort(&first, "name-desc");

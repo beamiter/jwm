@@ -1,0 +1,135 @@
+.jwm-browser #jwm-files-toolbar {
+    background-color: @theme_bg_color;
+    padding: 6px 8px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .13);
+}
+.jwm-browser #jwm-files-sidebar-toggle:checked {
+    background-color: alpha(@theme_selected_bg_color, .19);
+    background-image: none;
+}
+.jwm-browser #jwm-files-location-bar {
+    background-color: @theme_base_color;
+    border-radius: 7px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .18);
+}
+.jwm-browser #jwm-files-tab-bar {
+    padding: 4px 0 3px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-tab {
+    padding: 3px 9px;
+    border-radius: 6px;
+}
+.jwm-browser .jwm-tab.jwm-tab-active {
+    background-color: alpha(@theme_selected_bg_color, .15);
+    background-image: none;
+    border-color: transparent;
+    box-shadow: inset 0 -2px @theme_selected_bg_color;
+    color: @theme_text_color;
+    text-shadow: none;
+    font-weight: bold;
+}
+.jwm-browser .jwm-tab.jwm-tab-active:hover {
+    background-color: alpha(@theme_selected_bg_color, .23);
+}
+.jwm-browser .jwm-tab-control {
+    border-radius: 6px;
+}
+.jwm-browser #jwm-files-location-bar .jwm-current-crumb {
+    color: @theme_text_color;
+    font-weight: bold;
+}
+.jwm-browser .jwm-folder-search {
+    padding: 5px 8px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-sidebar {
+    background-color: mix(@theme_bg_color, @theme_base_color, .22);
+    padding: 10px 8px 6px;
+}
+.jwm-browser .jwm-sidebar list,
+.jwm-browser .jwm-sidebar listview {
+    background-color: transparent;
+}
+.jwm-browser .jwm-section-title {
+    font-size: .9em;
+    font-weight: bold;
+    margin: 4px 6px;
+}
+.jwm-browser .jwm-sidebar .navigation-sidebar {
+    padding: 0;
+}
+.jwm-browser .jwm-sidebar .navigation-sidebar row {
+    min-height: 24px;
+    margin: 1px 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+}
+.jwm-browser .jwm-sidebar row.jwm-current-place {
+    background-color: alpha(@theme_selected_bg_color, .17);
+    font-weight: bold;
+    box-shadow: inset 3px 0 @theme_selected_bg_color;
+}
+.jwm-browser .jwm-sidebar expander > title {
+    padding: 5px 6px;
+    border-radius: 6px;
+}
+.jwm-browser .jwm-sidebar expander > title:hover {
+    background-color: alpha(@theme_fg_color, .07);
+}
+.jwm-browser .jwm-sidebar separator {
+    margin: 6px 3px;
+}
+.jwm-browser .jwm-list-headings {
+    background-color: alpha(@theme_fg_color, .04);
+    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser #jwm-files-list > row {
+    box-shadow: inset 0 -1px alpha(@theme_fg_color, .07);
+}
+.jwm-browser #jwm-files-grid > child {
+    border-radius: 8px;
+}
+.jwm-browser #jwm-files-list > row:hover,
+.jwm-browser #jwm-files-grid > child:hover {
+    background-color: alpha(@theme_fg_color, .06);
+}
+.jwm-browser #jwm-files-list > row:selected,
+.jwm-browser #jwm-files-grid > child:selected {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+}
+.jwm-browser #jwm-files-list > row:selected:focus,
+.jwm-browser #jwm-files-grid > child:selected:focus {
+    background-color: alpha(@theme_selected_bg_color, .25);
+}
+.jwm-browser .jwm-footer {
+    background-color: @theme_bg_color;
+    border-top: 1px solid alpha(@theme_fg_color, .14);
+}
+.jwm-browser .jwm-directory-status {
+    padding: 5px 12px;
+}
+.jwm-browser #jwm-files-selection-summary {
+    border-radius: 5px;
+    padding: 2px 7px;
+    background-color: alpha(@theme_selected_bg_color, .13);
+}
+.jwm-browser .jwm-drop-handle {
+    padding: 4px 9px;
+    border: 1px dashed alpha(@theme_fg_color, .28);
+    border-radius: 5px;
+    font-size: .9em;
+}
+.jwm-browser .jwm-drop-handle:drop(active) {
+    background-color: alpha(@theme_selected_bg_color, .2);
+    border-color: @theme_selected_bg_color;
+}
+.jwm-browser .jwm-kind-folder { color: mix(@theme_fg_color, #438ac0, .78); }
+.jwm-browser .jwm-kind-archive { color: mix(@theme_fg_color, #b58332, .78); }
+.jwm-browser .jwm-kind-sheet { color: mix(@theme_fg_color, #43886a, .78); }
+.jwm-browser .jwm-kind-image,
+.jwm-browser .jwm-kind-video,
+.jwm-browser .jwm-kind-audio { color: mix(@theme_fg_color, #9674b5, .72); }
+.jwm-browser row:selected .jwm-file-icon,
+.jwm-browser gridview child:selected .jwm-file-icon { color: inherit; }

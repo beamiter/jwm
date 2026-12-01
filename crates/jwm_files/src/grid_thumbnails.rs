@@ -23,6 +23,7 @@ struct Tile {
     item: glib::WeakRef<gtk::ListItem>,
     image: glib::WeakRef<gtk::Image>,
     row: glib::WeakRef<glib::Object>,
+    fallback_icon: &'static str,
     token: u64,
     done: bool,
 }
@@ -227,24 +228,23 @@ impl Thumbnails {
         item: &gtk::ListItem,
         image: &gtk::Image,
         row: &glib::Object,
-        kind: FileKind,
+        fallback_icon: &'static str,
     ) {
         let key = item.as_ptr() as usize;
-        if kind == FileKind::Regular {
-            let token = self.next.get() + 1;
-            self.next.set(token);
-            self.tiles.borrow_mut().insert(
-                key,
-                Tile {
-                    item: item.downgrade(),
-                    image: image.downgrade(),
-                    row: row.downgrade(),
-                    token,
-                    done: false,
-                },
-            );
-            self.schedule();
-        }
+        let token = self.next.get() + 1;
+        self.next.set(token);
+        self.tiles.borrow_mut().insert(
+            key,
+            Tile {
+                item: item.downgrade(),
+                image: image.downgrade(),
+                row: row.downgrade(),
+                fallback_icon,
+                token,
+                done: false,
+            },
+        );
+        self.schedule();
     }
 
     pub(super) fn unbind(self: &Rc<Self>, item: &gtk::ListItem) {
@@ -268,11 +268,11 @@ impl Thumbnails {
             .values_mut()
             .filter_map(|tile| {
                 tile.done = false;
-                tile.image.upgrade()
+                Some((tile.image.upgrade()?, tile.fallback_icon))
             })
             .collect();
-        for image in images {
-            image.set_icon_name(Some(super::grid::icon(FileKind::Regular)));
+        for (image, icon) in images {
+            image.set_icon_name(Some(icon));
         }
     }
 

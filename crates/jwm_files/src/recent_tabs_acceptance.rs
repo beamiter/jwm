@@ -234,9 +234,17 @@ fn native_reopens_an_exact_closed_tab_from_the_operations_menu() {
         settle();
         model
     };
+    let open_tabs_menu = || {
+        operations.popup();
+        until(
+            || model_button(&window, "标签页").is_some(),
+            "the tab commands were available",
+        );
+        assert!(model_button(&window, "标签页").unwrap().activate());
+    };
     at(&older_before);
     assert!(entries(&recent()).is_empty());
-    operations.popup();
+    open_tabs_menu();
     until(
         || model_button(&window, "最近关闭的标签页").is_some(),
         "the empty submenu was available",
@@ -296,7 +304,7 @@ fn native_reopens_an_exact_closed_tab_from_the_operations_menu() {
     );
     let (_, older_action, older_target) =
         closed.iter().find(|item| item.2 == older).unwrap().clone();
-    operations.popup();
+    open_tabs_menu();
     until(
         || model_button(&window, "最近关闭的标签页").is_some(),
         "Operations exposed the recent-tabs submenu with one remaining tab",

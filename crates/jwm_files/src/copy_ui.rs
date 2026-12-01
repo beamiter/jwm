@@ -1690,54 +1690,63 @@ pub(super) fn install(
     primary: &gtk::Stack,
 ) {
     let menu = gio::Menu::new();
-    menu.append(Some("新建窗口"), Some("win.new-window"));
-    menu.append(Some("新建标签页（Ctrl+T）"), Some("win.new-tab"));
-    menu.append(Some("切换标签页（Ctrl+Shift+L）"), Some("win.switch-tabs"));
-    menu.append(Some("复制当前标签页"), Some("win.duplicate-current-tab"));
-    menu.append(Some("固定当前标签页"), Some("win.pin-current-tab"));
-    let reopen_label = "恢复关闭的标签页（Ctrl+Shift+T）";
-    menu.append(Some(reopen_label), Some("win.reopen-tab"));
-    let recent_closed = crate::recently_closed_menu::append(&menu);
-    menu.append(
+    let files = gio::Menu::new();
+    let tabs = gio::Menu::new();
+    let places = gio::Menu::new();
+    let trash = gio::Menu::new();
+    let transfers = gio::Menu::new();
+
+    files.append(Some("打开选中项目"), Some("win.open-selection"));
+    files.append(Some("打开方式…（Ctrl+Alt+O）"), Some("win.open-with"));
+    files.append(Some("快速预览（空格）"), Some("win.quick-preview"));
+    files.append(Some("属性（Alt+Enter）"), Some("win.item-properties"));
+    files.append(Some("重命名…（F2）"), Some("win.rename"));
+    files.append(Some("批量重命名…"), Some("win.batch-rename"));
+    files.append(Some("撤销重命名（Ctrl+Z）"), Some("win.undo-rename"));
+
+    tabs.append(Some("新建标签页（Ctrl+T）"), Some("win.new-tab"));
+    tabs.append(Some("切换标签页（Ctrl+Shift+L）"), Some("win.switch-tabs"));
+    tabs.append(Some("复制当前标签页"), Some("win.duplicate-current-tab"));
+    tabs.append(Some("固定当前标签页"), Some("win.pin-current-tab"));
+    tabs.append(
+        Some("恢复关闭的标签页（Ctrl+Shift+T）"),
+        Some("win.reopen-tab"),
+    );
+    let recent_closed = crate::recently_closed_menu::append(&tabs);
+    tabs.append(
         Some("保存此窗口标签页（Ctrl+Alt+S）"),
         Some("win.save-tabs"),
     );
-    menu.append(
+    tabs.append(
         Some("恢复已保存标签页（Ctrl+Alt+R）"),
         Some("win.restore-tabs"),
     );
-    menu.append(Some("在当前目录查找（Ctrl+F）"), Some("win.find-in-folder"));
-    menu.append(Some("查找子目录文件名"), Some("win.search-subdirectories"));
-    crate::selection_actions::append_menu(&menu);
-    menu.append(Some("在此处打开终端"), Some("win.folder-terminal"));
-    menu.append(
+
+    places.append(Some("在当前目录查找（Ctrl+F）"), Some("win.find-in-folder"));
+    places.append(Some("查找子目录文件名"), Some("win.search-subdirectories"));
+    places.append(Some("在此处打开终端"), Some("win.folder-terminal"));
+    places.append(
         Some("将当前文件夹加入书签（Ctrl+D）"),
         Some("win.bookmark-current-folder"),
     );
-    crate::primary_list::append_menu(&menu);
-    menu.append(Some("显示图片缩略图"), Some("win.grid-thumbnails"));
-    menu.append(Some("目录对照栏（F3）"), Some("win.comparison-pane"));
-    menu.append(Some("打开选中项目"), Some("win.open-selection"));
-    menu.append(Some("打开方式…（Ctrl+Alt+O）"), Some("win.open-with"));
-    menu.append(Some("快速预览（空格）"), Some("win.quick-preview"));
-    menu.append(Some("属性（Alt+Enter）"), Some("win.item-properties"));
-    menu.append(Some("主目录回收站"), Some("win.home-trash"));
-    menu.append(Some("当前卷回收站"), Some("win.volume-trash"));
-    menu.append(
+
+    trash.append(
         Some(crate::trash_move_ui::OPERATION),
         Some("win.move-to-home-trash"),
     );
-    menu.append(Some("撤销上次移到回收站"), Some("win.undo-trash"));
-    menu.append(Some("撤销重命名（Ctrl+Z）"), Some("win.undo-rename"));
-    menu.append(Some("批量重命名…"), Some("win.batch-rename"));
-    menu.append(Some("选择多个文件复制"), Some("win.pick-batch-copy"));
+    trash.append(Some("撤销上次移到回收站"), Some("win.undo-trash"));
+    trash.append(Some("主目录回收站"), Some("win.home-trash"));
+    trash.append(Some("当前卷回收站"), Some("win.volume-trash"));
+
+    transfers.append(Some("选择多个文件复制"), Some("win.pick-batch-copy"));
     crate::batch_copy_picker::install(window, state, buffer, status);
-    menu.append(Some("查看批量操作结果"), Some("win.batch-copy-result"));
-    menu.append(Some("查看复制记录"), Some("win.copy-journal"));
-    menu.append(
+    transfers.append(Some("查看批量操作结果"), Some("win.batch-copy-result"));
+    transfers.append(Some("查看复制记录"), Some("win.copy-journal"));
+    transfers.append(
         Some("查看本目录移动记录"),
         Some("win.move-intent-inventory"),
     );
+    let clipboard = gio::Menu::new();
     for (name, label) in [
         ("copy-file", "复制选中项目（Ctrl+C）"),
         ("duplicate-file", "创建副本（Ctrl+Shift+D）"),
@@ -1746,7 +1755,7 @@ pub(super) fn install(
         ("paste-file", "粘贴到当前目录（Ctrl+V）"),
         ("paste-as-copy", "粘贴为副本（Ctrl+Shift+V）"),
         ("paste-with-record", "粘贴并保留复制记录"),
-        ("cancel-file-copy", "取消正在进行的复制或移动"),
+        ("cancel-file-copy", "取消正在进行的文件传输"),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let (state, buffer, selection, status) = (
@@ -1804,10 +1813,31 @@ pub(super) fn install(
             }
         });
         window.add_action(&action);
-        menu.append(Some(label), Some(&format!("win.{name}")));
+        let target = match name {
+            "paste-with-record" | "cancel-file-copy" => &transfers,
+            _ => &clipboard,
+        };
+        target.append(Some(label), Some(&format!("win.{name}")));
     }
+    files.append_section(None, &clipboard);
+    let items = gio::Menu::new();
+    items.append_submenu(Some("文件操作"), &files);
+    crate::selection_actions::append_menu(&items);
+    items.append_submenu(Some("回收站"), &trash);
+    menu.append_section(None, &items);
+
+    let navigation = gio::Menu::new();
+    navigation.append(Some("新建窗口"), Some("win.new-window"));
+    navigation.append_submenu(Some("标签页"), &tabs);
+    navigation.append_submenu(Some("查找与位置"), &places);
+    navigation.append(Some("目录对照栏（F3）"), Some("win.comparison-pane"));
+    menu.append_section(None, &navigation);
+
+    let tools = gio::Menu::new();
+    tools.append_submenu(Some("传输与记录"), &transfers);
     crate::default_handler_ui::install(window);
-    menu.append(Some("默认文件管理器…"), Some("win.folder-default"));
+    tools.append(Some("默认文件管理器…"), Some("win.folder-default"));
+    menu.append_section(None, &tools);
     menu_button.set_menu_model(Some(&menu));
     crate::recently_closed_menu::install(menu_button, &recent_closed, state);
 

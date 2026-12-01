@@ -475,40 +475,7 @@ fn update_row(button: &gtk4::Button, path: &Path, label: &str, show_location: bo
         button.set_child(Some(&text));
     }
     button.set_tooltip_text(Some(&selected));
-    set_accessible(button, label, &selected);
-}
-
-fn set_accessible(button: &gtk4::Button, label: &str, location: &str) {
-    use glib::translate::ToGlibPtr;
-    use gtk4::{ffi, glib, prelude::*};
-
-    // The high-level gtk-rs helper requires newer features than our GTK 4.0 floor.
-    #[link(name = "gtk-4")]
-    unsafe extern "C" {
-        fn gtk_accessible_update_property_value(
-            accessible: *mut ffi::GtkAccessible,
-            number: std::ffi::c_int,
-            properties: *mut ffi::GtkAccessibleProperty,
-            values: *const glib::gobject_ffi::GValue,
-        );
-    }
-
-    for (mut property, text) in [
-        (ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, label),
-        (ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, location),
-    ] {
-        let value = text.to_value();
-        // SAFETY: button implements GtkAccessible; GTK borrows exactly one
-        // typed string GValue and the matching property for the call.
-        unsafe {
-            gtk_accessible_update_property_value(
-                button.as_ptr().cast(),
-                1,
-                &mut property,
-                value.to_glib_none().0,
-            );
-        }
-    }
+    crate::browser_chrome::accessible_text(button, label, Some(&selected));
 }
 
 #[cfg(test)]
