@@ -230,6 +230,40 @@ class PlayerUI(unittest.TestCase):
         self.wait('sid', lambda value: value is False or value == 'no')
         self.click(700, 160)  # SRT row
         self.wait('sid', lambda value: value == 1)
+        second_srt = self.path / 'another.srt'
+        second_srt.write_text('1\n00:00:00,000 --> 00:00:29,000\nSecond synthetic subtitle\n')
+        self.command('set_property', 'pause', True)
+        self.command('seek', 6, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 6) < .2)
+        self.command('sub-add', str(second_srt), 'select')
+        track = self.wait('sid', lambda value: isinstance(value, int) and value > 1)
+        self.command('set_property', 'secondary-sid', 1)
+        self.wait('current-tracks/sub2/id', lambda value: value == 1)
+        self.wait('current-tracks/sub/id', lambda value: value == track)
+        self.command('keypress', 'ESC')
+        self.command('keypress', 's')
+        self.command('keypress', 'ENTER')
+        until = time.monotonic() + .35
+        while time.monotonic() < until:
+            self.assertEqual(self.command('get_property', 'sid'), track)
+            time.sleep(.025)
+        self.assertEqual(self.command('get_property', 'current-tracks/sub2/id'), 1)
+        self.command('set_property', 'secondary-sid', 'no')
+        self.wait('secondary-sid', lambda value: value is False or value == 'no')
+        # Move up from the focused second track, not from the Off row.
+        self.command('keypress', 'UP')
+        self.command('keypress', 'ENTER')
+        self.wait('sid', lambda value: value == 1)
+        self.assertTrue(self.command('get_property', 'pause'))
+        self.assertAlmostEqual(self.command('get_property', 'time-pos'), 6, delta=.2)
+        self.assertEqual(self.command('get_property', 'playlist-pos'), 0)
+        self.command('keypress', 'HOME')
+        self.command('keypress', 'ENTER')
+        self.wait('sid', lambda value: value is False or value == 'no')
+        self.command('keypress', 'DOWN')
+        self.command('keypress', 'ENTER')
+        self.wait('sid', lambda value: value == 1)
+        self.command('set_property', 'pause', False)
         self.click(828, 28)  # Settings panel
         self.click(700, 128)  # Software decode override
         self.wait('hwdec', lambda value: value in ('no', ['no']))

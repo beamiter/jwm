@@ -208,6 +208,25 @@ local ok,err=pcall(function()
     props['track-list']={}; observers['track-list']()
     key('jwm-panel-keys','ENTER'); assert(props.aid==9,'empty panel cannot switch stale tracks')
     key('jwm-panel-keys','ESC')
+    -- Reopening the subtitle picker must not silently switch to Off.
+    props['track-list']={}
+    for id=1,10 do
+        table.insert(props['track-list'],{type='sub',id=id,lang='eng',selected=(id==2 or id==9)})
+    end
+    props.sid=9
+    props.pause=true
+    bindings.s()
+    key('jwm-panel-keys','ENTER')
+    assert(props.sid==9,'reopening Subtitles must focus the active track, not Off')
+    assert(props.pause and props['time-pos']==30,'choosing a subtitle must not start or seek playback')
+    key('jwm-panel-keys','HOME')
+    key('jwm-panel-keys','ENTER')
+    assert(props.sid=='no','Home retains explicit access to Off')
+    key('jwm-panel-keys','ESC')
+    bindings.s(); key('jwm-panel-keys','ENTER')
+    assert(props.sid=='no','reopening with subtitles Off preserves Off')
+    key('jwm-panel-keys','ESC')
+    props.pause=false
     -- Custom transport controls must apply real playback commands.
     click(34,568); assert(props.pause)
     click(76,568); assert(props.mute)
