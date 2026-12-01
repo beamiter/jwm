@@ -347,6 +347,48 @@ class PlayerUI(unittest.TestCase):
         self.wait('pause', bool)
         self.assertEqual(frame_bytes('forward-drag.png'), following)
 
+        # Its two last frames sit closer together than the nominal 24-fps period.
+        # A nominal-FPS boundary guard drops the last frame on this fixture.
+        tail = self.path / 'variable-rate-tail.mkv'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=24:duration=6', '-vf',
+                        "settb=1/1000,setpts='if(eq(N,142),5970,if(eq(N,143),5990,N*1000/24))'",
+                        '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
+                        '-c:v', 'libx264', '-g', '1', str(tail)], check=True)
+        self.command('loadfile', str(tail), 'replace')
+        self.command('loadfile', str(clip), 'append')
+        self.wait('path', lambda value: value == str(tail))
+        self.wait('playlist-count', lambda value: value == 2)
+        self.wait('pause', bool)
+        self.command('set_property', 'keep-open', 'no')
+        self.command('set_property', 'loop-file', 'inf')
+        self.command('seek', 5.97, 'absolute+exact')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
+        prior = frame_bytes('vfr-before.png')
+        self.command('keypress', 'Alt+RIGHT')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.99) < .006)
+        self.wait('pause', bool)
+        last = frame_bytes('vfr-last.png')
+        self.assertNotEqual(last, prior)
+        self.wait('loop-file', lambda value: value in ('inf', True))
+        self.wait('keep-open', lambda value: value in ('no', False))
+        for loop_file in ('inf', 'no'):
+            self.command('set_property', 'loop-file', loop_file)
+            self.command('keypress', 'Alt+RIGHT')
+            self.wait('pause', bool)
+            self.wait('keep-open', lambda value: value in ('no', False))
+            time.sleep(.15)  # allow an erroneous EOF repeat/queue transition
+            self.assertEqual(self.command('get_property', 'path'), str(tail))
+            self.assertEqual(self.command('get_property', 'playlist-pos'), 0)
+            self.assertEqual(frame_bytes(f'vfr-no-advance-{loop_file}.png'), last)
+        self.command('keypress', 'Alt+LEFT')
+        self.wait('time-pos', lambda value: value is not None and abs(value - 5.97) < .006)
+        self.assertEqual(frame_bytes('vfr-back-from-end.png'), prior)
+        # Normal, unpaused playback must still continue into the queued clip.
+        self.command('set_property', 'pause', False)
+        self.wait('path', lambda value: value == str(clip))
+        self.command('set_property', 'pause', True)
+
         audio = self.path / 'precise-audio.wav'
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
                         'sine=frequency=440:sample_rate=48000:duration=6', str(audio)], check=True)

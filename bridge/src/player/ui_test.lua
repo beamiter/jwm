@@ -2,11 +2,13 @@
 local real = require 'mp'
 local utils = require 'mp.utils'
 local bindings, messages, groups, observers, commands, pending, timers = {}, {}, {}, {}, {}, {}, {}
+local defer_frame_step = false
 local modern_theme_properties, legacy_theme_writes = true, 0
 local mouse_x, mouse_y, now, osd_w, osd_h = 0, 0, 0, 960, 600
 local props = {playlist={}, ['track-list']={}, sid='no', hwdec='auto-safe', fullscreen=false,
     ['idle-active']=false, seekable=true, ['play-direction']='forward', shuffle=false,
-    duration=120, ['time-pos']=30, volume=50, speed=1}
+    duration=120, ['time-pos']=30, volume=50, speed=1,
+    ['keep-open']='no', ['keep-open-pause']='yes', ['loop-file']='no', ['ab-loop-count']='inf'}
 for i=1,300 do props.playlist[i]={id=i,filename='/music/Track '..i..'.flac',current=i==1} end
 local overlay = {update=function() end,remove=function() end}
 local function set(name,value)
@@ -32,6 +34,11 @@ local mock = {
         local args={...}; commands[#commands+1]=args
         if args[1]=='cycle' then set(args[2],not props[args[2]]) end
         if args[1]=='seek' then set('time-pos',args[2]) end
+        if args[1]=='frame-step' then
+            assert(props['keep-open']=='always' and props['loop-file']=='no'
+                and props['ab-loop-count']=='0','step cannot run unsheltered')
+            set('pause',not defer_frame_step)
+        end
         if args[1]=='playlist-move' then
             local from,to=args[2]+1,args[3]+1
             local entry=table.remove(props.playlist,from)
@@ -259,6 +266,24 @@ local ok,err=pcall(function()
     now=now+.05
     pointer(487,564); key('jwm-panel-mouse','MBTN_LEFT',{event='up'})
     assert(commands[#commands][1]=='frame-back-step')
+    local prior_time=props['time-pos']
+    props['time-pos']=119.97; props['container-fps']=24
+    props['loop-file']='inf'; defer_frame_step=true
+    bindings['Alt+RIGHT']()
+    assert(commands[#commands][1]=='frame-step','VFR tail may have another frame')
+    assert(props['keep-open']=='always' and props['loop-file']=='no' and not props.pause)
+    local step_count=#commands
+    bindings['Alt+RIGHT']()
+    assert(#commands==step_count,'wait for the active native frame step')
+    set('pause',true)
+    assert(props['keep-open']=='no' and props['loop-file']=='inf' and props['ab-loop-count']=='inf')
+    props['eof-reached']=true
+    bindings['Alt+RIGHT']()
+    assert(#commands==step_count,'do not step forward past EOF')
+    bindings['Alt+LEFT']()
+    assert(commands[#commands][1]=='frame-back-step','can back-step from held EOF')
+    props['eof-reached']=false; props['loop-file']='no'; defer_frame_step=false
+    props['time-pos']=prior_time
     props['track-list']={{type='video',id=1,selected=true,albumart=true}}
     observers['track-list']()
     assert(overlay.data:find('10ms',1,true),'cover art is not moving video')
