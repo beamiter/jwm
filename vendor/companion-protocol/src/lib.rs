@@ -61,8 +61,13 @@ pub enum HostFeature {
     ProviderControlsV1,
     /// Temporary, scoped suppression of model-initiated suggestions.
     ProactivityControlsV1,
+    /// Exact earlier exchanges included in the current conversation request.
+    /// Requires conversation context and follows the history withdrawal rules.
+    ConversationSourcesV1,
     /// A GTK host may identify its single native X11 drawing surface.
     X11LossV1,
+    /// Stored provenance and revision timestamps in the memory management list.
+    MemoryManagementMetadataV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -80,7 +85,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
-    if features.contains(&ConversationTransferV1) && !features.contains(&ConversationContextV1) {
+    if (features.contains(&ConversationTransferV1) || features.contains(&ConversationSourcesV1))
+        && !features.contains(&ConversationContextV1)
+    {
         return false;
     }
     let mut remaining = &features[required.len()..];
@@ -91,13 +98,23 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         ConversationTransferV1,
         ProviderControlsV1,
         ProactivityControlsV1,
+        ConversationSourcesV1,
         X11LossV1,
+        MemoryManagementMetadataV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
         }
     }
     remaining.is_empty()
+}
+/// A completed user/assistant exchange carried in a particular outgoing request.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySource {
+    pub turn_id: String,
+    pub user: String,
+    pub assistant: String,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -482,6 +499,37 @@ pub struct MemoryEntry {
     pub revision: u64,
     pub created_at: u64,
     pub expires_at: Option<u64>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryManagementKind {
+    Note,
+    Preference,
+    ProjectKnowledge,
+    Experience,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryManagementOrigin {
+    User,
+    EvaSuggestion,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryManagementMetadata {
+    pub kind: MemoryManagementKind,
+    pub origin: MemoryManagementOrigin,
+    /// Opaque evidence identifiers. This list contains no evidence text.
+    pub source_refs: Vec<String>,
+    /// Unix milliseconds, absent when the edit predates timestamp tracking.
+    pub updated_at: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryManagementEntry {
+    pub entry: MemoryEntry,
+    /// Absent if metadata for the listed revision is no longer available.
+    pub metadata: Option<MemoryManagementMetadata>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -912,6 +960,14 @@ pub enum Reply {
         next_before_id: Option<i64>,
         paused: bool,
     },
+    /// Replies to `MemoryList` only for hosts that negotiated management metadata.
+    MemoryListWithMetadata {
+        context: ContextRef,
+        scope: MemoryScope,
+        entries: Vec<MemoryManagementEntry>,
+        next_before_id: Option<i64>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -945,6 +1001,8 @@ pub enum Reply {
         selection_expires_in_ms: Option<u64>,
         turn_id: Option<String>,
         used_turn_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_turns: Vec<HistorySource>,
     },
     ConversationTransfer {
         context: ContextRef,
@@ -1158,11 +1216,12 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         Request::X11LossClaim { window_xid } if *window_xid == 0 => {
             return Err("invalid_x11_loss_claim".into())
         }
-        Request::X11LossObserver { observer_generation } if !identifier(observer_generation) => {
-            return Err("invalid_x11_loss_observer".into())
-        }
+        Request::X11LossObserver {
+            observer_generation,
+        } if !identifier(observer_generation) => return Err("invalid_x11_loss_observer".into()),
         Request::X11LossEnrollment { challenge, binding }
-            if !identifier(challenge) || binding.as_ref().is_some_and(|binding| !binding.valid()) =>
+            if !identifier(challenge)
+                || binding.as_ref().is_some_and(|binding| !binding.valid()) =>
         {
             return Err("invalid_x11_loss_enrollment".into())
         }
@@ -1759,6 +1818,34 @@ mod host_feature_tests {
             serde_json::json!({"type":"hello","host":host(),"features":[]})
         ))
         .is_err());
+    }
+    #[test]
+    fn memory_management_metadata_is_an_optional_tail_feature() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            X11LossV1,
+        ];
+        let hello = |features: &[HostFeature]| {
+            wire(
+                serde_json::json!({"type":"hello_with_features","host":host(),"features":features}),
+            )
+        };
+        assert!(decode(&hello(&features)).is_ok());
+        features.push(MemoryManagementMetadataV1);
+        assert!(decode(&hello(&features)).is_ok());
+        let mut without_x11 = features.clone();
+        without_x11.remove(5);
+        assert!(decode(&hello(&without_x11)).is_ok());
+        features.swap(5, 6);
+        assert_eq!(
+            decode(&hello(&features)).unwrap_err(),
+            "invalid_host_features"
+        );
     }
     #[test]
     fn history_feature_is_ordered_and_requests_are_bounded() {

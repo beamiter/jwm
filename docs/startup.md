@@ -233,10 +233,11 @@ in-process fallback restart.
 ## Shared Eva coordinator
 
 JWM starts or reuses `jcompaniond` by default when the graphical event loop starts.
-All four terminals default to Shared Eva and only connect; they do not spawn a
-coordinator. `[behavior] eva_companion_enabled = false` disables JWM startup at
-the next JWM launch. The coordinator must be beside JWM, in `~/.local/bin`, or on
-PATH; `JWM_COMPANION_DAEMON` can name an absolute executable path. The installer
+Anvil, Forge, Ember and Frost connect to Shared Eva by default. Aether connects
+when launched with `EVA_COMPANION_MODE=shared`.
+`[behavior] eva_companion_enabled = false` disables coordinator startup at the
+next JWM launch. The coordinator must be beside JWM, in `~/.local/bin`, or on
+PATH. `JWM_COMPANION_DAEMON` can name an absolute executable path. The installer
 installs a pinned compatible coordinator independently of the voice assistant;
 `JWM_COMPANION_BINARY` accepts a prebuilt coordinator at install time.
 
@@ -250,7 +251,12 @@ startup never removes a residence journal or starts a model/microphone.
 
 The default also connects JWM's lock/resume observer and enables its X11 extended
 frame feedback. `JWM_X11_FRAME_SYNC=0` remains an explicit feedback opt-out.
-The coordinator survives a healthy JWM restart in the same graphical session;
-this does not implement cross-session migration or uncertain-authority recovery.
+The coordinator survives a healthy JWM restart in the same graphical session.
+A new graphical session can reuse the same Eva identity after the previous
+native surface has retired. Startup checks the JWM launcher's identity and
+waits for the new authenticated desktop observer before showing Eva. If the
+previous surface still needs retirement proof, the journal blocks recovery.
 
-Native lifecycle limit (2026-11-01): an additional real X11 WM-restart probe reused the same coordinator PID and reconnected the observer, but the Anvil body stayed awaiting removal proof. Body resumption across WM restart is not accepted by the default-startup checkpoint; the failed raw report is preserved.
+Separate native checks covered a JWM restart and a graphical relogin. The
+relogin kept the same identity and provider preference after verified retirement
+of the old Forge surface. [November 30 verification record](https://github.com/beamiter/jcompanion/blob/cc5ab9ae889c0927b6382e6166d3f84453b730a9/docs/evidence/eva-plan-2026-11-30.md#原生桌面证据)
