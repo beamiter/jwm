@@ -445,7 +445,7 @@ build_and_install_companion() (
     trap 'rm -rf -- "$stage"' EXIT
     info "编译共享 Eva 协调器（固定兼容版本）..."
     cargo install --locked --git https://github.com/beamiter/jcompanion.git \
-        --rev ff38a6479c7b2d8e809a961ab72d4e79073576cf --root "$stage" jcompaniond
+        --rev 24f5ee38cf7e34ea6fd8211fde98084431d3ef92 --root "$stage" jcompaniond
     install_system_binary "$stage/bin/jcompaniond" /usr/local/bin
 )
 

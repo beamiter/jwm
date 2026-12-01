@@ -17351,6 +17351,8 @@ impl EventHandler for Jwm {
         {
             log::warn!("could not drain async update notifier; restoring timer fallback: {error}");
         }
+        #[cfg(feature = "backend-wayland-udev")]
+        self.companion_wayland_owner_tick(backend);
         // A chord owns the keyboard only until its deadline, even when no
         // second key ever arrives. Retire it before processing new actions.
         self.expire_chord(backend, now);

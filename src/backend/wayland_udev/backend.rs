@@ -2905,6 +2905,9 @@ impl UdevBackend {
         // Only the actual udev input router implements this private contract.
         // Shared JwmWaylandState construction (including nested) must not expose it.
         super::viewer_handoff::init(&display_handle);
+        if socket_name.is_some() {
+            super::owner_location::init(&display_handle);
+        }
 
         if let Some(name) = socket_name.as_deref() {
             // Detect nested mode: if WAYLAND_DISPLAY was already set before we
@@ -6087,6 +6090,37 @@ impl RenderScheduler for UdevBackend {
 }
 
 impl Backend for UdevBackend {
+    fn native_wayland_owner_supported(&self) -> bool {
+        self.socket_name.is_some()
+    }
+
+    fn native_wayland_owner_tick(
+        &mut self,
+        location: &dyn Fn(&dyn Backend, WindowId) -> Option<companion_protocol::OwnerLocation>,
+    ) {
+        use crate::backend::compositor_common::companion_desktop::{self, wayland_owner};
+        for command in wayland_owner::commands() {
+            match command {
+                wayland_owner::Command::Expect(expectation) => {
+                    super::owner_location::expect(&mut self.state, expectation);
+                }
+                wayland_owner::Command::Locate {
+                    connection,
+                    request_id,
+                    binding_id,
+                } => {
+                    let result = if companion_desktop::owner_location_allowed() {
+                        super::owner_location::location_window(&self.state, &binding_id)
+                            .and_then(|window| location(self, window))
+                    } else {
+                        None
+                    };
+                    wayland_owner::located(connection, request_id, binding_id, result);
+                }
+            }
+        }
+    }
+
     fn child_environment(&self) -> crate::child_environment::ChildEnvironment {
         self.child_environment.clone()
     }

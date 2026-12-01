@@ -101,6 +101,12 @@ impl Guard {
         self.binding.claim.window_xid == xid && self.binding.window_generation == window_generation
     }
 
+    pub(super) fn locates(&self, binding_id: &str, xid: u32, generation: u64) -> bool {
+        matches!(self.stage, Stage::Armed)
+            && self.binding.binding_id == binding_id
+            && self.matches_window(xid, generation)
+    }
+
     pub(super) fn destroyed(&mut self, xid: u32, window_generation: u64, now: Instant) -> bool {
         if !matches!(self.stage, Stage::Armed) || !self.matches_window(xid, window_generation) {
             return false;
@@ -260,10 +266,15 @@ mod tests {
     fn a_recycled_xid_and_mismatched_window_never_advance_the_guard() {
         let now = Instant::now();
         let mut guard = guard();
+        assert!(guard.locates("original", 42, 27));
+        assert!(!guard.locates("other-binding", 42, 27));
+        assert!(!guard.locates("original", 42, 28));
+        assert!(!guard.locates("original", 41, 27));
         assert!(!guard.destroyed(42, 28, now));
         assert!(!guard.destroyed(41, 27, now));
         assert!(!guard.needs_frame());
         assert!(guard.destroyed(42, 27, now));
+        assert!(!guard.locates("original", 42, 27));
         assert!(!guard.destroyed(42, 27, now));
         assert!(!guard.needs_frame());
     }
