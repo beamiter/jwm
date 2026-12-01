@@ -366,7 +366,7 @@ pub(super) fn start_session(
     app: &gtk::Application,
     copy_buffer: crate::copy_ui::CopyBuffer,
     home: PathBuf,
-    special: [(glib::UserDirectory, Option<PathBuf>); 2],
+    special: Vec<(glib::UserDirectory, Option<PathBuf>)>,
     session: JwmSession,
 ) -> SessionController {
     let binding = start_binding(
@@ -384,7 +384,7 @@ pub(super) fn install(
     app: &gtk::Application,
     copy_buffer: crate::copy_ui::CopyBuffer,
     home: PathBuf,
-    special: [(glib::UserDirectory, Option<PathBuf>); 2],
+    special: Vec<(glib::UserDirectory, Option<PathBuf>)>,
     activated: bool,
 ) {
     let binding = start_binding(app, copy_buffer, home, special, activated, None);
@@ -395,7 +395,7 @@ fn start_binding(
     app: &gtk::Application,
     copy_buffer: crate::copy_ui::CopyBuffer,
     home: PathBuf,
-    special: [(glib::UserDirectory, Option<PathBuf>); 2],
+    special: Vec<(glib::UserDirectory, Option<PathBuf>)>,
     activated: bool,
     session: Option<JwmSession>,
 ) -> Rc<Binding> {

@@ -1,7 +1,7 @@
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use std::path::{Path, PathBuf};
 
-pub(super) fn style(window: &gtk::ApplicationWindow) {
+pub(super) fn style(window: &(impl IsA<gtk::Window> + IsA<gtk::Widget>)) {
     thread_local! {
         static STYLED: glib::WeakRef<gdk::Display> = glib::WeakRef::new();
     }
@@ -39,8 +39,12 @@ pub(super) fn places(locations: &[(&str, PathBuf)]) -> gtk::ListBox {
     for (name, path) in locations {
         let icon = match *name {
             "主目录" => "user-home-symbolic",
+            "桌面" => "user-desktop-symbolic",
             "文档" => "folder-documents-symbolic",
             "下载" => "folder-download-symbolic",
+            "图片" => "folder-pictures-symbolic",
+            "音乐" => "folder-music-symbolic",
+            "视频" => "folder-videos-symbolic",
             _ => "drive-harddisk-symbolic",
         };
         let item = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -50,6 +54,22 @@ pub(super) fn places(locations: &[(&str, PathBuf)]) -> gtk::ListBox {
         list.append(&item);
     }
     list
+}
+
+pub(super) fn trash_shortcut() -> gtk::Button {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.append(&gtk::Image::from_icon_name("user-trash-symbolic"));
+    let label = gtk::Label::new(Some("回收站"));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    row.append(&label);
+    let button = gtk::Button::builder().child(&row).has_frame(false).build();
+    button.set_widget_name("jwm-files-sidebar-trash");
+    button.add_css_class("jwm-sidebar-action");
+    button.set_action_name(Some("win.home-trash"));
+    button.set_tooltip_text(Some("打开主目录回收站"));
+    accessible_text(&button, "回收站", Some("打开主目录回收站"));
+    button
 }
 
 pub(super) fn show_place(list: &gtk::ListBox, locations: &[(&str, PathBuf)], path: &Path) {

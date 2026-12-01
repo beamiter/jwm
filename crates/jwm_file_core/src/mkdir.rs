@@ -301,6 +301,60 @@ impl DirectoryHandle {
         fs::mkdirat(&self.fd, name, Mode::RWXU | Mode::RWXG | Mode::RWXO)
             .map_err(|e| MakeDirectoryError::Io(e.into()))
     }
+
+    /// Require the displayed path to still resolve to this directory before
+    /// creating a single empty regular file without replacing existing entries.
+    pub fn create_file_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+    ) -> Result<(), MakeDirectoryError> {
+        let current = Self::open(displayed_path).map_err(MakeDirectoryError::Io)?;
+        if current.identity() != self.identity() {
+            return Err(MakeDirectoryError::ParentChanged);
+        }
+        self.create_file(name)
+    }
+
+    /// Create one empty regular file and sync the held parent directory.
+    /// A sync error happens after creation and must not be retried blindly.
+    pub fn create_file_synced_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+    ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
+        self.create_file_then_sync(displayed_path, name, Self::sync_entries)
+    }
+
+    fn create_file_then_sync(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+        sync: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
+        self.create_file_at(displayed_path, name)?;
+        Ok(match sync(self) {
+            Ok(()) => MakeDirectoryOutcome::Created,
+            Err(error) => MakeDirectoryOutcome::CreatedSyncUnconfirmed(error),
+        })
+    }
+
+    /// Create a single empty regular file relative to this pinned handle.
+    /// Never overwrites an existing entry or follows a dangling symlink.
+    pub fn create_file(&self, name: &OsStr) -> Result<(), MakeDirectoryError> {
+        if !single_name(name) {
+            return Err(MakeDirectoryError::InvalidName);
+        }
+        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
+        let _fd = fs::openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(|e| MakeDirectoryError::Io(e.into()))?;
+        Ok(())
+    }
 }
 
 pub(crate) fn single_name(name: &OsStr) -> bool {

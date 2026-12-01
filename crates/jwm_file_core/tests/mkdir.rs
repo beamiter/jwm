@@ -66,6 +66,56 @@ fn synced_mkdir_creates_unicode_child_in_the_held_parent() {
 }
 
 #[test]
+fn synced_create_file_creates_empty_file_without_overwrite_or_parent_drift() {
+    use jwm_file_core::MakeDirectoryOutcome;
+
+    let root = Fixture::new();
+    let chosen = root.0.join("chosen");
+    let moved = root.0.join("moved");
+    fs::create_dir(&chosen).unwrap();
+    fs::write(chosen.join("existing.txt"), b"keep").unwrap();
+    let snapshot = LocalProvider
+        .list(
+            &Location::Local(chosen.clone()),
+            ListOptions::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+    let space = snapshot.storage_space.expect("local storage space");
+    assert!(space.total_bytes > 0);
+    assert!(space.available_bytes <= space.total_bytes);
+    let parent = snapshot.local_parent.unwrap();
+
+    assert!(matches!(
+        parent
+            .create_file_synced_at(&chosen, OsStr::new("笔记.md"))
+            .unwrap(),
+        MakeDirectoryOutcome::Created
+    ));
+    assert_eq!(fs::read(chosen.join("笔记.md")).unwrap(), b"");
+    assert!(matches!(
+        parent.create_file_synced_at(&chosen, OsStr::new("existing.txt")),
+        Err(MakeDirectoryError::Io(error)) if error.kind() == ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(chosen.join("existing.txt")).unwrap(), b"keep");
+    for invalid in ["", ".", "..", "a/b", "a\0b"] {
+        assert!(matches!(
+            parent.create_file(OsStr::new(invalid)),
+            Err(MakeDirectoryError::InvalidName)
+        ));
+    }
+
+    fs::rename(&chosen, &moved).unwrap();
+    fs::create_dir(&chosen).unwrap();
+    assert!(matches!(
+        parent.create_file_synced_at(&chosen, OsStr::new("after-move.txt")),
+        Err(MakeDirectoryError::ParentChanged)
+    ));
+    assert!(!chosen.join("after-move.txt").exists());
+    assert!(!moved.join("after-move.txt").exists());
+}
+
+#[test]
 fn invalid_or_multicomponent_names_are_rejected() {
     let root = Fixture::new();
     let parent = DirectoryHandle::open(&root.0).unwrap();

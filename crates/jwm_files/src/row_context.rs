@@ -645,7 +645,10 @@ mod tests {
                     .unwrap();
                 let button = descendants(&pane)
                     .into_iter()
-                    .find_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find_map(|widget| {
+                        let button = widget.downcast::<gtk::Button>().ok()?;
+                        button.is_sensitive().then_some(button)
+                    })
                     .unwrap();
                 gtk::prelude::GtkWindowExt::set_focus(&window, Some(&button));
                 assert!(crate::comparison::has_focus(&window));

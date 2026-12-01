@@ -244,10 +244,18 @@ impl TreeSidebar {
         factory.connect_setup(|_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 let expander = gtk::TreeExpander::new();
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let icon = gtk::Image::from_icon_name("folder-symbolic");
+                icon.set_pixel_size(16);
+                icon.add_css_class("jwm-file-icon");
+                icon.add_css_class("jwm-kind-folder");
                 let label = gtk::Label::new(None);
                 label.set_xalign(0.0);
+                label.set_hexpand(true);
                 label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                expander.set_child(Some(&label));
+                row.append(&icon);
+                row.append(&label);
+                expander.set_child(Some(&row));
                 item.set_child(Some(&expander));
             }
         });
@@ -261,7 +269,13 @@ impl TreeSidebar {
             let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() else {
                 return;
             };
-            let Some(label) = expander.child().and_downcast::<gtk::Label>() else {
+            let Some(container) = expander.child().and_downcast::<gtk::Box>() else {
+                return;
+            };
+            let Some(icon) = container.first_child().and_downcast::<gtk::Image>() else {
+                return;
+            };
+            let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
                 return;
             };
             let Some(value) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
@@ -271,12 +285,16 @@ impl TreeSidebar {
             match &*value.borrow::<Row>() {
                 Row::Folder(folder) => {
                     let name = folder.path.file_name().unwrap_or(folder.path.as_os_str());
+                    icon.set_visible(true);
+                    label.remove_css_class("dim-label");
                     label.set_text(&jwm_file_core::display_native_name(name));
                     label.set_tooltip_text(Some(&jwm_file_core::display_native_name(
                         folder.path.as_os_str(),
                     )));
                 }
                 Row::Message(message) => {
+                    icon.set_visible(false);
+                    label.add_css_class("dim-label");
                     label.set_text(message);
                     label.set_tooltip_text(Some(message));
                 }
