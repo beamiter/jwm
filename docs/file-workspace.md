@@ -708,6 +708,14 @@ publishes the destination, verifies the published object's identity and
 contents, and syncs the destination before retiring the source. The source
 and destination parents must be owned by the effective user and unwritable
 by other users or groups.
+
+Across mounts, Files also syncs the private source hold and original parent
+before deleting the held item, then syncs both directories again before
+confirming source retirement. A sync failure before deletion retains the
+source for review. A sync failure after deletion reports that the destination
+was published and source removal could not be confirmed durable. Check both
+locations before continuing. These checks cover filesystem sync results.
+Power-loss and device-disconnect behavior require separate acceptance.
 A conflict leaves the source and existing destination intact. If publication
 succeeds and verification or cleanup is interrupted, the status reports that
 the destination copy was published. The status and batch details identify

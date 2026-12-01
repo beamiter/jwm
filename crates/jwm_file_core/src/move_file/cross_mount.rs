@@ -36,6 +36,12 @@ pub enum MoveAcrossOutcome {
         staging_remains: PathBuf,
     },
     MovedUnverified,
+    /// The destination was verified and the source was removed, but source
+    /// namespace persistence could not be confirmed. Do not replay the move.
+    SourceSyncUnconfirmed {
+        reason: io::Error,
+        destination_staging_remains: Option<PathBuf>,
+    },
     /// A complete destination was published. Review the source using the
     /// native route below, which may have changed since this observation.
     /// The operation must not be replayed as a failed copy.
@@ -168,6 +174,13 @@ struct Retirement<'a> {
     path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceSyncPhase {
+    Held,
+    Restored,
+    Retired,
+}
+
 impl<'a> Retirement<'a> {
     fn take(source: &'a RegularMoveSource<'_>, cancel: &Cancellation) -> io::Result<Self> {
         cancelled(cancel)?;
@@ -237,8 +250,18 @@ impl<'a> Retirement<'a> {
                 RenameFlags::NOREPLACE,
             )?;
             self.contains_item = false;
+            self.sync_namespace(SourceSyncPhase::Restored)?;
         }
         Ok(())
+    }
+
+    fn sync_namespace(&self, phase: SourceSyncPhase) -> io::Result<()> {
+        #[cfg(test)]
+        tests::before_source_sync(phase)?;
+        #[cfg(not(test))]
+        let _ = phase;
+        crate::copy::sync_destination_directory(&self.wrapper)?;
+        crate::copy::sync_destination_directory(self.parent)
     }
 
     fn retained(
@@ -246,8 +269,20 @@ impl<'a> Retirement<'a> {
         error: io::Error,
         destination_staging_remains: Option<PathBuf>,
     ) -> MoveAcrossOutcome {
-        let restored = self.restore().is_ok() && !self.modified;
-        if !restored {
+        let restoration = self.restore();
+        // A failed sync after rename still leaves the original route present.
+        // The recovery hint must describe that route, even though persistence
+        // remains uncertain. Do not retry the namespace mutation in Drop.
+        let restored = !self.contains_item && !self.modified;
+        let restoration_failed = restoration.is_err();
+        let error = match restoration {
+            Ok(()) => error,
+            Err(restore_error) => io::Error::new(
+                error.kind(),
+                format!("{error}; source restoration was not confirmed: {restore_error}"),
+            ),
+        };
+        if !restored || restoration_failed {
             self.modified = true;
         }
         let source = if restored {
@@ -478,6 +513,9 @@ fn move_leaf(
         Ok(retired) => retired,
         Err(error) => return Ok(retained(error)),
     };
+    if let Err(error) = retired.sync_namespace(SourceSyncPhase::Held) {
+        return Ok(retired.retained(error, None));
+    }
     let retired_stat = match stat(&retired.wrapper, OsStr::new("item")) {
         Ok(meta) => meta,
         Err(error) => return Ok(retired.retained(error, None)),
@@ -510,6 +548,12 @@ fn move_leaf(
     })();
     if let Err(error) = verification {
         return Ok(retired.retained(error, None));
+    }
+    if let Err(reason) = retired.sync_namespace(SourceSyncPhase::Retired) {
+        return Ok(MoveAcrossOutcome::SourceSyncUnconfirmed {
+            reason,
+            destination_staging_remains: None,
+        });
     }
     *published_identity = Some(copy.identity);
     Ok(MoveAcrossOutcome::Moved)
@@ -712,6 +756,9 @@ fn move_folder_with_identity(
             });
         }
     };
+    if let Err(error) = retired.sync_namespace(SourceSyncPhase::Held) {
+        return Ok(retired.retained(error, destination_staging_remains));
+    }
     match retire_tree(
         &mut retired,
         (&plan, copy.identity),
@@ -722,6 +769,12 @@ fn move_folder_with_identity(
         progress,
     ) {
         Ok(()) => {
+            if let Err(reason) = retired.sync_namespace(SourceSyncPhase::Retired) {
+                return Ok(MoveAcrossOutcome::SourceSyncUnconfirmed {
+                    reason,
+                    destination_staging_remains,
+                });
+            }
             *published_identity = Some(copy.identity);
             Ok(match destination_staging_remains {
                 Some(staging_remains) => MoveAcrossOutcome::MovedWithStaging { staging_remains },
@@ -879,6 +932,28 @@ mod tests {
 
     thread_local! {
         static COMPARISON_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        static SOURCE_SYNC_FAILURE: std::cell::Cell<Option<SourceSyncPhase>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_source_sync(phase: SourceSyncPhase) -> io::Result<()> {
+        if SOURCE_SYNC_FAILURE.with(|slot| slot.get() == Some(phase)) {
+            return Err(io::Error::other("injected source namespace sync failure"));
+        }
+        Ok(())
+    }
+
+    fn with_source_sync_failure<T>(phase: SourceSyncPhase, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SOURCE_SYNC_FAILURE.with(|slot| slot.set(None));
+            }
+        }
+        SOURCE_SYNC_FAILURE.with(|slot| {
+            assert!(slot.replace(Some(phase)).is_none());
+        });
+        let _reset = Reset;
+        run()
     }
 
     pub(super) fn after_comparison() {
@@ -962,7 +1037,10 @@ mod tests {
             let local = self.from.join("same-target");
             let local_handle;
             let (target, path) = if same_mount {
-                std::fs::create_dir(&local).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&local)
+                    .unwrap();
                 local_handle = DirectoryHandle::open_without_symlinks(&local).unwrap();
                 (&local_handle, local.as_path())
             } else {
@@ -1007,11 +1085,129 @@ mod tests {
             FileKind::Regular => std::fs::write(path, b"payload").unwrap(),
             FileKind::Symlink => symlink("missing", path).unwrap(),
             FileKind::Directory => {
-                std::fs::create_dir(&path).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
                 std::fs::write(path.join("leaf"), b"payload").unwrap();
             }
             FileKind::Other => unreachable!(),
         }
+    }
+
+    #[test]
+    fn source_hold_sync_failure_restores_all_kinds_before_retirement() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                println!("cross-volume source-sync fixture unavailable");
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            let source_identity = fixture.leaf(OsStr::new("item")).identity;
+            let retiring = std::cell::Cell::new(false);
+            let receipt = with_source_sync_failure(SourceSyncPhase::Held, || {
+                fixture.receipt(kind, false, &|phase| {
+                    if phase == CopyProgress::Retiring {
+                        retiring.set(true);
+                    }
+                })
+            })
+            .unwrap();
+            let MoveAcrossOutcome::CopiedSourceRetained { source, reason, .. } = receipt.outcome
+            else {
+                panic!("unconfirmed source hold must preserve the source");
+            };
+            assert_eq!(
+                source,
+                MoveSourceLocation::Original(fixture.from.join("item"))
+            );
+            assert!(
+                reason
+                    .to_string()
+                    .contains("injected source namespace sync failure")
+            );
+            assert!(!retiring.get());
+            assert_eq!(receipt.identity, None);
+            assert_eq!(fixture.leaf(OsStr::new("item")).identity, source_identity);
+            assert!(std::fs::symlink_metadata(fixture.to.join("item")).is_ok());
+            assert_eq!(std::fs::read_dir(&fixture.from).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn source_retirement_sync_failure_never_reports_a_complete_move() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                println!("cross-volume source-sync fixture unavailable");
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            let receipt = with_source_sync_failure(SourceSyncPhase::Retired, || {
+                fixture.receipt(kind, false, &|_| {})
+            })
+            .unwrap();
+            let MoveAcrossOutcome::SourceSyncUnconfirmed {
+                reason,
+                destination_staging_remains,
+            } = receipt.outcome
+            else {
+                panic!("unconfirmed retirement must remain uncertain");
+            };
+            assert!(
+                reason
+                    .to_string()
+                    .contains("injected source namespace sync failure")
+            );
+            assert!(destination_staging_remains.is_none());
+            assert_eq!(receipt.identity, None);
+            assert!(std::fs::symlink_metadata(fixture.from.join("item")).is_err());
+            match kind {
+                FileKind::Regular => {
+                    assert_eq!(std::fs::read(fixture.to.join("item")).unwrap(), b"payload")
+                }
+                FileKind::Symlink => assert_eq!(
+                    std::fs::read_link(fixture.to.join("item")).unwrap(),
+                    Path::new("missing")
+                ),
+                FileKind::Directory => assert_eq!(
+                    std::fs::read(fixture.to.join("item/leaf")).unwrap(),
+                    b"payload"
+                ),
+                FileKind::Other => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn restoration_sync_failure_keeps_the_actual_original_route() {
+        let Some(fixture) = Fixture::new() else {
+            println!("cross-volume source-sync fixture unavailable");
+            return;
+        };
+        make_receipt_source(&fixture, FileKind::Regular);
+        let source = fixture.leaf(OsStr::new("item"));
+        let mut retired = Retirement::take(&source, &Cancellation::default()).unwrap();
+        let outcome = with_source_sync_failure(SourceSyncPhase::Restored, || {
+            retired.retained(io::Error::other("verification interrupted"), None)
+        });
+        let MoveAcrossOutcome::CopiedSourceRetained { source, reason, .. } = outcome else {
+            panic!("restoration uncertainty must retain a review route");
+        };
+        assert_eq!(
+            source,
+            MoveSourceLocation::Original(fixture.from.join("item"))
+        );
+        assert!(
+            reason
+                .to_string()
+                .contains("source restoration was not confirmed")
+        );
+        assert_eq!(
+            std::fs::read(fixture.from.join("item")).unwrap(),
+            b"payload"
+        );
+        drop(retired);
+        assert_eq!(std::fs::read_dir(&fixture.from).unwrap().count(), 1);
     }
 
     #[test]
