@@ -15,6 +15,79 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MusicCommand {
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    PlayQueue,
+    Enqueue,
+    RemoveQueued,
+    ClearQueue,
+    AddFolder,
+    ScanFolder,
+    RemoveFolder,
+    Search,
+    Effects,
+    ResetEffects,
+}
+impl MusicCommand {
+    fn descriptor(self) -> jwm_content_ui::Command<Self> {
+        use MusicCommand::*;
+        let (title, keywords, shortcut): (
+            &'static str,
+            &'static [&'static str],
+            Option<&'static str>,
+        ) = match self {
+            PlayPause => ("Play or pause", &["transport", "resume"], Some("Ctrl+P")),
+            Stop => ("Stop playback", &["transport", "halt"], None),
+            Next => ("Next queued track", &["skip", "forward"], None),
+            Previous => ("Previous queued track", &["back", "restart"], None),
+            PlayQueue => ("Play queue", &["playlist", "resume"], None),
+            Enqueue => (
+                "Add selected track to queue",
+                &["enqueue", "playlist"],
+                Some("Ctrl+Enter"),
+            ),
+            RemoveQueued => (
+                "Remove selected queued track",
+                &["playlist", "delete"],
+                None,
+            ),
+            ClearQueue => ("Clear queue", &["playlist", "empty"], None),
+            AddFolder => ("Add music folder", &["library", "root", "import"], None),
+            ScanFolder => (
+                "Scan selected music folder",
+                &["library", "refresh", "index"],
+                None,
+            ),
+            RemoveFolder => (
+                "Remove selected music folder",
+                &["library", "root", "unindex"],
+                None,
+            ),
+            Search => ("Search music library", &["find", "artist", "album"], None),
+            Effects => (
+                "Show audio effects",
+                &["equalizer", "replaygain", "sound"],
+                None,
+            ),
+            ResetEffects => (
+                "Reset audio effects",
+                &["equalizer", "replaygain", "neutral"],
+                None,
+            ),
+        };
+        jwm_content_ui::Command {
+            id: self,
+            title,
+            keywords,
+            shortcut,
+        }
+    }
+}
+
 struct NowPlaying {
     id: u64,
     path: String,
@@ -1272,6 +1345,94 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let external_generation = Rc::clone(&play_generation);
     let external_transport = Rc::clone(&pending_transport);
     let external_status = status.clone();
+    // Commands dispatch the same guarded callbacks as the visible controls.
+    {
+        use MusicCommand::*;
+        let actions = vec![
+            (PlayPause, play.clone()),
+            (Stop, stop.clone()),
+            (Next, queue_next.clone()),
+            (Previous, queue_previous.clone()),
+            (PlayQueue, queue_play.clone()),
+            (Enqueue, enqueue.clone()),
+            (RemoveQueued, queue_remove.clone()),
+            (ClearQueue, queue_clear.clone()),
+            (AddFolder, add.clone()),
+            (ScanFolder, scan.clone()),
+            (RemoveFolder, remove.clone()),
+            (ResetEffects, effects_reset.clone()),
+        ];
+        let weak = window.downgrade();
+        let library = list.clone();
+        let queue = queue_list.clone();
+        let roots = roots.clone();
+        let entries = Rc::clone(&queue_entries);
+        let engine = Rc::clone(&engine);
+        let search = search.clone();
+        let effects = effects_button.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if !matches!(key, gtk::gdk::Key::k | gtk::gdk::Key::K)
+                || !modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                || modifiers.intersects(
+                    gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK,
+                )
+            {
+                return gtk::glib::Propagation::Proceed;
+            }
+            let Some(window) = weak.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            let available = actions
+                .iter()
+                .filter(|(id, button)| {
+                    button.is_sensitive()
+                        && match id {
+                            PlayPause => {
+                                engine.can_play()
+                                    || (library.is_sensitive() && library.selected_row().is_some())
+                            }
+                            Stop => engine.can_play(),
+                            Enqueue => library.is_sensitive() && library.selected_row().is_some(),
+                            RemoveQueued => queue.selected_row().is_some(),
+                            ClearQueue | PlayQueue => !entries.borrow().is_empty(),
+                            ScanFolder | RemoveFolder => {
+                                roots.selected() != gtk::INVALID_LIST_POSITION
+                            }
+                            ResetEffects => effects.is_sensitive(),
+                            _ => true,
+                        }
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut commands = available
+                .iter()
+                .map(|(id, _)| id.descriptor())
+                .collect::<Vec<_>>();
+            commands.push(Search.descriptor());
+            if effects.is_sensitive() {
+                commands.push(Effects.descriptor());
+            }
+            let search = search.clone();
+            let effects = effects.clone();
+            jwm_content_ui::present(&window, commands, move |id| match id {
+                Search => {
+                    search.grab_focus();
+                }
+                Effects if effects.is_sensitive() => effects.popup(),
+                _ => {
+                    if let Some((_, button)) = available.iter().find(|(action, _)| *action == id)
+                        && button.is_sensitive()
+                    {
+                        button.emit_clicked();
+                    }
+                }
+            });
+            gtk::glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+    }
     let weak = window.downgrade();
     gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
         if weak.upgrade().is_none() {

@@ -1,0 +1,333 @@
+//! A modal command search that keeps the underlying document editor untouched.
+use super::{Action, App, Document};
+use crate::editor::Editor;
+use gio::prelude::FileExt;
+use jwm_content_core::commands::{Command, matching};
+use std::path::PathBuf;
+
+#[derive(PartialEq)]
+pub(super) enum Scope {
+    Notes(Option<PathBuf>, u64),
+    Image(Option<PathBuf>, usize),
+}
+impl Scope {
+    pub fn current(app: &App) -> Self {
+        match &app.document {
+            Document::Notes(notes) => Self::Notes(
+                notes
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.file.path()),
+                notes.editor.revision,
+            ),
+            Document::Image(viewer) => {
+                Self::Image(viewer.paths.get(viewer.index).cloned(), viewer.index)
+            }
+        }
+    }
+}
+pub(super) struct Palette {
+    pub query: Editor,
+    pub catalog: Vec<Command<Action>>,
+    pub matches: Vec<usize>,
+    pub selected: usize,
+    pub offset: usize,
+    pub page_size: usize,
+    pub session: u64,
+    pub scope: Scope,
+}
+impl Palette {
+    pub fn new(app: &App, session: u64) -> Self {
+        let catalog = catalog(app);
+        let matches = matching(&catalog, "");
+        Self {
+            query: Editor::default(),
+            catalog,
+            matches,
+            selected: 0,
+            offset: 0,
+            page_size: 4,
+            session,
+            scope: Scope::current(app),
+        }
+    }
+    pub fn refresh(&mut self) {
+        self.matches = matching(&self.catalog, &self.query.text);
+        self.selected = 0;
+        self.offset = 0;
+    }
+    pub fn move_selection(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.matches.len().saturating_sub(1));
+        if self.selected < self.offset {
+            self.offset = self.selected;
+        }
+        if self.selected >= self.offset + self.page_size {
+            self.offset = self.selected + 1 - self.page_size;
+        }
+    }
+    pub fn action(&self) -> Option<Action> {
+        self.matches
+            .get(self.selected)
+            .map(|index| Action::PaletteExecute(*index, self.session, self.query.revision))
+    }
+}
+fn command(
+    id: Action,
+    title: &'static str,
+    keywords: &'static [&'static str],
+    shortcut: Option<&'static str>,
+) -> Command<Action> {
+    Command {
+        id,
+        title,
+        keywords,
+        shortcut,
+    }
+}
+pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
+    let mut result = vec![
+        command(
+            Action::Open,
+            "打开文件",
+            &["open", "file", "打开"],
+            Some("Ctrl+O"),
+        ),
+        command(
+            Action::Close,
+            "关闭窗口",
+            &["close", "window", "关闭"],
+            Some("Ctrl+W"),
+        ),
+        command(
+            Action::Minimize,
+            "最小化窗口",
+            &["minimize", "最小化"],
+            None,
+        ),
+        command(
+            Action::Maximize,
+            "最大化或还原窗口",
+            &["maximize", "restore", "最大化", "还原"],
+            None,
+        ),
+    ];
+    match &app.document {
+        Document::Notes(notes) => {
+            result.extend([
+                command(
+                    Action::New,
+                    if notes.managed {
+                        "新建空白笔记"
+                    } else {
+                        "打开笔记本"
+                    },
+                    &["new", "blank", "note", "空白"],
+                    Some("Ctrl+N"),
+                ),
+                command(Action::Save, "保存笔记", &["save", "保存"], Some("Ctrl+S")),
+                command(
+                    Action::SaveAs(false),
+                    "导出或另存为",
+                    &["save as", "export", "导出", "另存为"],
+                    Some("Ctrl+Shift+S"),
+                ),
+                command(
+                    Action::TogglePreview,
+                    "切换 Markdown 预览",
+                    &["markdown", "preview", "预览"],
+                    Some("Ctrl+Shift+P"),
+                ),
+            ]);
+            if notes.managed {
+                result.extend([
+                    command(
+                        Action::Daily,
+                        "打开今日日记",
+                        &["daily", "today", "日记", "今天"],
+                        Some("Ctrl+Shift+D"),
+                    ),
+                    command(
+                        Action::Template,
+                        "从模板新建笔记",
+                        &["template", "模板"],
+                        Some("Ctrl+Shift+T"),
+                    ),
+                    command(
+                        Action::QuickCapture,
+                        "快速记录",
+                        &["capture", "quick", "记录"],
+                        Some("Ctrl+Shift+Q"),
+                    ),
+                    command(
+                        Action::History,
+                        "浏览版本历史",
+                        &["history", "version", "历史", "恢复"],
+                        Some("Ctrl+Shift+H"),
+                    ),
+                    command(
+                        Action::Attach,
+                        "插入附件",
+                        &["attach", "attachment", "附件"],
+                        Some("Ctrl+Shift+A"),
+                    ),
+                    command(
+                        Action::Search,
+                        "搜索笔记本",
+                        &["search", "find", "搜索"],
+                        Some("Ctrl+F"),
+                    ),
+                    command(
+                        Action::RefreshNotebook,
+                        "刷新笔记本列表",
+                        &["refresh", "reload", "刷新"],
+                        Some("F5"),
+                    ),
+                    command(
+                        Action::Trash,
+                        "移至废纸篓",
+                        &["trash", "delete", "废纸篓", "删除"],
+                        None,
+                    ),
+                ]);
+                if notes.has_followable_link() {
+                    result.push(command(
+                        Action::FollowLink,
+                        "打开光标处链接",
+                        &["follow", "link", "attachment", "链接"],
+                        Some("Ctrl+Enter"),
+                    ));
+                }
+                if notes.has_backlinks_identity() {
+                    result.push(command(
+                        Action::Backlinks,
+                        "查看反向链接",
+                        &["backlinks", "反向", "链接"],
+                        Some("Ctrl+Shift+B"),
+                    ));
+                }
+            } else {
+                result.extend([
+                    command(
+                        Action::Find,
+                        "查找文档内容",
+                        &["find", "search", "查找"],
+                        Some("Ctrl+F"),
+                    ),
+                    command(
+                        Action::ReloadExternal,
+                        "重新载入外部文档",
+                        &["reload", "refresh", "重新载入"],
+                        Some("F5"),
+                    ),
+                    command(
+                        Action::ToggleCodeView,
+                        "切换等宽代码视图",
+                        &["code", "monospace", "代码", "等宽"],
+                        None,
+                    ),
+                ]);
+            }
+        }
+        Document::Image(viewer) => {
+            result.push(command(
+                Action::Fullscreen,
+                "切换全屏",
+                &["fullscreen", "全屏"],
+                Some("F11"),
+            ));
+            if !viewer.paths.is_empty() {
+                result.push(command(
+                    Action::Gallery,
+                    "切换图片网格",
+                    &["gallery", "grid", "网格"],
+                    Some("G"),
+                ));
+                if !viewer.gallery.grid && viewer.paths.len() > 1 {
+                    result.push(command(
+                        Action::Filmstrip,
+                        "切换底部胶片栏",
+                        &["filmstrip", "胶片"],
+                        Some("T"),
+                    ));
+                }
+            }
+            if viewer.paths.len() > 1 {
+                result.extend([
+                    command(
+                        Action::Previous,
+                        "上一张图片",
+                        &["previous", "上一张"],
+                        Some("←"),
+                    ),
+                    command(Action::Next, "下一张图片", &["next", "下一张"], Some("→")),
+                    command(
+                        Action::First,
+                        "第一张图片",
+                        &["first", "第一张"],
+                        Some("Home"),
+                    ),
+                    command(
+                        Action::Last,
+                        "最后一张图片",
+                        &["last", "最后一张"],
+                        Some("End"),
+                    ),
+                ]);
+            }
+            if viewer.image.is_some() && !viewer.gallery.grid {
+                result.extend([
+                    command(Action::ZoomIn, "放大图片", &["zoom in", "放大"], Some("+")),
+                    command(
+                        Action::ZoomOut,
+                        "缩小图片",
+                        &["zoom out", "缩小"],
+                        Some("-"),
+                    ),
+                    command(
+                        Action::Actual,
+                        "原始像素大小",
+                        &["actual", "size", "原始"],
+                        Some("1"),
+                    ),
+                    command(
+                        Action::Fit,
+                        "适应窗口",
+                        &["fit", "window", "适应"],
+                        Some("F"),
+                    ),
+                    command(
+                        Action::Rotate,
+                        "顺时针旋转图片",
+                        &["rotate", "rotation", "旋转"],
+                        Some("R"),
+                    ),
+                    command(
+                        Action::Mirror(true),
+                        "水平镜像图片",
+                        &["mirror", "horizontal", "镜像"],
+                        None,
+                    ),
+                    command(
+                        Action::Mirror(false),
+                        "垂直镜像图片",
+                        &["mirror", "vertical", "镜像"],
+                        None,
+                    ),
+                    command(Action::Crop, "切换裁剪模式", &["crop", "裁剪"], Some("C")),
+                ]);
+                if viewer.cropping() {
+                    result.push(command(
+                        Action::ExportCrop,
+                        "导出裁剪结果",
+                        &["export", "crop", "导出", "裁剪"],
+                        Some("Enter"),
+                    ));
+                }
+            }
+        }
+    }
+    result
+}

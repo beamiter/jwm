@@ -1,5 +1,6 @@
 #[cfg(feature = "accessibility")]
 pub(crate) mod accessibility;
+mod palette;
 
 use crate::{
     editor::Editor,
@@ -24,6 +25,9 @@ pub(crate) enum Document {
 #[derive(Clone, PartialEq)]
 enum Action {
     New,
+    Palette,
+    PaletteField,
+    PaletteExecute(usize, u64, u64),
     CreateMenu,
     Daily,
     Template,
@@ -137,6 +141,7 @@ enum Dialog {
     Attachment(Box<AttachmentPreview>),
     Capture(Box<CaptureView>),
     CreateMenu,
+    Palette(Box<palette::Palette>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -154,6 +159,7 @@ pub(crate) struct App {
     dialog: Option<Dialog>,
     dialog_focus: Option<usize>,
     conflict_revision: u64,
+    palette_revision: u64,
     focus: Focus,
     result_path: Option<PathBuf>,
     result_index: Option<usize>,
@@ -179,6 +185,7 @@ impl App {
             dialog: None,
             dialog_focus: None,
             conflict_revision: 0,
+            palette_revision: 0,
             focus: Focus::Editor,
             result_path: None,
             result_index: None,
@@ -969,7 +976,11 @@ impl App {
         let h = if matches!(
             self.dialog,
             Some(
-                Dialog::Picker(_) | Dialog::History(_) | Dialog::Attachment(_) | Dialog::Capture(_)
+                Dialog::Picker(_)
+                    | Dialog::History(_)
+                    | Dialog::Attachment(_)
+                    | Dialog::Capture(_)
+                    | Dialog::Palette(_)
             )
         ) {
             (self.size.1 - 48.).min(480.)
@@ -1081,6 +1092,98 @@ impl App {
                     true,
                 );
                 self.dialog = Some(Dialog::Picker(picker));
+            }
+            Dialog::Palette(mut view) => {
+                ui::text(
+                    cr,
+                    "命令面板",
+                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
+                    17.,
+                    ui::text_color(),
+                );
+                let field = Rect::new(r.x + 24., r.y + 58., r.w - 48., 34.);
+                ui::rounded(cr, field, ui::canvas());
+                view.query.draw(
+                    cr,
+                    Rect::new(field.x + 8., field.y + 6., field.w - 16., 22.),
+                    true,
+                    self.caret,
+                    false,
+                );
+                if view.query.text.is_empty() && view.query.preedit.is_empty() {
+                    ui::text(
+                        cr,
+                        "搜索命令名称、关键词或快捷键",
+                        Rect::new(field.x + 10., field.y + 6., field.w - 20., 22.),
+                        13.,
+                        ui::muted(),
+                    );
+                }
+                self.hits.push(Hit {
+                    rect: field,
+                    action: Action::PaletteField,
+                    label: "搜索命令".into(),
+                });
+                view.page_size = ((r.h - 166.) / 34.).floor().max(1.) as usize;
+                view.move_selection(0);
+                for row in view.offset..(view.offset + view.page_size).min(view.matches.len()) {
+                    let index = view.matches[row];
+                    let command = &view.catalog[index];
+                    let area = Rect::new(
+                        r.x + 24.,
+                        r.y + 106. + (row - view.offset) as f64 * 34.,
+                        r.w - 48.,
+                        32.,
+                    );
+                    if row == view.selected {
+                        ui::rounded(cr, area, ui::select());
+                    }
+                    ui::text(
+                        cr,
+                        command.title,
+                        Rect::new(area.x + 10., area.y + 4., area.w - 180., 24.),
+                        13.,
+                        ui::text_color(),
+                    );
+                    if let Some(shortcut) = command.shortcut {
+                        ui::text(
+                            cr,
+                            shortcut,
+                            Rect::new(area.x + area.w - 164., area.y + 4., 154., 24.),
+                            12.,
+                            ui::muted(),
+                        );
+                    }
+                    self.hits.push(Hit {
+                        rect: area,
+                        action: Action::PaletteExecute(index, view.session, view.query.revision),
+                        label: command.title.into(),
+                    });
+                }
+                if view.matches.is_empty() {
+                    ui::text(
+                        cr,
+                        "没有匹配的命令",
+                        Rect::new(r.x + 24., r.y + 112., r.w - 48., 30.),
+                        14.,
+                        ui::muted(),
+                    );
+                }
+                ui::text(
+                    cr,
+                    "↑↓选择 · Enter执行 · Esc取消",
+                    Rect::new(r.x + 24., r.y + r.h - 48., r.w - 150., 28.),
+                    12.,
+                    ui::muted(),
+                );
+                self.text_button(
+                    cr,
+                    Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
+                    "取消",
+                    Action::Cancel,
+                    false,
+                );
+                self.dialog = Some(Dialog::Palette(view));
             }
             Dialog::Capture(mut view) => {
                 ui::text(
@@ -1323,6 +1426,11 @@ impl App {
             Some(Dialog::History(_)) => vec![Action::Cancel],
             Some(Dialog::Attachment(_)) => vec![Action::Cancel],
             Some(Dialog::Capture(_)) => vec![Action::Cancel, Action::SaveCapture],
+            Some(Dialog::Palette(view)) => view
+                .action()
+                .into_iter()
+                .chain(std::iter::once(Action::Cancel))
+                .collect(),
             Some(Dialog::CreateMenu) => vec![
                 Action::New,
                 Action::Daily,
@@ -1563,6 +1671,44 @@ impl App {
                         Err(error) => self.error(error),
                     }
                 }
+            }
+            Action::Palette => {
+                if matches!(self.dialog, Some(Dialog::Palette(_))) {
+                    self.dialog = None;
+                } else if self.dialog.is_none() {
+                    self.palette_revision = self
+                        .palette_revision
+                        .checked_add(1)
+                        .expect("palette sessions exhausted");
+                    self.dragging = false;
+                    self.dialog = Some(Dialog::Palette(Box::new(palette::Palette::new(
+                        self,
+                        self.palette_revision,
+                    ))));
+                }
+            }
+            Action::PaletteField => (),
+            Action::PaletteExecute(index, session, revision) => {
+                let valid = matches!(&self.dialog,Some(Dialog::Palette(view))if view.session==session&&view.query.revision==revision&&view.query.preedit.is_empty()&&view.matches.contains(&index));
+                if !valid {
+                    return;
+                }
+                let Some(Dialog::Palette(view)) = self.dialog.take() else {
+                    return;
+                };
+                if palette::Scope::current(self) != view.scope {
+                    self.error("当前文档已改变，请重新打开命令面板。".into());
+                    return;
+                }
+                let command = view.catalog[index].id.clone();
+                if !palette::catalog(self)
+                    .iter()
+                    .any(|entry| entry.id == command)
+                {
+                    self.error("该命令当前不可用。".into());
+                    return;
+                }
+                self.action(command);
             }
             Action::CreateMenu => self.dialog = Some(Dialog::CreateMenu),
             Action::Daily => {
@@ -1843,6 +1989,14 @@ impl App {
             .find(|h| h.rect.contains(x, y))
             .map(|h| h.action.clone())
         {
+            if action == Action::PaletteField {
+                if let Some(Dialog::Palette(view)) = &mut self.dialog {
+                    self.dialog_focus = None;
+                    view.query.click(x, y, mods.shift_key());
+                    self.dragging = true;
+                }
+                return false;
+            }
             if action == Action::CaptureField {
                 if let Some(Dialog::Capture(view)) = &mut self.dialog {
                     self.dialog_focus = None;
@@ -1885,6 +2039,10 @@ impl App {
         y < ui::header()
     }
     fn editor_click(&mut self, x: f64, y: f64, extend: bool) {
+        if let Some(Dialog::Palette(view)) = &mut self.dialog {
+            view.query.click(x, y, extend);
+            return;
+        }
         if let Some(Dialog::Capture(view)) = &mut self.dialog {
             view.editor.click(x, y, extend);
             return;
@@ -1946,6 +2104,12 @@ impl App {
                     p.offset.saturating_add(3)
                 }
                 .min(max_offset);
+            }
+            return;
+        }
+        if let Some(Dialog::Palette(view)) = &mut self.dialog {
+            if dy.is_finite() && dy != 0. {
+                view.move_selection(if dy > 0. { -3 } else { 3 });
             }
             return;
         }
@@ -2235,6 +2399,51 @@ impl App {
     ) {
         self.caret = true;
         self.next_blink = Instant::now() + Duration::from_millis(500);
+        if mods.control_key()
+            && !mods.alt_key()
+            && !mods.super_key()
+            && matches!(&event.logical_key,Key::Character(key)if key.eq_ignore_ascii_case("k"))
+        {
+            if !event.repeat {
+                self.action(Action::Palette);
+            }
+            return;
+        }
+        if let Some(Dialog::Palette(view)) = &mut self.dialog {
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.dialog = None;
+                    return;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    view.move_selection(1);
+                    return;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    view.move_selection(-1);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if !event.repeat
+                        && view.query.preedit.is_empty()
+                        && let Some(action) = view.action()
+                    {
+                        self.action(action);
+                    }
+                    return;
+                }
+                _ => (),
+            }
+            let revision = view.query.revision;
+            if let Err(error) = view.query.key(event, mods, clipboard, false) {
+                self.error(error);
+                return;
+            }
+            if view.query.revision != revision {
+                view.refresh();
+            }
+            return;
+        }
         if self.refresh_key(&event.logical_key, mods, event.repeat)
             || self.notebook_results_key(&event.logical_key, mods, event.repeat)
             || self.find_selection_key(&event.logical_key, mods, event.repeat)
@@ -2598,6 +2807,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Picker(p)) => return Some(&mut p.path),
             Some(Dialog::Capture(view)) => return Some(&mut view.editor),
+            Some(Dialog::Palette(view)) => return Some(&mut view.query),
             Some(_) => return None,
             None => (),
         }
@@ -2638,6 +2848,12 @@ impl App {
             view.error = None;
         }
         if commit
+            && changed
+            && let Some(Dialog::Palette(view)) = &mut self.dialog
+        {
+            view.refresh();
+        }
+        if commit
             && !matches!(self.focus, Focus::Preview | Focus::Results)
             && self.dialog.is_none()
             && let Document::Notes(n) = &mut self.document
@@ -2666,6 +2882,7 @@ impl App {
         match &self.dialog {
             Some(Dialog::Picker(_)) => 3,
             Some(Dialog::Capture(_)) => 5,
+            Some(Dialog::Palette(_)) => 6,
             Some(_) => 0,
             None => match &self.document {
                 Document::Notes(_) => {
@@ -2781,6 +2998,74 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_save_retains_external_conflict_guard() {
+        let path = std::env::temp_dir().join(format!("jwm-palette-save-{}.md", std::process::id()));
+        std::fs::write(&path, "original").unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        app.ime("draft ".into(), true);
+        std::fs::write(&path, "replacement").unwrap();
+        app.action(Action::Palette);
+        let Some(Dialog::Palette(palette)) = &app.dialog else {
+            panic!()
+        };
+        let index = palette
+            .catalog
+            .iter()
+            .position(|entry| entry.id == Action::Save)
+            .unwrap();
+        let action = Action::PaletteExecute(index, palette.session, palette.query.revision);
+        app.action(action);
+        assert!(app.dialog.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        let Document::Notes(notes) = &app.document else {
+            panic!()
+        };
+        assert!(notes.dirty);
+        assert_eq!(notes.editor.text, "draft original");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn palette_preserves_editor_and_rejects_stale_query_and_scope() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.editor = Editor::new("unchanged draft".into());
+        notes.editor.cursor = 4;
+        let revision = notes.editor.revision;
+        app.action(Action::Palette);
+        let Some(Dialog::Palette(palette)) = &mut app.dialog else {
+            panic!()
+        };
+        let stale = palette.action().unwrap();
+        palette.query.insert("preview");
+        palette.refresh();
+        app.action(stale);
+        assert!(matches!(app.dialog, Some(Dialog::Palette(_))));
+        app.action(Action::Palette);
+        let Document::Notes(notes) = &app.document else {
+            panic!()
+        };
+        assert_eq!(notes.editor.text, "unchanged draft");
+        assert_eq!(notes.editor.cursor, 4);
+        assert_eq!(notes.editor.revision, revision);
+        app.action(Action::Palette);
+        let Some(Dialog::Palette(palette)) = &mut app.dialog else {
+            panic!()
+        };
+        palette.query.insert("preview");
+        palette.refresh();
+        let action = palette.action().unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.editor.insert("new revision");
+        app.action(action);
+        assert!(matches!(app.dialog, Some(Dialog::Error(_))));
+    }
 
     #[test]
     fn picker_reveals_keyboard_row_in_both_directions() {

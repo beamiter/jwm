@@ -1786,6 +1786,32 @@ impl Notes {
         true
     }
 
+    pub(crate) fn has_backlinks_identity(&self) -> bool {
+        knowledge::document_id(&self.editor.text)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+    pub(crate) fn has_followable_link(&self) -> bool {
+        if knowledge::links(&self.editor.text)
+            .iter()
+            .any(|(range, _)| range.start <= self.editor.cursor && self.editor.cursor <= range.end)
+        {
+            return true;
+        }
+        self.document
+            .as_ref()
+            .and_then(|document| document.file.path())
+            .is_some_and(|path| {
+                let root = self
+                    .history_scope
+                    .as_ref()
+                    .map(|(root, _)| root)
+                    .unwrap_or(&self.directory);
+                attachments::reference(root, &path, &self.editor.text, self.editor.cursor).is_some()
+            })
+    }
+
     pub(crate) fn template_directory(&self) -> PathBuf {
         glib::user_config_dir().join("jwm/notes/templates")
     }

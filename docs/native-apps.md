@@ -22,6 +22,12 @@ Right-click the header for the window menu. Close follows the same
 save/prompt path as Ctrl+W. Window requests go through the native window system.
 Rendering and pointer coordinates account for the window's display scale.
 
+Press **Ctrl+K** in either app to search the commands available in the current
+window. Search by title, alternate wording or shortcut, then select with
+Up/Down and press Enter, or click a result. Escape restores the preceding
+editing or viewing state. Builds with the optional accessibility feature expose
+the query focus, filtered results and their activation through AT-SPI.
+
 Text editing supports selection, clipboard shortcuts, Unicode grapheme deletion,
 undo/redo, wrapping, scrolling and platform IME composition/candidate placement.
 The shared self-drawn file picker supports directory browsing and a path field

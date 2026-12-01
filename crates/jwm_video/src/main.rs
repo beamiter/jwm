@@ -1,3 +1,4 @@
+mod palette;
 use gtk::prelude::*;
 use jwm_video::Engine;
 use std::cell::{Cell, RefCell};
@@ -636,6 +637,26 @@ fn open_window(
             chooser.present();
         });
     }
+    use palette::Id;
+    palette::install(
+        &window,
+        vec![
+            (Id::Open, open.clone()),
+            (Id::Enqueue, enqueue.clone()),
+            (Id::Next, next.clone()),
+            (Id::RestoreQueue, restore_queue.clone()),
+            (Id::History, history.clone()),
+            (Id::PlayPause, play.clone()),
+            (Id::Resume, resume.clone()),
+            (Id::Step, step.clone()),
+            (Id::Screenshot, screenshot.clone()),
+            (Id::Subtitles, load_subtitles.clone()),
+            (Id::MarkA, mark_a.clone()),
+            (Id::MarkB, mark_b.clone()),
+            (Id::ClearRepeat, clear_repeat.clone()),
+            (Id::Information, information.clone()),
+        ],
+    );
     if let Some(path) = paths.first()
         && let Err(error) = engine.open(path).and_then(|()| engine.enqueue(&paths[1..]))
     {

@@ -227,7 +227,7 @@ impl Host {
         let attrs = WindowAttributesExtWayland::with_name(attrs, identity, &self.id);
         let attrs = WindowAttributesExtX11::with_name(attrs, identity, &self.id);
         #[cfg(feature = "accessibility")]
-        let attrs = attrs.with_visible(!notes);
+        let attrs = attrs.with_visible(false);
         let window = Rc::new(event_loop.create_window(attrs)?);
         let id = window.id();
         let proxy = self.proxy.clone();
@@ -235,7 +235,7 @@ impl Host {
             let _ = proxy.send_event(UserEvent::NotesSearchReady(id));
         }));
         #[cfg(feature = "accessibility")]
-        let accessibility = notes.then(|| {
+        let accessibility = Some({
             let adapter = accesskit_winit::Adapter::with_event_loop_proxy(
                 event_loop,
                 &window,

@@ -45,6 +45,10 @@
       "evidence": [
         "crates/jwm_apps/src/ui.rs",
         "crates/jwm_apps/src/theme.rs",
+        "crates/jwm_apps/src/app/palette.rs",
+        "crates/jwm_content_core/src/commands.rs",
+        "crates/jwm_content_ui/src/lib.rs",
+        "scripts/notes-atspi/palette.py",
         "bridge/src/player/ui.lua"
       ]
     },
