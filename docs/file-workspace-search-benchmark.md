@@ -127,7 +127,7 @@ Set `outcome` to `timeout` or `unsupported` when applicable. Otherwise use
 - `first_correct_ms`, `both_correct_ms`, and `verified_open_ms` elapsed from
   invoking search to the first correct visible row, both correct visible
   and distinguishable rows, and the target's content visibly open,
-  respectively. Keep the input-to-Return metric from the X11 pilot
+  respectively. Keep the Return-to-client-paint metric from the X11 pilot
   separate; it is not this clock. Record `actions` and, if measured, a
   separate `index_prep_ms` interval.
 
