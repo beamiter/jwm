@@ -9,8 +9,9 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
-    Cancellation, DirectoryHandle, FileEntry, FileIdentity, FileKind, PreviewError, PreviewFormat,
-    PreviewSize, PreviewVersion, TextPreview, WavePreview,
+    ArchiveEntryKind, ArchivePreview, Cancellation, DirectoryHandle, FileEntry, FileIdentity,
+    FileKind, PreviewError, PreviewFormat, PreviewSize, PreviewVersion, TextPreview, WavePreview,
+    archive_output_name, read_archive_preview,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -19,7 +20,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -28,6 +29,8 @@ struct Target {
     path: PathBuf,
     name: OsString,
     identity: FileIdentity,
+    bytes: Option<u64>,
+    modified: Option<SystemTime>,
 }
 
 thread_local! {
@@ -128,6 +131,8 @@ impl PreviewCursor {
                 path: browser.path().clone(),
                 name: entry.name.clone(),
                 identity: entry.identity?,
+                bytes: entry.bytes,
+                modified: entry.modified,
             },
         })
     }
@@ -240,7 +245,75 @@ impl Shown {
 enum PreviewPayload {
     Text(PreviewBody),
     Wave(WavePreview),
+    Archive(ArchivePreview),
     Image(images::Loaded, PreviewFormat),
+}
+
+fn format_target_meta(bytes: Option<u64>, modified: Option<SystemTime>) -> String {
+    let mut parts = Vec::new();
+    if let Some(bytes) = bytes {
+        parts.push(glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS).to_string());
+    }
+    if let Some(time) = modified {
+        let seconds = match time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+            Err(error) => {
+                let duration = error.duration();
+                i64::try_from(duration.as_secs())
+                    .ok()
+                    .map(|secs| -secs - i64::from(duration.subsec_nanos() != 0))
+            }
+        };
+        if let Some(formatted) = seconds
+            .and_then(|secs| glib::DateTime::from_unix_local(secs).ok())
+            .and_then(|dt| dt.format("%Y-%m-%d %H:%M").ok())
+        {
+            parts.push(formatted.to_string());
+        }
+    }
+    parts.join(" · ")
+}
+
+fn archive_summary(archive: &ArchivePreview) -> String {
+    let total_size = glib::format_size_full(archive.total_bytes, glib::FormatSizeFlags::IEC_UNITS);
+    let mut summary = format!(
+        "{} 归档 · {} 个条目 · 未压缩 {total_size}",
+        archive.format, archive.total_entries
+    );
+    if archive.encrypted {
+        summary.push_str(" · 包含加密条目");
+    }
+    if archive.truncated {
+        summary.push_str(&format!(" · 仅显示前 {} 项", archive.entries.len()));
+    }
+    summary
+}
+
+fn archive_listing(archive: &ArchivePreview) -> String {
+    if archive.entries.is_empty() {
+        return "（归档为空）".to_owned();
+    }
+    let mut lines = Vec::with_capacity(archive.entries.len() + 2);
+    for entry in &archive.entries {
+        let (badge, size) = match entry.kind {
+            ArchiveEntryKind::Directory => ("目录", "—".to_owned()),
+            ArchiveEntryKind::Regular => (
+                "文件",
+                glib::format_size_full(entry.bytes, glib::FormatSizeFlags::IEC_UNITS).to_string(),
+            ),
+            ArchiveEntryKind::Symlink => ("链接", "—".to_owned()),
+            ArchiveEntryKind::Other => ("其他", "—".to_owned()),
+        };
+        lines.push(format!("[{badge}]  {size:>10}  {}", entry.name));
+    }
+    if archive.truncated {
+        lines.push(format!(
+            "\n… 其余 {} 个条目已省略（只读预览上限 {} 项）",
+            archive.total_entries.saturating_sub(archive.entries.len()),
+            jwm_file_core::ARCHIVE_PREVIEW_LIMIT
+        ));
+    }
+    lines.join("\n")
 }
 
 fn wave_summary(wave: &WavePreview) -> String {
@@ -337,8 +410,10 @@ struct View {
     window_cookie: u64,
     window: glib::WeakRef<gtk::Window>,
     heading: glib::WeakRef<gtk::Label>,
+    meta: glib::WeakRef<gtk::Label>,
     previous: glib::WeakRef<gtk::Button>,
     next: glib::WeakRef<gtk::Button>,
+    extract: glib::WeakRef<gtk::Button>,
     notice: glib::WeakRef<gtk::Label>,
     text: glib::WeakRef<gtk::TextView>,
     text_scroll: glib::WeakRef<gtk::ScrolledWindow>,
@@ -610,13 +685,21 @@ impl PreviewState {
         if let Some(heading) = view.heading.upgrade() {
             heading.set_text(&source);
             heading.set_tooltip_text(Some(&format!(
-                "{source}\nCtrl+Page Up / Ctrl+Page Down：上一个 / 下一个文件"
+                "{source}\nCtrl+Page Up / Ctrl+Page Down 或 ← / →：上一个 / 下一个文件"
             )));
+        }
+        if let Some(meta) = view.meta.upgrade() {
+            let meta_text = format_target_meta(target.bytes, target.modified);
+            meta.set_text(&meta_text);
+            meta.set_visible(!meta_text.is_empty());
         }
         view.body.take();
         if let Some(toggle) = view.source_toggle.upgrade() {
             toggle.set_visible(false);
             toggle.set_active(false);
+        }
+        if let Some(extract) = view.extract.upgrade() {
+            extract.set_visible(false);
         }
         if let Some(notice) = view.notice.upgrade() {
             notice.set_text("正在读取预览…");
@@ -859,6 +942,22 @@ impl PreviewState {
                             &worker_cancel,
                         )
                         .map(PreviewPayload::Wave)
+                } else if archive_output_name(&target.name).is_some() {
+                    read_archive_preview(
+                        &target.parent,
+                        &target.path,
+                        &target.name,
+                        target.identity,
+                        &worker_cancel,
+                    )
+                    .map(PreviewPayload::Archive)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::Interrupted {
+                            PreviewError::Cancelled
+                        } else {
+                            PreviewError::Io(error)
+                        }
+                    })
                 } else {
                     target
                         .parent
@@ -942,6 +1041,16 @@ impl PreviewState {
                         "峰值波形（从左到右）\n{}\n\n此预览不播放声音。",
                         wave_peaks(&wave)
                     ));
+                }
+            }
+            Ok(PreviewPayload::Archive(archive)) => {
+                notice.set_text(&archive_summary(&archive));
+                if let Some(extract) = view.extract.upgrade() {
+                    extract.set_visible(!archive.encrypted);
+                }
+                if let Some(text) = view.text.upgrade() {
+                    text.set_monospace(true);
+                    text.buffer().set_text(&archive_listing(&archive));
                 }
             }
             Ok(PreviewPayload::Image(loaded, format)) => {
@@ -1064,28 +1173,40 @@ impl PreviewState {
             .title("JWM Files · Preview")
             .transient_for(parent)
             .destroy_with_parent(true)
-            .default_width(680)
-            .default_height(440)
+            .default_width(720)
+            .default_height(480)
             .build();
+        crate::browser_chrome::style(&window);
+        window.add_css_class("jwm-preview-window");
         window.set_application(parent.application().as_ref());
-        let layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        header.add_css_class("jwm-preview-header");
+
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let heading = gtk::Label::new(None);
+        heading.add_css_class("heading");
         heading.set_xalign(0.0);
+        heading.set_hexpand(true);
         heading.set_selectable(true);
         heading.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        heading.set_margin_start(12);
-        heading.set_margin_end(12);
-        heading.set_margin_top(8);
-        layout.append(&heading);
-        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        navigation.set_margin_start(12);
-        navigation.set_margin_end(12);
+        title_row.append(&heading);
+        let meta = gtk::Label::new(None);
+        meta.add_css_class("dim-label");
+        meta.add_css_class("jwm-numeric");
+        meta.set_visible(false);
+        title_row.append(&meta);
+        header.append(&title_row);
+
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        navigation.add_css_class("linked");
         let previous = gtk::Button::with_label("上一个文件");
         previous.set_widget_name("jwm-files-preview-previous");
-        previous.set_tooltip_text(Some("Ctrl+Page Up"));
+        previous.set_tooltip_text(Some("上一个文件（Ctrl+Page Up / ←）"));
         let next = gtk::Button::with_label("下一个文件");
         next.set_widget_name("jwm-files-preview-next");
-        next.set_tooltip_text(Some("Ctrl+Page Down"));
+        next.set_tooltip_text(Some("下一个文件（Ctrl+Page Down / →）"));
         for (button, forward) in [(&previous, false), (&next, true)] {
             let preview = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -1095,23 +1216,65 @@ impl PreviewState {
             });
             navigation.append(button);
         }
-        layout.append(&navigation);
+        bar.append(&navigation);
+
         let notice = gtk::Label::new(None);
+        notice.add_css_class("jwm-preview-notice");
         notice.set_xalign(0.0);
-        notice.set_margin_start(12);
-        notice.set_wrap(true);
-        layout.append(&notice);
+        notice.set_hexpand(true);
+        notice.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        bar.append(&notice);
+
         let source_toggle = gtk::ToggleButton::with_label("查看源码");
-        source_toggle.set_halign(gtk::Align::Start);
-        source_toggle.set_margin_start(12);
         source_toggle.set_visible(false);
-        layout.append(&source_toggle);
+        bar.append(&source_toggle);
         let image_size = gtk::ToggleButton::with_label("原始尺寸（100%）");
         image_size.set_tooltip_text(Some("按图像原始大小显示（GTK 逻辑像素）"));
-        image_size.set_halign(gtk::Align::Start);
-        image_size.set_margin_start(12);
         image_size.set_visible(false);
-        layout.append(&image_size);
+        bar.append(&image_size);
+        let extract = gtk::Button::with_label("解压到当前文件夹");
+        extract.set_widget_name("jwm-files-preview-extract");
+        extract.add_css_class("suggested-action");
+        extract.set_visible(false);
+        {
+            let owner = self.owner.clone();
+            let weak_window = window.downgrade();
+            extract.connect_clicked(move |_| {
+                if let Some(window) = weak_window.upgrade() {
+                    window.close();
+                }
+                if let Some(parent) = owner.upgrade() {
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &parent,
+                        "win.extract-archive",
+                        None,
+                    );
+                }
+            });
+        }
+        bar.append(&extract);
+        let open_button = gtk::Button::with_label("打开");
+        open_button.set_widget_name("jwm-files-preview-open");
+        open_button.set_tooltip_text(Some("用系统默认应用打开此文件"));
+        {
+            let owner = self.owner.clone();
+            let weak_window = window.downgrade();
+            open_button.connect_clicked(move |_| {
+                if let Some(window) = weak_window.upgrade() {
+                    window.close();
+                }
+                if let Some(parent) = owner.upgrade() {
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &parent,
+                        "win.open-selection",
+                        None,
+                    );
+                }
+            });
+        }
+        bar.append(&open_button);
+        header.append(&bar);
+        layout.append(&header);
         let text = gtk::TextView::builder()
             .monospace(true)
             .editable(false)
@@ -1215,7 +1378,10 @@ impl PreviewState {
             image_size.upcast_ref::<gtk::Widget>().downgrade(),
             previous.upcast_ref::<gtk::Widget>().downgrade(),
             next.upcast_ref::<gtk::Widget>().downgrade(),
+            extract.upcast_ref::<gtk::Widget>().downgrade(),
+            open_button.upcast_ref::<gtk::Widget>().downgrade(),
         ];
+        let zoomed = image_size.downgrade();
         let preview = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, code, modifiers| {
             let generation = || {
@@ -1225,16 +1391,23 @@ impl PreviewState {
                     .unwrap_or(0)
             };
             race::popup_key(cookie, key, code, modifiers, generation);
-            if matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
+            let step_page = matches!(key, gtk::gdk::Key::Page_Up | gtk::gdk::Key::Page_Down)
                 && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
                 && !modifiers.intersects(
                     gtk::gdk::ModifierType::ALT_MASK
                         | gtk::gdk::ModifierType::SHIFT_MASK
                         | gtk::gdk::ModifierType::SUPER_MASK,
-                )
-            {
+                );
+            let step_arrow = matches!(key, gtk::gdk::Key::Left | gtk::gdk::Key::Right)
+                && (modifiers == gtk::gdk::ModifierType::ALT_MASK
+                    || (modifiers.is_empty()
+                        && !zoomed
+                            .upgrade()
+                            .is_some_and(|toggle| toggle.is_visible() && toggle.is_active())));
+            if step_page || step_arrow {
                 if let Some(preview) = preview.upgrade() {
-                    let _ = preview.step(key == gtk::gdk::Key::Page_Down);
+                    let forward = matches!(key, gtk::gdk::Key::Page_Down | gtk::gdk::Key::Right);
+                    let _ = preview.step(forward);
                 }
                 return glib::Propagation::Stop;
             }
@@ -1263,8 +1436,10 @@ impl PreviewState {
             window_cookie: cookie,
             window: window.downgrade(),
             heading: heading.downgrade(),
+            meta: meta.downgrade(),
             previous: previous.downgrade(),
             next: next.downgrade(),
+            extract: extract.downgrade(),
             notice: notice.downgrade(),
             text: text.downgrade(),
             text_scroll: scroll.downgrade(),
@@ -1430,6 +1605,8 @@ mod tests {
                     path: root.clone(),
                     name: name.into(),
                     identity: parent.identity(),
+                    bytes: None,
+                    modified: None,
                 },
             }));
             state.request(false, None, RequestCause::Open);
@@ -1492,6 +1669,8 @@ mod tests {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             },
+            bytes: None,
+            modified: None,
         };
         let size = PreviewSize::Fit {
             width: 16,

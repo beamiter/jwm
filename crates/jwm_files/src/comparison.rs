@@ -29,6 +29,7 @@ struct State {
     scanner: ScanWorker,
     pending: Option<(ScanId, Destination)>,
     path: PathBuf,
+    show_hidden: bool,
     navigation: Navigation,
     entries: Arc<Vec<FileEntry>>,
     parent: Option<Arc<DirectoryHandle>>,
@@ -44,17 +45,19 @@ impl State {
         }
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
         self.check.invalidate();
+        let options = ListOptions {
+            show_hidden: self.show_hidden,
+        };
         let id = match &destination {
             Destination::Refresh { path, parent } => self.scanner.submit_refresh_ordered(
                 path.clone(),
                 parent.clone(),
-                ListOptions::default(),
+                options,
                 DirectoryOrder::default(),
             ),
-            _ => self.scanner.submit(
-                Location::Local(destination.path().to_path_buf()),
-                ListOptions::default(),
-            ),
+            _ => self
+                .scanner
+                .submit(Location::Local(destination.path().to_path_buf()), options),
         };
         self.pending = Some((id, destination));
         true
@@ -76,6 +79,7 @@ fn browse_widgets(
         scanner,
         pending: None,
         path: initial.clone(),
+        show_hidden: false,
         navigation: Navigation::default(),
         entries: Arc::default(),
         parent: None,
@@ -83,35 +87,72 @@ fn browse_widgets(
         scan_epoch: 0,
         check: check.clone(),
     }));
-    let pane = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     pane.set_hexpand(true);
     pane.set_vexpand(true);
-    pane.set_width_request(230);
+    pane.set_width_request(260);
     pane.add_css_class(FOCUS_CLASS);
-    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    pane.add_css_class("jwm-comparison-pane");
+
+    let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    header.add_css_class("jwm-comparison-header");
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    nav.add_css_class("linked");
     let back = gtk::Button::with_label("后退");
+    back.set_sensitive(false);
     let forward = gtk::Button::with_label("前进");
+    forward.set_sensitive(false);
     let up = gtk::Button::with_label("上一级");
     let reload = gtk::Button::with_label("刷新");
     for button in [&back, &forward, &up, &reload] {
-        toolbar.append(button);
+        nav.append(button);
     }
-    pane.append(&toolbar);
+    toolbar.append(&nav);
+    let sync_main = gtk::Button::from_icon_name("find-location-symbolic");
+    sync_main.set_widget_name("jwm-files-comparison-sync");
+    sync_main.set_tooltip_text(Some("同步到主栏当前目录"));
+    crate::browser_chrome::accessible_text(&sync_main, "同步到主栏当前目录", None);
+    toolbar.append(&sync_main);
+    let hidden_toggle = gtk::ToggleButton::with_label("隐藏项");
+    hidden_toggle.set_widget_name("jwm-files-comparison-hidden");
+    hidden_toggle.set_tooltip_text(Some("在对照栏中显示或隐藏隐藏项"));
+    toolbar.append(&hidden_toggle);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    toolbar.append(&spacer);
+    let close = gtk::Button::from_icon_name("window-close-symbolic");
+    close.add_css_class("flat");
+    close.set_action_name(Some("win.comparison-pane"));
+    close.set_tooltip_text(Some("关闭目录对照栏（F3）"));
+    crate::browser_chrome::accessible_text(&close, "关闭目录对照栏", Some("F3"));
+    toolbar.append(&close);
+    header.append(&toolbar);
+
+    let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let path = gtk::Label::new(None);
+    path.add_css_class("jwm-comparison-path");
     path.set_xalign(0.0);
+    path.set_hexpand(true);
     path.set_selectable(true);
     path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    pane.append(&path);
+    path_row.append(&path);
     let status = gtk::Label::new(Some("对照目录"));
-    status.set_xalign(0.0);
-    status.set_wrap(true);
-    pane.append(&status);
+    status.add_css_class("dim-label");
+    status.set_xalign(1.0);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    path_row.append(&status);
+    header.append(&path_row);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let paste = gtk::Button::with_label("粘贴副本到此");
     paste.set_tooltip_text(Some(
         "先在主栏复制一个普通文件，再粘贴到此目录；不覆盖同名文件",
     ));
     paste.set_sensitive(false);
-    pane.append(&paste);
+    paste.set_hexpand(true);
+    actions.append(&paste);
     paste.connect_clicked({
         let (state, source, buffer, copy_status) = (
             state.clone(),
@@ -145,15 +186,20 @@ fn browse_widgets(
     selection.set_can_unselect(true);
     let compare = gtk::Button::with_label("比较文件内容");
     compare.set_tooltip_text(Some("只读比较两栏所选的普通文件，不修改文件"));
-    pane.append(&compare);
+    compare.set_hexpand(true);
+    actions.append(&compare);
+    header.append(&actions);
+
     let result = gtk::Label::new(Some(content_check::HINT));
     result.set_widget_name("jwm-files-content-comparison");
+    result.add_css_class("jwm-comparison-result");
     result.set_xalign(0.0);
     result.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    result.set_lines(3);
-    result.set_max_width_chars(40);
+    result.set_lines(2);
+    result.set_max_width_chars(44);
     result.set_selectable(true);
-    pane.append(&result);
+    header.append(&result);
+    pane.append(&header);
     check.attach(&result);
     let right_epoch = Rc::new(Cell::new(0u64));
     selection.connect_selected_notify({
@@ -216,26 +262,53 @@ fn browse_widgets(
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("jwm-file-row");
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(18);
+        icon.set_margin_start(10);
+        icon.set_can_target(false);
         let label = gtk::Label::new(None);
         label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_margin_start(8);
-        label.set_margin_top(3);
-        label.set_margin_bottom(3);
-        item.set_child(Some(&label));
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_margin_end(8);
+        label.set_margin_top(4);
+        label.set_margin_bottom(4);
+        row.append(&icon);
+        row.append(&label);
+        item.set_child(Some(&row));
     });
     factory.connect_bind(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        if let (Some(row), Some(label)) = (
+        if let (Some(row), Some(container)) = (
             item.item().and_downcast::<glib::BoxedAnyObject>(),
-            item.child().and_downcast::<gtk::Label>(),
+            item.child().and_downcast::<gtk::Box>(),
         ) {
-            label.set_text(&row.borrow::<RowPresentation>().list_label());
+            let shown = row.borrow::<RowPresentation>();
+            if shown.hidden {
+                container.add_css_class("jwm-entry-hidden");
+            } else {
+                container.remove_css_class("jwm-entry-hidden");
+            }
+            if shown.kind == FileKind::Symlink {
+                container.add_css_class("jwm-entry-symlink");
+            } else {
+                container.remove_css_class("jwm-entry-symlink");
+            }
+            if let Some(icon) = container.first_child().and_downcast::<gtk::Image>() {
+                shown.icon.apply(&icon);
+                if let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() {
+                    label.set_text(&shown.list_label());
+                    label.set_tooltip_text(Some(&shown.name));
+                }
+            }
         }
     });
     let listing = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    listing.set_widget_name("jwm-files-comparison-list");
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .child(&listing)
@@ -252,6 +325,29 @@ fn browse_widgets(
             status.set_text(crate::device_release::PREPARING);
         }
     };
+    sync_main.connect_clicked({
+        let (source, state, status, paste) =
+            (source.clone(), state.clone(), status.clone(), paste.clone());
+        move |_| {
+            let main_path = source.borrow().path().clone();
+            navigate(Destination::Visit(main_path), &state, &status, &paste);
+        }
+    });
+    hidden_toggle.connect_toggled({
+        let (state, status, paste) = (state.clone(), status.clone(), paste.clone());
+        move |toggle| {
+            let destination = {
+                let mut state = state.borrow_mut();
+                let show_hidden = toggle.is_active();
+                if state.show_hidden == show_hidden {
+                    return;
+                }
+                state.show_hidden = show_hidden;
+                Destination::Visit(state.path.clone())
+            };
+            navigate(destination, &state, &status, &paste);
+        }
+    });
     for (button, direction) in [(&back, 0), (&forward, 1), (&up, 2), (&reload, 3)] {
         let (state, status, paste) = (state.clone(), status.clone(), paste.clone());
         button.connect_clicked(move |_| {
@@ -343,7 +439,15 @@ fn browse_widgets(
                         paste.set_sensitive(state.parent.is_some() && state.pending.is_none());
                         state.entries = Arc::new(snapshot.entries);
                         let unreadable = snapshot.skipped_entries;
-                        Ok((state.path.clone(), state.entries.clone(), unreadable))
+                        let can_back = state.navigation.back().is_some();
+                        let can_forward = state.navigation.forward().is_some();
+                        Ok((
+                            state.path.clone(),
+                            state.entries.clone(),
+                            unreadable,
+                            can_back,
+                            can_forward,
+                        ))
                     }
                     Err(error) => {
                         if guarded_refresh {
@@ -359,7 +463,9 @@ fn browse_widgets(
                 }
             };
             match update {
-                Ok((committed, entries, unreadable)) => {
+                Ok((committed, entries, unreadable, can_back, can_forward)) => {
+                    back.set_sensitive(can_back);
+                    forward.set_sensitive(can_forward);
                     let text = jwm_file_core::display_native_name(committed.as_os_str());
                     path.set_text(&text);
                     path.set_tooltip_text(Some(&text));

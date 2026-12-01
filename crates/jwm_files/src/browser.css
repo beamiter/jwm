@@ -40,8 +40,19 @@
     font-weight: bold;
 }
 .jwm-browser .jwm-folder-search {
+    background-color: mix(@theme_bg_color, @theme_base_color, .35);
     padding: 5px 8px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+    border-bottom: 1px solid alpha(@theme_fg_color, .11);
+}
+.jwm-browser .jwm-find-status {
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: .92em;
+}
+.jwm-browser .jwm-find-empty {
+    background-color: alpha(#d05848, .16);
+    color: mix(@theme_fg_color, #c24234, .78);
+    font-weight: bold;
 }
 .jwm-browser .jwm-sidebar {
     background-color: mix(@theme_bg_color, @theme_base_color, .22);
@@ -70,6 +81,15 @@
     font-weight: bold;
     box-shadow: inset 3px 0 @theme_selected_bg_color;
 }
+.jwm-browser .jwm-sidebar .jwm-sidebar-action {
+    min-height: 24px;
+    margin: 2px 0 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+}
+.jwm-browser .jwm-sidebar .jwm-sidebar-action:hover {
+    background-color: alpha(@theme_fg_color, .07);
+}
 .jwm-browser .jwm-sidebar expander > title {
     padding: 5px 6px;
     border-radius: 6px;
@@ -84,24 +104,40 @@
     background-color: alpha(@theme_fg_color, .04);
     border-bottom: 1px solid alpha(@theme_fg_color, .1);
 }
-.jwm-browser #jwm-files-list > row {
+.jwm-browser #jwm-files-list > row,
+.jwm-browser #jwm-files-comparison-list > row {
     box-shadow: inset 0 -1px alpha(@theme_fg_color, .07);
 }
 .jwm-browser #jwm-files-grid > child {
     border-radius: 8px;
 }
 .jwm-browser #jwm-files-list > row:hover,
+.jwm-browser #jwm-files-comparison-list > row:hover,
 .jwm-browser #jwm-files-grid > child:hover {
     background-color: alpha(@theme_fg_color, .06);
 }
 .jwm-browser #jwm-files-list > row:selected,
+.jwm-browser #jwm-files-comparison-list > row:selected,
 .jwm-browser #jwm-files-grid > child:selected {
     background-color: alpha(@theme_selected_bg_color, .18);
     color: @theme_text_color;
 }
 .jwm-browser #jwm-files-list > row:selected:focus,
+.jwm-browser #jwm-files-comparison-list > row:selected:focus,
 .jwm-browser #jwm-files-grid > child:selected:focus {
     background-color: alpha(@theme_selected_bg_color, .25);
+}
+.jwm-browser .jwm-entry-hidden {
+    opacity: .64;
+}
+.jwm-browser .jwm-entry-symlink label {
+    font-style: italic;
+}
+.jwm-browser .jwm-entry-cut {
+    opacity: .42;
+}
+.jwm-browser .jwm-numeric {
+    font-feature-settings: "tnum";
 }
 .jwm-browser .jwm-footer {
     background-color: @theme_bg_color;
@@ -110,10 +146,29 @@
 .jwm-browser .jwm-directory-status {
     padding: 5px 12px;
 }
+.jwm-browser .jwm-disk-space {
+    font-size: .92em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background-color: alpha(@theme_fg_color, .06);
+}
 .jwm-browser #jwm-files-selection-summary {
     border-radius: 5px;
     padding: 2px 7px;
     background-color: alpha(@theme_selected_bg_color, .13);
+}
+.jwm-browser .jwm-operation-banner {
+    margin: 0 12px 6px;
+    padding: 4px 8px 4px 10px;
+    border-radius: 6px;
+    background-color: alpha(@theme_selected_bg_color, .1);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .2);
+}
+.jwm-browser .jwm-banner-dismiss {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 2px;
+    border-radius: 5px;
 }
 .jwm-browser .jwm-drop-handle {
     padding: 4px 9px;
@@ -125,9 +180,80 @@
     background-color: alpha(@theme_selected_bg_color, .2);
     border-color: @theme_selected_bg_color;
 }
+.jwm-browser .jwm-dialog-hint {
+    font-size: .92em;
+    color: alpha(@theme_fg_color, .75);
+}
+.jwm-browser .jwm-hint-warning {
+    color: mix(@theme_fg_color, #b8741e, .82);
+}
+.jwm-browser .jwm-hint-error {
+    color: mix(@theme_fg_color, #c94034, .82);
+}
+.jwm-browser .jwm-comparison-pane {
+    border-left: 1px solid alpha(@theme_fg_color, .14);
+}
+.jwm-browser .jwm-comparison-header {
+    background-color: mix(@theme_bg_color, @theme_base_color, .3);
+    padding: 8px 10px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+}
+.jwm-browser .jwm-comparison-path {
+    font-weight: bold;
+    font-size: .94em;
+}
+.jwm-browser .jwm-comparison-result {
+    font-size: .9em;
+    padding: 4px 8px;
+    border-radius: 5px;
+    background-color: alpha(@theme_fg_color, .05);
+}
+.jwm-preview-window .jwm-preview-header {
+    background-color: @theme_bg_color;
+    padding: 10px 14px 8px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .13);
+}
+.jwm-preview-window .jwm-preview-notice {
+    font-size: .94em;
+    color: alpha(@theme_fg_color, .78);
+}
+.jwm-properties-window .jwm-property-card {
+    padding: 12px 14px;
+    border-radius: 8px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .45);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+}
+.jwm-properties-window .jwm-checksum-value {
+    font-size: .9em;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background-color: alpha(@theme_fg_color, .05);
+}
+.jwm-shortcuts-window .jwm-shortcuts-card {
+    padding: 12px 14px;
+    border-radius: 8px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .45);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+}
+.jwm-shortcuts-window .jwm-shortcut-row {
+    padding: 3px 0;
+}
+.jwm-shortcuts-window .jwm-keycap {
+    font-family: monospace;
+    font-size: .88em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background-color: alpha(@theme_fg_color, .09);
+    box-shadow: inset 0 -1px 0 alpha(@theme_fg_color, .16);
+}
 .jwm-browser .jwm-kind-folder { color: mix(@theme_fg_color, #438ac0, .78); }
 .jwm-browser .jwm-kind-archive { color: mix(@theme_fg_color, #b58332, .78); }
 .jwm-browser .jwm-kind-sheet { color: mix(@theme_fg_color, #43886a, .78); }
+.jwm-browser .jwm-kind-code { color: mix(@theme_fg_color, #2f9499, .78); }
+.jwm-browser .jwm-kind-document { color: mix(@theme_fg_color, #c4574c, .76); }
+.jwm-browser .jwm-kind-slides { color: mix(@theme_fg_color, #cc7832, .76); }
+.jwm-browser .jwm-kind-font { color: mix(@theme_fg_color, #6873b0, .74); }
+.jwm-browser .jwm-kind-link { color: mix(@theme_fg_color, #5c7ec2, .74); }
 .jwm-browser .jwm-kind-image,
 .jwm-browser .jwm-kind-video,
 .jwm-browser .jwm-kind-audio { color: mix(@theme_fg_color, #9674b5, .72); }

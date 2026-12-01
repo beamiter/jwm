@@ -150,7 +150,9 @@ fn detail_row(name: &gtk::Label) -> gtk::Box {
     let size = column(SIZE_CHARS, 1.0);
     let time = column(TIME_CHARS, 0.0);
     size.add_css_class("dim-label");
+    size.add_css_class("jwm-numeric");
     time.add_css_class("dim-label");
+    time.add_css_class("jwm-numeric");
     columns(name.upcast_ref(), size.upcast_ref(), time.upcast_ref())
 }
 
@@ -406,6 +408,9 @@ pub(crate) fn factory(
         let targets = folder_targets.clone();
         move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                if let Some(child) = item.child() {
+                    crate::row_model::unbind_cut_visual(&child);
+                }
                 targets.unbind(item);
             }
         }
@@ -414,6 +419,9 @@ pub(crate) fn factory(
         let targets = folder_targets.clone();
         move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                if let Some(child) = item.child() {
+                    crate::row_model::unbind_cut_visual(&child);
+                }
                 targets.teardown(item);
             }
         }
@@ -444,23 +452,41 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     let Some(name) = icon.next_sibling().and_downcast::<gtk::Label>() else {
         return;
     };
+    if row.hidden {
+        child.add_css_class("jwm-entry-hidden");
+    } else {
+        child.remove_css_class("jwm-entry-hidden");
+    }
+    if row.kind == FileKind::Symlink {
+        child.add_css_class("jwm-entry-symlink");
+    } else {
+        child.remove_css_class("jwm-entry-symlink");
+    }
+    crate::row_model::bind_cut_visual(child, &row.path);
     row.icon.apply(&icon);
     name.set_text(&row.list_label());
     name.set_tooltip_text(Some(&row.name));
     if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>() {
-        let display_size = row
-            .bytes
-            .filter(|_| row.kind == FileKind::Regular)
+        let regular_bytes = row.bytes.filter(|_| row.kind == FileKind::Regular);
+        let display_size = regular_bytes
             .map(|bytes| glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS));
         size.set_text(display_size.as_deref().unwrap_or("—"));
+        let size_tip = regular_bytes.map(|bytes| format!("{bytes} 字节"));
+        size.set_tooltip_text(size_tip.as_deref());
         if let Some(time) = size.next_sibling().and_downcast::<gtk::Label>() {
-            let modified = row.modified.and_then(format_modified);
+            let modified = row
+                .modified
+                .and_then(|t| format_modified(t, "%Y-%m-%d %H:%M"));
+            let full_modified = row
+                .modified
+                .and_then(|t| format_modified(t, "%Y-%m-%d %H:%M:%S"));
             time.set_text(modified.as_deref().unwrap_or("—"));
+            time.set_tooltip_text(full_modified.as_deref());
         }
     }
 }
 
-fn format_modified(time: SystemTime) -> Option<glib::GString> {
+fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
         Err(error) => {
@@ -470,6 +496,6 @@ fn format_modified(time: SystemTime) -> Option<glib::GString> {
     };
     glib::DateTime::from_unix_local(seconds)
         .ok()?
-        .format("%Y-%m-%d %H:%M")
+        .format(format)
         .ok()
 }

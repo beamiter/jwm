@@ -22,11 +22,16 @@ impl EmptyFolder {
         title.add_css_class("title-3");
         title.set_margin_bottom(5);
         panel.append(&title);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::Center);
         let create = gtk::Button::with_label("新建文件夹");
         create.add_css_class("suggested-action");
-        create.set_halign(gtk::Align::Center);
         create.set_action_name(Some("win.new-folder"));
-        panel.append(&create);
+        actions.append(&create);
+        let create_file = gtk::Button::with_label("新建文件");
+        create_file.set_action_name(Some("win.new-file"));
+        actions.append(&create_file);
+        panel.append(&actions);
         let show_hidden = gtk::Button::with_label("显示隐藏项");
         show_hidden.add_css_class("flat");
         show_hidden.set_halign(gtk::Align::Center);

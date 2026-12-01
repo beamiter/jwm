@@ -102,6 +102,21 @@ pub(super) fn clipboard_source_paths(buffer: &CopyBuffer) -> Vec<PathBuf> {
     }
 }
 
+pub(super) fn sync_cut_visuals(buffer: &CopyBuffer) {
+    let paths = match buffer.borrow().as_ref() {
+        Some(StoredCopy::Cut(source, _)) => {
+            std::iter::once(source.path.join(&source.name)).collect()
+        }
+        Some(StoredCopy::Selection(source, SelectionIntent::Cut)) => source
+            .rows
+            .iter()
+            .map(|row| source.path.join(&row.name))
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    };
+    crate::row_model::sync_cut_paths(paths);
+}
+
 pub(super) fn release_clipboard_on_mount(
     buffer: &CopyBuffer,
     clipboard: &gtk::gdk::Clipboard,
@@ -112,6 +127,7 @@ pub(super) fn release_clipboard_on_mount(
         .any(|path| under(path))
     {
         buffer.take();
+        sync_cut_visuals(buffer);
         system_transfer::clear_owned(clipboard);
     }
 }
@@ -161,6 +177,7 @@ fn stash(
         Ok(picked) => picked,
         Err(error) => {
             buffer.replace(None);
+            sync_cut_visuals(buffer);
             system_transfer::clear_owned(&clipboard);
             notice(status, &error);
             return;
@@ -207,6 +224,7 @@ fn stash(
         Ok(()) => {
             let tree = matches!(&stored, StoredCopy::Tree(_));
             buffer.replace(Some(stored));
+            sync_cut_visuals(buffer);
             if cut {
                 notice(status, &format!("已剪切：{detail}。粘贴后才会移动。"));
             } else if tree {
@@ -217,6 +235,7 @@ fn stash(
         }
         Err(error) => {
             buffer.replace(None);
+            sync_cut_visuals(buffer);
             system_transfer::clear_owned(&clipboard);
             notice(status, error);
         }
@@ -384,6 +403,7 @@ fn paste_with_mode(
                 // must not be a latent cut that a later Ctrl+V could move.
                 if dispatch_regular_copy(state, status, parent, path, source, true) {
                     buffer.replace(None);
+                    sync_cut_visuals(buffer);
                 }
             } else if mode != PasteMode::Main {
                 notice(status, "此剪切项目只支持粘贴到主文件列表。");
@@ -394,6 +414,7 @@ fn paste_with_mode(
                 // using the same cut. A failed move requires a fresh selection.
                 if paste_move(state, status, parent, path, source, kind) {
                     buffer.replace(None);
+                    sync_cut_visuals(buffer);
                 }
             }
             return;
@@ -438,6 +459,7 @@ fn paste_with_mode(
                 && intent == SelectionIntent::Cut
             {
                 buffer.replace(None);
+                sync_cut_visuals(buffer);
             }
             return;
         }
@@ -1697,6 +1719,8 @@ pub(super) fn install(
     let trash = gio::Menu::new();
     let transfers = gio::Menu::new();
 
+    files.append(Some("新建文件夹…（Ctrl+Shift+N）"), Some("win.new-folder"));
+    files.append(Some("新建文件…（Ctrl+Alt+N）"), Some("win.new-file"));
     files.append(Some("打开选中项目"), Some("win.open-selection"));
     files.append(Some("打开方式…（Ctrl+Alt+O）"), Some("win.open-with"));
     files.append(Some("快速预览（空格）"), Some("win.quick-preview"));
@@ -1842,6 +1866,7 @@ pub(super) fn install(
     tools.append_submenu(Some("传输与记录"), &transfers);
     crate::default_handler_ui::install(window);
     tools.append(Some("默认文件管理器…"), Some("win.folder-default"));
+    tools.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
     menu.append_section(None, &tools);
     menu_button.set_menu_model(Some(&menu));
     crate::recently_closed_menu::install(menu_button, &recent_closed, state);

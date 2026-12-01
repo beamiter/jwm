@@ -82,6 +82,11 @@ pub(crate) enum Destination {
         path: PathBuf,
         parent: Arc<DirectoryHandle>,
     },
+    RefreshReveal {
+        path: PathBuf,
+        parent: Arc<DirectoryHandle>,
+        name: OsString,
+    },
     NewTab {
         directory: ListedDirectory,
         origin: crate::tabs::TabId,
@@ -111,7 +116,8 @@ impl Destination {
             Self::Visit(path)
             | Self::Parent { path, .. }
             | Self::History { path, .. }
-            | Self::Refresh { path, .. } => path,
+            | Self::Refresh { path, .. }
+            | Self::RefreshReveal { path, .. } => path,
             Self::Observed(directory) | Self::ObservedOutputs { directory, .. } => &directory.path,
             Self::NewTab { directory, .. } => &directory.path,
             Self::NewTabs { first, .. } => first.path(),
@@ -126,6 +132,7 @@ impl Destination {
             Self::ObservedOutputs { entries, .. } => entries
                 .iter()
                 .any(|entry| entry.name.as_encoded_bytes().first() == Some(&b'.')),
+            Self::RefreshReveal { name, .. } => name.as_encoded_bytes().first() == Some(&b'.'),
             _ => false,
         }
     }
@@ -224,7 +231,8 @@ impl Navigation {
                 directory: ObservedDirectory { path, .. },
                 ..
             }
-            | Destination::Refresh { path, .. } => {
+            | Destination::Refresh { path, .. }
+            | Destination::RefreshReveal { path, .. } => {
                 if let Some(selected) = self.selected {
                     if self.visits[selected].path == path {
                         return true;

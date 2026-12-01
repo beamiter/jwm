@@ -59,6 +59,9 @@ pub(crate) fn new(
         let (targets, thumbnails) = (targets.clone(), thumbnails.clone());
         move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                if let Some(child) = item.child() {
+                    crate::row_model::unbind_cut_visual(&child);
+                }
                 thumbnails.unbind(item);
                 if let Some(targets) = &targets {
                     targets.unbind(item);
@@ -66,13 +69,19 @@ pub(crate) fn new(
             }
         }
     });
-    if let Some(targets) = targets {
-        factory.connect_teardown(move |_, object| {
+    factory.connect_teardown({
+        let targets = targets.clone();
+        move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
-                targets.teardown(item);
+                if let Some(child) = item.child() {
+                    crate::row_model::unbind_cut_visual(&child);
+                }
+                if let Some(targets) = &targets {
+                    targets.teardown(item);
+                }
             }
-        });
-    }
+        }
+    });
     factory.connect_bind({
         let thumbnails = thumbnails.clone();
         move |_, object| {
@@ -86,6 +95,17 @@ pub(crate) fn new(
                 return;
             };
             let shown = row.borrow::<RowPresentation>();
+            if shown.hidden {
+                tile.add_css_class("jwm-entry-hidden");
+            } else {
+                tile.remove_css_class("jwm-entry-hidden");
+            }
+            if shown.kind == FileKind::Symlink {
+                tile.add_css_class("jwm-entry-symlink");
+            } else {
+                tile.remove_css_class("jwm-entry-symlink");
+            }
+            crate::row_model::bind_cut_visual(tile.upcast_ref(), &shown.path);
             if let Some(image) = tile.first_child().and_downcast::<gtk::Image>() {
                 shown.icon.apply(&image);
                 if shown.kind == FileKind::Regular {

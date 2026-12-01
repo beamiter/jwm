@@ -20,12 +20,17 @@ fn create_menu(
     let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
     popup.set_widget_name("jwm-files-folder-menu");
     popup.set_parent(view);
-    for (name, label) in [
-        ("paste-file", "粘贴"),
-        ("new-folder", "新建文件夹"),
-        ("refresh", "刷新"),
-    ] {
-        menu.append(Some(label), Some(&format!("folder.{name}")));
+    let create_section = gio::Menu::new();
+    let tools_section = gio::Menu::new();
+    let entries: &[(&str, &str, &gio::Menu)] = &[
+        ("paste-file", "粘贴", &create_section),
+        ("new-folder", "新建文件夹", &create_section),
+        ("new-file", "新建文件…", &create_section),
+        ("folder-terminal", "在此处打开终端", &tools_section),
+        ("refresh", "刷新", &tools_section),
+    ];
+    for &(name, label, section) in entries {
+        section.append(Some(label), Some(&format!("folder.{name}")));
         let action = gio::SimpleAction::new(name, None);
         let (popup, view, views, state, model, scope) = (
             popup.downgrade(),
@@ -56,6 +61,8 @@ fn create_menu(
         });
         actions.add_action(&action);
     }
+    menu.append_section(None, &create_section);
+    menu.append_section(None, &tools_section);
     popup.insert_action_group("folder", Some(&actions));
     popup.set_menu_model(Some(&menu));
     popup.connect_closed({

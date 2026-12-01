@@ -653,6 +653,8 @@ mod tests {
                 local_parent: None,
                 #[cfg(target_os = "linux")]
                 local_watch: None,
+                #[cfg(target_os = "linux")]
+                storage_space: None,
             })
         }
     }
@@ -987,6 +989,8 @@ mod tests {
                     local_parent: None,
                     #[cfg(target_os = "linux")]
                     local_watch: None,
+                    #[cfg(target_os = "linux")]
+                    storage_space: None,
                 })
             }
         }
@@ -1084,6 +1088,8 @@ mod tests {
                     local_parent: None,
                     #[cfg(target_os = "linux")]
                     local_watch: None,
+                    #[cfg(target_os = "linux")]
+                    storage_space: None,
                 })
             }
         }
@@ -1253,6 +1259,8 @@ mod tests {
                     local_parent: None,
                     #[cfg(target_os = "linux")]
                     local_watch: None,
+                    #[cfg(target_os = "linux")]
+                    storage_space: None,
                 })
             }
 

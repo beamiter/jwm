@@ -36,7 +36,7 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
 pub(super) fn run(
     initial: PathBuf,
     home: &Path,
-    special: &[(glib::UserDirectory, Option<PathBuf>); 2],
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
     session: Option<JwmSession>,
 ) -> glib::ExitCode {
     if let Err(error) = gtk::init() {
@@ -101,7 +101,7 @@ fn run_on_display(
     args: &[OsString],
     scope: &[OsString; 3],
     home: &Path,
-    special: &[(glib::UserDirectory, Option<PathBuf>); 2],
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
 ) -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id(crate::APP_ID)
@@ -115,7 +115,7 @@ fn run_on_display(
             session.take();
         }
     });
-    let (home, special, scope) = (home.to_path_buf(), special.clone(), scope.clone());
+    let (home, special, scope) = (home.to_path_buf(), special.to_vec(), scope.clone());
     app.connect_command_line(move |app, command| {
         // The sender resolved relative paths against its own cwd before
         // releasing that directory. GApplication forwards native byte strings.

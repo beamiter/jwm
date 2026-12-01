@@ -9,6 +9,7 @@ mod breadcrumb;
 mod browser_chrome;
 mod browser_launch;
 mod browser_toolbar;
+mod checksum_ui;
 mod comparison;
 mod context_scope;
 mod copy_journal_ui;
@@ -80,6 +81,7 @@ mod selection_summary;
 #[cfg(all(test, target_os = "linux"))]
 mod selection_summary_acceptance;
 mod session_ui;
+mod shortcuts_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod sortable_headings_acceptance;
 mod system_transfer;
@@ -112,6 +114,8 @@ mod trash_ui;
 mod trash_undo_ui;
 #[cfg(target_os = "linux")]
 mod tree;
+#[cfg(all(test, target_os = "linux"))]
+mod ui_evolution_acceptance;
 mod view_preferences;
 #[cfg(all(test, target_os = "linux"))]
 mod view_preferences_acceptance;
@@ -159,6 +163,7 @@ struct Browser {
     entries: Arc<Vec<FileEntry>>,
     parent: Option<Arc<DirectoryHandle>>,
     selection_summary: gtk::Label,
+    disk_space: gtk::Label,
     selection_epoch: Rc<Cell<u64>>,
     mutation: Option<MutationWork>,
     transfer_queue: transfer_queue::Queue,
@@ -182,7 +187,9 @@ impl Browser {
         self.pending.as_ref().map_or_else(
             || self.current_tab_destination(),
             |(_, destination)| match destination {
-                Destination::Refresh { path, .. } => Destination::Visit(path.clone()),
+                Destination::Refresh { path, .. } | Destination::RefreshReveal { path, .. } => {
+                    Destination::Visit(path.clone())
+                }
                 Destination::NewTab { .. }
                 | Destination::NewTabs { .. }
                 | Destination::RevealTab { .. } => self.current_tab_destination(),
@@ -203,6 +210,16 @@ impl Browser {
             path: self.path().clone(),
             parent: parent.clone(),
         })
+    }
+
+    fn refresh_reveal_destination(&self, name: OsString) -> Option<Destination> {
+        self.parent
+            .as_ref()
+            .map(|parent| Destination::RefreshReveal {
+                path: self.path().clone(),
+                parent: parent.clone(),
+                name,
+            })
     }
 
     fn parent_destination(&self) -> Option<Destination> {
@@ -242,6 +259,7 @@ impl Browser {
         self.parent = None;
         self.active_scan = None;
         selection_summary::hide(&self.selection_summary);
+        self.disk_space.set_visible(false);
     }
 
     fn requested_path(&self) -> &Path {
@@ -395,6 +413,7 @@ enum MutationOutcome {
     FileOperation,
     ArchiveOutput(OsString),
     NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
+    NewFile(jwm_file_core::MakeDirectoryOutcome, OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
     MoveWithStaging(PathBuf),
@@ -436,16 +455,79 @@ enum MutationOutcome {
 #[derive(Clone)]
 enum Mutation {
     NewFolder,
+    NewFile,
     Rename {
         source: OsString,
         identity: FileIdentity,
+        kind: FileKind,
     },
+}
+
+fn format_create_error(error: jwm_file_core::MakeDirectoryError) -> String {
+    match error {
+        jwm_file_core::MakeDirectoryError::InvalidName => {
+            "名称无效，请输入单个名称且不要包含 /。".to_string()
+        }
+        jwm_file_core::MakeDirectoryError::ParentChanged => {
+            "当前目录已变化，未执行操作。".to_string()
+        }
+        jwm_file_core::MakeDirectoryError::Io(ref inner)
+            if inner.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            "已存在同名项目，未覆盖。".to_string()
+        }
+        jwm_file_core::MakeDirectoryError::Io(ref inner)
+            if inner.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            "没有在此目录写入的权限。".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn format_rename_error(error: RenameError) -> String {
+    match error {
+        RenameError::InvalidName => "名称无效，请输入单个名称且不要包含 /。".to_string(),
+        RenameError::ParentChanged | RenameError::SourceChanged => {
+            "原目录或所选项目已变化，未执行重命名。".to_string()
+        }
+        RenameError::Io(ref inner) if inner.kind() == std::io::ErrorKind::AlreadyExists => {
+            "目标名称已被占用，未覆盖。".to_string()
+        }
+        RenameError::Io(ref inner) if inner.kind() == std::io::ErrorKind::PermissionDenied => {
+            "没有在此目录重命名的权限。".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn rename_selection_end(name: &str, kind: FileKind) -> i32 {
+    if kind == FileKind::Directory {
+        return -1;
+    }
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if let Some(stem) = lower.strip_suffix(suffix)
+            && !stem.is_empty()
+            && stem != "."
+        {
+            return name[..stem.len()].chars().count() as i32;
+        }
+    }
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        return name[..dot].chars().count() as i32;
+    }
+    -1
 }
 
 impl Mutation {
     fn operation(&self) -> &'static str {
         match self {
             Self::NewFolder => "创建文件夹",
+            Self::NewFile => "创建文件",
             Self::Rename { .. } => "重命名",
         }
     }
@@ -453,7 +535,16 @@ impl Mutation {
     fn title(&self) -> &'static str {
         match self {
             Self::NewFolder => "JWM Files · New Folder",
+            Self::NewFile => "JWM Files · New File",
             Self::Rename { .. } => "JWM Files · Rename",
+        }
+    }
+
+    fn placeholder(&self) -> &'static str {
+        match self {
+            Self::NewFolder => "输入新文件夹名称",
+            Self::NewFile => "输入新文件名称（例如 notes.txt）",
+            Self::Rename { .. } => "输入新名称",
         }
     }
 
@@ -467,11 +558,17 @@ impl Mutation {
             Self::NewFolder => parent
                 .create_directory_synced_at(path, name)
                 .map(|outcome| MutationOutcome::NewFolder(outcome, name.to_os_string()))
-                .map_err(|e| e.to_string()),
-            Self::Rename { source, identity } => parent
+                .map_err(format_create_error),
+            Self::NewFile => parent
+                .create_file_synced_at(path, name)
+                .map(|outcome| MutationOutcome::NewFile(outcome, name.to_os_string()))
+                .map_err(format_create_error),
+            Self::Rename {
+                source, identity, ..
+            } => parent
                 .rename_child_recorded(path, source, *identity, name)
                 .map(MutationOutcome::Rename)
-                .map_err(|e| e.to_string()),
+                .map_err(format_rename_error),
         }
     }
 }
@@ -541,7 +638,7 @@ fn show_name_dialog(
     status: &gtk::Label,
     mutation: Mutation,
 ) {
-    let (path, parent) = {
+    let (path, parent, existing_names, show_hidden) = {
         let mut browser = state.borrow_mut();
         if browser.mutation.is_some() || browser.dialog_open {
             status.set_text("正在处理文件，请稍候。");
@@ -555,36 +652,52 @@ fn show_name_dialog(
             activation.cancel.cancel();
         }
         browser.dialog_open = true;
-        (browser.path().clone(), parent)
+        let existing: std::collections::HashSet<OsString> = browser
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        (
+            browser.path().clone(),
+            parent,
+            existing,
+            browser.show_hidden,
+        )
     };
     let dialog = gtk::Dialog::builder()
         .title(mutation.title())
         .transient_for(window)
         .modal(true)
+        .default_width(420)
         .build();
+    dialog.add_css_class("jwm-browser");
     dialog.add_button("取消", gtk::ResponseType::Cancel);
-    dialog.add_button(mutation.operation(), gtk::ResponseType::Accept);
+    let accept = dialog.add_button(mutation.operation(), gtk::ResponseType::Accept);
+    accept.add_css_class("suggested-action");
     dialog.set_default_response(gtk::ResponseType::Accept);
     let content = dialog.content_area();
-    content.set_margin_start(16);
-    content.set_margin_end(16);
-    content.set_margin_top(12);
-    content.set_margin_bottom(12);
-    content.set_spacing(8);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_spacing(10);
     let where_label = gtk::Label::new(Some(&format!(
         "位置：{}",
         jwm_file_core::display_native_name(path.as_os_str())
     )));
-    where_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    where_label.add_css_class("dim-label");
+    where_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     where_label.set_xalign(0.0);
     content.append(&where_label);
     let name = gtk::Entry::builder()
-        .placeholder_text("输入名称")
+        .placeholder_text(mutation.placeholder())
         .activates_default(true)
         .build();
-    if let Mutation::Rename { source, .. } = &mutation {
+    let mut selection_end = -1;
+    let rename_source = if let Mutation::Rename { source, kind, .. } = &mutation {
         if let Some(initial) = source.to_str() {
             name.set_text(initial);
+            selection_end = rename_selection_end(initial, *kind);
         } else {
             let original = gtk::Label::new(Some(&format!(
                 "原名：{}",
@@ -594,8 +707,55 @@ fn show_name_dialog(
             original.set_xalign(0.0);
             content.append(&original);
         }
-    }
+        Some(source.clone())
+    } else {
+        None
+    };
     content.append(&name);
+    let hint = gtk::Label::new(None);
+    hint.set_widget_name("jwm-files-name-hint");
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.add_css_class("jwm-dialog-hint");
+    hint.set_visible(false);
+    content.append(&hint);
+    {
+        let hint = hint.downgrade();
+        let existing_names = Rc::new(existing_names);
+        name.connect_changed(move |entry| {
+            let Some(hint) = hint.upgrade() else { return };
+            let text = entry.text();
+            let raw = text.as_str();
+            let os = std::ffi::OsStr::new(raw);
+            let (message, class) = if raw.is_empty() {
+                (None, None)
+            } else if raw == "." || raw == ".." || raw.contains('/') || raw.contains('\0') {
+                (
+                    Some("名称不能包含 /，也不能为 . 或 .."),
+                    Some("jwm-hint-error"),
+                )
+            } else if existing_names.contains(os) && rename_source.as_deref() != Some(os) {
+                (
+                    Some("当前目录已有同名项目，提交不会覆盖。"),
+                    Some("jwm-hint-warning"),
+                )
+            } else if raw.starts_with('.') && !show_hidden {
+                (
+                    Some("以 . 开头的名称为隐藏项目，创建后会自动显示隐藏项。"),
+                    None,
+                )
+            } else {
+                (None, None)
+            };
+            hint.remove_css_class("jwm-hint-error");
+            hint.remove_css_class("jwm-hint-warning");
+            if let Some(class) = class {
+                hint.add_css_class(class);
+            }
+            hint.set_text(message.unwrap_or(""));
+            hint.set_visible(message.is_some());
+        });
+    }
     let (state, status) = (state.clone(), status.clone());
     let name_for_response = name.clone();
     dialog.connect_response(move |dialog, decision| {
@@ -649,7 +809,7 @@ fn show_name_dialog(
     });
     dialog.present();
     name.grab_focus();
-    name.select_region(0, -1);
+    name.select_region(0, selection_end);
 }
 
 fn start_scan(state: &Shared, path: PathBuf, address: &gtk::Entry, status: &gtk::Label) {
@@ -741,12 +901,14 @@ fn request_directory_scan(
                         )
                     }
                 },
-                Destination::Refresh { parent, .. } => browser.worker.submit_refresh_ordered(
-                    path.clone(),
-                    parent.clone(),
-                    options,
-                    browser.order,
-                ),
+                Destination::Refresh { parent, .. } | Destination::RefreshReveal { parent, .. } => {
+                    browser.worker.submit_refresh_ordered(
+                        path.clone(),
+                        parent.clone(),
+                        options,
+                        browser.order,
+                    )
+                }
                 Destination::NewTab { directory, .. } => browser
                     .worker
                     .submit_listed_directory_ordered(directory.clone(), options, browser.order),
@@ -804,8 +966,12 @@ fn place_locations(
     let mut locations = vec![("主目录", home.to_path_buf())];
     for (kind, path) in special {
         let label = match kind {
+            glib::UserDirectory::Desktop => "桌面",
             glib::UserDirectory::Documents => "文档",
             glib::UserDirectory::Downloads => "下载",
+            glib::UserDirectory::Pictures => "图片",
+            glib::UserDirectory::Music => "音乐",
+            glib::UserDirectory::Videos => "视频",
             _ => continue,
         };
         if let Some(path) = path
@@ -1273,6 +1439,7 @@ fn open_window_for_tabs(
     sidebar.add_css_class("jwm-sidebar");
     sidebar.append(&browser_chrome::section_title("位置"));
     sidebar.append(&places);
+    sidebar.append(&browser_chrome::trash_shortcut());
     sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panes.set_start_child(Some(&sidebar));
     let comparison_split = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -1315,26 +1482,54 @@ fn open_window_for_tabs(
     status.set_xalign(0.0);
     status.set_hexpand(true);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let disk_space = gtk::Label::new(None);
+    disk_space.set_widget_name("jwm-files-disk-space");
+    disk_space.add_css_class("dim-label");
+    disk_space.add_css_class("jwm-disk-space");
+    disk_space.add_css_class("jwm-numeric");
+    disk_space.set_visible(false);
     let summary = selection_summary::new_label();
     let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     footer.add_css_class("jwm-footer");
-    let directory_status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let directory_status = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     directory_status.add_css_class("jwm-directory-status");
     directory_status.append(&status);
+    directory_status.append(&disk_space);
     directory_status.append(&summary);
     if drop_copy_ui::available() {
         directory_status.append(&drop_strip);
     }
     footer.append(&directory_status);
+    let operation_banner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    operation_banner.add_css_class("jwm-operation-banner");
+    operation_banner.set_visible(false);
     let copy_status = gtk::Label::new(None);
     copy_status.set_widget_name("jwm-files-operation-status");
     copy_status.set_xalign(0.0);
-    copy_status.set_margin_start(12);
-    copy_status.set_margin_end(12);
-    copy_status.set_margin_bottom(6);
+    copy_status.set_hexpand(true);
     copy_status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     copy_status.set_visible(false);
-    footer.append(&copy_status);
+    copy_status
+        .bind_property("visible", &operation_banner, "visible")
+        .sync_create()
+        .build();
+    let dismiss_notice = gtk::Button::from_icon_name("window-close-symbolic");
+    dismiss_notice.set_widget_name("jwm-files-operation-dismiss");
+    dismiss_notice.add_css_class("flat");
+    dismiss_notice.add_css_class("jwm-banner-dismiss");
+    dismiss_notice.set_tooltip_text(Some("关闭提示"));
+    browser_chrome::accessible_text(&dismiss_notice, "关闭提示", None);
+    {
+        let status = copy_status.downgrade();
+        dismiss_notice.connect_clicked(move |_| {
+            if let Some(status) = status.upgrade() {
+                copy_ui::notice(&status, "");
+            }
+        });
+    }
+    operation_banner.append(&copy_status);
+    operation_banner.append(&dismiss_notice);
+    footer.append(&operation_banner);
     let transfer_panel = transfer_progress::Panel::new(&footer);
     layout.append(&footer);
     window.set_child(Some(&layout));
@@ -1368,6 +1563,7 @@ fn open_window_for_tabs(
         entries: Arc::default(),
         parent: None,
         selection_summary: summary.clone(),
+        disk_space: disk_space.clone(),
         selection_epoch,
         mutation: None,
         transfer_queue: transfer_queue::Queue::default(),
@@ -1595,6 +1791,7 @@ fn open_window_for_tabs(
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);
+    shortcuts_ui::install(app, &window);
     copy_journal_ui::install(&window);
     move_intent_ui::install(&window, &state, &status);
     trash_ui::install(&window);
@@ -1603,8 +1800,6 @@ fn open_window_for_tabs(
     trash_undo_ui::install(&window, &state, &copy_status);
     if drop_copy_ui::available() {
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
-        // The empty-folder panel is a sibling of the views; both must
-        // route external drops to the same viewport controller.
         system_transfer::install_drop(&primary_overlay, &state, &copy_status);
         drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
         if let Some(targets) = folder_drop_tiles {
@@ -1896,6 +2091,18 @@ fn open_window_for_tabs(
     });
     window.add_action(&mkdir_action);
     app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
+    let mkfile_action = gtk::gio::SimpleAction::new("new-file", None);
+    let weak_window = window.downgrade();
+    let (mkfile_state, mkfile_status) = (state.clone(), status.clone());
+    mkfile_action.connect_activate(move |_, _| {
+        if let Some(window) = weak_window.upgrade()
+            && !comparison::has_focus(&window)
+        {
+            show_name_dialog(&window, &mkfile_state, &mkfile_status, Mutation::NewFile);
+        }
+    });
+    window.add_action(&mkfile_action);
+    app.set_accels_for_action("win.new-file", &["<Control><Alt>n"]);
     let rename = gtk::gio::SimpleAction::new("rename", None);
     let weak_window = window.downgrade();
     let (rename_state, rename_status) = (state.clone(), status.clone());
@@ -1925,14 +2132,18 @@ fn open_window_for_tabs(
             browser
                 .entries
                 .get(rename_selection.selected() as usize)
-                .and_then(|entry| Some((entry.name.clone(), entry.identity?)))
+                .and_then(|entry| Some((entry.name.clone(), entry.identity?, entry.kind)))
         };
-        if let Some((source, identity)) = target {
+        if let Some((source, identity, kind)) = target {
             show_name_dialog(
                 &window,
                 &rename_state,
                 &rename_status,
-                Mutation::Rename { source, identity },
+                Mutation::Rename {
+                    source,
+                    identity,
+                    kind,
+                },
             );
         } else {
             rename_status.set_text("请先选择一个项目。");
@@ -2383,6 +2594,19 @@ fn open_window_for_tabs(
                     } else {
                         None
                     };
+                    let created_rows = match &requested {
+                        Destination::RefreshReveal { name, .. }
+                            if snapshot.local_parent.is_some() =>
+                        {
+                            selection::reveal_rows(
+                                &snapshot.entries,
+                                browser.order,
+                                std::slice::from_ref(name),
+                                |_| true,
+                            )
+                        }
+                        _ => None,
+                    };
                     let exited_rows = match &requested {
                         Destination::Parent {
                             child, identity, ..
@@ -2551,6 +2775,26 @@ fn open_window_for_tabs(
                     browser.entries = Arc::new(snapshot.entries);
                     browser.committed_order = browser.order;
                     browser.parent = snapshot.local_parent;
+                    if let Some(space) = snapshot.storage_space {
+                        let available = glib::format_size_full(
+                            space.available_bytes,
+                            glib::FormatSizeFlags::IEC_UNITS,
+                        );
+                        let total = glib::format_size_full(
+                            space.total_bytes,
+                            glib::FormatSizeFlags::IEC_UNITS,
+                        );
+                        let used = space.total_bytes.saturating_sub(space.available_bytes);
+                        let used_pct =
+                            ((u128::from(used) * 100) / u128::from(space.total_bytes)).min(100);
+                        browser.disk_space.set_text(&format!("可用 {available}"));
+                        browser.disk_space.set_tooltip_text(Some(&format!(
+                            "可用：{available} / 总计：{total}（已用 {used_pct}%）"
+                        )));
+                        browser.disk_space.set_visible(true);
+                    } else {
+                        browser.disk_space.set_visible(false);
+                    }
                     if includes_hidden_outputs {
                         browser.show_hidden = true;
                         reveal_hidden_outputs = true;
@@ -2580,7 +2824,7 @@ fn open_window_for_tabs(
                             ));
                         }
                     } else {
-                        if let Some((anchor, rows)) = output_rows.or(exited_rows) {
+                        if let Some((anchor, rows)) = output_rows.or(exited_rows).or(created_rows) {
                             restore_selection = None;
                             restore_scroll = None;
                             reveal_selection = Some((None, anchor, rows, id));
@@ -2599,7 +2843,7 @@ fn open_window_for_tabs(
                     address.set_text(&native_path::path_text(browser.path()).0);
                     let failed_background = matches!(&requested, Destination::RevealTab { .. });
                     match requested {
-                        Destination::Refresh { .. } => {
+                        Destination::Refresh { .. } | Destination::RefreshReveal { .. } => {
                             browser.invalidate_directory();
                             drop(browser.worker.release_directory());
                             selection.set_selected(gtk::INVALID_LIST_POSITION);
@@ -2857,13 +3101,15 @@ fn open_window_for_tabs(
             let mut tree = None;
             let mut actual_target = work.directory_identity;
             let mut archive_output = None;
+            let mut created_output: Option<OsString> = None;
             let mut managed_copy = None;
             let mut move_status = None;
             let mut trash_unverified = None;
             let result = result.map(|outcome| match outcome {
                 MutationOutcome::Rename(receipt) => {
                     browser.rename_undo = receipt.map(|receipt| RenameUndo::Single {
-                        path: work.path.clone(), receipt: Arc::new(receipt),
+                        path: work.path.clone(),
+                        receipt: Arc::new(receipt),
                     });
                     None
                 }
@@ -2876,7 +3122,7 @@ fn open_window_for_tabs(
                     if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
                         outcome
                     {
-                        let target = trash_ui::display_path(work.path.join(name).as_os_str());
+                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
                         copy_ui::notice(
                             &copy_status,
                             &format!(
@@ -2884,10 +3130,27 @@ fn open_window_for_tabs(
                             ),
                         );
                     }
+                    created_output = Some(name);
+                    None
+                }
+                MutationOutcome::NewFile(outcome, name) => {
+                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
+                        outcome
+                    {
+                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
+                        copy_ui::notice(
+                            &copy_status,
+                            &format!(
+                                "文件已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
+                            ),
+                        );
+                    }
+                    created_output = Some(name);
                     None
                 }
                 MutationOutcome::ArchiveOutput(name) => {
-                    archive_output = Some(work.path.join(name));
+                    archive_output = Some(work.path.join(&name));
+                    created_output = Some(name);
                     None
                 }
                 MutationOutcome::CopyAsSibling(name) => Some(name),
@@ -3050,7 +3313,10 @@ fn open_window_for_tabs(
             if should_refresh && refresh_batch {
                 match result {
                     Ok(_) => {
-                        if let Some(target) = browser.refresh_destination() {
+                        let target = created_output
+                            .and_then(|name| browser.refresh_reveal_destination(name))
+                            .or_else(|| browser.refresh_destination());
+                        if let Some(target) = target {
                             browser.wake.signal();
                             drop(browser);
                             request_directory_scan(
@@ -3236,8 +3502,12 @@ fn main() -> glib::ExitCode {
     // GLib may consult the desktop's XDG user-directories file on first use.
     // Do so once before GTK event processing, not on the navigation path.
     let special = [
+        glib::UserDirectory::Desktop,
         glib::UserDirectory::Documents,
         glib::UserDirectory::Downloads,
+        glib::UserDirectory::Pictures,
+        glib::UserDirectory::Music,
+        glib::UserDirectory::Videos,
     ]
     .map(|kind| (kind, glib::user_special_dir(kind)));
     view_preferences::initialize();
@@ -3256,7 +3526,7 @@ fn main() -> glib::ExitCode {
                 app,
                 copy_buffer.clone(),
                 home.clone(),
-                special.clone(),
+                special.to_vec(),
                 activated,
             )
         });
@@ -3322,6 +3592,51 @@ mod activation_tests {
                 ("根目录", PathBuf::from("/")),
             ]
         );
+    }
+
+    #[test]
+    fn desktop_places_include_standard_xdg_directories_and_smart_rename_stem() {
+        use glib::UserDirectory::{Desktop, Documents, Downloads, Music, Pictures, Videos};
+        let home = Path::new("/home/example");
+        let actual = place_locations(
+            home,
+            &[
+                (Desktop, Some(home.join("Desktop"))),
+                (Documents, Some(home.join("Documents"))),
+                (Downloads, Some(home.join("Downloads"))),
+                (Pictures, Some(home.join("Pictures"))),
+                (Music, Some(home.join("Music"))),
+                (Videos, Some(home.join("Videos"))),
+            ],
+        );
+        let labels: Vec<_> = actual.iter().map(|(label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "主目录",
+                "桌面",
+                "文档",
+                "下载",
+                "图片",
+                "音乐",
+                "视频",
+                "根目录"
+            ]
+        );
+        assert_eq!(rename_selection_end("report.txt", FileKind::Regular), 6);
+        assert_eq!(rename_selection_end("年度报告.docx", FileKind::Regular), 4);
+        assert_eq!(
+            rename_selection_end("archive.2026.tar.gz", FileKind::Regular),
+            12
+        );
+        assert_eq!(rename_selection_end("backup.TAR.XZ", FileKind::Regular), 6);
+        assert_eq!(rename_selection_end(".bashrc", FileKind::Regular), -1);
+        assert_eq!(rename_selection_end(".env.local", FileKind::Regular), 4);
+        assert_eq!(
+            rename_selection_end("project.2026", FileKind::Directory),
+            -1
+        );
+        assert_eq!(rename_selection_end("README", FileKind::Regular), -1);
     }
 
     #[test]
