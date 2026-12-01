@@ -66,9 +66,15 @@
     }
   },
   "gtk_native": {
-    "status": "pending_ci",
+    "status": "not_executed_waiting_for_ci_runner",
     "test": "permissions_ui::tests::native_properties_permissions_restore_zero_reject_stale_and_links_and_close_safely",
-    "local_runtime_blocker": "AF_UNIX socket creation returns EPERM; private Xvfb/DBus unavailable. No host access policy changed."
+    "local_runtime_blocker": "AF_UNIX socket creation returns EPERM; private Xvfb/DBus unavailable. No host access policy changed.",
+    "ci_run_id": 46594336903,
+    "ci_job_id": 142459600862,
+    "ci_url": "https://github.com/beamiter/jwm/actions/runs/46594336903",
+    "observed_at_utc": "2026-12-01T07:10:58Z",
+    "ci_state": "queued",
+    "ci_steps": null
   },
   "source_hashes": [
     {
@@ -98,5 +104,7 @@
   "gtk_clippy": {
     "status": "passed",
     "command": "cargo clippy --manifest-path crates/jwm_files/Cargo.toml --locked --all-targets -- -D warnings"
-  }
+  },
+  "validated_source_commit": "66f49c839556ab9ef26558f8817d6db74bc26ce9",
+  "release_status": "core_fix_verified_native_gtk_not_executed"
 }

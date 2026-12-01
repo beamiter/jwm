@@ -84,7 +84,7 @@ The dedicated [Files permission safety workflow](../.github/workflows/files-perm
 runs format/Clippy checks plus both acceptance scripts. It runs on relevant
 master/PR changes and the `work/files-permissions-*` validation branches.
 
-## Recorded local results
+## Recorded results and release boundary
 
 | Validation | Actual result |
 | --- | --- |
@@ -96,7 +96,14 @@ master/PR changes and the `work/files-permissions-*` validation branches.
 | Core suite excluding that one host-blocked test | **285 passed, 17 ignored, 1 filtered out**, across unit/integration/doc tests |
 | Native GTK test binary build | Passed, Rust 1.92.0 and GTK 4.18.6 |
 | Native GTK execution on this local host | Blocked: the host rejects AF_UNIX sockets required by private Xvfb/DBus |
-| Native GTK execution in CI | Pending; update this row only from the actual run |
+| Native GTK execution in CI | **Not executed**: [run 46594336903](https://github.com/beamiter/jwm/actions/runs/46594336903), job `142459600862`, remained queued with no steps at 2026-12-01 15:10:58 (UTC+8) |
+
+The validation branch source commit is `66f49c839556ab9ef26558f8817d6db74bc26ce9`.
+The verified core correction is published under the requested master update;
+native GTK runtime acceptance remains **pending**, not passed. Local GTK
+compilation and Clippy establish build compatibility, not GUI runtime behavior.
+The queued CI is configured to run the private native interaction test when a
+runner is allocated. No other repository runs were canceled to obtain capacity.
 
 The 17 ignored tests include the nine new unprivileged tests, which were run
 explicitly and passed in the ten-test permission acceptance above. The one
