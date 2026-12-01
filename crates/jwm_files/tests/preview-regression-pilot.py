@@ -87,14 +87,24 @@ def assert_error(events, request):
         raise RuntimeError(f"Failed request {request} did not remain unbound: {sorted(phases)}")
 
 
-def closed_receipt(events, request):
+def gesture_close_request(events, offset, gate_request):
+    # A viewport reflow can queue a new request for the same image after
+    # the gesture's read/decode witness but before GTK handles Escape.
+    queued = [event["id"] for event in events[offset:] if event["phase"] == "queued"]
+    if gate_request not in queued:
+        return None
+    return latest_phase(events, offset, "closed")
+
+
+def closed_receipt(events, request, retired=()):
     closed = next((index for index, event in enumerate(events)
                    if event["id"] == request and event["phase"] == "closed"), None)
     if closed is None:
         raise RuntimeError(f"No close receipt for request {request}")
-    if any(event["id"] == request and event["phase"] == "bound"
-           for event in events[closed + 1:]):
-        raise RuntimeError(f"Closed request {request} bound an image after closing")
+    retired = set(retired) | {request}
+    for event in events[closed + 1:]:
+        if event["id"] in retired and event["phase"] == "bound":
+            raise RuntimeError(f"Retired request {event['id']} bound an image after closing")
     return {
         "worker_finished_before_close": any(event["id"] == request
                                             and event["phase"] == "worker_end"
@@ -319,14 +329,19 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
         wait_bound(exposure, preview, entries, 1, trace, offset)
         offset = len(trace_events(trace))
         inputs.key("ctrl+Page_Down")
-        request = pixels.poll(lambda: latest_phase(trace_events(trace), offset, gate),
-                              f"large JPEG {gate}")
-        emit("close_gesture", scenario=name, request_id=request, observed_gate=gate,
+        gate_request = pixels.poll(lambda: latest_phase(trace_events(trace), offset, gate),
+                                   f"large JPEG {gate}")
+        emit("close_gesture", scenario=name, request_id=gate_request, observed_gate=gate,
              dispatch_monotonic_ns=time.monotonic_ns())
         inputs.key("Escape")
-        pixels.poll(lambda: True if any(event["id"] == request and event["phase"] == "closed"
-                                      for event in trace_events(trace)) else None,
-                    "closed request receipt")
+        request = pixels.poll(lambda: gesture_close_request(trace_events(trace), offset, gate_request),
+                              "closed request receipt")
+        ended_window = trace_events(trace)[offset:]
+        retired = {event["id"] for event in ended_window
+                   if event["phase"] == "queued" and event["id"] <= request}
+        started = {event["id"] for event in ended_window
+                   if event["phase"] == "worker_start" and event["id"] in retired}
+        started.add(gate_request)
         pixels.poll(lambda: True if pixels.find_window(r"^JWM Files · Preview$") is None else None,
                     "preview window disappeared")
         # Programmatic selection during preview does not move GTK's keyboard
@@ -343,13 +358,13 @@ def close_reopen(binary, images, entries, report, trial, gate, emit, exposure):
         new_request = wait_bound(exposure, reopened, entries, 3, trace, offset)
         if new_request <= request:
             raise RuntimeError("Reopening did not advance the preview request generation")
-        pixels.poll(lambda: True if any(event["id"] == request and event["phase"] == "worker_end"
-                                      for event in trace_events(trace)) else None,
-                    "retired worker completed")
+        pixels.poll(lambda: True if started <= {event["id"] for event in trace_events(trace)
+                                                if event["phase"] == "worker_end"} else None,
+                    "retired workers completed")
         observation = observe(exposure, reopened, entries, 3)
-        receipt = closed_receipt(trace_events(trace), request)
+        receipt = closed_receipt(trace_events(trace), request, retired)
         emit("reopened_pixels", scenario=name, old_request_id=request, request_id=new_request,
-             body=entries[3]["name"], **receipt, **observation)
+             gate_request_id=gate_request, body=entries[3]["name"], **receipt, **observation)
 
 
 def main():

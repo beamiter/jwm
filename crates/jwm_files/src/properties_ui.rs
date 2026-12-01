@@ -73,7 +73,9 @@ fn render(info: &gio::FileInfo) -> String {
             text.push(format!("大小：{size} 字节"));
         }
     }
-    if let Some(target) = info.symlink_target() {
+    if info.has_attribute("standard::symlink-target")
+        && let Some(target) = info.symlink_target()
+    {
         text.push(format!(
             "链接指向：{}",
             crate::trash_ui::display_path(target.as_os_str())
@@ -268,6 +270,20 @@ fn finish_panel(panel: &gtk::Window, layout: &gtk::Box) {
             }
         }
     });
+    let close_on_escape = gtk::EventControllerKey::new();
+    close_on_escape.connect_key_pressed({
+        let panel = panel.downgrade();
+        move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(panel) = panel.upgrade() {
+                panel.close();
+            }
+            glib::Propagation::Stop
+        }
+    });
+    panel.add_controller(close_on_escape);
     layout.append(&close);
     layout.set_margin_start(16);
     layout.set_margin_end(16);
