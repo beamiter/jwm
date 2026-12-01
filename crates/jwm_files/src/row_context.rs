@@ -402,6 +402,7 @@ mod tests {
         })
     }
 
+    #[track_caller]
     fn click(window: &gtk::Window, id: &str, name: &str) {
         until(|| {
             descendants(window.upcast_ref()).iter().any(|widget| {
@@ -427,6 +428,33 @@ mod tests {
         let point = label
             .compute_point(window, &gtk::graphene::Point::new(4.0, 4.0))
             .unwrap();
+        let mut ancestor = Some(label.clone().upcast::<gtk::Widget>());
+        let mut label_path = Vec::new();
+        while let Some(widget) = ancestor {
+            label_path.push((
+                widget.type_().name().to_string(),
+                widget.widget_name().to_string(),
+            ));
+            ancestor = widget.parent();
+        }
+        let picked = window
+            .pick(
+                point.x().round() as f64,
+                point.y().round() as f64,
+                gtk::PickFlags::empty(),
+            )
+            .map(|widget| {
+                (
+                    widget.type_().name().to_string(),
+                    widget.widget_name().to_string(),
+                )
+            });
+        eprintln!(
+            "row-menu click from {}: label {name:?} at ({}, {}), GTK hit {picked:?}, ancestry {label_path:?}",
+            std::panic::Location::caller(),
+            point.x(),
+            point.y()
+        );
         run(&["windowfocus", "--sync", id]);
         run(&[
             "mousemove",
