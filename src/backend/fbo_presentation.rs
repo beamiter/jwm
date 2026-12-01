@@ -1,5 +1,6 @@
 //! Conservative, owned provenance for one freshly imported opaque native root.
 //! A receipt only proves sampling; only the KMS submission batch may present it.
+use super::surface_declares_opaque_rect;
 use crate::backend::common_define::WindowId;
 use crate::backend::wayland::state::JwmWaylandState;
 use crate::backend::wayland_udev::compositor::{FboPresentationCandidate, FboPresentationReceipt};
@@ -11,7 +12,7 @@ use smithay::reexports::wayland_server::{
     Resource,
     protocol::{wl_output, wl_surface::WlSurface},
 };
-use smithay::utils::{Rectangle, Transform};
+use smithay::utils::{Logical, Rectangle, Transform};
 use smithay::wayland::compositor::{SurfaceAttributes, get_children, with_states};
 use smithay::wayland::presentation::{
     PresentationFeedbackCachedState, PresentationFeedbackCallback,
@@ -200,6 +201,17 @@ impl Proof {
     }
 }
 
+pub(super) fn has_pending_feedback(state: &JwmWaylandState, window: u64) -> bool {
+    state
+        .surface_for_window(WindowId::from_raw(window))
+        .is_some_and(|surface| {
+            with_states(&surface, |states| {
+                let mut cached = states.cached_state.get::<PresentationFeedbackCachedState>();
+                !cached.current().callbacks.is_empty()
+            })
+        })
+}
+
 /// Uses the actual renderer import and its texture, not a caller-supplied success flag.
 /// Call on the dispatch thread; no client dispatch may occur before the draw.
 pub(crate) fn prepare(
@@ -284,14 +296,13 @@ fn surface_texture(
     surface: &WlSurface,
 ) -> Option<(u32, (u32, u32), (u32, u32))> {
     import_surface_tree(renderer, surface).ok()?;
-    with_states(surface, |states| {
+    let (texture, buffer_size, logical_size, has_alpha) = with_states(surface, |states| {
         let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
         let data = data.lock_safe();
-        if buffer_has_alpha(&**data.buffer()?).unwrap_or(true)
-            || data.buffer_transform() != Transform::Normal
-        {
+        if data.buffer_transform() != Transform::Normal {
             return None;
         }
+        let has_alpha = buffer_has_alpha(&**data.buffer()?)?;
         let texture = data.texture::<GlesTexture>(renderer.context_id())?;
         let size = texture.size();
         let scale = u32::try_from(data.buffer_scale()).ok()?;
@@ -312,8 +323,21 @@ fn surface_texture(
         {
             return None;
         }
-        Some((texture.tex_id(), buffer_size, (w, h)))
-    })
+        Some((texture.tex_id(), buffer_size, (w, h), has_alpha))
+    })?;
+    // The draw path already treats complete committed opaque regions as RGB.
+    // Use that same decision for the exact attachment and logical root size.
+    let target = Rectangle::<i32, Logical>::from_size(
+        (
+            i32::try_from(logical_size.0).ok()?,
+            i32::try_from(logical_size.1).ok()?,
+        )
+            .into(),
+    );
+    if has_alpha && !surface_declares_opaque_rect(surface, target) {
+        return None;
+    }
+    Some((texture, buffer_size, logical_size))
 }
 
 #[cfg(test)]
