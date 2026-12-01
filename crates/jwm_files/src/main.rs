@@ -1603,7 +1603,9 @@ fn open_window_for_tabs(
     trash_undo_ui::install(&window, &state, &copy_status);
     if drop_copy_ui::available() {
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
-        system_transfer::install_drop(&views, &state, &copy_status);
+        // The empty-folder panel is a sibling of the views; both must
+        // route external drops to the same viewport controller.
+        system_transfer::install_drop(&primary_overlay, &state, &copy_status);
         drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
         if let Some(targets) = folder_drop_tiles {
             drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, targets);

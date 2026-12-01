@@ -481,6 +481,19 @@ mod tests {
             }
             None
         }
+        fn named_widget(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+            if widget.widget_name() == name {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = named_widget(&widget, name) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
         fn primary_view(widget: &gtk::Widget) -> Option<gtk::Stack> {
             if let Some(stack) = widget.downcast_ref::<gtk::Stack>()
                 && stack.child_by_name("list").is_some()
@@ -565,14 +578,28 @@ mod tests {
                 glib::timeout_future(Duration::from_millis(200)).await;
                 let primary = primary_view(destination_window.upcast_ref()).unwrap();
                 let destination = target.join(source.file_name().unwrap());
-                for (stage, drop_widget) in [
-                    ("drop strip", drop_label.upcast_ref::<gtk::Widget>()),
-                    ("main viewport", primary.upcast_ref()),
+                let empty_panel = named_widget(destination_window.upcast_ref(), "jwm-files-empty-folder").unwrap();
+                let populated = target.join("populated-control.txt");
+                for (stage, drop_widget, empty) in [
+                    ("drop strip", drop_label.upcast_ref::<gtk::Widget>(), true),
+                    ("empty main viewport", primary.upcast_ref(), true),
+                    ("populated main viewport", primary.upcast_ref(), false),
                 ] {
                     if destination.exists() {
                         std::fs::remove_file(&destination).unwrap();
-                        glib::timeout_future(Duration::from_millis(450)).await;
                     }
+                    if !empty {
+                        std::fs::write(&populated, b"populated control").unwrap();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let ready = || {
+                        empty_panel.is_visible() == empty
+                            && (empty || label_with_text(primary.upcast_ref(), "populated-control.txt").is_some())
+                    };
+                    while !ready() && Instant::now() < deadline {
+                        glib::timeout_future(Duration::from_millis(25)).await;
+                    }
+                    assert!(ready(), "{stage} did not reach the requested empty/populated view");
                     let bounds = drop_widget.compute_bounds(&destination_window).unwrap();
                     let (tx, ty) = destination_window.surface_transform();
                     let cx = bounds.x() + bounds.width() / 2.0;
@@ -603,8 +630,10 @@ mod tests {
                     });
                     assert_eq!(bytes, b"external URI exact payload", "{stage} copied the wrong bytes");
                     assert_eq!(std::fs::read(&source).unwrap(), b"external URI exact payload");
+                    eprintln!("external URI {stage} copied exact bytes");
                 }
-                println!("GTK4 external URI drag: another process copied the exact native path through drop strip and main viewport and preserved the source");
+                assert_eq!(std::fs::read(&populated).unwrap(), b"populated control");
+                println!("GTK4 external URI drag: exact bytes through drop strip, empty viewport and populated viewport, source preserved");
             });
         }));
         for window in app.windows() {
