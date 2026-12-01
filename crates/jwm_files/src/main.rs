@@ -5,7 +5,9 @@ mod batch_tabs_acceptance;
 #[cfg(all(test, target_os = "linux"))]
 mod bench_ui;
 mod breadcrumb;
+mod browser_chrome;
 mod browser_launch;
+mod browser_toolbar;
 mod comparison;
 mod context_scope;
 mod copy_journal_ui;
@@ -20,6 +22,7 @@ mod directory_usage_ui;
 mod drop_copy_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod duplicate_acceptance;
+mod empty_folder;
 mod file_manager_bus;
 mod find_in_folder;
 #[cfg(all(test, target_os = "linux"))]
@@ -144,6 +147,7 @@ fn browser_title(path: &std::ffi::OsStr) -> String {
 
 struct Browser {
     worker: ScanWorker,
+    empty_folder: empty_folder::EmptyFolder,
     listing_preview: Rc<listing_preview::ListingPreview>,
     wake: Wake,
     tabs: Tabs,
@@ -232,6 +236,7 @@ impl Browser {
     }
 
     fn invalidate_directory(&mut self) {
+        self.empty_folder.hide();
         self.reload_due = None;
         self.parent = None;
         self.active_scan = None;
@@ -769,6 +774,7 @@ fn request_directory_scan(
             activation.cancel.cancel();
         }
         browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
+        browser.empty_folder.hide();
         browser.pending = Some((id, target));
         browser.automatic_scan = preserve_selection.then_some(id);
         (
@@ -1043,83 +1049,38 @@ fn open_window_for_tabs(
         .default_width(900)
         .default_height(620)
         .build();
+    browser_chrome::style(&window);
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    for (key, value) in [("top", 10), ("bottom", 10), ("start", 12), ("end", 12)] {
-        match key {
-            "top" => header.set_margin_top(value),
-            "bottom" => header.set_margin_bottom(value),
-            "start" => header.set_margin_start(value),
-            _ => header.set_margin_end(value),
-        }
-    }
-    let back = gtk::Button::with_label("后退");
-    let forward = gtk::Button::with_label("前进");
-    let history = navigation_history::button();
-    let up = gtk::Button::with_label("上一级");
-    let refresh = gtk::Button::with_label("刷新");
-    up.set_tooltip_text(Some("上一级（Alt+↑）"));
-    refresh.set_tooltip_text(Some("刷新（F5）"));
-    let new_folder = gtk::Button::with_label("新建文件夹");
-    let address = gtk::Entry::builder()
-        .hexpand(true)
-        .placeholder_text("输入目录路径")
-        .build();
-    let location_bar = gtk::Stack::builder().hexpand(true).build();
-    location_bar.set_hhomogeneous(false);
-    location_bar.set_vhomogeneous(true);
-    location_bar.add_named(&address, Some("entry"));
-    let hidden = gtk::ToggleButton::with_label("隐藏项");
-    hidden.set_active(initial_show_hidden);
-    let file_actions = gtk::MenuButton::builder().label("操作").build();
-    let view_toggle = gtk::ToggleButton::with_label("图标");
-    view_toggle.set_active(initial_icons);
-    view_toggle.set_tooltip_text(Some("图标（Ctrl+2）／列表（Ctrl+1）"));
-    for widget in [
-        back.upcast_ref::<gtk::Widget>(),
-        forward.upcast_ref(),
-        history.upcast_ref(),
-        up.upcast_ref(),
-        refresh.upcast_ref(),
-        new_folder.upcast_ref(),
-        location_bar.upcast_ref(),
-        hidden.upcast_ref(),
-        view_toggle.upcast_ref(),
-        file_actions.upcast_ref(),
-    ] {
-        header.append(widget);
-    }
+    let browser_toolbar::Toolbar {
+        container: header,
+        location_bar,
+        address,
+        history,
+        file_actions,
+        hidden,
+        view_toggle,
+    } = browser_toolbar::Toolbar::new(initial_show_hidden, initial_icons);
+    window.add_action(&gio::PropertyAction::new("show-hidden", &hidden, "active"));
+    app.set_accels_for_action("win.show-hidden", &["<Control>h"]);
     layout.append(&header);
     let tabs = Rc::new(tab_strip::TabStrip::new());
+    tabs.container.set_widget_name("jwm-files-tab-bar");
     layout.append(&tabs.container);
+    let find_bar = gtk::Revealer::new();
+    layout.append(&find_bar);
     let drop_strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    drop_strip.set_margin_start(10);
-    drop_strip.set_margin_end(10);
     let drag_selected = gtk::Label::new(Some(drop_copy_ui::SOURCE));
     let drop_here = gtk::Label::new(Some(drop_copy_ui::TARGET));
     drag_selected.set_tooltip_text(Some("选择一个普通文件或文件夹，拖到其他窗口复制"));
     drop_here.set_tooltip_text(Some("只复制到当前目录，不移动或覆盖原文件"));
     for label in [&drag_selected, &drop_here] {
-        label.add_css_class("frame");
-        label.set_margin_top(3);
-        label.set_margin_bottom(3);
-        label.set_width_chars(24);
+        label.add_css_class("jwm-drop-handle");
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         drop_strip.append(label);
     }
 
-    let places = gtk::ListBox::new();
-    places.add_css_class("navigation-sidebar");
-    places.set_selection_mode(gtk::SelectionMode::None);
-    let locations = place_locations(home, special);
-    for (name, _) in &locations {
-        let label = gtk::Label::new(Some(name));
-        label.set_xalign(0.0);
-        label.set_margin_start(12);
-        label.set_margin_end(12);
-        label.set_margin_top(8);
-        label.set_margin_bottom(8);
-        places.append(&label);
-    }
+    let locations = Rc::new(place_locations(home, special));
+    let places = browser_chrome::places(&locations);
     let model = row_model::FileRowModel::new();
     let selection = gtk::MultiSelection::new(Some(model.clone()));
     let selection_epoch = Rc::new(Cell::new(0u64));
@@ -1166,6 +1127,7 @@ fn open_window_for_tabs(
             compact_factory.clone()
         }),
     );
+    list.set_widget_name("jwm-files-list");
     let folder_drop_tiles =
         row_drag_enabled.then(|| Rc::new(drop_copy_ui::FolderRowTargets::default()));
     let grid = grid::new(
@@ -1176,6 +1138,7 @@ fn open_window_for_tabs(
         row_drag_view.clone(),
         folder_drop_tiles.clone(),
     );
+    grid.set_widget_name("jwm-files-grid");
     for view in [list.upcast_ref::<gtk::Widget>(), grid.upcast_ref()] {
         let enter = gtk::EventControllerKey::new();
         enter.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1282,10 +1245,12 @@ fn open_window_for_tabs(
         ("show-grid", true, "<Control>2"),
     ] {
         let action = gio::SimpleAction::new(name, None);
-        let (toggle, app_ref) = (view_toggle.downgrade(), app.downgrade());
+        let (toggle, app_ref, views) =
+            (view_toggle.downgrade(), app.downgrade(), views.downgrade());
         action.connect_activate(move |_, _| {
             if let Some(toggle) = toggle.upgrade() {
                 toggle.set_active(active);
+                focus_current_view(&views);
                 if let Some(app) = app_ref.upgrade() {
                     view_preferences::remember(
                         &app,
@@ -1302,14 +1267,46 @@ fn open_window_for_tabs(
     }
     let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    sidebar.set_widget_name("jwm-files-sidebar");
+    sidebar.add_css_class("jwm-sidebar");
+    sidebar.append(&browser_chrome::section_title("位置"));
     sidebar.append(&places);
+    sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panes.set_start_child(Some(&sidebar));
     let comparison_split = gtk::Paned::new(gtk::Orientation::Horizontal);
-    comparison_split.set_start_child(Some(&views));
+    let primary_overlay = gtk::Overlay::new();
+    primary_overlay.set_child(Some(&views));
+    let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
+    comparison_split.set_start_child(Some(&primary_overlay));
     panes.set_end_child(Some(&comparison_split));
     panes.set_position(180);
     panes.set_resize_start_child(false);
     layout.append(&panes);
+
+    let show_sidebar = gio::SimpleAction::new_stateful("show-sidebar", None, &true.to_variant());
+    show_sidebar.connect_change_state({
+        let (sidebar, window, views) = (sidebar.downgrade(), window.downgrade(), views.downgrade());
+        move |action, value| {
+            let (Some(visible), Some(sidebar)) = (
+                value.and_then(|value| value.get::<bool>()),
+                sidebar.upgrade(),
+            ) else {
+                return;
+            };
+            if !visible
+                && window
+                    .upgrade()
+                    .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                    .is_some_and(|focus| focus.is_ancestor(&sidebar))
+            {
+                focus_current_view(&views);
+            }
+            sidebar.set_visible(visible);
+            action.set_state(&visible.to_variant());
+        }
+    });
+    window.add_action(&show_sidebar);
+    app.set_accels_for_action("win.show-sidebar", &["F9"]);
 
     let status = gtk::Label::new(None);
     status.set_widget_name("jwm-files-directory-status");
@@ -1317,27 +1314,29 @@ fn open_window_for_tabs(
     status.set_hexpand(true);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let summary = selection_summary::new_label();
+    let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    footer.add_css_class("jwm-footer");
     let directory_status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    directory_status.set_margin_start(12);
-    directory_status.set_margin_end(12);
-    directory_status.set_margin_top(6);
-    directory_status.set_margin_bottom(6);
+    directory_status.add_css_class("jwm-directory-status");
     directory_status.append(&status);
     directory_status.append(&summary);
-    layout.append(&directory_status);
+    if drop_copy_ui::available() {
+        directory_status.append(&drop_strip);
+    }
+    footer.append(&directory_status);
     let copy_status = gtk::Label::new(None);
     copy_status.set_widget_name("jwm-files-operation-status");
     copy_status.set_xalign(0.0);
     copy_status.set_margin_start(12);
+    copy_status.set_margin_end(12);
     copy_status.set_margin_bottom(6);
     copy_status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     copy_status.set_visible(false);
-    layout.append(&copy_status);
-    let transfer_panel = transfer_progress::Panel::new(&layout);
-    if drop_copy_ui::available() {
-        layout.append(&drop_strip);
-    }
+    footer.append(&copy_status);
+    let transfer_panel = transfer_progress::Panel::new(&footer);
+    layout.append(&footer);
     window.set_child(Some(&layout));
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&views));
     let (worker, initial_scan) = match initial_worker {
         Ok(started) => started,
         Err(e) => {
@@ -1356,6 +1355,7 @@ fn open_window_for_tabs(
     ));
     let state = Rc::new(RefCell::new(Browser {
         worker,
+        empty_folder,
         listing_preview: listing_preview.clone(),
         wake,
         tabs: initial_tabs,
@@ -1413,6 +1413,7 @@ fn open_window_for_tabs(
     row_drag_view.replace(Rc::downgrade(&state));
     folder_context::install(
         &views,
+        &state.borrow().empty_folder.panel,
         [list.upcast_ref(), grid.upcast_ref()],
         &state,
         &model,
@@ -1468,7 +1469,7 @@ fn open_window_for_tabs(
     let finder = find_in_folder::install(
         app,
         &window,
-        &layout,
+        find_bar,
         &state,
         &selection,
         list.upcast_ref(),
@@ -1615,10 +1616,10 @@ fn open_window_for_tabs(
         &copy_status,
         &views,
     );
-    let breadcrumb = Rc::new(breadcrumb::Breadcrumb::new({
+    let breadcrumb = breadcrumb::Breadcrumb::new({
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         move |path| start_scan(&state, path, &address, &status)
-    }));
+    });
     location_bar.add_named(&breadcrumb.container, Some("path"));
     location_bar.set_visible_child_name("path");
     #[cfg(target_os = "linux")]
@@ -1631,9 +1632,15 @@ fn open_window_for_tabs(
         }) {
             Ok(tree) => {
                 tree.set_root(initial.to_path_buf());
-                let root_here = gtk::Button::with_label("以当前目录为树根");
-                root_here.set_tooltip_text(Some("将已打开的目录设为侧栏目录树的根"));
-                sidebar.append(&root_here);
+                let root_here = gtk::Button::from_icon_name("find-location-symbolic");
+                root_here.add_css_class("flat");
+                root_here.set_tooltip_text(Some("以当前目录为树根"));
+                browser_chrome::accessible_text(&root_here, "以当前目录为树根", None);
+                let tree_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                tree_header.append(&browser_chrome::section_title("目录树"));
+                tree_header.append(&root_here);
+                sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                sidebar.append(&tree_header);
                 sidebar.append(&tree.view);
                 let tree = Rc::new(tree);
                 let root_path = Rc::new(RefCell::new(initial.to_path_buf()));
@@ -1659,6 +1666,7 @@ fn open_window_for_tabs(
     }
     {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        let locations = locations.clone();
         places.connect_row_activated(move |_, row| {
             if let Some((_, path)) = locations.get(row.index() as usize) {
                 start_scan(&state, path.clone(), &address, &status);
@@ -1675,7 +1683,6 @@ fn open_window_for_tabs(
             }
         });
         window.add_action(&action);
-        up.set_action_name(Some("win.up"));
         app.set_accels_for_action("win.up", &["<Alt>Up"]);
     }
     {
@@ -1686,7 +1693,6 @@ fn open_window_for_tabs(
             request_scan(&state, target, &address, &status);
         });
         window.add_action(&action);
-        refresh.set_action_name(Some("win.refresh"));
         app.set_accels_for_action("win.refresh", &["F5"]);
     }
     {
@@ -1827,9 +1833,9 @@ fn open_window_for_tabs(
     window.add_action(&action);
     app.set_accels_for_action("win.location", &["<Control>l"]);
 
-    for (is_back, button, name, accel) in [
-        (true, &back, "back", "<Alt>Left"),
-        (false, &forward, "forward", "<Alt>Right"),
+    for (is_back, name, accel) in [
+        (true, "back", "<Alt>Left"),
+        (false, "forward", "<Alt>Right"),
     ] {
         let action = gtk::gio::SimpleAction::new(name, None);
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
@@ -1847,8 +1853,8 @@ fn open_window_for_tabs(
             }
         });
         window.add_action(&action);
+        action.set_enabled(false);
         let detailed = format!("win.{name}");
-        button.set_action_name(Some(&detailed));
         app.set_accels_for_action(&detailed, &[accel]);
     }
     navigation_history::install(&window, &history, &views, &state, &model, {
@@ -1885,7 +1891,6 @@ fn open_window_for_tabs(
         }
     });
     window.add_action(&mkdir_action);
-    new_folder.set_action_name(Some("win.new-folder"));
     app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
     let rename = gtk::gio::SimpleAction::new("rename", None);
     let weak_window = window.downgrade();
@@ -1979,6 +1984,7 @@ fn open_window_for_tabs(
     {
         const PINNED_CLOSE: &str = "标签页已固定，取消固定后可关闭。";
         let pin_current = tabs.pin_current.clone();
+        let (places, locations) = (places.clone(), locations.clone());
         let (tab_state, tabs, breadcrumb, weak_window) = (
             state.clone(),
             Rc::downgrade(&tabs),
@@ -2099,16 +2105,16 @@ fn open_window_for_tabs(
                 let target = browser.current_tab_destination();
                 // Reload using the shared scanner. A tab holds navigation and
                 // view observations, so the old rows and handle can be released.
-                browser.parent = None;
                 browser.entries = Arc::default();
-                browser.active_scan = None;
-                browser.reload_due = None;
+                browser.invalidate_directory();
                 target
             };
             let path = target.path().to_path_buf();
             request_scan(state, target, &address, &status);
             tabs.sync(&state.borrow().tabs);
+            browser_toolbar::sync_navigation(&window, &state.borrow().tabs.active().navigation);
             breadcrumb.show(&path);
+            browser_chrome::show_place(&places, &locations, &path);
             window.set_title(Some("JWM Files · 正在读取"));
             if let Some(location_bar) = location_bar.upgrade() {
                 location_bar.set_visible_child_name("path");
@@ -2546,6 +2552,12 @@ fn open_window_for_tabs(
                         reveal_hidden_outputs = true;
                     }
                     replaced = true;
+                    if browser.entries.is_empty()
+                        && snapshot.skipped_entries == 0
+                        && browser.parent.is_some()
+                    {
+                        browser.empty_folder.show(browser.show_hidden);
+                    }
                     let base = format!("{} 项", browser.entries.len());
                     let label = if snapshot.skipped_entries == 0 {
                         base
@@ -2629,6 +2641,7 @@ fn open_window_for_tabs(
             let path = browser.path().clone();
             let entries = browser.entries.clone();
             tabs.sync(&browser.tabs);
+            browser_toolbar::sync_navigation(&window, &browser.tabs.active().navigation);
             drop(browser);
             if reveal_hidden_outputs && let Some(hidden) = hidden_on_commit.upgrade() {
                 hidden.set_active(true);
@@ -2645,6 +2658,7 @@ fn open_window_for_tabs(
                 .upgrade()
                 .is_some_and(|views| primary_has_focus(&window, &views));
             breadcrumb.show(&path);
+            browser_chrome::show_place(&places, &locations, &path);
             selection.set_selected(gtk::INVALID_LIST_POSITION);
             let position = reveal_selection.as_ref().map(|(_, anchor, _, _)| *anchor);
             reveal_widget.position.set(position);
@@ -3095,6 +3109,7 @@ fn open_window_for_tabs(
                     );
                     browser.automatic_scan = Some(id);
                     browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
+                    browser.empty_folder.hide();
                     browser.pending = Some((id, Destination::Refresh { path, parent }));
                     selection_summary::hide(&browser.selection_summary);
                 }
@@ -3989,7 +4004,11 @@ mod wayland_acceptance {
         let handle = control(&from, drop_copy_ui::SOURCE);
         let drop_label = control(&to, drop_copy_ui::TARGET);
         let drag_controller = |label: &gtk::Label| {
-            let controllers = label.observe_controllers();
+            let source = label
+                .parent()
+                .filter(|widget| widget.has_css_class("jwm-file-row"))
+                .unwrap_or_else(|| label.clone().upcast());
+            let controllers = source.observe_controllers();
             (0..controllers.n_items())
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
@@ -4300,13 +4319,9 @@ mod wayland_acceptance {
                 }
             };
             let highlight = |label: &gtk::Label| {
-                if icons {
-                    label
-                        .parent()
-                        .expect("the grid label is inside its registered tile")
-                } else {
-                    label.clone().upcast()
-                }
+                label
+                    .parent()
+                    .expect("the label is inside its registered row or tile")
             };
             let hover_folder = |label: &gtk::Label| {
                 start_drag(&handle, &drag_source);

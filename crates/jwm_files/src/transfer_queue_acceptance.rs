@@ -1327,7 +1327,7 @@ fn queued_batch_history_keeps_exact_reports_after_later_completion() {
         .into_iter()
         .find_map(|widget| {
             let button = widget.downcast::<gtk::Button>().ok()?;
-            (button.label().as_deref() == Some("刷新")).then_some(button)
+            (button.action_name().as_deref() == Some("win.refresh")).then_some(button)
         })
         .unwrap();
     refresh.emit_clicked();

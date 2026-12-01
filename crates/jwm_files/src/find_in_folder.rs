@@ -395,15 +395,18 @@ impl Drop for Finder {
 pub(super) fn install(
     app: &gtk::Application,
     window: &gtk::ApplicationWindow,
-    layout: &gtk::Box,
+    bar: gtk::Revealer,
     state: &Shared,
     selection: &gtk::MultiSelection,
     list: &gtk::Widget,
     grid: &gtk::Widget,
 ) -> Rc<Finder> {
-    let bar = gtk::Revealer::new();
     bar.set_transition_type(gtk::RevealerTransitionType::None);
+    bar.bind_property("reveal-child", &bar, "visible")
+        .sync_create()
+        .build();
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    controls.add_css_class("jwm-folder-search");
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
     entry.set_widget_name("jwm-files-folder-find-input");
@@ -431,7 +434,6 @@ pub(super) fn install(
         controls.append(child);
     }
     bar.set_child(Some(&controls));
-    layout.append(&bar);
     let finder = Rc::new(Finder {
         browser: Rc::downgrade(state),
         requests: RefCell::default(),

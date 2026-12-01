@@ -124,8 +124,12 @@ On a system with GTK4 development libraries, open a directory with:
 cargo run --locked --manifest-path crates/jwm_files/Cargo.toml -- /path/to/directory
 ```
 
-The sidebar and path entry navigate local directories. Ctrl+L focuses the
-address field; the refresh and hidden-items controls rescan. GTK virtualizes
+The sidebar highlights the nearest matching place while you browse. Use the
+toolbar's sidebar button, **视图 → 显示侧栏**, or **F9** to show or hide it.
+At narrow widths the location bar keeps the current folder visible and groups its
+ancestors in a menu. Ctrl+L opens the path entry. Ctrl+F opens the filename
+search below the toolbar. In a folder with no visible items, you can create
+a folder or show hidden entries directly in the main pane. GTK virtualizes
 row widgets, and the snapshot-backed model constructs labels on demand. A single scan
 worker cancels and replaces obsolete requests, and does not publish stale
 results even if the old provider call ignores cancellation. See the document activation section below.
@@ -598,7 +602,7 @@ With the file view focused, press **Shift+F10** or the **Menu** key to open
 the item menu for the current selection. With no selection, the same
 keys open the folder menu.
 
-Open **操作 → 查看批量操作结果** in the destination window to see which items
+Open **操作 → 传输与记录 → 查看批量操作结果** in the destination window to see which items
 completed, conflicted, failed, were cancelled, or need inspection. Cancellation
 preserves completed items. The report stays in the window. The separate
 **选择多个文件复制** picker is also available for batches of regular files.
@@ -651,7 +655,7 @@ destination inside the source. Files and directories keep modes and timestamps
 where the destination filesystem supports them. A destination without symlink
 support refuses a tree containing links.
 
-Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 取消正在进行的复制或移动**
+Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 传输与记录 → 取消正在进行的文件传输**
 to cancel before publication. A process interruption can leave staging for
 inspection. A completed copy with a destination staging directory still counts
 as successful in a batch, with the staging path in its details.
@@ -710,7 +714,7 @@ fresh processes to check source-side history with the target unmounted,
 then read-only comparison after both images are remounted. This uses clean
 unmounts and preserves both endpoints; it cannot attest to sudden device
 loss, power loss, cross-volume cut/paste, or automatic recovery.
-**操作 → 查看本目录移动记录**
+**操作 → 传输与记录 → 查看本目录移动记录**
 opens a read-only view anchored to the current local directory. It shows
 occupied slots and the names from verified historical records, but hides
 endpoint names for records with an unverified parent. Refresh reads only
@@ -785,7 +789,7 @@ durability for the copied directory entry. Neither record permits any
 automatic retry, deletion, overwrite, or rollback. Provider inspection is
 read-only and reports occupied slots even when no usable records remain,
 for example after interruption during intent creation. It does not inspect
-copy destinations or clear slots. **操作 → 查看复制记录** opens this bounded
+copy destinations or clear slots. **操作 → 传输与记录 → 查看复制记录** opens this bounded
 journal-only view without creating state. It shows used capacity, exact stored
 record labels and incomplete/unreadable slots in slot order, not chronological
 order. The panel never checks destinations automatically. Choose **检查当前目标**
@@ -831,7 +835,7 @@ or a global transaction guarantee.
 
 ### Find filenames in subdirectories
 
-**操作 → 查找子目录文件名** (**Ctrl+Shift+F**) searches literal substrings of
+**操作 → 查找与位置 → 查找子目录文件名** (**Ctrl+Shift+F**) searches literal substrings of
 displayed basenames below the loaded local directory. It accepts the same
 raw-byte escapes as **Ctrl+F**, including `\x80`, `\\x80` and a genuine
 `�`. The query limit is 1,024 UTF-8 bytes. **Ctrl+F** stays in the current
@@ -878,9 +882,9 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 ### Save and restore tabs (opt-in)
 
-Use **操作 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current
+Use **操作 → 标签页 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current
 window's directory tabs, pins, and active tab. In a later Files window, use
-**操作 → 恢复已保存标签页** (**Ctrl+Alt+R**) to open them in a separate
+**操作 → 标签页 → 恢复已保存标签页** (**Ctrl+Alt+R**) to open them in a separate
 window. A normal launch and exit neither read nor update the saved state.
 This does not save selection, closed tabs, clipboard, navigation history,
 or other windows. If a saved directory is unavailable, its tab remains
@@ -923,7 +927,7 @@ power-loss recovery.
 The Back and Forward toolbar controls and Alt+Left/Alt+Right revisit
 successfully loaded directories. Failed or cancelled loads leave the current
 directory and history intact, and refresh preserves the forward branch.
-Open **历史** in the toolbar or press **Alt+Down** with the file view focused
+Open **目录历史** in the toolbar or press **Alt+Down** with the file view focused
 to jump directly to a visit in the current tab. The menu marks the current
 visit and shows earlier and later visits in order. Type parts of a folder
 name or path to filter the list. Repeated visits to the same directory are
@@ -961,7 +965,7 @@ and filesystem changes are not one atomic action across processes, so the
 source check rejects changes it observes rather than promising exclusive
 access to a directory.
 
-With multiple items selected, **F2**, the right-click menu, or **操作 → 批量重命名**
+With multiple items selected, **F2**, the right-click menu, or **操作 → 文件操作 → 批量重命名**
 opens the batch preview. You can combine a prefix, a suffix, and literal
 case-sensitive replacement. Replacement runs first. A suffix precedes the
 last extension of a file or link and goes at the end of a folder name.
@@ -1007,8 +1011,8 @@ after that tab in the same window. Middle-click a tab to close it, or press
 tab strip or **Ctrl+Page Up/Down**. Each tab keeps
 its own back/forward history. Switching and returning through history reload
 the directory and restore the saved scroll position under the same ordering.
-When the tab strip overflows, switching scrolls it just enough to reveal
-the active tab.
+When the tab strip overflows, scroll over it to browse the tabs. Switching
+scrolls it just enough to reveal the active tab.
 For saved selections of up to 128 items, Files reselects entries whose native
 name, kind, identity, size and modification time still match. List/grid and
 hidden-item settings are shared across the window. Up to 16 tabs can be open
@@ -1023,12 +1027,12 @@ Right-click a tab or press **Menu** or **Shift+F10** while it is focused to
 close that tab, the other tabs, or the tabs to its right. Use the reopen
 command repeatedly to restore a closed group from left to right.
 
-Choose **固定标签页** from a tab's menu or **操作 → 固定当前标签页** to
+Choose **固定标签页** from a tab's menu or **操作 → 标签页 → 固定当前标签页** to
 keep the tab at the start of the strip. Pinned tabs stay open during
 individual and group close commands. Choose **取消固定** to move one back
 to the ordinary group. You can reorder tabs within either group.
 
-Choose **复制标签页** from a tab's menu or **操作 → 复制当前标签页**. The copy
+Choose **复制标签页** from a tab's menu or **操作 → 标签页 → 复制当前标签页**. The copy
 opens in the ordinary group with its own history and restores the recorded
 selection and scroll position when the view still matches.
 
@@ -1040,7 +1044,7 @@ recorded directory before and after the new window's scan. The original
 window keeps at least one tab, and moved tabs stay out of closed-tab history.
 
 **Ctrl+Shift+T** or **恢复关闭的标签页** reopens the most recently closed
-tab in that window. To choose a specific tab, open **操作 → 最近关闭的标签页**.
+tab in that window. To choose a specific tab, open **操作 → 标签页 → 最近关闭的标签页**.
 Both commands restore the tab's history and remembered view. The window
 keeps up to 16 closed tabs in memory. Reopening loads the directory afresh.
 
@@ -1133,18 +1137,18 @@ measure filesystem latency or the time to present a frame.
 
 ### List and icon views
 
-Switch with the toolbar button or Ctrl+1 (list) and Ctrl+2 (icons). Both
-views share the selection and exact action paths. **操作 → 显示大小和修改时间**
+Use the **视图** menu or Ctrl+1 (list) and Ctrl+2 (icons). Ctrl+H toggles hidden files. Both
+views share the selection and exact action paths. **视图 → 显示大小和修改时间**
 adds details columns to the list. File size is shown for regular files.
 
 The icon view loads thumbnails for visible regular PNG and JPEG files on
 a background worker. Each result is checked against the current row before
-painting. A replaced file or invalid image returns to its generic icon.
-**操作 → 显示图片缩略图** controls the current window. Each window keeps up to
+painting. A replaced file or invalid image returns to its file-type icon.
+**视图 → 显示图片缩略图** controls the current window. Each window keeps up to
 128 pending requests and a 16 MiB in-memory cache. Thumbnail loading pauses
 when the icon view is hidden, and thumbnails are kept in memory only.
 
-**操作 → 排序方式** changes the current window's order by name, size or
+**视图 → 排序方式** changes the current window's order by name, size or
 modification time. In the detailed list, select a column heading to sort by
 that column, then select it again to reverse the direction. The active
 heading displays the direction. Folders stay first. Rows with missing
@@ -1177,7 +1181,7 @@ The operation status remains visible while you browse elsewhere.
 Select up to 128 regular files, folders, or symbolic links and choose
 **创建副本** in the context menu or press **Ctrl+Shift+D** to create siblings
 in the same directory. Files selects available names and shows the actual
-paths and per-item results under **操作 → 查看批量操作结果** for a batch.
+paths and per-item results under **操作 → 传输与记录 → 查看批量操作结果** for a batch.
 Symbolic link copies retain their recorded link targets.
 A folder such as `project.2026` becomes `project.2026 (copy)`, with the
 whole tree staged before publication. You can continue using the clipboard's
@@ -1291,8 +1295,8 @@ PNG and JPEG decoding limits.
 
 ### Home and volume Trash
 
-**操作 → 主目录回收站** displays the home Trash in your XDG data
-directory. Open **操作 → 当前卷回收站** while browsing another mounted volume
+**操作 → 回收站 → 主目录回收站** displays the home Trash in your XDG data
+directory. Open **操作 → 回收站 → 当前卷回收站** while browsing another mounted volume
 to see its Trash. If both supported storage directories are available, use
 the storage selector to switch between them. Entries include their original
 path and deletion time when metadata is available, plus the unique storage
@@ -1314,7 +1318,7 @@ exist on the same mount and be user-controlled. An existing name is kept.
 If the status reports unverified completion, inspect both paths before
 retrying.
 
-Select items in the main pane, press **Delete** or choose **操作 → 移到回收站**,
+Select items in the main pane, press **Delete** or choose **操作 → 回收站 → 移到回收站**,
 then review the exact paths. Cancel is the default. Files on the Home
 Trash mount go to Home Trash. Other local mounts use the user's directory
 under a valid sticky `.Trash`, or their private `.Trash-$uid` on the same
@@ -1323,7 +1327,7 @@ Files, folders and symbolic links are supported where the filesystem
 supports them. A missing safe Trash directory or an unmounted device
 produces an error and leaves the source in place. [Trash Specification](https://specifications.freedesktop.org/trash/latest/)
 
-**操作 → 撤销上次移到回收站** restores the latest verified Trash items from this
+**操作 → 回收站 → 撤销上次移到回收站** restores the latest verified Trash items from this
 window, including after you navigate to another folder. Files uses their
 recorded original paths and reports each result in **查看批量操作结果**. If an
 original name is occupied, the other eligible items can still be restored.

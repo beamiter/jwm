@@ -146,11 +146,12 @@ fn columns(name: &gtk::Widget, size: &gtk::Widget, time: &gtk::Widget) -> gtk::B
     columns
 }
 
-fn detail_row(name: &gtk::Label) -> (gtk::Box, gtk::Label, gtk::Label) {
+fn detail_row(name: &gtk::Label) -> gtk::Box {
     let size = column(SIZE_CHARS, 1.0);
     let time = column(TIME_CHARS, 0.0);
-    let columns = columns(name.upcast_ref(), size.upcast_ref(), time.upcast_ref());
-    (columns, size, time)
+    size.add_css_class("dim-label");
+    time.add_css_class("dim-label");
+    columns(name.upcast_ref(), size.upcast_ref(), time.upcast_ref())
 }
 
 struct SortHeading {
@@ -317,6 +318,7 @@ pub(crate) fn headings() -> Headings {
         size.slot(SIZE_CHARS).upcast_ref(),
         time.slot(TIME_CHARS).upcast_ref(),
     );
+    widget.add_css_class("jwm-list-headings");
     widget.set_margin_top(5);
     widget.set_margin_bottom(5);
     widget.set_visible(false);
@@ -372,23 +374,30 @@ pub(crate) fn factory(
             };
             let name = gtk::Label::new(None);
             name.set_xalign(0.0);
-            name.set_margin_start(8);
+            name.set_hexpand(true);
             name.set_margin_end(8);
             name.set_margin_top(5);
             name.set_margin_bottom(5);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             let child = if details {
-                let (columns, _, _) = detail_row(&name);
-                columns.upcast::<gtk::Widget>()
+                detail_row(&name)
             } else {
-                name.clone().upcast()
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                row.append(&name);
+                row
             };
+            child.add_css_class("jwm-file-row");
+            let icon = gtk::Image::new();
+            icon.set_pixel_size(20);
+            icon.set_margin_start(10);
+            icon.set_can_target(false);
+            child.prepend(&icon);
             if drag_enabled && let Some(model) = model.upgrade() {
-                drop_copy_ui::install_row(&name, item, &model, browser.clone());
+                drop_copy_ui::install_row(&child, item, &model, browser.clone());
                 folder_targets.setup(item, &child);
             }
             if let Some(model) = model.upgrade() {
-                crate::row_context::install(&child, item, &model, browser.clone());
+                crate::row_context::install(child.upcast_ref(), item, &model, browser.clone());
             }
             item.set_child(Some(&child));
         }
@@ -419,11 +428,7 @@ pub(crate) fn factory(
             item.child(),
         ) {
             let row = row.borrow::<RowPresentation>();
-            if let Some(name) = child.downcast_ref::<gtk::Label>() {
-                name.set_text(&row.list_label());
-            } else {
-                bind_columns(&child, &row);
-            }
+            bind_row(&child, &row);
         }
         if reveal.position.get() == Some(item.position()) {
             reveal.item.set(Some(item));
@@ -432,11 +437,16 @@ pub(crate) fn factory(
     factory
 }
 
-fn bind_columns(columns: &gtk::Widget, row: &RowPresentation) {
-    let Some(name) = columns.first_child().and_downcast::<gtk::Label>() else {
+fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
+    let Some(icon) = child.first_child().and_downcast::<gtk::Image>() else {
         return;
     };
+    let Some(name) = icon.next_sibling().and_downcast::<gtk::Label>() else {
+        return;
+    };
+    row.icon.apply(&icon);
     name.set_text(&row.list_label());
+    name.set_tooltip_text(Some(&row.name));
     if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>() {
         let display_size = row
             .bytes

@@ -307,6 +307,48 @@ fn set_selected(button: &gtk::Button, selected: bool) {
     }
 }
 
+fn install_wheel_scrolling(scroll: &gtk::ScrolledWindow) {
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let adjustment = scroll.hadjustment();
+    wheel.connect_scroll(move |controller, horizontal, vertical| {
+        let direction = controller
+            .current_event()
+            .and_then(|event| event.downcast::<gtk::gdk::ScrollEvent>().ok())
+            .map(|event| event.direction());
+        // Leave horizontal wheels, trackpad gestures and Shift+wheel to GTK.
+        if horizontal != 0.0
+            || controller
+                .current_event_state()
+                .contains(gtk::gdk::ModifierType::SHIFT_MASK)
+            || !matches!(
+                direction,
+                Some(gtk::gdk::ScrollDirection::Up | gtk::gdk::ScrollDirection::Down)
+            )
+        {
+            return glib::Propagation::Proceed;
+        }
+        let lower = adjustment.lower();
+        let upper = (adjustment.upper() - adjustment.page_size()).max(lower);
+        let current = adjustment.value();
+        let step = if controller
+            .widget()
+            .is_some_and(|widget| widget.direction() == gtk::TextDirection::Rtl)
+        {
+            -48.0
+        } else {
+            48.0
+        };
+        let target = (current + vertical * step).clamp(lower, upper);
+        if target == current {
+            return glib::Propagation::Proceed;
+        }
+        adjustment.set_value(target);
+        glib::Propagation::Stop
+    });
+    scroll.add_controller(wheel);
+}
+
 #[cfg(test)]
 pub(super) fn assert_selected(button: &gtk::Button, selected: bool) {
     // SAFETY: GTK expects a single promoted gint for its SELECTED state.
@@ -356,6 +398,7 @@ impl TabStrip {
             .child(&buttons)
             .build();
         scroll.set_widget_name("jwm-files-tab-strip-scroll");
+        install_wheel_scrolling(&scroll);
         let reveal = Rc::new(ActiveReveal {
             scroll: scroll.downgrade(),
             buttons: buttons.downgrade(),
@@ -381,12 +424,18 @@ impl TabStrip {
         });
         container.append(&scroll);
         let switcher = crate::tab_switcher::Switcher::new();
+        switcher.button.add_css_class("jwm-tab-control");
+        switcher.button.set_has_frame(false);
         container.append(&switcher.button);
         let add = gtk::Button::from_icon_name("list-add-symbolic");
+        add.add_css_class("jwm-tab-control");
+        add.set_has_frame(false);
         add.set_action_name(Some("win.new-tab"));
         add.set_tooltip_text(Some("新建标签页（Ctrl+T）"));
         container.append(&add);
         let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("jwm-tab-control");
+        close.set_has_frame(false);
         close.set_action_name(Some("win.close-tab"));
         close.set_tooltip_text(Some("关闭当前标签页（Ctrl+W）"));
         // GtkActionHelper may update the button's own sensitivity when the
@@ -467,8 +516,10 @@ impl TabStrip {
                     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
                     let button = gtk::Button::builder()
                         .child(&label)
+                        .has_frame(false)
                         .accessible_role(gtk::AccessibleRole::Tab)
                         .build();
+                    button.add_css_class("jwm-tab");
                     button.set_action_target_value(Some(&id.action_parameter().to_variant()));
                     button.set_action_name(Some("win.activate-tab"));
                     install_tab_input(&button, *id, &self.owner);
@@ -503,11 +554,13 @@ impl TabStrip {
             set_selected(&button, current);
             if current {
                 button.add_css_class("suggested-action");
+                button.add_css_class("jwm-tab-active");
                 self.reveal
                     .target
                     .replace(Some((id.action_parameter(), button.downgrade())));
             } else {
                 button.remove_css_class("suggested-action");
+                button.remove_css_class("jwm-tab-active");
             }
             self.buttons.reorder_child_after(&button, previous.as_ref());
             previous = Some(button);

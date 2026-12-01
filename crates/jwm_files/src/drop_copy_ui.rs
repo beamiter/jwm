@@ -166,14 +166,14 @@ fn install_source(widget: &impl IsA<gtk::Widget>, prepare: impl Fn() -> Option<P
 pub(super) type RowDragView = Rc<RefCell<Weak<RefCell<crate::Browser>>>>;
 
 pub(super) fn install_row(
-    label: &gtk::Label,
+    widget: &impl IsA<gtk::Widget>,
     item: &gtk::ListItem,
     model: &crate::row_model::FileRowModel,
     view: RowDragView,
 ) {
     let item = item.downgrade();
     let model = model.downgrade();
-    install_source(label, move || {
+    install_source(widget, move || {
         let (item, model, view) = (item.upgrade()?, model.upgrade()?, view.borrow().upgrade()?);
         let bound = item.item()?;
         Pending::capture(&view, item.position(), None, Some((&model, &bound)))
@@ -587,11 +587,14 @@ pub(super) fn install(
             if let (Some(handle), Some(state), Some(selection)) =
                 (handle.upgrade(), state.upgrade(), selection.upgrade())
             {
-                let text = Pending::capture_selection(&state, &selection).map_or_else(
-                    || SOURCE.to_owned(),
-                    |pending| format!("{SOURCE}：{}", trash_ui::display_path(&pending.source.name)),
-                );
-                handle.set_tooltip_text(Some(&text));
+                let pending = Pending::capture_selection(&state, &selection);
+                handle.set_visible(pending.is_some());
+                if let Some(pending) = pending {
+                    handle.set_tooltip_text(Some(&format!(
+                        "{SOURCE}：{}",
+                        trash_ui::display_path(&pending.source.name)
+                    )));
+                }
             }
         }
     });

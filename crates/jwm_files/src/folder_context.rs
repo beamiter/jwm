@@ -157,6 +157,7 @@ fn folder_opener(
 
 pub(super) fn install(
     views: &gtk::Stack,
+    empty_panel: &gtk::Box,
     primary: [&gtk::Widget; 2],
     state: &Shared,
     model: &FileRowModel,
@@ -169,6 +170,32 @@ pub(super) fn install(
             row_context::keyboard_opener(view, state, model, selection),
         )
     });
+    // The centered empty-state controls overlay the list or grid. A secondary
+    // click there still addresses the same folder as the surrounding canvas.
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed({
+        let menus = menus.clone();
+        move |gesture, _, x, y| {
+            let Some(panel) = gesture.widget() else {
+                return;
+            };
+            for (view, folder, _) in &menus {
+                if let Some(view) = view.upgrade().filter(|view| view.is_mapped())
+                    && let Some(point) =
+                        panel.compute_point(&view, &gtk::graphene::Point::new(x as f32, y as f32))
+                {
+                    folder(
+                        gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                        Some(gesture),
+                    );
+                    break;
+                }
+            }
+        }
+    });
+    empty_panel.add_controller(click);
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let (stack, selection) = (views.downgrade(), selection.downgrade());

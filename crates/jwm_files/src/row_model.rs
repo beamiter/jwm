@@ -2,14 +2,71 @@
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use jwm_file_core::{FileEntry, FileKind, display_native_name};
-use std::time::SystemTime;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{ffi::OsStr, path::Path, time::SystemTime};
+
+#[derive(Clone, Copy)]
+pub(crate) struct FileIcon {
+    pub(crate) name: &'static str,
+    class: &'static str,
+}
+
+impl FileIcon {
+    fn for_entry(kind: FileKind, filename: &OsStr) -> Self {
+        let (name, class) = match kind {
+            FileKind::Directory => ("folder-symbolic", "jwm-kind-folder"),
+            FileKind::Symlink => ("insert-link-symbolic", "jwm-kind-link"),
+            FileKind::Other => ("dialog-question-symbolic", "jwm-kind-other"),
+            FileKind::Regular => {
+                let extension = Path::new(filename)
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match extension.as_str() {
+                    "zip" | "7z" | "rar" | "tar" | "tgz" | "gz" | "bz2" | "tbz" | "tbz2" | "xz"
+                    | "txz" | "zst" => ("package-x-generic-symbolic", "jwm-kind-archive"),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "svg" | "bmp"
+                    | "tif" | "tiff" => ("image-x-generic-symbolic", "jwm-kind-image"),
+                    "mp3" | "flac" | "aac" | "m4a" | "wav" | "ogg" | "opus" => {
+                        ("audio-x-generic-symbolic", "jwm-kind-audio")
+                    }
+                    "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "mpeg" => {
+                        ("video-x-generic-symbolic", "jwm-kind-video")
+                    }
+                    "pdf" | "odt" | "doc" | "docx" | "rtf" | "epub" => {
+                        ("x-office-document-symbolic", "jwm-kind-document")
+                    }
+                    "csv" | "tsv" | "xls" | "xlsx" | "ods" => {
+                        ("x-office-spreadsheet-symbolic", "jwm-kind-sheet")
+                    }
+                    "odp" | "ppt" | "pptx" => ("x-office-presentation-symbolic", "jwm-kind-slides"),
+                    "otf" | "ttf" | "woff" | "woff2" => {
+                        ("font-x-generic-symbolic", "jwm-kind-font")
+                    }
+                    "rs" | "py" | "go" | "sh" | "c" | "h" | "cpp" | "hpp" | "js" | "jsx" | "ts"
+                    | "tsx" | "java" | "css" | "html" | "json" | "toml" | "yaml" | "yml" => {
+                        ("utilities-terminal-symbolic", "jwm-kind-code")
+                    }
+                    _ => ("text-x-generic-symbolic", "jwm-kind-file"),
+                }
+            }
+        };
+        Self { name, class }
+    }
+
+    pub(crate) fn apply(self, image: &gtk4::Image) {
+        image.set_css_classes(&["jwm-file-icon", self.class]);
+        image.set_icon_name(Some(self.name));
+    }
+}
 
 pub(crate) struct RowPresentation {
     pub(crate) name: String,
     pub(crate) kind: FileKind,
     pub(crate) bytes: Option<u64>,
     pub(crate) modified: Option<SystemTime>,
+    pub(crate) icon: FileIcon,
 }
 
 impl RowPresentation {
@@ -73,6 +130,7 @@ mod imp {
                 kind: entry.kind,
                 bytes: entry.bytes,
                 modified: entry.modified,
+                icon: FileIcon::for_entry(entry.kind, &entry.name),
             });
             // GListModel requires stable objects while anyone still owns
             // them. Dead weak slots are pruned; we never own unused rows.
@@ -211,6 +269,41 @@ mod tests {
             .unwrap();
         assert_ne!(old, next);
         assert_eq!(next.borrow::<RowPresentation>().kind, FileKind::Directory);
+    }
+
+    #[test]
+    fn file_icons_respect_native_suffixes_and_observed_kinds() {
+        use std::os::unix::ffi::OsStrExt;
+        for (kind, bytes, icon) in [
+            (
+                FileKind::Regular,
+                b"raw-\xff.TAR.GZ".as_slice(),
+                "package-x-generic-symbolic",
+            ),
+            (FileKind::Regular, b"\xfe.JpG", "image-x-generic-symbolic"),
+            (
+                FileKind::Regular,
+                b"data.TSV",
+                "x-office-spreadsheet-symbolic",
+            ),
+            (
+                FileKind::Regular,
+                b"image.png.bak",
+                "text-x-generic-symbolic",
+            ),
+            (
+                FileKind::Regular,
+                b"invalid.\xff",
+                "text-x-generic-symbolic",
+            ),
+            (FileKind::Directory, b"folder.zip", "folder-symbolic"),
+            (FileKind::Symlink, b"link.jpg", "insert-link-symbolic"),
+        ] {
+            assert_eq!(
+                FileIcon::for_entry(kind, OsStr::from_bytes(bytes)).name,
+                icon
+            );
+        }
     }
 
     #[test]

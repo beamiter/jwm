@@ -105,7 +105,9 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         include_bytes!("../../jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg"),
     )
     .unwrap();
-    fs::write(first.join("notes.txt"), b"ordinary document").unwrap();
+    fs::write(first.join("交付文件.zip"), b"archive fixture").unwrap();
+    let long_name = "a-long-document-name-that-needs-two-lines-in-the-icon-grid.txt";
+    fs::write(first.join(long_name), b"ordinary document").unwrap();
     fs::write(second.join(raw), b"this name now contains text").unwrap();
     std::os::unix::fs::symlink(first.join(raw), first.join("linked.png")).unwrap();
 
@@ -138,7 +140,7 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         window.title().as_deref() == Some(crate::browser_title(path.as_os_str()).as_str())
     };
     until(
-        || current_path(&first) && rows.n_items() == 4,
+        || current_path(&first) && rows.n_items() == 5,
         "initial listing",
     );
     assert!(
@@ -192,18 +194,22 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     assert!(raw_image.icon_name().is_none());
     let jpeg = texture(&image_named(&grid, "landscape.jpg").unwrap()).unwrap();
     assert!(jpeg.width() <= 256 && jpeg.height() <= 256);
-    for name in ["notes.txt", "linked.png"] {
+    for (name, lines) in [("交付文件.zip", 1), (long_name, 2), ("linked.png", 1)] {
         let image = image_named(&grid, name).unwrap();
         assert!(texture(&image).is_none(), "{name} has a generic icon");
         assert!(image.icon_name().is_some());
+        let label = image.next_sibling().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(label.layout().line_count(), lines, "grid filename {name}");
     }
     action("win.grid-thumbnails");
     until(
         || {
-            image_named(&grid, &rendered_raw)
-                .is_some_and(|image| texture(&image).is_none() && image.icon_name().is_some())
+            image_named(&grid, &rendered_raw).is_some_and(|image| {
+                texture(&image).is_none()
+                    && image.icon_name().as_deref() == Some("image-x-generic-symbolic")
+            })
         },
-        "turning off thumbnails restores a generic icon",
+        "turning off thumbnails restores the file type icon",
     );
     after_paint(&window);
     assert_eq!(selection.selected(), raw_position);

@@ -9,15 +9,6 @@ use gtk4::glib;
 use jwm_file_core::FileKind;
 use std::rc::Rc;
 
-pub(super) fn icon(kind: FileKind) -> &'static str {
-    match kind {
-        FileKind::Directory => "folder-symbolic",
-        FileKind::Symlink => "emblem-symbolic-link-symbolic",
-        FileKind::Regular => "text-x-generic-symbolic",
-        FileKind::Other => "unknown-symbolic",
-    }
-}
-
 pub(crate) fn new(
     window: &gtk::ApplicationWindow,
     selection: &gtk::MultiSelection,
@@ -37,16 +28,22 @@ pub(crate) fn new(
                 return;
             };
             let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            tile.set_size_request(84, 70);
+            tile.add_css_class("jwm-file-tile");
+            tile.set_size_request(-1, 70);
             tile.set_margin_top(6);
             tile.set_margin_bottom(6);
             let image = gtk::Image::new();
-            image.set_pixel_size(34);
+            image.set_pixel_size(40);
             image.set_size_request(EDGE, EDGE);
             image.set_widget_name("jwm-files-grid-icon");
             tile.append(&image);
             let label = gtk::Label::new(None);
+            label.set_width_chars(14);
             label.set_max_width_chars(16);
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label.set_lines(2);
+            label.set_justify(gtk::Justification::Center);
             label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             tile.append(&label);
             if let Some(targets) = &targets {
@@ -90,8 +87,10 @@ pub(crate) fn new(
             };
             let shown = row.borrow::<RowPresentation>();
             if let Some(image) = tile.first_child().and_downcast::<gtk::Image>() {
-                image.set_icon_name(Some(icon(shown.kind)));
-                thumbnails.bind(item, &image, row.upcast_ref(), shown.kind);
+                shown.icon.apply(&image);
+                if shown.kind == FileKind::Regular {
+                    thumbnails.bind(item, &image, row.upcast_ref(), shown.icon.name);
+                }
             }
             if let Some(text) = tile.last_child().and_downcast::<gtk::Label>() {
                 text.set_text(&shown.name);
