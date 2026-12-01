@@ -8,6 +8,7 @@ overlay.z = 1000
 local PAGE_ROWS = 7
 local panel, offset, selected = nil, 0, 1
 local queue_selection_id
+local paused_x11_osd_pulse = mp.get_property('mpv-version',''):match('^mpv 0%.34%.') ~= nil
 local regions, width, height = {}, 960, 600
 local active, dragging, chooser = false, nil, nil
 local pointer_present = false
@@ -736,6 +737,10 @@ local function focus_row(row, relative)
     if selected<=offset then offset=selected-1 end
     if selected>offset+PAGE_ROWS then offset=selected-PAGE_ROWS end
     draw()
+    -- mpv 0.34's x11 VO can retain its pre-pause frame after a same-path
+    -- reload. A short whitespace OSD pulse wakes it for the current ASS overlay.
+    if paused_x11_osd_pulse and mp.get_property('current-vo')=='x11'
+        and mp.get_property_native('pause',false) then mp.osd_message(' ',.1) end
 end
 mp.set_key_bindings({
     {'UP',function() focus_row(-1,true) end}, {'DOWN',function() focus_row(1,true) end},

@@ -4,6 +4,7 @@
 -- X11 event delivery is covered separately by test_player_queue_identity.py.
 local real = require 'mp'
 local utils = require 'mp.utils'
+local msg = require 'mp.msg'
 local source = assert(os.getenv('JWM_QUEUE_UI_SOURCE'))
 local output = assert(os.getenv('JWM_QUEUE_EVIDENCE'))
 local scenario = assert(os.getenv('JWM_QUEUE_CASE'))
@@ -65,11 +66,17 @@ local function finish(ok, err)
     finished = true
     report.success, report.error = ok, err
     snapshot('final')
+    local encoded, encode_error = utils.format_json(report)
+    if not encoded then
+        msg.error('Could not encode queue evidence: '..tostring(encode_error))
+        real.commandv('quit', 1)
+        return
+    end
     local file = assert(io.open(output..'.tmp', 'w'))
-    file:write(utils.format_json(report))
+    file:write(encoded)
     file:close()
     assert(os.rename(output..'.tmp', output))
-    if not ok then real.msg.error(tostring(err)) end
+    if not ok then msg.error(tostring(err)) end
     real.commandv('quit', ok and 0 or 1)
 end
 

@@ -48,7 +48,7 @@ class NativeCoreOrder(unittest.TestCase):
             try:
                 with log.open('w') as output:
                     result = subprocess.run([
-                        'mpv', '--no-config', '--no-terminal', '--load-scripts=no',
+                        'mpv', '--no-config', '--terminal=yes', '--input-terminal=no', '--load-scripts=no',
                         '--ao=null', '--vo=null', '--idle=yes', '--pause',
                         '--script=' + str(ROOT / 'scripts/fixtures/player_queue_identity.lua'),
                         str(media), str(media)], env=environment, stdout=output,
@@ -145,6 +145,7 @@ class QueueX11(unittest.TestCase):
     click = player_ui.PlayerUI.click
     move_pointer = player_ui.PlayerUI.move_pointer
     wait_queue_focus_pixel = player_ui.PlayerUI.wait_queue_focus_pixel
+    wait_playback_restart = player_ui.PlayerUI.wait_playback_restart
     assert_lua_healthy = player_ui.PlayerUI.assert_lua_healthy
 
     def setUp(self):
@@ -163,6 +164,7 @@ class QueueX11(unittest.TestCase):
             state = {'mode': 'unwrapped-shipping-ui/private-x11', 'test': self.id()}
             state['ui_sha256'] = hashlib.sha256((ROOT / 'bridge/src/player/ui.lua').read_bytes()).hexdigest()
             state['github_sha'] = os.environ.get('GITHUB_SHA')
+            state['mpv_events'] = getattr(self, 'events', [])
             try:
                 if hasattr(self, 'reader'):
                     for prop in ('playlist', 'playlist-pos', 'playlist-playing-pos',
@@ -200,19 +202,23 @@ class QueueX11(unittest.TestCase):
             live = self.command('get_property', 'playlist')
             self.assertEqual(next(row['id'] for row in live if row.get('playing')), original)
             self.assertTrue(self.command('get_property', 'pause'))
+        transition = len(self.events)
         self.command('keypress', 'ENTER')
         self.wait('playlist', lambda rows: any(row.get('playing') and row['id'] == target
                                              for row in rows or []))
         self.wait('pause', lambda value: value is False)
+        self.wait_playback_restart(target, transition)
         self.command('set_property', 'pause', True)
 
         # Return focus and playback to a known first row, then remove the
         # selected duplicate while keeping the original decoder entry alive.
         self.command('keypress', 'HOME')
         self.wait_queue_focus_pixel(0)
+        transition = len(self.events)
         self.command('keypress', 'ENTER')
         live = self.wait('playlist', lambda rows: rows and rows[0].get('playing'))
         original = live[0]['id']
+        self.wait_playback_restart(original, transition)
         self.command('set_property', 'pause', True)
         self.command('keypress', 'DOWN')
         self.wait_queue_focus_pixel(1)
@@ -235,10 +241,12 @@ class QueueX11(unittest.TestCase):
         self.move_pointer(400, 250)
         self.command('keypress', 'HOME')
         self.wait_queue_focus_pixel(0)
+        transition = len(self.events)
         self.click(700, 160)
         self.wait('playlist', lambda rows: any(row.get('playing') and row['id'] == replacement
                                              for row in rows or []))
         self.wait('pause', lambda value: value is False)
+        self.wait_playback_restart(replacement, transition)
         self.command('set_property', 'pause', True)
         self.command('stop')
         self.wait('playlist-count', lambda value: value == 0)

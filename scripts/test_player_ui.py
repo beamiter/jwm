@@ -63,6 +63,7 @@ class PlayerUI(unittest.TestCase):
         self.reader = self.sock.makefile('rb')
         self.addCleanup(self.reader.close)
         self.serial = 0
+        self.events = []
         self.wait('duration', lambda value: value is not None)
         self.wait('track-list', lambda value: any(t['type'] == 'sub' for t in value or []))
         self.xlib = ctypes.CDLL('libX11.so.6')
@@ -95,6 +96,8 @@ class PlayerUI(unittest.TestCase):
             line = self.reader.readline()
             self.assertTrue(line, 'mpv IPC disconnected')
             reply = json.loads(line)
+            if reply.get('event'):
+                self.events.append(reply)
             if reply.get('request_id') == self.serial:
                 self.assertEqual(reply.get('error'), 'success', reply)
                 return reply.get('data')
@@ -110,6 +113,21 @@ class PlayerUI(unittest.TestCase):
                 return value
             time.sleep(.05)
         self.fail(f'{prop} did not reach expected state: {value}')
+
+    def wait_playback_restart(self, entry_id, after):
+        # Playlist flags are updated before the new decoder/VO finishes loading.
+        # Wait for this entry's actual restart before testing paused-frame input.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            current = False
+            for event in self.events[after:]:
+                if event.get('event') == 'start-file':
+                    current = event.get('playlist_entry_id') == entry_id
+                elif current and event.get('event') == 'playback-restart':
+                    return
+            self.command('get_property', 'idle-active')
+            time.sleep(.02)
+        self.fail(f'Entry {entry_id} did not finish playback restart: {self.events[after:]}')
 
     def click(self, x, y):
         self.xtest.XTestFakeMotionEvent(self.display, -1, x, y, 0)
