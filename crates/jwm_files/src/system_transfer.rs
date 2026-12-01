@@ -433,8 +433,17 @@ mod tests {
             let drag = gtk::DragSource::new();
             drag.set_actions(gdk::DragAction::COPY);
             let source = PathBuf::from(&source);
-            drag.connect_prepare(move |_, _, _| {
-                provider(std::slice::from_ref(&source), false).ok()
+            drag.connect_prepare(move |_, x, y| {
+                let transfer = provider(std::slice::from_ref(&source), false);
+                eprintln!(
+                    "external URI source prepare at ({x:.1}, {y:.1}), provider={}",
+                    transfer.is_ok()
+                );
+                transfer.ok()
+            });
+            drag.connect_drag_begin(|_, _| eprintln!("external URI source drag began"));
+            drag.connect_drag_end(|_, _, delete| {
+                eprintln!("external URI source drag ended, delete={delete}")
             });
             label.add_controller(drag);
             let window = gtk::ApplicationWindow::builder()
@@ -466,6 +475,19 @@ mod tests {
             let mut child = widget.first_child();
             while let Some(widget) = child {
                 if let Some(found) = label_with_text(&widget, text) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+        fn named_widget(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+            if widget.widget_name() == name {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = named_widget(&widget, name) {
                     return Some(found);
                 }
                 child = widget.next_sibling();
@@ -519,7 +541,7 @@ mod tests {
             ])
             .env("JWM_FILE_EXTERNAL_DRAG_SOURCE", &source)
             .env("JWM_FILE_EXTERNAL_DRAG_READY", &ready)
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
             .spawn()
             .unwrap();
         let app = gtk::Application::builder()
@@ -556,15 +578,39 @@ mod tests {
                 glib::timeout_future(Duration::from_millis(200)).await;
                 let primary = primary_view(destination_window.upcast_ref()).unwrap();
                 let destination = target.join(source.file_name().unwrap());
-                for drop_widget in [drop_label.upcast_ref::<gtk::Widget>(), primary.upcast_ref()] {
+                let empty_panel = named_widget(destination_window.upcast_ref(), "jwm-files-empty-folder").unwrap();
+                let populated = target.join("populated-control.txt");
+                for (stage, drop_widget, empty) in [
+                    ("drop strip", drop_label.upcast_ref::<gtk::Widget>(), true),
+                    ("empty main viewport", primary.upcast_ref(), true),
+                    ("populated main viewport", primary.upcast_ref(), false),
+                ] {
                     if destination.exists() {
                         std::fs::remove_file(&destination).unwrap();
-                        glib::timeout_future(Duration::from_millis(450)).await;
                     }
+                    if !empty {
+                        std::fs::write(&populated, b"populated control").unwrap();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let ready = || {
+                        empty_panel.is_visible() == empty
+                            && (empty || label_with_text(primary.upcast_ref(), "populated-control.txt").is_some())
+                    };
+                    while !ready() && Instant::now() < deadline {
+                        glib::timeout_future(Duration::from_millis(25)).await;
+                    }
+                    assert!(ready(), "{stage} did not reach the requested empty/populated view");
                     let bounds = drop_widget.compute_bounds(&destination_window).unwrap();
                     let (tx, ty) = destination_window.surface_transform();
-                    let x = 650 + (bounds.x() + bounds.width() / 2.0 - tx as f32).round() as i32;
-                    let y = 50 + (bounds.y() + bounds.height() / 2.0 - ty as f32).round() as i32;
+                    let cx = bounds.x() + bounds.width() / 2.0;
+                    let cy = bounds.y() + bounds.height() / 2.0;
+                    let x = 650 + (cx - tx as f32).round() as i32;
+                    let y = 50 + (cy - ty as f32).round() as i32;
+                    let picked = destination_window.pick(cx as f64, cy as f64, gtk::PickFlags::DEFAULT)
+                        .map(|widget| format!("{}:{}", widget.type_().name(), widget.widget_name()));
+                    eprintln!("external URI {stage}: {bounds:?}, gtk pick {picked:?}, root ({x}, {y})");
+                    eprintln!("source X11 geometry: {}", xd(&["getwindowgeometry", "--shell", &source_window]));
+                    eprintln!("target X11 geometry: {}", xd(&["getwindowgeometry", "--shell", &target_window]));
                     xd(&["mousemove", "225", "205"]);
                     xd(&["mousedown", "1"]);
                     for step in 1..=12 {
@@ -579,10 +625,15 @@ mod tests {
                     while !destination.exists() && Instant::now() < deadline {
                         glib::timeout_future(Duration::from_millis(25)).await;
                     }
-                    assert_eq!(std::fs::read(&destination).unwrap(), b"external URI exact payload");
+                    let bytes = std::fs::read(&destination).unwrap_or_else(|error| {
+                        panic!("external URI {stage} did not copy at root ({x}, {y}), GTK pick {picked:?}: {error}")
+                    });
+                    assert_eq!(bytes, b"external URI exact payload", "{stage} copied the wrong bytes");
                     assert_eq!(std::fs::read(&source).unwrap(), b"external URI exact payload");
+                    eprintln!("external URI {stage} copied exact bytes");
                 }
-                println!("GTK4 external URI drag: another process copied the exact native path through drop strip and main viewport and preserved the source");
+                assert_eq!(std::fs::read(&populated).unwrap(), b"populated control");
+                println!("GTK4 external URI drag: exact bytes through drop strip, empty viewport and populated viewport, source preserved");
             });
         }));
         for window in app.windows() {

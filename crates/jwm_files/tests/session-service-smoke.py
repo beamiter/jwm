@@ -334,11 +334,14 @@ def inside(binary, root):
             for panel in sorted(at_property_capacity):
                 assert_pid(panel)
                 run("xdotool", "windowfocus", "--sync", panel)
-                # No window manager runs here; focus traversal reaches the
-                # panel's final explicit Close button from its first label.
-                run("xdotool", "key", "--clearmodifiers", "shift+Tab", "Return")
-                wait(lambda: panel not in properties(), "the test closed its own Properties panel")
+                # The app owns this shortcut; sibling controls and the lack
+                # of a window manager do not affect how the panel is closed.
+                run("xdotool", "key", "--clearmodifiers", "Escape")
+                wait(lambda: panel not in properties(), "Escape closed its own Properties panel")
             assert windows(files.pid) == [], "Properties fixture left an unrelated window"
+            assert b"GFileInfo created without standard::symlink-target" not in (
+                root / "files.log"
+            ).read_bytes(), "Properties queried a missing symlink target attribute"
             print("JWM session FileManager1: exact raw and eight-item grouped Properties deduplicated into one panel per request")
             print("JWM session FileManager1: invalid/missing Properties requests opened nothing; symlinks were not followed and four-panel capacity was atomic")
 
