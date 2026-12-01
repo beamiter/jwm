@@ -140,6 +140,7 @@
         "crates/jwm_video/src/lib.rs",
         "crates/jwm_video/tests/native_playback.rs",
         "crates/jwm_video/tests/hardware_playback.rs",
+        "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/tests/presentation.rs",
         "crates/jwm_video/tests/wayland-presentation.py"
       ]
@@ -163,6 +164,7 @@
         "crates/jwm_video/dist/org.jwm.Video.desktop",
         "crates/jwm_video/src/resume.rs",
         "crates/jwm_video/tests/gtk-mpris.py",
+        "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
       ]
     },
@@ -610,6 +612,12 @@
       "id": "native-gpu-4k60",
       "tool": "crates/jwm_video/tests/wayland-presentation.py",
       "scope": "RTX 4090 D H.264 NVDEC and shared GTK GLMemory, 360 frames on an owned headless Wayland compositor",
+      "product_status": "partial"
+    },
+    {
+      "id": "native-video-playback-controls",
+      "tool": "crates/jwm_video/tests/playback_controls.rs",
+      "scope": "Exact seek timestamps and rendered GTK pixels, 2x timeline and visible A/B wraps with stateless H.264 NVDEC on an owned headless compositor",
       "product_status": "partial"
     },
     {

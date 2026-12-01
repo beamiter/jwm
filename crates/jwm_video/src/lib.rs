@@ -72,6 +72,23 @@ fn register_short_subtitles() -> Result<(), String> {
         .clone()
 }
 
+// The legacy GstNvDec adapter in 1.20 can finish queued CUVID frames after
+// FLUSH_STOP has reset its GstVideoDecoder segment. Prefer the separate
+// stateless H.264 adapter when installed, retaining NVDEC/GLMemory playback.
+fn prefer_safe_h264_decoder() {
+    if let (Some(legacy), Some(stateless)) = (
+        gst::ElementFactory::find("nvh264dec"),
+        gst::ElementFactory::find("nvh264sldec"),
+    ) && legacy
+        .plugin()
+        .is_some_and(|plugin| plugin.version().starts_with("1.20."))
+        && legacy.rank() <= gst::Rank::PRIMARY
+        && stateless.rank() <= legacy.rank()
+    {
+        stateless.set_rank(legacy.rank() + 1);
+    }
+}
+
 struct Frame {
     width: i32,
     height: i32,
@@ -140,6 +157,35 @@ struct Source {
     stamp: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct PlaybackControl {
+    speed: f64,
+    a: Option<f64>,
+    b: Option<f64>,
+    seek_seq: Option<gst::Seqnum>,
+    segment_done: bool,
+    rate_pending: bool,
+}
+impl Default for PlaybackControl {
+    fn default() -> Self {
+        Self {
+            speed: 1.,
+            a: None,
+            b: None,
+            seek_seq: None,
+            segment_done: false,
+            rate_pending: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SinkFrame {
+    pub pts_ns: u64,
+    pub stream_time_ns: u64,
+    pub rate: f64,
+}
+
 struct EngineInner {
     pipeline: gst::Element,
     frame: Arc<Mutex<Option<Frame>>>,
@@ -155,11 +201,13 @@ struct EngineInner {
     target_playing: AtomicBool,
     failed: AtomicBool,
     render_restart: Mutex<Option<(f64, bool)>>,
+    playback: Mutex<PlaybackControl>,
 }
 
 impl Engine {
     pub fn new(silent: bool) -> Result<Self, String> {
         gst::init().map_err(|error| error.to_string())?;
+        prefer_safe_h264_decoder();
         register_short_subtitles()?;
         let pipeline = gst::ElementFactory::make("playbin")
             .build()
@@ -222,6 +270,7 @@ impl Engine {
                 target_playing: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 render_restart: Mutex::new(None),
+                playback: Mutex::new(PlaybackControl::default()),
             }),
         })
     }
@@ -388,7 +437,7 @@ impl Engine {
     }
 
     pub fn use_system_memory_presentation(&self) -> Result<(), String> {
-        let position = self.position();
+        let position = self.position_in_repeat(self.position());
         let playing = self.inner.target_playing.load(Ordering::Relaxed);
         self.inner
             .pipeline
@@ -409,7 +458,7 @@ impl Engine {
             .render_restart
             .lock()
             .map_err(|error| error.to_string())? = Some((position, playing));
-        self.pause()
+        self.pause_for_preroll()
     }
 
     pub fn open(&self, path: &Path) -> Result<(), String> {
@@ -464,12 +513,31 @@ impl Engine {
                 false
             }
         });
+        if let Some(saved) = &saved {
+            self.inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?
+                .speed = saved.speed;
+        }
         self.inner
             .pipeline
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
         *self.inner.frame.lock().map_err(|error| error.to_string())? = None;
         self.inner.decoded_frames.store(0, Ordering::Relaxed);
+        {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let speed = control.speed;
+            *control = PlaybackControl {
+                speed,
+                ..Default::default()
+            };
+        }
         self.inner.failed.store(false, Ordering::Relaxed);
         self.inner.ended.store(false, Ordering::Relaxed);
         *self
@@ -501,14 +569,16 @@ impl Engine {
             .lock()
             .map_err(|error| error.to_string())? = saved;
         self.inner.pipeline.set_property("uri", uri.as_str());
-        if self
+        let resume_paused = self
             .inner
             .resume_restart
             .lock()
             .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            self.pause()
+            .as_ref()
+            .map(|saved| saved.paused);
+        if let Some(paused) = resume_paused {
+            self.inner.target_playing.store(!paused, Ordering::Relaxed);
+            self.pause_for_preroll()
         } else {
             self.play()
         }
@@ -572,6 +642,7 @@ impl Engine {
             stamp: source.stamp.clone(),
             position,
             paused: !self.is_playing() || self.inner.ended.load(Ordering::Relaxed),
+            speed: self.playback_speed(),
         })
     }
 
@@ -606,6 +677,183 @@ impl Engine {
                 .is_ok_and(|pending| pending.is_some())
     }
 
+    pub fn playback_speed(&self) -> f64 {
+        self.inner
+            .playback
+            .lock()
+            .map(|control| control.speed)
+            .unwrap_or(1.)
+    }
+
+    pub fn set_playback_speed(&self, speed: f64) -> Result<(), String> {
+        if !speed.is_finite() || !(0.25..=4.).contains(&speed) {
+            return Err("Playback speed must be between 0.25× and 4×".into());
+        }
+        let previous = {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let previous = control.speed;
+            control.speed = speed;
+            previous
+        };
+        if speed == previous {
+            return Ok(());
+        }
+        if self
+            .inner
+            .source
+            .lock()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            let result = if (self.is_playing() || self.is_paused())
+                && self.last_sink_frame().is_some()
+                && self.inner.pipeline.pending_state() == gst::State::VoidPending
+            {
+                self.seek(self.position_in_repeat(self.position()))
+            } else if self.inner.target_playing.load(Ordering::Relaxed)
+                || self.inner.pipeline.pending_state() != gst::State::VoidPending
+            {
+                self.inner
+                    .playback
+                    .lock()
+                    .map_err(|error| error.to_string())?
+                    .rate_pending = true;
+                Ok(())
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                self.inner
+                    .playback
+                    .lock()
+                    .map_err(|error| error.to_string())?
+                    .speed = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn repeat_markers(&self) -> (Option<f64>, Option<f64>) {
+        self.inner
+            .playback
+            .lock()
+            .map(|control| (control.a, control.b))
+            .unwrap_or((None, None))
+    }
+
+    fn position_in_repeat(&self, position: f64) -> f64 {
+        match self.repeat_markers() {
+            (Some(a), Some(b)) if position < a || position >= b => a,
+            _ => position,
+        }
+    }
+
+    pub fn mark_repeat_a(&self) -> Result<(), String> {
+        if self
+            .inner
+            .source
+            .lock()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Err("Open a video before marking A".into());
+        }
+        let active = self.repeat_markers().1.is_some();
+        {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            control.a = Some(self.position());
+            control.b = None;
+            control.segment_done = false;
+        }
+        if active {
+            self.seek(self.position_in_repeat(self.position()))?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_repeat_b(&self) -> Result<(), String> {
+        let a = self.repeat_markers().0.ok_or("Set A before setting B")?;
+        self.set_ab_repeat(a, self.position())
+    }
+
+    pub fn set_ab_repeat(&self, a: f64, b: f64) -> Result<(), String> {
+        if !a.is_finite()
+            || !b.is_finite()
+            || a < 0.
+            || b <= a
+            || (self.duration() > 0. && b > self.duration())
+        {
+            return Err("B must follow A within the video".into());
+        }
+        let previous = {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let previous = *control;
+            control.a = Some(a);
+            control.b = Some(b);
+            previous
+        };
+        if let Err(error) = self.seek(a) {
+            *self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())? = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn clear_ab_repeat(&self) -> Result<(), String> {
+        let active = {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let active = control.b.is_some();
+            control.a = None;
+            control.b = None;
+            control.segment_done = false;
+            active
+        };
+        if active {
+            self.seek(self.position_in_repeat(self.position()))?;
+        }
+        Ok(())
+    }
+
+    pub fn last_sink_frame(&self) -> Option<SinkFrame> {
+        let sink = self
+            .inner
+            .native_sink
+            .lock()
+            .ok()?
+            .clone()
+            .unwrap_or_else(|| self.inner.pipeline.property("video-sink"));
+        let sample = sink.property::<Option<gst::Sample>>("last-sample")?;
+        let pts = sample.buffer()?.pts()?;
+        let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let stream_time = segment.to_stream_time(pts)?;
+        Some(SinkFrame {
+            pts_ns: pts.nseconds(),
+            stream_time_ns: stream_time.nseconds(),
+            rate: segment.rate(),
+        })
+    }
+
     pub fn play(&self) -> Result<(), String> {
         if self
             .inner
@@ -615,6 +863,27 @@ impl Engine {
             .is_none()
         {
             return Err("Open a video before starting playback".into());
+        }
+        let control = *self
+            .inner
+            .playback
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if control.segment_done
+            && let (Some(a), Some(b)) = (control.a, control.b)
+            && (self.position() < a || self.position() >= b)
+        {
+            self.seek(a)?;
+        }
+        if control.speed != 1. && !self.is_playing() && !self.is_paused() {
+            *self
+                .inner
+                .render_restart
+                .lock()
+                .map_err(|error| error.to_string())? = Some((0., true));
+            self.pause_for_preroll()?;
+            self.inner.target_playing.store(true, Ordering::Relaxed);
+            return Ok(());
         }
         if self.inner.ended.load(Ordering::Relaxed) {
             self.seek(0.)?;
@@ -634,6 +903,23 @@ impl Engine {
             .pipeline
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
+        {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            let speed = control.speed;
+            *control = PlaybackControl {
+                speed,
+                ..Default::default()
+            };
+        }
+        *self
+            .inner
+            .render_restart
+            .lock()
+            .map_err(|error| error.to_string())? = None;
         self.inner.ended.store(false, Ordering::Relaxed);
         *self.inner.frame.lock().map_err(|error| error.to_string())? = None;
         *self
@@ -654,6 +940,37 @@ impl Engine {
 
     pub fn pause(&self) -> Result<(), String> {
         self.inner.target_playing.store(false, Ordering::Relaxed);
+        if let Some((_, playing)) = self
+            .inner
+            .render_restart
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_mut()
+        {
+            *playing = false;
+        }
+        if let Some(saved) = self
+            .inner
+            .resume_restart
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_mut()
+        {
+            saved.paused = true;
+        }
+        if let Some((_, playing, _)) = self
+            .inner
+            .subtitle_restart
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_mut()
+        {
+            *playing = false;
+        }
+        self.pause_for_preroll()
+    }
+
+    fn pause_for_preroll(&self) -> Result<(), String> {
         self.inner
             .pipeline
             .set_state(gst::State::Paused)
@@ -661,7 +978,30 @@ impl Engine {
             .map_err(|error| error.to_string())
     }
 
+    pub fn timeline_capability(&self) -> Result<(), String> {
+        if let Ok(bin) = self.inner.pipeline.clone().dynamic_cast::<gst::Bin>() {
+            for element in bin.iterate_recurse().into_iter().flatten() {
+                if element
+                    .type_()
+                    .parent()
+                    .is_some_and(|parent| parent.name() == "GstNvDec")
+                    && let Some(factory) = element.factory()
+                    && factory
+                        .plugin()
+                        .is_some_and(|plugin| plugin.version().starts_with("1.20."))
+                {
+                    return Err(format!(
+                        "Timeline controls require stateless or software decoding with {} 1.20; reopen with software decoding",
+                        factory.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn seek(&self, seconds: f64) -> Result<(), String> {
+        self.timeline_capability()?;
         if !seconds.is_finite() || seconds < 0. {
             return Err("Invalid seek position".into());
         }
@@ -672,6 +1012,7 @@ impl Engine {
         // Advance the pipeline silently while releasing those selectors,
         // then restore the user's paused and mute state before returning.
         let paused = self.is_paused();
+        let playing = self.inner.target_playing.load(Ordering::Relaxed);
         let muted = self.inner.pipeline.property::<bool>("mute");
         if paused {
             self.inner.pipeline.set_property("mute", true);
@@ -680,17 +1021,76 @@ impl Engine {
                 return Err(error.to_string());
             }
         }
-        let result = self
-            .inner
-            .pipeline
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position);
+        let result = self.send_seek(position, true);
         if paused {
-            let restored = self.pause();
+            let restored = if playing {
+                self.inner
+                    .pipeline
+                    .set_state(gst::State::Playing)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            } else {
+                self.pause_for_preroll()
+            };
             self.inner.pipeline.set_property("mute", muted);
             restored?;
         }
         result.map_err(|error| error.to_string())?;
         self.inner.ended.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn send_seek(&self, position: gst::ClockTime, flushing: bool) -> Result<(), String> {
+        let seconds = position.seconds_f64();
+        let control = {
+            let mut control = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            if flushing
+                && let (Some(a), Some(b)) = (control.a, control.b)
+                && (seconds < a || seconds >= b)
+            {
+                control.a = None;
+                control.b = None;
+            }
+            *control
+        };
+        let mut flags = gst::SeekFlags::ACCURATE;
+        if flushing {
+            flags |= gst::SeekFlags::FLUSH;
+        }
+        let stop = control
+            .b
+            .map(gst::ClockTime::try_from_seconds_f64)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if stop.is_some() {
+            flags |= gst::SeekFlags::SEGMENT;
+        }
+        let seq = gst::Seqnum::next();
+        let event = gst::event::Seek::builder(
+            control.speed,
+            flags,
+            gst::SeekType::Set,
+            position,
+            gst::SeekType::Set,
+            stop,
+        )
+        .seqnum(seq)
+        .build();
+        if !self.inner.pipeline.send_event(event) {
+            return Err("Playback seek was rejected".into());
+        }
+        let mut control = self
+            .inner
+            .playback
+            .lock()
+            .map_err(|error| error.to_string())?;
+        control.seek_seq = Some(seq);
+        control.segment_done = false;
+        control.rate_pending = false;
         Ok(())
     }
 
@@ -787,6 +1187,7 @@ impl Engine {
     }
 
     pub fn select_audio(&self, index: i32) -> Result<(), String> {
+        self.timeline_capability()?;
         if !(0..self.inner.pipeline.property::<i32>("n-audio")).contains(&index) {
             return Err("Audio track is no longer available".into());
         }
@@ -830,6 +1231,7 @@ impl Engine {
     }
 
     pub fn select_subtitle(&self, index: Option<i32>) -> Result<(), String> {
+        self.timeline_capability()?;
         if let Some(index) = index {
             if !(0..self.inner.pipeline.property::<i32>("n-text")).contains(&index) {
                 return Err("Subtitle track is no longer available".into());
@@ -838,12 +1240,13 @@ impl Engine {
         }
         self.enable_subtitles(index.is_some())?;
         if self.is_paused() {
-            self.seek(self.position())?;
+            self.seek(self.position_in_repeat(self.position()))?;
         }
         Ok(())
     }
 
     pub fn load_subtitle(&self, path: &Path) -> Result<(), String> {
+        self.timeline_capability()?;
         let path = path.canonicalize().map_err(|error| error.to_string())?;
         if !path.is_file() {
             return Err("Choose a regular local subtitle file".into());
@@ -854,7 +1257,11 @@ impl Engine {
         ) {
             return Err("Open a video before loading subtitles".into());
         }
-        let restore = (self.position(), self.is_playing(), self.selected_audio());
+        let restore = (
+            self.position_in_repeat(self.position()),
+            self.is_playing(),
+            self.selected_audio(),
+        );
         self.inner
             .pipeline
             .set_state(gst::State::Ready)
@@ -911,6 +1318,37 @@ impl Engine {
     }
 
     /// Drain bus messages on the GTK thread. Errors and EOS are observable.
+    fn restore_seek(&self, position: f64) -> Result<(), String> {
+        if position == 0. && self.playback_speed() == 1. && self.timeline_capability().is_err() {
+            return Ok(());
+        }
+        self.seek(position)
+    }
+
+    fn restore_failure(&self, error: String) -> String {
+        if let Ok(mut control) = self.inner.playback.lock() {
+            if let Some(frame) = self.last_sink_frame() {
+                control.speed = frame.rate;
+            }
+            control.a = None;
+            control.b = None;
+            control.rate_pending = false;
+        }
+        self.inner.failed.store(true, Ordering::Relaxed);
+        self.inner.target_playing.store(false, Ordering::Relaxed);
+        let _ = self.inner.pipeline.set_state(gst::State::Null);
+        if let Ok(mut pending) = self.inner.render_restart.lock() {
+            *pending = None;
+        }
+        if let Ok(mut pending) = self.inner.resume_restart.lock() {
+            *pending = None;
+        }
+        if let Ok(mut pending) = self.inner.subtitle_restart.lock() {
+            *pending = None;
+        }
+        error
+    }
+
     pub fn events(&self) -> Vec<Result<(), String>> {
         let Some(bus) = self.inner.pipeline.bus() else {
             return Vec::new();
@@ -921,91 +1359,148 @@ impl Engine {
             .lock()
             .map(|mut notices| notices.drain(..).map(Err).collect())
             .unwrap_or_default();
-        events.extend(bus.iter().filter_map(|message| match message.view() {
-            gst::MessageView::Error(error) => {
-                if self.inner.gl_presentation.load(Ordering::Relaxed) {
-                    match self.use_system_memory_presentation() {
-                        Ok(()) => {
-                            return Some(Err(format!(
-                                "GL presentation failed; retrying system memory · {}",
-                                error.error()
-                            )));
-                        }
-                        Err(fallback) => self.notice(fallback),
-                    }
-                }
-                self.inner.failed.store(true, Ordering::Relaxed);
-                self.inner.target_playing.store(false, Ordering::Relaxed);
-                let _ = self.inner.pipeline.set_state(gst::State::Null);
-                if let Ok(mut pending) = self.inner.resume_restart.lock() {
-                    *pending = None;
-                }
-                if let Ok(mut pending) = self.inner.subtitle_restart.lock() {
-                    *pending = None;
-                }
-                Some(Err(error.error().to_string()))
-            }
-            gst::MessageView::Warning(warning) if self.subtitles_loading() => {
-                Some(Err(warning.error().to_string()))
-            }
-            gst::MessageView::AsyncDone(_) => {
-                if self.inner.pipeline.current_state() != gst::State::Paused {
-                    return None;
-                }
-                let render = self
-                    .inner
-                    .render_restart
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take());
-                if let Some((position, playing)) = render
-                    && let Err(error) = self
-                        .seek(position)
-                        .and_then(|()| if playing { self.play() } else { Ok(()) })
-                {
-                    return Some(Err(error));
-                }
-                let resume = self
-                    .inner
-                    .resume_restart
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take());
-                if let Some(resume) = resume
-                    && let Err(error) = self
-                        .seek(resume.position)
-                        .and_then(|()| if resume.paused { Ok(()) } else { self.play() })
-                {
-                    return Some(Err(error));
-                }
-                let restore = self
-                    .inner
-                    .subtitle_restart
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take());
-                if let Some((position, playing, audio)) = restore
-                    && let Err(error) = self
-                        .seek(position)
-                        .and_then(|()| {
-                            if audio >= 0 {
-                                self.select_audio(audio)
-                            } else {
-                                Ok(())
+        events.extend(
+            bus.iter()
+                .take(128)
+                .filter_map(|message| match message.view() {
+                    gst::MessageView::Error(error) => {
+                        if self.inner.gl_presentation.load(Ordering::Relaxed) {
+                            match self.use_system_memory_presentation() {
+                                Ok(()) => {
+                                    return Some(Err(format!(
+                                        "GL presentation failed; retrying system memory · {}",
+                                        error.error()
+                                    )));
+                                }
+                                Err(fallback) => self.notice(fallback),
                             }
-                        })
-                        .and_then(|()| if playing { self.play() } else { Ok(()) })
-                {
-                    return Some(Err(error));
-                }
+                        }
+                        self.inner.failed.store(true, Ordering::Relaxed);
+                        self.inner.target_playing.store(false, Ordering::Relaxed);
+                        let _ = self.inner.pipeline.set_state(gst::State::Null);
+                        if let Ok(mut pending) = self.inner.resume_restart.lock() {
+                            *pending = None;
+                        }
+                        if let Ok(mut pending) = self.inner.subtitle_restart.lock() {
+                            *pending = None;
+                        }
+                        Some(Err(error.error().to_string()))
+                    }
+                    gst::MessageView::Warning(warning) if self.subtitles_loading() => {
+                        Some(Err(warning.error().to_string()))
+                    }
+                    gst::MessageView::AsyncDone(_) => {
+                        if self.inner.pipeline.current_state() != gst::State::Paused {
+                            return None;
+                        }
+                        let render = self
+                            .inner
+                            .render_restart
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.take());
+                        if let Some((position, playing)) = render
+                            && let Err(error) = self
+                                .restore_seek(position)
+                                .and_then(|()| if playing { self.play() } else { Ok(()) })
+                        {
+                            return Some(Err(self.restore_failure(error)));
+                        }
+                        let resume = self
+                            .inner
+                            .resume_restart
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.take());
+                        if let Some(resume) = resume
+                            && let Err(error) = self
+                                .restore_seek(resume.position)
+                                .and_then(|()| if resume.paused { Ok(()) } else { self.play() })
+                        {
+                            return Some(Err(self.restore_failure(error)));
+                        }
+                        let restore = self
+                            .inner
+                            .subtitle_restart
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.take());
+                        if let Some((position, playing, audio)) = restore
+                            && let Err(error) = self
+                                .restore_seek(position)
+                                .and_then(|()| {
+                                    if audio >= 0 {
+                                        self.select_audio(audio)
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                                .and_then(|()| if playing { self.play() } else { Ok(()) })
+                        {
+                            return Some(Err(self.restore_failure(error)));
+                        }
+                        None
+                    }
+                    gst::MessageView::SegmentDone(_) => {
+                        if let Ok(mut control) = self.inner.playback.lock()
+                            && control.b.is_some()
+                            && control.seek_seq == Some(message.seqnum())
+                        {
+                            control.segment_done = true;
+                        }
+                        None
+                    }
+                    gst::MessageView::Eos(_) => {
+                        if let Ok(mut control) = self.inner.playback.lock()
+                            && control.b.is_some()
+                        {
+                            if control.seek_seq == Some(message.seqnum()) {
+                                control.segment_done = true;
+                            }
+                            None
+                        } else {
+                            self.inner.ended.store(true, Ordering::Relaxed);
+                            Some(Ok(()))
+                        }
+                    }
+                    _ => None,
+                }),
+        );
+        let apply_rate = self
+            .inner
+            .playback
+            .lock()
+            .is_ok_and(|control| control.rate_pending)
+            && (self.is_playing() || self.is_paused())
+            && self.inner.pipeline.pending_state() == gst::State::VoidPending;
+        if apply_rate
+            && let Some(observed) = self.last_sink_frame()
+            && let Err(error) = self.seek(self.position_in_repeat(self.position()))
+        {
+            if let Ok(mut control) = self.inner.playback.lock() {
+                control.rate_pending = false;
+                control.speed = observed.rate;
+            }
+            events.push(Err(error));
+        }
+        let repeat = self.inner.playback.lock().ok().and_then(|control| {
+            if control.segment_done
+                && control.b.is_some()
+                && self.inner.target_playing.load(Ordering::Relaxed)
+            {
+                control.a
+            } else {
                 None
             }
-            gst::MessageView::Eos(_) => {
-                self.inner.ended.store(true, Ordering::Relaxed);
-                Some(Ok(()))
-            }
-            _ => None,
-        }));
+        });
+        if let Some(a) = repeat
+            && let Err(error) = gst::ClockTime::try_from_seconds_f64(a)
+                .map_err(|error| error.to_string())
+                .and_then(|position| self.send_seek(position, false))
+        {
+            let _ = self.clear_ab_repeat();
+            events.push(Err(error));
+        }
         events
     }
 }

@@ -131,6 +131,28 @@ fn open_window(
     tracks.append(&subtitles);
     tracks.append(&load_subtitles);
     content.append(&tracks);
+    let playback = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    playback.set_margin_start(12);
+    playback.set_margin_end(12);
+    let speed = gtk::SpinButton::with_range(0.25, 4., 0.25);
+    speed.set_digits(2);
+    speed.set_numeric(true);
+    speed.set_value(1.);
+    speed.set_tooltip_text(Some("Playback speed"));
+    let mark_a = gtk::Button::with_label("Set A");
+    let mark_b = gtk::Button::with_label("Set B");
+    let clear_repeat = gtk::Button::with_label("Clear A–B");
+    let repeat_state = gtk::Label::new(Some("A — · B —"));
+    let speed_label = gtk::Label::with_mnemonic("_Speed (×)");
+    speed_label.set_mnemonic_widget(Some(&speed));
+    playback.append(&speed_label);
+    playback.append(&speed);
+    playback.append(&mark_a);
+    playback.append(&mark_b);
+    playback.append(&clear_repeat);
+    playback.append(&repeat_state);
+    content.append(&playback);
+
     let decoding = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     decoding.set_margin_start(12);
     decoding.append(&information);
@@ -305,7 +327,8 @@ fn open_window(
             let active = report.active_video_decoders.iter().map(|(name, class)| format!("{name} ({class})")).collect::<Vec<_>>().join("\n");
             let decoder_output = report.active_video_decoder_caps.iter().map(|(name,caps)| format!("{name}\n{caps}")).collect::<Vec<_>>().join("\n");
             let hardware = if report.registered_hardware_decoders.is_empty() { "None registered".into() } else { report.registered_hardware_decoders.join("\n") };
-            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
+            let timeline = engine.timeline_capability().err().unwrap_or_else(||"Available".into());
+            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
                 if active.is_empty() { "No active decoder" } else { &active },
                 report.negotiated_video_caps.as_deref().unwrap_or("No negotiated frames"),
                 engine.presentation_description(),
@@ -316,6 +339,34 @@ fn open_window(
             let scroll = gtk::ScrolledWindow::builder().child(&label).build();
             gtk::Window::builder().title("Playback information").transient_for(&window)
                 .default_width(620).default_height(450).child(&scroll).build().present();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        let updating = update_seek.clone();
+        speed.connect_value_changed(move |speed| {
+            if !updating.get()
+                && let Err(error) = engine.set_playback_speed(speed.value())
+            {
+                status.set_text(&error);
+            }
+        });
+    }
+    for (button, action) in [
+        (
+            mark_a.clone(),
+            Engine::mark_repeat_a as fn(&Engine) -> Result<(), String>,
+        ),
+        (mark_b.clone(), Engine::mark_repeat_b),
+        (clear_repeat.clone(), Engine::clear_ab_repeat),
+    ] {
+        let engine = engine.clone();
+        let status = status.clone();
+        button.connect_clicked(move |_| {
+            if let Err(error) = action(&engine) {
+                status.set_text(&error);
+            }
         });
     }
     if let Some(path) = path
@@ -379,6 +430,24 @@ fn open_window(
                 .selected_subtitle()
                 .map_or_else(|| "off".into(), |index| index.to_string()),
         ));
+        speed.set_value(engine.playback_speed());
+        let timeline_error = engine.timeline_capability().err();
+        let timeline = timeline_error.is_none();
+        speed.set_tooltip_text(timeline_error.as_deref().or(Some("Playback speed")));
+        seek.set_tooltip_text(timeline_error.as_deref());
+        speed.set_sensitive(timeline);
+        seek.set_sensitive(timeline && duration > 0.);
+        let (a, b) = engine.repeat_markers();
+        let marker = |value: Option<f64>| {
+            value
+                .map(|value| format!("{value:.3} s"))
+                .unwrap_or_else(|| "—".into())
+        };
+        repeat_state.set_text(&format!("A {} · B {}", marker(a), marker(b)));
+        mark_a.set_sensitive(timeline && (engine.is_playing() || engine.is_paused()));
+        mark_b
+            .set_sensitive(timeline && a.is_some() && (engine.is_playing() || engine.is_paused()));
+        clear_repeat.set_sensitive(a.is_some() || b.is_some());
         update_seek.set(false);
         for event in engine.events() {
             match event {

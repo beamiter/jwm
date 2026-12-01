@@ -6,7 +6,8 @@ play/pause, timeline seeking, decoded video presentation, audio output,
 end-of-stream replay and visible decoder errors. Native track selectors support
 multiple audio streams, embedded subtitle selection and subtitles Off. The
 subtitle chooser loads external local subtitles while restoring playback position,
-audio selection and pause state.
+audio selection and pause state. The native speed control accepts 0.25×–4×,
+and Set A / Set B / Clear A–B control segment repeat.
 
 ```sh
 cargo +1.92.0 run --locked --manifest-path crates/jwm_video/Cargo.toml -- /path/to/video.mp4
@@ -59,7 +60,7 @@ Playback history uses `$XDG_STATE_HOME/jwm-video/resume.sqlite3`, falling back t
 state directory and database, validates existing files and ancestors, and keeps
 at most 128 records and 512 database pages. SQLite commits use full synchronous
 transactions and a monotonic commit sequence for recency. Filename bytes, device/inode, size, modification/change timestamps,
-position and pause state are recorded. Failed writes retain the previous state.
+position, pause state and speed are recorded. Failed writes retain the previous state.
 
 The GTK entry checkpoints every five seconds, before opening another video and
 on close. Reopening an unchanged video restores position and pause state after
@@ -97,7 +98,9 @@ cargo +1.92.0 build --locked --manifest-path crates/jwm_video/Cargo.toml
 An opt-in hardware gate requires an exact expected decoder factory. It raises
 that factory's rank inside the test process, runs an owned H.264 clip through
 the real Engine with fake audio output, and rejects software fallback. It
-checks active negotiated decoder caps, GTK pixels, paused seeking and EOS.
+checks active negotiated decoder caps, GTK pixels and EOS. It verifies paused
+seeking when the selected decoder reports safe timeline capability, and prints
+the explicit capability limitation otherwise.
 
 ```sh
 video_hw_runtime=$(mktemp -d)
@@ -129,7 +132,7 @@ Python, ffmpeg and the development/runtime dependencies listed above.
 
 ```sh
 /usr/bin/python3 crates/jwm_video/tests/wayland-presentation.py \
-  --decoder nvh264dec --expect-renderer NVIDIA \
+  --decoder nvh264sldec --expect-renderer NVIDIA \
   --render-device /dev/dri/renderD128 \
   --evidence-dir /tmp/jwm-video-owned-gpu-evidence
 ```
@@ -146,8 +149,63 @@ software GL renderer and dropped/coalesced frames recorded explicitly.
 
 To reproduce automatic GL-error recovery on an owned Xvfb display, run the
 presentation target with `GST_GL_WINDOW=invalid`,
-`JWM_VIDEO_REQUIRE_FALLBACK=1`, and `JWM_VIDEO_EXPECT_DECODER=nvh264dec`.
+`JWM_VIDEO_REQUIRE_FALLBACK=1`, and `JWM_VIDEO_EXPECT_DECODER=nvh264sldec`.
 The gate requires an explicit retry diagnostic, negotiated system-memory output,
 decoded pixels and EOS. Host-memory presentation can also be measured directly
 with `JWM_VIDEO_PRESENTATION=system`. Neither software-display run establishes
 physical 4K60 refresh.
+
+Speed changes use real GStreamer rate seeks. Audio uses the default GStreamer
+rate path, with pitch preservation awaiting separate validation. A/B repeat uses sequenced segment seeks and
+SEGMENT_DONE, with non-flushing rearm and bounded bus processing. Pausing inside
+a segment resumes from that position. Clear, Stop and source changes remove the
+loop, and an explicit seek outside the marked range honors the requested target.
+A/B markers are current-file controls. Saved speed resumes with the same file
+version alongside position/pause state.
+
+The five-column `playback` table remains compatible with the previous release.
+The additive `playback_rates` table binds speed to path and logical update
+sequence. Old five-value writes invalidate stale side-table speed and restore
+1×. New base/rate writes share one transaction. Provisional six-column databases
+are normalized transactionally without losing valid rates. Unit tests execute an
+actual legacy five-value insert after a new write and inject a side-write failure.
+
+The controlled seek gate uses a 320×180/20 fps H.264/AAC fixture with a visible
+binary index in every frame. It verifies target frame index against GPU-rendered
+pixels and Gst sink PTS/stream time, separately recording first observed matching
+sink sample and command-entry-to-verified-GSK-pixels latency. A frame-clock paint
+must follow the command. These are conservative observation/readback endpoints,
+and include polling and verification overhead. They establish neither physical
+input latency nor panel presentation. The same fixture verifies 0.25×/4× rate
+boundaries, the actual 2× media-clock ratio, three visible A/B wraps, mid-segment
+pause/resume, and continued seeking after Clear. Audio output is a fake sink.
+
+```sh
+/usr/bin/python3 crates/jwm_video/tests/wayland-presentation.py \
+  --test-target playback_controls --decoder nvh264sldec --expect-renderer NVIDIA \
+  --evidence-dir /tmp/jwm-video-control-evidence
+```
+
+The private GTK/MPRIS gate exercises the native speed value control, A/B/Clear
+buttons, Rate bounds/readback and saved-speed process restart. MPRIS exposes
+0.25–4× for Video through additive shared controls. Other clients retain the
+1× default until they opt in. Physical A/V sync and perceptual pitch quality
+remain separate acceptance work.
+
+GStreamer 1.20's legacy GstNvDec adapter can deliver queued CUVID frames during
+flush after its decoder segment has reset. The captured failing stack traversed
+libnvcuvid → legacy nvh264dec → gst_video_decoder_finish_frame → gst_segment_clip
+with an UNDEFINED segment and a TIME frame. Interactive stress runs treat such
+criticals as fatal. On this runtime the application prefers nvh264sldec when
+installed and when nvh264dec retains its ordinary rank. Explicit higher-rank
+user/test overrides are preserved.
+
+The stateless adapter retains NVDEC GLMemory decoding and shared-GL GTK output.
+It passed the 4K60 zero-drop gate and indexed-frame speed/A/B/seek gate. An
+active legacy GstNvDec 1.20 adapter exposes linear playback with timeline/track
+controls unavailable, and the UI/MPRIS capabilities report this boundary.
+If the stateless factory is absent, inherited ordinary NVDEC playback remains
+available and the software-decoding action provides the interactive recovery
+path. Failed resume attempts preserve the previous history record. The exact
+legacy hardware gate verifies forced-factory decode/pixels/EOS without invoking
+the known-unsafe timeline operation.

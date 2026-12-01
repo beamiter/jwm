@@ -105,6 +105,39 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert abs(value("Volume").unpack()-.35)<.001
         call(interface,"PlayPause");wait(lambda:value("PlaybackStatus").unpack()=="Playing")
         call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        speed=wait(lambda:next((node for node in nodes() if node.getRoleName()=="spin button"),None))
+        speed.queryValue().currentValue=3.
+        wait(lambda:abs(value("Rate").unpack()-3.)<.001)
+        assert value("MinimumRate").unpack()==.25 and value("MaximumRate").unpack()==4.
+        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))))
+        wait(lambda:value("Rate").unpack()==2.)
+        for rate in (float("nan"),5.):
+            try:
+                call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",rate))))
+                raise AssertionError("unsupported Rate must be rejected")
+            except GLib.Error:pass
+        assert value("Rate").unpack()==2.
+        call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),2_000_000)))
+        wait(lambda:1_950_000<=value("Position").unpack()<=2_050_000)
+        assert wait(lambda:button("Set A")).queryAction().doAction(0)
+        wait(lambda:any("A 2.000 s" in node.name for node in nodes()))
+        call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),4_000_000)))
+        wait(lambda:3_950_000<=value("Position").unpack()<=4_050_000)
+        assert wait(lambda:button("Set B")).queryAction().doAction(0)
+        wait(lambda:any("B 4.000 s" in node.name for node in nodes()))
+        call(interface,"Play")
+        wraps=0;previous=2_000_000;deadline=time.monotonic()+5
+        while wraps<2 and time.monotonic()<deadline:
+            position=value("Position").unpack()
+            if previous-position>1_000_000:wraps+=1
+            previous=position;time.sleep(.05)
+        assert wraps>=2,"native A–B controls must repeat actual playback"
+        call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        assert wait(lambda:button("Clear A–B")).queryAction().doAction(0)
+        wait(lambda:any(node.name=="A — · B —" for node in nodes()))
+        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",1.5))))
+        call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),2_000_000)))
+        wait(lambda:1_950_000<=value("Position").unpack()<=2_050_000)
         info=wait(lambda:button("Playback information"));assert info.queryAction().doAction(0)
         wait(lambda:any("Negotiated video output" in node.name and "video/x-raw" in node.name for node in nodes()))
         call("org.mpris.MediaPlayer2","Raise")
@@ -112,12 +145,13 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         call("org.mpris.MediaPlayer2","Quit");assert process.wait(timeout=5)==0
         import sqlite3
         with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as saved:
-            position,paused=saved.execute("SELECT position,paused FROM playback").fetchone()
-            assert paused==1 and 1.9<=position<=2.4,(position,paused)
+            position,paused,rate=saved.execute("SELECT p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated").fetchone()
+            assert paused==1 and 1.9<=position<=2.4 and rate==1.5,(position,paused,rate)
         process=subprocess.Popen([str(args.binary)],env=environment,stdout=log,stderr=log)
         resume=wait(lambda:button("Resume last video"));assert resume.queryAction().doAction(0)
         wait(lambda:value("PlaybackStatus").unpack()=="Paused")
         wait(lambda:1_900_000<=value("Position").unpack()<=2_400_000)
+        assert value("Rate").unpack()==1.5,"normal GUI restart must restore saved speed"
         restored=value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert restored!=track.unpack(),"new process owns a new track identity"
         call(interface,"Stop");wait(lambda:value("PlaybackStatus").unpack()=="Stopped")
@@ -132,7 +166,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         wait(lambda:value("Metadata").lookup_value("xesam:url",None).unpack()==broken.as_uri() and value("PlaybackStatus").unpack()=="Stopped")
         call("org.mpris.MediaPlayer2","Quit");assert process.wait(timeout=5)==0
         assert all("Position" not in values[1] for name,values in signals if name=="PropertiesChanged")
-        print("PASS Video GTK/CLI playback, native pause/info, private MPRIS identity/control/seek/signals/volume, normal close and GUI process restart resume")
+        print("PASS Video GTK/CLI, native speed and A/B/Clear, MPRIS rate/bounds/controls, saved speed resume, identity/seek/volume/errors")
     finally:
         bus.signal_unsubscribe(subscription)
         if process.poll() is None: process.terminate();process.wait(timeout=5)

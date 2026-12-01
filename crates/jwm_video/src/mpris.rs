@@ -48,7 +48,9 @@ impl Controls for MediaControls {
             return Snapshot::default();
         };
         let mut seek = gstreamer::query::Seeking::new(gstreamer::Format::Time);
-        let can_seek = engine.inner.pipeline.query(&mut seek) && seek.result().0;
+        let can_seek = engine.inner.pipeline.query(&mut seek)
+            && seek.result().0
+            && engine.timeline_capability().is_ok();
         let duration = engine.duration();
         Snapshot {
             status: if engine.is_playing() {
@@ -79,6 +81,33 @@ impl Controls for MediaControls {
         }
     }
 
+    fn rate(&self) -> f64 {
+        self.active
+            .borrow()
+            .as_ref()
+            .map(|(engine, _)| engine.playback_speed())
+            .unwrap_or(1.)
+    }
+    fn rate_limits(&self) -> (f64, f64) {
+        if self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|(engine, _)| engine.timeline_capability().is_err())
+        {
+            (1., 1.)
+        } else {
+            (0.25, 4.)
+        }
+    }
+    fn set_rate(&self, rate: f64) -> Result<(), String> {
+        self.active
+            .borrow()
+            .as_ref()
+            .ok_or("No active video window")?
+            .0
+            .set_playback_speed(rate)
+    }
     fn command(&self, command: Command) -> Result<(), String> {
         if matches!(command, Command::Quit) {
             (self.quit)();
@@ -92,7 +121,12 @@ impl Controls for MediaControls {
         match command {
             Command::Play => engine.play(),
             Command::Pause => {
-                if engine.is_playing() {
+                if engine.is_playing()
+                    || engine
+                        .inner
+                        .target_playing
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     engine.pause()
                 } else {
                     Ok(())

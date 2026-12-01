@@ -13,6 +13,7 @@ pub struct SavedPlayback {
     pub stamp: Vec<u8>,
     pub position: f64,
     pub paused: bool,
+    pub speed: f64,
 }
 
 pub fn stamp(metadata: &fs::Metadata) -> Vec<u8> {
@@ -115,16 +116,17 @@ impl ResumeStore {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|error| error.to_string())?;
-        if stamp(&file.metadata().map_err(|error| error.to_string())?)
-            != stamp(&fs::metadata(&path).map_err(|error| error.to_string())?)
-        {
+        let opened = file.metadata().map_err(|error| error.to_string())?;
+        let current = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        private_file(&path, &current)?;
+        if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
             return Err("Resume database changed while opening".into());
         }
         connection
@@ -138,6 +140,26 @@ impl ResumeStore {
             paused INTEGER NOT NULL, updated INTEGER NOT NULL);",
             )
             .map_err(|error| error.to_string())?;
+        {
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS playback_rates(path BLOB PRIMARY KEY CHECK(length(path)<=4096),updated INTEGER NOT NULL,speed REAL NOT NULL CHECK(speed>=0.25 AND speed<=4));").map_err(|error|error.to_string())?;
+            let provisional = transaction
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('playback') WHERE name='speed'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if provisional > 0 {
+                transaction.execute_batch("INSERT INTO playback_rates(path,updated,speed) SELECT path,updated,speed FROM playback WHERE speed>=0.25 AND speed<=4
+                    ON CONFLICT(path) DO UPDATE SET updated=excluded.updated,speed=excluded.speed;
+                    ALTER TABLE playback DROP COLUMN speed;").map_err(|error|error.to_string())?;
+            }
+            transaction.execute("DELETE FROM playback_rates WHERE NOT EXISTS(SELECT 1 FROM playback WHERE playback.path=playback_rates.path)",[]).map_err(|error|error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())?;
+        }
         if connection
             .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
             .map_err(|error| error.to_string())?
@@ -149,8 +171,12 @@ impl ResumeStore {
     }
 
     pub fn save(&mut self, state: &SavedPlayback) -> Result<(), String> {
-        if !state.position.is_finite() || state.position < 0. {
-            return Err("Invalid resume position".into());
+        if !state.position.is_finite()
+            || state.position < 0.
+            || !state.speed.is_finite()
+            || !(0.25..=4.).contains(&state.speed)
+        {
+            return Err("Invalid saved playback state".into());
         }
         let transaction = self
             .connection
@@ -164,10 +190,18 @@ impl ResumeStore {
             .map_err(|error| error.to_string())?
             .checked_add(1)
             .ok_or("Playback history sequence exhausted")?;
-        transaction.execute("INSERT INTO playback VALUES(?1,?2,?3,?4,?5)
+        transaction.execute("INSERT INTO playback(path,stamp,position,paused,updated) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,position=excluded.position,paused=excluded.paused,updated=excluded.updated",
             params![state.path.as_os_str().as_bytes(), state.stamp, state.position, state.paused, updated]).map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO playback_rates(path,updated,speed) VALUES(?1,?2,?3)
+            ON CONFLICT(path) DO UPDATE SET updated=excluded.updated,speed=excluded.speed",
+                params![state.path.as_os_str().as_bytes(), updated, state.speed],
+            )
+            .map_err(|error| error.to_string())?;
         transaction.execute("DELETE FROM playback WHERE path IN (SELECT path FROM playback ORDER BY updated DESC,path LIMIT -1 OFFSET 128)", []).map_err(|error| error.to_string())?;
+        transaction.execute("DELETE FROM playback_rates WHERE NOT EXISTS(SELECT 1 FROM playback WHERE playback.path=playback_rates.path)",[]).map_err(|error|error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -178,13 +212,23 @@ impl ResumeStore {
                 stamp: row.get(1)?,
                 position: row.get(2)?,
                 paused: row.get(3)?,
+                speed: row.get(4)?,
             })
         };
-        match path {
-            Some(path) => self.connection.query_row("SELECT path,stamp,position,paused FROM playback WHERE path=?1",
+        let state=match path {
+            Some(path) => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated WHERE p.path=?1",
                 params![path.as_os_str().as_bytes()], row).optional(),
-            None => self.connection.query_row("SELECT path,stamp,position,paused FROM playback ORDER BY updated DESC,path LIMIT 1", [], row).optional(),
-        }.map_err(|error| error.to_string())
+            None => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated ORDER BY p.updated DESC,p.path LIMIT 1", [], row).optional(),
+        }.map_err(|error| error.to_string())?;
+        if state.as_ref().is_some_and(|state| {
+            !state.position.is_finite()
+                || state.position < 0.
+                || !state.speed.is_finite()
+                || !(0.25..=4.).contains(&state.speed)
+        }) {
+            return Err("Stored playback state is invalid".into());
+        }
+        Ok(state)
     }
 }
 
@@ -192,6 +236,122 @@ impl ResumeStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn provisional_six_column_state_is_normalized_without_losing_rate() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-provisional-rate-{}", std::process::id()));
+        let mut store = ResumeStore::open(&root).unwrap();
+        let state = SavedPlayback {
+            path: root.join("movie.mp4"),
+            stamp: vec![8; 56],
+            position: 2.,
+            paused: true,
+            speed: 2.,
+        };
+        store.save(&state).unwrap();
+        store.connection.execute_batch("ALTER TABLE playback ADD COLUMN speed REAL NOT NULL DEFAULT 1 CHECK(speed>=0.25 AND speed<=4); UPDATE playback SET speed=3; DROP TABLE playback_rates;").unwrap();
+        drop(store);
+        let store = ResumeStore::open(&root).unwrap();
+        let migrated = store.load(None).unwrap().unwrap();
+        assert_eq!(migrated.speed, 3.);
+        assert_eq!(migrated.position, state.position);
+        assert_eq!(migrated.stamp, state.stamp);
+        assert_eq!(
+            store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('playback')",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            5
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_rate_migration_is_concurrent_and_preserves_records() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-rate-migration-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join("resume.sqlite3");
+        drop(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap(),
+        );
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE playback(path BLOB PRIMARY KEY,stamp BLOB NOT NULL,position REAL NOT NULL,paused INTEGER NOT NULL,updated INTEGER NOT NULL)").unwrap();
+        old.execute(
+            "INSERT INTO playback VALUES(?1,?2,1.5,1,1)",
+            params![b"legacy.mp4".as_slice(), vec![9u8; 56]],
+        )
+        .unwrap();
+        drop(old);
+        let mut threads = Vec::new();
+        for _ in 0..3 {
+            let root = root.clone();
+            threads.push(std::thread::spawn(move || {
+                ResumeStore::open(&root)
+                    .unwrap()
+                    .load(None)
+                    .unwrap()
+                    .unwrap()
+            }));
+        }
+        for thread in threads {
+            let state = thread.join().unwrap();
+            assert_eq!(state.speed, 1.);
+            assert_eq!(state.position, 1.5);
+            assert_eq!(state.stamp, vec![9; 56]);
+        }
+        let mut store = ResumeStore::open(&root).unwrap();
+        let mut state = store.load(None).unwrap().unwrap();
+        state.speed = 2.;
+        store.save(&state).unwrap();
+        assert_eq!(store.load(None).unwrap().unwrap().speed, 2.);
+        assert_eq!(
+            store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('playback')",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            5
+        );
+        let before = store.load(None).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER reject_rate BEFORE INSERT ON playback_rates BEGIN SELECT RAISE(ABORT,'rate write fault'); END;").unwrap();
+        state.position = 4.;
+        state.speed = 3.;
+        assert!(store.save(&state).is_err());
+        assert_eq!(store.load(None).unwrap(), before);
+        store
+            .connection
+            .execute_batch("DROP TRIGGER reject_rate")
+            .unwrap();
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute("INSERT INTO playback VALUES(?1,?2,3.0,0,99) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,position=excluded.position,paused=excluded.paused,updated=excluded.updated",
+            params![b"legacy.mp4".as_slice(),vec![9u8;56]]).unwrap();
+        drop(legacy);
+        let rolled_back = store.load(None).unwrap().unwrap();
+        assert_eq!(rolled_back.position, 3.);
+        assert!(!rolled_back.paused);
+        assert_eq!(
+            rolled_back.speed, 1.,
+            "legacy write invalidates stale side-table rate"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn resume_store_is_private_bounded_and_rejects_symlinks() {
@@ -213,6 +373,7 @@ mod tests {
                     stamp: vec![index as u8; 56],
                     position: index as f64,
                     paused: true,
+                    speed: 1.,
                 })
                 .unwrap();
         }
@@ -225,6 +386,14 @@ mod tests {
             128
         );
         assert!(store.load(Some(&root.join("0.mp4"))).unwrap().is_none());
+        assert_eq!(
+            store
+                .connection
+                .query_row("SELECT count(*) FROM playback_rates", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            128
+        );
         let raw = SavedPlayback {
             path: root.join(std::ffi::OsString::from_vec(vec![
                 b'v', 0xff, b'.', b'm', b'p', b'4',
@@ -232,6 +401,7 @@ mod tests {
             stamp: vec![7; 56],
             position: 1.25,
             paused: false,
+            speed: 1.5,
         };
         store.save(&raw).unwrap();
         assert_eq!(store.load(Some(&raw.path)).unwrap(), Some(raw));
@@ -243,7 +413,8 @@ mod tests {
                     path: root.join("failure.mp4"),
                     stamp: vec![0; 56],
                     position: 2.,
-                    paused: false
+                    paused: false,
+                    speed: 1.
                 })
                 .is_err()
         );

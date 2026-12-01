@@ -58,6 +58,19 @@ pub enum Command {
 pub trait Controls {
     fn snapshot(&self) -> Snapshot;
     fn command(&self, command: Command) -> Result<(), String>;
+    fn rate(&self) -> f64 {
+        1.
+    }
+    fn rate_limits(&self) -> (f64, f64) {
+        (1., 1.)
+    }
+    fn set_rate(&self, rate: f64) -> Result<(), String> {
+        if rate == 1. {
+            Ok(())
+        } else {
+            Err("Playback rate is unavailable for this player".into())
+        }
+    }
     fn can_go_previous(&self) -> bool {
         false
     }
@@ -161,11 +174,7 @@ impl Service {
                                 .is_ok()
                         }),
                     "Rate" => value.get::<f64>().is_some_and(|rate| {
-                        if rate == 0. {
-                            setter_controls.command(Command::Pause).is_ok()
-                        } else {
-                            rate == 1.
-                        }
+                        set_player_rate(setter_controls.as_ref(), rate).is_ok()
                     }),
                     _ => false,
                 })
@@ -341,8 +350,26 @@ fn dispatch(
     controls.command(command)?;
     Ok(None)
 }
+fn set_player_rate(controls: &dyn Controls, rate: f64) -> Result<(), String> {
+    if !rate.is_finite() {
+        return Err("Playback rate must be finite".into());
+    }
+    if rate == 0. {
+        return controls.command(Command::Pause);
+    }
+    let (minimum, maximum) = controls.rate_limits();
+    if !(minimum..=maximum).contains(&rate) {
+        return Err("Playback rate is outside the player's supported range".into());
+    }
+    controls.set_rate(rate)
+}
+
 fn player_properties(controls: &dyn Controls) -> HashMap<String, glib::Variant> {
     let mut values = properties(&controls.snapshot());
+    let (minimum, maximum) = controls.rate_limits();
+    values.insert("Rate".into(), controls.rate().to_variant());
+    values.insert("MinimumRate".into(), minimum.to_variant());
+    values.insert("MaximumRate".into(), maximum.to_variant());
     values.insert("CanGoNext".into(), controls.can_go_next().to_variant());
     values.insert(
         "CanGoPrevious".into(),
@@ -397,6 +424,47 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn rate_defaults_do_not_force_music_state_and_opt_in_players_publish_rates() {
+        use std::cell::Cell;
+        let fake = Fake {
+            state: Snapshot::default(),
+            commands: RefCell::new(Vec::new()),
+        };
+        assert_eq!(fake.rate_limits(), (1., 1.));
+        assert!(set_player_rate(&fake, 1.).is_ok());
+        assert!(set_player_rate(&fake, 2.).is_err());
+        assert!(set_player_rate(&fake, f64::NAN).is_err());
+        assert!(fake.commands.borrow().is_empty());
+        struct Rated(Cell<f64>);
+        impl Controls for Rated {
+            fn snapshot(&self) -> Snapshot {
+                Snapshot::default()
+            }
+            fn command(&self, _command: Command) -> Result<(), String> {
+                Ok(())
+            }
+            fn rate(&self) -> f64 {
+                self.0.get()
+            }
+            fn rate_limits(&self) -> (f64, f64) {
+                (0.25, 4.)
+            }
+            fn set_rate(&self, rate: f64) -> Result<(), String> {
+                self.0.set(rate);
+                Ok(())
+            }
+        }
+        let rated = Rated(Cell::new(1.));
+        set_player_rate(&rated, 2.).unwrap();
+        let values = player_properties(&rated);
+        assert_eq!(values["Rate"].get::<f64>(), Some(2.));
+        assert_eq!(values["MinimumRate"].get::<f64>(), Some(0.25));
+        assert_eq!(values["MaximumRate"].get::<f64>(), Some(4.));
+        assert!(set_player_rate(&rated, 8.).is_err());
+        assert_eq!(rated.rate(), 2.);
+    }
+
     #[test]
     fn stale_invalid_and_unseekable_positions_never_reach_engine() {
         let fake = Fake {

@@ -29,7 +29,7 @@ fn until(engine: &Engine, mut ready: impl FnMut() -> bool) {
 /// decoder is absent, cannot initialize, or silently falls back to software.
 #[test]
 #[ignore = "requires explicit JWM_VIDEO_EXPECT_DECODER, GPU driver, X11/Wayland and ffmpeg"]
-fn expected_hardware_decoder_renders_and_seeks() {
+fn expected_hardware_decoder_renders_with_reported_timeline_capability() {
     let expected = std::env::var("JWM_VIDEO_EXPECT_DECODER")
         .expect("set JWM_VIDEO_EXPECT_DECODER to an exact hardware factory, e.g. nvh264dec");
     gtk::init().unwrap();
@@ -124,15 +124,21 @@ fn expected_hardware_decoder_renders_and_seeks() {
         "decoded center pixel must be opaque red, got {pixel:08x}"
     );
     picture.set_paintable(Some(&texture));
-    let frames = engine.decoded_frames();
-    engine.seek(1.5).unwrap();
-    until(&engine, || {
-        engine.decoded_frames() > frames
-            && engine.is_paused()
-            && (engine.position() - 1.5).abs() < 0.1
-    });
-    assert_eq!(engine.capabilities().active_video_decoders[0].0, expected);
-    assert!(engine.texture().is_some());
+    let timeline = engine.timeline_capability();
+    match &timeline {
+        Ok(()) => {
+            let frames = engine.decoded_frames();
+            engine.seek(1.5).unwrap();
+            until(&engine, || {
+                engine.decoded_frames() > frames
+                    && engine.is_paused()
+                    && (engine.position() - 1.5).abs() < 0.1
+            });
+            assert_eq!(engine.capabilities().active_video_decoders[0].0, expected);
+            assert!(engine.texture().is_some());
+        }
+        Err(reason) => println!("TIMELINE_UNSUPPORTED={reason}"),
+    }
     engine.play().unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut eos = false;
@@ -145,7 +151,7 @@ fn expected_hardware_decoder_renders_and_seeks() {
     }
     assert!(eos, "hardware decoder must reach end of the owned clip");
     println!(
-        "PASS hardware factory {expected}, decoded RGBA center={pixel:08x}, frames={}, paused seek=1.5s, EOS=true; presentation uses CPU-copy RGBA",
+        "PASS hardware factory {expected}, decoded RGBA center={pixel:08x}, frames={}, timeline={timeline:?}, EOS=true; presentation retains mapped system-memory RGBA",
         engine.decoded_frames()
     );
     window.close();

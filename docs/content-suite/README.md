@@ -146,6 +146,7 @@ Viewer 直接转换正常 PNG 通道后，交错开发构建的热缓存首内�
 | Image Viewer | 私有 X11 验证图库可见页、键盘跨页打开、胶片条点击、退出图库时保留当前图片、外部替换后的刷新，以及旋转和翻转后的四象限像素。源图像哈希保持一致 |
 | Notes | Ctrl+F 使用持久 SQLite FTS5，保留普通字面搜索和标签过滤。私有 X11 验证查询、重新打开、索引复用和现有 wiki 链接。单测覆盖过时结果、缓存不可用和文件变化 |
 | Music | 兼容的本地队列使用同一播放管线衔接。GStreamer 的 appsink 对比逐样本 PCM 数据、帧数和播放时间戳。私有 GTK 验证显式打开文件会取消队列衔接。回归覆盖源替换、队列失效和停止或跳转时的清理 |
+| Video | 原生界面与 MPRIS 共用 0.25×–4× 变速。GTK 验证 A/B 循环、清除标记和重启恢复速度，旧版仍可使用原有播放记录表 |
 
 图库采样使用优化构建、热文件缓存、每次新进程及私有 X11，从按下 G 到首次可见页 24 张缩略图的实际像素全部匹配。每个样本使用 72 张图片的目录。
 
@@ -158,4 +159,6 @@ Notes 的优化构建对 1,000 篇约 1 KiB 的独立笔记执行 30 次热缓�
 
 Music 的七组 PCM16 WAV 夹具覆盖 8、44.1、48、96 和 192 kHz，包含单声道、立体声及带 50 ms 界面处理延迟的三曲队列。满足兼容条件的切换逐样本匹配源数据，播放时间戳连续。其他格式使用普通进轨。物理音频输出和压缩格式的无缝播放待验收。
 
-原始样本分别位于 `artifacts/content-suite/fifth/gallery-parallel-png`、`gallery-parallel-jpeg`、`notes-fts-benchmark.log` 和 `music-gapless`。物理显示、冷缓存和更广格式待验收。
+Video 的 320×180、20 fps H.264 编码帧夹具在 RTX 4090 D 上使用 GStreamer 1.20.3 的 `nvh264sldec`。私有 Wayland 验证 2× 时钟、三次可见的 A/B 循环和跳转后目标帧的时间戳及实际 GTK 像素。最终回归的 12 次跳转从命令到读回匹配 GTK 像素的 P95 为 38.39 ms。另一次 H.264 4K60 运行交付 360 帧、零丢帧并到达 EOS，验证了 GLMemory 字幕图层。物理刷新、保音调和更广硬件组合待验收。
+
+原始样本位于 `artifacts/content-suite/fifth`。其中包括 `gallery-parallel-png`、`gallery-parallel-jpeg`、`notes-fts-benchmark.log`、`music-gapless` 和 `video-controls`。物理显示、冷缓存和更广格式待验收。
