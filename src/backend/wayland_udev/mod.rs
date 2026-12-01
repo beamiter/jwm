@@ -27,13 +27,13 @@ pub use crate::backend::wayland::state;
 pub mod workspace_protocol;
 
 pub mod image_copy_capture;
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) mod owner_location;
 pub(crate) mod remote_control;
 pub(crate) mod remote_keyboard;
 pub(crate) mod remote_pointer;
 pub(crate) mod remote_text;
 pub(crate) mod viewer_handoff;
-#[cfg(feature = "backend-wayland-udev")]
-pub(crate) mod owner_location;
 
 pub mod gamma_control;
 

@@ -892,9 +892,9 @@ impl X11rbBackend {
             return None;
         };
         let xid = binding.window_xid;
-        let window = self
-            .ids
-            .locatable_native_loss_window(binding_id, xid, binding.window_generation)?;
+        let window =
+            self.ids
+                .locatable_native_loss_window(binding_id, xid, binding.window_generation)?;
         if !binding.valid()
             || binding.binding_id != binding_id
             || binding.root_xid != self.root_x11
@@ -924,12 +924,23 @@ impl X11rbBackend {
         let verified = (|| {
             self.ids.fence_native_loss(conn, xid, window)?;
             Ok::<_, BackendError>(
-                self.ids.locatable_native_loss_window(binding_id, xid, binding.window_generation)
+                self.ids
+                    .locatable_native_loss_window(binding_id, xid, binding.window_generation)
                     == Some(window)
-                    && native_loss::verify_root_window(conn, binding.root_xid, xid, binding.owner_pid)?
+                    && native_loss::verify_root_window(
+                        conn,
+                        binding.root_xid,
+                        xid,
+                        binding.owner_pid,
+                    )?
                     && native_loss::process_start_ticks(binding.owner_pid)?
                         == binding.owner_start_ticks
-                    && native_loss::unique_managed_window(conn, &managed, window, binding.owner_pid)?,
+                    && native_loss::unique_managed_window(
+                        conn,
+                        &managed,
+                        window,
+                        binding.owner_pid,
+                    )?,
             )
         })();
         conn.ungrab_server().ok()?.check().ok()?;
@@ -2577,7 +2588,10 @@ mod ids {
             });
             let locate = |generation| ids.locatable_native_loss_window("old-owner", 5, generation);
             assert_eq!(locate(window.raw()), Some(window));
-            assert_eq!(ids.locatable_native_loss_window("other-owner", 5, window.raw()), None);
+            assert_eq!(
+                ids.locatable_native_loss_window("other-owner", 5, window.raw()),
+                None
+            );
             assert!(!ids.observe_native_loss_destroy(5, false, true));
             assert_eq!(locate(window.raw()), Some(window));
             assert!(ids.observe_native_loss_destroy(5, true, false));
