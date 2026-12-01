@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "tool": "jwm-files-acceptance",
+  "profile": "isolated",
+  "started_at_utc": "2026-12-01T08:09:29+00:00",
+  "git_commit": "1b3907f23603714289df6b2164b20871f97243ab",
+  "source_sha256": {
+    "crates/jwm_file_core/.gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+    "crates/jwm_file_core/Cargo.lock": "267958ca5062453979e8119c0eab4eb9e59eeb91a3a2d43d8964a8ee9e8cd3fb",
+    "crates/jwm_file_core/Cargo.toml": "34a350a7bf1c983449c8b3020948257418f4bf0b18c0e3162fe2a69c51980d07",
+    "crates/jwm_file_core/build.rs": "eabc6370025a18ff2c46f9ffdb2422e5f2ac12a55f1cfd872d1ff0d0e82e576b",
+    "crates/jwm_file_core/examples/directory_latency.rs": "2de1fdf378246802b50c6a2cf4e9083dd70357d05284a9765abc2e03d7cfa05c",
+    "crates/jwm_file_core/examples/preview_profile.rs": "73b3d16e8477334a78de96d5320b4d358a2ff7b8bd3f691fa46e1da656e5fde3",
+    "crates/jwm_file_core/src/archive.rs": "be2633d03821dd65235231e33cd7cdb1d68a66c1664b2da0999ff44c66c06ef5",
+    "crates/jwm_file_core/src/archive/extract.py": "6ee8933be82f2712ae1a31a10913d471858c67e70fbb1de6733e4170c8db106d",
+    "crates/jwm_file_core/src/archive/list.py": "2bad4168183af3a725ead8365495cb652a07da0d2869d7ffb15eb0d43d5d61d9",
+    "crates/jwm_file_core/src/checksum.rs": "88946b29281d798659f472a4c00a105dc2f6cda8ae6e3a26bebe08c34fe33f7c",
+    "crates/jwm_file_core/src/content_verify.rs": "4029adf674220185b99766f851528e0d7154dc66a95c73f7524fefc533ad835d",
+    "crates/jwm_file_core/src/copy.rs": "952b72940e6cd9493c51400dd5c232ef92470e2d91216f78375fe9eb1cc5c534",
+    "crates/jwm_file_core/src/copy/portable.rs": "cb33d017d25f592495333135ce31ba3e91e6068f05a2eaaf4906122ee2e22e1d",
+    "crates/jwm_file_core/src/copy_batch.rs": "617d61448c13cd7a4a72cc341a84f1157c044d79bbb9e514bfe755cb38a64c0c",
+    "crates/jwm_file_core/src/copy_journal.rs": "545ce64e3f7209fc98299d692587ca8b9d9949c64922164701f812609a0ea0d4",
+    "crates/jwm_file_core/src/copy_journal_storage.rs": "914f2b7584bea2dafcb3a24233591d543961af8755a826b1923340e71644dab8",
+    "crates/jwm_file_core/src/copy_journal_storage/managed.rs": "d266ac3c6befd8497e5bd58a8c12ed33012a2297981ab7d77209742c56c3f5ae",
+    "crates/jwm_file_core/src/copy_names.rs": "07e89eb678dd0fb9cc3295299ecdd145b8bd080c36ac47ecb69f10a34efd366e",
+    "crates/jwm_file_core/src/create_archive.rs": "96331db4f76461debc0a5d45d3565f61da8e571d6b795f73d5a0f5ff09894515",
+    "crates/jwm_file_core/src/directory_order.rs": "3cadc48055e45a9e01b826e1e075b1a702f861eb5140ff4111c4840873b1bb19",
+    "crates/jwm_file_core/src/directory_usage.rs": "c94492868a6376244a0b9026a6e92d1e5413e04cd62c6897fb47f47d631f38ba",
+    "crates/jwm_file_core/src/index_walk.rs": "39e99d1b573395e823bd8a490e194935844c055fccbb199bbf6d2f1096080aaa",
+    "crates/jwm_file_core/src/lib.rs": "1586f0d7c4f6cfe4076e787c04faa037f9ae479b375ce5a9a45c0e5b818433b7",
+    "crates/jwm_file_core/src/local.rs": "062daf618e6fd07c596be3e14caca0c27e3e18e05a8efd00c57f92e59b2768cb",
+    "crates/jwm_file_core/src/local/progressive.rs": "50d4c45e9827cb368058277cbe17af6a2bb46f1d9545bcae3bb8628e2b9b3c79",
+    "crates/jwm_file_core/src/mkdir.rs": "d03170d6af65602dec88c9e564644df4f16153fdce54fa21a9d5e96c229af610",
+    "crates/jwm_file_core/src/move_file.rs": "eed7f9299782ea70d292d507f14416842ce2dc8c15658b8cab10cce0d7b42983",
+    "crates/jwm_file_core/src/move_file/cross_mount.rs": "c049dafb56303c42501d2e0e19be1ad6b249e1a6748f14eed53c4f4d36c6504b",
+    "crates/jwm_file_core/src/move_file/folder.rs": "ffbcd89c9443da48743dd2789f66365e67a3f300d26562fc3cacc1b01b043a11",
+    "crates/jwm_file_core/src/move_intent.rs": "d77bcb32df372322077a34c0470fdd3df5e0e5f1388407c44bfba2e1180c2084",
+    "crates/jwm_file_core/src/move_intent/review.rs": "b9544218a91e1fd374bff6e623746f44652d1fff4865f2502ebdabe100ac9124",
+    "crates/jwm_file_core/src/move_intent/storage.rs": "078ad441241a7db9552daeebe55ed780e53eeb40cd4dc0e05683f6f50b966b5f",
+    "crates/jwm_file_core/src/name_find.rs": "4e37b3098e52d1d8016f15ef87f56ee932ba5d83bb871c715ac78acfdfcb6884",
+    "crates/jwm_file_core/src/native_display.rs": "e55eb9b1de6bd6e7e919d94af486762af572e1478dd9ede53f9086833b666df5",
+    "crates/jwm_file_core/src/permissions.rs": "b4c4a71c092c5802a1e0346e2ef7ef0276e5d9aa234867f0c7f517ac4b2df562",
+    "crates/jwm_file_core/src/permissions/acceptance.rs": "18d581dc6e6d01d331b11577ddf7cacd5d94c84863161b1b11e3547371f484d1",
+    "crates/jwm_file_core/src/preview.rs": "3b70657a0eec6424b24649477cf15c89152b3a27eb744452153383b60debefb4",
+    "crates/jwm_file_core/src/preview/fit.rs": "71bee7e3e6ed1d174d4a0373251bfc2dc04953075d07426250865a2a888c0f31",
+    "crates/jwm_file_core/src/preview/native_jpeg.rs": "ad4db6e2cce92531ec457207c5be2915bf55ef345c15966b2dd1d1ec2e20d688",
+    "crates/jwm_file_core/src/preview/wave.rs": "538ea3c7acd14546ffbd0a57cc3caf96701a150fb8b193956042bb2aee435b9c",
+    "crates/jwm_file_core/src/rename.rs": "563fe318f7aec6535884b59835ccc2e3c0b8ff39853fc328c10cbb9bf6045b6f",
+    "crates/jwm_file_core/src/rename_batch.rs": "66710fb9f8b15c291692d022a94de7329f1e118bc4e2890c3592c8cae21d8b1e",
+    "crates/jwm_file_core/src/scaled_jpeg.c": "d5e4407f80563d8aaa33a62b5f466f10eebebe308702f69e13d4487cd6584a5e",
+    "crates/jwm_file_core/src/scan_worker.rs": "0d553f6ed3c8c828f07517d0beb3917015c48de846810a47afde2ef9b54ccfe3",
+    "crates/jwm_file_core/src/session_state_file.rs": "9f63be02fb31c5dd8c863e6a5fa9d168fa88912e3d195af027a182de586d7015",
+    "crates/jwm_file_core/src/terminal_handoff.rs": "c9144bca5d30e56d979a479a9ddad0b30e07a07d1b1538c5eb4b873c99eb5dc9",
+    "crates/jwm_file_core/src/trash_info.rs": "5b419696879eaa966340d205133f1a8e6116b34c83d9eee8bee444678c2dd2bd",
+    "crates/jwm_file_core/src/trash_location.rs": "6ef553ce439ce4eaac120a2682aaec645d4899e72455fa43ed064e214744a1e4",
+    "crates/jwm_file_core/src/trash_snapshot.rs": "f3cb3ef4624d1e286a87af38070f6a3b57bacade41b5a2f9594f265bc173da73",
+    "crates/jwm_file_core/src/trash_write.rs": "c7e82e03e0c64f18a6d3d0e06c9d270c9c5014c815ac330f0bcbf0aa1dd75e9a",
+    "crates/jwm_file_core/src/trash_write/restore_plan.rs": "da201ca476c6a68b60df96d96acfe8e7f302c65a8fad137694b866adeb680ec4",
+    "crates/jwm_file_core/src/trash_write/restore_plan/sidecar_witness.rs": "d79dd2fcd6ff60de422ea9935defaaf8d7d097afaf3f17d31066151d32030a11",
+    "crates/jwm_file_core/src/tree_copy.rs": "56a4a7054f9da4ce871c2443570989d0d96d4a8f203c394e2d23900caec232af",
+    "crates/jwm_file_core/src/tree_copy_payload.rs": "64978f42a6733a1a3b97e0f8fdd8f49083d9c8a3b5f5273e2bcfcc301b572c49",
+    "crates/jwm_file_core/src/tree_copy_plan.rs": "2265beb6687f8fa75f62d4b84c5eabb19572dec4dcba6f5d2d6fd550f8d50409",
+    "crates/jwm_file_core/src/tree_copy_stage.rs": "78a58a6747bbd59a1fb90cc1ba3e209f4c75501448ba80610e33737a333fd713",
+    "crates/jwm_file_core/src/watch.rs": "64065e0d0502e2748a052003fb3af89756c6dbb7e2e519cd761846e9fccb8961",
+    "crates/jwm_file_core/tests/archive.rs": "cbd01a04898a14b5c53b978a7c8298a7e0ee03396e3145e98822aea508b68ddd",
+    "crates/jwm_file_core/tests/directory-usage-mounts.sh": "c7a0f0f48bce01266fbd8da9b5d2a54502caf604cf201ad2de1b9abccb253ee1",
+    "crates/jwm_file_core/tests/directory.rs": "316fab50e73076c2286c96cc378f90007fec371e345e6f94ba53474f38045540",
+    "crates/jwm_file_core/tests/directory_usage_mounts.rs": "b09fe5e600e060e72af8fccb100b774e0476c526e5cfb28a82d871e53b85afca",
+    "crates/jwm_file_core/tests/fixtures/preview-cmyk.jpg": "7c3321c3df066627b9b4449c56fc20c3b0a064624c8d7320675c81794ae3df4e",
+    "crates/jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg": "8b6d7ca640595811671ecf50f440182b316e032a0f9813ea41a6bfb30634ca24",
+    "crates/jwm_file_core/tests/fixtures/wav-ffmpeg-48000-16frames.wav": "1598d3892624217d1a8716a678d0ff42efee645b3668eb3f23daa8d2add1e7df",
+    "crates/jwm_file_core/tests/fixtures/wav-ffmpeg-48000-s24-16frames.wav": "94f78e7e3fb2b8e0bc76b2d216d92d15f50987c6d7c7e9c3153159f79f10f44d",
+    "crates/jwm_file_core/tests/fixtures/wav-ffmpeg-96000-16frames.wav": "6874b250304cd36857aacf88f2be3e07b37d04955046a86465cd5100048aeae8",
+    "crates/jwm_file_core/tests/mkdir.rs": "1315a766b7d04d08da93001329e59316089340878c1931351801ba567b4d1ce2",
+    "crates/jwm_file_core/tests/move-intent-ext4.sh": "74cc5ddebbc872f736fe527b69e3c46ea4dad1349a58850676189eef28b41055",
+    "crates/jwm_file_core/tests/move_intent_ext4.rs": "7f13e1bd877e61f559fe4c4615bcab57da3a90771aeac349258d2c507a1c229c",
+    "crates/jwm_file_core/tests/permissions-unprivileged.sh": "dbb88c1d2b7c17295c0e5da46065c0d17814bcf848e62f0668ed6b959aed3938",
+    "crates/jwm_file_core/tests/portable-volumes.sh": "fa9b4c7cfff1509a1c7f189eccc1e1dc11806d88c9bd1582838050f43a2b73d1",
+    "crates/jwm_file_core/tests/trash.rs": "61686dbabed320cd4cf3fd2cb2734f3e388a9928b0b40d486e9d69cb75ab631b",
+    "crates/jwm_file_core/tests/trash_volume.rs": "ceb4784307e06e71e4f51acdb2c6f87ff2b1d9bf45f2aaff7dbd9733178fbb28",
+    "crates/jwm_file_index/.gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+    "crates/jwm_file_index/Cargo.lock": "a0f150e04ea26a3e4a3ecb4e19ff2daace5d49f5db697ea9a48ae21fbc7a19c4",
+    "crates/jwm_file_index/Cargo.toml": "b2bdd53267784fbdad2dfc8f604a6d00d102715f8359fcbb799ba3bf046bcd99",
+    "crates/jwm_file_index/src/delta.rs": "444d0d99185333f49bbae6363a055de5b8b6bf8b099d158a9a3e2e652978494d",
+    "crates/jwm_file_index/src/lib.rs": "e80d33ed17dea8d15b95c38b6ecc878ad3d6b15978fe56a5a63ef7be9fd2ad06",
+    "crates/jwm_file_index/src/query.rs": "be2c6f12eb4b1b3eb1628bc309747ab1b39f7043f3f98a31719fd46da81da92d",
+    "crates/jwm_file_index/src/schema.sql": "a4bd169b2bca99dd741e0944b7a0aeed3095b0ac2d67c150581fb7de1cd621e6",
+    "scripts/test.sh": "235e97589e51d566fe70081fca7f522abf303f34905e98cdd532462f55b247f5",
+    "tests/acceptance/jwm-files-acceptance": "a9eb061c85945d075e6dbc40b7f710760aeb080cc9552b023360d6c0e82452e1",
+    "tests/acceptance/test_runner.py": "86d2aec3c4797389a53ef05e6635ac681b6d329538bef4a955af0018641144af"
+  },
+  "runtime": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "effective_uid": 1000,
+    "rust_toolchain": "1.92.0",
+    "child_umask": "0022",
+    "rust_versions": {
+      "rustc": {
+        "exit_code": 0,
+        "output": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+      },
+      "cargo": {
+        "exit_code": 0,
+        "output": "cargo 1.92.0 (344c4567c 2025-10-21)"
+      }
+    }
+  },
+  "suites": [
+    {
+      "id": "core",
+      "validation_scope": "isolated-filesystem",
+      "coverage": "Core operation, journal, identity, cancellation, archive and preview regressions. Ignored mounted-volume checks remain unexecuted.",
+      "command": [
+        "bash",
+        "scripts/test.sh",
+        "--manifest-path",
+        "crates/jwm_file_core/Cargo.toml",
+        "--all-targets",
+        "--",
+        "--nocapture"
+      ],
+      "started_at_utc": "2026-12-01T08:09:29+00:00",
+      "exit_code": 0,
+      "outcome": "passed",
+      "test_counts": {
+        "passed": 289,
+        "failed": 0,
+        "ignored": 17,
+        "measured": 0,
+        "filtered_out": 0
+      },
+      "log": "core.log",
+      "log_sha256": "eff5ff4fec2b8e04cbfb7e9ccced6a67a4c54da95baf487561101ba5801f3efd",
+      "duration_seconds": 3.931961,
+      "finished_at_utc": "2026-12-01T08:09:33+00:00",
+      "original_capture_sha256": "6a4c670fee4dd8a592f05cc0a6a8d25ca14f911f2eb1af7d5592e51c0b6f7fca",
+      "normalization": "Repository absolute path replaced with <repository>; trailing whitespace removed."
+    },
+    {
+      "id": "index",
+      "validation_scope": "isolated-filesystem",
+      "coverage": "Existing index consistency and query regressions.",
+      "command": [
+        "bash",
+        "scripts/test.sh",
+        "--manifest-path",
+        "crates/jwm_file_index/Cargo.toml",
+        "--all-targets",
+        "--",
+        "--nocapture"
+      ],
+      "started_at_utc": "2026-12-01T08:09:33+00:00",
+      "exit_code": 0,
+      "outcome": "passed",
+      "test_counts": {
+        "passed": 19,
+        "failed": 0,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": 0
+      },
+      "log": "index.log",
+      "log_sha256": "4ff64d2179cc5974b275e7e8bf5eec6c1058e53b0eb39483934dc1d8b9143a51",
+      "duration_seconds": 2.148444,
+      "finished_at_utc": "2026-12-01T08:09:35+00:00",
+      "original_capture_sha256": "1c0d30fc7335b89cda94b087443445c0ec4ddb95f78c9916c5755a5027d29f13",
+      "normalization": "Repository absolute path replaced with <repository>; trailing whitespace removed."
+    }
+  ],
+  "release_gates": [
+    {
+      "id": "random-faults",
+      "status": "unverified",
+      "required_runs": 10000,
+      "observed_runs": 0
+    },
+    {
+      "id": "concurrent-races",
+      "status": "unverified",
+      "required_runs": 1000,
+      "observed_runs": 0
+    },
+    {
+      "id": "recovery-cycles",
+      "status": "unverified",
+      "required_runs": 1000,
+      "observed_runs": 0
+    },
+    {
+      "id": "desktop-matrix",
+      "status": "unverified",
+      "required_environments": [
+        "GNOME Wayland",
+        "GNOME X11",
+        "Plasma Wayland",
+        "Plasma X11",
+        "XFCE",
+        "JWM direct DRM/KMS"
+      ]
+    },
+    {
+      "id": "stability",
+      "status": "unverified",
+      "required_hours": [
+        24,
+        72
+      ]
+    }
+  ],
+  "release_outcome": "unverified",
+  "limits": [
+    "Passing isolated suites establishes only the stated coverage.",
+    "Cross-device tests may return early when /tmp and /dev/shm are unavailable or share a device. Their Rust counts alone do not prove cross-device execution.",
+    "Deterministic unit fault hooks do not establish randomized process-crash or storage-disconnect acceptance counts.",
+    "Ignored mounted-volume and native GTK tests require their existing separate disposable test fixtures."
+  ],
+  "finished_at_utc": "2026-12-01T08:09:35+00:00",
+  "git_commit_after": "1b3907f23603714289df6b2164b20871f97243ab",
+  "summary": {
+    "passed": 2
+  },
+  "outcome": "passed",
+  "source_files_changed_during_run": []
+}

@@ -387,8 +387,7 @@ def main():
             fixture = args.fixture.resolve(strict=True)
             images, entries = pixels.verified_fixture(fixture)
             (args.report / "manifest.json").write_bytes((fixture / "manifest.json").read_bytes())
-            with binary.open("rb") as executable:
-                digest = hashlib.file_digest(executable, "sha256").hexdigest()
+            digest = pixels.file_sha256(binary)
             emit("run", schema="jwm-preview-regression-1", binary=str(binary),
                  binary_sha256=digest, git_sha=os.environ.get("GITHUB_SHA"),
                  renderer="cairo", backend="x11", geometry=pixels.xdo("getdisplaygeometry"),

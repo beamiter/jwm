@@ -1,0 +1,1112 @@
+{
+  "duration_seconds": 62.895745,
+  "finished_at_utc": "2026-12-01T08:08:41+00:00",
+  "load_errors": [],
+  "outcome": "passed",
+  "runtime": {
+    "gio": {
+      "available": true,
+      "exit_code": 0,
+      "version": "2.72.4"
+    },
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "update-desktop-database": {
+      "available": true,
+      "exit_code": 1,
+      "version": "Unknown option --version\nRun \"/usr/bin/update-desktop-database --help\" to see a full list of available command line options."
+    },
+    "xdg-mime": {
+      "available": true,
+      "exit_code": 0,
+      "version": "xdg-mime 1.1.3"
+    }
+  },
+  "schema_version": 1,
+  "source_files_changed_during_run": [],
+  "source_sha256": {
+    "bridge/dist/jwm-player.desktop": "97b7abd6c93153706ff7952c1bfae3bf26dace9ffef600228a9043c370a845cc",
+    "bridge/dist/jwm-video.desktop": "ec58c4347cc995b9c2e6dc9626798500e06fdec102d6feec4640de6d0abd1a69",
+    "crates/jwm_apps/dist/org.jwm.ImageViewer.desktop": "8fd4f4984201fb415482e7d192339ac38f8832d6026bb26681bab8d47800762b",
+    "crates/jwm_apps/dist/org.jwm.Notes.desktop": "fbb74639c82d8e61a6fa985e6c8e42de34349320f076f7281d4306bf5e252177",
+    "crates/jwm_files/data/org.jwm.Files.desktop": "60527719aea1cd8f67bb2e81583558cad7cdabec9e0ea4f0a39985242c637a18",
+    "crates/jwm_files/scripts/jwm-files-default": "99fb71034fe355a39587616dd599b474282958e7df8e665326413876a00a635b",
+    "crates/jwm_files/tests/default-handler-regression.py": "e005c61107a1c40a5fb624375516fcea1113f325b6e55885244fa27d6e328ada",
+    "crates/jwm_files/tests/test-default-handler.py": "a96adaf8fbbd238647491148a92326603fd49bf321b90cb42aad8e3d23263a6b",
+    "crates/jwm_files/tests/test-session-choice.py": "f630e22380f3518a6ee9a29cbbaa2a5266a885be2e5b41dbac6b2f400fe293df",
+    "scripts/set-jwm-defaults.py": "4f0ac57a5a1ae1a87d548583666d27bbee1e4f58816e30e441f26c0dbc57532b"
+  },
+  "started_at_utc": "2026-12-01T08:07:38+00:00",
+  "suites": [
+    "test-default-handler.py",
+    "test-session-choice.py"
+  ],
+  "summary": {
+    "subtest_outcomes": {
+      "passed": 81
+    },
+    "suite_load_errors": 0,
+    "test_outcomes": {
+      "passed": 116
+    },
+    "tests_run": 116
+  },
+  "tests": [
+    {
+      "duration_seconds": 0.374691,
+      "id": "test_default_handler.DefaultHandlerTests.test_activation_service_preserves_later_user_choice_and_refuses_aliases",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.056699,
+      "id": "test_default_handler.DefaultHandlerTests.test_ambiguous_duplicate_key_is_rejected_before_writes",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.565182,
+      "id": "test_default_handler.DefaultHandlerTests.test_both_transactions_disable_crash_preserves_external_choice_until_recovery",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.472072,
+      "id": "test_default_handler.DefaultHandlerTests.test_both_transactions_release_without_resurrecting_automatic_baseline",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.320607,
+      "id": "test_default_handler.DefaultHandlerTests.test_changed_inherited_default_is_revealed_when_no_original_user_key",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.132559,
+      "id": "test_default_handler.DefaultHandlerTests.test_confirmation_compares_exact_unicode_desktop_ids",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.456451,
+      "id": "test_default_handler.DefaultHandlerTests.test_confirmed_enable_detects_changed_default_before_writing_preferences",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.230918,
+      "id": "test_default_handler.DefaultHandlerTests.test_confirmed_enable_with_explicit_absent_default",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.212604,
+      "id": "test_default_handler.DefaultHandlerTests.test_corrupt_journal_refuses_destructive_guessing",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.581572,
+      "id": "test_default_handler.DefaultHandlerTests.test_disable_crash_before_journal_release_is_resumed_without_reenrollment",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.569741,
+      "id": "test_default_handler.DefaultHandlerTests.test_disable_recovers_the_gap_between_manual_and_session_release",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.335912,
+      "id": "test_default_handler.DefaultHandlerTests.test_disable_still_restores_after_application_was_removed",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.348085,
+      "id": "test_default_handler.DefaultHandlerTests.test_disable_uses_recorded_scope_after_desktop_changes",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.2368,
+      "id": "test_default_handler.DefaultHandlerTests.test_disable_without_a_transaction_prevents_future_automatic_enrollment",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.037274,
+      "id": "test_default_handler.DefaultHandlerTests.test_enable_precondition_is_rejected_for_other_verbs",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.360466,
+      "id": "test_default_handler.DefaultHandlerTests.test_exact_bytes_modes_and_fallback_list_are_restored",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.676956,
+      "id": "test_default_handler.DefaultHandlerTests.test_explicit_enable_after_opt_out_starts_a_reversible_new_cycle",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.551376,
+      "id": "test_default_handler.DefaultHandlerTests.test_external_deletion_and_generic_choice_are_not_recreated_on_startup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.345317,
+      "id": "test_default_handler.DefaultHandlerTests.test_external_scope_key_removal_and_unrelated_edits_survive_startup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.340999,
+      "id": "test_default_handler.DefaultHandlerTests.test_failed_explicit_enable_does_not_clear_persistent_opt_out",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.227056,
+      "id": "test_default_handler.DefaultHandlerTests.test_failed_gio_selection_rolls_back_the_entire_activation",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.601767,
+      "id": "test_default_handler.DefaultHandlerTests.test_file_manager_activation_service_is_user_scoped_and_reversible",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.315981,
+      "id": "test_default_handler.DefaultHandlerTests.test_files_absent_before_enable_are_absent_after_disable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.325862,
+      "id": "test_default_handler.DefaultHandlerTests.test_first_desktop_has_priority_without_changing_other_defaults",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.791551,
+      "id": "test_default_handler.DefaultHandlerTests.test_guarded_disable_requires_the_reviewed_journal",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.53881,
+      "id": "test_default_handler.DefaultHandlerTests.test_guarded_release_rejects_a_token_issued_before_session_transaction_existed",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.266917,
+      "id": "test_default_handler.DefaultHandlerTests.test_inconsistent_journal_structure_is_retained_without_mime_writes",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_inconsistent_journal_structure_is_retained_without_mime_writes (variant='empty-baseline')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_inconsistent_journal_structure_is_retained_without_mime_writes (variant='enabled-with-pending')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_inconsistent_journal_structure_is_retained_without_mime_writes (variant='enable-pending-mismatch')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.606495,
+      "id": "test_default_handler.DefaultHandlerTests.test_interrupted_activation_and_uninstall_restore_service_record",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.348576,
+      "id": "test_default_handler.DefaultHandlerTests.test_interrupted_activation_release_keeps_later_user_service",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 1.483899,
+      "id": "test_default_handler.DefaultHandlerTests.test_interrupted_disable_finishes_restoration",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_disable_finishes_restoration (stage='journal:disable')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_disable_finishes_restoration (stage='file:disable:0')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_disable_finishes_restoration (stage='commit:disable')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.555756,
+      "id": "test_default_handler.DefaultHandlerTests.test_interrupted_enable_recovers_both_possible_partial_writes",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_enable_recovers_both_possible_partial_writes (stage='journal:enable')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_enable_recovers_both_possible_partial_writes (stage='file:enable:0')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_interrupted_enable_recovers_both_possible_partial_writes (stage='file:enable:1')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.439193,
+      "id": "test_default_handler.DefaultHandlerTests.test_interrupted_session_activation_keeps_external_choice_on_next_start",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.58496,
+      "id": "test_default_handler.DefaultHandlerTests.test_interruption_after_enable_commit_keeps_committed_setting",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.484674,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_accepts_exact_packaged_launcher_and_restores_profile_bytes",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.35111,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_accepts_first_mixed_desktop_and_skips_missing_launcher",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.867723,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_coexists_with_other_desktop_manual_transaction",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.670227,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_defers_interrupted_manual_and_stale_review_changes_nothing",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.276751,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_failed_gio_rolls_back_exact_bytes",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.659026,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_only_sets_desktop_default_and_preserves_other_mime_keys",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.215365,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_packaged_launcher_preserves_existing_folder_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.749281,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_recovers_interrupted_scope_write",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.584386,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits (target='/tmp/jwm-files-acceptance-lyj8y4fu/tmp/jwm-default-handler-i5umsd2_/package-root/usr/local/lib/jwm/versions/v1-test')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits (target='../versions/v1-test')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits (target='versions/../v1-test')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits (target='versions/v1..test')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_noncanonical_package_current_links_without_edits (target='versions/v1-test/extra')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.323991,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_package_launcher_extra_links_without_edits",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.140316,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_rejects_profile_launcher_symlink_shadowing_valid_package",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.8694,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_repeated_start_preserves_original_backup_and_external_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.371258,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_respects_same_scope_manual_transaction",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.597318,
+      "id": "test_default_handler.DefaultHandlerTests.test_jwm_session_skip_other_desktop_and_missing_installation",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.619554,
+      "id": "test_default_handler.DefaultHandlerTests.test_later_added_associations_keep_user_additions",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.589308,
+      "id": "test_default_handler.DefaultHandlerTests.test_later_fallback_edit_preserves_new_order_without_managed_id",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.550671,
+      "id": "test_default_handler.DefaultHandlerTests.test_later_user_choice_and_unrelated_keys_survive_disable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.353183,
+      "id": "test_default_handler.DefaultHandlerTests.test_legacy_interrupted_session_is_rolled_back_without_automatic_reactivation",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.199522,
+      "id": "test_default_handler.DefaultHandlerTests.test_legacy_session_backup_restores_exact_bytes_with_new_guarded_disable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.271855,
+      "id": "test_default_handler.DefaultHandlerTests.test_legacy_session_journal_upgrade_preserves_backup_and_later_user_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.413066,
+      "id": "test_default_handler.DefaultHandlerTests.test_legacy_v1_journal_without_generation_can_still_be_released",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.058998,
+      "id": "test_default_handler.DefaultHandlerTests.test_missing_application_refuses_enable_before_mime_writes",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.61783,
+      "id": "test_default_handler.DefaultHandlerTests.test_new_enable_cycle_backs_up_the_current_preference",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.30002,
+      "id": "test_default_handler.DefaultHandlerTests.test_no_current_desktop_uses_generic_default",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.570863,
+      "id": "test_default_handler.DefaultHandlerTests.test_opt_out_survives_new_process_new_session_and_replaced_helper",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_opt_out_survives_new_process_new_session_and_replaced_helper (event='restart')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_opt_out_survives_new_process_new_session_and_replaced_helper (event='relogin')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_opt_out_survives_new_process_new_session_and_replaced_helper (event='upgrade')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.740088,
+      "id": "test_default_handler.DefaultHandlerTests.test_other_desktop_transaction_and_session_release_preserve_external_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.029583,
+      "id": "test_default_handler.DefaultHandlerTests.test_path_traversal_desktop_identifier_is_rejected",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.206581,
+      "id": "test_default_handler.DefaultHandlerTests.test_policy_only_interrupted_disable_can_be_reviewed_and_recovered",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.297593,
+      "id": "test_default_handler.DefaultHandlerTests.test_preexisting_jwm_association_is_not_claimed_by_enable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.413681,
+      "id": "test_default_handler.DefaultHandlerTests.test_real_gio_dispatch_exact_path_and_restore_inherited_default",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.367586,
+      "id": "test_default_handler.DefaultHandlerTests.test_recovering_disable_preserves_an_edit_made_after_interruption",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.177593,
+      "id": "test_default_handler.DefaultHandlerTests.test_recovery_after_partial_enable_keeps_a_new_user_edit",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.328814,
+      "id": "test_default_handler.DefaultHandlerTests.test_reformatted_managed_key_can_restore_without_overwriting_other_mime",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.033276,
+      "id": "test_default_handler.DefaultHandlerTests.test_relative_xdg_config_home_is_rejected",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.333034,
+      "id": "test_default_handler.DefaultHandlerTests.test_release_preserves_external_format_of_key_enable_did_not_write",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.335736,
+      "id": "test_default_handler.DefaultHandlerTests.test_removed_associations_later_edit_is_preserved",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.3569,
+      "id": "test_default_handler.DefaultHandlerTests.test_repeated_enable_does_not_take_back_a_later_user_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.386265,
+      "id": "test_default_handler.DefaultHandlerTests.test_repeated_enable_keeps_the_first_backup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.494154,
+      "id": "test_default_handler.DefaultHandlerTests.test_reviewed_disable_releases_explicit_and_session_defaults",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.319818,
+      "id": "test_default_handler.DefaultHandlerTests.test_session_fallback_and_unrelated_edits_keep_original_backup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.378862,
+      "id": "test_default_handler.DefaultHandlerTests.test_session_only_status_and_guarded_disable_are_reviewable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.224082,
+      "id": "test_default_handler.DefaultHandlerTests.test_session_query_failure_does_not_reassert_or_discard_backup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.621398,
+      "id": "test_default_handler.DefaultHandlerTests.test_stale_recover_does_not_complete_new_pending_uninstall",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.035379,
+      "id": "test_default_handler.DefaultHandlerTests.test_status_is_read_only_before_enable",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.065755,
+      "id": "test_default_handler.DefaultHandlerTests.test_symlinked_mime_file_is_rejected_without_changing_target",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.507209,
+      "id": "test_default_handler.DefaultHandlerTests.test_unavailable_query_is_distinct_from_no_default_and_external_edit",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_unavailable_query_is_distinct_from_no_default_and_external_edit (script='exit 9')",
+          "status": "passed"
+        },
+        {
+          "id": "test_default_handler.DefaultHandlerTests.test_unavailable_query_is_distinct_from_no_default_and_external_edit (script=\"echo 'response from an unknown GIO version'\")",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.34345,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_cleans_orphaned_own_activation_service",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.393031,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_journal_recovers_even_without_an_installed_app",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.382104,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_recovery_discovers_activation_service_added_while_interrupted",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.429405,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_recovery_discovers_new_user_configuration_files",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.348884,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_restores_then_cleans_only_owned_directory_references",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.170896,
+      "id": "test_default_handler.DefaultHandlerTests.test_uninstall_without_state_removes_leftover_references",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.34054,
+      "id": "test_default_handler.DefaultHandlerTests.test_user_deletion_of_managed_override_is_not_undone",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.356169,
+      "id": "test_session_choice.SessionChoiceTests.test_actual_media_defaults_upgrade_writer_preserves_folder_opt_out",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.492277,
+      "id": "test_session_choice.SessionChoiceTests.test_both_legacy_enable_journals_pending_recover_in_dependency_order",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 8.522542,
+      "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='policy:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='policy:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='journal:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='journal:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='file:disable:0', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='file:disable:0', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='commit:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=False, stage='commit:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='policy:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='policy:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='journal:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='journal:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='file:disable:0', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='file:disable:0', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='commit:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_changed_fallback_release_recovers_each_persistent_boundary (explicit=True, stage='commit:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.751706,
+      "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes (variant='wrong-container')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes (variant='wrong-profile-path')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes (variant='wrong-default-type')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes (variant='wrong-removal-type')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_observations_are_retained_without_any_preference_writes (variant='duplicate-path')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 1.010729,
+      "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='unknown-version')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='not-disabled')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='invalid-pending')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='invalid-target')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='invalid-generation')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='invalid-drop')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_damaged_policy_is_retained_and_cannot_rearm_startup (variant='wrong-profile')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.638828,
+      "id": "test_session_choice.SessionChoiceTests.test_external_gio_choice_during_first_activation_is_preserved",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_external_gio_choice_during_first_activation_is_preserved (stage='journal:enable')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_external_gio_choice_during_first_activation_is_preserved (stage='file:enable:0')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.393473,
+      "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_removed_jwm_association",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_removed_jwm_association (directory='config')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_removed_jwm_association (directory='data')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 1.089701,
+      "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path (location='config-scope')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path (location='config-generic')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path (location='data-scope')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path (location='data-generic')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_explicit_user_choices_at_each_applicable_path (location='secondary')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.656353,
+      "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_unavailable_and_explicit_empty_choices",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_unavailable_and_explicit_empty_choices (value='uninstalled-file-manager.desktop;')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_unavailable_and_explicit_empty_choices (value='')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_first_start_preserves_unavailable_and_explicit_empty_choices (value='org.jwm.Files.desktop;')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 1.444561,
+      "id": "test_session_choice.SessionChoiceTests.test_generic_choice_after_both_transactions_preserves_explicit_service",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_generic_choice_after_both_transactions_preserves_explicit_service (explicit_desktop='JWM')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_generic_choice_after_both_transactions_preserves_explicit_service (explicit_desktop='GNOME')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.146676,
+      "id": "test_session_choice.SessionChoiceTests.test_inactive_desktop_choice_does_not_prevent_jwm_initialization",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.271046,
+      "id": "test_session_choice.SessionChoiceTests.test_late_generic_choice_during_release_is_reconciled_before_commit",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.724807,
+      "id": "test_session_choice.SessionChoiceTests.test_late_generic_choice_reconciliation_can_resume_after_interruption",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_late_generic_choice_reconciliation_can_resume_after_interruption (recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_late_generic_choice_reconciliation_can_resume_after_interruption (recovery='enable-jwm-session')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.338349,
+      "id": "test_session_choice.SessionChoiceTests.test_later_data_directory_choice_is_revealed_without_rewriting_it",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 1.345636,
+      "id": "test_session_choice.SessionChoiceTests.test_later_gio_choice_releases_automatic_scope_with_changed_fallbacks",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_later_gio_choice_releases_automatic_scope_with_changed_fallbacks (explicit=False)",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_later_gio_choice_releases_automatic_scope_with_changed_fallbacks (explicit=True)",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.327501,
+      "id": "test_session_choice.SessionChoiceTests.test_later_secondary_desktop_choice_is_revealed",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.408506,
+      "id": "test_session_choice.SessionChoiceTests.test_later_xdg_choice_releases_automatic_scope_with_changed_fallbacks",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.360445,
+      "id": "test_session_choice.SessionChoiceTests.test_latest_same_scope_explicit_enable_keeps_its_deliberate_jwm_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.304986,
+      "id": "test_session_choice.SessionChoiceTests.test_legacy_auto_override_relinquishes_old_fallback_for_new_generic_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.628377,
+      "id": "test_session_choice.SessionChoiceTests.test_legacy_manual_disable_migrates_to_persistent_group_release",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 1.225094,
+      "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_disable_recovery_reveals_later_generic_choice",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_disable_recovery_reveals_later_generic_choice (stage='journal:disable', action='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_disable_recovery_reveals_later_generic_choice (stage='journal:disable', action='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_disable_recovery_reveals_later_generic_choice (stage='file:disable:0', action='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_disable_recovery_reveals_later_generic_choice (stage='file:disable:0', action='enable-jwm-session')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.514344,
+      "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_enable_recovery_reveals_later_generic_choice",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_enable_recovery_reveals_later_generic_choice (action='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_legacy_pending_auto_enable_recovery_reveals_later_generic_choice (action='enable-jwm-session')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.203326,
+      "id": "test_session_choice.SessionChoiceTests.test_legacy_scope_external_choice_is_never_replaced_by_old_backup",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.504073,
+      "id": "test_session_choice.SessionChoiceTests.test_other_scope_explicit_enable_does_not_cancel_jwm_generic_choice",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 3.528126,
+      "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=False, stage='journal:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=False, stage='journal:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=False, stage='file:disable:0', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=False, stage='file:disable:0', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=True, stage='journal:disable', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=True, stage='journal:disable', recovery='enable-jwm-session')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=True, stage='file:disable:0', recovery='recover')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_pending_automatic_release_preserves_new_non_jwm_scoped_choice (changed_fallback=True, stage='file:disable:0', recovery='enable-jwm-session')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.184457,
+      "id": "test_session_choice.SessionChoiceTests.test_policy_from_other_xdg_profile_cannot_be_applied",
+      "status": "passed",
+      "subtests": [
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_policy_from_other_xdg_profile_cannot_be_applied (variable='XDG_CONFIG_HOME')",
+          "status": "passed"
+        },
+        {
+          "id": "test_session_choice.SessionChoiceTests.test_policy_from_other_xdg_profile_cannot_be_applied (variable='XDG_DATA_HOME')",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "duration_seconds": 0.405986,
+      "id": "test_session_choice.SessionChoiceTests.test_policy_only_review_token_cannot_recover_a_later_disable_cycle",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.459258,
+      "id": "test_session_choice.SessionChoiceTests.test_real_gio_choice_hidden_by_session_override_is_revealed",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.40098,
+      "id": "test_session_choice.SessionChoiceTests.test_real_xdg_mime_choice_hidden_by_session_override_is_revealed",
+      "status": "passed",
+      "subtests": []
+    },
+    {
+      "duration_seconds": 0.188031,
+      "id": "test_session_choice.SessionChoiceTests.test_unrelated_generic_edits_keep_the_original_automatic_backup",
+      "status": "passed",
+      "subtests": []
+    }
+  ],
+  "validation_scope": {
+    "limits": "No physical reboot, real login session, or compositor launch is claimed. Native GTK/D-Bus smoke tests are separate from this report.",
+    "profiles": "All MIME reads/writes use temporary HOME and XDG config/data/state/cache/runtime roots.",
+    "restart_and_upgrade": "Fresh helper processes, a new private runtime directory, helper replacement and the real media defaults updater model restart, relogin and upgrade.",
+    "session_bus": "The Python fixtures use an unavailable private bus address; they do not contact the user's session bus."
+  },
+  "log": "defaults.log",
+  "log_sha256": "118f9745be54e455f33985085236e2407cac7f5720f20e2af72ac220d1d75358",
+  "original_capture_sha256": "118f9745be54e455f33985085236e2407cac7f5720f20e2af72ac220d1d75358",
+  "normalization": "Repository absolute path replaced with <repository>.",
+  "capture_command": [
+    "python3",
+    "crates/jwm_files/tests/default-handler-regression.py",
+    "--json-report",
+    "REPORT.json"
+  ]
+}

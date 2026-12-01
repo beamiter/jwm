@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "validation_scope": "isolated-driver",
+  "git_commit": "1b3907f23603714289df6b2164b20871f97243ab",
+  "runtime": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "python": "3.10.12",
+    "effective_uid": 1000,
+    "rust_toolchain": "stable"
+  },
+  "started_at_utc": "2026-12-01T08:06:27+00:00",
+  "finished_at_utc": "2026-12-01T08:06:27+00:00",
+  "outcome": "failed",
+  "command": [
+    "python3",
+    "tests/acceptance/jwm-files-acceptance",
+    "--run-preview-driver"
+  ],
+  "test_counts": {
+    "tests_run": 23,
+    "errors": 3
+  },
+  "source_sha256": {
+    "crates/jwm_files/tests/fixtures/preview-zoom.hex": "86ff047d3ef433f548e32a9ce1fb1d25f2433753c044455d5715d50cf824d3d2",
+    "crates/jwm_files/tests/make-preview-benchmark-corpus.py": "c5296a4e7b17e92aa1a8564b2f84a2d72b1ab41bbadf7bcff30a696ec4be25c0",
+    "crates/jwm_files/tests/preview-race-pairs.sh": "7de8badf985ad53f8841d31a79cdab5867347a978fb1f14cc226459085708b15",
+    "crates/jwm_files/tests/preview-regression-pilot.py": "cdceafa9a47f6a94706184e00de63162ca029c69660952b2ab023e1c3a210044",
+    "crates/jwm_files/tests/preview-stage-pilot.py": "81ce9a4c30e8b191ed9cfb6d470234a687da8daf70f3a8553bccdc159f6482ea",
+    "crates/jwm_files/tests/preview-x11-observer.py": "8d8c81f54dcb5f1ad1aa30f94c9266c94dd0104f2258be334d69e50de831d6ac",
+    "crates/jwm_files/tests/preview-x11-pixel-pilot.py": "b144c8c5d4b43ffa6d3ef4fd8575d24ba41e428af63e4b126dfea08c6f676cf8",
+    "crates/jwm_files/tests/preview_race.py": "ac7473e6483c3cf40b9446b34872f4a710c217a07e3b81b6c93f9a2c393bf9b6",
+    "crates/jwm_files/tests/test-preview-pixel-receipts.py": "7243f0ecb4c8a3c466fb3ac626c2ba0f4c130b48c743332a15beb1bfbb82b7f2",
+    "crates/jwm_files/tests/test-preview-race.py": "4c79aaeac8eea2cff2917c0dca26a31dd26cfc34b86a66256e63e8ebef91e4a8",
+    "crates/jwm_files/tests/test-preview-regression-pilot.py": "73a08347b5e643cefb44de5c780f097cbca32c8e3d91a2356e6c4c75f6396c7b",
+    "crates/jwm_files/tests/test-preview-x11-observer.py": "e22b917d0df82c2794f4b5175f767baff02b69eaca200a8ea84cb523a016b6a0"
+  },
+  "resolved_by": [
+    "Bounded SHA256 streaming compatible with Python 3.10",
+    "Existing PR #459 latest-generation close/reopen trace fixture"
+  ],
+  "log": "before-fix-preview-driver.log",
+  "log_sha256": "4ff207e71d07c553ee506af7c9316a0a61cd36dcba268f1c028d7bf7c3e95bc5",
+  "original_capture_sha256": "9bfa54449c41b7b675449ebb86351eeea387a69e4b3e402f18eb1639487af3c4",
+  "normalization": "Repository absolute path replaced with <repository>."
+}

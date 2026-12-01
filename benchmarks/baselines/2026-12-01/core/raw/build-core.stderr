@@ -1,0 +1,23 @@
+   Compiling cfg-if v1.0.5
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling crc32fast v1.5.3
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling pkg-config v0.3.34
+   Compiling bitflags v2.13.2
+   Compiling rustix v1.1.5
+   Compiling linux-raw-sys v0.12.1
+   Compiling zune-core v0.5.3
+   Compiling miniz_oxide v0.9.1
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling cc v1.11.3
+   Compiling zune-jpeg v0.5.15
+   Compiling flate2 v1.1.10
+   Compiling png v0.18.1
+   Compiling filetime v0.2.29
+   Compiling tar v0.4.46
+   Compiling jwm_file_core v0.1.0 ($REPO/crates/jwm_file_core)
+    Finished `release` profile [optimized] target(s) in 4.96s

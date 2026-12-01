@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "git_commit": "1b3907f23603714289df6b2164b20871f97243ab",
+  "reports": [
+    "core-index.json",
+    "preview-permissions.json",
+    "defaults.json"
+  ],
+  "historical_failures": [
+    "before-fix-preview-driver.json"
+  ],
+  "observed": {
+    "core": {
+      "passed": 289,
+      "failed": 0,
+      "ignored": 17
+    },
+    "index": {
+      "passed": 19,
+      "failed": 0
+    },
+    "defaults": {
+      "passed": 116,
+      "subtests_passed": 81
+    },
+    "preview_driver": {
+      "tests_run": 23,
+      "failed": 0
+    },
+    "permissions_owner": {
+      "passed": 10,
+      "ignored": 0
+    },
+    "harness": {
+      "tests_run": 6,
+      "failed": 0,
+      "log": "harness-tests.log",
+      "log_sha256": "8fea0e7826bb45e8323f2ec7dd92e22b63f93ccd6c469c530a940456eebcacc7",
+      "original_capture_sha256": "8fea0e7826bb45e8323f2ec7dd92e22b63f93ccd6c469c530a940456eebcacc7",
+      "normalization": "Repository absolute path replaced with <repository>."
+    }
+  },
+  "rust_toolchain": "1.92.0",
+  "python": "3.10.12",
+  "release_outcome": "unverified",
+  "limits": [
+    "Core and owner suites overlap. Counts are reported per suite.",
+    "Core cross-device tests can return early when no separate device exists.",
+    "Native desktop, mounted ext4 disconnect, randomized fault scale and 24/72 hour stability remain unverified."
+  ]
+}

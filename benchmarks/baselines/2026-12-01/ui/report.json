@@ -1,0 +1,211 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-12-01T08:03:24.638841+00:00",
+  "status": "passed",
+  "environment": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "memory": "MemTotal:       131611636 kB",
+    "cpu_count": 32,
+    "kernel": "6.8.0-149-generic",
+    "git": {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "1b3907f23603714289df6b2164b20871f97243ab",
+      "stderr": ""
+    },
+    "git_status": {
+      "command": [
+        "git",
+        "status",
+        "--porcelain"
+      ],
+      "exit_code": 0,
+      "stdout": "?? benchmarks/\n?? tests/acceptance/",
+      "stderr": ""
+    },
+    "rustc": {
+      "command": [
+        "rustc",
+        "+stable",
+        "--version",
+        "--verbose"
+      ],
+      "exit_code": 0,
+      "stdout": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6",
+      "stderr": ""
+    },
+    "cargo": {
+      "command": [
+        "cargo",
+        "+stable",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "cargo 1.97.1 (c980f4866 2026-06-30)",
+      "stderr": ""
+    },
+    "gtk": {
+      "command": [
+        "pkg-config",
+        "--modversion",
+        "gtk4"
+      ],
+      "exit_code": 0,
+      "stdout": "4.6.9",
+      "stderr": ""
+    },
+    "filesystem": {
+      "command": [
+        "findmnt",
+        "-J",
+        "-T",
+        "/tmp/jwm-files-baseline-ui-20261201",
+        "-o",
+        "SOURCE,FSTYPE,OPTIONS,TARGET"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"filesystems\": [\n      {\n         \"source\": \"/dev/nvme0n1p2\",\n         \"fstype\": \"ext4\",\n         \"options\": \"rw,relatime,errors=remount-ro\",\n         \"target\": \"/\"\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "storage": {
+      "command": [
+        "lsblk",
+        "-J",
+        "-o",
+        "NAME,TYPE,ROTA,MODEL,SIZE,FSTYPE"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"blockdevices\": [\n      {\n         \"name\": \"loop0\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop1\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"4K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop2\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop3\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop4\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop5\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop6\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.4M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop7\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"505.1M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop8\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"531.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop9\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"614.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop10\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"615.3M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop11\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"91.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop12\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"402M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop13\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"891.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop14\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"12M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop15\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"11.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop16\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"44.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop17\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"32.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop18\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"576K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop19\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"828K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop20\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop21\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"nvme0n1\",\n         \"type\": \"disk\",\n         \"rota\": false,\n         \"model\": \"SAMSUNG MZVL22T0HBLB-00BH1\",\n         \"size\": \"1.9T\",\n         \"fstype\": null,\n         \"children\": [\n            {\n               \"name\": \"nvme0n1p1\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"512M\",\n               \"fstype\": \"vfat\"\n            },{\n               \"name\": \"nvme0n1p2\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"1.9T\",\n               \"fstype\": \"ext4\"\n            }\n         ]\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "hardware": {
+      "command": [
+        "uname",
+        "-a"
+      ],
+      "exit_code": 0,
+      "stdout": "Linux <hostname> 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux",
+      "stderr": ""
+    },
+    "display": "private Xvfb when ui selected",
+    "renderer": "cairo when ui selected"
+  },
+  "configuration": {
+    "suites": [
+      "ui"
+    ],
+    "samples": 5,
+    "profile": "release",
+    "toolchain": "stable",
+    "cache": "warm filesystem metadata and file caches; no kernel cache eviction",
+    "fixture_root": "/tmp/jwm-files-baseline-ui-20261201/fixtures"
+  },
+  "commands": [
+    {
+      "command": [
+        "cargo",
+        "+stable",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "$REPO/crates/jwm_files/Cargo.toml",
+        "--release",
+        "--no-run"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 18.80032215999381,
+      "stdout": "raw/build-ui.stdout",
+      "stderr": "raw/build-ui.stderr"
+    },
+    {
+      "command": [
+        "dbus-run-session",
+        "--",
+        "xvfb-run",
+        "-a",
+        "-s",
+        "-screen 0 1280x800x24 -nolisten tcp",
+        "cargo",
+        "+stable",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "$REPO/crates/jwm_files/Cargo.toml",
+        "--release",
+        "bench_ui::fresh_window_benchmark",
+        "--",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.566614744006074,
+      "stdout": "raw/ui.stdout",
+      "stderr": "raw/ui.stderr"
+    }
+  ],
+  "measurements": [
+    {
+      "name": "ui.committed_paint",
+      "unit": "ms",
+      "samples": [
+        352.694,
+        189.44,
+        203.112,
+        199.371,
+        207.886
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 203.112,
+      "p95": 352.694,
+      "p99": 352.694,
+      "minimum": 189.44,
+      "maximum": 352.694,
+      "entries": 10000,
+      "cache": "warm filesystem; fresh test process",
+      "scope": "spawn through confirmed GTK client paint; virtual X11; no physical scanout"
+    },
+    {
+      "name": "ui.first_correct_paint",
+      "unit": "ms",
+      "samples": [
+        348.753,
+        185.437,
+        202.476,
+        196.492,
+        204.949
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 202.476,
+      "p95": 348.753,
+      "p99": 348.753,
+      "minimum": 185.437,
+      "maximum": 348.753,
+      "entries": 10000,
+      "cache": "warm filesystem; fresh test process",
+      "scope": "spawn through confirmed GTK client paint; virtual X11; no physical scanout"
+    }
+  ],
+  "unmeasured": [
+    "cold storage and cold process launch",
+    "physical display input latency and scrolling frame distribution at 60/120/144 Hz",
+    "1M-entry directory",
+    "1000 rapid directory switches",
+    "thumbnail cache hits and memory peaks",
+    "1080p/4K/8K preview corpus unless supplied",
+    "10K/100K/1M search",
+    "1GB/10GB/100GB copy and small-file copy",
+    "1/4/8/16 concurrent transfers",
+    "remote providers with injected network latency"
+  ],
+  "finished_at": "2026-12-01T08:03:45.169728+00:00"
+}

@@ -1,0 +1,29 @@
+   Compiling libsqlite3-sys v0.40.0
+   Compiling jwm_file_core v0.1.0 (<repository>/crates/jwm_file_core)
+   Compiling rusqlite v0.43.0
+   Compiling jwm_file_index v0.1.0 (<repository>/crates/jwm_file_index)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.02s
+     Running unittests src/lib.rs (crates/jwm_file_index/target/debug/deps/jwm_file_index-882b8977f2fa742a)
+
+running 19 tests
+test query::tests::scalar_filter_is_conservative_across_unicode_planes_and_folding ... ok
+test tests::trigram_pagination_drives_from_fts_before_the_exact_path_lookup ... ok
+test query::tests::cancellation_exits_the_running_statement_and_releases_hook ... ok
+test tests::duplicate_exact_keys_keep_distinct_item_and_parent_witnesses ... ok
+test tests::incomplete_root_and_malformed_parent_refresh_cannot_publish_results ... ok
+test tests::incomplete_cancelled_and_stale_rebuilds_preserve_previous_generation ... ok
+test tests::revoked_numeric_id_cannot_replay_when_rebound_to_a_different_root ... ok
+test tests::directory_deltas_change_fts_atomically_and_preserve_unmodified_generations ... ok
+test tests::short_queries_keep_unicode_results_after_build_and_directory_update ... ok
+test tests::literal_queries_keep_exact_byte_keys_and_root_scope ... ok
+test tests::incremental_rename_rebuilds_display_and_fts_witnesses_from_the_same_native_key ... ok
+test tests::bounded_pages_reach_the_last_duplicate_and_reject_stale_cursors ... ok
+test tests::ranked_cursor_preserves_whole_result_order_and_binds_sort_mode ... ok
+test tests::complete_escaped_basename_queries_accept_the_native_query_byte_budget ... ok
+test tests::native_display_queries_distinguish_raw_bytes_real_glyphs_and_literal_escapes ... ok
+test tests::dense_probe_falls_back_from_original_key_when_matches_are_sparse ... ok
+test tests::escaped_query_pages_skip_a_rejected_prefix_before_limiting_short_and_fts_results ... ok
+test tests::type_filtered_pages_preserve_ranking_history_and_reject_cross_filter_cursors ... ok
+test tests::escaped_type_filters_page_past_false_escape_and_wrong_kind_prefixes ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
