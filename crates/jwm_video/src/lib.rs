@@ -2,6 +2,7 @@ pub mod mpris;
 mod queue;
 pub mod resume;
 pub mod screenshot;
+mod subtitle_timing;
 use gst_video::VideoFrameExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -13,7 +14,7 @@ use resume::{ResumeStore, SavedPlayback};
 use std::fs::{File, OpenOptions};
 use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -224,6 +225,7 @@ struct EngineInner {
     decoded_frames: Arc<AtomicU64>,
     ended: AtomicBool,
     subtitle_restart: Mutex<Option<(f64, bool, i32)>>,
+    subtitle_delay_ns: Arc<AtomicI64>,
     source: Mutex<Option<Source>>,
     resume: Mutex<Option<ResumeStore>>,
     resume_restart: Mutex<Option<SavedPlayback>>,
@@ -290,6 +292,8 @@ impl Engine {
                 .map_err(|error| error.to_string())?;
             pipeline.set_property("audio-sink", &audio);
         }
+        let subtitle_delay_ns = Arc::new(AtomicI64::new(0));
+        subtitle_timing::install(&pipeline, subtitle_delay_ns.clone());
         Ok(Self {
             inner: Arc::new(EngineInner {
                 pipeline,
@@ -298,6 +302,7 @@ impl Engine {
                 decoded_frames,
                 ended: AtomicBool::new(false),
                 subtitle_restart: Mutex::new(None),
+                subtitle_delay_ns,
                 source: Mutex::new(None),
                 resume: Mutex::new(None),
                 resume_restart: Mutex::new(None),
@@ -575,6 +580,8 @@ impl Engine {
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
         *self.inner.frame.lock().map_err(|error| error.to_string())? = None;
+        self.inner.subtitle_delay_ns.store(0, Ordering::Relaxed);
+        self.inner.pipeline.set_property("text-offset", 0i64);
         self.inner.decoded_frames.store(0, Ordering::Relaxed);
         *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         {
@@ -1455,6 +1462,54 @@ impl Engine {
 
     pub fn external_subtitle_uri(&self) -> Option<String> {
         self.inner.pipeline.property("current-suburi")
+    }
+
+    /// Signed media-time delay in seconds: positive displays subtitles later.
+    pub fn subtitle_delay(&self) -> f64 {
+        self.inner.subtitle_delay_ns.load(Ordering::Relaxed) as f64 / 1e9
+    }
+
+    pub fn set_subtitle_delay(&self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() || seconds.abs() > 60. {
+            return Err("Subtitle delay must be between −60 and +60 seconds".into());
+        }
+        self.timeline_capability()?;
+        if self.resuming()
+            || self.subtitles_loading()
+            || self.step_in_progress()
+            || self.inner.pipeline.pending_state() != gst::State::VoidPending
+            || !(self.is_paused() || self.is_playing())
+            || self.last_sink_frame().is_none()
+        {
+            return Err("Wait for a displayed video before adjusting subtitle delay".into());
+        }
+        if self.selected_subtitle().is_some() {
+            let available = self
+                .inner
+                .pipeline
+                .clone()
+                .dynamic_cast::<gst::Bin>()
+                .ok()
+                .is_some_and(|bin| {
+                    bin.iterate_recurse().into_iter().flatten().any(|element| {
+                        !element.is::<gst::Bin>() && element.static_pad("text_sink").is_some()
+                    })
+                });
+            if !available {
+                return Err("Subtitle timing is unavailable for this renderer".into());
+            }
+        }
+        let previous = self
+            .inner
+            .subtitle_delay_ns
+            .swap((seconds * 1e9).round() as i64, Ordering::Relaxed);
+        if let Err(error) = self.seek(self.position_in_repeat(self.position())) {
+            self.inner
+                .subtitle_delay_ns
+                .store(previous, Ordering::Relaxed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn selected_subtitle(&self) -> Option<i32> {

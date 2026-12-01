@@ -144,6 +144,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
             if notes.managed {
                 result.extend([
                     command(
+                        Action::CopyBlockLink,
+                        "复制当前块的稳定链接",
+                        &["block", "anchor", "块", "锚点"],
+                        None,
+                    ),
+                    command(
                         Action::Daily,
                         "打开今日日记",
                         &["daily", "today", "日记", "今天"],

@@ -26,6 +26,7 @@ pub(crate) enum Document {
 enum Action {
     New,
     Palette,
+    CopyBlockLink,
     PaletteField,
     PaletteExecute(usize, u64, u64),
     CreateMenu,
@@ -1685,6 +1686,13 @@ impl App {
                         self,
                         self.palette_revision,
                     ))));
+                }
+            }
+            Action::CopyBlockLink => {
+                if let Document::Notes(notes) = &mut self.document
+                    && let Err(error) = notes.copy_block_link()
+                {
+                    self.error(error);
                 }
             }
             Action::PaletteField => (),

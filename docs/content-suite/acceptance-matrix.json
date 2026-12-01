@@ -147,6 +147,8 @@
         "crates/jwm_video/tests/native_playback.rs",
         "crates/jwm_video/tests/hardware_playback.rs",
         "crates/jwm_video/tests/av_sync.rs",
+        "crates/jwm_video/src/subtitle_timing.rs",
+        "crates/jwm_video/tests/subtitle_delay.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/tests/presentation.rs",
         "crates/jwm_video/tests/wayland-presentation.py"
@@ -174,7 +176,9 @@
         "crates/jwm_video/src/queue.rs",
         "crates/jwm_video/tests/gtk-mpris.py",
         "crates/jwm_video/tests/gtk-queue.py",
+        "crates/jwm_video/tests/gtk-subtitle-delay.py",
         "crates/jwm_video/tests/queue_playback.rs",
+        "crates/jwm_video/tests/subtitle_delay.rs",
         "crates/jwm_video/tests/playback_controls.rs",
         "crates/jwm_video/vendor/gst-plugin-gtk4/PATCHES.md"
       ]
@@ -255,6 +259,7 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_markdown/src/lib.rs",
+        "crates/jwm_apps/src/notes_blocks.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
         "crates/jwm_apps/src/notes_history.rs",
         "crates/jwm_apps/src/notes_attachments.rs",

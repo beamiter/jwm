@@ -4,8 +4,18 @@ use crate::ui::{self, Rect};
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 pub(crate) fn markup(source: &str) -> String {
-    jwm_markdown::pango_markup(source, MAX_PREVIEW_BYTES)
-        .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
+    jwm_markdown::pango_markup_filter_block_html(source, MAX_PREVIEW_BYTES, |html| {
+        html.trim_end_matches(['\r', '\n'])
+            .strip_prefix("<!-- jwm-block-id: ")
+            .and_then(|value| value.strip_suffix(" -->"))
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+    })
+    .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
 }
 
 struct ParsedMarkup {
@@ -94,6 +104,47 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn block_anchor_preview_hides_only_valid_standalone_top_level_markers() {
+        let marker = "<!-- jwm-block-id: 0123456789abcdef0123456789abcdef -->";
+        for block in [
+            "paragraph",
+            "# Heading",
+            "- one\n- two",
+            "> quote",
+            "```text\ncode\n```",
+            "    indented",
+            "a | b\n--|--\nc | d",
+            "---",
+        ] {
+            let source = format!("{marker}\n{block}");
+            assert_eq!(markup(&source), markup(block));
+            assert!(
+                jwm_markdown::pango_markup(&source, MAX_PREVIEW_BYTES)
+                    .unwrap()
+                    .contains("jwm-block-id")
+            );
+        }
+        for source in [
+            format!("text {marker} inline"),
+            format!("`{marker}`"),
+            format!("```markdown\n{marker}\n```"),
+            format!("> {marker}\n> quote"),
+            format!("- {marker}\n  text"),
+            "<!-- jwm-block-id: malformed -->".into(),
+            format!("{marker} trailing"),
+            format!(" {marker}"),
+            format!("{marker} "),
+            "<!-- jwm-block-id: ABCDEF0123456789abcdef0123456789 -->".into(),
+            "<script>bad</script>".into(),
+        ] {
+            assert_eq!(
+                markup(&source),
+                jwm_markdown::pango_markup(&source, MAX_PREVIEW_BYTES).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn markdown_styles_and_unicode_are_preserved() {
         let rendered = markup("# 标题\n\n**粗体** *斜体* `a < b`\n\n- [x] 完成");

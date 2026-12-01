@@ -325,3 +325,36 @@ python3 crates/jwm_video/tests/gtk-palette.py --binary /path/to/jwm-video
 The owned-display gate uses real Ctrl+K, typed queries, Return and Escape. It
 checks pause and native frame-step results, unavailable frame commands during
 playback, chooser/modal behavior, history and clean Quit.
+
+Native subtitle timing uses **Subtitle delay (s)**, with a validated −60 to +60
+second range and millisecond display precision. Positive values show cues later.
+Negative values show them earlier. **Reset subtitle delay** also appears in
+Ctrl+K when enabled. Changing the delay refreshes the displayed cue while
+preserving media position, subtitle selection, pause/play state and playback rate.
+The delay is in media seconds, so its wall-clock duration scales with playback
+speed. The delay is scoped to the open source and resets when another video
+is opened, including queue/history opens. Cue retiming stays in the playback
+pipeline. Uncommitted signed edits
+are preserved during the periodic UI refresh.
+
+GStreamer 1.20's `playbin.text-offset` can be ineffective for raw embedded text.
+Video instead retimes the actual renderer's subtitle segment. For external
+`subparse` streams it also adjusts only absolute subtitle seek coordinates before
+cue clipping, leaving video/audio seeks untouched. Segment tags prevent duplicate
+application. Source resets and existing timeline guards remain authoritative.
+
+```sh
+GIO_USE_VFS=local GTK_USE_PORTAL=0 dbus-run-session -- xvfb-run -a \
+  cargo +1.92.0 test --locked --manifest-path crates/jwm_video/Cargo.toml \
+  --test subtitle_delay -- --ignored --nocapture
+python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary /path/to/jwm-video
+```
+
+The default Rust probe explicitly uses software decoding/system-memory output.
+It checks actual cue pixels at zero/positive/negative delay for embedded and
+external SRT, short GOPs and adjacent cues, at 1× and 2×, plus selection-off,
+external reload, source reset, pause/play and rate preservation. An opt-in
+`JWM_VIDEO_EXPECT_DECODER` requires that exact active decoder. `JWM_VIDEO_REQUIRE_GL`
+also requires actual decoder/output GLMemory. The owned GTK smoke uses xdotool,
+xclip, AT-SPI, ImageMagick and GdkPixbuf to verify signed typing, native subtitle
+loading, actual window cue pixels and palette reset without invoking Save As.

@@ -53,7 +53,8 @@ pub fn note_title(text: &str) -> String {
         .find(|line| {
             !line.trim().is_empty()
                 && !((line.starts_with("<!-- jwm-document-id: ")
-                    || line.starts_with("<!-- jwm-tags: "))
+                    || line.starts_with("<!-- jwm-tags: ")
+                    || line.starts_with("<!-- jwm-block-id: "))
                     && line.ends_with(" -->"))
         })
         .map(|line| line.trim().chars().take(48).collect())

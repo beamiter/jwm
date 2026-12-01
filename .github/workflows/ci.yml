@@ -70,6 +70,8 @@ jobs:
         env:
           JWM_NOTES_SEARCH_TRACE: '1'
         run: /usr/bin/python3 scripts/test-native-apps.py --evidence-dir artifacts/native-apps
+      - name: Exercise stable Notes block links
+        run: /usr/bin/python3 scripts/test-native-apps.py --blocks-only --evidence-dir artifacts/native-apps/blocks
       - name: Exercise image grid, filmstrip and mirror controls
         run: |
           /usr/bin/python3 scripts/test-native-image-gallery.py \
@@ -91,6 +93,7 @@ jobs:
           path: |
             artifacts/native-apps/*.png
             artifacts/native-apps/*.log
+            artifacts/native-apps/blocks
             artifacts/native-apps/gallery
             artifacts/native-app-theme/*.png
             artifacts/native-app-theme/*.log

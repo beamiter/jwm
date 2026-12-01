@@ -39,6 +39,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/native-apps/debug")
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--blocks-only", action="store_true", help="Exercise stable Notes block links only")
     parser.add_argument("--under-bus", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     require_tools()
@@ -131,7 +132,7 @@ def main():
                 for index, line in enumerate(text.split("\n")):
                     if index:
                         key("Return")
-                    command("xdotool", "type", "--clearmodifiers", "--delay", "1", line)
+                    command("xdotool", "type", "--clearmodifiers", "--delay", "1", "--", line)
 
             def screenshot(identifier, *, timeout=None):
                 result = subprocess.check_output(["import", "-window", str(identifier), "png:-"],
@@ -168,6 +169,101 @@ def main():
                     max(y for _, y in points) - min(y for _, y in points) + 1
 
             try:
+                if args.blocks_only:
+                    primary = launch("jwm-notes")
+                    wid = window("JWM 备忘录")
+                    focus(wid)
+                    type_text("Block target\n\nNeedle paragraph")
+                    notes_dir = work / "data/jwm/notes"
+                    target = wait(lambda: next((path for path in notes_dir.glob("*.md") if path.read_text() == "Block target\n\nNeedle paragraph"), None), "Initial block note not saved")
+                    key("ctrl+k")
+                    type_text("block")
+                    key("Return")
+                    def block_clipboard():
+                        value = command("xclip", "-selection", "clipboard", "-o")
+                        return value if re.fullmatch(r"\[\[id:[0-9a-f]{32}#[0-9a-f]{32}\|[^\]]+\]\]", value) else None
+                    link = wait(block_clipboard, "Block link not published to clipboard")
+                    anchored = wait(lambda: target.read_text() if "jwm-block-id:" in target.read_text() else None, "Block marker not saved")
+                    key("ctrl+k")
+                    type_text("block")
+                    key("Return")
+                    wait(lambda: block_clipboard() == link, "Repeated block command changed identity")
+                    assert target.read_text().count("jwm-block-id:") == 1
+                    key("ctrl+End", "Return", "Return", "ctrl+v")
+                    wait(lambda: link in target.read_text(), "Same-document caller link not saved")
+                    key("Left", "ctrl+Return")
+                    def self_selection():
+                        key("ctrl+c")
+                        return command("xclip", "-selection", "clipboard", "-o").strip() == "Needle paragraph"
+                    wait(self_selection, "Same-document block follow did not select target")
+                    subprocess.run(["xclip", "-selection", "clipboard"], input=link.encode(), env=env, check=True)
+                    key("ctrl+n")
+                    type_text("Caller\n")
+                    key("ctrl+v")
+                    source_text = "Caller\n" + link
+                    caller = wait(lambda: next((path for path in notes_dir.glob("*.md") if path.read_text() == source_text), None), "Block caller not saved")
+                    moved = target.with_name("renamed-target.md")
+                    target.rename(moved)
+                    moved.write_text("Preface\n\n" + anchored.replace("Needle paragraph", "Needle edited paragraph"))
+                    key("Home", "Right", "ctrl+Return")
+                    window("Preface.*JWM 备忘录")
+                    key("ctrl+c")
+                    wait(lambda: command("xclip", "-selection", "clipboard", "-o").strip() == "Needle edited paragraph", "Block follow did not select edited paragraph after rename")
+                    if args.evidence_dir:
+                        args.evidence_dir.mkdir(parents=True, exist_ok=True)
+                        screenshot(wid).save(args.evidence_dir / "notes-block-follow.png")
+                        (args.evidence_dir / "block-link.txt").write_text(link)
+                    # A fresh managed caller keeps this action in notebook scope.
+                    key("ctrl+n")
+                    type_text("Caller2\n")
+                    subprocess.run(["xclip", "-selection", "clipboard"], input=link.encode(), env=env, check=True)
+                    key("ctrl+v")
+                    source_text = "Caller2\n" + link
+                    wait(lambda: any(path.read_text() == source_text for path in notes_dir.glob("*.md")), "Second caller not saved")
+                    text = moved.read_text()
+                    marker = re.search(r"<!-- jwm-block-id: [0-9a-f]{32} -->", text).group()
+                    moved.write_text(text + "\n" + marker + "\nDuplicate\n")
+                    normal_status = screenshot(wid).crop((0, 650, 900, 680)).tobytes()
+                    key("ctrl+End", "Left", "ctrl+Return")
+                    wait(lambda: screenshot(wid).crop((0, 650, 900, 680)).tobytes() != normal_status,
+                         "Duplicate block target did not paint background result status")
+                    time.sleep(.5)
+                    assert "Caller" in command("xdotool", "getwindowname", wid)
+                    if args.evidence_dir:
+                        screenshot(wid).save(args.evidence_dir / "notes-block-duplicate-refused.png")
+                    key("ctrl+a", "ctrl+c")
+                    wait(lambda: command("xclip", "-selection", "clipboard", "-o") == source_text, "Duplicate target replaced the caller draft")
+                    for kind, fixture in [
+                        ("heading", "# Block heading"),
+                        ("list", "- block one\n- block two"),
+                        ("quote", "> block quote\n> continued"),
+                        ("fence", "```text\nblock fenced code\n```"),
+                        ("indent", "    block indented code"),
+                        ("table", "a | b\n--|--\nc | d"),
+                        ("rule", "---"),
+                    ]:
+                        key("ctrl+n")
+                        type_text(fixture)
+                        wait(lambda: any(path.read_text() == fixture for path in notes_dir.glob("*.md")), "Native block fixture not saved: " + kind)
+                        key("ctrl+Home", "Right", "ctrl+k")
+                        type_text("block")
+                        key("Return")
+                        previous_link = link
+                        link = wait(lambda: block_clipboard() if block_clipboard() != previous_link else None,
+                                    "Native block command not published: " + kind)
+                        key("ctrl+n")
+                        type_text("Follow " + kind + "\n")
+                        key("ctrl+v")
+                        wait(lambda: any(path.read_text() == "Follow " + kind + "\n" + link for path in notes_dir.glob("*.md")), "Native block caller not saved: " + kind)
+                        key("Home", "Right", "ctrl+Return")
+                        window(re.escape(fixture.splitlines()[0].strip()) + ".*JWM 备忘录")
+                        key("ctrl+c")
+                        wait(lambda: command("xclip", "-selection", "clipboard", "-o").strip() == fixture.strip(),
+                             "Native block selection wrong: " + kind)
+                        if args.evidence_dir:
+                            screenshot(wid).save(args.evidence_dir / ("notes-block-" + kind + ".png"))
+                    print("Native block palette copy/dedup, edited renamed target selection, duplicate refusal and heading/list/quote/fence/indent/table/rule selection: PASS", flush=True)
+                    return 0
                 notebook = launch("jwm-notes")
                 notes_window = window("JWM 备忘录")
                 focus(notes_window)

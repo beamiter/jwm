@@ -196,7 +196,16 @@ pub(super) fn with_identity(text: &str, id: &str) -> String {
     format!("{text}\n{PREFIX}{id} -->\n")
 }
 
+type LinkTarget = (std::ops::Range<usize>, String, Option<String>);
+
 pub(super) fn links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    link_targets(text)
+        .into_iter()
+        .map(|(range, id, _)| (range, id))
+        .collect()
+}
+
+pub(super) fn link_targets(text: &str) -> Vec<LinkTarget> {
     let mut result = Vec::new();
     for span in source_spans(text) {
         let source = &text[span.clone()];
@@ -209,9 +218,16 @@ pub(super) fn links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
             else {
                 break;
             };
-            let id = source[begin + 5..end].split('|').next().unwrap();
-            if valid_id(id) {
-                result.push((span.start + begin..span.start + end + 2, id.to_owned()));
+            let target = source[begin + 5..end].split('|').next().unwrap();
+            let (id, block) = target
+                .split_once('#')
+                .map_or((target, None), |(id, block)| (id, Some(block)));
+            if valid_id(id) && block.is_none_or(valid_id) {
+                result.push((
+                    span.start + begin..span.start + end + 2,
+                    id.to_owned(),
+                    block.map(str::to_owned),
+                ));
             }
             start = end + 2;
         }
@@ -464,7 +480,7 @@ impl Index {
                 return None;
             }
             let value: serde_json::Value = serde_json::from_slice(&content).ok()?;
-            if value["schema_version"] != 2 {
+            if value["schema_version"] != 3 {
                 return None;
             }
             let entries = value["entries"].as_array()?;
@@ -545,7 +561,7 @@ impl Index {
                 .mode(0o600)
                 .open(&temporary)?;
             file.write_all(&serde_json::to_vec(
-                &serde_json::json!({"schema_version": 2, "entries": snapshot, "reused_entries": reused}),
+                &serde_json::json!({"schema_version": 3, "entries": snapshot, "reused_entries": reused}),
             )?)?;
             file.sync_all()?;
             fs::rename(&temporary, root.join(".jwm-knowledge-index.json"))?;
@@ -602,6 +618,25 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_link_target_validation_preserves_document_grouping() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let block = "fedcba9876543210fedcba9876543210";
+        let text = format!("[[id:{id}#{block}|block]] [[id:{id}|doc]] [[id:{id}#bad|bad]]");
+        let targets = link_targets(&text);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].1, id);
+        assert_eq!(targets[0].2.as_deref(), Some(block));
+        assert!(targets[1].2.is_none());
+        assert_eq!(
+            links(&text)
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec![id, id]
+        );
+    }
 
     #[test]
     fn persisted_index_reuses_unchanged_documents_and_invalidates_edits_moves_and_corruption() {
