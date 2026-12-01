@@ -76,7 +76,7 @@ impl Action {
     ) -> Result<Job, String> {
         let browser = state.borrow();
         let model = selection.model().and_downcast::<FileRowModel>();
-        if !model.is_some_and(|model| Scope::observe(&browser, &model).is_some()) {
+        if model.is_none_or(|model| Scope::observe(&browser, &model).is_none()) {
             return Err("当前目录尚未就绪。".into());
         }
         let selected = selection.selection();
