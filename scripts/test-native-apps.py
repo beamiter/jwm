@@ -360,6 +360,56 @@ def main():
                 print("Notes manual save persisted and accepted close while the notebook scan was held: PASS",
                       flush=True)
 
+                # Use a separate throwaway notebook and Trash; verify a
+                # filtered deletion cannot create an unrelated blank note.
+                trash_data = work / "trash-test-data"
+                trash_notes = trash_data / "jwm" / "notes"
+                trash_notes.mkdir(parents=True)
+                keep_note = trash_notes / "keep.txt"
+                remove_note = trash_notes / "remove.txt"
+                keep_note.write_text("Keeper outside filter")
+                remove_note.write_text("RemoveOnlyUnique source")
+                now = time.time_ns()
+                os.utime(keep_note, ns=(now, now))
+                os.utime(remove_note, ns=(now + 1_000_000, now + 1_000_000))
+                trash_app = subprocess.Popen([binary_dir / "jwm-notes"],
+                                             env=dict(env, XDG_DATA_HOME=str(trash_data)),
+                                             stdout=log, stderr=log)
+                processes.append(trash_app)
+                trash_window = window("RemoveOnlyUnique source.*JWM 备忘录")
+                focus(trash_window)
+
+                def row_ink(y):
+                    frame = screenshot(trash_window, timeout=2)
+                    crop = frame.crop((24, y, 186, y + 24))
+                    return ImageChops.difference(crop, Image.new("RGB", crop.size,
+                                                                 crop.getpixel((0, 0)))).getbbox()
+
+                # In the default 1x layout these are the interiors of the
+                # first and second note rows, excluding rounded edges.
+                wait(lambda: row_ink(178) and row_ink(226), "Both synthetic notes did not render")
+                key("ctrl+f")
+                type_text("RemoveOnlyUnique")
+                wait(lambda: row_ink(178) and not row_ink(226),
+                     "Filter did not settle to only the note to trash")
+                initial = screenshot(trash_window, timeout=2)
+                shade_at = (initial.width - 16, 10)
+                normal = sum(initial.getpixel(shade_at))
+                command("xdotool", "mousemove", "--window", trash_window, 180, 86, "click", "1")
+                wait(lambda: sum(screenshot(trash_window, timeout=2).getpixel(shade_at)) < .6 * normal,
+                     "Notes Trash did not ask for confirmation")
+                key("shift+Tab", "Return")
+                window("Keeper outside filter.*JWM 备忘录")
+                trashed = trash_data / "Trash" / "files" / "remove.txt"
+                assert not remove_note.exists()
+                assert trashed.read_bytes() == b"RemoveOnlyUnique source"
+                assert keep_note.read_bytes() == b"Keeper outside filter"
+                assert set(trash_notes.glob("*.txt")) == {keep_note}
+                key("ctrl+w")
+                wait(lambda: trash_app.poll() is not None, "Filtered-trash notebook did not close")
+                print("Notes filtered Trash reused the existing note and created no blank file: PASS",
+                      flush=True)
+
                 # Mixed CRLF/LF must survive real End/Delete/Backspace/Enter events.
                 mixed = work / "mixed-newlines.txt"
                 mixed.write_bytes(b"\xef\xbb\xbfa\r\nb\nc")
