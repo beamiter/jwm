@@ -587,6 +587,7 @@ jobs:
           trap 'rm -rf -- "$fixture"' EXIT
           /usr/bin/python3 tests/test-preview-pixel-receipts.py
           /usr/bin/python3 tests/test-preview-regression-pilot.py
+          /usr/bin/python3 tests/test-preview-race.py
           /usr/bin/python3 tests/make-preview-benchmark-corpus.py "$fixture/corpus"
           run_pilot() {
             local profile="$1" arm="$2"

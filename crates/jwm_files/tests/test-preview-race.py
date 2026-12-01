@@ -96,16 +96,29 @@ class EvidenceTests(unittest.TestCase):
                 stack.enter_context(patch.object(pilot.pixels, "running", running))
                 stack.enter_context(patch.object(pilot.pixels, "find_window", side_effect=[11, 22, None, 33]))
                 stack.enter_context(patch.object(pilot.time, "sleep", lambda n: calls.append(("sleep", n))))
-                stack.enter_context(patch.object(pilot, "wait_bound", side_effect=[1, 2, 4]))
-                events = [{"id": 3, "phase": p} for p in ("queued", "read_end", "closed", "worker_end")]
-                stack.enter_context(patch.object(pilot, "trace_events", side_effect=[
-                    [], [], events, events, [], events, events]))
+                stack.enter_context(patch.object(pilot, "wait_bound", side_effect=[1, 2, 5]))
+                gate = [{"id": 3, "phase": phase} for phase in ("queued", "worker_start", "read_end")]
+                reflow = gate + [{"id": 4, "phase": phase} for phase in ("queued", "closed")]
+                final = reflow + [{"id": 3, "phase": "worker_end"}, {"id": 4, "phase": "stale"}]
+                def trace(*unused):
+                    if key("Escape") in calls:
+                        return final if calls.count(key("space")) > 1 else reflow
+                    if calls.count(key("ctrl+Page_Down")) == 2:
+                        return gate
+                    return []
+                stack.enter_context(patch.object(pilot, "trace_events", side_effect=trace))
                 stack.enter_context(patch.object(pilot, "observe", return_value={}))
                 stack.enter_context(patch.object(pilot, "rss", return_value=None))
-                pilot.close_reopen(None, None, [{}] * 3 + [{"name": "yellow"}], root, 1,
-                                   "read_end", lambda *a, **kw: None, None)
                 def key(k):
                     return ("key", "--clearmodifiers", "--delay", "0", k)
+                emit = Mock()
+                pilot.close_reopen(None, None, [{}] * 3 + [{"name": "yellow"}], root, 1,
+                                   "read_end", emit, None)
+                self.assertEqual(emit.call_args.args, ("reopened_pixels",))
+                final_receipt = emit.call_args.kwargs
+                self.assertEqual((final_receipt["gate_request_id"], final_receipt["old_request_id"],
+                                  final_receipt["request_id"]), (3, 4, 5))
+                self.assertTrue(final_receipt["stale_result_after_close"])
                 first_click = ("mousemove", "--window", "11", "350", "72", "click", "1")
                 reopen_click = ("mousemove", "--window", "11", "390", "72", "click", "1")
                 self.assertEqual(calls, [
