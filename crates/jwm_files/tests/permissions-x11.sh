@@ -20,7 +20,7 @@ export XDG_CACHE_HOME="$fixture/cache"
 export XDG_STATE_HOME="$fixture/state"
 export XDG_DATA_HOME="$fixture/data"
 export XDG_RUNTIME_DIR="$fixture/runtime"
-mkdir -m 700 -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
 export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
 export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix GSETTINGS_BACKEND=memory
 
