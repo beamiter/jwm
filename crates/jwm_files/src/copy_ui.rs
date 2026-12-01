@@ -993,6 +993,26 @@ fn move_selected_item(
         }
         Ok(MoveAcrossReceipt {
             outcome:
+                MoveAcrossOutcome::SourceSyncUnconfirmed {
+                    reason,
+                    destination_staging_remains,
+                },
+            ..
+        }) => {
+            let original = source.path.join(&source.name);
+            let destination = target_path.join(&source.name);
+            let mut message = format!(
+                "目标副本已发布，源目录移除的持久化未确认（{reason}）。请核对源位置 {} 和目标副本 {} 后再继续操作。",
+                crate::trash_ui::display_path(original.as_os_str()),
+                crate::trash_ui::display_path(destination.as_os_str()),
+            );
+            if let Some(path) = destination_staging_remains {
+                message.push_str(&staging_notice(&path));
+            }
+            BatchStatus::Uncertain(message)
+        }
+        Ok(MoveAcrossReceipt {
+            outcome:
                 MoveAcrossOutcome::CopiedSourceRetained {
                     source,
                     reason,
