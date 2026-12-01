@@ -61,6 +61,7 @@ local function after_current_clear()
 end
 
 local function finish(ok, err)
+    real.msg.info('queue fixture: finish requested, success='..tostring(ok))
     if finished then return end
     finished = true
     report.success, report.error = ok, err
@@ -136,10 +137,12 @@ proxy.commandv = function(...)
     after_selection()
     return ok, err
 end
+real.msg.info('queue fixture: loading shipping script for '..scenario)
 package.loaded.mp = proxy
 local loaded, load_error = xpcall(function() dofile(source) end, debug.traceback)
 package.loaded.mp = real
 if not loaded then finish(false, tostring(load_error)); return end
+real.msg.info('queue fixture: shipping script loaded')
 
 local function command(...)
     local ok, err = real.commandv(...)
@@ -369,8 +372,10 @@ end
 real.register_event('file-loaded', function()
     if started then return end
     started = true
+    real.msg.info('queue fixture: received file-loaded')
     local ok, err = xpcall(run, debug.traceback)
     if not ok then finish(false, err); return end
+    real.msg.info('queue fixture: scenario returned; observing decoder')
     local deadline = real.get_time()+4
     local function await_playing()
         if finished then return end
