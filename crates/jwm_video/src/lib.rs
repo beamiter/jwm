@@ -102,6 +102,31 @@ fn prefer_safe_h264_decoder() {
     }
 }
 
+// GTK's native GL sink consumes GLMemory or host memory, never CUDA memory.
+// On 1.20 the NVIDIA decoder can select a CUDA pool during playbin assembly,
+// then expose GL caps while old CUDA buffers escape. glupload reads them back
+// and its selected Raw Data method subsequently narrows negotiation to host.
+// Filter the offered query result before allocation; never relabel buffers or
+// edit negotiated CAPS events, formats, decoder ranks, or software fallback.
+fn native_memory_caps(caps: &gst::CapsRef) -> Option<gst::Caps> {
+    if caps.is_any()
+        || !caps
+            .iter_with_features()
+            .any(|(_, features)| features.contains("memory:CUDAMemory"))
+    {
+        return None;
+    }
+    let mut supported = gst::Caps::new_empty();
+    for (structure, features) in caps.iter_with_features() {
+        if !features.contains("memory:CUDAMemory") {
+            supported
+                .make_mut()
+                .append_structure_full(structure.to_owned(), Some(features.to_owned()));
+        }
+    }
+    Some(supported)
+}
+
 struct Frame {
     width: i32,
     height: i32,
@@ -223,6 +248,8 @@ struct EngineInner {
     queue: Mutex<queue::Queue>,
     frame: Arc<Mutex<Option<Frame>>>,
     decoded_frames: Arc<AtomicU64>,
+    decoder_non_gl_frames: Arc<AtomicU64>,
+    decoder_memory_types: Arc<Mutex<Option<Vec<String>>>>,
     ended: AtomicBool,
     subtitle_restart: Mutex<Option<(f64, bool, i32)>>,
     subtitle_delay_ns: Arc<AtomicI64>,
@@ -231,7 +258,7 @@ struct EngineInner {
     resume_restart: Mutex<Option<SavedPlayback>>,
     notices: Mutex<Vec<String>>,
     native_sink: Mutex<Option<gst::Element>>,
-    gl_presentation: AtomicBool,
+    gl_presentation: Arc<AtomicBool>,
     target_playing: AtomicBool,
     failed: AtomicBool,
     render_restart: Mutex<Option<(f64, bool)>>,
@@ -300,6 +327,8 @@ impl Engine {
                 queue: Mutex::new(queue::Queue::default()),
                 frame,
                 decoded_frames,
+                decoder_non_gl_frames: Arc::new(AtomicU64::new(0)),
+                decoder_memory_types: Arc::new(Mutex::new(None)),
                 ended: AtomicBool::new(false),
                 subtitle_restart: Mutex::new(None),
                 subtitle_delay_ns,
@@ -308,7 +337,7 @@ impl Engine {
                 resume_restart: Mutex::new(None),
                 notices: Mutex::new(Vec::new()),
                 native_sink: Mutex::new(None),
-                gl_presentation: AtomicBool::new(false),
+                gl_presentation: Arc::new(AtomicBool::new(false)),
                 target_playing: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 render_restart: Mutex::new(None),
@@ -331,7 +360,120 @@ impl Engine {
                 engine.notice(format!("Native presentation unavailable · {error}"));
             }
         }
+        engine.constrain_native_decoder_memory();
         Ok(engine)
+    }
+
+    /// Actual allocator types seen at the native decoder output, and number
+    /// of non-GL buffers in the currently open source (including CUDA memory).
+    pub fn decoder_memory_witness(&self) -> (Option<Vec<String>>, u64) {
+        (
+            self.inner
+                .decoder_memory_types
+                .lock()
+                .ok()
+                .and_then(|types| types.clone()),
+            self.inner.decoder_non_gl_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    fn constrain_native_decoder_memory(&self) {
+        let Ok(bin) = self.inner.pipeline.clone().dynamic_cast::<gst::Bin>() else {
+            return;
+        };
+        // Share counters rather than EngineInner: a probe must never become
+        // the last Engine owner and tear its pipeline down on a streaming thread.
+        let gl = self.inner.gl_presentation.clone();
+        let decoded = self.inner.decoded_frames.clone();
+        let non_gl = self.inner.decoder_non_gl_frames.clone();
+        let memory_types = self.inner.decoder_memory_types.clone();
+        let attached = Mutex::new(Vec::<gtk::glib::WeakRef<gst::Pad>>::new());
+        bin.connect_deep_element_added(move |_, _, element| {
+            let Some(factory) = element.factory() else {
+                return;
+            };
+            if !factory.klass().contains("Decoder") || !factory.klass().contains("Video") {
+                return;
+            }
+            let Some(pad) = element.static_pad("src") else {
+                return;
+            };
+            let Ok(mut pads) = attached.lock() else {
+                return;
+            };
+            pads.retain(|weak| weak.upgrade().is_some());
+            if pads
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|existing| existing == pad))
+            {
+                return;
+            }
+            pads.push(pad.downgrade());
+            drop(pads);
+            let has_cuda = pad
+                .pad_template_caps()
+                .iter_with_features()
+                .any(|(_, features)| features.contains("memory:CUDAMemory"));
+            let decoded = decoded.clone();
+            let non_gl = non_gl.clone();
+            let memory_types = memory_types.clone();
+            let previous = AtomicU64::new(0);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer()
+                    && buffer.n_memory() > 0
+                {
+                    let gl = (0..buffer.n_memory()).all(|index| {
+                        buffer
+                            .peek_memory(index)
+                            .allocator()
+                            .is_some_and(|allocator| {
+                                allocator.memory_type().as_str().starts_with("GLMemory")
+                            })
+                    });
+                    if !gl {
+                        non_gl.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let kind = if gl { 1 } else { 2 };
+                    if previous.swap(kind, Ordering::Relaxed) != kind
+                        || decoded.load(Ordering::Relaxed) == 0
+                    {
+                        let types = (0..buffer.n_memory())
+                            .map(|index| {
+                                buffer
+                                    .peek_memory(index)
+                                    .allocator()
+                                    .map(|allocator| allocator.memory_type().to_string())
+                                    .unwrap_or_else(|| "Unknown".into())
+                            })
+                            .collect();
+                        if let Ok(mut stored) = memory_types.lock() {
+                            *stored = Some(types);
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+            if !has_cuda {
+                return;
+            }
+            let gl = gl.clone();
+            pad.add_probe(
+                gst::PadProbeType::QUERY_BOTH | gst::PadProbeType::PULL,
+                move |_, info| {
+                    if !gl.load(Ordering::Relaxed) {
+                        return gst::PadProbeReturn::Ok;
+                    }
+                    if let Some(gst::PadProbeData::Query(query)) = info.data.as_mut()
+                        && let gst::QueryViewMut::Caps(query) = query.view_mut()
+                        && let Some(caps) = query.result()
+                        && let Some(supported) = native_memory_caps(caps)
+                    {
+                        query.set_result(&supported);
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+        });
     }
 
     fn configure_native(&self, allow_gl: bool) -> Result<(), String> {
@@ -583,6 +725,12 @@ impl Engine {
         self.inner.subtitle_delay_ns.store(0, Ordering::Relaxed);
         self.inner.pipeline.set_property("text-offset", 0i64);
         self.inner.decoded_frames.store(0, Ordering::Relaxed);
+        self.inner.decoder_non_gl_frames.store(0, Ordering::Relaxed);
+        *self
+            .inner
+            .decoder_memory_types
+            .lock()
+            .map_err(|error| error.to_string())? = None;
         *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         {
             let mut control = self
@@ -1865,7 +2013,19 @@ impl Drop for EngineInner {
 
 #[cfg(test)]
 mod tests {
-    use super::short_srt;
+    use super::{gst, native_memory_caps, short_srt};
+
+    #[test]
+    fn native_caps_exclude_cuda_without_changing_supported_memory_or_formats() {
+        gst::init().unwrap();
+        let offered:gst::Caps="video/x-raw(memory:CUDAMemory),format=NV12,width=320,height=180; video/x-raw(memory:GLMemory,meta:GstVideoOverlayComposition),format=NV12,width=320,height=180,texture-target=2D; video/x-raw,format=I420,width=160,height=90".parse().unwrap();
+        let expected:gst::Caps="video/x-raw(memory:GLMemory,meta:GstVideoOverlayComposition),format=NV12,width=320,height=180,texture-target=2D; video/x-raw,format=I420,width=160,height=90".parse().unwrap();
+        let supported = native_memory_caps(&offered).unwrap();
+        assert_eq!(supported, expected);
+        assert!(native_memory_caps(&supported).is_none());
+        assert!(native_memory_caps(&gst::Caps::new_any()).is_none());
+        assert!(native_memory_caps(&gst::Caps::new_empty()).is_none());
+    }
 
     #[test]
     fn mapped_frame_retains_original_pixels_after_sample_release() {

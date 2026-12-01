@@ -28,6 +28,22 @@ fn until(engine: &Engine, mut ready: impl FnMut() -> bool) {
     }
     panic!("subtitle timing wait timed out")
 }
+fn set_delay(engine: &Engine, seconds: f64) {
+    let began = Instant::now();
+    loop {
+        pump(engine);
+        match engine.set_subtitle_delay(seconds) {
+            Ok(()) => return,
+            Err(error)
+                if error.starts_with("Wait for a displayed video")
+                    && began.elapsed() < Duration::from_secs(8) =>
+            {
+                std::thread::sleep(Duration::from_millis(4))
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
 fn white(engine: &Engine, window: &gtk::Window) -> usize {
     let snapshot = gtk::Snapshot::new();
     engine.paintable().unwrap().snapshot(&snapshot, 320., 180.);
@@ -139,7 +155,7 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
             });
             for delay in [-0.8, 0., 0.8] {
                 let position = engine.position();
-                engine.set_subtitle_delay(delay).unwrap();
+                set_delay(&engine, delay);
                 until(&engine, || {
                     engine.is_paused()
                         && engine.last_sink_frame().is_some_and(|frame| {
@@ -173,7 +189,7 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
         until(&engine, || {
             engine.is_paused() && engine.last_sink_frame().is_some()
         });
-        engine.set_subtitle_delay(0.2).unwrap();
+        set_delay(&engine, 0.2);
         assert_eq!(sample(&engine, &window, 2.4), 0);
         assert_eq!(engine.selected_subtitle(), None);
         engine.select_subtitle(selected).unwrap();
@@ -181,7 +197,7 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
             engine.is_paused() && engine.last_sink_frame().is_some()
         });
         if source == &external {
-            engine.set_subtitle_delay(-0.8).unwrap();
+            set_delay(&engine, -0.8);
             engine.load_subtitle(&cue).unwrap();
             until(&engine, || {
                 !engine.subtitles_loading()
@@ -209,6 +225,15 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
                     .any(|(name, _)| name == &expected)
             );
             if std::env::var_os("JWM_VIDEO_REQUIRE_GL").is_some() {
+                let (types, non_gl) = engine.decoder_memory_witness();
+                println!("ACTUAL_DECODER_MEMORY {types:?} non_gl={non_gl}");
+                assert!(types.as_ref().is_some_and(|types| !types.is_empty()
+                    && types.iter().all(|kind| kind.starts_with("GLMemory"))));
+                assert_eq!(
+                    non_gl, 0,
+                    "all decoded buffers must remain GL memory across this source"
+                );
+
                 assert!(
                     capabilities
                         .active_video_decoder_caps
@@ -231,10 +256,10 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
                     .all(|(_, class)| !class.contains("Hardware"))
             );
         }
-        engine.set_subtitle_delay(0.).unwrap();
+        set_delay(&engine, 0.);
         engine.play().unwrap();
         until(&engine, || engine.is_playing());
-        engine.set_subtitle_delay(0.25).unwrap();
+        set_delay(&engine, 0.25);
         until(&engine, || engine.is_playing());
         assert_eq!(engine.playback_speed(), 2.);
     }

@@ -4,7 +4,6 @@ use super::{
     crop::{CropPlan, MAX_EXPORT_BYTES},
     decode_source, prepare_image, prepare_surface_pixels,
 };
-#[cfg(not(test))]
 use super::{open_image_file, verify_image_source};
 use jwm_content_core::FileVersion;
 use jwm_content_image::disk_cache::MAX_RASTER_BYTES;
@@ -14,6 +13,7 @@ use jwm_content_image::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImageSamples, PreviewFormat, SampleLayout, decode_viewer_samples,
     decode_viewer_thumbnail,
 };
+use jwm_content_metadata::PhotoMetadata;
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
@@ -28,12 +28,14 @@ use std::{
 
 const WORKER_OPTION: &str = "--isolated-image-decode";
 const IMAGE: &[u8; 4] = b"IMG1";
+const METADATA: &[u8; 4] = b"MET1";
 const ERROR: &[u8; 4] = b"ERR1";
 const GRAY: &[u8; 4] = b"RAW1";
 const GRAY_ALPHA: &[u8; 4] = b"RAW2";
 const RGB: &[u8; 4] = b"RAW3";
 const RGBA: &[u8; 4] = b"RAW4";
 const MAX_ERROR_BYTES: usize = 1024;
+const MAX_METADATA_BYTES: usize = 4096;
 const FULL_PIXEL_BYTES: u64 = 256 * 1024 * 1024;
 const HEADER_BYTES: u64 = 12;
 const MAX_WORKERS: usize = 8;
@@ -46,6 +48,7 @@ enum Purpose {
     Display,
     CacheSamples,
     Thumbnail,
+    Metadata,
     Crop(CropPlan),
 }
 
@@ -58,10 +61,46 @@ impl Purpose {
         if self == Self::Thumbnail {
             return u64::from(THUMBNAIL_EDGE).pow(2) * 4;
         }
+        if self == Self::Metadata {
+            return MAX_METADATA_BYTES as u64;
+        }
         budget.map_or(FULL_PIXEL_BYTES, |bytes| {
             (bytes / 2).min(PREFETCH_IMAGE_BYTES)
         })
     }
+}
+
+pub(super) fn metadata(
+    path: &Path,
+    expected: FileVersion,
+    cancelled: &AtomicBool,
+) -> Result<PhotoMetadata, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消读取图片信息。".into());
+    }
+    let (source, version) = open_image_file(path)?;
+    if version != expected {
+        return Err(super::CHANGED_IMAGE.into());
+    }
+    #[cfg(not(test))]
+    let Frame::Metadata(info) = decode_isolated(
+        &source,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::Metadata,
+        cancelled,
+    )?
+    else {
+        return Err("图片解码器返回了意外的详细信息格式。".into());
+    };
+    #[cfg(test)]
+    let info = jwm_content_metadata::inspect_image(&source, version.byte_len())
+        .map_err(|error| error.to_string())?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消读取图片信息。".into());
+    }
+    verify_image_source(&source, path, version)?;
+    Ok(info)
 }
 
 #[cfg(not(test))]
@@ -179,6 +218,7 @@ pub(super) fn decode_for_view(
             }
             prepare_samples(samples)?
         }
+        Frame::Metadata(_) => return Err("图片解码器返回了意外的详细信息。".into()),
     };
     Ok((output, version))
 }
@@ -199,7 +239,7 @@ pub(super) fn thumbnail(
     verify_image_source(&source, path, version)?;
     match frame {
         Frame::Cairo(image) => Ok((image, version)),
-        Frame::Samples(_) => Err("缩略图像素格式无效。".into()),
+        _ => Err("缩略图像素格式无效。".into()),
     }
 }
 
@@ -234,7 +274,9 @@ fn decode_isolated(
     let clone_source = source.try_clone().map_err(|error| error.to_string())?;
     let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
     let child_output = output.try_clone().map_err(|error| error.to_string())?;
-    let duration = if speculative_budget.is_some() || purpose == Purpose::Thumbnail {
+    let duration = if speculative_budget.is_some()
+        || matches!(purpose, Purpose::Thumbnail | Purpose::Metadata)
+    {
         3
     } else {
         8
@@ -256,6 +298,9 @@ fn decode_isolated(
         Purpose::Thumbnail => {
             command.arg("thumbnail");
         }
+        Purpose::Metadata => {
+            command.arg("metadata");
+        }
         Purpose::Crop(plan) => {
             command.arg("crop").arg(plan.argument());
         }
@@ -273,6 +318,9 @@ fn decode_isolated(
     seal_output(&output).map_err(|error| format!("无法确认解码缓冲区：{error}"))?;
     output.rewind().map_err(|error| error.to_string())?;
     let length = output.metadata().map_err(|error| error.to_string())?.len();
+    if purpose == Purpose::Metadata {
+        return read_metadata(&mut output, length).map(Frame::Metadata);
+    }
     let max_pixels = purpose.output_bytes(speculative_budget);
     let sample_limit = if matches!(purpose, Purpose::Crop(_)) {
         MAX_EXPORT_BYTES
@@ -306,6 +354,7 @@ fn decode_isolated(
 enum Frame {
     Cairo(PreparedImage),
     Samples(ImageSamples),
+    Metadata(PhotoMetadata),
 }
 
 fn output_file() -> io::Result<File> {
@@ -480,6 +529,29 @@ fn read_header(
     }
 }
 
+fn read_metadata(output: &mut File, length: u64) -> Result<PhotoMetadata, String> {
+    let invalid = || "图片解码器返回了无效的详细信息。".to_owned();
+    let mut header = [0; HEADER_BYTES as usize];
+    output.read_exact(&mut header).map_err(|_| invalid())?;
+    if &header[..4] == ERROR {
+        output.rewind().map_err(|_| invalid())?;
+        return Err(read_header(output, length, 0, 0)
+            .err()
+            .unwrap_or_else(invalid));
+    }
+    let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if &header[..4] != METADATA
+        || header[8..] != [0; 4]
+        || size > MAX_METADATA_BYTES
+        || length != HEADER_BYTES + size as u64
+    {
+        return Err(invalid());
+    }
+    let mut packet = vec![0; size];
+    output.read_exact(&mut packet).map_err(|_| invalid())?;
+    serde_json::from_slice(&packet).map_err(|_| invalid())
+}
+
 #[doc(hidden)]
 pub fn decode_worker_entry() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
@@ -500,6 +572,11 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
         }
         restrict_worker(parent, budget, purpose)
             .map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        if purpose == Purpose::Metadata {
+            return jwm_content_metadata::inspect_image(&source, metadata.len())
+                .map(Frame::Metadata)
+                .map_err(|error| error.to_string());
+        }
         if let Purpose::Crop(plan) = purpose {
             let image = if metadata.len() <= IMAGE_PREVIEW_BYTE_LIMIT as u64
                 && let Some(samples) = decode_common(&source, metadata.len() as usize)?
@@ -640,6 +717,7 @@ fn parse_args(
         None => Purpose::Display,
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
+        Some(arg) if arg == "metadata" && budget.is_none() => Purpose::Metadata,
         Some(arg) if arg == "crop" && budget.is_none() => {
             Purpose::Crop(CropPlan::parse(args.next()?.to_str()?)?)
         }
@@ -665,6 +743,13 @@ fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::R
                 SampleLayout::Rgba => RGBA,
             };
             write_packet(output, tag, samples.width, samples.height, &samples.bytes)
+        }
+        Ok(Frame::Metadata(info)) => {
+            let bytes = serde_json::to_vec(&info).map_err(io::Error::other)?;
+            if bytes.len() > MAX_METADATA_BYTES {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            write_packet(output, METADATA, bytes.len() as u32, 0, &bytes)
         }
         Err(message) => {
             let mut length = message.len().min(MAX_ERROR_BYTES);
@@ -719,7 +804,7 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
     )?;
     lower_limit(
         libc::RLIMIT_CPU,
-        if budget.is_some() || purpose == Purpose::Thumbnail {
+        if budget.is_some() || matches!(purpose, Purpose::Thumbnail | Purpose::Metadata) {
             2
         } else {
             7

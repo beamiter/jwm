@@ -358,3 +358,43 @@ external reload, source reset, pause/play and rate preservation. An opt-in
 also requires actual decoder/output GLMemory. The owned GTK smoke uses xdotool,
 xclip, AT-SPI, ImageMagick and GdkPixbuf to verify signed typing, native subtitle
 loading, actual window cue pixels and palette reset without invoking Save As.
+
+Native GTK GL playback constrains NVIDIA decoder capability queries to GLMemory
+and host-memory alternatives, preserving codec/format fields and overlay metadata.
+CUDA-memory offers are excluded only while the native GL presenter is active.
+GStreamer 1.20 can otherwise select a CUDA pool during playbin assembly, expose
+subsequent GL caps while CUDA buffers still escape, and make `glupload` choose its
+CPU Raw Data path. This filter acts before allocation. Negotiated CAPS events and
+video buffers are unchanged, and the existing upload/system-memory fallbacks and
+decoder preferences remain available.
+
+**Playback information** includes actual decoder allocator types and the count
+of non-GL buffers observed in the open source. The witness checks buffer memory
+on the streaming path without mapping pixel data. This distinguishes negotiated
+caps from the buffers actually delivered. Native GL tests require both advertised
+GLMemory NV12 and actual `GLMemoryPBO` allocations with zero non-GL buffers across
+embedded/external subtitle selection, signed timing, seeking and reload.
+
+```sh
+python3 crates/jwm_video/tests/wayland-presentation.py \
+  --test-target subtitle_delay --decoder nvh264sldec \
+  --expect-renderer NVIDIA --evidence-dir /tmp/video-signed-gpu
+```
+
+This opt-in probe requires a working private GPU Wayland context and fails if the
+expected decoder, allocator memory or rendered cue pixels differ. It establishes
+GPU-resident decode/presentation for the fixture, rather than physical scanout or
+refresh behavior.
+
+The software SRT probe remains the default `subtitle_delay` test. Explicit GL
+error recovery can be checked on an owned X11 display:
+
+```sh
+GST_GL_WINDOW=invalid GIO_USE_VFS=local GTK_USE_PORTAL=0 \
+  dbus-run-session -- xvfb-run -a cargo +1.92.0 test --locked \
+  --manifest-path crates/jwm_video/Cargo.toml --test native_fallback \
+  -- --ignored --nocapture
+```
+
+It requires an observable recovery diagnostic, negotiated host output, preserved
+playing state and actual green GTK/GSK pixels.

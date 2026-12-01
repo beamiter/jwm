@@ -143,6 +143,9 @@ impl Semantics {
                     }
                     nodes.push((*id, node));
                 }
+            } else if let Some(Dialog::ImageMetadata(view)) = &app.dialog {
+                modal.set_label("图片信息");
+                modal.set_description(format!("{}\n{}", view.title, view.details));
             } else if let Some(revision) = conflict {
                 let (_, ids) = self.conflict_controls.get_or_insert_with(|| {
                     let ids = std::array::from_fn(|_| {

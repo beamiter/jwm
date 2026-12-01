@@ -96,6 +96,8 @@ jobs:
             --test queue_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-queue-pixels.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test subtitle_delay -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-subtitle-timing.log
+          GST_GL_WINDOW=invalid dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --test native_fallback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-fallback-pixels.log
           cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
           cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \

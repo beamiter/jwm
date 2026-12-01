@@ -1,5 +1,8 @@
 //! Bounded CommonMark to Pango markup; no URL use or external resources.
 
+mod highlight;
+mod math;
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 const MAX_MARKUP_BYTES: usize = 2 * 1024 * 1024;
@@ -20,7 +23,7 @@ fn push_escaped(out: &mut String, text: &str) {
 
 /// Translate a bounded CommonMark preview to inert Pango markup.
 pub fn pango_markup(source: &str, max_source_bytes: usize) -> Option<String> {
-    render(source, max_source_bytes, None)
+    render(source, max_source_bytes, None, false)
 }
 
 /// Render normally, except complete top-level HTML-block events accepted by
@@ -30,21 +33,36 @@ pub fn pango_markup_filter_block_html(
     max_source_bytes: usize,
     hide: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    render(source, max_source_bytes, Some(&hide))
+    render(source, max_source_bytes, Some(&hide), false)
+}
+
+/// Notes' inert advanced preview: bounded math subset and lexical fenced-code
+/// accents. Generic renderers retain their original plain behavior.
+pub fn advanced_pango_markup(
+    source: &str,
+    max_source_bytes: usize,
+    hide: impl Fn(&str) -> bool,
+) -> Option<String> {
+    render(source, max_source_bytes, Some(&hide), true)
 }
 
 fn render(
     source: &str,
     max_source_bytes: usize,
     hide: Option<&dyn Fn(&str) -> bool>,
+    advanced: bool,
 ) -> Option<String> {
     if source.len() > max_source_bytes {
         return None;
     }
     let mut output = String::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
-    let options =
+    let mut options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if advanced {
+        options |= Options::ENABLE_MATH;
+    }
+    let mut code = None::<(String, String)>;
     let mut depth = 0usize;
     let mut top_html = false;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
@@ -93,7 +111,15 @@ fn render(
                 Tag::Strong => output.push_str("<b>"),
                 Tag::Emphasis => output.push_str("<i>"),
                 Tag::Strikethrough => output.push_str("<s>"),
-                Tag::CodeBlock(_) => output.push_str("<tt>"),
+                Tag::CodeBlock(kind) => {
+                    output.push_str("<tt>");
+                    if advanced
+                        && let pulldown_cmark::CodeBlockKind::Fenced(info) = kind
+                        && highlight::supported(&info)
+                    {
+                        code = Some((info.into_string(), String::new()));
+                    }
+                }
                 Tag::Link { .. } => output.push_str("<u>"),
                 Tag::Image { .. } => output.push_str("[图片："),
                 Tag::List(start) => lists.push(start),
@@ -114,7 +140,12 @@ fn render(
                 TagEnd::Strong => output.push_str("</b>"),
                 TagEnd::Emphasis => output.push_str("</i>"),
                 TagEnd::Strikethrough => output.push_str("</s>"),
-                TagEnd::CodeBlock => output.push_str("</tt>\n"),
+                TagEnd::CodeBlock => {
+                    if let Some((info, text)) = code.take() {
+                        output.push_str(&highlight::render(&text, &info));
+                    }
+                    output.push_str("</tt>\n");
+                }
                 TagEnd::Link => output.push_str("</u>"),
                 TagEnd::Image => output.push(']'),
                 TagEnd::List(_) => {
@@ -128,7 +159,25 @@ fn render(
                 _ => (),
             },
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                push_escaped(&mut output, &text);
+                if let Some((_, buffered)) = &mut code {
+                    buffered.push_str(&text);
+                } else {
+                    push_escaped(&mut output, &text);
+                }
+            }
+            ref math_event @ (Event::InlineMath(ref text) | Event::DisplayMath(ref text)) => {
+                let display = matches!(math_event, Event::DisplayMath(_));
+                if display {
+                    output.push('\n');
+                }
+                if let Some(formula) = math::render(text, display) {
+                    output.push_str(&formula);
+                } else {
+                    push_escaped(&mut output, &source[range]);
+                }
+                if display {
+                    output.push_str("\n\n");
+                }
             }
             Event::Code(text) => {
                 output.push_str("<tt>");
@@ -146,23 +195,6 @@ fn render(
         }
     }
     Some(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pango_preview_remains_inert_and_bounded() {
-        let src = "# Title\n\n**bold** [label](https://invalid.example) ![alt](file:///hidden)\n\n<script>bad</script>";
-        let actual = pango_markup(src, 1024).unwrap();
-        assert!(actual.contains("<b>bold</b>"));
-        assert!(actual.contains("[图片：alt]"));
-        assert!(actual.contains("&lt;script&gt;"));
-        assert!(!actual.contains("https://"));
-        assert!(!actual.contains("file:///"));
-        assert!(pango_markup(src, src.len() - 1).is_none());
-    }
 }
 
 /// Source ranges of top-level CommonMark blocks suitable for a preceding inert
@@ -222,4 +254,82 @@ pub fn block_ranges(source: &str, max_source_bytes: usize) -> Option<Vec<std::op
         }
     }
     Some(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advanced_math_is_inert_bounded_and_plain_rendering_is_unchanged() {
+        let source = r"Inline $E=mc^2$ and $x_{i}+\alpha$.";
+        let rich = advanced_pango_markup(source, 1024, |_| false).unwrap();
+        assert!(rich.contains("rise=\"6000\""));
+        assert!(rich.contains("rise=\"-3000\""));
+        assert!(rich.contains('α'));
+        let nested = advanced_pango_markup(r"$\frac{b^2}{2a}$", 1024, |_| false).unwrap();
+        assert!(
+            nested.contains("rise=\"12000\""),
+            "nested script must rise above its numerator baseline"
+        );
+        let plain = pango_markup(source, 1024).unwrap();
+        assert!(plain.contains(r"$E=mc^2$"));
+        assert!(plain.contains(r"\alpha"));
+        for source in [
+            r"$\unknown{x}$",
+            r"$\frac{x}$",
+            r"$x^{broken$",
+            r"$\input{/etc/passwd}$",
+        ] {
+            let rendered = advanced_pango_markup(source, 4096, |_| false).unwrap();
+            assert!(rendered.contains(source), "{rendered}");
+        }
+        let oversized = format!("${}$", "x".repeat(4097));
+        assert!(
+            advanced_pango_markup(&oversized, 8192, |_| false)
+                .unwrap()
+                .contains(&oversized)
+        );
+        assert!(advanced_pango_markup(source, source.len() - 1, |_| false).is_none());
+    }
+
+    #[test]
+    fn lexical_code_accents_are_explicit_language_only_and_preserve_source_text() {
+        for (language, code) in [
+            ("rust", "let n = 42; // note\n"),
+            ("python", "def f():\n    return 'ok' # note\n"),
+            ("javascript", "const x = 42; // note\n"),
+            ("json", "{\"x\": true, \"n\": 42}\n"),
+            ("sql", "SELECT 42 FROM t -- note\n"),
+            ("bash", "if true; then echo 'ok'; fi # note\n"),
+        ] {
+            let source = format!("```{language}\n{code}```\n");
+            let advanced = advanced_pango_markup(&source, 4096, |_| false).unwrap();
+            assert!(advanced.contains("foreground="), "{language}");
+            assert!(!pango_markup(&source, 4096).unwrap().contains("foreground="));
+        }
+        for language in ["", "unrecognized", "mermaid"] {
+            let source = format!("```{language}\n<script>let x = 42;</script>\n```\n");
+            assert_eq!(
+                advanced_pango_markup(&source, 4096, |_| false),
+                pango_markup(&source, 4096)
+            );
+        }
+        let code = "```rust\nfn f<'a>(s: &'a str) { let x = \"<script>&\"; }\n```";
+        let actual = advanced_pango_markup(code, 4096, |_| false).unwrap();
+        assert!(actual.contains("&lt;script&gt;&amp;"));
+        assert!(actual.contains("weight=\"bold\">let</span>"));
+    }
+
+    #[test]
+    fn pango_preview_remains_inert_and_bounded() {
+        let src = "# Title\n\n**bold** [label](https://invalid.example) ![alt](file:///hidden)\n\n<script>bad</script>";
+        let actual = pango_markup(src, 1024).unwrap();
+        assert!(actual.contains("<b>bold</b>"));
+        assert!(actual.contains("[图片：alt]"));
+        assert!(actual.contains("&lt;script&gt;"));
+        assert!(!actual.contains("https://"));
+        assert!(!actual.contains("file:///"));
+        assert!(pango_markup(src, src.len() - 1).is_none());
+    }
 }

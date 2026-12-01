@@ -1,0 +1,14 @@
+[package]
+name = "jwm_content_metadata"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
+kamadak-exif = "=0.6.1"
+serde = { version = "1", features = ["derive"] }

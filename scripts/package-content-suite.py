@@ -66,7 +66,9 @@ def main():
         (root / "share/source").mkdir(parents=True)
         vendor = ROOT / "crates/jwm_video/vendor/gst-plugin-gtk4"
         (root / "share/licenses/gst-plugin-gtk4/LICENSE-MPL-2.0").write_bytes((vendor / "LICENSE-MPL-2.0").read_bytes())
-        (root / "share/licenses/image-MIT.txt").write_bytes((ROOT / "licenses/image-MIT.txt").read_bytes())
+        for notice in ("image-MIT.txt", "kamadak-exif-BSD-2-Clause.txt",
+                       "mutate_once-BSD-2-Clause.txt"):
+            (root / "share/licenses" / notice).write_bytes((ROOT / "licenses" / notice).read_bytes())
         (root / "share/doc/jwm-content/THIRD_PARTY.md").write_text(
             "# Included source notices\n\n"
             "JWM Video statically includes the vendored gst-plugin-gtk4 component,\n"
@@ -76,6 +78,7 @@ def main():
             "share/source/gst-plugin-gtk4.tar.gz. Upstream source is available at\n"
             "https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.\n\n"
             "The image crate MIT notice is preserved in share/licenses/image-MIT.txt.\n"
+            "The kamadak-exif and mutate_once BSD-2-Clause notices are in share/licenses.\n"
             "Installed GTK, GStreamer and other system libraries retain their own licenses.\n")
         with (root / "share/source/gst-plugin-gtk4.tar.gz").open("wb") as raw_source:
             with gzip.GzipFile(filename="", fileobj=raw_source, mode="wb", mtime=0) as compressed_source:

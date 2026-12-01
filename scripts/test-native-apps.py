@@ -39,13 +39,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/native-apps/debug")
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--advanced-preview-only", action="store_true", help="Exercise offline Notes math and code preview only")
     parser.add_argument("--blocks-only", action="store_true", help="Exercise stable Notes block links only")
     parser.add_argument("--under-bus", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     require_tools()
     if not args.under_bus:
-        return subprocess.call(["dbus-run-session", "--", sys.executable, __file__,
-                                *sys.argv[1:], "--under-bus"])
+        with tempfile.TemporaryDirectory(prefix="jwm-native-bus-") as directory:
+            env = dict(os.environ, GIO_USE_VFS="local")
+            env.pop("AT_SPI_BUS_ADDRESS", None)
+            for key in ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                        "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+                path = Path(directory) / key
+                path.mkdir(mode=0o700)
+                env[key] = str(path)
+            return subprocess.call(["dbus-run-session", "--", sys.executable, __file__,
+                                    *sys.argv[1:], "--under-bus"], env=env)
     from PIL import Image, ImageChops
 
     binary_dir = args.bin_dir.resolve()
@@ -169,6 +178,34 @@ def main():
                     max(y for _, y in points) - min(y for _, y in points) + 1
 
             try:
+                if args.advanced_preview_only:
+                    source = work / "advanced-preview.md"
+                    fixture = "# Offline mathematics\n\nInline $E=mc^2$ and $x_i\\leq \\alpha$.\n\n$$\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$$\n\n```rust\nfn square(x: i32) -> i32 {\n    // owned fixture\n    let message = \"<script>&\";\n    x * x + 42\n}\n```\n"
+                    source.write_text(fixture)
+                    process = launch("jwm-notes", source)
+                    wid = window("advanced-preview.md.*JWM 备忘录")
+                    focus(wid)
+                    key("ctrl+shift+p")
+                    def accents():
+                        frame = screenshot(wid)
+                        pixels = frame.crop((frame.width // 2 + 30, 120, frame.width - 24, frame.height - 42))
+                        return sum(1 for color in pixels.getdata() if max(color)-min(color) > 50 and max(color)>150) > 200
+                    wait(accents, "Advanced fenced-code accents were not actually painted in Notes preview")
+                    assert source.read_bytes() == fixture.encode()
+                    if args.evidence_dir:
+                        args.evidence_dir.mkdir(parents=True, exist_ok=True)
+                        screenshot(wid).save(args.evidence_dir / "notes-advanced-preview.png")
+                        (args.evidence_dir / "fixture.md").write_text(fixture)
+                    key("F6", "PageDown", "Home", "F6")
+                    assert source.read_bytes() == fixture.encode(), "Read-only preview navigation modified source"
+                    key("ctrl+shift+p", "ctrl+Home", "Right", "Right", "Right")
+                    type_text("x")
+                    key("ctrl+s")
+                    wait(lambda: source.read_text() == fixture[:3] + "x" + fixture[3:], "Source editing/cursor did not resume after advanced preview")
+                    key("ctrl+w")
+                    wait(lambda: process.poll() is not None, "Advanced Notes preview did not close")
+                    print("Native offline formula/code preview paint, read-only navigation, exact source bytes and resumed source cursor: PASS", flush=True)
+                    return 0
                 if args.blocks_only:
                     primary = launch("jwm-notes")
                     wid = window("JWM 备忘录")

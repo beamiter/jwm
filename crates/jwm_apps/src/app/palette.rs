@@ -284,6 +284,22 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                 ]);
             }
             if viewer.image.is_some() && !viewer.gallery.grid {
+                if viewer.can_inspect_image() {
+                    result.push(command(
+                        Action::ImageMetadata,
+                        "查看图片信息",
+                        &[
+                            "information",
+                            "metadata",
+                            "exif",
+                            "gps",
+                            "icc",
+                            "拍摄时间",
+                            "图片信息",
+                        ],
+                        Some("I"),
+                    ));
+                }
                 result.extend([
                     command(Action::ZoomIn, "放大图片", &["zoom in", "放大"], Some("+")),
                     command(

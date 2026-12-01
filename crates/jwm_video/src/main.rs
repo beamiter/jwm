@@ -541,7 +541,9 @@ fn open_window(
             let hardware = if report.registered_hardware_decoders.is_empty() { "None registered".into() } else { report.registered_hardware_decoders.join("\n") };
             let timeline = engine.timeline_capability().err().unwrap_or_else(||"Available".into());
             let pitch_filter=engine.pitch_filter().unwrap_or_else(||"No pitch-preserving filter available".into());
-            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nAudio pitch filter\n{pitch_filter}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
+            let (memory_types,non_gl_frames)=engine.decoder_memory_witness();
+            let actual_memory=memory_types.map(|types|types.join(", ")).unwrap_or_else(||"Waiting for decoded video buffers".into());
+            let text = format!("Active video decoder\n{}\n\nDecoder output caps\n{decoder_output}\n\nActual decoder allocator types\n{actual_memory}\nNon-GL decoded buffers in this source: {non_gl_frames}\n\nNegotiated video output\n{}\n\nPresentation\n{}\n\nRegistered hardware decoder factories\n{hardware}\n\nDecoder preference\n{}\n\nTimeline controls\n{timeline}\n\nAudio pitch filter\n{pitch_filter}\n\nReopen the video to apply a changed decoder preference. Hardware playback requires a working matching GStreamer plugin and driver.",
                 if active.is_empty() { "No active decoder" } else { &active },
                 report.negotiated_video_caps.as_deref().unwrap_or("No negotiated frames"),
                 engine.presentation_description(),
