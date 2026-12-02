@@ -526,6 +526,9 @@ impl ApplicationHandler<UserEvent> for Host {
         for native in self.windows.values_mut() {
             let ime_target = native.app.ime_target();
             if native.app.tick() {
+                // The timer may consume a copy result before its wake event.
+                // Publish the staged link on either polling path.
+                native.app.apply_knowledge_clipboard(&mut self.clipboard);
                 native.sync_ime_target(ime_target);
                 native.window.set_title(&native.app.title());
                 native.window.request_redraw();
