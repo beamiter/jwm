@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: files-search-comparison-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   protocol:
     runs-on: ubuntu-24.04
@@ -51,12 +55,19 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Install isolated runner dependencies
+        timeout-minutes: 15
+        env:
+          JWM_CI_PREFETCH_CJK: '1'
         run: >-
           bash scripts/ci-install-deps.sh
           libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
           dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
           gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
           desktop-file-utils nemo nautilus
+      - name: Cache the release dependency build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/jwm_files -> target
       - name: Build the release Files binary
         id: build
         run: |
