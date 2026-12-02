@@ -265,6 +265,11 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         || !first.is_visible(),
         "the first indexed view closed while its watched root remained cached",
     );
+    assert_eq!(
+        browser.title().as_deref(),
+        Some(crate::browser_title(root.as_os_str()).as_str()),
+        "closing the search without Reveal does not change the browser directory",
+    );
     let renamed_name = OsStr::from_bytes(b"hit-\x81.txt");
     let renamed = sub.join(renamed_name);
     fs::rename(&raw, &renamed).unwrap();
@@ -311,7 +316,14 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         (renamed_meta.dev(), renamed_meta.ino()),
         (original.dev(), original.ino())
     );
-    list.grab_focus();
+    until(
+        || {
+            gtk::prelude::GtkWindowExt::focus(&browser).is_some_and(|focus| {
+                focus == *list.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&list)
+            })
+        },
+        "successful indexed Reveal returned keyboard focus to the primary list",
+    );
     action(&browser, "win.copy-file");
     let previous = app.windows();
     crate::open_window(&app, &destination, &fixture.0, &[], &buffer);

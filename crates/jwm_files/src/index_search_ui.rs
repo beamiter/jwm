@@ -24,12 +24,14 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &Shared,
     status: &gtk::Label,
+    primary_views: &gtk::Stack,
     reveal_in_folder: impl Fn(PathBuf, RevealRequest) + 'static,
 ) {
     let action = gio::SimpleAction::new("search-subdirectories", None);
     let window_ref = window.downgrade();
     let state_ref = Rc::downgrade(state);
     let status_ref = status.downgrade();
+    let primary_views = primary_views.downgrade();
     let panel_ref = glib::WeakRef::<gtk::Window>::new();
     let reveal_in_folder: RevealInFolder = Rc::new(reveal_in_folder);
     action.connect_activate(move |_, _| {
@@ -65,7 +67,15 @@ pub(super) fn install(
             status.set_text(crate::device_release::PREPARING);
             return;
         }
-        if let Some(panel) = show(&window, &state, &root, &held, &status, &reveal_in_folder) {
+        if let Some(panel) = show(
+            &window,
+            &state,
+            &root,
+            &held,
+            &status,
+            &primary_views,
+            &reveal_in_folder,
+        ) {
             panel_ref.set(Some(&panel));
         }
     });
@@ -136,6 +146,7 @@ const MAX_BOOKMARKS: usize = 4096;
 struct SearchPanel {
     window: glib::WeakRef<gtk::Window>,
     browser: BrowserScope,
+    primary_views: glib::WeakRef<gtk::Stack>,
     worker: RefCell<Option<IndexWorker>>,
     reveal_in_folder: RevealInFolder,
     pages: RefCell<Pages>,
@@ -851,7 +862,11 @@ impl SearchPanel {
                             };
                             window.set_sensitive(true);
                             match outcome {
-                                Ok(()) => window.close(),
+                                Ok(()) => {
+                                    window.close();
+                                    // Move focus after closing the modal, so Return opens the revealed selection.
+                                    crate::focus_current_view(&ui.primary_views);
+                                }
                                 Err(reason) => {
                                     ui.info.set_text(reason);
                                     ui.controls();
@@ -890,6 +905,7 @@ fn show(
     root: &Path,
     held: &Arc<DirectoryHandle>,
     status: &gtk::Label,
+    primary_views: &glib::WeakRef<gtk::Stack>,
     reveal_in_folder: &RevealInFolder,
 ) -> Option<gtk::Window> {
     let (worker, ready) = match IndexWorker::start(root.to_path_buf(), held.identity()) {
@@ -977,6 +993,7 @@ fn show(
             root.to_path_buf(),
             RefCell::new(Some(held.clone())),
         ),
+        primary_views: primary_views.clone(),
         worker: RefCell::new(Some(worker)),
         reveal_in_folder: reveal_in_folder.clone(),
         pages: RefCell::new(Pages::default()),
