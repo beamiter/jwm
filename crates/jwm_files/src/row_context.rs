@@ -402,38 +402,52 @@ mod tests {
         })
     }
 
+    #[track_caller]
     fn click(window: &gtk::Window, id: &str, name: &str) {
-        until(|| {
-            descendants(window.upcast_ref()).iter().any(|widget| {
-                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
-                    label.is_mapped()
-                        && label.text() == name
-                        && label.allocated_width() > 8
-                        && label.allocated_height() > 8
-                })
-            })
-        });
-        let label = descendants(window.upcast_ref())
-            .into_iter()
-            .find_map(|widget| {
-                let label = widget.downcast::<gtk::Label>().ok()?;
-                (label.is_mapped()
-                    && label.text() == name
-                    && label.allocated_width() > 8
-                    && label.allocated_height() > 8)
-                    .then_some(label)
-            })
-            .unwrap();
-        let point = label
-            .compute_point(window, &gtk::graphene::Point::new(4.0, 4.0))
-            .unwrap();
         run(&["windowfocus", "--sync", id]);
+        eprintln!("native row context: locating primary row {name:?}");
+        let mut pointer = None;
+        until(|| {
+            pointer = descendants(window.upcast_ref())
+                .into_iter()
+                .find_map(|widget| {
+                    let label = widget.downcast::<gtk::Label>().ok()?;
+                    // The comparison pane can contain the same filename.
+                    if !label.is_mapped()
+                        || label.text() != name
+                        || super::selection(label.upcast_ref()).is_none()
+                    {
+                        return None;
+                    }
+                    let bounds = label.compute_bounds(window)?;
+                    if bounds.width() <= 8.0 || bounds.height() <= 8.0 {
+                        return None;
+                    }
+                    let x = f64::from(bounds.x() + bounds.width() / 2.0);
+                    let y = f64::from(bounds.y() + bounds.height() / 2.0);
+                    if window.pick(x, y, gtk::PickFlags::DEFAULT).as_ref()
+                        != Some(label.upcast_ref::<gtk::Widget>())
+                    {
+                        return None;
+                    }
+                    // XTest addresses the native surface, not GtkWindow widgets.
+                    let (tx, ty) = window.surface_transform();
+                    let point = ((x - tx).round() as i32, (y - ty).round() as i32);
+                    eprintln!(
+                        "native row context target {name:?}: bounds={bounds:?}, \
+                         surface_transform=({tx}, {ty}), surface_point={point:?}"
+                    );
+                    Some(point)
+                });
+            pointer.is_some()
+        });
+        let (x, y) = pointer.unwrap();
         run(&[
             "mousemove",
             "--window",
             id,
-            &(point.x().round() as i32).to_string(),
-            &(point.y().round() as i32).to_string(),
+            &x.to_string(),
+            &y.to_string(),
         ]);
         run(&["click", "3"]);
         until(|| mapped_menu(window).is_some());
