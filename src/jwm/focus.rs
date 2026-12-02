@@ -133,8 +133,19 @@ impl Jwm {
     ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(client) = self.state.clients.get(client_key) {
             let win = client.win;
+            self.trace_terminal_focus("focus-request", Some(win), 0);
             self.sync_shortcut_passthrough_focus(backend, Some(client_key))?;
-            backend.on_focused_client_changed(Some(win))?;
+            let result = backend.on_focused_client_changed(Some(win));
+            self.trace_terminal_focus(
+                if result.is_ok() {
+                    "focus-submitted"
+                } else {
+                    "focus-error"
+                },
+                Some(win),
+                0,
+            );
+            result?;
         }
         Ok(())
     }
@@ -143,11 +154,32 @@ impl Jwm {
         &mut self,
         backend: &mut dyn Backend,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.trace_terminal_focus("root-focus-request", None, 0);
         // Releasing local shortcuts must not depend on the focus request
         // succeeding; a disappearing X11 target can reject that request.
         self.sync_shortcut_passthrough_focus(backend, None)?;
-        backend.window_ops().set_input_focus_root()?;
-        backend.on_focused_client_changed(None)?;
+        let input_result = backend.window_ops().set_input_focus_root();
+        self.trace_terminal_focus(
+            if input_result.is_ok() {
+                "root-input-submitted"
+            } else {
+                "root-input-error"
+            },
+            None,
+            0,
+        );
+        input_result?;
+        let result = backend.on_focused_client_changed(None);
+        self.trace_terminal_focus(
+            if result.is_ok() {
+                "root-focus-submitted"
+            } else {
+                "root-focus-error"
+            },
+            None,
+            0,
+        );
+        result?;
         Ok(())
     }
 

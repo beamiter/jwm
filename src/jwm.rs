@@ -34,6 +34,7 @@ pub mod statusbar;
 pub mod strut_manager;
 pub mod swallowing;
 pub mod tag_manager;
+pub(crate) mod terminal_focus_trace;
 pub mod types;
 pub(crate) mod update_readiness;
 pub mod visibility;
@@ -240,6 +241,7 @@ pub struct Jwm {
     pub(crate) jwm_launches: closed_placement::JwmLaunchRegistry,
 
     pub animations: AnimationManager,
+    pub(crate) terminal_focus_trace: terminal_focus_trace::TerminalFocusTrace,
     pub(crate) hidden_client_park_retries: monitor::HiddenClientParkRetries,
 
     key_bindings: Vec<WMKey>,
@@ -1509,6 +1511,7 @@ impl Jwm {
             window_preferences: window_preferences::WindowPreferences::load(),
             jwm_launches: closed_placement::JwmLaunchRegistry::default(),
             animations: AnimationManager::new(),
+            terminal_focus_trace: terminal_focus_trace::TerminalFocusTrace::from_env(),
             hidden_client_park_retries: monitor::HiddenClientParkRetries::default(),
             key_bindings: CONFIG.load().get_keys(),
             shortcut_passthrough_owner: None,
@@ -2210,6 +2213,7 @@ impl Jwm {
         event_window: WindowId,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.mouse_focus_blocked() {
+            self.trace_terminal_focus("enter-suppressed", Some(event_window), 0);
             return Ok(());
         }
         let client_key_opt = self.wintoclient(event_window);
@@ -2236,6 +2240,7 @@ impl Jwm {
             }
         }
         if self.should_focus_client(client_key_opt, is_on_selected_monitor) {
+            self.trace_terminal_focus("enter-focus", Some(event_window), 0);
             self.focus(backend, client_key_opt)?;
         }
         Ok(())

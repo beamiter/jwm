@@ -3500,6 +3500,7 @@ mod tests {
             window_preferences: crate::jwm::window_preferences::WindowPreferences::default(),
             jwm_launches: crate::jwm::closed_placement::JwmLaunchRegistry::default(),
             animations: AnimationManager::new(),
+            terminal_focus_trace: Default::default(),
             hidden_client_park_retries: crate::jwm::monitor::HiddenClientParkRetries::default(),
             key_bindings: Vec::new(),
             shortcut_passthrough_owner: None,
@@ -17018,6 +17019,7 @@ impl EventHandler for Jwm {
         backend: &mut dyn Backend,
         event: BackendEvent,
     ) -> Result<(), BackendError> {
+        self.trace_terminal_backend_event(&event);
         let cancelling_touchpad_switcher = self.touchpad_switcher_active();
         if matches!(
             &event,

@@ -541,6 +541,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "get_tags",
         "get_tearing",
         "get_tearing_hints",
+        "get_terminal_focus_trace",
         "get_th",
         "get_tr",
         "get_tree",

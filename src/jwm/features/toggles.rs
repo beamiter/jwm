@@ -5922,6 +5922,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.trace_terminal_focus("toggle-begin", None, 0);
         // Parse name and optional command from argument
         let (name, spawn_cmd) = match arg {
             WMArgEnum::StringVec(v) if !v.is_empty() => {
@@ -5949,6 +5950,16 @@ impl Jwm {
         if let Some(&sp_key) = self.scratchpads.get(&name) {
             // Scratchpad exists — toggle visibility
             let is_visible = self.is_client_visible_by_key(sp_key);
+            let trace_window = self.state.clients.get(sp_key).map(|client| client.win);
+            self.trace_terminal_focus(
+                if is_visible {
+                    "toggle-hide"
+                } else {
+                    "toggle-reveal"
+                },
+                trace_window,
+                0,
+            );
             if is_visible {
                 // A sticky window is visible on every tag, so parking it on
                 // no tag would leave it on screen: hiding a scratchpad ends
@@ -6016,6 +6027,7 @@ impl Jwm {
                     self.start_scratchpad_slide(backend, sp_key, true, visual);
                 }
             }
+            self.trace_terminal_focus("toggle-complete", trace_window, 0);
         } else {
             // No scratchpad with this name — spawn once and bind the pending
             // identity to the exact child PID. Repeated toggles while startup

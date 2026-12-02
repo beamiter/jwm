@@ -6,6 +6,7 @@ password, screen locker or project command is used. Raw sampled PNGs and JSON
 are retained on failure. This verifies compositor pixels, not physical GPU output.
 """
 import argparse
+from collections import deque
 import ctypes as C
 import ctypes.util
 import importlib.util
@@ -252,11 +253,181 @@ def producer_row(windows, producer):
     return item
 
 
-def run_case(binary, backend, output, stacked=False):
+class FocusJournal:
+    """Optional bounded memory only; no IPC, X round trips, output or retries."""
+    def __init__(self, enabled=False, capacity=2048, clock=time.monotonic_ns):
+        if capacity <= 0:
+            raise ValueError("focus journal capacity must be positive")
+        self.enabled, self.capacity, self.clock = enabled, capacity, clock
+        self.records = deque(maxlen=capacity)
+        self.count = 0
+        self.case, self.phase = "setup", "start"
+
+    def record(self, event, **values):
+        if not self.enabled:
+            return
+        self.count += 1
+        self.records.append({"seq": self.count, "monotonic_ns": self.clock(),
+                             "case": self.case, "phase": self.phase, "event": event, **values})
+
+    def enter(self, case, phase):
+        self.case, self.phase = case, phase
+        self.record("phase")
+
+    def snapshot(self):
+        return {"schema_version": 1, "clock": "CLOCK_MONOTONIC nanoseconds",
+                "capacity": self.capacity, "total_records": self.count,
+                "overwritten_records": max(0, self.count - self.capacity),
+                "case": self.case, "phase": self.phase, "records": list(self.records)}
+
+
+def compact_window(item):
+    if item is None:
+        return None
+    # Owned fixture state only; never retain arbitrary window titles or content.
+    fields = ("id", "pid", "x", "y", "w", "h", "border_w", "tags", "scratchpad",
+              "is_focused", "is_floating", "is_above", "is_pip", "is_fullscreen",
+              "is_scratchpad", "is_hidden")
+    return {key: item[key] for key in fields if key in item}
+
+
+def collect_failure(report, error, probes):
+    """Run bounded post-failure probes; diagnostic errors never replace failure."""
+    report["failure"] = {"type": type(error).__name__, "message": str(error)}
+    report["failure_probes"] = results = {}
+    for name, probe in probes:
+        try:
+            results[name] = {"value": probe()}
+        except Exception as diagnostic_error:
+            results[name] = {"error": type(diagnostic_error).__name__ + ": " + str(diagnostic_error)}
+
+
+def validate_wm_trace(trace):
+    """A passing traced arm must actually export a usable event record."""
+    if not isinstance(trace, dict) or type(trace.get("schema")) is not int or trace["schema"] != 1:
+        raise ValueError("missing or unsupported WM focus trace schema")
+    if trace.get("enabled") is not True or trace.get("clock") != "CLOCK_MONOTONIC":
+        raise ValueError("WM focus trace is disabled or has an unknown clock")
+    records = trace.get("records")
+    if not isinstance(records, list) or not records:
+        raise ValueError("WM focus trace exported no records")
+    for name in ("capacity", "total_events", "overwritten", "export_omitted"):
+        count = trace.get(name)
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid WM focus trace count: " + name)
+    if not (0 < len(records) <= trace["capacity"] and
+            len(records) + trace["overwritten"] + trace["export_omitted"] == trace["total_events"]):
+        raise ValueError("WM focus trace retention counts disagree")
+    previous = trace["overwritten"] + trace["export_omitted"]
+    for record in records:
+        if (not isinstance(record, dict) or type(record.get("sequence")) is not int
+                or record["sequence"] != previous + 1 or not isinstance(record.get("event"), str)):
+            raise ValueError("WM focus trace records are malformed or out of order")
+        previous = record["sequence"]
+    if previous != trace["total_events"]:
+        raise ValueError("WM focus trace does not retain its final event")
+
+
+def collect_wm_trace(report, query):
+    """Keep diagnostic failure separate so cleanup preserves any primary error."""
+    try:
+        trace = query()
+        report["wm_focus_trace"] = trace
+        validate_wm_trace(trace)
+    except Exception as error:
+        message = type(error).__name__ + ": " + str(error)
+        report["wm_focus_trace_error"] = message
+        report["status"] = "failed"
+        report.setdefault("failure", {"type": "FocusTraceError", "message": message})
+        return message
+    return None
+
+
+def prepare_overlap_reveal(term, row, hotkey, sleep=time.sleep):
+    """Historical cadence: do not insert delivery acknowledgements or retries.
+
+    A successfully submitted XTEST chord is not proof that Xephyr delivered it.
+    Losing the first chord leaves the second one hiding a still-visible term.
+    The opt-in journals distinguish that from a reveal losing native focus.
+    """
+    if row(term)["tags"] != 0:
+        hotkey()
+        sleep(1.2)
+    hotkey()
+
+
+def assert_terminal_focus(term, observed, native, visible, focused):
+    assert observed is not None, "terminal disappeared"
+    assert observed["pid"] == term["pid"] and observed["id"] == term["id"], "terminal identity changed"
+    assert bool(observed["tags"]) == visible, ("terminal visibility", observed)
+    assert observed["is_focused"] == focused, ("terminal managed focus", observed)
+    assert (native == term["xid"]) == focused, ("terminal native focus disagrees with managed focus", native, observed)
+
+
+def exercise_focus_transitions(term, background, row, command, toggle, wait, native_focus, journal,
+                               settle=time.sleep, observations=None):
+    """Controlled starting states, separate from the unsynchronised pixel gate.
+
+    Rust tests own exact animation-clock interleavings. This native sequence
+    verifies the production IPC/XTEST input and X focus, without retrying an
+    input or forcibly focusing an X window after an assertion fails.
+    """
+    if observations is None:
+        observations = []
+    def expect(label, visible, focused):
+        journal.enter(background["kind"], label)
+        def expected_state():
+            item = row(term)
+            return item if item and bool(item["tags"]) == visible and item["is_focused"] == focused else None
+        observed = wait(expected_state, label)
+        native = native_focus()
+        assert_terminal_focus(term, observed, native, visible, focused)
+        observations.append({"phase": label, "terminal": compact_window(observed), "native_focus": native})
+        return observed
+
+    journal.enter(background["kind"], "prepare-visible-focused")
+    command("focus_window", {"id": term["id"]})
+    expect("visible-focused", True, True)
+    settle(1.2)
+    toggle()
+    expect("focused-hide", False, False)
+    settle(1.2)
+    toggle()
+    expect("hidden-reveal", True, True)
+    settle(1.2)
+
+    command("focus_window", {"id": background["id"]})
+    wait(lambda: row(background)["is_focused"], "background native-case focus")
+    expect("visible-unfocused", True, False)
+    assert native_focus() == background["xid"], "background did not acquire native focus"
+    toggle()
+    expect("unfocused-hide", False, False)
+    settle(1.2)
+    toggle()
+    expect("unfocused-hidden-reveal", True, True)
+    settle(1.2)
+
+    toggle()
+    expect("reverse-hide", False, False)
+    # No artificial sleep or midpoint claim: the Rust trace says whether this
+    # native attempt reached the active Hide or its completion under load.
+    toggle()
+    expect("reverse-reveal", True, True)
+    settle(1.2)
+    expect("reverse-settled", True, True)
+    return observations
+
+
+def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_repro=None):
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="jwm-terminal-exit-"))
     children = FIXTURE.Children()
     capture = None
+    env = host_env = None
+    socket = host_window = term = None
+    primary_error = None
+    focus_trace = focus_trace or focus_repro is not None
+    journal = FocusJournal(focus_trace)
     pending_images = {}
     def flush_images():
         for label, image in list(pending_images.items()):
@@ -269,7 +440,13 @@ def run_case(binary, backend, output, stacked=False):
     report = {"status": "failed", "backend": backend, "work": str(work), "samples": [],
               "binary": str(binary), "binary_sha256": binary_sha,
               "fixture_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              "limits": ["private software-GL X11 only", "OR included in fixture; consult executed case records; password/session-lock not exercised"]}
+              "limits": ["private software-GL X11 only", "OR included in fixture; consult executed case records; password/session-lock not exercised"],
+              "mode": "focus-repro" if focus_repro else "exit-pixels",
+              "focus_trace_enabled": focus_trace}
+    if focus_repro:
+        report["focus_repro_transport"] = focus_repro
+        report["limits"] = ["private software-GL X11 focus state sequence only; no pixel coverage claim",
+                            "native reversal phase is observed, not forced; exact clock coverage lives in Rust tests"]
     try:
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("JWM_", "OPENAI_", "PULSE_", "PIPEWIRE_"))
@@ -281,6 +458,8 @@ def run_case(binary, backend, output, stacked=False):
             env[key] = str(work / leaf)
         env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx", RUST_LOG="info",
                    DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
+        if focus_trace:
+            env["JWM_TERMINAL_FOCUS_TRACE"] = "1"
         (work / "config/jwm").mkdir()
         def run(*args, run_env=None):
             return subprocess.check_output(list(map(str, args)), env=run_env or env, stderr=subprocess.PIPE, timeout=15)
@@ -318,6 +497,7 @@ def run_case(binary, backend, output, stacked=False):
         wm = children.spawn(["dbus-run-session", "--", str(binary), "--backend", backend], env, work / "jwm.log")
         socket = work / "runtime/jwm-ipc.sock"
         def wait(predicate, label, timeout=8):
+            journal.record("wait-start", label=label, timeout=timeout)
             deadline, last = time.monotonic() + timeout, None
             while time.monotonic() < deadline:
                 if wm.poll() is not None:
@@ -325,13 +505,23 @@ def run_case(binary, backend, output, stacked=False):
                 try:
                     value = predicate()
                     if value:
+                        journal.record("wait-ready", label=label)
                         return value
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     last = str(error)
                 time.sleep(0.02)
+            journal.record("wait-timeout", label=label, last_error=last)
             raise RuntimeError(f"{label}: timed out ({last})")
-        query = lambda name: FIXTURE.query(socket, name)
-        command = lambda name, args={}: FIXTURE.command(socket, name, args)
+        def query(name):
+            journal.record("query-start", name=name)
+            value = FIXTURE.query(socket, name)
+            journal.record("query-finish", name=name)
+            return value
+        def command(name, args=None):
+            journal.record("command-start", name=name)
+            value = FIXTURE.command(socket, name, {} if args is None else args)
+            journal.record("command-finish", name=name)
+            return value
         wait(lambda: socket.exists() and query("get_execution_context"), "private compositor IPC")
         def row(producer):
             item = producer_row(query("get_windows"), producer)
@@ -339,6 +529,8 @@ def run_case(binary, backend, output, stacked=False):
                 required = {"id", "pid", "x", "y", "w", "h", "border_w", "tags", "is_focused",
                             "is_floating", "is_above", "is_pip", "is_fullscreen", "is_scratchpad"}
                 assert required <= item.keys(), f"get_windows schema missing {required - item.keys()}"
+            if focus_trace:
+                journal.record("window-observation", window=compact_window(item), producer_pid=producer["pid"])
             return item
         capture = RootCapture(env["DISPLAY"])
         def shot(label, defer=False):
@@ -351,9 +543,22 @@ def run_case(binary, backend, output, stacked=False):
                 image.save(output / (label + ".png"))
             return image
         def hotkey():
+            # Historical route and cadence are deliberately retained for the
+            # baseline/trace comparison. Never re-grab host focus here.
+            journal.record("hotkey-submit", transport="host-x11")
             start = time.monotonic()
             run("xdotool", "key", "--clearmodifiers", "alt+shift+n", run_env=host_env)
-            return start, time.monotonic()
+            finish = time.monotonic()
+            journal.record("hotkey-return", transport="host-x11", start=start, finish=finish)
+            return start, finish
+        def repro_toggle():
+            journal.record("repro-toggle", transport=focus_repro)
+            if focus_repro == "ipc":
+                command("togglescratchpad", {"cmd": ["term"]})
+            else:
+                # Direct nested XTEST isolates JWM from the host's Xephyr
+                # focus routing. The original gate above still uses host XTEST.
+                run("xdotool", "key", "--clearmodifiers", "alt+shift+n")
         if stacked:
             monitors = query("get_monitors")
             report["monitors"] = monitors
@@ -366,6 +571,7 @@ def run_case(binary, backend, output, stacked=False):
                 command("focusmon", {"value": 1})
             wait(lambda: any(m["y"] == 400 and m["focused"] for m in query("get_monitors")),
                  "selected lower output")
+        journal.enter("setup", "spawn-terminal")
         term_record = work / "term.json"
         command("togglescratchpad", {"cmd": ["term", sys.executable, str(Path(__file__).resolve()),
                                              "--producer", "term", "--record", str(term_record), "--alive", str(marker)]})
@@ -440,6 +646,8 @@ def run_case(binary, backend, output, stacked=False):
             report["status"] = "passed"
             return report
         for kind in ("above", "pip", "fullscreen"):
+            report["case"], report["phase"] = kind, "prepare-background"
+            journal.enter(kind, "prepare-background")
             record = work / (kind + ".json")
             background = children.spawn([sys.executable, str(Path(__file__).resolve()), "--producer", kind,
                                          "--record", str(record), "--alive", str(marker)], env, work / (kind + ".log"))
@@ -454,10 +662,22 @@ def run_case(binary, backend, output, stacked=False):
                 run("xdotool", "windowsize", data["xid"], 1280, 800)
                 run("xdotool", "windowmove", data["xid"], 0, 0)
             wait(lambda: row(data)["is_" + kind], "requested " + kind + " layer")
-            # Hide if still shown, then reveal over the prepared overlap background.
-            if row(term)["tags"] != 0:
-                hotkey(); time.sleep(1.2)
-            hotkey()
+            if focus_repro:
+                data["kind"] = kind
+                observations = []
+                report.setdefault("focus_cases", []).append({"case": kind, "observations": observations})
+                exercise_focus_transitions(
+                    term, data, row, command, repro_toggle, wait,
+                    lambda: int(run("xdotool", "getwindowfocus")), journal, observations=observations)
+                background.terminate(); background.wait(timeout=3)
+                continue
+            # Record context before the historical failure point, not only
+            # once the first pixel sample is available.
+            report["phase"] = "prepare-reveal"
+            journal.enter(kind, "prepare-reveal")
+            prepare_overlap_reveal(term, row, hotkey)
+            report["phase"] = "wait-reveal-focus"
+            journal.enter(kind, "wait-reveal-focus")
             wait(lambda: row(term)["is_focused"], "terminal reveal focus")
             time.sleep(1.2)
             bg = row(data)
@@ -466,6 +686,8 @@ def run_case(binary, backend, output, stacked=False):
                     min(1280, bg["x"] + bg["w"], terminal["x"] + terminal["w"]),
                     min(800, bg["y"] + bg["h"], terminal["y"] + terminal["h"]))
             assert rect[2] - rect[0] > 80 and rect[3] - rect[1] > 80, f"{kind}: fixture lacks overlap: {rect}"
+            report["phase"] = "exit-pixels"
+            journal.enter(kind, "exit-pixels")
             before_start = time.monotonic()
             shot(kind + "-before-key")
             before_end = time.monotonic()
@@ -511,6 +733,8 @@ def run_case(binary, backend, output, stacked=False):
             end = shot(kind + "-complete")
             assert color_pixels(end, "term", rect) == 0, "terminal remained after hide completion"
             assert color_pixels(end, "background", rect) > 1000, "background not revealed after hide"
+            report["phase"] = "reversal"
+            journal.enter(kind, "reversal")
             # Reverse while still exiting; identity must be retained and input restored.
             hotkey(); time.sleep(1.2)
             hotkey(); time.sleep(0.12); hotkey()
@@ -520,6 +744,11 @@ def run_case(binary, backend, output, stacked=False):
             assert row(term)["tags"] != 0, "reversal left terminal parked"
             shot(kind + "-reversed")  # Resting term returns to normal layer policy.
             background.terminate(); background.wait(timeout=3)
+        if focus_repro:
+            report["status"] = "passed"
+            return report
+        report["case"], report["phase"] = "or", "exit-pixels"
+        journal.enter("or", "exit-pixels")
         # Override-redirect safety surfaces must stay above the transient term layer.
         record = work / "or.json"
         overlay = children.spawn([sys.executable, str(Path(__file__).resolve()), "--producer", "or",
@@ -544,22 +773,78 @@ def run_case(binary, backend, output, stacked=False):
         flush_images()
         overlay.terminate(); overlay.wait(timeout=3)
         report["status"] = "passed"
+    except BaseException as error:
+        primary_error = error
+        if focus_repro:
+            report["case"], report["phase"] = journal.case, journal.phase
+        probes = []
+        # All extra IPC/X round trips happen after the original assertion
+        # has failed. Each subprocess/IPC request has its own short bound.
+        if socket is not None:
+            probes.extend((
+                ("managed_windows", lambda: [compact_window(item) for item in FIXTURE.query(socket, "get_windows")]),
+                ("monitors", lambda: FIXTURE.query(socket, "get_monitors")),
+                ("scratchpads", lambda: FIXTURE.query(socket, "get_scratchpads")),
+            ))
+        def diagnostic_command(display_env, *args):
+            return subprocess.check_output(["xdotool", *map(str, args)], env=display_env,
+                                           stderr=subprocess.PIPE, timeout=2).decode().strip()
+        if env is not None and "DISPLAY" in env:
+            probes.extend((
+                ("native_focus", lambda: diagnostic_command(env, "getwindowfocus")),
+                ("native_active_window", lambda: diagnostic_command(env, "getactivewindow")),
+            ))
+            if term is not None:
+                probes.append(("terminal_native_geometry", lambda: diagnostic_command(
+                    env, "getwindowgeometry", "--shell", term["xid"])))
+        if host_env is not None and "DISPLAY" in host_env:
+            probes.append(("host_native_focus", lambda: diagnostic_command(host_env, "getwindowfocus")))
+            if host_window is not None:
+                report["expected_host_window"] = int(host_window)
+                probes.append(("host_window_geometry", lambda: diagnostic_command(
+                    host_env, "getwindowgeometry", "--shell", host_window.decode())))
+        collect_failure(report, error, probes)
+        raise
     finally:
+        cleanup_errors = []
+        def cleanup(label, action):
+            try:
+                action()
+            except Exception as error:
+                cleanup_errors.append({"step": label, "error": type(error).__name__ + ": " + str(error)})
+                report["status"] = "failed"
+                report["cleanup_errors"] = cleanup_errors
+        trace_error = None
+        if focus_repro:
+            report["case"], report["phase"] = journal.case, journal.phase
+        if focus_trace:
+            report["focus_journal"] = journal.snapshot()
+            # Snapshot the WM ring only after the case has ended, while the
+            # private WM still exists. No file I/O occurs on its event path.
+            def read_wm_trace():
+                if socket is None:
+                    raise RuntimeError("private compositor IPC was not initialized")
+                return FIXTURE.query(socket, "get_terminal_focus_trace")
+            trace_error = collect_wm_trace(report, read_wm_trace)
         if capture:
-            capture.close()
-        marker.unlink(missing_ok=True)
+            cleanup("close-capture", capture.close)
+        cleanup("stop-producers", lambda: marker.unlink(missing_ok=True))
         time.sleep(0.08)
-        children.close()
-        report_json = json.dumps(report, indent=2)
-        (output / "report.json").write_text(report_json + "\n")
-        print(report_json, flush=True)  # Failed CI keeps timing/pixel diagnostics in its job log.
-        flush_images()
+        cleanup("close-children", children.close)
+        cleanup("flush-images", flush_images)
         for log in work.glob("*.log"):
-            shutil.copyfile(log, output / log.name)
+            cleanup("copy-" + log.name, lambda log=log: shutil.copyfile(log, output / log.name))
         for config in (work / "config/jwm").glob("config_*.toml"):
-            shutil.copyfile(config, output / config.name)
+            cleanup("copy-" + config.name, lambda config=config: shutil.copyfile(config, output / config.name))
         if report["status"] == "passed":
-            shutil.rmtree(work)
+            cleanup("remove-work", lambda: shutil.rmtree(work))
+        cleanup("write-report", lambda: (output / "report.json").write_text(json.dumps(report, indent=2) + "\n"))
+        cleanup("print-report", lambda: print(json.dumps(report, indent=2), flush=True))
+        if primary_error is None:
+            if trace_error:
+                raise RuntimeError("terminal focus trace validation failed: " + trace_error)
+            if cleanup_errors:
+                raise RuntimeError("terminal exit fixture cleanup failed: " + str(cleanup_errors))
     return report
 
 
@@ -570,6 +855,10 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--stacked", action="store_true")
+    parser.add_argument("--focus-trace", action="store_true", help="record bounded in-memory focus diagnostics; no additional input synchronization")
+    parser.add_argument("--focus-repro", action="store_true", help="run controlled focus transitions instead of the exit pixel gate; implies --focus-trace")
+    parser.add_argument("--focus-repro-transport", choices=("ipc", "x11"), default="ipc",
+                        help="production input boundary for --focus-repro (x11 injects directly into the private nested display)")
     parser.add_argument("--producer", choices=("term", "above", "pip", "fullscreen", "or"), help=argparse.SUPPRESS)
     parser.add_argument("--record", help=argparse.SUPPRESS)
     parser.add_argument("--alive", help=argparse.SUPPRESS)
@@ -577,6 +866,8 @@ def main():
     if args.producer:
         producer(args.producer, args.record, args.alive)
         return
+    if args.stacked and args.focus_repro:
+        parser.error("--focus-repro uses the single-output fixture; run --stacked separately")
     required = ("Xvfb", "xrandr", "dbus-run-session", "xdotool") if args.stacked else REQUIRED
     missing = [tool for tool in required if not shutil.which(tool)]
     if not C.util.find_library("X11"):
@@ -596,7 +887,8 @@ def main():
         raise SystemExit(128 + signum)
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupted)
-    run_case(args.jwm.resolve(), args.backend, args.output.resolve(), args.stacked)
+    run_case(args.jwm.resolve(), args.backend, args.output.resolve(), args.stacked,
+             args.focus_trace, args.focus_repro_transport if args.focus_repro else None)
 
 
 if __name__ == "__main__":
