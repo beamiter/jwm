@@ -17,6 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
+const INSERT_TRIGGER: &str = include_str!("entries_insert_trigger.sql");
 const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = jwm_file_core::NameQuery::MAX_BYTES;
 const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -105,6 +106,7 @@ impl NameIndex {
         let connection = Connection::open_in_memory()?;
         query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(INSERT_TRIGGER)?;
         Ok(Self {
             connection,
             characters: query::CharacterSet::default(),
@@ -199,6 +201,11 @@ impl NameIndex {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let fresh = advance_generation(&tx, id, scope)?;
         tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        // Experiment only: compare both strategies in one release test binary.
+        let batch_fts = std::env::var("JWM_INDEX_EXPERIMENT_BATCH_FTS").as_deref() == Ok("1");
+        if batch_fts {
+            tx.execute_batch("DROP TRIGGER entries_insert")?;
+        }
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
@@ -234,6 +241,34 @@ impl NameIndex {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
+        if batch_fts {
+            // Bound each FTS write so cancellation never waits for the full root.
+            // The transaction retains the old generation until all chunks and
+            // the insertion trigger have been restored.
+            // SQLite assigns positive row IDs to our implicit-ID inserts.
+            let mut previous = 0;
+            loop {
+                cancel.check().map_err(IndexError::Walk)?;
+                let next: Option<i64> = tx.query_row(
+                    "SELECT max(id) FROM (
+                        SELECT id FROM entries NOT INDEXED WHERE id>?1 AND root_id=?2
+                        ORDER BY id LIMIT 4096
+                    )",
+                    params![previous, id],
+                    |row| row.get(0),
+                )?;
+                let Some(next) = next else { break };
+                tx.execute(
+                    "INSERT INTO names(rowid, folded)
+                     SELECT id, folded FROM entries NOT INDEXED
+                     WHERE id>?1 AND id<=?2 AND root_id=?3 ORDER BY id",
+                    params![previous, next, id],
+                )?;
+                previous = next;
+            }
+            cancel.check().map_err(IndexError::Walk)?;
+            tx.execute_batch(INSERT_TRIGGER)?;
+        }
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",

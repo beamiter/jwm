@@ -142,7 +142,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new evidence directory")
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--timeout-seconds", type=float, default=120)
-    parser.add_argument("--modes", nargs="+", choices=("walk", "watch", "build", "attach"),
+    parser.add_argument("--modes", nargs="+",
+                        choices=("walk", "watch", "build", "attach", "row-build", "batch-build",
+                                 "row-attach", "batch-attach"),
                         default=["attach"])
     args = parser.parse_args()
     if args.samples < 1 or not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
@@ -193,7 +195,9 @@ def main():
         for repetition in range(args.samples):
             shift = repetition % len(args.modes)
             for mode in args.modes[shift:] + args.modes[:shift]:
-                env["JWM_FILE_SEARCH_PROFILE_MODE"] = mode
+                native_mode = mode.split("-")[-1]
+                env["JWM_FILE_SEARCH_PROFILE_MODE"] = native_mode
+                env["JWM_INDEX_EXPERIMENT_BATCH_FTS"] = "1" if mode.startswith("batch-") else "0"
                 trial = f"{mode}-{repetition + 1:03d}"
                 cmd = [str(binary), "index_worker::tests::search_build_breakdown",
                        "--exact", "--ignored", "--nocapture", "--test-threads=1"]
@@ -211,7 +215,7 @@ def main():
                        **{field: resource[field] for field in RESOURCE_FIELDS},
                        "resource_unavailable_reason": resource["resource_unavailable_reason"],
                        "peak_rss_unavailable_reason": resource["peak_rss_unavailable_reason"]}
-                if outcome == "passed" and match and match[1].decode() == mode and int(match[2]) == manifest["file_count"]:
+                if outcome == "passed" and match and match[1].decode() == native_mode and int(match[2]) == manifest["file_count"]:
                     row.update(index_prep_ms=float(match[4]), directories=int(match[3]))
                 elif outcome == "passed":
                     row.update(outcome="failed", reason="missing-or-mismatched-native-probe-receipt")
