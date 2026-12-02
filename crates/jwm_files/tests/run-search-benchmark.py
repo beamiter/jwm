@@ -24,7 +24,7 @@ OPEN_FLOWS = {"jwm-files": "native-reveal-then-open", "nemo": "native-result-ope
               "nautilus": "native-result-open"}
 DEPENDENCIES = ("Xvfb", "xvfb-run", "xauth", "dbus-run-session", "dbus-daemon", "xdotool", "xclip",
                 "update-desktop-database", "gsettings", "xprop")
-TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v2"
+TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v3"
 RECORDING = "XTEST+AT-SPI+X11 screenshots"
 
 
@@ -325,6 +325,7 @@ def write_report(output, index):
               "- Unsupported and not-run states are excluded from the error-rate denominator. No attempted query means N/A, never 0%.",
               "- A formal sample requires 30 successful observed trials and at least 15 successes for each duplicate. This sample qualification does not erase failures; the complete-run exit status still reports them.",
               "- Timing starts at scoped-search input dispatch and includes automation, AT-SPI polling and X11 capture overhead. It does not measure physical monitor presentation or human deliberation.",
+              "- Native selection/open proceeds as soon as both paths are distinguishable. Complete-result-set verification for streaming searches happens after the content-open endpoint under the separately recorded validation timeout; a failed audit invalidates the sample.",
               "- Fresh/reused describe the search surface, not OS cache. OS cache is unknown; no global cache dropping is performed.",
               "- The primary workflow uses each application's native reveal/open controls. JWM's reveal closes its search panel, so reusing that same panel after a verified native open is unsupported; reopening a panel is a different state.",
               "- Screenshot encoding, evidence hashing and JSON writes are deferred until after the task clock stops. Pixel acquisition and accessibility observation remain inside the clock and their overhead is reported, not subtracted.",
@@ -346,6 +347,8 @@ def parse_args(argv=None):
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--max-attempts", type=int, default=60)
     parser.add_argument("--timeout-ms", type=int, default=60_000)
+    parser.add_argument("--post-validation-timeout-ms", type=int, default=60_000,
+                        help="separate deadline for completed-result-set verification after content is visibly open")
     parser.add_argument("--build-label", default="unknown", help="JWM build provenance label; use release only for a release binary")
     parser.add_argument("--python", default="/usr/bin/python3", help="absolute system Python with PyGObject and pyatspi")
     parser.add_argument("--preflight-only", action="store_true")
@@ -367,6 +370,8 @@ def parse_args(argv=None):
         parser.error("require 1 <= --samples <= --max-attempts <= 300")
     if not 1 <= args.timeout_ms <= 300_000:
         parser.error("--timeout-ms must be between 1 and 300000")
+    if not 1 <= args.post_validation_timeout_ms <= 300_000:
+        parser.error("--post-validation-timeout-ms must be between 1 and 300000")
     if any(len(values) != len(set(values)) for values in (args.apps, args.files, args.surfaces)):
         parser.error("apps, file sizes and surfaces must not contain duplicates")
     return args
@@ -425,7 +430,8 @@ def main(argv=None):
                     "display": hardware["display"], "locale": "C.UTF-8", "build": apps[app]["build"],
                     "recording": RECORDING, "surface": surface, "open_flow": OPEN_FLOWS[app],
                     "index_state": "on-demand-no-background-index" if surface == "fresh" else "reused-search-no-background-index",
-                    "os_cache": "unknown", "timeout_ms": args.timeout_ms, "corpus_file_count": count,
+                    "os_cache": "unknown", "timeout_ms": args.timeout_ms,
+                    "post_validation_timeout_ms": args.post_validation_timeout_ms, "corpus_file_count": count,
                     "manifest_sha256": sha256(manifest), "timing_method": TIMING_METHOD, "run_id": run_id}
         write_json(cohort_dir / "metadata.json", dict(metadata, planned_successes=args.samples,
                    max_attempts=args.max_attempts, scope="search-root", isolation_profile=str(profile),
@@ -435,7 +441,8 @@ def main(argv=None):
         config = {"app": app, "binary": apps[app]["binary"], "manifest": str(manifest),
                   "scope_root": str(manifest.parent / "search-root"), "output_dir": str(cohort_dir),
                   "surface": surface, "samples": args.samples, "max_attempts": args.max_attempts,
-                  "timeout_ms": args.timeout_ms, "metadata": metadata}
+                  "timeout_ms": args.timeout_ms, "post_validation_timeout_ms": args.post_validation_timeout_ms,
+                  "metadata": metadata}
         config_path = cohort_dir / "worker-config.json"
         write_json(config_path, config)
         reason = []
@@ -456,7 +463,8 @@ def main(argv=None):
             argv = child_command(args, config_path, dbus_config)
             write_json(cohort_dir / "launch.json", {"argv": argv, "profile": str(profile),
                        "environment_policy": "explicit allowlist; no inherited display/session bus"})
-            launched = run_child(argv, cohort_dir, env, args.max_attempts * args.timeout_ms / 1000 + 180)
+            launched = run_child(argv, cohort_dir, env,
+                                 args.max_attempts * (args.timeout_ms + args.post_validation_timeout_ms) / 1000 + 180)
             write_json(cohort_dir / "process.json", launched)
             trials = cohort_dir / "trials.jsonl"
             if launched.get("watchdog_timeout") or launched.get("error") or launched["returncode"] not in (0, 1) or not trials.exists() or not trials.stat().st_size:

@@ -23,13 +23,17 @@ from urllib.parse import unquote, urlparse
 TITLE = "JWM search benchmark viewer"
 SEARCH_TITLE = "JWM Files · 查找子目录文件名"
 POLL_SECONDS = 0.025
-TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v2"
+TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v3"
 
 
 class Unsupported(RuntimeError):
     def __init__(self, reason, evidence=None):
         super().__init__(reason)
         self.evidence = evidence
+
+
+class ObservationChanged(RuntimeError):
+    """A live native table changed while its public tree was being read."""
 
 
 def digest(path):
@@ -62,6 +66,7 @@ def parse_config():
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--max-attempts", type=int, default=60)
     parser.add_argument("--timeout-ms", type=int, default=60000)
+    parser.add_argument("--post-validation-timeout-ms", type=int, default=60000)
     args = parser.parse_args()
     if args.config:
         config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -75,10 +80,12 @@ def parse_config():
     config.setdefault("samples", 30)
     config.setdefault("max_attempts", 60)
     config.setdefault("timeout_ms", 60000)
+    config.setdefault("post_validation_timeout_ms", 60000)
     if (config["app"] not in ("jwm-files", "nemo", "nautilus")
             or config["surface"] not in ("fresh", "reused")
             or not 1 <= config["samples"] <= config["max_attempts"] <= 300
-            or not 1000 <= config["timeout_ms"] <= 300000):
+            or not 1000 <= config["timeout_ms"] <= 300000
+            or not 1000 <= config["post_validation_timeout_ms"] <= 300000):
         parser.error("invalid benchmark schedule")
     return config
 
@@ -184,7 +191,10 @@ class Native:
     def wait(self, probe, reason):
         while time.monotonic() < self.deadline:
             self.pump()
-            result = probe()
+            try:
+                result = probe()
+            except ObservationChanged:
+                result = None
             if result:
                 return result
             time.sleep(POLL_SECONDS)
@@ -349,8 +359,16 @@ class Native:
                         fallback_roots.append(child)
             except Exception:
                 continue
-        if not roots:
+        if not roots and len(fallback_roots) == 1:
             roots = fallback_roots
+        elif len(roots) > 1 or (not roots and len(fallback_roots) > 1):
+            # Different native windows need different coordinate transforms.
+            # Wait for an unambiguous title rather than applying this XID's
+            # offset to another frame owned by the same application.
+            self.event("accessibility-window-ambiguous", requested_xid=str(window),
+                       requested_title=title, exact_matches=len(roots),
+                       fallback_matches=len(fallback_roots))
+            roots = []
         nodes, handles = [], {}
         remaining = 2000
 
@@ -382,14 +400,20 @@ class Native:
                     except Exception:
                         pass
                 text = ""
+                text_interface_available = False
+                text_read_error = None
                 try:
                     query = node.queryText()
                     text = query.getText(0, min(query.characterCount, 4096))
-                except Exception:
-                    pass
+                    text_interface_available = True
+                except Exception as error:
+                    if states.contains(self.atspi.STATE_EDITABLE):
+                        text_read_error = {"type": type(error).__name__, "reason": str(error)}
                 value = {"id": identity, "parent": parent, "role": node.getRoleName(),
                          "name": node.name or "", "description": node.description or "",
-                         "text": text, "showing": showing, "visible": visible, "bounds": bounds,
+                         "text": text, "text_interface_available": text_interface_available,
+                         "text_read_error": text_read_error,
+                         "showing": showing, "visible": visible, "bounds": bounds,
                          "bounds_screen": bounds_screen, "bounds_window": bounds_window,
                          "focused": states.contains(self.atspi.STATE_FOCUSED),
                          "editable": states.contains(self.atspi.STATE_EDITABLE),
@@ -518,9 +542,25 @@ class Native:
         self.clipboard.set_text(value, -1)
         self.pump()
         self.key("ctrl+v", "paste filename query")
-        self.wait(lambda: any(node.get("editable") and node.get("showing") and node.get("text") == value
-                              for node in self.snapshot()["nodes"]),
-                  "the visible search field did not receive the exact pasted query")
+        observed = self.wait(lambda: self.query_input_observation(self.snapshot(), value),
+                             "the native search UI did not report the exact pasted query")
+        self.event("query-input-observed", **observed)
+
+    def query_input_observation(self, tree, value):
+        fields = [node for node in tree["nodes"] if node.get("editable") and self.clickable(node)]
+        matches = [node for node in fields if node.get("text") == value]
+        detail = {"requested_query": value, "observed_title": tree["title"],
+                  "observation_monotonic_ns": tree["monotonic_ns"],
+                  "editable_entries_count": len(fields)}
+        if len(matches) == 1:
+            return {**detail, "method": "atspi-editable-text", "entry": matches[0]}
+        # Nautilus 46's custom query editor exposes SEARCH_BOX/EDITABLE without
+        # a Text interface. Its real native title changes with the actual query;
+        # requiring its exact value also proves each distinct reset transition.
+        if (self.app == "nautilus" and len(fields) == 1
+                and tree["title"] == "Search for “" + value + "”"):
+            return {**detail, "method": "native-search-window-title", "entry": fields[0]}
+        return None
 
     def configure_nemo_columns(self):
         """Expose complete location text before timing, using the native UI."""
@@ -554,6 +594,10 @@ class Native:
         for node in tree["nodes"]:
             if node.get("role") not in ("table", "tree table") or not node.get("showing"):
                 continue
+            if self.app == "nemo" and node.get("name") != "List View":
+                # The navigation sidebar is a separate tree table. Its cells
+                # are not search results and can initialize independently.
+                continue
             try:
                 table = self.handles[node["id"]].queryTable()
                 if table.nRows > 100:
@@ -568,7 +612,10 @@ class Native:
                             continue
                         identity = next((identity for identity, handle in self.handles.items() if handle == cell), None)
                         if identity is None:
-                            raise Unsupported("native table cell has no corresponding saved accessibility node")
+                            self.event("native-table-observation-changed", node_id=node["id"],
+                                       row=row_index, column=column,
+                                       reason="live cell was not present in the saved tree; repeat the public observation")
+                            raise ObservationChanged("native table grew or replaced a cell during observation")
                         saved = tree["nodes"][identity]
                         if not saved.get("showing"):
                             continue
@@ -582,7 +629,7 @@ class Native:
                 if table_rows:
                     rows.extend(table_rows)
                     return rows
-            except Unsupported:
+            except (Unsupported, ObservationChanged):
                 raise
             except Exception as error:
                 self.event("native-table-interface-unavailable", node_id=node["id"], reason=str(error))
@@ -644,7 +691,7 @@ class Native:
                 answer.append(None if value is None else bytes(value))
 
             self.clipboard.request_contents(self.Gdk.Atom.intern(target, False), received, None)
-            stop = time.monotonic() + 3
+            stop = min(time.monotonic() + 3, self.deadline)
             while not answer and time.monotonic() < stop:
                 self.pump()
                 time.sleep(0.005)
@@ -657,6 +704,8 @@ class Native:
                      if s.strip() and not s.startswith("#") and s.strip() not in ("copy", "cut")]
             if lines and all(s.startswith("file:") or s.startswith("/") for s in lines):
                 return [self.relative(path_from_uri(s)) for s in lines]
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("public result clipboard did not respond before the validation deadline")
         raise RuntimeError("application clipboard did not expose selected file paths")
 
     def prepare_reused(self):
@@ -664,11 +713,11 @@ class Native:
         self.deadline = time.monotonic() + self.config["timeout_ms"] / 1000
         self.focus(self.panel or self.window)
         tree = self.snapshot()
-        entries = [n for n in tree["nodes"] if n.get("editable") and self.clickable(n)
-                   and n.get("text") == self.query]
-        if len(entries) != 1:
+        previous = self.query_input_observation(tree, self.query)
+        if previous is None:
             raise Unsupported("the previous search field cannot be uniquely identified")
-        self.click(entries[0], "prepare: focus previous query")
+        self.event("previous-query-input-observed", **previous)
+        self.click(previous["entry"], "prepare: focus previous query")
         self.key("ctrl+a", "prepare: select previous query")
         # A distinct completed miss prevents a previous result set from
         # satisfying the new query's visibility check.
@@ -686,7 +735,12 @@ class Native:
         while time.monotonic() < self.deadline:
             tree = latest or self.snapshot()
             latest = None
-            rows = self.result_rows(tree)
+            try:
+                rows = self.result_rows(tree)
+            except ObservationChanged:
+                self.pump()
+                time.sleep(POLL_SECONDS)
+                continue
             if self.app == "nemo" and rows:
                 location_header = next((node for node in tree["nodes"]
                                         if node.get("role") == "table column header"
@@ -708,7 +762,13 @@ class Native:
                 both_ns = self.capture(trial + "-both", tree)
             busy = any(n.get("busy") for n in tree["nodes"])
             complete, complete_evidence = self.search_complete(tree)
-            if rows and not busy and complete:
+            ready = (bool(rows) and not busy and complete) if self.app == "jwm-files" else both_ns is not None
+            # Streaming native searches need not finish traversing the tree
+            # before a user can select and open the two visible duplicates.
+            # An explicit completed miss/partial result can still fail early.
+            if self.app != "jwm-files" and not busy and (complete or self.empty_search_complete(tree)):
+                ready = True
+            if ready:
                 if self.app == "jwm-files" and (complete_evidence["first"] != 1 or
                                                 complete_evidence["last"] != len(rows)):
                     raise RuntimeError("JWM's complete-page count exceeds the visible result evidence")
@@ -717,7 +777,13 @@ class Native:
                     raise Unsupported("visible result location fields do not expose distinguishable complete paths")
                 if len(paths) != len(set(paths)):
                     raise RuntimeError("duplicate accessible result rows")
-                self.event("native-search-complete", evidence=complete_evidence)
+                if self.app == "jwm-files":
+                    self.event("native-search-complete", evidence=complete_evidence,
+                               stage="before-native-reveal", outside_task_clock=False)
+                else:
+                    self.event("visible-results-ready-for-open", result_paths=paths,
+                               native_completion_already_observed=complete,
+                               completion_was_not_required_to_open=True)
                 return rows, paths, first_ns, both_ns
             self.pump()
             time.sleep(POLL_SECONDS)
@@ -776,6 +842,71 @@ class Native:
                     return event
         return None
 
+    def post_validate_results(self, trial, initial_paths, row):
+        """Verify the final streaming result set after visible open stops time."""
+        if self.task_clock_active:
+            raise RuntimeError("complete-set validation cannot delay the visible-open task endpoint")
+        started_ns = time.monotonic_ns()
+        task_actions = self.actions
+        timeout_ms = self.config["post_validation_timeout_ms"]
+        self.deadline = time.monotonic() + timeout_ms / 1000
+        self.event("post-validation-started", monotonic_ns=started_ns,
+                   outside_task_clock=True, timeout_ms=timeout_ms)
+        row["post_validation_stage"] = "restore-native-result-surface"
+        try:
+            self.close_viewers()
+            self.focus(self.panel or self.window)
+            row["post_validation_stage"] = "await-native-search-completion"
+
+            def completed():
+                tree = self.snapshot()
+                complete, evidence = self.search_complete(tree)
+                empty = self.empty_search_complete(tree)
+                if not any(node.get("busy") for node in tree["nodes"]) and (complete or empty):
+                    return tree, {**evidence, "explicit_empty_state": empty}, self.result_rows(tree)
+                return None
+
+            tree, evidence, complete_rows = self.wait(completed, "native search did not expose a positive final completion state")
+            self.event("native-search-complete", evidence=evidence,
+                       stage="after-verified-open", outside_task_clock=True)
+            complete_paths = [self.row_path(value) for value in complete_rows]
+            row["result_paths"] = complete_paths
+            row["paths_distinguishable"] = all(path is not None for path in complete_paths)
+            self.event("complete-native-result-paths", result_paths=complete_paths,
+                       outside_task_clock=True, observed_tree=tree)
+            self.capture(trial + "-complete-results", tree)
+            row["post_validation_stage"] = "compare-complete-visible-result-set"
+            if any(path is None for path in complete_paths):
+                raise RuntimeError("the completed result set has a row without a distinguishable path")
+            if Counter(complete_paths) != Counter(initial_paths):
+                raise RuntimeError("the completed search differs from the initially visible duplicate set")
+            if not complete_rows:
+                raise RuntimeError("the completed native result set is empty")
+            row["post_validation_stage"] = "copy-complete-result-set"
+            self.click(complete_rows[0]["node"], "audit only: focus native result list")
+            self.key("ctrl+a", "audit only: select all returned results")
+            self.key("ctrl+c", "audit only: copy all returned result URIs")
+            actual_paths = self.clipboard_paths()
+            row["result_paths"] = actual_paths
+            self.event("application-result-clipboard", result_paths=actual_paths,
+                       outside_task_clock=True)
+            row["post_validation_stage"] = "compare-clipboard-result-set"
+            if Counter(actual_paths) != Counter(complete_paths):
+                raise RuntimeError("the visible completed rows and the application's complete selection disagree")
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError("complete-set validation arrived after its independent deadline")
+            row["post_validation_stage"] = "completed"
+        finally:
+            finished_ns = time.monotonic_ns()
+            row["post_validation_actions"] = self.actions - task_actions
+            row["post_validation_ms"] = (finished_ns - started_ns) / 1e6
+            row["post_validation_started_ns"] = started_ns
+            row["post_validation_finished_ns"] = finished_ns
+            self.event("post-validation-finished", monotonic_ns=finished_ns,
+                       outside_task_clock=True, stage=row["post_validation_stage"],
+                       post_validation_ms=row["post_validation_ms"],
+                       post_validation_actions=row["post_validation_actions"])
+
     def reveal_to_main(self, observed_relative_path):
         """Follow the app's own reveal action; never navigate by an oracle path."""
         tree = self.snapshot()
@@ -828,8 +959,9 @@ class Native:
                       "poll_seconds": POLL_SECONDS,
                       "timing_method": TIMING_METHOD,
                       "open_flow": self.open_flow,
-                      "result_completion": ("positive-native-last-page-ordinal" if self.app == "jwm-files"
-                                            else "positive-native-completion-plus-clipboard-post-validation"),
+                      "result_completion": ("positive-native-last-page-ordinal-before-native-reveal" if self.app == "jwm-files"
+                                            else "positive-native-completion-and-full-set-after-verified-open"),
+                      "post_validation_timeout_ms": self.config["post_validation_timeout_ms"],
                       "physical_presentation_measured": False}
         self.actions = 0
         self.started_ns = None
@@ -841,6 +973,7 @@ class Native:
                "mode": "recursive-filename-substring", "expected_target": target,
                "corpus_file_count": self.manifest["file_count"], "manifest_sha256": digest(self.manifest_path),
                "timing_method": TIMING_METHOD, "timeout_ms": self.config["timeout_ms"],
+               "post_validation_timeout_ms": self.config["post_validation_timeout_ms"],
                "open_flow": self.open_flow,
                "index_prep_ms": None, "index_cost_status": "foreground-search-work-in-e2e"}
         if self.app == "jwm-files":
@@ -915,28 +1048,10 @@ class Native:
                 raise RuntimeError("opened path or actual opened payload hash is wrong")
             if row["verified_open_ms"] > self.config["timeout_ms"]:
                 raise TimeoutError("verified content arrived after the deadline")
-            # Set validation is deliberately after the task clock stops. Its
-            # audit-only clicks do not inflate Nemo/Nautilus user-task latency
-            # or operation count compared with JWM's exact visible paths.
+            # Streaming search completion and full-set validation follow the
+            # visible open endpoint, with their own independent timeout.
             if self.app != "jwm-files":
-                post_started = time.monotonic_ns()
-                task_actions = self.actions
-                self.close_viewers()
-                self.focus(self.panel or self.window)
-                current_rows = self.result_rows(self.snapshot())
-                if not current_rows:
-                    raise RuntimeError("the completed native result set disappeared before post-validation")
-                self.click(current_rows[0]["node"], "audit only: focus native result list")
-                self.key("ctrl+a", "audit only: select all returned results")
-                self.key("ctrl+c", "audit only: copy all returned result URIs")
-                actual_paths = self.clipboard_paths()
-                row["result_paths"] = actual_paths
-                row["post_validation_actions"] = self.actions - task_actions
-                row["post_validation_ms"] = (time.monotonic_ns() - post_started) / 1e6
-                self.event("application-result-clipboard", result_paths=actual_paths,
-                           outside_task_clock=True)
-                if Counter(actual_paths) != Counter(paths):
-                    raise RuntimeError("visible rows and the application's complete selection disagree")
+                self.post_validate_results(trial, paths, row)
             row["outcome"] = "observed"
         except Unsupported as error:
             row.update(outcome="failed" if self.started_ns is not None else "not_run",
@@ -950,6 +1065,8 @@ class Native:
                               + f"{type(error).__name__}: {error}")
         finally:
             self.task_clock_active = False
+            if row["outcome"] != "observed" and row.get("post_validation_stage"):
+                row["reason"] = "post-validation (" + row["post_validation_stage"] + "): " + row.get("reason", "failed")
             if row["outcome"] != "observed":
                 try:
                     self.capture(trial + "-failure")
@@ -1052,7 +1169,8 @@ def main():
                "evidence": "observed", "outcome": "unsupported" if capability_evidence and capability_evidence.get("kind") == "source-contract" else "not_run",
                "reason": reason, "receipt": trace.name, "receipt_sha256": digest(trace),
                "corpus_file_count": manifest["file_count"], "manifest_sha256": digest(manifest_path),
-               "timing_method": TIMING_METHOD, "timeout_ms": config["timeout_ms"]}
+               "timing_method": TIMING_METHOD, "timeout_ms": config["timeout_ms"],
+               "post_validation_timeout_ms": config["post_validation_timeout_ms"]}
         if capability_evidence:
             row["capability_evidence"] = capability_evidence
         with (output / "trials.jsonl").open("a", encoding="utf-8") as stream:

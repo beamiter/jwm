@@ -226,7 +226,7 @@ measurements. Keep this timing method separate from the existing GTK
 after-paint pilot and from hand/video timings. Application startup, initial
 focus and corpus generation remain outside the task interval and are retained
 as setup evidence. The declared timing method is
-`xtest-to-atspi-visible-and-x11-capture-v2`. Input is submitted as soon as the
+`xtest-to-atspi-visible-and-x11-capture-v3`. Input is submitted as soon as the
 search field is editable; in JWM it may overlap index construction through
 the application's queued-search behavior. The driver does not wait for
 index readiness before typing. PNG encoding, evidence hashing and JSON writes
@@ -236,10 +236,24 @@ and the aggregate observation cost are retained, without subtracting any
 overlapping work from the measured latency. A shared frame can prove both the
 first and both-results boundaries at the same timestamp.
 
+As soon as both paths are visibly distinguishable, selection and native open
+proceed. Nemo and Nautilus may continue streaming the scoped search in the
+background. Their positive completion state and entire selected result set are
+checked **after** the content-open timestamp, with an independent
+`--post-validation-timeout-ms` budget (default 60000). The driver keeps the
+actual open timestamp if that audit fails, but the trial is not a successful
+sample. Extra, missing, out-of-scope or content-only hits still fail. JWM's
+completed last-page ordinal is checked in the result frame before native
+reveal closes its panel. No application is charged an added serial wait for
+audit completion in its content-open interval.
+
 The earlier `v1` driver serialized JWM index readiness before input, performed
 artifact writes during the task and used a copied-path JWM open helper. Its
 receipts are diagnostic evidence for that workflow only and cannot be pooled
-with this native-workflow comparison. A setup/reset/warmup failure before the
+with this native-workflow comparison. The intermediate `v2` driver used native
+open but waited for full search completion before selecting in Nemo/Nautilus;
+that is a different task from opening as soon as both results are usable, and
+its observations remain diagnostic only. A setup/reset/warmup failure before the
 measured search invocation is `not_run`; a failure after invocation remains
 an attempted-query error or timeout.
 
@@ -276,7 +290,8 @@ probe their version outside the private display.
 New rows bind to the exact corpus with `corpus_file_count` and
 `manifest_sha256`, the SHA256 of the manifest's **original bytes**. This prevents
 mixing 10K and 100K runs, whose two target names and payloads intentionally
-match. `timing_method`, `open_flow` and `run_id` also participate in cohort
+match. `timing_method`, `open_flow`, `run_id` and
+`post_validation_timeout_ms` also participate in cohort
 grouping. The strict comparative mode requires these labels on all rows,
 including unavailable and failed states; legacy receipts are not silently
 relabeled as the new workflow.
@@ -406,6 +421,7 @@ versions recorded in `applications.json`.
 | Nautilus | Recursion is explicit and full-text search can be disabled | [preferences schema](https://github.com/GNOME/nautilus/blob/46.2/data/org.gnome.nautilus.gschema.xml), `recursive-search`, `fts-enabled` |
 | Nautilus | Text changes search automatically; Return activates the selection | [query editor](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-query-editor.c), `entry_changed_internal`; [window slot](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-window-slot.c), `query_editor_activated_callback` |
 | Nautilus | Final selection status and the empty-results page are gated by loading completion | [files view](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-files-view.c), `real_floating_bar_set_short_status`, `real_check_empty_states` |
+| Nautilus 46.4 | Its query-editor container may have no AT-SPI Text interface; the native window title is generated from the current query text | [query model](https://github.com/GNOME/nautilus/blob/46.4/src/nautilus-query.c), `nautilus_query_to_readable_string`; [query editor](https://github.com/GNOME/nautilus/blob/46.4/src/nautilus-query-editor.c) |
 | GTK 4.14 | Screen-coordinate extents return zero origins; window-coordinate extents include ancestor offsets | [AT-SPI component](https://github.com/GNOME/gtk/blob/4.14.5/gtk/a11y/gtkatspicomponent.c), `translate_coordinates_from_accessible` |
 
 The GTK 4 adapter retains raw window/screen extents, the actual X11 top-level

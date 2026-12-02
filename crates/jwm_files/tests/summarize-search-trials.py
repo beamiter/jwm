@@ -15,7 +15,8 @@ GROUP = (
     "app", "app_version", "os", "machine", "filesystem", "display", "locale",
     "build", "recording", "surface", "index_state", "os_cache", "timeout_ms",
 )
-BOUND_GROUP = ("corpus_file_count", "manifest_sha256", "timing_method", "run_id", "open_flow")
+BOUND_GROUP = ("corpus_file_count", "manifest_sha256", "timing_method", "run_id", "open_flow",
+               "post_validation_timeout_ms")
 TIMES = ("first_correct_ms", "both_correct_ms", "verified_open_ms")
 
 
@@ -156,6 +157,9 @@ def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
         for key in ("timing_method", "run_id", "open_flow"):
             if key in row:
                 require(label(row[key]), f"{trial}: invalid {key}")
+        if "post_validation_timeout_ms" in row:
+            require(duration(row["post_validation_timeout_ms"]) and row["post_validation_timeout_ms"] > 0,
+                    f"{trial}: invalid post_validation_timeout_ms")
         if evidence_root is not None and row["evidence"] == "observed":
             check_receipt(row, evidence_root)
             checked_receipts.add(trial)
@@ -228,7 +232,7 @@ def main():
     parser.add_argument("--evidence-root", type=Path,
                         help="verify contained receipt paths and their receipt_sha256 values")
     parser.add_argument("--require-comparative", action="store_true",
-                        help="require bound observed evidence including open_flow, 30 successes and 15 per duplicate in every cohort")
+                        help="require bound observed evidence including open_flow and post-validation timeout, 30 successes and 15 per duplicate in every cohort")
     args = parser.parse_args()
     try:
         manifest_bytes = args.manifest.read_bytes()

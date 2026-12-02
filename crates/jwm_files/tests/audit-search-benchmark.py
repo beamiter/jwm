@@ -9,10 +9,14 @@ Do not follow the old runner's absolute paths: evidence is located inside the
 extracted artifact. Output must be a NEW directory; a directory inside the
 artifact is allowed and is excluded from the input scan.
 
-Timing v2 is audited as a native-flow observation. Timing v1 can be inspected
-but remains diagnostic_only: its synchronous artifact writes and JWM copy-path
-open flow are not equivalent to v2. This script does not pool either version or
-replace the validator's sample-count, error-rate or percentile calculations.
+Timing v3 is the current native-flow method: Nemo/Nautilus open when both paths
+are visible, then verify native completion and the complete result set after
+the open endpoint, under a separate recorded timeout. JWM's bounded result-page
+completion precedes its native reveal. Timing v1/v2 remain diagnostic_only:
+v1 wrote artifacts during timing and used JWM copy-path opening; v2 additionally
+waited for full native completion before opening streaming search results.
+This script never pools methods or replaces the validator's sample-count,
+error-rate or percentile calculations.
 
 Use --ocr to additionally run local Tesseract English OCR on each unique PNG.
 The first frame must contain alpha or beta, the both-results frame both, and
@@ -30,12 +34,14 @@ all three endpoints and a verified open. Other outcomes retain their original
 classification. Warmups are checked but excluded from successful-observation
 counts. The nearest run index identifies the source phase: pilot and runs
 planning fewer than 30 samples are diagnostic and never increase formal counts.
-All successful pilot/formal frames may receive OCR, but counts remain separate.
+Formal counts require both the formal source phase and current timing v3.
+All successful pilot/legacy/formal frames may receive OCR; phase and timing
+method remain separate in the report.
 No original receipt, screenshot, outcome or summary is modified.
 
-Exit codes: 0 = v2 structural checks passed (and OCR supported, if requested);
-1 = inconsistent/missing evidence or malformed input; 2 = diagnostic v1 or
-manual visual review needed; 3 = zero reported successful formal observations;
+Exit codes: 0 = v3 structural checks passed (and OCR supported, if requested);
+1 = inconsistent/missing evidence or malformed input; 2 = diagnostic v1/v2 or
+manual visual review needed; 3 = zero reported successful formal v3 observations;
 4 = invocation/output error. Zero observations can never produce a pass.
 
 Examples:
@@ -63,6 +69,9 @@ import time
 
 TIMING_V1 = 'xtest-to-atspi-visible-and-x11-capture-v1'
 TIMING_V2 = 'xtest-to-atspi-visible-and-x11-capture-v2'
+TIMING_V3 = 'xtest-to-atspi-visible-and-x11-capture-v3'
+NATIVE_TIMING_METHODS = (TIMING_V2, TIMING_V3)
+DIAGNOSTIC_TIMING_METHODS = (TIMING_V1, TIMING_V2)
 OPEN_FLOWS = {'JWM Files': 'native-reveal-then-open', 'Nemo': 'native-result-open',
               'Nautilus': 'native-result-open'}
 ACTION_EVENTS = ('xtest-action', 'launch-controlled-viewer')
@@ -171,7 +180,7 @@ def validate_original_row(report, row, directory, manifests, validator):
         # qualification; the complete cohort summary remains responsible for it.
         validator.summarize(manifest, [row], manifest_sha256=row['manifest_sha256'],
                             evidence_root=directory.resolve(),
-                            require_comparative=row.get('timing_method') == TIMING_V2)
+                            require_comparative=row.get('timing_method') == TIMING_V3)
         targets = validator.reference(manifest)
         if manifest.get('file_count') != row.get('corpus_file_count'):
             raise ValueError('row corpus_file_count does not match its bound manifest')
@@ -248,7 +257,7 @@ def frame_kind(screenshot, trial):
     if not isinstance(screenshot, str):
         return None
     name = Path(screenshot).name
-    for kind in ('first-and-both', 'first', 'both', 'opened', 'failure', 'ambiguous'):
+    for kind in ('first-and-both', 'first', 'both', 'opened', 'complete-results', 'failure', 'ambiguous'):
         if name == trial + '-' + kind + '.png':
             return kind
     return None
@@ -277,7 +286,80 @@ def visible_strings(tree):
             for key in ('name', 'text', 'description') if isinstance(node.get(key), str)]
 
 
-def audit_native_flow(report, row, events, observation):
+def audit_post_validation(report, row, events, completed, trees):
+    """Reconstruct v3 streaming-result validation on its independent clock."""
+    stop = report['monotonic_stop_ns']
+    starts = [event for event in events if event.get('event') == 'post-validation-started']
+    finishes = [event for event in events if event.get('event') == 'post-validation-finished']
+    if len(starts) != 1 or len(finishes) != 1:
+        problem(report, 'post-validation-clock-missing-or-ambiguous',
+                {'starts': len(starts), 'finishes': len(finishes)})
+        return
+    first, last = starts[0], finishes[0]
+    start, end = first.get('monotonic_ns'), last.get('monotonic_ns')
+    if not integer(start) or not integer(end) or not stop < start <= end:
+        problem(report, 'post-validation-clock-order-invalid', {'open': stop, 'start': start, 'end': end})
+        return
+    elapsed = (end - start) / 1e6
+    timeout = row.get('post_validation_timeout_ms')
+    duration = row.get('post_validation_ms')
+    report['post_validation_clock'] = {'start_ns': start, 'end_ns': end,
+                                        'reconstructed_ms': elapsed, 'recorded_ms': duration,
+                                        'independent_timeout_ms': timeout}
+    if first.get('outside_task_clock') is not True or last.get('outside_task_clock') is not True \
+            or row.get('post_validation_started_ns') != start or row.get('post_validation_finished_ns') != end \
+            or first.get('timeout_ms') != timeout or type(timeout) not in (int, float) \
+            or not math.isfinite(timeout) or not 0 < timeout or elapsed > timeout \
+            or type(duration) not in (int, float) or not math.isfinite(duration) \
+            or not math.isclose(duration, elapsed, rel_tol=0, abs_tol=0.000001) \
+            or last.get('post_validation_ms') != duration:
+        problem(report, 'post-validation-clock-or-timeout-mismatch', report['post_validation_clock'])
+    if row.get('post_validation_stage') != 'completed' or last.get('stage') != 'completed':
+        problem(report, 'successful-row-has-incomplete-post-validation',
+                {'row': row.get('post_validation_stage'), 'event': last.get('stage')})
+    if len(completed) != 1 or completed[0].get('stage') != 'after-verified-open' \
+            or completed[0].get('outside_task_clock') is not True \
+            or not integer(completed[0].get('monotonic_ns')) \
+            or not start <= completed[0]['monotonic_ns'] <= end:
+        problem(report, 'v3-completion-not-on-post-validation-clock', completed)
+    ready = [event for event in events if event.get('event') == 'visible-results-ready-for-open']
+    if len(ready) != 1 or ready[0].get('completion_was_not_required_to_open') is not True \
+            or not integer(ready[0].get('monotonic_ns')) \
+            or not report['monotonic_start_ns'] <= ready[0]['monotonic_ns'] <= stop \
+            or Counter(ready[0].get('result_paths', [])) != Counter(row.get('result_paths', [])):
+        problem(report, 'v3-visible-results-open-policy-evidence-invalid', ready)
+    full = [event for event in events if event.get('event') == 'complete-native-result-paths']
+    if len(full) != 1 or full[0].get('outside_task_clock') is not True \
+            or not integer(full[0].get('monotonic_ns')) or not start <= full[0]['monotonic_ns'] <= end \
+            or Counter(full[0].get('result_paths', [])) != Counter(row.get('result_paths', [])):
+        problem(report, 'v3-final-native-result-set-mismatch', full)
+    else:
+        tree = full[0].get('observed_tree')
+        if not isinstance(tree, dict) or not isinstance(tree.get('nodes'), list) \
+                or not integer(tree.get('monotonic_ns')) or not start <= tree['monotonic_ns'] <= full[0]['monotonic_ns']:
+            problem(report, 'v3-final-result-tree-missing-or-invalid', 'complete set must retain its observed UI tree')
+    captures = [event for event in events if event.get('event') == 'evidence-capture'
+                and frame_kind(event.get('screenshot'), str(row.get('trial', ''))) == 'complete-results']
+    if len(captures) != 1 or captures[0].get('during_task_clock') is not False \
+            or not integer(captures[0].get('captured_monotonic_ns')) \
+            or not start <= captures[0]['captured_monotonic_ns'] <= end:
+        problem(report, 'v3-final-result-frame-missing-or-invalid', len(captures))
+    if len(full) == 1 and len(captures) == 1 \
+            and full[0].get('observed_tree') != trees.get(captures[0].get('screenshot')):
+        problem(report, 'v3-final-result-tree-chain-mismatch',
+                'the complete-set observation must equal the SHA-verified tree paired with its screenshot')
+    post_actions = [event for event in events if event.get('event') == 'xtest-action'
+                    and integer(event.get('monotonic_ns')) and start <= event['monotonic_ns'] <= end]
+    if row.get('post_validation_actions') != len(post_actions) \
+            or last.get('post_validation_actions') != len(post_actions):
+        problem(report, 'v3-post-validation-action-count-mismatch', len(post_actions))
+    copied = [event for event in events if event.get('event') == 'application-result-clipboard']
+    if len(copied) != 1 or not integer(copied[0].get('monotonic_ns')) \
+            or not start <= copied[0]['monotonic_ns'] <= end:
+        problem(report, 'v3-complete-clipboard-outside-post-validation-clock', copied)
+
+
+def audit_native_flow(report, row, events, observation, trees):
     start, stop = report.get('monotonic_start_ns'), report.get('monotonic_stop_ns')
     if not integer(start) or not integer(stop):
         return
@@ -286,12 +368,14 @@ def audit_native_flow(report, row, events, observation):
             or Counter(visible[0]['result_paths']) != Counter(row.get('result_paths', [])):
         problem(report, 'visible-result-set-mismatch', visible)
     completed = [event for event in events if event.get('event') == 'native-search-complete']
-    if len(completed) != 1 or not integer(completed[0].get('monotonic_ns')) \
+    if row.get('timing_method') == TIMING_V3 and row.get('app') != 'JWM Files':
+        audit_post_validation(report, row, events, completed, trees)
+    elif len(completed) != 1 or not integer(completed[0].get('monotonic_ns')) \
             or not start <= completed[0]['monotonic_ns'] <= stop:
         problem(report, 'native-completion-event-missing-or-invalid', completed)
     if any(event.get('event') == 'launch-controlled-viewer' for event in events
            if integer(event.get('monotonic_ns')) and start <= event['monotonic_ns'] <= stop):
-        problem(report, 'v2-used-driver-viewer-launch', 'v2 must open through the native file manager')
+        problem(report, 'native-flow-used-driver-viewer-launch', 'native flow must open through the file manager')
     task_actions = [event for event in events if event.get('event') == 'xtest-action'
                     and integer(event.get('monotonic_ns')) and start <= event['monotonic_ns'] <= stop]
     if not task_actions or task_actions[-1].get('argv', [])[-1:] != ['Return']:
@@ -370,7 +454,8 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
               'claimed_success': row.get('outcome') == 'observed' and row.get('evidence') == 'observed',
               'recorded_outcome': row.get('outcome'), 'recorded_reason': row.get('reason'),
               'warmup_excluded': warmup, 'timing_method': row.get('timing_method'),
-              'open_flow': row.get('open_flow'), 'diagnostic_only': row.get('timing_method') == TIMING_V1}
+              'open_flow': row.get('open_flow'),
+              'diagnostic_only': row.get('timing_method') in DIAGNOSTIC_TIMING_METHODS}
     validate_original_row(report, row, directory, manifests, validator)
     trace_path = checked_file(report, directory, row.get('receipt'), row.get('receipt_sha256'), 'receipt')
     if trace_path is None:
@@ -378,7 +463,7 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
     trace = read_json(report, trace_path, 'receipt')
     if trace is None:
         return report
-    if row.get('timing_method') not in (TIMING_V1, TIMING_V2):
+    if row.get('timing_method') not in (TIMING_V1, TIMING_V2, TIMING_V3):
         problem(report, 'unknown-timing-method', row.get('timing_method'))
     if trace.get('schema') != 'jwm-search-native-trace-1' and not report['claimed_success']:
         # Preflight/not-run rows have a hashed diagnostic receipt, not a trial
@@ -391,8 +476,8 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
         problem(report, 'trace-identity-mismatch', {'schema': trace.get('schema'), 'trial': trace.get('trial')})
     if trace.get('timing_method') != row.get('timing_method'):
         problem(report, 'trace-timing-method-mismatch', trace.get('timing_method'))
-    is_v2 = row.get('timing_method') == TIMING_V2
-    if is_v2 and (trace.get('open_flow') != row.get('open_flow')
+    native_timing = row.get('timing_method') in NATIVE_TIMING_METHODS
+    if native_timing and (trace.get('open_flow') != row.get('open_flow')
                   or row.get('open_flow') != OPEN_FLOWS.get(row.get('app'))):
         problem(report, 'native-open-flow-mismatch', {'row': row.get('open_flow'),
                                                      'trace': trace.get('open_flow')})
@@ -438,17 +523,21 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
                      or tree['monotonic_ns'] > captured):
             problem(report, 'tree-after-capture', {'tree': event.get('tree'), 'tree_time': tree.get('monotonic_ns'),
                                                   'capture_time': captured})
-        if is_v2:
+        if native_timing:
             if event.get('artifact_write_deferred') is not True \
                     or event.get('artifact_write_outside_task_clock') is not True \
                     or event.get('monotonic_ns') != captured or event.get('artifact_write_error'):
-                problem(report, 'v2-deferred-capture-evidence-invalid', name)
+                problem(report, 'native-deferred-capture-evidence-invalid', name)
             if kind in ('first', 'both', 'first-and-both', 'opened') \
                     and event.get('during_task_clock') is not True:
-                problem(report, 'v2-endpoint-outside-task-clock', name)
+                problem(report, 'native-endpoint-outside-task-clock', name)
+            if kind == 'complete-results' and event.get('during_task_clock') is not False:
+                problem(report, 'complete-result-frame-inside-task-clock', name)
             write_start, write_end = (event.get('artifact_write_started_ns'),
                                       event.get('artifact_write_finished_ns'))
             frame['artifact_write_verification'] = 'deferred-flag-only; absolute write clock not recorded'
+            if row.get('timing_method') == TIMING_V3 and (write_start is None or write_end is None):
+                problem(report, 'v3-artifact-write-clock-missing', name)
             if write_start is not None or write_end is not None:
                 frame.update(artifact_write_started_ns=write_start,
                              artifact_write_finished_ns=write_end,
@@ -515,7 +604,7 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
             report['monotonic_stop_ns'] = stop
             for frame in report['frames']:
                 write_start = frame.get('artifact_write_started_ns')
-                if is_v2 and integer(write_start) and write_start < stop:
+                if native_timing and integer(write_start) and write_start < stop:
                     problem(report, 'artifact-write-inside-task-clock', frame.get('screenshot'))
             action_events = [event for event in events
                              if event.get('event') in ACTION_EVENTS
@@ -579,8 +668,8 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
             problem(report, 'raw-viewer-log-missing-or-invalid', errors)
         if sum(event == observation for event in original) != 1:
             problem(report, 'viewer-observation-not-unique-in-raw-log', 'expected exactly one identical raw handler event')
-        if is_v2:
-            audit_native_flow(report, row, events, observation)
+        if native_timing:
+            audit_native_flow(report, row, events, observation, trees)
     return report
 
 
@@ -703,7 +792,7 @@ def main():
             ocr_version = lines[0] if lines else 'unavailable: no version output'
         except (OSError, subprocess.TimeoutExpired) as error:
             ocr_version = 'unavailable: ' + str(error)
-    audit = {'schema': 'jwm-native-independent-artifact-audit-2',
+    audit = {'schema': 'jwm-native-independent-artifact-audit-3',
              'created_at': datetime.now(timezone.utc).isoformat(), 'artifact_root': str(root),
              'auditor_sha256': file_sha(Path(__file__)),
              'validator_sha256': file_sha(validator_path),
@@ -714,7 +803,8 @@ def main():
              'original_receipts_modified': False,
              'interpretation': [
                  'Read-only post-hoc verification of original receipt bytes, captured-clock arithmetic and handler content.',
-                 'v2 uses native file-manager opening and deferred PNG/tree writes; v1 remains diagnostic only.',
+                 'v3 opens visible duplicate paths before streaming completion, then validates the complete set on an independent clock.',
+                 'v1 and v2 remain diagnostic only; v2 required native completion before opening and cannot be pooled with v3.',
                  'Captured timestamps, never artifact write completion times, reconstruct all three endpoints.',
                  'When absolute artifact-write clocks are absent, deferred-writing flags are declarations, not independently reconstructed intervals.',
                  'Structural checks do not prove isolation, authentic input generation, physical monitor presentation, or every pixel.',
@@ -723,7 +813,7 @@ def main():
                  'Shared first-and-both frames and identical PNG bytes are OCRed once; references are checked independently.',
                  'Failed/unsupported/not-run records retain their original classification; their available hashes are checked.',
                  'Warmups and non-native worker profiles never count as successful native observations.',
-                 'Pilot/diagnostic source phases are counted separately and cannot increase formal observation counts.',
+                 'Formal counts require current timing v3 and formal source phase; legacy methods, pilot, diagnostic and warmup records cannot increase them.',
                  'Use summarize-search-trials.py for comparative eligibility, sample balance, error rates and percentiles.',
              ]}
     manifests = find_manifests(root, audit['input_errors'], output)
@@ -784,7 +874,9 @@ def main():
                             'recorded_reason': row.get('reason'),
                             'evidence_errors': [{'code': 'auditor-could-not-complete', 'detail': str(error)}]}
                 item.update(source_jsonl=state['source_jsonl'], source_line=line_no,
-                            receipt=row.get('receipt'), receipt_sha256=row.get('receipt_sha256'), **phase)
+                            receipt=row.get('receipt'), receipt_sha256=row.get('receipt_sha256'),
+                            timing_method=row.get('timing_method'),
+                            diagnostic_only=row.get('timing_method') in DIAGNOSTIC_TIMING_METHODS, **phase)
                 if phase.get('source_run_id') and row.get('run_id') != phase['source_run_id']:
                     problem(item, 'source-run-id-mismatch',
                             {'row': row.get('run_id'), 'containing_run': phase['source_run_id']})
@@ -796,7 +888,8 @@ def main():
             state['source_phase'] = 'non-native'
         audit['states'].append(state)
     all_successes = [item for item in audit['trials'] if item.get('claimed_success') and not item.get('warmup_excluded')]
-    successes = [item for item in all_successes if item['source_phase'] == 'formal']
+    successes = [item for item in all_successes if item['source_phase'] == 'formal'
+                 and item.get('timing_method') == TIMING_V3]
     print(json.dumps({'stage': 'structural-audit-complete', 'native_records': len(audit['trials']),
                       'formal_successful_observations_reported': len(successes),
                       'successes_by_source_phase': dict(Counter(item['source_phase'] for item in all_successes)),
@@ -819,8 +912,10 @@ def main():
     counts = Counter(report['status'] for report in audit['trials'])
     success_counts = Counter(report['status'] for report in successes)
     audit['successful_observations_reported'] = len(successes)
-    audit['successful_observations_count_scope'] = 'formal source phase only; pilot/diagnostic/warmups excluded'
+    audit['successful_observations_count_scope'] = 'formal source phase AND timing v3; v1/v2, pilot, diagnostic and warmups excluded'
     audit['formal_successful_observations_reported'] = len(successes)
+    audit['all_source_phases_and_methods_successes_reported'] = len(all_successes)
+    audit['diagnostic_method_successes_reported'] = sum(item.get('diagnostic_only', False) for item in all_successes)
     audit['successful_observations_by_source_phase'] = dict(Counter(item['source_phase'] for item in all_successes))
     audit['audit_status_counts_by_source_phase'] = {
         phase: dict(Counter(item['status'] for item in audit['trials'] if item['source_phase'] == phase))
@@ -828,12 +923,26 @@ def main():
     audit['native_records_audited'] = len(audit['trials'])
     audit['warmup_records_excluded'] = sum(bool(item.get('warmup_excluded')) for item in audit['trials'])
     audit['recorded_native_outcomes'] = dict(Counter(item.get('recorded_outcome') for item in audit['trials']
-                                                    if not item.get('warmup_excluded') and item['source_phase'] == 'formal'))
-    audit['recorded_native_outcomes_count_scope'] = 'formal source phase only; warmups excluded'
+                                                    if not item.get('warmup_excluded') and item['source_phase'] == 'formal'
+                                                    and item.get('timing_method') == TIMING_V3))
+    audit['recorded_native_outcomes_count_scope'] = 'formal source phase AND timing v3; warmups excluded'
     audit['recorded_native_outcomes_by_source_phase'] = {
         phase: dict(Counter(item.get('recorded_outcome') for item in audit['trials']
                             if item['source_phase'] == phase and not item.get('warmup_excluded')))
         for phase in sorted({item['source_phase'] for item in audit['trials']})}
+    audit['phase_and_method_groups'] = []
+    pairs = sorted({(item['source_phase'], str(item.get('timing_method'))) for item in audit['trials']})
+    for phase, method in pairs:
+        records = [item for item in audit['trials']
+                   if item['source_phase'] == phase and str(item.get('timing_method')) == method]
+        measured = [item for item in records if not item.get('warmup_excluded')]
+        audit['phase_and_method_groups'].append({
+            'source_phase': phase, 'timing_method': method,
+            'current_formal_method': phase == 'formal' and method == TIMING_V3,
+            'native_records': len(measured), 'warmups_excluded': len(records) - len(measured),
+            'claimed_successes': sum(bool(item.get('claimed_success')) for item in measured),
+            'recorded_outcomes': dict(Counter(item.get('recorded_outcome') for item in measured)),
+            'audit_status_counts': dict(Counter(item['status'] for item in records))})
     audit['audit_status_counts'] = dict(counts)
     audit['successful_observation_audit_counts'] = dict(success_counts)
     audit['unique_images_ocr_attempted'] = len(results)
@@ -848,6 +957,8 @@ def main():
         all(item['visual_review'] == 'ocr_supported' for item in successes) if args.ocr and successes else None)
     if audit['evidence_error_count'] or audit['input_errors']:
         audit['status'], exitcode = 'evidence_inconsistent', 1
+    elif not successes and any(item.get('diagnostic_only') for item in all_successes):
+        audit['status'], exitcode = 'diagnostic_only', 2
     elif not successes:
         audit['status'], exitcode = 'no_successful_observations', 3
     elif success_counts['diagnostic_only'] or any(item['visual_review'] == 'needs_manual_review'
@@ -855,8 +966,7 @@ def main():
         audit['status'], exitcode = 'diagnostic_or_manual_review_required', 2
     else:
         audit['status'], exitcode = 'structural_checks_passed', 0
-    audit['formal_v2_successes_structurally_consistent'] = sum(
-        item.get('timing_method') == TIMING_V2 and not item['evidence_errors'] for item in successes)
+    audit['formal_v3_successes_structurally_consistent'] = sum(not item['evidence_errors'] for item in successes)
     write_json(output / 'audit.json', audit)
     print(json.dumps({'status': audit['status'], 'successful_observations_reported': len(successes),
                       'audit_status_counts': dict(counts), 'audit_json': str(output / 'audit.json')}), flush=True)

@@ -99,7 +99,8 @@ jobs:
               '--output', str(root), '--jwm-binary',
               os.environ['GITHUB_WORKSPACE'] + '/crates/jwm_files/target/release/jwm-files',
               '--build-label', 'release', '--files', '10000', '--surfaces', 'fresh',
-              '--samples', '2', '--max-attempts', '2', '--timeout-ms', '20000'])
+              '--samples', '2', '--max-attempts', '2', '--timeout-ms', '20000',
+              '--post-validation-timeout-ms', '20000'])
           index = json.loads((root / 'index.json').read_text()) if (root / 'index.json').is_file() else {}
           groups = [group for state in index.get('states', [])
                     for group in (state.get('summary') or {}).get('cohorts', [])]
