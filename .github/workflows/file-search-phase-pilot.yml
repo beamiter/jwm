@@ -1,4 +1,4 @@
-name: Files search component profile
+name: Files search bulk FTS A-B
 
 on:
   pull_request:
@@ -48,7 +48,13 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
               print("FILES_SEARCH_TEST_BINARY=" + binaries[0], file=stream)
           PY
-      - name: Interleave walk, watch, build and attach on the same runner
+      - name: Test index correctness under both strategies
+        run: |
+          for strategy in 0 1; do
+            JWM_INDEX_EXPERIMENT_BATCH_FTS="$strategy" cargo test --release --locked \
+              --manifest-path crates/jwm_file_index/Cargo.toml
+          done
+      - name: Interleave row-trigger and bulk FTS in one release binary
         timeout-minutes: 15
         run: |
           mkdir -m 700 "$PROFILE_OUT"
@@ -58,14 +64,14 @@ jobs:
             python3 crates/jwm_files/tests/profile-search-index.py \
               --manifest "$PROFILE_OUT/corpus-$size/manifest.json" \
               --test-binary "$FILES_SEARCH_TEST_BINARY" --output "$PROFILE_OUT/components-$size" \
-              --samples 30 --timeout-seconds 30 --modes walk watch build attach || code=1
+              --samples 30 --timeout-seconds 30 --modes row-build batch-build row-attach batch-attach || code=1
           done
           exit "$code"
       - name: Preserve component receipts without the corpus
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: isolated-files-search-component-profile
+          name: isolated-files-search-bulk-fts-ab
           retention-days: 7
           path: |
             ${{ env.PROFILE_OUT }}/components-*/**

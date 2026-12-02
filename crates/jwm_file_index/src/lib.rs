@@ -17,6 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
+const INSERT_TRIGGER: &str = include_str!("entries_insert_trigger.sql");
 const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = jwm_file_core::NameQuery::MAX_BYTES;
 const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -105,6 +106,7 @@ impl NameIndex {
         let connection = Connection::open_in_memory()?;
         query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(INSERT_TRIGGER)?;
         Ok(Self {
             connection,
             characters: query::CharacterSet::default(),
@@ -199,6 +201,11 @@ impl NameIndex {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let fresh = advance_generation(&tx, id, scope)?;
         tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        // Experiment only: compare both strategies in one release test binary.
+        let batch_fts = std::env::var("JWM_INDEX_EXPERIMENT_BATCH_FTS").as_deref() == Ok("1");
+        if batch_fts {
+            tx.execute_batch("DROP TRIGGER entries_insert")?;
+        }
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
@@ -234,6 +241,18 @@ impl NameIndex {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
+        if batch_fts {
+            let token = cancel.clone();
+            tx.progress_handler(1000, Some(move || token.check().is_err()))?;
+            let write = tx.execute(
+                "INSERT INTO names(rowid, folded) SELECT id, folded FROM entries WHERE root_id=?1",
+                [id],
+            );
+            tx.progress_handler(0, None::<fn() -> bool>)?;
+            cancel.check().map_err(IndexError::Walk)?;
+            write?;
+            tx.execute_batch(INSERT_TRIGGER)?;
+        }
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",
