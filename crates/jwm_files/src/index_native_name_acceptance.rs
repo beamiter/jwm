@@ -8,7 +8,7 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +32,31 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn assert_copy_destination(path: &Path, payloads: &[&OsStr]) {
+    let mut actual = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    let mut expected = payloads
+        .iter()
+        .map(|name| name.to_os_string())
+        .collect::<Vec<_>>();
+    expected.push(jwm_file_core::COPY_UNDO_VAULT.into());
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+
+    // Ordinary reversible copies retain this private namespace for later Undo.
+    let vault = path.join(jwm_file_core::COPY_UNDO_VAULT);
+    let metadata = fs::symlink_metadata(&vault).unwrap();
+    assert!(metadata.is_dir());
+    assert!(!metadata.file_type().is_symlink());
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    // geteuid has no caller preconditions.
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(fs::read_dir(vault).unwrap().count(), 0);
 }
 
 fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -318,7 +343,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "native Copy/Paste completed the revealed renamed payload and staging cleanup",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert_copy_destination(&destination, &[renamed_name]);
     assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
     assert_eq!(fs::read(&literal).unwrap(), b"literal backslash payload");
     assert_eq!(
@@ -453,7 +478,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "the hidden-parent reveal copied its exact payload through the normal action",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    assert_copy_destination(&destination, &[renamed_name, OsStr::new("hit-plain.txt")]);
     assert_eq!(fs::read(&hidden_child).unwrap(), b"hidden parent payload");
     action(&browser, "win.location");
     address.set_text(&crate::native_path::path_text(&root).0);
@@ -596,7 +621,14 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "the filtered regular reveal copied its exact payload",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
+    assert_copy_destination(
+        &destination,
+        &[
+            renamed_name,
+            OsStr::new("hit-plain.txt"),
+            OsStr::new("kind-item-file"),
+        ],
+    );
     assert_eq!(
         fs::read(directory_kind.join("payload")).unwrap(),
         b"directory payload"
