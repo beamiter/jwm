@@ -3006,6 +3006,17 @@ pub trait KeyOps: Send {
     fn grab_keys(&self, root: WindowId, bindings: &[(Mods, KeySym)]) -> Result<(), BackendError>;
     fn clear_key_grabs(&self, root: WindowId) -> Result<(), BackendError>;
 
+    /// Replace the complete shortcut set. X11 overrides this to retain
+    /// unchanged native grabs while mappings and new bindings are resolved.
+    fn replace_key_grabs(
+        &self,
+        root: WindowId,
+        bindings: &[(Mods, KeySym)],
+    ) -> Result<(), BackendError> {
+        self.clear_key_grabs(root)?;
+        self.grab_keys(root, bindings)
+    }
+
     /// Grab the entire keyboard so all key events are delivered to the WM.
     /// Used for modal states like overview mode.
     fn grab_keyboard(&self, _root: WindowId) -> Result<(), BackendError> {

@@ -30,6 +30,9 @@ use crate::backend::x11::wm::iconify::IconifyCoordinator;
 use crate::backend::x11::wm::interactive_resize::{
     interactive_move_origin, interactive_resize_geometry,
 };
+use crate::backend::x11::wm::key_grabs::{
+    GrabBinding, GrabRequests, InstalledGrabs, NativeGrab, ResolvedGrabs,
+};
 use crate::backend::x11::wm::key_repeat::{ClassicKeyRepeat, KeyIdentity, RawKeyEvent};
 use crate::backend::x11::wm::managed_unmap::{
     ManagedUnmapDisposition, ManagedUnmapTracker, SharedManagedUnmaps,
@@ -5358,6 +5361,65 @@ impl OutputOps for XcbOutputOps {
     }
 }
 
+struct XcbGrabRequests<'a>(&'a xcb::Connection);
+
+impl GrabRequests for XcbGrabRequests<'_> {
+    type Error = BackendError;
+
+    fn grab(&mut self, key: NativeGrab, binding: GrabBinding) -> XcbResult<bool> {
+        match self.0.send_and_check_request(&x::GrabKey {
+            owner_events: false,
+            grab_window: x::Window::new(key.root),
+            modifiers: x::ModMask::from_bits_truncate(key.modifiers.into()),
+            key: key.keycode,
+            pointer_mode: x::GrabMode::Async,
+            keyboard_mode: x::GrabMode::Async,
+        }) {
+            Ok(()) => {
+                // xcb_request_check reports protocol errors separately from
+                // connection failure; do not cache a dead connection as success.
+                self.0.has_error().map_err(xcb_err)?;
+                Ok(true)
+            }
+            Err(error) if binding.critical => Err(BackendError::Message(format!(
+                "Eva key grab failed: {error}"
+            ))),
+            Err(error) => {
+                log::warn!(
+                    "XCB grab_key failed (keysym=0x{:x}, keycode={}, mods=0x{:x}): {:?}",
+                    binding.keysym,
+                    key.keycode,
+                    key.modifiers,
+                    error
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    fn ungrab(&mut self, key: NativeGrab) -> XcbResult<()> {
+        self.0
+            .send_and_check_request(&x::UngrabKey {
+                key: key.keycode,
+                grab_window: x::Window::new(key.root),
+                modifiers: x::ModMask::from_bits_truncate(key.modifiers.into()),
+            })
+            .map_err(xcb_err)?;
+        self.0.has_error().map_err(xcb_err)
+    }
+
+    fn clear_root(&mut self, root: u32) -> XcbResult<()> {
+        self.0
+            .send_and_check_request(&x::UngrabKey {
+                key: 0,
+                grab_window: x::Window::new(root),
+                modifiers: x::ModMask::ANY,
+            })
+            .map_err(xcb_err)?;
+        self.0.has_error().map_err(xcb_err)
+    }
+}
+
 struct XcbKeyOps {
     conn: Arc<xcb::Connection>,
     ids: XcbIdRegistry,
@@ -5365,6 +5427,7 @@ struct XcbKeyOps {
     max_keycode: u8,
     keymap: RwLock<Option<Arc<XcbKeymap>>>,
     numlock_mask: Arc<RwLock<Option<x::ModMask>>>,
+    passive_grabs: Mutex<InstalledGrabs>,
 }
 
 impl XcbKeyOps {
@@ -5382,6 +5445,7 @@ impl XcbKeyOps {
             max_keycode,
             keymap: RwLock::new(None),
             numlock_mask,
+            passive_grabs: Mutex::new(InstalledGrabs::default()),
         }
     }
 
@@ -5466,6 +5530,51 @@ impl XcbKeyOps {
 
         Ok(x::ModMask::empty())
     }
+
+    fn resolve_key_grabs(
+        &self,
+        root: WindowId,
+        bindings: &[(Mods, KeySym)],
+    ) -> XcbResult<ResolvedGrabs> {
+        let root = self.ids.window(root)?;
+        let keymap = self.load_keymap()?;
+        let numlock = self.numlock_mask();
+        let mut desired = ResolvedGrabs::new(root.resource_id());
+        for &(mods, keysym) in bindings {
+            let Some(keycodes) = keymap.primary_keysym_to_keycodes.get(&keysym) else {
+                log::warn!("XCB: no keycode found for keysym 0x{keysym:x}");
+                continue;
+            };
+            let critical = (keysym == crate::backend::common_define::keys::KEY_Escape
+                && mods.is_empty())
+                || (keysym == crate::backend::common_define::keys::KEY_Return
+                    && mods == (Mods::ALT | Mods::CONTROL));
+            let base = mods_to_xcb(mods);
+            let combos = lock_modifier_combinations(base, x::ModMask::LOCK, numlock);
+            for &key in keycodes {
+                for modifiers in combos {
+                    desired.add(key, modifiers.bits() as u16, keysym, critical);
+                }
+            }
+        }
+        Ok(desired)
+    }
+
+    fn update_key_grabs(
+        &self,
+        root: WindowId,
+        bindings: &[(Mods, KeySym)],
+        replace: bool,
+    ) -> XcbResult<()> {
+        let mut requests = XcbGrabRequests(&self.conn);
+        let mut installed = self.passive_grabs.lock_safe();
+        if replace {
+            installed.replace(&mut requests, |_| self.resolve_key_grabs(root, bindings))?;
+        } else {
+            installed.add(&mut requests, |_| self.resolve_key_grabs(root, bindings))?;
+        }
+        self.conn.flush().map_err(xcb_err)
+    }
 }
 
 #[derive(Clone)]
@@ -5477,58 +5586,18 @@ struct XcbKeymap {
 
 impl KeyOps for XcbKeyOps {
     fn grab_keys(&self, root: WindowId, bindings: &[(Mods, KeySym)]) -> XcbResult<()> {
-        let root = self.ids.window(root)?;
-        let keymap = self.load_keymap()?;
-        let numlock = self.numlock_mask();
-        for &(mods, keysym) in bindings {
-            let Some(keycodes) = keymap.primary_keysym_to_keycodes.get(&keysym) else {
-                log::warn!("XCB: no keycode found for keysym 0x{keysym:x}");
-                continue;
-            };
-            let base = mods_to_xcb(mods);
-            let combos = lock_modifier_combinations(base, x::ModMask::LOCK, numlock);
-            for &key in keycodes {
-                for modifiers in combos {
-                    if let Err(err) = self.conn.send_and_check_request(&x::GrabKey {
-                        owner_events: false,
-                        grab_window: root,
-                        modifiers,
-                        key,
-                        pointer_mode: x::GrabMode::Async,
-                        keyboard_mode: x::GrabMode::Async,
-                    }) {
-                        if (keysym == crate::backend::common_define::keys::KEY_Escape
-                            && mods.is_empty())
-                            || (keysym == crate::backend::common_define::keys::KEY_Return
-                                && mods == (Mods::ALT | Mods::CONTROL))
-                        {
-                            return Err(BackendError::Message(format!(
-                                "Eva key grab failed: {err}"
-                            )));
-                        }
-                        log::warn!(
-                            "XCB grab_key failed (keysym=0x{:x}, keycode={}, mods=0x{:x}): {:?}",
-                            keysym,
-                            key,
-                            modifiers.bits(),
-                            err
-                        );
-                    }
-                }
-            }
-        }
-        self.conn.flush().map_err(xcb_err)?;
-        Ok(())
+        self.update_key_grabs(root, bindings, false)
     }
 
     fn clear_key_grabs(&self, root: WindowId) -> XcbResult<()> {
-        self.conn
-            .send_and_check_request(&x::UngrabKey {
-                key: 0,
-                grab_window: self.ids.window(root)?,
-                modifiers: x::ModMask::ANY,
-            })
-            .map_err(xcb_err)
+        let root = self.ids.window(root)?.resource_id();
+        self.passive_grabs
+            .lock_safe()
+            .clear_root(&mut XcbGrabRequests(&self.conn), root)
+    }
+
+    fn replace_key_grabs(&self, root: WindowId, bindings: &[(Mods, KeySym)]) -> XcbResult<()> {
+        self.update_key_grabs(root, bindings, true)
     }
 
     fn grab_keyboard(&self, root: WindowId) -> XcbResult<()> {
@@ -9099,15 +9168,8 @@ mod parity_tests {
 
     #[test]
     fn xcb_key_grabs_avoid_per_binding_keycode_vec() {
-        let key_ops_trait_impl = impl_body_after(XCB_BACKEND_SRC, "impl KeyOps for XcbKeyOps");
-        let grab_keys_start = key_ops_trait_impl
-            .find("fn grab_keys")
-            .expect("missing grab_keys");
-        let grab_keys_end = key_ops_trait_impl[grab_keys_start..]
-            .find("fn clear_key_grabs")
-            .map(|idx| grab_keys_start + idx)
-            .expect("missing clear_key_grabs after grab_keys");
-        let grab_keys_body = &key_ops_trait_impl[grab_keys_start..grab_keys_end];
+        let key_ops_impl = impl_body_after(XCB_BACKEND_SRC, "impl XcbKeyOps");
+        let grab_keys_body = impl_body_after(key_ops_impl, "fn resolve_key_grabs");
 
         assert!(
             !grab_keys_body.contains("collect::<Vec"),
@@ -9120,7 +9182,6 @@ mod parity_tests {
             "grab_keys should compute modifier combos once per binding and use the cached primary keysym index"
         );
 
-        let key_ops_impl = impl_body_after(XCB_BACKEND_SRC, "impl XcbKeyOps");
         assert!(
             key_ops_impl.contains("primary_keysym_to_keycodes")
                 && key_ops_impl.contains(".entry(primary)"),
