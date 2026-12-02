@@ -151,10 +151,22 @@ fn native_ordinary_copy_persists_history_and_reviews_the_exact_target() {
         "exact destination committed",
     );
     let status = &named_labels(window.upcast_ref(), "jwm-files-operation-status")[0];
+    let directory_status = &named_labels(window.upcast_ref(), "jwm-files-directory-status")[0];
+    let copied = format!(
+        "已复制：{} → {}",
+        crate::trash_ui::display_path(detour.join("../source").join(name).as_os_str()),
+        crate::trash_ui::display_path(target.as_os_str())
+    );
     action("win.paste-file");
     until(
-        || status.text().contains("已复制"),
-        "ordinary paste completed",
+        || {
+            // The completion notice precedes a directory refresh that blocks Paste.
+            status.text().as_str() == copied
+                && model.n_items() == 1
+                && model.native_name_at(0).as_deref() == Some(name)
+                && directory_status.text() == "1 项"
+        },
+        "ordinary paste completed and its exact destination snapshot committed",
     );
     assert_eq!(fs::read(target.join(name)).unwrap(), b"original content");
     action("win.paste-file");
