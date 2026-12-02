@@ -1,4 +1,4 @@
-name: Files search phase pilot
+name: Files search component profile
 
 on:
   pull_request:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      PILOT_OUT: /tmp/jwm-fp-${{ github.run_id }}
+      PROFILE_OUT: /tmp/jwm-fc-${{ github.run_id }}
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
     steps:
@@ -26,57 +26,47 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
-          components: rustfmt
-      - name: Validate receipt parser
-        run: python3 crates/jwm_files/tests/audit-native-file-phases.py --self-test
-      - name: Install isolated runner dependencies
+      - name: Install build dependencies
         timeout-minutes: 15
-        env:
-          JWM_CI_PREFETCH_CJK: '1'
-        run: >-
-          bash scripts/ci-install-deps.sh
-          libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
-          dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
-          gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
-          desktop-file-utils
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: crates/jwm_files -> target
           cache-on-failure: true
-      - name: Build exact combined release candidate
+      - name: Build exact combined release probe
         run: |
           git rev-parse HEAD
-          cargo fmt --manifest-path crates/jwm_files/Cargo.toml --all -- --check
-          cargo build --release --locked --manifest-path crates/jwm_files/Cargo.toml
-      - name: Run paired native 10K and 100K pilot
-        timeout-minutes: 10
+          cargo test --locked --release --no-run --message-format=json \
+            --manifest-path crates/jwm_files/Cargo.toml > "$RUNNER_TEMP/search-test-build.jsonl"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          events = [json.loads(line) for line in (Path(os.environ["RUNNER_TEMP"]) / "search-test-build.jsonl").read_text().splitlines()]
+          binaries = [event["executable"] for event in events if event.get("reason") == "compiler-artifact"
+                      and event.get("profile", {}).get("test") and event.get("executable")]
+          assert len(binaries) == 1, binaries
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              print("FILES_SEARCH_TEST_BINARY=" + binaries[0], file=stream)
+          PY
+      - name: Interleave walk, watch, build and attach on the same runner
+        timeout-minutes: 15
         run: |
-          wrapper="$RUNNER_TEMP/jwm-files-phases"
-          cat > "$wrapper" <<EOF
-          #!/bin/sh
-          export JWM_FILES_BENCHMARK_PHASES=1
-          exec "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" "\$@"
-          EOF
-          chmod +x "$wrapper"
+          mkdir -m 700 "$PROFILE_OUT"
           code=0
-          /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
-            --output "$PILOT_OUT" --jwm-binary "$wrapper" \
-            --apps jwm-files --files 10000 100000 --surfaces fresh --samples 2 --max-attempts 2 \
-            --build-label release --timeout-ms 25000 --post-validation-timeout-ms 15000 || code=$?
-          test "$code" -le 1
-          python3 crates/jwm_files/tests/audit-native-file-phases.py "$PILOT_OUT" > "$PILOT_OUT/phase-receipts.json"
-          cat "$PILOT_OUT/phase-receipts.json"
-      - name: Retain pilot evidence only
+          for size in 10000 100000; do
+            python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$PROFILE_OUT/corpus-$size" --files "$size"
+            python3 crates/jwm_files/tests/profile-search-index.py \
+              --manifest "$PROFILE_OUT/corpus-$size/manifest.json" \
+              --test-binary "$FILES_SEARCH_TEST_BINARY" --output "$PROFILE_OUT/components-$size" \
+              --samples 30 --timeout-seconds 30 --modes walk watch build attach || code=1
+          done
+          exit "$code"
+      - name: Preserve component receipts without the corpus
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: isolated-files-search-phase-pilot
+          name: isolated-files-search-component-profile
           retention-days: 7
           path: |
-            ${{ env.PILOT_OUT }}/index.json
-            ${{ env.PILOT_OUT }}/preflight.json
-            ${{ env.PILOT_OUT }}/phase-receipts.json
-            ${{ env.PILOT_OUT }}/*-fresh/*.json
-            ${{ env.PILOT_OUT }}/*-fresh/*.jsonl
-            ${{ env.PILOT_OUT }}/*-fresh/*.log
-            ${{ env.PILOT_OUT }}/*-fresh/*.png
+            ${{ env.PROFILE_OUT }}/components-*/**
+            ${{ env.PROFILE_OUT }}/corpus-*/manifest.json
