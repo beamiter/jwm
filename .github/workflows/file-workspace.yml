@@ -314,7 +314,10 @@ jobs:
         run: |
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-            cargo test --locked index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode -- --exact --ignored --nocapture
+            bash -c '
+              export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+              exec cargo test --locked index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode -- --exact --ignored --nocapture
+            '
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked index_native_name_acceptance::native_stale_pagination_recovers_first_page_without_rebinding_selection -- --exact --ignored --nocapture
