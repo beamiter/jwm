@@ -1,0 +1,25 @@
+{
+  "cpu": "Intel(R) Xeon(R) 6973P-C",
+  "logical_cpus": 4,
+  "memory_kib": 16366480,
+  "kernel": "7.0.0-1020-azure",
+  "architecture": "x86_64",
+  "os": "Ubuntu 24.04.5 LTS",
+  "filesystem": "ext2/ext3",
+  "display": "private-Xvfb-X11-1600x1000x24",
+  "machine": "setup-412ee7f65968476b7bf1",
+  "filesystem_probe": {
+    "argv": [
+      "stat",
+      "-f",
+      "-c",
+      "%T",
+      "/tmp/jwm-sb-46786130615"
+    ],
+    "returncode": 0,
+    "stdout": "ext2/ext3\n",
+    "stderr": ""
+  },
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "note": "Hardware/setup fingerprint; no hostname, machine-id, user identity or environment dump."
+}

@@ -1,0 +1,69 @@
+{
+  "schema": "jwm-search-trial-summary-1",
+  "file_count": 10000,
+  "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+  "require_comparative": true,
+  "evidence_check_scope": "Receipt file containment and SHA256 only; recording semantics require review.",
+  "cohorts": [
+    {
+      "cohort": {
+        "app": "Nautilus",
+        "app_version": "unidentified-package:sha256:ceded31688a6ca89274b68344ee0ea5ebba29acb44fe45df965da95a53c691ae",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "machine": "setup-49c90c4d6866dbd04820",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v1",
+        "run_id": "search-20261202T010409Z-b5c141f8"
+      },
+      "recorded": 1,
+      "attempted": 0,
+      "passed": 0,
+      "failed_attempts": 0,
+      "error_rate": null,
+      "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+      "timeouts": 0,
+      "unsupported": 0,
+      "not_run": 1,
+      "outcome_counts": {
+        "not_run": 1
+      },
+      "failures": [
+        {
+          "trial": "search-20261202T010409Z-b5c141f8-preflight",
+          "reason": "not_run",
+          "detail": "preflight-only requested; no graphical trial attempted; missing or blocked capabilities: system-python-gi-atspi, private-unix-socket"
+        }
+      ],
+      "all_trials_passed": false,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 0,
+        "projects/beta/records/机房交接.txt": 0
+      },
+      "has_30_verified_observations": false,
+      "has_15_observations_per_target": false,
+      "receipt_integrity_checked": true,
+      "comparative_ready": false,
+      "comparative_issues": [
+        "fewer-than-30-successful-observed-trials",
+        "fewer-than-15-successes-for-each-duplicate"
+      ],
+      "first_correct_ms": null,
+      "both_correct_ms": null,
+      "verified_open_ms": null,
+      "actions": null,
+      "index_prep_ms": null,
+      "index_prep_ms_all_attempts": null
+    }
+  ]
+}

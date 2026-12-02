@@ -1,0 +1,230 @@
+{
+  "schema": "jwm-search-posthoc-visual-and-geometry-review-2",
+  "run_id": 46799208311,
+  "source_commit": "cb251428cd2c97a6883687f5845ec524307cc91c",
+  "original_artifact_modified": false,
+  "source_audit": "independent-audit/audit.json",
+  "source_audit_sha256": "db0137b023995ca61ff61aeae1f5c8c45adabe685f2d164e1e0f8f08969d182d",
+  "capture_references": 871,
+  "unique_original_pngs": 134,
+  "unique_endpoint_pngs_ocr": 115,
+  "whole_page_ocr_misses": 122,
+  "whole_page_misses_by_phase": {
+    "formal": 120,
+    "pilot": 2
+  },
+  "whole_page_misses_resolved_by_original_pixel_region_ocr": 122,
+  "opened_payload_ocr_supported_by_phase": {
+    "formal": 300,
+    "pilot": 6
+  },
+  "manual_full_original_png_representatives": [
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "sha256": "d3dc8715be308e0101436484d41fa0bc96ae7bd4a248609dc97b32b0b7c7be39",
+      "review": "Original PNG shows both complete alpha/beta relative paths and the identical target basename without ellipsis. All corresponding result-region pixels are byte-identical after RGB decoding.",
+      "review_region": [
+        0,
+        75,
+        690,
+        210
+      ],
+      "region_rgb_sha256": "315e914ba8404d844f444eb65f7c2271e7b086eb9849089028d623d04f3d58e2",
+      "matching_unique_pngs": 35,
+      "matching_frame_references": 62
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-017-first-and-both.png",
+      "sha256": "4d6936a8449f655a841fa3c6908553bde811c5e7022da7fbbe0d522f8bd0a5c4",
+      "review": "Original PNG shows both complete alpha/beta relative paths and the identical target basename without ellipsis. All corresponding result-region pixels are byte-identical after RGB decoding.",
+      "review_region": [
+        0,
+        75,
+        690,
+        210
+      ],
+      "region_rgb_sha256": "a5dbdb176be713009d642e5ae49449d6846f224e140bffbe3ef348b705890fd2",
+      "matching_unique_pngs": 3,
+      "matching_frame_references": 3
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-first-and-both.png",
+      "sha256": "2e9392c9ed10fe3c9fb4b4303043610e71b0fbe703896f8b28751942582a009a",
+      "review": "Both identical filenames and complete absolute Location paths are readable, without ellipsis."
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-001-first-and-both.png",
+      "sha256": "41b236db6c00282094ed7d837524884bbf3a49a640c8fdd38b1383e1325db0df",
+      "review": "Both identical filenames and complete absolute Location paths are readable, without ellipsis."
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-first-and-both.png",
+      "sha256": "078cf1e8bc8d37150a6c9731a7b5e5dc9b76a6972c1806262ddc28c72da9a6e7",
+      "review": "Both complete filename/relative-parent pairs are readable. The pale selected alpha row is visible despite the whole-page OCR miss."
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-complete-results.png",
+      "sha256": "e3378cfa83207818e167edfd83825d549bebadf6280c8b7e59148c5b7bd7a302",
+      "review": "Both complete parent labels remain readable; beta is selected."
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-002-complete-results.png",
+      "sha256": "3020d4c27e39bca982b63c2bdf05296e880b8eecc0f3d74531afead8291fce86",
+      "review": "Both complete parent labels remain readable; alpha is selected."
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "sha256": "890e2b923359a92315f9f41381939f4838f643ff81553843c03248f6c61923f9",
+      "review": "Both full Location values are readable; the blue selected row uses white text omitted by region OCR. No distinguishing path component is clipped."
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "sha256": "8473630cbe1975621c67a32bdf38b95d0a97ebbbf2f2cb35e691c6339fc14ed0",
+      "review": "Both full Location values are readable; the blue selected row uses white text omitted by region OCR. No distinguishing path component is clipped."
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-001-complete-results.png",
+      "sha256": "8dd3e18de9468c4b0052ec5f76ce019b7d5c440a23bff5ee5dc957f455637054",
+      "review": "Both full Location values are readable; the blue selected row uses white text omitted by region OCR. No distinguishing path component is clipped."
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-002-complete-results.png",
+      "sha256": "fdf050db42a824da319bdf09ed5db84a6107e086e04ed6668a31882339b7756e",
+      "review": "Both full Location values are readable; the blue selected row uses white text omitted by region OCR. No distinguishing path component is clipped."
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-001-opened.png",
+      "sha256": "c86dd5f0176f57061229dac87b30aeca89258a257256bb5a9bec491e4373b3f6",
+      "review": "Original viewer shows the complete beta-proof-7193 payload and the correct absolute beta path."
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-opened.png",
+      "sha256": "9331d36f5dd55d4fe017332bb563c5a17af52219dcfba1262df589a14ba4d447",
+      "review": "Original viewer shows the complete beta-proof-7193 payload and the correct absolute beta path."
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-opened.png",
+      "sha256": "c8887d5970e444473e4aef4b043e199e6dd851e24749a2fb52d1f8f45e84bcf9",
+      "review": "Original viewer shows the complete beta-proof-7193 payload and the correct absolute beta path."
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-002-opened.png",
+      "sha256": "e9ec96b70dea6b7d7040279d423035a7cdf1e1b3a1b7d7eba0361b2ef724a5b0",
+      "review": "Original viewer shows the complete alpha-proof-4701 payload and the correct absolute alpha path."
+    }
+  ],
+  "jwm_result_region_pixel_groups": [
+    {
+      "rgb_sha256": "315e914ba8404d844f444eb65f7c2271e7b086eb9849089028d623d04f3d58e2",
+      "unique_pngs": 35,
+      "frame_references": 62,
+      "representative_source": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png"
+    },
+    {
+      "rgb_sha256": "a5dbdb176be713009d642e5ae49449d6846f224e140bffbe3ef348b705890fd2",
+      "unique_pngs": 3,
+      "frame_references": 3,
+      "representative_source": "07-jwm-files-100000-fresh/jwm-files-fresh-017-first-and-both.png"
+    }
+  ],
+  "jwm_result_region_box": [
+    0,
+    75,
+    690,
+    210
+  ],
+  "jwm_frame_references_covered_by_original_pixel_equality": 65,
+  "region_ocr_source": "region-ocr/region-ocr-check.json",
+  "region_ocr_source_sha256": "00a336f26e3fbb30a7294cb0df116b324433911e2336363db5d82e23048b3630",
+  "manual_region_resolutions": [
+    {
+      "region_rgb_sha256": "32b780c714a5808263c470b31180f4cbfa70349d10c0a1c03beabbf6e542d2d3",
+      "representative_original_png": "01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "890e2b923359a92315f9f41381939f4838f643ff81553843c03248f6c61923f9",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "78079aa0d99ff9addb52ae0833eeb36e5eb4bdffc30504339b444d7df3ef7058",
+      "representative_original_png": "01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "8473630cbe1975621c67a32bdf38b95d0a97ebbbf2f2cb35e691c6339fc14ed0",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "6683e843ec37599caee5fd5065ba66919fd93e6bc302b63deb85d63d06a305a7",
+      "representative_original_png": "08-nemo-100000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "8dd3e18de9468c4b0052ec5f76ce019b7d5c440a23bff5ee5dc957f455637054",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "213cf8a84df339ebba8f1a90d223e8ba38565636070fb1114273ccdaa76c95f1",
+      "representative_original_png": "08-nemo-100000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "fdf050db42a824da319bdf09ed5db84a6107e086e04ed6668a31882339b7756e",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "1140d251f537c27f1029a75bbd03c517e44fa36ffc7a37b91522ecac84ceec62",
+      "representative_original_png": "pilot/01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "2478c5bdba5b0f27b1d165a90ed4f1ef1abade546a6b665e1d391ec480727118",
+      "matching_frame_references": 1,
+      "source_phase_counts": {
+        "pilot": 1
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": true
+    },
+    {
+      "region_rgb_sha256": "b12aeca34b76253522b9784c864dc338b81b890e26df5009b1a723c638b3b90d",
+      "representative_original_png": "pilot/01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "e9774a09a1ad78203eef92122c6b09a3e384c0e0101279ebda337c9712127447",
+      "matching_frame_references": 1,
+      "source_phase_counts": {
+        "pilot": 1
+      },
+      "resolution": "Both full alpha/beta parent paths are readable in the original PNG. OCR omitted the white text on the selected blue row. No original pixels or outcomes were changed.",
+      "coverage": "All listed references have exactly identical decoded region size and RGB pixels; their representative original full PNG was directly inspected.",
+      "prior_pilot_review": true
+    }
+  ],
+  "independent_geometry_review": {
+    "file": "independent-geometry-review.json",
+    "sha256": "eab4100c393f93fdc7caf3583936f579c0c7a37689facd86d8a6263d9fdcc675",
+    "checked_formal": 300,
+    "checked_pilot": 6,
+    "driver_ready_flags_used_as_proof": false
+  },
+  "formal_successes_visually_supported": 300,
+  "pilot_successes_visually_supported": 6,
+  "unresolved_visual_reviews": 0,
+  "formal_evidence_rejections": 0,
+  "limits": [
+    "OCR and manual image inspection are post-hoc evidence checks, not physical display timing.",
+    "Direct original-image inspection, full-image OCR, and exact decoded-region equivalence are distinct coverage methods; this report does not claim every whole PNG was manually inspected.",
+    "This report does not create new GUI measurements, alter original CI OCR status, or change any original receipt.",
+    "Pilot six, reuse warmups four, and worker component sixty do not increase formal sample counts."
+  ]
+}

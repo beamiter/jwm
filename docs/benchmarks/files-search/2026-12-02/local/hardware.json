@@ -1,0 +1,25 @@
+{
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "logical_cpus": 9,
+  "memory_kib": 10206448,
+  "kernel": "6.18.64",
+  "architecture": "x86_64",
+  "os": "Debian GNU/Linux 13 (trixie)",
+  "filesystem": "ext2/ext3",
+  "display": "private-Xvfb-X11-1600x1000x24",
+  "machine": "setup-49c90c4d6866dbd04820",
+  "filesystem_probe": {
+    "argv": [
+      "stat",
+      "-f",
+      "-c",
+      "%T",
+      "/workspace/scratch/8973b78a6cf0/search-local-20261202"
+    ],
+    "returncode": 0,
+    "stdout": "ext2/ext3\n",
+    "stderr": ""
+  },
+  "python": "3.13.5 (main, Aug 10 2026, 12:06:59) [GCC 14.2.0]",
+  "note": "Hardware/setup fingerprint; no hostname, machine-id, user identity or environment dump."
+}

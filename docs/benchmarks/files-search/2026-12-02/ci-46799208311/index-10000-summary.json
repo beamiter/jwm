@@ -1,0 +1,83 @@
+{
+  "schema": "jwm-search-index-profile-1",
+  "file_count": 10000,
+  "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+  "test_binary_sha256": "c46f238908d21eb85e95d046f15efc255750065b0b87f470b4329519c89da151",
+  "planned_per_mode": 30,
+  "modes": [
+    "attach"
+  ],
+  "os_cache": "unknown",
+  "index_state": "fresh-process-no-reusable-index",
+  "clock": "Rust Instant inside existing index_worker::tests::search_build_breakdown",
+  "scope": "component diagnostic; excludes input, paint, result selection and content open",
+  "mode_order": "rotate starting mode each repetition; no system cache dropping",
+  "resource_schema": "jwm-search-index-process-resource-1",
+  "resource_fields": {
+    "process_user_cpu_ms": "whole-process user CPU milliseconds",
+    "process_system_cpu_ms": "whole-process system CPU milliseconds",
+    "process_peak_rss_kib": "whole-process maximum RSS; Linux KiB, not growth above baseline"
+  },
+  "resource_method": "os.wait4 on each individual child; no RUSAGE_CHILDREN maxrss differencing",
+  "resource_statistics": "P50 and nearest-rank P95; successful trials and all attempts reported separately; unavailable values remain null",
+  "persistent_disk_cost": null,
+  "persistent_disk_cost_reason": "No independent persistent index file size or write-byte measurement was performed.",
+  "source_properties": {
+    "sqlite_storage": "in-memory SQLite is a source property, not a measured zero disk cost",
+    "sources": [
+      "crates/jwm_files/src/index_worker/cache.rs: RootIndex::new",
+      "crates/jwm_file_index/src/lib.rs: NameIndex::memory uses Connection::open_in_memory"
+    ],
+    "qualification": "build/attach use the in-memory index; walk/watch do not construct it"
+  },
+  "cohorts": [
+    {
+      "mode": "attach",
+      "attempted": 30,
+      "passed": 30,
+      "failed": 0,
+      "p50_ms": 189.2065,
+      "p95_ms": 190.755,
+      "has_30_valid_observations": true,
+      "process_resources_successful": {
+        "process_user_cpu_ms": {
+          "count": 30,
+          "p50": 171.115,
+          "p95_nearest_rank": 179.85099999999997
+        },
+        "process_system_cpu_ms": {
+          "count": 30,
+          "p50": 28.076,
+          "p95_nearest_rank": 33.09
+        },
+        "process_peak_rss_kib": {
+          "count": 30,
+          "p50": 34940.0,
+          "p95_nearest_rank": 34940
+        }
+      },
+      "process_resources_all_attempts": {
+        "process_user_cpu_ms": {
+          "count": 30,
+          "p50": 171.115,
+          "p95_nearest_rank": 179.85099999999997
+        },
+        "process_system_cpu_ms": {
+          "count": 30,
+          "p50": 28.076,
+          "p95_nearest_rank": 33.09
+        },
+        "process_peak_rss_kib": {
+          "count": 30,
+          "p50": 34940.0,
+          "p95_nearest_rank": 34940
+        }
+      },
+      "has_30_resource_observations": {
+        "process_user_cpu_ms": true,
+        "process_system_cpu_ms": true,
+        "process_peak_rss_kib": true
+      }
+    }
+  ]
+}

@@ -240,9 +240,10 @@ as setup evidence. The declared timing method is
 `xtest-to-atspi-visible-and-x11-capture-v3`. Input is submitted as soon as the
 search field is editable; in JWM it may overlap index construction through
 the application's queued-search behavior. The driver does not wait for
-index readiness before typing. PNG encoding, evidence hashing and JSON writes
-are deferred until the task clock has stopped. Pixel acquisition and AT-SPI
-observation stay within the interval; each snapshot's duration and node count
+index readiness before typing. PNG encoding and the hashing/writing of
+screenshot and accessibility-tree artifacts are deferred until the task clock
+has stopped. The viewer computes the actual opened-content SHA256 within the
+task interval. Pixel acquisition and AT-SPI observation stay within the interval; each snapshot's duration and node count
 and the aggregate observation cost are retained, without subtracting any
 overlapping work from the measured latency. A shared frame can prove both the
 first and both-results boundaries at the same timestamp.
@@ -290,10 +291,12 @@ these differences. The runner uses `on-demand-no-background-index` and
 claims. OS cache stays `unknown`, and the runner never drops system caches.
 
 An independent index preparation cost is `null` with a reason unless a separate
-readiness boundary was actually measured. On-demand work remains included in
-the query interval. Never infer zero index cost from a missing preparation
-measurement, and never subtract overlapping worker microbenchmarks from this
-end-to-end latency.
+readiness boundary was actually measured. The on-demand work needed to reach
+two usable paths and verified open is included in the task interval. Remaining streaming search and the complete-set
+audit may continue after that endpoint; their full CPU or preparation cost is
+not independently measured here. Never infer zero index cost from a missing
+preparation measurement, and never subtract overlapping worker microbenchmarks
+from this end-to-end latency.
 
 ### Evidence, statistics and qualification
 
@@ -482,8 +485,11 @@ The GTK 4 adapter retains raw window/screen extents, the actual X11 top-level
 origin and CSD frame extents when deriving screen coordinates. The selected
 row and native open result must confirm that the input reached the intended
 control. A visible accessible path alone is insufficient if the actual pixels
-are ellipsized. All application windows use the same 1600×1000 size; Nemo's
-Name/Location divider is adjusted with real pointer input during setup so the
+are ellipsized. The private framebuffer and the primary file-manager windows
+use the same 1600×1000 size. Native dialogs, including JWM's modal search panel,
+retain the application's own size; their actual X11 geometry is saved in the
+trace and is not described as identical across apps. Nemo's Name/Location
+divider is adjusted with real pointer input during setup so the
 two directory paths can be distinguished. Renderer configuration is included
 in the hardware/setup fingerprint; `GSK_RENDERER=cairo` is a requested runtime
 configuration, not a claim of independently measured rendering internals.

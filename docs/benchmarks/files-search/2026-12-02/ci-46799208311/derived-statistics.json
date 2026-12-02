@@ -1,0 +1,1773 @@
+{
+  "schema": "jwm-search-derived-report-1",
+  "run_id": "search-20261202T031221Z-55e6e975",
+  "phase": "formal",
+  "source_commit": "cb251428cd2c97a6883687f5845ec524307cc91c",
+  "index_sha256": "e5138d9d6704704c40e4335973840bd51bef42b9818145aad015f910a5daf348",
+  "validator_source_sha256": "1c0b137aa14c3416de4082fbedfce6653923a95f6dc4e2e3561399a8bd8da997",
+  "hardware": {
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
+    "logical_cpus": 4,
+    "memory_kib": 16078388,
+    "kernel": "7.0.0-1018-aws",
+    "architecture": "x86_64",
+    "os": "Ubuntu 24.04.5 LTS",
+    "filesystem": "ext2/ext3",
+    "display": "private-Xvfb-X11-1600x1000x24",
+    "renderer_configuration": {
+      "GDK_BACKEND": "x11",
+      "GSK_RENDERER": "cairo"
+    },
+    "machine": "setup-836be1e619188bb38731",
+    "filesystem_probe": {
+      "argv": [
+        "stat",
+        "-f",
+        "-c",
+        "%T",
+        "/tmp/jwm-sb-46799208311"
+      ],
+      "returncode": 0,
+      "stdout": "ext2/ext3\n",
+      "stderr": ""
+    },
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "note": "Hardware/setup fingerprint; no hostname, machine-id, user identity or environment dump."
+  },
+  "applications": {
+    "jwm-files": {
+      "app": "JWM Files",
+      "binary": "/home/runner/work/jwm/jwm/crates/jwm_files/target/release/jwm-files",
+      "available": true,
+      "build": "release",
+      "binary_sha256": "3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+      "source_commit": "cb251428cd2c97a6883687f5845ec524307cc91c",
+      "app_version": "cb251428cd2c97a6883687f5845ec524307cc91c:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+      "source_binding": "Checkout commit plus binary hash; build provenance must be retained separately."
+    },
+    "nemo": {
+      "app": "Nemo",
+      "binary": "/usr/bin/nemo",
+      "available": true,
+      "build": "distribution-release",
+      "binary_sha256": "384eb85cf45b33c4cc1087499088bcdd7e6beba39d81ce3ccb937fa046cad943",
+      "package_probe": {
+        "argv": [
+          "dpkg-query",
+          "--show",
+          "--showformat=${Package} ${Version}\\n",
+          "nemo"
+        ],
+        "returncode": 0,
+        "stdout": "nemo 6.0.2-1ubuntu2\n",
+        "stderr": ""
+      },
+      "app_version": "nemo 6.0.2-1ubuntu2"
+    },
+    "nautilus": {
+      "app": "Nautilus",
+      "binary": "/usr/bin/nautilus",
+      "available": true,
+      "build": "distribution-release",
+      "binary_sha256": "76bd46906e2d29ec3b3c0f9139db07a39fbeaf00437845bd61533923803871d7",
+      "package_probe": {
+        "argv": [
+          "dpkg-query",
+          "--show",
+          "--showformat=${Package} ${Version}\\n",
+          "nautilus"
+        ],
+        "returncode": 0,
+        "stdout": "nautilus 1:46.4-0ubuntu0.2\n",
+        "stderr": ""
+      },
+      "app_version": "nautilus 1:46.4-0ubuntu0.2"
+    }
+  },
+  "planned_samples_per_state": 30,
+  "planned_states": 12,
+  "unfinished_states": [],
+  "states": [
+    {
+      "directory": "00-jwm-files-10000-fresh",
+      "app": "JWM Files",
+      "file_count": 10000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "JWM Files",
+        "app_version": "cb251428cd2c97a6883687f5845ec524307cc91c:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-reveal-then-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 273.7786265,
+          "p95_nearest_rank": 288.048709,
+          "min": 264.842768,
+          "max": 397.962419
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 276.4296075,
+          "p95_nearest_rank": 369.666688,
+          "min": 264.842768,
+          "max": 397.962419
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 937.4915060000001,
+          "p95_nearest_rank": 1051.103746,
+          "min": 916.384625,
+          "max": 1056.657638
+        },
+        "actions": {
+          "count": 30,
+          "p50": 7.0,
+          "p95_nearest_rank": 7,
+          "min": 7,
+          "max": 7
+        },
+        "post_validation_actions": null,
+        "post_validation_ms": null,
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 395.48425399999996,
+          "p95_nearest_rank": 482.658476,
+          "min": 362.86537200000004,
+          "max": 494.750173
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 6.0,
+          "p95_nearest_rank": 7,
+          "min": 6,
+          "max": 7
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.421438636817939,
+          "p95_nearest_rank": 0.4567784858997064,
+          "min": 0.39095656868668965,
+          "max": 0.47069585174896716
+        }
+      },
+      "same_frame_first_and_both": 28,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 40.40236874200002,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "ee6153b59c74f9d49a530f2b630f17cbda963a21a414bac1802c8bad3135e7bf",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "01-nemo-10000-fresh",
+      "app": "Nemo",
+      "file_count": 10000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "Nemo",
+        "app_version": "nemo 6.0.2-1ubuntu2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 839.047714,
+          "p95_nearest_rank": 928.26596,
+          "min": 727.023421,
+          "max": 936.794661
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 839.047714,
+          "p95_nearest_rank": 928.26596,
+          "min": 727.023421,
+          "max": 936.794661
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1070.9943910000002,
+          "p95_nearest_rank": 1170.322004,
+          "min": 944.959379,
+          "max": 1180.993309
+        },
+        "actions": {
+          "count": 30,
+          "p50": 5.0,
+          "p95_nearest_rank": 5,
+          "min": 5,
+          "max": 5
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 374.0032185,
+          "p95_nearest_rank": 392.405622,
+          "min": 326.519088,
+          "max": 397.88995
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 707.8526830000001,
+          "p95_nearest_rank": 805.139233,
+          "min": 602.050467,
+          "max": 811.8187
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 6.0,
+          "p95_nearest_rank": 6,
+          "min": 6,
+          "max": 6
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.6698960741051319,
+          "p95_nearest_rank": 0.6879638511863782,
+          "min": 0.6244148411168511,
+          "max": 0.6885005600754068
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 70.817134442,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "809f1da37bd640e49c09f7ca62dfddd3b9c5b213e405bbb04e35391706df02b5",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "02-nautilus-10000-fresh",
+      "app": "Nautilus",
+      "file_count": 10000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "Nautilus",
+        "app_version": "nautilus 1:46.4-0ubuntu0.2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1234.5720295,
+          "p95_nearest_rank": 1383.548085,
+          "min": 1157.41558,
+          "max": 1393.568659
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1234.5720295,
+          "p95_nearest_rank": 1383.548085,
+          "min": 1157.41558,
+          "max": 1393.568659
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1476.1667905,
+          "p95_nearest_rank": 1620.627254,
+          "min": 1394.710667,
+          "max": 1630.59589
+        },
+        "actions": {
+          "count": 30,
+          "p50": 4.0,
+          "p95_nearest_rank": 4,
+          "min": 4,
+          "max": 4
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 430.61826,
+          "p95_nearest_rank": 463.135213,
+          "min": 403.099342,
+          "max": 463.798979
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1128.8326355,
+          "p95_nearest_rank": 1253.315488,
+          "min": 1050.879841,
+          "max": 1264.224626
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 6.0,
+          "p95_nearest_rank": 7,
+          "min": 6,
+          "max": 7
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.7634632392390678,
+          "p95_nearest_rank": 0.7743508087853984,
+          "min": 0.7534751585864223,
+          "max": 0.7753144931574677
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 82.53569214100003,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "cb98697505c60bc9f1d0824badeb1db710fc13672e4ee59145146b887f959b32",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "03-nemo-10000-reused",
+      "app": "Nemo",
+      "file_count": 10000,
+      "surface": "reused",
+      "cohort": {
+        "app": "Nemo",
+        "app_version": "nemo 6.0.2-1ubuntu2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 822.2330870000001,
+          "p95_nearest_rank": 904.351267,
+          "min": 728.584103,
+          "max": 914.557941
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 822.2330870000001,
+          "p95_nearest_rank": 904.351267,
+          "min": 728.584103,
+          "max": 914.557941
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1062.4749615,
+          "p95_nearest_rank": 1138.032502,
+          "min": 944.982323,
+          "max": 1147.435368
+        },
+        "actions": {
+          "count": 30,
+          "p50": 5.0,
+          "p95_nearest_rank": 5,
+          "min": 5,
+          "max": 5
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 362.598205,
+          "p95_nearest_rank": 394.021969,
+          "min": 328.666047,
+          "max": 396.081025
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 697.7484469999999,
+          "p95_nearest_rank": 782.260187,
+          "min": 606.161531,
+          "max": 791.5730980000001
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 6.0,
+          "p95_nearest_rank": 6,
+          "min": 6,
+          "max": 6
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.6627987564048295,
+          "p95_nearest_rank": 0.6935594826235281,
+          "min": 0.6247798342474606,
+          "max": 0.6999303333435297
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 76.03069910500017,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "7f9f1db6c31b7bd231a826bcb8e27c9f4bd9adeecc4060f3f35fdefa9f8c9b3c",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "04-nautilus-10000-reused",
+      "app": "Nautilus",
+      "file_count": 10000,
+      "surface": "reused",
+      "cohort": {
+        "app": "Nautilus",
+        "app_version": "nautilus 1:46.4-0ubuntu0.2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1139.60193,
+          "p95_nearest_rank": 1332.435168,
+          "min": 1081.754803,
+          "max": 1350.896685
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1139.60193,
+          "p95_nearest_rank": 1332.435168,
+          "min": 1081.754803,
+          "max": 1350.896685
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1383.230008,
+          "p95_nearest_rank": 1571.348267,
+          "min": 1323.987211,
+          "max": 1592.07415
+        },
+        "actions": {
+          "count": 30,
+          "p50": 4.0,
+          "p95_nearest_rank": 4,
+          "min": 4,
+          "max": 4
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 437.664411,
+          "p95_nearest_rank": 463.100043,
+          "min": 419.713174,
+          "max": 468.861322
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1036.6644795,
+          "p95_nearest_rank": 1202.469555,
+          "min": 982.08983,
+          "max": 1223.38465
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 6.0,
+          "p95_nearest_rank": 7,
+          "min": 6,
+          "max": 7
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.7498789011075608,
+          "p95_nearest_rank": 0.7652470049149199,
+          "min": 0.741261741293171,
+          "max": 0.7684219042184688
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 99.12525378600003,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "22402f55f3c125381dbfab71354ef7203e40947d28cc038d7675ce1527cab13c",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "05-jwm-files-10000-reused",
+      "app": "JWM Files",
+      "file_count": 10000,
+      "surface": "reused",
+      "cohort": {
+        "app": "JWM Files",
+        "app_version": "cb251428cd2c97a6883687f5845ec524307cc91c:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-reveal-then-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 1,
+      "attempted": 0,
+      "total_attempted": 0,
+      "passed": 0,
+      "failed_attempts": 0,
+      "error_rate": null,
+      "outcome_counts": {
+        "unsupported": 1
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 0,
+        "projects/beta/records/机房交接.txt": 0
+      },
+      "comparative_ready": false,
+      "comparative_issues": [
+        "fewer-than-30-successful-observed-trials",
+        "fewer-than-15-successes-for-each-duplicate"
+      ],
+      "metrics": {
+        "first_correct_ms": null,
+        "both_correct_ms": null,
+        "verified_open_ms": null,
+        "actions": null,
+        "post_validation_actions": null,
+        "post_validation_ms": null,
+        "observer_snapshot_ms_total": null,
+        "observer_snapshot_count": null,
+        "observer_snapshot_share_of_open": null
+      },
+      "same_frame_first_and_both": 0,
+      "process": {
+        "returncode": 1,
+        "elapsed_s": 0.16407552999999098,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "reused",
+            "returncode": 1,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "b3331d749a1e7ae0c433ba943dfc1bebbf3847ea37d06e1fd2eb12aeef445efd",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "reused",
+            "returncode": 1,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "06-nautilus-100000-fresh",
+      "app": "Nautilus",
+      "file_count": 100000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "Nautilus",
+        "app_version": "nautilus 1:46.4-0ubuntu0.2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1819.9735165,
+          "p95_nearest_rank": 1879.228233,
+          "min": 1743.415962,
+          "max": 1880.434685
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1819.9735165,
+          "p95_nearest_rank": 1879.228233,
+          "min": 1743.415962,
+          "max": 1880.434685
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 2058.8430055,
+          "p95_nearest_rank": 2118.191148,
+          "min": 1983.913385,
+          "max": 2123.558548
+        },
+        "actions": {
+          "count": 30,
+          "p50": 4.0,
+          "p95_nearest_rank": 4,
+          "min": 4,
+          "max": 4
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 435.634796,
+          "p95_nearest_rank": 449.630024,
+          "min": 412.835697,
+          "max": 450.621954
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1639.0665085,
+          "p95_nearest_rank": 1696.965356,
+          "min": 1554.05398,
+          "max": 1702.679156
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 9.0,
+          "p95_nearest_rank": 9,
+          "min": 9,
+          "max": 9
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.7963702952227414,
+          "p95_nearest_rank": 0.8018046677373738,
+          "min": 0.7785514232717201,
+          "max": 0.802404635914845
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 99.82537413299997,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "cb98697505c60bc9f1d0824badeb1db710fc13672e4ee59145146b887f959b32",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "07-jwm-files-100000-fresh",
+      "app": "JWM Files",
+      "file_count": 100000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "JWM Files",
+        "app_version": "cb251428cd2c97a6883687f5845ec524307cc91c:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-reveal-then-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 2367.1537989999997,
+          "p95_nearest_rank": 2413.437513,
+          "min": 2290.205557,
+          "max": 2416.097312
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 2370.5491505,
+          "p95_nearest_rank": 2413.437513,
+          "min": 2290.205557,
+          "max": 2416.097312
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 3035.0135855,
+          "p95_nearest_rank": 3077.513937,
+          "min": 2965.381598,
+          "max": 3084.66389
+        },
+        "actions": {
+          "count": 30,
+          "p50": 7.0,
+          "p95_nearest_rank": 7,
+          "min": 7,
+          "max": 7
+        },
+        "post_validation_actions": null,
+        "post_validation_ms": null,
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1815.8029125,
+          "p95_nearest_rank": 1845.476121,
+          "min": 1759.555297,
+          "max": 1851.960192
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 33.0,
+          "p95_nearest_rank": 33,
+          "min": 32,
+          "max": 33
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.5971721979488227,
+          "p95_nearest_rank": 0.6017715045038315,
+          "min": 0.5903814468527374,
+          "max": 0.6030166106235266
+        }
+      },
+      "same_frame_first_and_both": 29,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 102.9708558650002,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "ee6153b59c74f9d49a530f2b630f17cbda963a21a414bac1802c8bad3135e7bf",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "08-nemo-100000-fresh",
+      "app": "Nemo",
+      "file_count": 100000,
+      "surface": "fresh",
+      "cohort": {
+        "app": "Nemo",
+        "app_version": "nemo 6.0.2-1ubuntu2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "fresh",
+        "index_state": "on-demand-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1590.7468035000002,
+          "p95_nearest_rank": 1700.07776,
+          "min": 1469.057497,
+          "max": 1715.013452
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1590.7468035000002,
+          "p95_nearest_rank": 1700.07776,
+          "min": 1469.057497,
+          "max": 1715.013452
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1821.7311525,
+          "p95_nearest_rank": 1942.401629,
+          "min": 1693.780994,
+          "max": 1952.221399
+        },
+        "actions": {
+          "count": 30,
+          "p50": 5.0,
+          "p95_nearest_rank": 5,
+          "min": 5,
+          "max": 5
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 371.1001895,
+          "p95_nearest_rank": 393.826994,
+          "min": 322.074469,
+          "max": 394.426173
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1331.0201235,
+          "p95_nearest_rank": 1444.198532,
+          "min": 1215.030896,
+          "max": 1460.841104
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 11.0,
+          "p95_nearest_rank": 11,
+          "min": 11,
+          "max": 12
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.730584363129724,
+          "p95_nearest_rank": 0.7490435232138742,
+          "min": 0.7103399768586357,
+          "max": 0.7540507039300167
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 93.40806347000012,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "809f1da37bd640e49c09f7ca62dfddd3b9c5b213e405bbb04e35391706df02b5",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "fresh",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "09-jwm-files-100000-reused",
+      "app": "JWM Files",
+      "file_count": 100000,
+      "surface": "reused",
+      "cohort": {
+        "app": "JWM Files",
+        "app_version": "cb251428cd2c97a6883687f5845ec524307cc91c:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-reveal-then-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 1,
+      "attempted": 0,
+      "total_attempted": 0,
+      "passed": 0,
+      "failed_attempts": 0,
+      "error_rate": null,
+      "outcome_counts": {
+        "unsupported": 1
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 0,
+        "projects/beta/records/机房交接.txt": 0
+      },
+      "comparative_ready": false,
+      "comparative_issues": [
+        "fewer-than-30-successful-observed-trials",
+        "fewer-than-15-successes-for-each-duplicate"
+      ],
+      "metrics": {
+        "first_correct_ms": null,
+        "both_correct_ms": null,
+        "verified_open_ms": null,
+        "actions": null,
+        "post_validation_actions": null,
+        "post_validation_ms": null,
+        "observer_snapshot_ms_total": null,
+        "observer_snapshot_count": null,
+        "observer_snapshot_share_of_open": null
+      },
+      "same_frame_first_and_both": 0,
+      "process": {
+        "returncode": 1,
+        "elapsed_s": 0.1643506709999656,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "reused",
+            "returncode": 1,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "b3331d749a1e7ae0c433ba943dfc1bebbf3847ea37d06e1fd2eb12aeef445efd",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "jwm-files",
+            "surface": "reused",
+            "returncode": 1,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "10-nemo-100000-reused",
+      "app": "Nemo",
+      "file_count": 100000,
+      "surface": "reused",
+      "cohort": {
+        "app": "Nemo",
+        "app_version": "nemo 6.0.2-1ubuntu2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1573.8524785,
+          "p95_nearest_rank": 1663.71661,
+          "min": 1470.981129,
+          "max": 1696.673548
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1573.8524785,
+          "p95_nearest_rank": 1663.71661,
+          "min": 1470.981129,
+          "max": 1696.673548
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1814.125251,
+          "p95_nearest_rank": 1907.964907,
+          "min": 1710.193627,
+          "max": 1915.392533
+        },
+        "actions": {
+          "count": 30,
+          "p50": 5.0,
+          "p95_nearest_rank": 5,
+          "min": 5,
+          "max": 5
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 360.2589605,
+          "p95_nearest_rank": 396.717757,
+          "min": 332.084969,
+          "max": 396.98535
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1325.211076,
+          "p95_nearest_rank": 1411.196164,
+          "min": 1219.1058659999999,
+          "max": 1447.511623
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 11.0,
+          "p95_nearest_rank": 11,
+          "min": 11,
+          "max": 12
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.7295187789726363,
+          "p95_nearest_rank": 0.7416428035971856,
+          "min": 0.7118021205729735,
+          "max": 0.7557258358592547
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 122.536410875,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "7f9f1db6c31b7bd231a826bcb8e27c9f4bd9adeecc4060f3f35fdefa9f8c9b3c",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nemo",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    },
+    {
+      "directory": "11-nautilus-100000-reused",
+      "app": "Nautilus",
+      "file_count": 100000,
+      "surface": "reused",
+      "cohort": {
+        "app": "Nautilus",
+        "app_version": "nautilus 1:46.4-0ubuntu0.2",
+        "os": "Ubuntu 24.04.5 LTS",
+        "machine": "setup-836be1e619188bb38731",
+        "filesystem": "ext2/ext3",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "locale": "C.UTF-8",
+        "build": "distribution-release",
+        "recording": "XTEST+AT-SPI+X11 screenshots",
+        "surface": "reused",
+        "index_state": "reused-search-no-background-index",
+        "os_cache": "unknown",
+        "timeout_ms": 60000,
+        "evidence": "observed",
+        "corpus_file_count": 100000,
+        "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+        "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+        "run_id": "search-20261202T031221Z-55e6e975",
+        "open_flow": "native-result-open",
+        "post_validation_timeout_ms": 60000
+      },
+      "recorded": 30,
+      "attempted": 30,
+      "total_attempted": 30,
+      "passed": 30,
+      "failed_attempts": 0,
+      "error_rate": 0.0,
+      "outcome_counts": {
+        "passed": 30
+      },
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "comparative_ready": true,
+      "comparative_issues": [],
+      "metrics": {
+        "first_correct_ms": {
+          "count": 30,
+          "p50": 1702.0227935,
+          "p95_nearest_rank": 1765.053537,
+          "min": 1631.85724,
+          "max": 1765.891516
+        },
+        "both_correct_ms": {
+          "count": 30,
+          "p50": 1702.0227935,
+          "p95_nearest_rank": 1765.053537,
+          "min": 1631.85724,
+          "max": 1765.891516
+        },
+        "verified_open_ms": {
+          "count": 30,
+          "p50": 1941.232931,
+          "p95_nearest_rank": 2003.643878,
+          "min": 1873.04485,
+          "max": 2004.234412
+        },
+        "actions": {
+          "count": 30,
+          "p50": 4.0,
+          "p95_nearest_rank": 4,
+          "min": 4,
+          "max": 4
+        },
+        "post_validation_actions": {
+          "count": 30,
+          "p50": 3.0,
+          "p95_nearest_rank": 3,
+          "min": 3,
+          "max": 3
+        },
+        "post_validation_ms": {
+          "count": 30,
+          "p50": 438.226221,
+          "p95_nearest_rank": 457.480318,
+          "min": 414.922138,
+          "max": 464.950371
+        },
+        "observer_snapshot_ms_total": {
+          "count": 30,
+          "p50": 1521.44827,
+          "p95_nearest_rank": 1584.791051,
+          "min": 1448.677036,
+          "max": 1585.491131
+        },
+        "observer_snapshot_count": {
+          "count": 30,
+          "p50": 9.0,
+          "p95_nearest_rank": 9,
+          "min": 9,
+          "max": 9
+        },
+        "observer_snapshot_share_of_open": {
+          "count": 30,
+          "p50": 0.7829699268589325,
+          "p95_nearest_rank": 0.7910707058551393,
+          "min": 0.7734342485178612,
+          "max": 0.7913291477497336
+        }
+      },
+      "same_frame_first_and_both": 30,
+      "process": {
+        "returncode": 0,
+        "elapsed_s": 132.89677755000002,
+        "watchdog_timeout": false,
+        "started": true,
+        "native_completion": {
+          "receipt": "native-completion.json",
+          "valid": true,
+          "expected": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          },
+          "receipt_sha256": "22402f55f3c125381dbfab71354ef7203e40947d28cc038d7675ce1527cab13c",
+          "observed": {
+            "schema": "jwm-search-native-completion-1",
+            "run_id": "search-20261202T031221Z-55e6e975",
+            "app": "nautilus",
+            "surface": "reused",
+            "returncode": 0,
+            "outside_task_clock": true
+          }
+        }
+      }
+    }
+  ],
+  "counts": {
+    "recorded": 302,
+    "attempted": 300,
+    "passed": 300,
+    "failed_attempts": 0,
+    "comparative_ready_states": 10
+  },
+  "index_component_profiles": [
+    {
+      "schema": "jwm-search-index-profile-1",
+      "file_count": 10000,
+      "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+      "test_binary_sha256": "c46f238908d21eb85e95d046f15efc255750065b0b87f470b4329519c89da151",
+      "planned_per_mode": 30,
+      "modes": [
+        "attach"
+      ],
+      "os_cache": "unknown",
+      "index_state": "fresh-process-no-reusable-index",
+      "clock": "Rust Instant inside existing index_worker::tests::search_build_breakdown",
+      "scope": "component diagnostic; excludes input, paint, result selection and content open",
+      "mode_order": "rotate starting mode each repetition; no system cache dropping",
+      "resource_schema": "jwm-search-index-process-resource-1",
+      "resource_fields": {
+        "process_user_cpu_ms": "whole-process user CPU milliseconds",
+        "process_system_cpu_ms": "whole-process system CPU milliseconds",
+        "process_peak_rss_kib": "whole-process maximum RSS; Linux KiB, not growth above baseline"
+      },
+      "resource_method": "os.wait4 on each individual child; no RUSAGE_CHILDREN maxrss differencing",
+      "resource_statistics": "P50 and nearest-rank P95; successful trials and all attempts reported separately; unavailable values remain null",
+      "persistent_disk_cost": null,
+      "persistent_disk_cost_reason": "No independent persistent index file size or write-byte measurement was performed.",
+      "source_properties": {
+        "sqlite_storage": "in-memory SQLite is a source property, not a measured zero disk cost",
+        "sources": [
+          "crates/jwm_files/src/index_worker/cache.rs: RootIndex::new",
+          "crates/jwm_file_index/src/lib.rs: NameIndex::memory uses Connection::open_in_memory"
+        ],
+        "qualification": "build/attach use the in-memory index; walk/watch do not construct it"
+      },
+      "cohorts": [
+        {
+          "mode": "attach",
+          "attempted": 30,
+          "passed": 30,
+          "failed": 0,
+          "p50_ms": 189.2065,
+          "p95_ms": 190.755,
+          "has_30_valid_observations": true,
+          "process_resources_successful": {
+            "process_user_cpu_ms": {
+              "count": 30,
+              "p50": 171.115,
+              "p95_nearest_rank": 179.85099999999997
+            },
+            "process_system_cpu_ms": {
+              "count": 30,
+              "p50": 28.076,
+              "p95_nearest_rank": 33.09
+            },
+            "process_peak_rss_kib": {
+              "count": 30,
+              "p50": 34940.0,
+              "p95_nearest_rank": 34940
+            }
+          },
+          "process_resources_all_attempts": {
+            "process_user_cpu_ms": {
+              "count": 30,
+              "p50": 171.115,
+              "p95_nearest_rank": 179.85099999999997
+            },
+            "process_system_cpu_ms": {
+              "count": 30,
+              "p50": 28.076,
+              "p95_nearest_rank": 33.09
+            },
+            "process_peak_rss_kib": {
+              "count": 30,
+              "p50": 34940.0,
+              "p95_nearest_rank": 34940
+            }
+          },
+          "has_30_resource_observations": {
+            "process_user_cpu_ms": true,
+            "process_system_cpu_ms": true,
+            "process_peak_rss_kib": true
+          }
+        }
+      ]
+    },
+    {
+      "schema": "jwm-search-index-profile-1",
+      "file_count": 100000,
+      "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+      "test_binary_sha256": "c46f238908d21eb85e95d046f15efc255750065b0b87f470b4329519c89da151",
+      "planned_per_mode": 30,
+      "modes": [
+        "attach"
+      ],
+      "os_cache": "unknown",
+      "index_state": "fresh-process-no-reusable-index",
+      "clock": "Rust Instant inside existing index_worker::tests::search_build_breakdown",
+      "scope": "component diagnostic; excludes input, paint, result selection and content open",
+      "mode_order": "rotate starting mode each repetition; no system cache dropping",
+      "resource_schema": "jwm-search-index-process-resource-1",
+      "resource_fields": {
+        "process_user_cpu_ms": "whole-process user CPU milliseconds",
+        "process_system_cpu_ms": "whole-process system CPU milliseconds",
+        "process_peak_rss_kib": "whole-process maximum RSS; Linux KiB, not growth above baseline"
+      },
+      "resource_method": "os.wait4 on each individual child; no RUSAGE_CHILDREN maxrss differencing",
+      "resource_statistics": "P50 and nearest-rank P95; successful trials and all attempts reported separately; unavailable values remain null",
+      "persistent_disk_cost": null,
+      "persistent_disk_cost_reason": "No independent persistent index file size or write-byte measurement was performed.",
+      "source_properties": {
+        "sqlite_storage": "in-memory SQLite is a source property, not a measured zero disk cost",
+        "sources": [
+          "crates/jwm_files/src/index_worker/cache.rs: RootIndex::new",
+          "crates/jwm_file_index/src/lib.rs: NameIndex::memory uses Connection::open_in_memory"
+        ],
+        "qualification": "build/attach use the in-memory index; walk/watch do not construct it"
+      },
+      "cohorts": [
+        {
+          "mode": "attach",
+          "attempted": 30,
+          "passed": 30,
+          "failed": 0,
+          "p50_ms": 1993.464,
+          "p95_ms": 2009.808,
+          "has_30_valid_observations": true,
+          "process_resources_successful": {
+            "process_user_cpu_ms": {
+              "count": 30,
+              "p50": 1773.0120000000002,
+              "p95_nearest_rank": 1804.867
+            },
+            "process_system_cpu_ms": {
+              "count": 30,
+              "p50": 237.50599999999997,
+              "p95_nearest_rank": 268.994
+            },
+            "process_peak_rss_kib": {
+              "count": 30,
+              "p50": 56756.0,
+              "p95_nearest_rank": 57052
+            }
+          },
+          "process_resources_all_attempts": {
+            "process_user_cpu_ms": {
+              "count": 30,
+              "p50": 1773.0120000000002,
+              "p95_nearest_rank": 1804.867
+            },
+            "process_system_cpu_ms": {
+              "count": 30,
+              "p50": 237.50599999999997,
+              "p95_nearest_rank": 268.994
+            },
+            "process_peak_rss_kib": {
+              "count": 30,
+              "p50": 56756.0,
+              "p95_nearest_rank": 57052
+            }
+          },
+          "has_30_resource_observations": {
+            "process_user_cpu_ms": true,
+            "process_system_cpu_ms": true,
+            "process_peak_rss_kib": true
+          }
+        }
+      ]
+    }
+  ]
+}

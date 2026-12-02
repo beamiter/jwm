@@ -1,0 +1,91 @@
+{
+  "schema": "jwm-search-schedule-1",
+  "run_id": "search-20261202T012213Z-0a6ae888",
+  "order": "rotating app order by corpus/surface",
+  "states": [
+    {
+      "app": "jwm-files",
+      "file_count": 10000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nemo",
+      "file_count": 10000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nautilus",
+      "file_count": 10000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nemo",
+      "file_count": 10000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nautilus",
+      "file_count": 10000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "jwm-files",
+      "file_count": 10000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nautilus",
+      "file_count": 100000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "jwm-files",
+      "file_count": 100000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nemo",
+      "file_count": 100000,
+      "surface": "fresh",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "jwm-files",
+      "file_count": 100000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nemo",
+      "file_count": 100000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    },
+    {
+      "app": "nautilus",
+      "file_count": 100000,
+      "surface": "reused",
+      "planned_successes": 30,
+      "max_attempts": 60
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "test": "per-child peaks and timeout reap",
+  "result": "passed",
+  "large_peak_rss_kib": 74748,
+  "small_peak_rss_kib": 23840,
+  "timeout_resource": {
+    "schema": "jwm-search-index-process-resource-1",
+    "method": "os.wait4(child_pid, WNOHANG); individual reaped child, no cumulative usage subtraction",
+    "scope": "whole probe process lifetime, including startup, test assertions and teardown; not index-only allocation",
+    "child_pid": 5,
+    "wait_status": 9,
+    "returncode": -9,
+    "outcome": "timeout",
+    "process_wall_ms": 102.40439599874662,
+    "resource_available": true,
+    "resource_unavailable_reason": null,
+    "process_user_cpu_ms": 10.338999999999999,
+    "process_system_cpu_ms": 0.0,
+    "process_peak_rss_kib": 23840,
+    "peak_rss_unit": "KiB (Linux ru_maxrss)",
+    "peak_rss_unavailable_reason": null,
+    "raw_rusage": {
+      "ru_utime": 0.010339,
+      "ru_stime": 0.0,
+      "ru_maxrss": 23840,
+      "ru_ixrss": 0,
+      "ru_idrss": 0,
+      "ru_isrss": 0,
+      "ru_minflt": 1149,
+      "ru_majflt": 0,
+      "ru_nswap": 0,
+      "ru_inblock": 0,
+      "ru_oublock": 0,
+      "ru_msgsnd": 0,
+      "ru_msgrcv": 0,
+      "ru_nsignals": 0,
+      "ru_nvcsw": 2,
+      "ru_nivcsw": 0
+    },
+    "raw_rusage_note": "Kernel counters exactly as returned; ru_inblock/ru_oublock are block-operation counters, not disk bytes."
+  }
+}

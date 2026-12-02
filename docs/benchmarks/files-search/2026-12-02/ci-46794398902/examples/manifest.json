@@ -1,0 +1,87 @@
+{
+  "schema": "jwm-search-unaltered-original-examples-1",
+  "source_run": 46794398902,
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "selection_rule": "First successful formal JSONL observation in each app 10K/fresh state, not fastest. These individual examples pass current structural evidence checks, but do not qualify the whole deficient run.",
+  "pixels_changed": false,
+  "examples": [
+    {
+      "app": "JWM Files",
+      "source_phase": "formal",
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-001",
+      "source_line": 1,
+      "source_path": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "copy": "jwm-files-first-and-both.png",
+      "sha256": "9e266e1a758095d6b8bca9530c821313bc578ce2b056682087a8de000325c548",
+      "bytes": 47311,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "6cceffc5790f14ad0f28e3561a31a6dafa9ac215edeb60dd45f62296503270de"
+    },
+    {
+      "app": "JWM Files",
+      "source_phase": "formal",
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-001",
+      "source_line": 1,
+      "source_path": "00-jwm-files-10000-fresh/jwm-files-fresh-001-opened.png",
+      "copy": "jwm-files-opened.png",
+      "sha256": "50f67ab356e35073cfb632f74c233444fe98219344fc73362ef68a14de6d6055",
+      "bytes": 41566,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "6cceffc5790f14ad0f28e3561a31a6dafa9ac215edeb60dd45f62296503270de"
+    },
+    {
+      "app": "Nemo",
+      "source_phase": "formal",
+      "state": "01-nemo-10000-fresh",
+      "trial": "nemo-fresh-001",
+      "source_line": 1,
+      "source_path": "01-nemo-10000-fresh/nemo-fresh-001-first-and-both.png",
+      "copy": "nemo-first-and-both.png",
+      "sha256": "1df430677cad17adc38fb2881298c30d8ef9f083e86b401039bc19868ddf6a05",
+      "bytes": 48600,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "fafdd85c255a2ae10896c97b3d9ddc91e36cd70a5a48375fd53bed7191789516"
+    },
+    {
+      "app": "Nemo",
+      "source_phase": "formal",
+      "state": "01-nemo-10000-fresh",
+      "trial": "nemo-fresh-001",
+      "source_line": 1,
+      "source_path": "01-nemo-10000-fresh/nemo-fresh-001-opened.png",
+      "copy": "nemo-opened.png",
+      "sha256": "175394b0f2a98bd8d14d30ff8f72ae2a0b20b63594412a4662afa6e329b4cf19",
+      "bytes": 31619,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "fafdd85c255a2ae10896c97b3d9ddc91e36cd70a5a48375fd53bed7191789516"
+    },
+    {
+      "app": "Nautilus",
+      "source_phase": "formal",
+      "state": "02-nautilus-10000-fresh",
+      "trial": "nautilus-fresh-001",
+      "source_line": 1,
+      "source_path": "02-nautilus-10000-fresh/nautilus-fresh-001-first-and-both.png",
+      "copy": "nautilus-first-and-both.png",
+      "sha256": "853610f4ffbd7100e8a224d60f84b11ea44b3667b20f554b2f116ef2ed24a39f",
+      "bytes": 32832,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "c774117476a50547564a7cd309ea6e57d29c6c6237e9b5e7c60a19e8c5cdf716"
+    },
+    {
+      "app": "Nautilus",
+      "source_phase": "formal",
+      "state": "02-nautilus-10000-fresh",
+      "trial": "nautilus-fresh-001",
+      "source_line": 1,
+      "source_path": "02-nautilus-10000-fresh/nautilus-fresh-001-opened.png",
+      "copy": "nautilus-opened.png",
+      "sha256": "0eb759b85d811e6ea21bcbdea8838d2218d1b5bedcc37517d60510db4d31d11f",
+      "bytes": 28442,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "c774117476a50547564a7cd309ea6e57d29c6c6237e9b5e7c60a19e8c5cdf716"
+    }
+  ]
+}

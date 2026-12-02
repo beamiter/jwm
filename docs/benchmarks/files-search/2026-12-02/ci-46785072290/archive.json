@@ -1,0 +1,31 @@
+{
+  "schema": "jwm-search-ci-archive-1",
+  "run_id": 46785072290,
+  "source_commit": "9c628712d310fb4d8bb44fcc531d749207e74612",
+  "artifact_id": 15560532872,
+  "artifact_bytes": 30914291,
+  "artifact_sha256": "15444e9343b97fce7c51d9fcf386ca0c4e3fae2d440cf70189acb7478b886b3d",
+  "artifact_url": "https://github.com/beamiter/jwm/actions/runs/46785072290/artifacts/15560532872",
+  "artifact_expires_at": "2027-01-01T01:53:52Z",
+  "archive": "diagnostic-evidence.tar.gz",
+  "archive_sha256": "c009082250057033818a575eaf8f18cd4addccba30019f57d239a3a81ca34a6e",
+  "archive_file_count": 332,
+  "archive_bytes": 1302041,
+  "archive_uncompressed_file_bytes": 3926600,
+  "deterministic_encoding": "sorted file paths; regular files mode0644; uid/gid/mtime zero; empty owner names; gzip empty filename/mtime0/level9",
+  "archive_roundtrip_verified": true,
+  "deterministic_second_encoding_identical": true,
+  "exclusions": [
+    "110002 regenerable corpus files; exact manifests retained",
+    "148 temporary private profile files"
+  ],
+  "classification": "actually executed; diagnostic-only; zero valid native observations; v1 adapter defects, not an application ranking",
+  "native_formal_rows": 24,
+  "native_successes": 0,
+  "native_timeouts": 18,
+  "native_warmup_failure_rows_labeled_unsupported_by_v1": 6,
+  "warmups_retained_separately": 6,
+  "capture_references": 32,
+  "unique_pngs": 12,
+  "component_attach_observations_per_corpus": 30
+}

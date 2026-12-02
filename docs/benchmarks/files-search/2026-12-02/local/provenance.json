@@ -1,0 +1,21 @@
+{
+  "schema": "jwm-search-local-provenance-1",
+  "runtime_source_commit": "edd2bd22b06edad26eb9e7de4a41c1356c818507",
+  "published_toolkit_commit": "9c628712d310fb4d8bb44fcc531d749207e74612",
+  "rust_toolchain": "1.92.0",
+  "build": "cargo build/test --offline --locked --release, isolated GTK 4.18.6 headers and libraries",
+  "gui_observations": 0,
+  "gui_status": "not_run: AF_UNIX denied by the execution environment; D-Bus and Xvfb failed",
+  "index_observations": {
+    "10000": 30,
+    "100000": 30
+  },
+  "index_scope": "component attachment-to-ready in existing Rust test; not an end-to-end GUI result",
+  "corpus": "regenerate with the committed make-search-benchmark-corpus.py; manifests retained",
+  "profiles": "temporary configuration directories excluded; all measurement traces and component logs retained",
+  "resource_index_observations": {
+    "10000": 30,
+    "100000": 30
+  },
+  "resource_scope": "per-child wait4 over the complete probe lifetime; Linux peak RSS in KiB, not an index allocation delta"
+}

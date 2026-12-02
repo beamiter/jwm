@@ -1,0 +1,55 @@
+{
+  "directory": "ci-46799208311",
+  "delivery_files": 38,
+  "delivery_bytes": 10117439,
+  "large_files": [
+    {
+      "file": "files.sha256.json",
+      "bytes": 540706
+    },
+    {
+      "file": "independent-supplements.tar.gz",
+      "bytes": 557804
+    },
+    {
+      "file": "evidence.tar.xz",
+      "bytes": 4420476
+    },
+    {
+      "file": "independent-geometry-review.json",
+      "bytes": 850669
+    },
+    {
+      "file": "independent-audit-reviewed.json",
+      "bytes": 2388112
+    }
+  ],
+  "credential_pattern_findings": [],
+  "absolute_path_files": {
+    "ci_runner_home": 46,
+    "disposable_fixture": 1190,
+    "disposable_workspace": 1
+  },
+  "png_ancillary_metadata": [],
+  "broken_readme_links": [],
+  "raw_evidence_files": 2908,
+  "raw_evidence_bytes": 286475308,
+  "core_reference_counts": {
+    "application_log": 190,
+    "screenshot": 871,
+    "tree": 871,
+    "receipt": 372,
+    "resource_receipt": 60
+  },
+  "schema": "jwm-search-archive-delivery-review-1",
+  "source_run": 46799208311,
+  "raw_archive_issues": [],
+  "supplement_archive_entries_verified": 458,
+  "all_supplement_hashes_match": true,
+  "final_qualification_input_hashes_match": true,
+  "original_png_examples_byte_identical": true,
+  "delivery_file_count_excludes_this_report_and_delivery_manifest": true,
+  "credential_scan_scope_note": "Pattern-based text and PNG ancillary-metadata scan. No sensitive matched value is emitted. This is not a guarantee against all possible secret formats.",
+  "readme_fresh_reused_semantics": "Reopening the closed modal creates a new search surface within the old process; this was neither same-surface reused nor sampled as fresh-process in this batch.",
+  "separate_archive_extraction_documented": true
+}

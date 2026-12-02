@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "/usr/bin/python3",
+    "/workspace/scratch/8973b78a6cf0/jwm/crates/jwm_files/tests/make-search-benchmark-corpus.py",
+    "/workspace/scratch/8973b78a6cf0/search-local-20261202/corpora/100000",
+    "--files",
+    "100000"
+  ],
+  "returncode": 0,
+  "stdout": "{\"content_only_decoy\": \"projects/beta/records/content-only.txt\", \"directory_count_including_root\": 6007, \"file_count\": 100000, \"max_file_depth\": 4, \"outside_root_decoy\": \"outside-root/机房交接.txt\", \"query\": \"机房交接\", \"root\": \"search-root\", \"schema\": \"jwm-search-task-fixture-1\", \"target_paths\": {\"projects/alpha/records/机房交接.txt\": {\"content\": \"alpha-proof-4701\\n\", \"sha256\": \"10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760\"}, \"projects/beta/records/机房交接.txt\": {\"content\": \"beta-proof-7193\\n\", \"sha256\": \"801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc\"}}}\n",
+  "stderr": ""
+}

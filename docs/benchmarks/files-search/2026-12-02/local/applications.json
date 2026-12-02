@@ -1,0 +1,50 @@
+{
+  "jwm-files": {
+    "app": "JWM Files",
+    "binary": "/workspace/scratch/8973b78a6cf0/jwm/crates/jwm_files/target/release/jwm-files",
+    "available": true,
+    "build": "release",
+    "binary_sha256": "257ce8ada7190505d49e6fa02afa4cc7a037e2d9f90c0d7ce28e96725aa983fb",
+    "source_commit": "unknown-commit",
+    "app_version": "unknown-commit:sha256:257ce8ada7190505d49e6fa02afa4cc7a037e2d9f90c0d7ce28e96725aa983fb",
+    "source_binding": "Checkout commit plus binary hash; build provenance must be retained separately."
+  },
+  "nemo": {
+    "app": "Nemo",
+    "binary": "/usr/bin/nemo",
+    "available": true,
+    "build": "distribution-release",
+    "binary_sha256": "c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841",
+    "package_probe": {
+      "argv": [
+        "dpkg-query",
+        "--show",
+        "--showformat=${Package} ${Version}\\n",
+        "nemo"
+      ],
+      "returncode": 1,
+      "stdout": "",
+      "stderr": "dpkg-query: no packages found matching nemo\n"
+    },
+    "app_version": "unidentified-package:sha256:c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841"
+  },
+  "nautilus": {
+    "app": "Nautilus",
+    "binary": "/usr/bin/nautilus",
+    "available": true,
+    "build": "distribution-release",
+    "binary_sha256": "ceded31688a6ca89274b68344ee0ea5ebba29acb44fe45df965da95a53c691ae",
+    "package_probe": {
+      "argv": [
+        "dpkg-query",
+        "--show",
+        "--showformat=${Package} ${Version}\\n",
+        "nautilus"
+      ],
+      "returncode": 1,
+      "stdout": "",
+      "stderr": "dpkg-query: no packages found matching nautilus\n"
+    },
+    "app_version": "unidentified-package:sha256:ceded31688a6ca89274b68344ee0ea5ebba29acb44fe45df965da95a53c691ae"
+  }
+}

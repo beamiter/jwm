@@ -1,0 +1,411 @@
+{
+  "schema": "jwm-search-independent-pixel-review-1",
+  "created_at": "2026-12-02T02:02:37.393499+00:00",
+  "run_id": 46785072290,
+  "source_commit": "9c628712d310fb4d8bb44fcc531d749207e74612",
+  "reviewed_unique_pngs": 12,
+  "capture_references_covered": 32,
+  "successful_native_observations": 0,
+  "original_outcomes_modified": false,
+  "method": "Direct original-PNG visual review, original-pixel decoding and supplementary offline Tesseract 5.5.0 English OCR (--psm 11). Raw OCR text and source SHA are retained per image. Equal region hashes identify exactly equal decoded result pixels; source files were not edited.",
+  "limits": [
+    "This is post-hoc evidence interpretation, not physical monitor presentation measurement.",
+    "No OCR result promotes a failed task to a successful observation. OCR misses are manual-review evidence, not application failure counts.",
+    "Full-image conversation previews can display an incomplete black area despite normal original PNG pixels. Those preview artifacts were not used to infer an application rendering failure.",
+    "The original 18 timeout and 6 unsupported rows remain unchanged; their adapter diagnostics do not rank application search performance."
+  ],
+  "images": [
+    {
+      "sha256": "94fb390d012677ca96e2e5c2a0493455647244342026b56d048fab0d2ded8021",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmpjjwm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\npee\n\nay\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "8d9fb3dee26605acf10b2cb9c1c294573d65adf458cad8b5fad3f6a27051139e",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-002-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmp/wm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\nBSE\n\n=\n\n4\n\nHR\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "6be56ddf491c0cd736eb5cecc53cef618311667bc8a463a3313f480f94effab7",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmpjjwm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\npee\n\nay\n\nSBkE Y\n\nBRE\n\n$120: Galee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "2bc095377161d5694af5826c6600d2974adb5812ec1bfe809665cf74e87b6ef2",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-003-failure.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-003-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmp/wm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\nBSE\n\n=\n\n4\n\nHR\n\nSBkE Y\n\nBRE\n\n$120: Galee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "a9dce1b8823cda30698f2a6c819b0978b1663129318c701cbe862a82440c1da9",
+      "representative": "01-nemo-10000-fresh/nemo-fresh-001-failure.png",
+      "references": [
+        "01-nemo-10000-fresh/nemo-fresh-001-failure.png",
+        "01-nemo-10000-fresh/nemo-fresh-003-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "File\n\nEdit View\n\nGo\n\nBookmarks\n\nHelp\n\nSearch i\n\n\"/tmp/jwm-sb-46785072290/corpora/10000/search-root\"\n\n~ My Computer\n\nSearch for files:\n\nHome\n\neee\n\nDesktop\n\nSearch content:\n\nLi Eile system\n\n~ Network\n\n& Network\n\nHUBER txt\n\n[tmp/jwm-sb-46785072290/corpora/10000/search-root/projects.\n\nHUBER txt\n\nItmp/jwm-sb-46785072290/corpora/10000/search-root/projects.\n\n2 item:\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Two matching filenames are displayed. Both Location values are ellipsized before the alpha/beta distinction, so the duplicate rows are not visually distinguishable in the original framebuffer.",
+      "assessment": "needs_manual_review; accessible full text does not establish visible path distinction",
+      "review_region": [
+        170,
+        150,
+        1280,
+        250
+      ],
+      "decoded_region_rgb_sha256": "d76dd98b3a5548ce8121ac8bcb83161be222fc33dbb1ed5d5b737dc180b063eb",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "c37e981b94c344d1c88e3b89afff0706ca3d1712c3512d3c827c9a307c0efb8c",
+      "representative": "01-nemo-10000-fresh/nemo-fresh-002-failure.png",
+      "references": [
+        "01-nemo-10000-fresh/nemo-fresh-002-failure.png",
+        "03-nemo-10000-reused/nemo-reused-warmup-001-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "File\n\nEdit View\n\nGo\n\nBookmarks\n\nHelp\n\nSearch i\n\n\"/tmp/jwm-sb-46785072290/corpora/10000/search-root\"\n\n~ My Computer\n\nSearch for files:\n\nHome\n\neee\n\nDesktop\n\nSearch content:\n\nLi Eile system\n\n~ Network\n\n& Network\n\nHUBER txt\n\n[tmp/jwm-sb-46785072290/corpora/10000/search-root/projects.\n\nHUBER txt\n\nItmp/jwm-sb-46785072290/corpora/10000/search-root/projects.\n\n2 item:\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Two matching filenames are displayed. Both Location values are ellipsized before the alpha/beta distinction, so the duplicate rows are not visually distinguishable in the original framebuffer.",
+      "assessment": "needs_manual_review; accessible full text does not establish visible path distinction",
+      "review_region": [
+        170,
+        150,
+        1280,
+        250
+      ],
+      "decoded_region_rgb_sha256": "d76dd98b3a5548ce8121ac8bcb83161be222fc33dbb1ed5d5b737dc180b063eb",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "3bcd75dc55a73fa087f79a743c722e6080b09abfa337cbae60b7a25ad3aa5edb",
+      "representative": "02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+      "references": [
+        "02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+        "02-nautilus-10000-fresh/nautilus-fresh-002-failure.png",
+        "02-nautilus-10000-fresh/nautilus-fresh-003-failure.png",
+        "04-nautilus-10000-reused/nautilus-reused-warmup-001-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-001-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-002-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-003-failure.png",
+        "11-nautilus-100000-reused/nautilus-reused-warmup-001-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "oo\n\nQ\n\nFiles\n\ntH\n\n-\n\na\n\nx\n\nStarred\n\n@ Home\n\ndataset\n\n© Desktop\n\nprojects\n\nfh Tash\n\n+ Other Locations\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The search field is empty and visibly has a caret; the root directory still displays dataset and projects. The task query was not entered.",
+      "assessment": "search adapter did not reach query submission",
+      "review_region": [
+        245,
+        0,
+        1280,
+        200
+      ],
+      "decoded_region_rgb_sha256": "543e5f8a00b97a5d717964f16aa10de23192920870483b3cfab3f7e498c0e2b6",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "cb2557978abe3210d49433066c408108b1b67578caea325c46d448805f55d8e3",
+      "representative": "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-first-and-both.png",
+      "references": [
+        "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-first-and-both.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmpjjwm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\npee\n\nay\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "3aebffe0310e91e6e8761ad81e6db27c29660948704d2fa37a38c739d45476d0",
+      "representative": "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-failure.png",
+      "references": [
+        "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmp/wm-sb-46785072290/corpora/10000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\nBSE\n\n=\n\n4\n\nHR\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "1cc8e2f0314f7673d083811a07c7b0e5365780d9eb05dce37df02fa741e64157",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-003-first-and-both.png",
+        "09-jwm-files-100000-reused/jwm-files-reused-warmup-001-first-and-both.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmpjjwm-sb-46785072290/corpora/100000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\npee\n\nay\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "f4c2a7dca9d58db00272d5d13c1cc0e70485cfd4dfd93add37c41a9611453cd3",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-001-failure.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-001-failure.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-002-failure.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-003-failure.png",
+        "09-jwm-files-100000-reused/jwm-files-reused-warmup-001-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "/tmp/wm-sb-46785072290/corpora/100000/search-root\n\nQ\n\nen}\n\nie)\n\nway\n\niE Y\n\nBSE\n\nay\n\nSBkE Y\n\nBRE\n\n# 1-20: Balee—-h\n\nprojects/alpha/records /HLBESEHE.txt\n\nprojects/beta/records /HLBIGE.txt\n\nPILAR\n\nEla\n\n2\n\nie\n\nAR\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable; the copy-path and reveal-in-folder buttons are disabled. No successful selection or content open is demonstrated.",
+      "assessment": "visible query results, incomplete native task",
+      "review_region": [
+        0,
+        100,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "5b297aba47319737b6310bb3faa44670ab7ab659064a8fb9398468c40b39dfaa",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "81588d48105500bd0ea2976c09376f7f5e33bb26aa6a4a7647cd36a4f8237434",
+      "representative": "08-nemo-100000-fresh/nemo-fresh-001-failure.png",
+      "references": [
+        "08-nemo-100000-fresh/nemo-fresh-001-failure.png",
+        "08-nemo-100000-fresh/nemo-fresh-002-failure.png",
+        "08-nemo-100000-fresh/nemo-fresh-003-failure.png",
+        "10-nemo-100000-reused/nemo-reused-warmup-001-failure.png"
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "File\n\nEdit View\n\nGo\n\nBookmarks\n\nHelp\n\nSearch i\n\n“/tmp/jwm-sb-46785072290/corpora/100000/search-root\n\n~ My Computer\n\nSearch for files:\n\nHome\n\neee\n\nDesktop\n\nSearch content:\n\nLi Eile system\n\n~ Network\n\n& Network\n\nHUBER txt\n\n[mp/jwm-sb-46785072290/corpora/100000/search-root/project.\n\nHUBER txt\n\nIempjjwm-sb-46785072290/corpora/100000/search-root/project.\n\n2 item:\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Two matching filenames are displayed. Both Location values are ellipsized before the alpha/beta distinction, so the duplicate rows are not visually distinguishable in the original framebuffer.",
+      "assessment": "needs_manual_review; accessible full text does not establish visible path distinction",
+      "review_region": [
+        170,
+        150,
+        1280,
+        250
+      ],
+      "decoded_region_rgb_sha256": "fb1098335aa7058a8da11163754bd0e304d0da2c2c907e537b1b8e8021c5a1af",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    }
+  ]
+}

@@ -1,0 +1,220 @@
+{
+  "schema": "jwm-search-final-qualification-1",
+  "source_run": 46799208311,
+  "source_run_id": "search-20261202T031221Z-55e6e975",
+  "source_commit": "cb251428cd2c97a6883687f5845ec524307cc91c",
+  "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+  "qualified": true,
+  "qualified_scope": "Only the 10 supported states in this immutable source/run/environment; no earlier run or diagnostic phase pooled.",
+  "qualified_observations": 300,
+  "confirmed_query_attempts": 300,
+  "failed_attempts": 0,
+  "driver_interruptions": 0,
+  "attempt_count_complete": true,
+  "error_rate": 0,
+  "supported_states": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "app": "JWM Files",
+      "file_count": 10000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "01-nemo-10000-fresh",
+      "app": "Nemo",
+      "file_count": 10000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "02-nautilus-10000-fresh",
+      "app": "Nautilus",
+      "file_count": 10000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "03-nemo-10000-reused",
+      "app": "Nemo",
+      "file_count": 10000,
+      "surface": "reused",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "04-nautilus-10000-reused",
+      "app": "Nautilus",
+      "file_count": 10000,
+      "surface": "reused",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "06-nautilus-100000-fresh",
+      "app": "Nautilus",
+      "file_count": 100000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "app": "JWM Files",
+      "file_count": 100000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "08-nemo-100000-fresh",
+      "app": "Nemo",
+      "file_count": 100000,
+      "surface": "fresh",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "10-nemo-100000-reused",
+      "app": "Nemo",
+      "file_count": 100000,
+      "surface": "reused",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    },
+    {
+      "state": "11-nautilus-100000-reused",
+      "app": "Nautilus",
+      "file_count": 100000,
+      "surface": "reused",
+      "attempted": 30,
+      "qualified_observations": 30,
+      "alpha": 15,
+      "beta": 15,
+      "failed_attempts": 0,
+      "error_rate": 0
+    }
+  ],
+  "unsupported_states": [
+    {
+      "state": "05-jwm-files-10000-reused",
+      "outcome": "unsupported",
+      "query_attempts": 0
+    },
+    {
+      "state": "09-jwm-files-100000-reused",
+      "outcome": "unsupported",
+      "query_attempts": 0
+    }
+  ],
+  "excluded_counts": {
+    "pilot": 6,
+    "reused_warmup": 4,
+    "index_worker_component": 60
+  },
+  "all_formal_structural_checks_passed": true,
+  "all_formal_geometry_checks_passed": true,
+  "all_formal_saved_visual_evidence_supported": true,
+  "unresolved_visual_reviews": 0,
+  "original_ci_audit_status_preserved": "diagnostic_or_manual_review_required",
+  "ocr_resolution": "120 formal and 2 pilot Nautilus whole-image alpha misses are supported by original path-region OCR and directly reviewed representative images. Nemo selected-row complete-frame OCR misses are resolved by original image inspection and exact region pixel equivalence. Original CI/OCR and receipt status remains unchanged.",
+  "original_evidence_modified": false,
+  "inputs": [
+    {
+      "source": "independent-supplements",
+      "path": "independent-audit/audit.json",
+      "sha256": "db0137b023995ca61ff61aeae1f5c8c45adabe685f2d164e1e0f8f08969d182d"
+    },
+    {
+      "source": "independent-supplements",
+      "path": "independent-geometry-review.json",
+      "sha256": "eab4100c393f93fdc7caf3583936f579c0c7a37689facd86d8a6263d9fdcc675"
+    },
+    {
+      "source": "independent-supplements",
+      "path": "manual-pixel-review.json",
+      "sha256": "97555b24c294840a65c662ea1d8300c3a82ef572402075a00d2b2dad1d471354"
+    },
+    {
+      "source": "independent-supplements",
+      "path": "native-full-flow-audit.json",
+      "sha256": "7eee91df322e722a6b011712e99f7545524608d6bdedb22c6381f6f02a4be109"
+    },
+    {
+      "source": "independent-supplements",
+      "path": "formal-statistics-audit.json",
+      "sha256": "b25e60c6741545b9d0347e11523ff99727721f85c97c83ebfcb23cd5632b0e67"
+    },
+    {
+      "source": "independent-supplements",
+      "path": "index-attachment-audit.json",
+      "sha256": "90b448786008cdd19ae31f8870ecce923762584fd357a6a41b03ec92a02e19fa"
+    },
+    {
+      "source": "original-evidence",
+      "path": "independent-audit/audit.json",
+      "sha256": "6b95d397b048e6bb2715eb7776075b82af8138371f19404929a9bb9fa75bb258"
+    },
+    {
+      "source": "original-evidence",
+      "path": "index.json",
+      "sha256": "e5138d9d6704704c40e4335973840bd51bef42b9818145aad015f910a5daf348"
+    },
+    {
+      "source": "original-evidence",
+      "path": "applications.json",
+      "sha256": "9f92c325a829cd4098eafbd6cdc0b7c87d0568c6cbd20686b61e785d02cbad47"
+    },
+    {
+      "source": "original-evidence",
+      "path": "hardware.json",
+      "sha256": "379424a2b059eb10e25ada19fa4f8da35bcec6e65d4c885ddeb9721e6e63dc44"
+    }
+  ],
+  "limits": [
+    "Measured endpoints include application work until each endpoint plus observer overhead; they are not physical-screen or intrinsic engine latency.",
+    "Nemo/Nautilus final completion and complete-set checks occur after the verified-open endpoint on a separate recorded clock; unfinished recursive scan work can continue after that endpoint.",
+    "Fresh is a process/surface state, not proof of a cold OS page cache; OS cache remains unknown.",
+    "The shared controlled viewer and fixed synthetic task constrain generalization to other files, queries, devices and desktop sessions.",
+    "Index-worker attachment CPU/RSS is a separate JWM whole-process component measurement; persistent disk bytes are unmeasured null."
+  ]
+}

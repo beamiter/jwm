@@ -1,0 +1,31 @@
+{
+  "schema": "jwm-search-ci-archive-1",
+  "run_id": 46794398902,
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "artifact_id": 15564409314,
+  "artifact_bytes": 69868694,
+  "artifact_sha256": "dd36f1674e5c0416826bd3598b745d9985ac1b1e59058db33515a9f83558fca0",
+  "artifact_url": "https://github.com/beamiter/jwm/actions/runs/46794398902/artifacts/15564409314",
+  "artifact_expires_at": "2027-01-01T02:44:35Z",
+  "archive": "evidence.tar.xz",
+  "archive_sha256": "a2c4b54942ca298268457366ec228c764578282a835a226c80c0e38c30d54967",
+  "archive_file_count": 2899,
+  "archive_bytes": 4186904,
+  "archive_uncompressed_file_bytes": 230661357,
+  "deterministic_encoding": "sorted paths; regular mode0644; uid/gid/mtime zero; empty owner names; XZ preset6 CRC64",
+  "original_zip_paths_and_hashes_verified": true,
+  "archive_roundtrip_verified": true,
+  "deterministic_second_encoding_identical": true,
+  "exclusions": {
+    "temporary_private_profile_files": 173,
+    "regenerable_corpus_files": 120003
+  },
+  "performance_eligibility": "Not inferred by the packer; evaluate original per-phase cohorts and independent audits.",
+  "uncompressed_tar_sha256": "2be4219ff4bcd1ca6e956e878f45fa3853caf9083d06e0bcf5e10484553ee8f7",
+  "uncompressed_tar_bytes": 232919040,
+  "original_gzip_container_sha256": "f5bf6c17767e7071a5e912030d3450b16e3a1891f638116d3cb36acae251df96",
+  "original_gzip_container_bytes": 36322601,
+  "lossless_container_conversion_verified": true,
+  "extract_command": "tar -xJf evidence.tar.xz",
+  "deterministic_xz_second_encoding_identical": true
+}

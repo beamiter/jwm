@@ -1,0 +1,29 @@
+{
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "logical_cpus": 4,
+  "memory_kib": 16367500,
+  "kernel": "7.0.0-1020-azure",
+  "architecture": "x86_64",
+  "os": "Ubuntu 24.04.5 LTS",
+  "filesystem": "ext2/ext3",
+  "display": "private-Xvfb-X11-1600x1000x24",
+  "renderer_configuration": {
+    "GDK_BACKEND": "x11",
+    "GSK_RENDERER": "cairo"
+  },
+  "machine": "setup-d960ee0ee26cf00a7c1a",
+  "filesystem_probe": {
+    "argv": [
+      "stat",
+      "-f",
+      "-c",
+      "%T",
+      "/tmp/jwm-sb-46790958797"
+    ],
+    "returncode": 0,
+    "stdout": "ext2/ext3\n",
+    "stderr": ""
+  },
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "note": "Hardware/setup fingerprint; no hostname, machine-id, user identity or environment dump."
+}

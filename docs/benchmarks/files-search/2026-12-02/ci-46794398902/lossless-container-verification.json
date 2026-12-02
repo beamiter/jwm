@@ -1,0 +1,17 @@
+{
+  "schema": "jwm-search-lossless-container-comparison-1",
+  "source_run": 46794398902,
+  "file_count": 2899,
+  "source_gzip_bytes": 36322601,
+  "source_gzip_sha256": "f5bf6c17767e7071a5e912030d3450b16e3a1891f638116d3cb36acae251df96",
+  "xz_bytes": 4186904,
+  "xz_sha256": "a2c4b54942ca298268457366ec228c764578282a835a226c80c0e38c30d54967",
+  "uncompressed_tar_bytes": 232919040,
+  "uncompressed_tar_sha256": "2be4219ff4bcd1ca6e956e878f45fa3853caf9083d06e0bcf5e10484553ee8f7",
+  "xz_encoding": "Python lzma FORMAT_XZ preset=6 CHECK_CRC64; identical original deterministic tar stream",
+  "identical_tar_stream_verified": true,
+  "all_file_sha256_verified": true,
+  "elapsed_seconds": 17.3499312189997,
+  "second_xz_encoding_sha256": "a2c4b54942ca298268457366ec228c764578282a835a226c80c0e38c30d54967",
+  "second_xz_encoding_identical": true
+}
