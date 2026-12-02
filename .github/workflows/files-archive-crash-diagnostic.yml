@@ -17,7 +17,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
-      DIAGNOSTIC_SOURCE_SHA: 3d2e29b0ba89004baf69854bd0c240a0e828be08
+      DIAGNOSTIC_SOURCE_SHA: e9c81b949ba79a7e859f692ac66f6873b8bbc848
     defaults:
       run:
         shell: bash
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 3d2e29b0ba89004baf69854bd0c240a0e828be08
+          ref: e9c81b949ba79a7e859f692ac66f6873b8bbc848
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
@@ -75,18 +75,25 @@ jobs:
           PY
       - name: Capture a single unchanged archive test
         working-directory: crates/jwm_files
-        timeout-minutes: 3
+        timeout-minutes: 6
         env:
           ARCHIVE_TEST_BINARY: ${{ steps.build.outputs.test_binary }}
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
           GTK_A11Y: none
+          DEBUGINFOD_URLS: https://debuginfod.ubuntu.com
+          DEBUGINFOD_TIMEOUT: '20'
+          DEBUGINFOD_MAXTIME: '90'
         run: |
           archive_diag_dir="$RUNNER_TEMP/files-archive-diagnostic"
           cat > "$archive_diag_dir/commands.gdb" <<'GDB'
           set pagination off
           set confirm off
-          set debuginfod enabled off
+          set auto-solib-add off
+          set debuginfod enabled on
+          set debuginfod urls https://debuginfod.ubuntu.com
+          show debuginfod enabled
+          show debuginfod urls
           set disable-randomization off
           set print frame-arguments none
           python
@@ -97,12 +104,19 @@ jobs:
                   gdb.execute("thread apply all bt 40")
                   gdb.execute("info sharedlibrary")
                   gdb.execute("info registers")
+                  gdb.execute("frame 0")
+                  gdb.execute("info args")
           gdb.events.stop.connect(record_signal)
           end
-          run
+          start
+          sharedlibrary libgtk-4.so.1
+          sharedlibrary libgobject-2.0.so.0
+          sharedlibrary libglib-2.0.so.0
+          info sharedlibrary
+          continue
           GDB
           set +e
-          timeout --signal=TERM --kill-after=5s 120s \
+          timeout --signal=TERM --kill-after=5s 300s \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             gdb -nx -q --batch --return-child-result -x "$archive_diag_dir/commands.gdb" \
             --args "$ARCHIVE_TEST_BINARY" row_context::tests::archive_row_actions_refresh_list_and_round_trip_in_grid --exact --ignored --nocapture \
