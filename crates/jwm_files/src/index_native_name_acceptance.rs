@@ -205,18 +205,11 @@ fn private_weston_search_key(window: &gtk::Window, key: &str) {
     );
     let display = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY")
         .expect("private nested Weston X11 display");
-    let pid = std::env::var("JWM_FILE_SEARCH_PRIVATE_WESTON_PID").expect("private Weston PID");
+    let expected = std::env::var("JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW")
+        .expect("Weston window captured at private compositor startup");
     let xdo = |args: &[&str]| private_xdotool(&display, args);
-    let owned = xdo(&[
-        "search",
-        "--all",
-        "--onlyvisible",
-        "--pid",
-        &pid,
-        "--class",
-        "^Weston Compositor$",
-    ]);
-    assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+    let owned = xdo(&["search", "--onlyvisible", "--class", "^Weston Compositor$"]);
+    assert_eq!(owned, expected);
     xdo(&["windowfocus", "--sync", &owned]);
     assert_eq!(xdo(&["getwindowfocus"]), owned);
     until(|| window.is_active(), "the Wayland search panel has focus");
@@ -387,7 +380,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         "the same search panel renders the selected alpha payload",
     );
     assert_eq!(panel(&app).as_ref(), Some(&first));
-    let weston_keys = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_PID").is_some();
+    let weston_keys = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW").is_some();
     if backend == "x11" || weston_keys {
         let send_key = |key| {
             if backend == "x11" {

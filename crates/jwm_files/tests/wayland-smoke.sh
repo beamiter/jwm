@@ -8,7 +8,7 @@ case "${1:-}" in
     # Weston 13's headless backend has no seat for GTK's grabbing popovers.
     # Only the compositor connects to this private X server.
     exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-      bash "$0" --private-input-seat
+      bash -ec 'export JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY="$DISPLAY"; exec bash "$0" --private-input-seat' "$0"
     ;;
   --private-input-seat)
     parent_display=${DISPLAY:?missing Xvfb display}
@@ -86,8 +86,13 @@ if [[ "$benchmark" == true ]]; then
   kill -0 "$weston_pid"
   exit 0
 fi
-DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
-  --class '^Weston Compositor$' windowfocus --sync
+# This Xvfb instance is owned by the wrapper; the compositor is its only
+# GUI client. Identify Weston's window before starting any GTK Wayland clients.
+[[ "$parent_display" == "${JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY:-}" ]]
+weston_window=$(DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
+  --class '^Weston Compositor$')
+[[ "$weston_window" =~ ^[0-9]+$ ]]
+DISPLAY="$parent_display" timeout 8s xdotool windowfocus --sync "$weston_window"
 WAYLAND_DEBUG=client timeout 45s cargo test --locked native_wayland_window_maps_and_navigates --   --ignored --nocapture >"$client_log" 2>&1
 grep -F 'GTK4 Wayland smoke: native window mapped and navigation replaced the listing' "$client_log"
 grep -Eq 'wl_seat[@#][0-9]+\.get_pointer\(' "$client_log"
@@ -166,8 +171,7 @@ if ! kill -0 "$weston_pid" 2>/dev/null; then
 fi
 # Drive the Wayland seat through the Weston window on the private Xvfb.
 search_test=index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
-WAYLAND_DEBUG=client JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY="$parent_display" \
-  JWM_FILE_SEARCH_PRIVATE_WESTON_PID="$weston_pid" \
+WAYLAND_DEBUG=client JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW="$weston_window" \
   timeout 45s cargo test --locked "$search_test" -- --exact --ignored --nocapture >"$client_log" 2>&1
 grep -Fx 'GTK4 wayland search preview: Space and Escape verified via native keyboard' "$client_log"
 grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 1, 1\)' "$client_log"
