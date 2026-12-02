@@ -15,7 +15,7 @@ on:
       - 'scripts/ensure_pipewire.sh'
       - '.github/workflows/eva.yml'
   push:
-    branches: [master]
+    branches: [master, ci/rust-preflight]
   workflow_dispatch:
     inputs:
       run_live_api:

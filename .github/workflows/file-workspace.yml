@@ -27,27 +27,8 @@ on:
       - 'crates/jwm_markdown/**'
   push:
     branches: [master, ci/rust-preflight]
-    paths:
-      - '.github/workflows/file-workspace.yml'
-      - 'scripts/files-rust-preflight.sh'
-      - 'scripts/rust-preflight.sh'
-      - 'scripts/check-rust-preflight-runs.py'
-      - '.github/workflows/ci.yml'
-      - 'rust-toolchain.toml'
-      - '.cargo/config.toml'
-      - 'scripts/ci-install-deps.sh'
-      - 'crates/jwm_content_core/**'
-      - 'crates/jwm_content_image/**'
-      - 'crates/jwm_apps/src/viewer.rs'
-      - 'crates/jwm_apps/src/viewer/**'
-      - 'crates/jwm_apps/Cargo.toml'
-      - 'crates/jwm_apps/Cargo.lock'
-      - 'crates/jwm_file_core/**'
-      - 'crates/jwm_file_index/**'
-      - 'crates/jwm_files/**'
-      - 'scripts/test-files-terminal-wayland.py'
-      - 'scripts/test-shared-image-disk-cache.py'
-      - 'crates/jwm_markdown/**'
+    # Both integration refs require a receipt for every candidate SHA.
+    # Keep path filtering on pull requests only, not these required push gates.
 
 permissions:
   contents: read
