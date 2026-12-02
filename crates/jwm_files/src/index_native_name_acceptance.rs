@@ -302,13 +302,21 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "the exact indexed selection's paste destination committed",
     );
+    let status: gtk::Label = named(&target, "jwm-files-operation-status");
+    let copied = format!(
+        "已复制：{} → {}",
+        crate::trash_ui::display_path(renamed.as_os_str()),
+        crate::trash_ui::display_path(destination.as_os_str())
+    );
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join(renamed_name))
-                .is_ok_and(|bytes| bytes == b"native raw payload")
+            // Publication precedes the durable copy's staging cleanup and completion notice.
+            status.text().as_str() == copied
+                && fs::read(destination.join(renamed_name))
+                    .is_ok_and(|bytes| bytes == b"native raw payload")
         },
-        "native Copy/Paste copied only the revealed renamed payload",
+        "native Copy/Paste completed the revealed renamed payload and staging cleanup",
     );
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
     assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
@@ -431,11 +439,17 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     list.grab_focus();
     action(&browser, "win.copy-file");
+    let copied = format!(
+        "已复制：{} → {}",
+        crate::trash_ui::display_path(hidden_child.as_os_str()),
+        crate::trash_ui::display_path(destination.as_os_str())
+    );
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join("hit-plain.txt"))
-                .is_ok_and(|bytes| bytes == b"hidden parent payload")
+            status.text().as_str() == copied
+                && fs::read(destination.join("hit-plain.txt"))
+                    .is_ok_and(|bytes| bytes == b"hidden parent payload")
         },
         "the hidden-parent reveal copied its exact payload through the normal action",
     );
@@ -568,11 +582,17 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     list.grab_focus();
     action(&browser, "win.copy-file");
+    let copied = format!(
+        "已复制：{} → {}",
+        crate::trash_ui::display_path(regular_kind.as_os_str()),
+        crate::trash_ui::display_path(destination.as_os_str())
+    );
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join("kind-item-file"))
-                .is_ok_and(|bytes| bytes == b"regular kind payload")
+            status.text().as_str() == copied
+                && fs::read(destination.join("kind-item-file"))
+                    .is_ok_and(|bytes| bytes == b"regular kind payload")
         },
         "the filtered regular reveal copied its exact payload",
     );

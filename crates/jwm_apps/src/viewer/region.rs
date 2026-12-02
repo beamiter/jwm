@@ -267,6 +267,9 @@ mod tests {
     use super::*;
     #[test]
     fn genuine_regions_are_exact_bounded_and_cancel_before_pixels() {
+        use super::super::crop::export;
+
+        let _export_guard = super::super::crop::EXPORT_TESTS.lock().unwrap();
         let path = std::env::temp_dir().join(format!("jwm-region-{}.ppm", std::process::id()));
         let mut file = File::create(&path).unwrap();
         use std::io::Write;
@@ -333,19 +336,7 @@ mod tests {
             flip_x: true,
             flip_y: false,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match super::super::crop::export(&path, version, &target, crop, &AtomicBool::new(false))
-            {
-                Ok(()) => break,
-                Err(error)
-                    if error.contains("另一窗口") && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                Err(error) => panic!("{error}"),
-            }
-        }
+        export(&path, version, &target, crop, &AtomicBool::new(false)).unwrap();
         let output = image::open(&target).unwrap().to_rgba8();
         assert_eq!(output.dimensions(), (32, 32));
         for y in 0..32 {

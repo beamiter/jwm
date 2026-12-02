@@ -22,6 +22,9 @@ use std::{
 
 pub(super) const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
 static EXPORT: Mutex<()> = Mutex::new(());
+// API tests share the process-wide export admission lock; serialize their callers.
+#[cfg(test)]
+pub(super) static EXPORT_TESTS: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Pixels {
@@ -447,6 +450,7 @@ mod tests {
     fn exports_atomic_png_and_preserves_existing_targets_and_replaced_sources() {
         use std::{fs, os::unix::fs::symlink, path::PathBuf};
 
+        let _export_guard = EXPORT_TESTS.lock().unwrap();
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {

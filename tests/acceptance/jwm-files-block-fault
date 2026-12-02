@@ -76,6 +76,8 @@ run_in_namespace() (
     test ! -e "$image"
     mkdir -m 0700 "$mount_path"
     truncate -s 192M "$image"
+    # Invoked by the EXIT trap below inside this subshell.
+    # shellcheck disable=SC2329
     cleanup() {
         status=$?
         trap - EXIT
