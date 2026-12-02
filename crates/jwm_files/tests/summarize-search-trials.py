@@ -15,7 +15,7 @@ GROUP = (
     "app", "app_version", "os", "machine", "filesystem", "display", "locale",
     "build", "recording", "surface", "index_state", "os_cache", "timeout_ms",
 )
-BOUND_GROUP = ("corpus_file_count", "manifest_sha256", "timing_method", "run_id")
+BOUND_GROUP = ("corpus_file_count", "manifest_sha256", "timing_method", "run_id", "open_flow")
 TIMES = ("first_correct_ms", "both_correct_ms", "verified_open_ms")
 
 
@@ -153,7 +153,7 @@ def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
             require(digest(row["manifest_sha256"]) and digest(manifest_sha256)
                     and row["manifest_sha256"] == manifest_sha256,
                     f"{trial}: corpus manifest SHA256 mismatch")
-        for key in ("timing_method", "run_id"):
+        for key in ("timing_method", "run_id", "open_flow"):
             if key in row:
                 require(label(row[key]), f"{trial}: invalid {key}")
         if evidence_root is not None and row["evidence"] == "observed":
@@ -228,7 +228,7 @@ def main():
     parser.add_argument("--evidence-root", type=Path,
                         help="verify contained receipt paths and their receipt_sha256 values")
     parser.add_argument("--require-comparative", action="store_true",
-                        help="require bound observed evidence, 30 successes and 15 per duplicate in every cohort")
+                        help="require bound observed evidence including open_flow, 30 successes and 15 per duplicate in every cohort")
     args = parser.parse_args()
     try:
         manifest_bytes = args.manifest.read_bytes()

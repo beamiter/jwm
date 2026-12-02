@@ -181,7 +181,7 @@ The default system Python is `/usr/bin/python3`; override it with `--python`
 when the required modules are installed in another interpreter. The environment
 needs GTK 3 introspection, Gdk, AT-SPI introspection, `pyatspi`, `Xvfb`,
 `xvfb-run`, `dbus-run-session`, `dbus-daemon`, `xdotool`, `xclip`,
-`update-desktop-database`, `gsettings`, and the accessibility bus service.
+`update-desktop-database`, `gsettings`, `xprop`, and the accessibility bus service.
 JWM itself needs its normal GTK 4 runtime. The preflight checks real Unix
 socket creation and binding as well as installed commands and Python imports:
 exposed executables do not prove that a sandbox can create a private desktop.
@@ -201,7 +201,17 @@ The driver invokes each file manager's scoped filename search using XTEST,
 enters the manifest query, obtains the actual result-set paths through the
 file manager's own selection/copy flow, and chooses the requested duplicate
 using the visible relative path. Extra copy, reveal, selection, and open
-actions are counted. A dedicated text viewer is registered only in that state's
+actions are counted. The primary open workflow is `native-reveal-then-open`
+for JWM Files and `native-result-open` for Nemo and Nautilus. JWM's
+**在所在目录中显示** control navigates the main window to the selected file,
+selects it and closes the modal search panel; Return then opens that actual
+selection. Consequently the same search surface cannot be reused after this
+native open: both JWM `reused` states are explicitly `unsupported`. Reopening
+a panel or copying a path to a helper would be different workflows, not
+subsequent queries on that same surface. The default matrix therefore plans
+ten supported cohorts (300 successes) and two explicitly unavailable states.
+
+A dedicated text viewer is registered only in that state's
 private profile; it hashes the bytes it actually opens, presents that content,
 and supplies the independent open receipt. The manifest provides the expected
 answer, not observed result paths or the opened payload hash. A content-only
@@ -216,7 +226,22 @@ measurements. Keep this timing method separate from the existing GTK
 after-paint pilot and from hand/video timings. Application startup, initial
 focus and corpus generation remain outside the task interval and are retained
 as setup evidence. The declared timing method is
-`xtest-to-atspi-visible-and-x11-capture-v1`.
+`xtest-to-atspi-visible-and-x11-capture-v2`. Input is submitted as soon as the
+search field is editable; in JWM it may overlap index construction through
+the application's queued-search behavior. The driver does not wait for
+index readiness before typing. PNG encoding, evidence hashing and JSON writes
+are deferred until the task clock has stopped. Pixel acquisition and AT-SPI
+observation stay within the interval; each snapshot's duration and node count
+and the aggregate observation cost are retained, without subtracting any
+overlapping work from the measured latency. A shared frame can prove both the
+first and both-results boundaries at the same timestamp.
+
+The earlier `v1` driver serialized JWM index readiness before input, performed
+artifact writes during the task and used a copied-path JWM open helper. Its
+receipts are diagnostic evidence for that workflow only and cannot be pooled
+with this native-workflow comparison. A setup/reset/warmup failure before the
+measured search invocation is `not_run`; a failure after invocation remains
+an attempted-query error or timeout.
 
 Only the accessibility bus and registry service files may activate on the
 private session bus. Tracker/miner services are not exposed there. This allows
@@ -251,7 +276,10 @@ probe their version outside the private display.
 New rows bind to the exact corpus with `corpus_file_count` and
 `manifest_sha256`, the SHA256 of the manifest's **original bytes**. This prevents
 mixing 10K and 100K runs, whose two target names and payloads intentionally
-match. `timing_method` and `run_id` also participate in cohort grouping.
+match. `timing_method`, `open_flow` and `run_id` also participate in cohort
+grouping. The strict comparative mode requires these labels on all rows,
+including unavailable and failed states; legacy receipts are not silently
+relabeled as the new workflow.
 `receipt` is relative to the state's output directory; `receipt_sha256` hashes
 that file's original bytes. Absolute paths, parent escapes, symlink escapes,
 missing files and hash mismatches are rejected when evidence checking is on.
@@ -307,6 +335,28 @@ step fails. A completed unit test, preflight, worker benchmark or artifact
 upload must not be described as a completed native comparison. Only actual
 state receipts establish how many valid observations were collected.
 
+CI first opens both duplicates once in each application's 10K fresh state.
+Those six diagnostic observations live under `pilot/` and never count toward
+the formal matrix. The full matrix runs only if all six opens pass; otherwise
+the complete matrix is saved as `not_run`, with `pilot/gate.json` explaining
+the blocking adapter check. This prevents repeatedly timing a broken UI
+adapter. Independent index diagnostics still run and remain separate.
+
+`audit-search-benchmark.py` independently checks original receipts, manifest
+bindings, timing arithmetic, task actions, actual opened content, and referenced
+PNG/accessibility-tree hashes. Optional `--ocr` checks the saved pixels with
+Tesseract English; it does not run inside the task clock. OCR ambiguities
+require inspection of the original image or lossless cropped region and do
+not silently change application outcomes. Zero successful observations is an
+explicit non-successful audit result. A formal comparison needs both the
+statistical qualification and reviewed visual evidence.
+
+```sh
+python3 crates/jwm_files/tests/audit-search-benchmark.py \
+  /tmp/jwm-search-comparison-NEW \
+  --output /tmp/jwm-search-audit-NEW --ocr --workers 2
+```
+
 ### Repeated index preparation diagnostic
 
 `profile-search-index.py` also wraps the existing
@@ -331,3 +381,45 @@ It therefore remains a component diagnostic, never an extra successful GUI
 observation and never a substitute for Nemo/Nautilus index costs. Keep its
 machine/build provenance and raw evidence with the end-to-end report, and do
 not combine measurements from different hosts.
+
+The component wrapper additionally saves each child process's `wait4` resource
+receipt, including user/system CPU time and Linux peak RSS in KiB. These are
+whole-process costs (startup, assertions and teardown included), not an index
+allocation delta. It does not subtract cumulative `RUSAGE_CHILDREN` maxima.
+Missing measurements remain null. The source uses in-memory SQLite for
+build/attach, but persistent disk bytes have not been independently measured
+and are not reported as a measured zero.
+
+### Adapter source references
+
+The adapter assumptions were checked against the upstream Nemo 6.0.2 and
+Nautilus 46.2 sources. These references explain the selected controls; actual
+GUI compatibility and performance still require receipts from the installed
+versions recorded in `applications.json`.
+
+| Application | Requirement | Primary source |
+|---|---|---|
+| Nemo | Filename and content queries are separate; the filename field is submitted with Return | [query editor](https://github.com/linuxmint/nemo/blob/6.0.2/src/nemo-query-editor.c), `nemo_query_editor_get_query`, `entry_activate_cb` |
+| Nemo | The literal fixture query has no wildcard/escape characters and follows substring matching | [advanced search engine](https://github.com/linuxmint/nemo/blob/6.0.2/libnemo-private/nemo-search-engine-advanced.c), `word_strstr`, `visit_directory` |
+| Nemo | Stop/Reload visibility follows the native loading state | [window](https://github.com/linuxmint/nemo/blob/6.0.2/src/nemo-window.c), `nemo_window_sync_allow_stop` |
+| Nemo | The explicit no-results page follows completed loading | [window slot](https://github.com/linuxmint/nemo/blob/6.0.2/src/nemo-window-slot.c), `view_end_loading_cb` |
+| Nautilus | Recursion is explicit and full-text search can be disabled | [preferences schema](https://github.com/GNOME/nautilus/blob/46.2/data/org.gnome.nautilus.gschema.xml), `recursive-search`, `fts-enabled` |
+| Nautilus | Text changes search automatically; Return activates the selection | [query editor](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-query-editor.c), `entry_changed_internal`; [window slot](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-window-slot.c), `query_editor_activated_callback` |
+| Nautilus | Final selection status and the empty-results page are gated by loading completion | [files view](https://github.com/GNOME/nautilus/blob/46.2/src/nautilus-files-view.c), `real_floating_bar_set_short_status`, `real_check_empty_states` |
+| GTK 4.14 | Screen-coordinate extents return zero origins; window-coordinate extents include ancestor offsets | [AT-SPI component](https://github.com/GNOME/gtk/blob/4.14.5/gtk/a11y/gtkatspicomponent.c), `translate_coordinates_from_accessible` |
+
+The GTK 4 adapter retains raw window/screen extents, the actual X11 top-level
+origin and CSD frame extents when deriving screen coordinates. The selected
+row and native open result must confirm that the input reached the intended
+control. A visible accessible path alone is insufficient if the actual pixels
+are ellipsized. All application windows use the same 1600×1000 size; Nemo's
+Name/Location divider is adjusted with real pointer input during setup so the
+two directory paths can be distinguished. Renderer configuration is included
+in the hardware/setup fingerprint; `GSK_RENDERER=cairo` is a requested runtime
+configuration, not a claim of independently measured rendering internals.
+
+For JWM the final page's ordinal range must also agree with the observed row
+count. Merely seeing two expected rows and a last-page label would otherwise
+miss an extra result outside the viewport. Receipt integrity checks do not
+interpret pixels: review saved screenshots for clipped or ellipsized path
+labels before treating a sample as a visual comparison.

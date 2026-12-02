@@ -2,7 +2,7 @@
 
 日期：2026-12-02（北京时间）。状态：**设计与验收协议，尚未实现的新能力不得视为已通过验收**。
 
-区域代码核查基线：[`edd2bd22b06edad26eb9e7de4a41c1356c818507`](https://github.com/beamiter/jwm/commit/edd2bd22b06edad26eb9e7de4a41c1356c818507)。提交前同步并复核 `master` [`defdce82bf4899448c601aaea4dd97e9ff70d46a`](https://github.com/beamiter/jwm/commit/defdce82bf4899448c601aaea4dd97e9ff70d46a)；新增内容为 Files 搜索验收与 X11 终端聚焦诊断，未改变本专项的 Viewer/图像解码基线。本专项定义后续设计，不引入 TIFF/JPEG 新解码实现，也不更改现有依赖或资源限制。本方案延续 [Visible source regions](../../crates/jwm_apps/src/viewer/REGION_RENDERING.md)，并为后续独立实现提供决策、接口、预算和放行条件。
+区域代码核查基线：[`edd2bd22b06edad26eb9e7de4a41c1356c818507`](https://github.com/beamiter/jwm/commit/edd2bd22b06edad26eb9e7de4a41c1356c818507)。提交前同步并复核 `master` [`26e13eeb5b65f5d56351f7efc0ca89620dd93b53`](https://github.com/beamiter/jwm/commit/26e13eeb5b65f5d56351f7efc0ca89620dd93b53)；新增内容为 Files 搜索验收与 X11 终端聚焦诊断，未改变本专项的 Viewer/图像解码基线。本专项定义后续设计，不引入 TIFF/JPEG 新解码实现，也不更改现有依赖或资源限制。本方案延续 [Visible source regions](../../crates/jwm_apps/src/viewer/REGION_RENDERING.md)，并为后续独立实现提供决策、接口、预算和放行条件。
 
 ## 1. 技术决策
 

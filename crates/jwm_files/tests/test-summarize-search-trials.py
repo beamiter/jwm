@@ -61,6 +61,7 @@ class TrialSummary(unittest.TestCase):
                              corpus_file_count=10_000,
                              manifest_sha256=hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
                              timing_method="synthetic-regression-only", run_id="regression-1",
+                             open_flow="native-reveal-then-open",
                              receipt=receipt.name, receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest()))
         return rows
 
@@ -176,7 +177,7 @@ class TrialSummary(unittest.TestCase):
 
     def test_state_run_and_timing_cohorts_cannot_pool_samples(self):
         for key, value in (("surface", "reused"), ("run_id", "regression-2"),
-                           ("timing_method", "different-clock")):
+                           ("timing_method", "different-clock"), ("open_flow", "clipboard-path-fallback")):
             rows = self.bound_rows()
             for row in rows[15:]:
                 row[key] = value
@@ -225,6 +226,44 @@ class TrialSummary(unittest.TestCase):
         result = self.run_cli([legacy, dict(row, evidence="synthetic")])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(json.loads(result.stdout)["cohorts"]), 2)
+
+    def test_missing_open_flow_remains_legacy_data_but_cannot_qualify(self):
+        rows = self.bound_rows()
+        for row in rows:
+            del row["open_flow"]
+        self.assertEqual(self.strict_cli(rows).returncode, 2)
+        result = self.run_cli(rows, "--evidence-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertTrue(group["has_30_verified_observations"])
+        self.assertTrue(group["receipt_integrity_checked"])
+        self.assertFalse(group["comparative_ready"])
+        self.assertIsNone(group["cohort"]["open_flow"])
+        self.assertIn("missing-bound-cohort-metadata", group["comparative_issues"])
+
+    def test_declared_open_flow_must_be_a_nonempty_exact_label(self):
+        row, = self.bound_rows(1)
+        for value in (None, "", " ", " native-result-open", "native-result-open ", 1, []):
+            with self.subTest(value=value):
+                result = self.run_cli([dict(row, open_flow=value)])
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("invalid open_flow", result.stderr)
+
+    def test_unsupported_native_reuse_is_not_an_attempt_or_latency_sample(self):
+        row, = self.bound_rows(1)
+        row.update(surface="reused", outcome="unsupported",
+                   reason="native reveal closes the search surface; same-surface reuse is unavailable")
+        for key in ("first_correct_ms", "both_correct_ms", "verified_open_ms", "actions"):
+            row.pop(key)
+        result = self.strict_cli([row])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual(group["cohort"]["open_flow"], "native-reveal-then-open")
+        self.assertEqual((group["recorded"], group["attempted"], group["passed"], group["unsupported"]),
+                         (1, 0, 0, 1))
+        self.assertIsNone(group["error_rate"])
+        self.assertIsNone(group["verified_open_ms"])
+        self.assertFalse(group["comparative_ready"])
 
 
 if __name__ == "__main__":
