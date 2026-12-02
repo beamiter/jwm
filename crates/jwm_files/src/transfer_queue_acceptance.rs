@@ -736,9 +736,20 @@ fn native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal()
     action("win.copy-file");
     navigate(&managed_target);
     action("win.paste-with-record");
+    let directory_status = &named_labels(window.upcast_ref(), "jwm-files-directory-status")[0];
     until(
-        || status.text().contains("已复制并保存记录"),
-        "explicit managed copy kept its old journal",
+        || {
+            // Paste-as-copy also requires the post-copy directory refresh to finish.
+            status.text() == "已复制并保存记录 01。"
+                && rows.n_items() == 1
+                && rows.native_name_at(0).as_deref() == Some(regular)
+                && directory_status.text() == "1 项"
+        },
+        "managed copy recorded and its exact destination snapshot committed",
+    );
+    assert_eq!(
+        fs::read(managed_target.join(regular)).unwrap(),
+        b"regular payload"
     );
     action("win.paste-as-copy");
     until(
