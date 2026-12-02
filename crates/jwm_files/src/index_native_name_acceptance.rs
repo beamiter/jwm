@@ -8,7 +8,7 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -67,6 +67,32 @@ fn named<T: IsA<gtk::Widget>>(window: &gtk::Window, name: &str) -> T {
         .unwrap()
         .downcast()
         .unwrap_or_else(|_| panic!("unexpected index control {name}"))
+}
+
+fn copy_notice(source: &Path, destination: &Path) -> String {
+    let source = crate::trash_ui::display_path(source.as_os_str());
+    let destination = crate::trash_ui::display_path(destination.as_os_str());
+    format!("已复制：{source} → {destination}")
+}
+
+fn assert_copy_destination(destination: &Path, payloads: &[&OsStr]) {
+    let vault_name = jwm_file_core::COPY_UNDO_VAULT;
+    let mut expected: Vec<_> = payloads.iter().map(|name| name.to_os_string()).collect();
+    expected.push(OsStr::new(vault_name).to_os_string());
+    expected.sort_unstable();
+    let mut actual: Vec<_> = fs::read_dir(destination)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    // Copy establishes an empty same-mount Undo vault; only a later approved
+    // Undo may put the copied payload inside it.
+    let vault = destination.join(vault_name);
+    let metadata = fs::symlink_metadata(&vault).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    assert!(fs::read_dir(&vault).unwrap().next().is_none());
 }
 
 fn primary(window: &gtk::Window) -> (gtk::ListView, gtk::MultiSelection, FileRowModel) {
@@ -303,37 +329,17 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         "the exact indexed selection's paste destination committed",
     );
     let copy_status: gtk::Label = named(&target, "jwm-files-operation-status");
+    let expected = copy_notice(&renamed, &destination);
     action(&target, "win.paste-file");
     until(
         || {
-            copy_status.text().starts_with("已复制：")
+            copy_status.text().as_str() == expected
                 && fs::read(destination.join(renamed_name))
                     .is_ok_and(|bytes| bytes == b"native raw payload")
         },
         "native Copy/Paste completed for the exact revealed renamed payload",
     );
-    // The name is visible before the transfer retires its private staging wrapper.
-    // Test the entire destination only after the worker reports completion.
-    let mut copied_names: Vec<_> = fs::read_dir(&destination)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    copied_names.sort_unstable();
-    let vault_name = jwm_file_core::COPY_UNDO_VAULT;
-    assert_eq!(
-        copied_names,
-        [
-            OsStr::new(vault_name).to_os_string(),
-            renamed_name.to_os_string(),
-        ]
-    );
-    // Copy establishes an empty same-mount Undo vault; only a later approved
-    // Undo may put the copied payload inside it.
-    let vault = destination.join(vault_name);
-    let metadata = fs::symlink_metadata(&vault).unwrap();
-    assert!(metadata.is_dir());
-    assert_eq!(metadata.mode() & 0o7777, 0o700);
-    assert!(fs::read_dir(&vault).unwrap().next().is_none());
+    assert_copy_destination(&destination, &[renamed_name]);
     assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
     assert_eq!(fs::read(&literal).unwrap(), b"literal backslash payload");
     assert_eq!(
@@ -454,15 +460,17 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     list.grab_focus();
     action(&browser, "win.copy-file");
+    let expected = copy_notice(&hidden_child, &destination);
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join("hit-plain.txt"))
-                .is_ok_and(|bytes| bytes == b"hidden parent payload")
+            copy_status.text().as_str() == expected
+                && fs::read(destination.join("hit-plain.txt"))
+                    .is_ok_and(|bytes| bytes == b"hidden parent payload")
         },
         "the hidden-parent reveal copied its exact payload through the normal action",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    assert_copy_destination(&destination, &[renamed_name, OsStr::new("hit-plain.txt")]);
     assert_eq!(fs::read(&hidden_child).unwrap(), b"hidden parent payload");
     action(&browser, "win.location");
     address.set_text(&crate::native_path::path_text(&root).0);
@@ -591,15 +599,24 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     list.grab_focus();
     action(&browser, "win.copy-file");
+    let expected = copy_notice(&regular_kind, &destination);
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join("kind-item-file"))
-                .is_ok_and(|bytes| bytes == b"regular kind payload")
+            copy_status.text().as_str() == expected
+                && fs::read(destination.join("kind-item-file"))
+                    .is_ok_and(|bytes| bytes == b"regular kind payload")
         },
         "the filtered regular reveal copied its exact payload",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
+    assert_copy_destination(
+        &destination,
+        &[
+            renamed_name,
+            OsStr::new("hit-plain.txt"),
+            OsStr::new("kind-item-file"),
+        ],
+    );
     assert_eq!(
         fs::read(directory_kind.join("payload")).unwrap(),
         b"directory payload"
