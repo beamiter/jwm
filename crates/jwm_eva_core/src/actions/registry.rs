@@ -1149,6 +1149,8 @@ pub fn ipc_catalog() -> Vec<CatalogEntry> {
         ("get_execution_context", "query"),
         ("get_execution_status", "query"),
         ("get_command_schema", "query"),
+        // Bounded terminal focus diagnostics are for native support tooling only.
+        ("get_terminal_focus_trace", "query"),
         ("get_assistant_status", "query"),
         ("get_companion_desktop_state", "query"),
         ("register_agent_session", "command"),
@@ -1441,6 +1443,27 @@ mod tests {
                 "native protocol exposed to model: {name}"
             );
         }
+    }
+    #[test]
+    fn terminal_focus_trace_is_internal_and_never_exposed_to_models() {
+        let name = "get_terminal_focus_trace";
+        let catalog = ipc_catalog();
+        let entries: Vec<_> = catalog.iter().filter(|entry| entry.name == name).collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "query");
+        assert_eq!(entries[0].role, "bridge_internal");
+
+        let registry = full_registry();
+        let spec = registry
+            .iter()
+            .find(|item| item.canonical_name == name)
+            .unwrap();
+        assert_eq!(spec.execution_adapter, "internal_only");
+        assert_eq!(spec.completion_contract, "internal_protocol");
+        assert!(!semantic_actions().iter().any(|item| {
+            item.canonical_name == name || item.ipc_names.iter().any(|alias| alias == name)
+        }));
+        assert!(!tool_schema().to_string().contains(name));
     }
     #[test]
     fn unknown_runtime_names_are_coverage_gaps() {
