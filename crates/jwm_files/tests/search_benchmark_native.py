@@ -1002,6 +1002,19 @@ class Native:
                        post_validation_ms=row["post_validation_ms"],
                        post_validation_actions=row["post_validation_actions"])
 
+    def focus_in_selected_view(self, tree, node):
+        """Return is captured by the containing ListView/GridView, not a row."""
+        container = node
+        parent = node.get("parent")
+        while parent is not None:
+            ancestor = tree["nodes"][parent]
+            if ancestor.get("role") in ("list", "list box", "table", "tree table", "grid"):
+                container = ancestor
+                break
+            parent = ancestor.get("parent")
+        candidates = {item["id"] for item in self.descendants(tree, container) if "id" in item}
+        return any(item.get("focused") and item.get("id") in candidates for item in tree["nodes"])
+
     def reveal_to_main(self, observed_relative_path):
         """Follow the app's own reveal action; never navigate by an oracle path."""
         tree = self.snapshot()
@@ -1034,16 +1047,7 @@ class Native:
         # Return is handled by JWM's native list/grid. Preserve the focus it
         # supplies; if it is elsewhere, count the extra real focus click.
         node = selected["node"]
-        focus_ids = set()
-        if "id" in node:
-            focus_ids.update(child["id"] for child in self.descendants(visible, node))
-            parent = node.get("parent")
-            while parent is not None:
-                ancestor = visible["nodes"][parent]
-                if ancestor.get("role") in ("list", "list box", "table", "tree table", "grid"):
-                    focus_ids.add(parent)
-                parent = ancestor.get("parent")
-        if not any(candidate.get("focused") and candidate["id"] in focus_ids for candidate in visible["nodes"]):
+        if not self.focus_in_selected_view(visible, node):
             self.click(node, "focus the already verified native selection for Return")
         self.key("Return", "open the revealed selection through its text/plain handler")
 
