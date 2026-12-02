@@ -160,8 +160,8 @@ fn private_x11_search_key(key: &str) {
     // Never inject XTEST keys on a display not supplied by the private fixture.
     let display = std::env::var_os("DISPLAY").expect("private X11 display");
     assert_eq!(
-        std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY"),
-        Some(display)
+        std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY").as_deref(),
+        Some(display.as_os_str())
     );
     let xdo = |args: &[&str]| private_xdotool(&display, args);
     let pid = std::process::id().to_string();
