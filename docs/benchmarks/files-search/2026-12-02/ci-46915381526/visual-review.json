@@ -1,0 +1,1308 @@
+{
+  "archive_sha256": "18910d053f57ad14def423c3d3778487652ac16c7b64feb8b030d1d450edbbc3",
+  "source_run": 46915381526,
+  "formal_receipts": 180,
+  "unique_pngs": 57,
+  "method": "Visual inspection of same-name rows and exact alpha/beta path suffixes in native-resolution crops of original PNGs; SHA256 verified for every source frame against its audit trial and the reviewed hash. Pilot frames excluded; automated audit output and original receipts unchanged.",
+  "frames": {
+    "dd8a45198ecca1c3ee71084bf16b5ee8ab1182343d5652bd4e90ff58b480f6a4": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-001-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-001",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-003",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "55ecfdaecacda5eade12acc0350582a93db8ee5b873f93a1eed9724099c29986": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-002-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-002",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "305ff3a89a8fbb90d21bf181906cfcfa1bbd46863ee7bf89a772d9c914c37f99": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-003-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-003",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-019",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "df1d61e614c491061bddc04b638d38700b3b4e15a8481c6625808922804e45a6": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-004-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-004",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-020",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-024",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "940334e0c5f8d1cb9db63d08cc0fd370f3ff7e8e82ee2e6b83f65cc86f9ccc4b": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-005-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-005",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-017",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-023",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-026",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "dc759fb1f082c0c3a9e5f877b2ffb5641f609880086bf9d9ced381a8ad1bf9f9": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-006-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-006",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-008",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "af624629774bfc7cf251f74876e7d5730a30905c6320269630a3222112d05c45": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-007-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-007",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-014",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-025",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-006",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "7b344623ccdde8659c6c149780a599f409016bddff78c19cf6bbef6fc3cd571a": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-009-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-009",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "811801bc2977af065f5b59bb7a0ca8e444a46014c0e0d57fa0b4150753cff81d": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-010-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-010",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-029",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-030",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "c7b6f5d8b96f351ca767d4c2960ec97b19a4ee6afa9ffb96a1050389e9fe967e": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-011-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-011",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "4895ea1bf6b284a0fc12a17f65a486f9d2885264ddb9ab4f20eb555e1603af46": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-012-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-012",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "4875d29a04fe5b877a5b9401911fa83a3ebf4e1688b1432380ed19a0f9c4236e": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-013-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-013",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-010",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "204a8cbbcb316ebfd521539375e5095584162f1017da8476312252b1cabbd48c": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-015-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-015",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-027",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "677b92c012cd7d13c00de8671ecf6feb0ac9ff13a1c9541aae3914a5a2885b47": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-016-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-016",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-018",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "d74db77766ee1b3137abb5081a74776081e91f551fbcbc865258aabbbf56afb3": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-021-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-021",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "69c663702a3a08814c8e018cd267232a6110edfa8102f6def5fb0b2cc5c84e0a": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-022-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-022",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-029",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "d4088ce654ff09a5405b7cf0701c8b892770ee235433f6e42a91a6ccade44238": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-023-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-023",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "01fa7c364449e5f11a2fc58249163fe89d79f597c70d5717667d71a671f8de15": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-026-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-026",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "775979a0eb80021d44120bd31da62bd6b5067f5cd52ff8f294f87b80607ccd05": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-027-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-027",
+          "02-nautilus-10000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "3a9817a4e51aeb82a8d2403df7b302a8517fedb2343e0346fc5556a7d3d5e4e9": {
+      "app": "Nautilus",
+      "frame": "02-nautilus-10000-fresh/nautilus-fresh-028-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-028",
+          "02-nautilus-10000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "29367718d28c2d7f778b39fec31fc8fe3b512faac16dfec3ada34fecd37f6b60": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-001-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-001",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-008",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "6eaaa85e4f86c14c21c14da8a216329d4334bca60297ce48d5e18e70e3589746": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-002-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-002",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "f16c3574395743b5d4295fb393a1cece696fea889303a4c3fb5f64c72a94fd86": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-003-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-003",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-004",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-006",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-007",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-010",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-029",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-030",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-025",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "f196151c64b1b2164194cc5fa6091198cadda3d76fa400d9a3dbf84fad6c2c23": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-005-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-005",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "ceac6aaf7e28a085b9e10f69b36e118b5d65a0f1af0c8cf916afa1be71919561": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-009-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-009",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-016",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "3dcc6d9ba24f8c9a16f66025ca445317419afc5ad7db68442478fe0cc5e99514": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-011-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-011",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-020",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-022",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-017",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "8684a61c8b7d1bd86a658187054267c0621d0f0fe2ec77b599b1e64c8a2cb046": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-012-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-012",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "2ef5f65acde256e54256cabfa0e562906bae89eca09a9b68327f1a42c9e1f2e7": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-013-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-013",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-023",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-003",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-021",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-030",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "fe3309304691c831a0a427c360daf2987a0501e85600593d44a0719dfd23f4fe": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-014-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-014",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-017",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-021",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "827e31315c478830606a9ad77795f99ff2f15d015d7983df5e4baec059365461": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-015-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-015",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-018",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-026",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-028",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "8461ce7a074dd685a5a1dacf2df867bbb4f161be1e18e1b5ce597a42ba3e5178": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-019-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-019",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "2db0640141d84638b6a61ad18b828b6e9d8e77848be22f4a19d8f1e94e245d34": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-024-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-024",
+          "04-nautilus-10000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-027",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "9739e65e44a481b0619158c60bdfa630e04fab8b4c6908450167098dd15822f9": {
+      "app": "Nautilus",
+      "frame": "04-nautilus-10000-reused/nautilus-reused-025-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-025",
+          "04-nautilus-10000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "ff97156fb7799cab0c7cf4ab12b6693ac6ca35938d9da2c533911cc8c8882c50": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-001-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-001",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-002",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-008",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-013",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-017",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-020",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-021",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-022",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-025",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-028",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-030",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "dd37f9f76abf119fbe7422150e55b57134b3295f986325459492e0b528dbe8d9": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-004-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-004",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-009",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-011",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-016",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "d299df895931414a5b18131419aa0d962c86623243a0bd6c85263e7a374a5338": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-005-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-005",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-007",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-014",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-024",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "e38c2c36077980692eefc03e35b1da16cc40ca721b020c53af015e09ecfdbebd": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-012-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-012",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-fresh-018",
+          "06-nautilus-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "8de4ee2efdc8d667f1ccef63b3ba3eb2629c6e930499548b9455305ae100062e": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-015-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-015",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "6e277a13fa1508f8a1a6b7c5a214ffeb174d82a82a027529c010a99417fc58b7": {
+      "app": "Nautilus",
+      "frame": "06-nautilus-100000-fresh/nautilus-fresh-019-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-fresh-019",
+          "06-nautilus-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "b639f27c9a1810a0f6186fe1db9b7f72b432b4d9f34115a76e3be0128bad8824": {
+      "app": "Nemo",
+      "frame": "08-nemo-100000-fresh/nemo-fresh-001-first-and-both.png",
+      "examples": [
+        [
+          "nemo-fresh-001",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-002",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-003",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-004",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-005",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-006",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-007",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-012",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-013",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-014",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-015",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-016",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-017",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-019",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-020",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-021",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-022",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-023",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-024",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-025",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-026",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-027",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-028",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-029",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-030",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-001",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-002",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-003",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-004",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-005",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-006",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-007",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-008",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-009",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-010",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-011",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-012",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-013",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-014",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-016",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-017",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-018",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-020",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-021",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-022",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-023",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-024",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-025",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-026",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-027",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-028",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-029",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-030",
+          "10-nemo-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "fc6f0eded25795ce56b19755cf3dff95a710c79071cf480eddcc3025f5d042c1": {
+      "app": "Nemo",
+      "frame": "08-nemo-100000-fresh/nemo-fresh-008-first-and-both.png",
+      "examples": [
+        [
+          "nemo-fresh-008",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-010",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-018",
+          "08-nemo-100000-fresh",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-015",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-reused-019",
+          "10-nemo-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "a448c1a718b45cee0a756f8ddb1d54d2817a3ae125c7bf965e6558d8b6f67c2c": {
+      "app": "Nemo",
+      "frame": "08-nemo-100000-fresh/nemo-fresh-009-first-and-both.png",
+      "examples": [
+        [
+          "nemo-fresh-009",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nemo-fresh-011",
+          "08-nemo-100000-fresh",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "7244c077efda9dce940b8727d57d2b77a9561043fc1a8d983617c5b497b7053f": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-001-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-001",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-002",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-005",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-010",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-020",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-028",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "8dd24d4d6a404dc24eea25d8ce9db6c12d87f3fc5b6114070d59af2d478afed5": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-004-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-004",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-029",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "39f5378f06450571752fa6323221b830ba167daf898775273c06c970eddb15ff": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-006-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-006",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "84fa7256b9820c64a21290f1760d35fdcb907f721523752cb5b254e28961be39": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-007-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-007",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-012",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-014",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "7145ca371682d470f3a46e586563b241d3e63d5d3d8d89ad21c6a084a6ad049c": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-008-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-008",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "aed23bce9836070610b10c392ebd04c67b542e9a03a459b91eeda3df7356f5ac": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-009-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-009",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-019",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "93ff0bad5c0bd7848de7b8b3d1c90cfa76fd42eae70bd76c939f002a0bcf2b9e": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-011-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-011",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "0f35a43d2c627096f0da27245f1f43898c10e5573713660bd7c4b6a3de959554": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-013-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-013",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "5a363bbf87d1599b7caa1e2962d0ce91f5c59bec4ddbe394eedbed49c2fce3ce": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-015-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-015",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "093b5bf83612db6372f5136a4e17e23931e0b0f990b7034158c8e937eb3d31c6": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-016-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-016",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "3903bdc094969cb0167a5df4c8fd37a4bbe4ae61dc21699ec55c93eb87d3fb02": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-018-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-018",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "bee907131dfc37ed383fe00eb4c80a7dba9b2a830b23b007278a7362f72a9339": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-022-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-022",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "5b7a4c03460f4e94db32dc2bc2cf47e56f7d3589223dcaafd749ddaed34a52a4": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-023-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-023",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "f646a5d411f245ea058c0f050d6306624158d05560bdd7569bcdb8d0888d0a4a": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-024-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-024",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    },
+    "59f52cbaf5478ce37309731b7a2bbc44f91630d136a196b728db9a7a0345f255": {
+      "app": "Nautilus",
+      "frame": "11-nautilus-100000-reused/nautilus-reused-026-first-and-both.png",
+      "examples": [
+        [
+          "nautilus-reused-026",
+          "11-nautilus-100000-reused",
+          "projects/alpha/records/机房交接.txt"
+        ],
+        [
+          "nautilus-reused-027",
+          "11-nautilus-100000-reused",
+          "projects/beta/records/机房交接.txt"
+        ]
+      ],
+      "verdict": "both_same_name_rows_and_alpha_beta_paths_visibly_legible"
+    }
+  }
+}

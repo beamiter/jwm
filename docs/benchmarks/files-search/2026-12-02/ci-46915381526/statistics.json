@@ -1,0 +1,515 @@
+{
+  "workflow_run": 46915381526,
+  "formal_artifact_id": 15627153010,
+  "formal_archive_sha256": "18910d053f57ad14def423c3d3778487652ac16c7b64feb8b030d1d450edbbc3",
+  "visual_review_sha256": "187bba0dc6539ec8484de8676202773651f65fc04442969057f31ee0c6a4377c",
+  "original_offline_audit_sha256": "97f14cb732b58aff8679a2332947c7f46bed134d61134008212e0cc64e7ba674",
+  "source_commit": "99c054534c04fdc034fdb24f2fa717c586a190e7",
+  "source_host": {
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "logical_cpus": 4,
+    "memory_kib": 16367500,
+    "kernel": "7.0.0-1020-azure",
+    "architecture": "x86_64",
+    "os": "Ubuntu 24.04.5 LTS",
+    "filesystem": "ext2/ext3",
+    "display": "private-Xvfb-X11-1600x1000x24",
+    "renderer_configuration": {
+      "GDK_BACKEND": "x11",
+      "GSK_RENDERER": "cairo"
+    },
+    "machine": "setup-1f522c2d4050d646b227",
+    "filesystem_probe": {
+      "argv": [
+        "stat",
+        "-f",
+        "-c",
+        "%T",
+        "/tmp/jwm-sb-46915381526"
+      ],
+      "returncode": 0,
+      "stdout": "ext2/ext3\n",
+      "stderr": ""
+    },
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "note": "Hardware/setup fingerprint; no hostname, machine-id, user identity or environment dump."
+  },
+  "recorded_formal_successes": 300,
+  "structural_errors": 0,
+  "formal_manual_review_attempts": 180,
+  "formal_manual_review_unique_pngs": 57,
+  "fresh_index_attachment_diagnostic_ms": {
+    "10000": {
+      "passed": 30,
+      "p50_ms": 106.786,
+      "p95_ms": 109.527
+    },
+    "100000": {
+      "passed": 30,
+      "p50_ms": 1159.8835,
+      "p95_ms": 1168.947
+    }
+  },
+  "states": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "app": "JWM Files",
+      "surface": "fresh",
+      "corpus_file_count": 10000,
+      "open_flow": "native-reveal-then-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "99c054534c04fdc034fdb24f2fa717c586a190e7:sha256:bb804e714a7cb3ed9bc20fbed67b3ab7b0131dbb36a23c1616d5ed63d63bfb29",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 449.49006799999995,
+        "p95_nearest_rank": 465.973964
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 449.49006799999995,
+        "p95_nearest_rank": 465.973964
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 1200.2927530000002,
+        "p95_nearest_rank": 1229.994692
+      },
+      "actions": {
+        "count": 30,
+        "median": 6.0,
+        "p95_nearest_rank": 6
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "01-nemo-10000-fresh",
+      "app": "Nemo",
+      "surface": "fresh",
+      "corpus_file_count": 10000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nemo 6.0.2-1ubuntu2",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 1369.091815,
+        "p95_nearest_rank": 1679.202794
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 1369.091815,
+        "p95_nearest_rank": 1679.202794
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 1651.976363,
+        "p95_nearest_rank": 1961.292974
+      },
+      "actions": {
+        "count": 30,
+        "median": 5.0,
+        "p95_nearest_rank": 5
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "02-nautilus-10000-fresh",
+      "app": "Nautilus",
+      "surface": "fresh",
+      "corpus_file_count": 10000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nautilus 1:46.4-0ubuntu0.2",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 1611.5456795,
+        "p95_nearest_rank": 1640.28935
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 1611.5456795,
+        "p95_nearest_rank": 1640.28935
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 1888.2222375000001,
+        "p95_nearest_rank": 1942.352655
+      },
+      "actions": {
+        "count": 30,
+        "median": 4.0,
+        "p95_nearest_rank": 4
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "03-nemo-10000-reused",
+      "app": "Nemo",
+      "surface": "reused",
+      "corpus_file_count": 10000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nemo 6.0.2-1ubuntu2",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 1298.206577,
+        "p95_nearest_rank": 1612.902367
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 1298.206577,
+        "p95_nearest_rank": 1612.902367
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 1578.72347,
+        "p95_nearest_rank": 1892.993448
+      },
+      "actions": {
+        "count": 30,
+        "median": 5.0,
+        "p95_nearest_rank": 5
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "04-nautilus-10000-reused",
+      "app": "Nautilus",
+      "surface": "reused",
+      "corpus_file_count": 10000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nautilus 1:46.4-0ubuntu0.2",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 1472.2566470000002,
+        "p95_nearest_rank": 1490.208806
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 1472.2566470000002,
+        "p95_nearest_rank": 1490.208806
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 1749.4004245,
+        "p95_nearest_rank": 1769.065962
+      },
+      "actions": {
+        "count": 30,
+        "median": 4.0,
+        "p95_nearest_rank": 4
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "05-jwm-files-10000-reused",
+      "app": "JWM Files",
+      "surface": "reused",
+      "corpus_file_count": 10000,
+      "open_flow": "native-reveal-then-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "99c054534c04fdc034fdb24f2fa717c586a190e7:sha256:bb804e714a7cb3ed9bc20fbed67b3ab7b0131dbb36a23c1616d5ed63d63bfb29",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 0,
+      "passed": 0,
+      "error_rate": null,
+      "not_run": 1,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 0,
+        "projects/beta/records/机房交接.txt": 0
+      },
+      "first_correct_ms": null,
+      "both_correct_ms": null,
+      "verified_open_ms": null,
+      "actions": null,
+      "index_prep_ms": null
+    },
+    {
+      "state": "06-nautilus-100000-fresh",
+      "app": "Nautilus",
+      "surface": "fresh",
+      "corpus_file_count": 100000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nautilus 1:46.4-0ubuntu0.2",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 2836.5226535,
+        "p95_nearest_rank": 2886.835448
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 2836.5226535,
+        "p95_nearest_rank": 2886.835448
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 3115.987949,
+        "p95_nearest_rank": 3163.050794
+      },
+      "actions": {
+        "count": 30,
+        "median": 4.0,
+        "p95_nearest_rank": 4
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "app": "JWM Files",
+      "surface": "fresh",
+      "corpus_file_count": 100000,
+      "open_flow": "native-reveal-then-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "99c054534c04fdc034fdb24f2fa717c586a190e7:sha256:bb804e714a7cb3ed9bc20fbed67b3ab7b0131dbb36a23c1616d5ed63d63bfb29",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 1611.9599775,
+        "p95_nearest_rank": 1742.720401
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 1615.723546,
+        "p95_nearest_rank": 1743.217846
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 2385.465901,
+        "p95_nearest_rank": 2496.882128
+      },
+      "actions": {
+        "count": 30,
+        "median": 6.0,
+        "p95_nearest_rank": 6
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "08-nemo-100000-fresh",
+      "app": "Nemo",
+      "surface": "fresh",
+      "corpus_file_count": 100000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nemo 6.0.2-1ubuntu2",
+      "index_state": "on-demand-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 3560.073735,
+        "p95_nearest_rank": 3918.765544
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 3560.073735,
+        "p95_nearest_rank": 3918.765544
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 3841.0664804999997,
+        "p95_nearest_rank": 4199.094686
+      },
+      "actions": {
+        "count": 30,
+        "median": 5.0,
+        "p95_nearest_rank": 5
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "09-jwm-files-100000-reused",
+      "app": "JWM Files",
+      "surface": "reused",
+      "corpus_file_count": 100000,
+      "open_flow": "native-reveal-then-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "99c054534c04fdc034fdb24f2fa717c586a190e7:sha256:bb804e714a7cb3ed9bc20fbed67b3ab7b0131dbb36a23c1616d5ed63d63bfb29",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 0,
+      "passed": 0,
+      "error_rate": null,
+      "not_run": 1,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 0,
+        "projects/beta/records/机房交接.txt": 0
+      },
+      "first_correct_ms": null,
+      "both_correct_ms": null,
+      "verified_open_ms": null,
+      "actions": null,
+      "index_prep_ms": null
+    },
+    {
+      "state": "10-nemo-100000-reused",
+      "app": "Nemo",
+      "surface": "reused",
+      "corpus_file_count": 100000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nemo 6.0.2-1ubuntu2",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 3508.7365325,
+        "p95_nearest_rank": 3597.082245
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 3508.7365325,
+        "p95_nearest_rank": 3597.082245
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 3788.73707,
+        "p95_nearest_rank": 3877.482122
+      },
+      "actions": {
+        "count": 30,
+        "median": 5.0,
+        "p95_nearest_rank": 5
+      },
+      "index_prep_ms": null
+    },
+    {
+      "state": "11-nautilus-100000-reused",
+      "app": "Nautilus",
+      "surface": "reused",
+      "corpus_file_count": 100000,
+      "open_flow": "native-result-open",
+      "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+      "run_id": "search-20261202T153529Z-01d5b4b0",
+      "app_version": "nautilus 1:46.4-0ubuntu0.2",
+      "index_state": "reused-search-no-background-index",
+      "os_cache": "unknown",
+      "attempted": 30,
+      "passed": 30,
+      "error_rate": 0.0,
+      "not_run": 0,
+      "successful_targets": {
+        "projects/alpha/records/机房交接.txt": 15,
+        "projects/beta/records/机房交接.txt": 15
+      },
+      "first_correct_ms": {
+        "count": 30,
+        "median": 2713.229848,
+        "p95_nearest_rank": 2748.374359
+      },
+      "both_correct_ms": {
+        "count": 30,
+        "median": 2713.229848,
+        "p95_nearest_rank": 2748.374359
+      },
+      "verified_open_ms": {
+        "count": 30,
+        "median": 2991.743618,
+        "p95_nearest_rank": 3027.531006
+      },
+      "actions": {
+        "count": 30,
+        "median": 4.0,
+        "p95_nearest_rank": 4
+      },
+      "index_prep_ms": null
+    }
+  ]
+}
