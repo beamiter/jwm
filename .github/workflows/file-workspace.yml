@@ -85,6 +85,12 @@ jobs:
           cargo test --locked --manifest-path crates/jwm_content_image/Cargo.toml --features native-jpeg,disk-cache
       - name: Verify benchmark receipt contracts
         run: python3 -m unittest discover -s benchmarks -p test_jwm_files_benchmark.py
+      - name: Verify offline filename search evidence
+        working-directory: crates/jwm_files
+        run: |
+          python3 tests/test-run-search-benchmark.py
+          python3 tests/test-search-benchmark-native.py
+          python3 tests/test-summarize-search-trials.py
       - name: Check and test the isolated core
         working-directory: crates/jwm_file_core
         run: |
