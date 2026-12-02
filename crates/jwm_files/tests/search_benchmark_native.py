@@ -23,11 +23,13 @@ from urllib.parse import unquote, urlparse
 TITLE = "JWM search benchmark viewer"
 SEARCH_TITLE = "JWM Files · 查找子目录文件名"
 POLL_SECONDS = 0.025
-TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v1"
+TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v2"
 
 
 class Unsupported(RuntimeError):
-    pass
+    def __init__(self, reason, evidence=None):
+        super().__init__(reason)
+        self.evidence = evidence
 
 
 def digest(path):
@@ -112,6 +114,9 @@ class Native:
             raise RuntimeError("GTK could not connect to the owned display")
         self.config = config
         self.app = config["app"]
+        self.open_flow = "native-reveal-then-open" if self.app == "jwm-files" else "native-result-open"
+        if config["metadata"].get("open_flow", self.open_flow) != self.open_flow:
+            raise ValueError("cohort open_flow differs from the actual native adapter")
         self.output = Path(config["output_dir"]).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.manifest_path = Path(config["manifest"]).resolve()
@@ -128,6 +133,9 @@ class Native:
         self.trace = {}
         self.actions = 0
         self.started_ns = None
+        self.task_clock_active = False
+        self.pending_captures = []
+        self.index_ready_observed_ns = None
         self.deadline = time.monotonic() + 30
         self.handles = {}
         self.viewer_events = self.output / "viewer-events.jsonl"
@@ -138,6 +146,29 @@ class Native:
         self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         self.setup_settings()
         self.setup_viewer()
+
+    def coordinate_context(self, window, title):
+        geometry_text = self.run("xdotool", "getwindowgeometry", "--shell", window).stdout
+        values = dict(line.split("=", 1) for line in geometry_text.splitlines() if "=" in line)
+        origin = [int(values["X"]), int(values["Y"])]
+        frame_text = self.run("xprop", "-id", window, "_GTK_FRAME_EXTENTS", check=False).stdout.strip()
+        frame = [0, 0, 0, 0]
+        if "=" in frame_text:
+            parsed = [part.strip() for part in frame_text.split("=", 1)[1].split(",")]
+            if len(parsed) == 4 and all(part.isdigit() for part in parsed):
+                frame = [int(part) for part in parsed]
+        # GTK4 4.14 deliberately returns (0, 0) for SCREEN component origins.
+        # WINDOW includes widget ancestors; its origin is GtkWindow content,
+        # offset inside the actual X11 surface by the published CSD shadows.
+        gtk4_surface = self.app in ("jwm-files", "nautilus") and title != TITLE
+        if os.environ.get("GDK_SCALE", "1") != "1":
+            raise Unsupported("the coordinate adapter currently requires GDK_SCALE=1")
+        offset = [origin[0] + frame[0], origin[1] + frame[2]] if gtk4_surface else [0, 0]
+        return {"window_xid": str(window), "x11_client_origin": origin,
+                "x11_geometry": {key: int(values[key]) for key in ("WIDTH", "HEIGHT")},
+                "gtk_frame_extents": frame, "gtk_frame_extents_property": frame_text,
+                "scale": 1, "chosen_offset": offset,
+                "method": "gtk4-window-plus-x11-origin-and-csd" if gtk4_surface else "gtk3-screen"}
 
     def run(self, *args, check=True, timeout=5):
         result = subprocess.run([str(arg) for arg in args], capture_output=True,
@@ -260,12 +291,14 @@ class Native:
         self.process_log = log.open("w", encoding="utf-8")
         self.process = subprocess.Popen(args, stdout=self.process_log, stderr=subprocess.STDOUT)
         self.window = self.wait(self.app_window, "file manager did not map a native window")
-        self.run("xdotool", "windowsize", self.window, "1280", "800")
+        self.run("xdotool", "windowsize", self.window, "1600", "1000")
         self.run("xdotool", "windowmove", self.window, "0", "0")
         self.focus(self.window)
         self.panel = None
         self.wait(lambda: any("projects" in n.get("name", "") for n in self.snapshot()["nodes"]),
                   "initial scoped folder was not visible")
+        if self.app == "nemo":
+            self.configure_nemo_columns()
         self.event("application-ready", pid=self.process.pid, window=self.window,
                    log=log.name, scope=str(self.scope))
 
@@ -293,9 +326,12 @@ class Native:
 
     def snapshot(self, window=None):
         """Save the accessibility surface without reading application internals."""
+        snapshot_started_ns = time.monotonic_ns()
+        during_task_clock = self.task_clock_active
         self.pump()
         window = window or self.panel or self.window
         title = self.run("xdotool", "getwindowname", window, check=False).stdout.rstrip("\n")
+        coordinates = self.coordinate_context(window, title)
         desktop = self.atspi.Registry.getDesktop(0)
         roots = []
         fallback_roots = []
@@ -329,10 +365,20 @@ class Native:
                 showing = states.contains(self.atspi.STATE_SHOWING)
                 visible = states.contains(self.atspi.STATE_VISIBLE)
                 bounds = None
+                bounds_screen = None
+                bounds_window = None
                 if showing:
                     try:
                         rect = node.queryComponent().getExtents(self.atspi.DESKTOP_COORDS)
-                        bounds = [rect.x, rect.y, rect.width, rect.height]
+                        bounds_screen = [rect.x, rect.y, rect.width, rect.height]
+                        if coordinates["method"].startswith("gtk4"):
+                            relative = node.queryComponent().getExtents(self.atspi.WINDOW_COORDS)
+                            bounds_window = [relative.x, relative.y, relative.width, relative.height]
+                            offset_x, offset_y = coordinates["chosen_offset"]
+                            bounds = [relative.x + offset_x, relative.y + offset_y,
+                                      relative.width, relative.height]
+                        else:
+                            bounds = bounds_screen
                     except Exception:
                         pass
                 text = ""
@@ -344,9 +390,11 @@ class Native:
                 value = {"id": identity, "parent": parent, "role": node.getRoleName(),
                          "name": node.name or "", "description": node.description or "",
                          "text": text, "showing": showing, "visible": visible, "bounds": bounds,
+                         "bounds_screen": bounds_screen, "bounds_window": bounds_window,
                          "focused": states.contains(self.atspi.STATE_FOCUSED),
                          "editable": states.contains(self.atspi.STATE_EDITABLE),
                          "enabled": states.contains(self.atspi.STATE_ENABLED),
+                         "selected": states.contains(self.atspi.STATE_SELECTED),
                          "busy": states.contains(self.atspi.STATE_BUSY), "children": []}
                 nodes.append(value)
                 handles[identity] = node
@@ -364,7 +412,21 @@ class Native:
         for root in roots:
             visit(root)
         self.handles = handles
-        return {"window": window, "title": title, "monotonic_ns": time.monotonic_ns(), "nodes": nodes}
+        observed_ns = time.monotonic_ns()
+        observation = {"monotonic_ns": observed_ns,
+                       "duration_ms": (observed_ns - snapshot_started_ns) / 1e6,
+                       "node_count": len(nodes), "during_task_clock": during_task_clock}
+        self.trace.setdefault("snapshot_observations", []).append(observation)
+        if self.app == "jwm-files" and during_task_clock and self.index_ready_observed_ns is None:
+            labels = [s for node in nodes if node.get("showing") for s in self.strings(node)
+                      if "目录已读取" in s]
+            if labels:
+                self.index_ready_observed_ns = observed_ns
+                self.event("index-ready-label-observed-opportunistically", labels=labels,
+                           upper_bound_ms=(observed_ns - self.started_ns) / 1e6,
+                           input_was_not_delayed_for_this_observation=True)
+        return {"window": window, "title": title, "coordinate_context": coordinates,
+                **observation, "nodes": nodes}
 
     def capture(self, stem, snapshot=None):
         capture_started_ns = time.monotonic_ns()
@@ -377,16 +439,44 @@ class Native:
         if pixbuf is None:
             raise RuntimeError("failed to capture the owned X11 framebuffer")
         captured_ns = time.monotonic_ns()
-        write_json(tree_path, tree)
         image = self.output / (stem + ".png")
-        pixbuf.savev(str(image), "png", [], [])
-        self.event("evidence-capture", tree=tree_path.name, tree_sha256=digest(tree_path),
-                   screenshot=image.name, screenshot_sha256=digest(image),
-                   width=pixbuf.get_width(), height=pixbuf.get_height(),
-                   captured_monotonic_ns=captured_ns,
-                   capture_ms=(captured_ns - capture_started_ns) / 1e6,
-                   artifact_write_ms=(time.monotonic_ns() - captured_ns) / 1e6)
+        if len(self.pending_captures) >= 6:
+            raise RuntimeError("trial exceeded its bounded screenshot queue")
+        event = {"event": "evidence-capture", "monotonic_ns": captured_ns,
+                 "tree": tree_path.name, "screenshot": image.name,
+                 "width": pixbuf.get_width(), "height": pixbuf.get_height(),
+                 "captured_monotonic_ns": captured_ns,
+                 "capture_ms": (captured_ns - capture_started_ns) / 1e6,
+                 "during_task_clock": self.task_clock_active,
+                 "artifact_write_deferred": True}
+        self.trace.setdefault("events", []).append(event)
+        self.pending_captures.append((pixbuf, tree, tree_path, image, event))
         return captured_ns
+
+    def flush_captures(self):
+        """Encode/hash evidence after timing; retain only six bounded frames."""
+        if self.task_clock_active:
+            raise RuntimeError("cannot write image artifacts while the task clock is active")
+        failures = []
+        for pixbuf, tree, tree_path, image, event in self.pending_captures:
+            started_ns = time.monotonic_ns()
+            try:
+                write_json(tree_path, tree)
+                pixbuf.savev(str(image), "png", [], [])
+                tree_sha256 = digest(tree_path)
+                screenshot_sha256 = digest(image)
+                finished_ns = time.monotonic_ns()
+                event.update(tree_sha256=tree_sha256, screenshot_sha256=screenshot_sha256,
+                             artifact_write_started_ns=started_ns,
+                             artifact_write_finished_ns=finished_ns,
+                             artifact_write_ms=(finished_ns - started_ns) / 1e6,
+                             artifact_write_outside_task_clock=True)
+            except Exception as error:
+                event["artifact_write_error"] = str(error)
+                failures.append(str(error))
+        self.pending_captures.clear()
+        if failures:
+            raise RuntimeError("evidence artifacts could not be saved: " + "; ".join(failures))
 
     @staticmethod
     def strings(node):
@@ -417,12 +507,44 @@ class Native:
         searched = [n for n in fields if any("Search" in s or "文件名" in s for s in self.strings(n))]
         if len(searched) == 1:
             return searched[0]
+        # GTK4's SearchEntry can expose the only editable entry but leave the
+        # aggregate FOCUSED bit unset although its internal GtkText has focus.
+        # Ctrl+F is the real invocation; verify pasted content independently.
+        if self.app == "nautilus" and len(fields) == 1:
+            return fields[0]
         return None
 
     def query_paste(self, value):
         self.clipboard.set_text(value, -1)
         self.pump()
         self.key("ctrl+v", "paste filename query")
+        self.wait(lambda: any(node.get("editable") and node.get("showing") and node.get("text") == value
+                              for node in self.snapshot()["nodes"]),
+                  "the visible search field did not receive the exact pasted query")
+
+    def configure_nemo_columns(self):
+        """Expose complete location text before timing, using the native UI."""
+        tree = self.snapshot()
+        headers = {node.get("name"): node for node in tree["nodes"]
+                   if node.get("role") == "table column header" and self.clickable(node)}
+        if "Name" not in headers or "Location" not in headers:
+            raise Unsupported("Nemo's Name/Location columns are not both available")
+        name, location = headers["Name"], headers["Location"]
+        x, y, width, height = location["bounds"]
+        desired_x = name["bounds"][0] + 230
+        if x > desired_x + 20:
+            self.action(("resize" if self.task_clock_active else "prepare: resize")
+                        + " Name column to expose full Location paths",
+                        "mousemove", str(x - 1), str(y + height // 2), "mousedown", "1",
+                        "mousemove", "--sync", str(desired_x), str(y + height // 2), "mouseup", "1")
+        def widened():
+            observed = self.snapshot()
+            header = next((node for node in observed["nodes"] if node.get("role") == "table column header"
+                           and node.get("name") == "Location" and self.clickable(node)), None)
+            return observed if header and header["bounds"][2] >= 900 else None
+        adjusted = self.wait(widened, "Nemo's location column did not become wide enough for the complete fixture paths")
+        self.event("nemo-location-column-prepared", observed_tree=adjusted,
+                   task_clock_started=self.task_clock_active, minimum_location_width=900)
 
     def result_rows(self, tree):
         """Return every accessible result row, never only the expected names."""
@@ -439,28 +561,31 @@ class Native:
                 table_rows = []
                 for row_index in range(table.nRows):
                     cells = []
+                    row_strings = []
                     for column in range(table.nColumns):
                         cell = table.getAccessibleAt(row_index, column)
                         if cell is None:
                             continue
-                        state = cell.getState()
-                        if not state.contains(self.atspi.STATE_SHOWING):
+                        identity = next((identity for identity, handle in self.handles.items() if handle == cell), None)
+                        if identity is None:
+                            raise Unsupported("native table cell has no corresponding saved accessibility node")
+                        saved = tree["nodes"][identity]
+                        if not saved.get("showing"):
                             continue
-                        rect = cell.queryComponent().getExtents(self.atspi.DESKTOP_COORDS)
-                        cells.append({"name": cell.name or "", "text": "", "description": cell.description or "",
-                                      "showing": True, "visible": True,
-                                      "bounds": [rect.x, rect.y, rect.width, rect.height]})
+                        cells.append(saved)
+                        row_strings.extend(s for child in self.descendants(tree, saved) if child.get("showing")
+                                           for s in self.strings(child))
                     if cells:
-                        strings = [s for cell in cells for s in self.strings(cell)]
-                        if any(".txt" in s for s in strings):
-                            table_rows.append({"strings": strings, "node": cells[0]})
+                        if any(".txt" in value for value in row_strings):
+                            table_rows.append({"strings": list(dict.fromkeys(row_strings)), "node": cells[0],
+                                               "cell_ids": [cell["id"] for cell in cells]})
                 if table_rows:
                     rows.extend(table_rows)
                     return rows
             except Unsupported:
                 raise
-            except Exception:
-                pass
+            except Exception as error:
+                self.event("native-table-interface-unavailable", node_id=node["id"], reason=str(error))
         for node in tree["nodes"]:
             if node.get("role") not in ("list item", "table row", "icon") or not node.get("showing"):
                 continue
@@ -509,10 +634,26 @@ class Native:
 
     def clipboard_paths(self):
         for target in ("text/uri-list", "x-special/gnome-copied-files", "UTF8_STRING"):
-            result = self.run("xclip", "-selection", "clipboard", "-o", "-target", target, check=False)
-            if result.returncode:
+            # A blocking xclip child can deadlock if this same Python process
+            # still owns the clipboard used to paste the query. Pump our GTK
+            # loop while requesting the public clipboard asynchronously.
+            answer = []
+
+            def received(_clipboard, selection, _data):
+                value = selection.get_data()
+                answer.append(None if value is None else bytes(value))
+
+            self.clipboard.request_contents(self.Gdk.Atom.intern(target, False), received, None)
+            stop = time.monotonic() + 3
+            while not answer and time.monotonic() < stop:
+                self.pump()
+                time.sleep(0.005)
+            self.event("application-clipboard-read", target=target, responded=bool(answer),
+                       byte_count=len(answer[0]) if answer and answer[0] is not None else None)
+            if not answer or answer[0] is None:
                 continue
-            lines = [s.strip() for s in result.stdout.splitlines()
+            value = answer[0].decode("utf-8", errors="strict")
+            lines = [s.strip() for s in value.splitlines()
                      if s.strip() and not s.startswith("#") and s.strip() not in ("copy", "cut")]
             if lines and all(s.startswith("file:") or s.startswith("/") for s in lines):
                 return [self.relative(path_from_uri(s)) for s in lines]
@@ -529,7 +670,6 @@ class Native:
             raise Unsupported("the previous search field cannot be uniquely identified")
         self.click(entries[0], "prepare: focus previous query")
         self.key("ctrl+a", "prepare: select previous query")
-        self.key("BackSpace", "prepare: clear previous query")
         # A distinct completed miss prevents a previous result set from
         # satisfying the new query's visibility check.
         self.query_paste("jwm-benchmark-absent-reset")
@@ -547,6 +687,15 @@ class Native:
             tree = latest or self.snapshot()
             latest = None
             rows = self.result_rows(tree)
+            if self.app == "nemo" and rows:
+                location_header = next((node for node in tree["nodes"]
+                                        if node.get("role") == "table column header"
+                                        and node.get("name") == "Location" and self.clickable(node)), None)
+                if not location_header or location_header["bounds"][2] < 900:
+                    # If Nemo restores a distinct search-layout width, a real
+                    # resize is part of the timed user task and counted.
+                    self.configure_nemo_columns()
+                    continue
             paths = [self.row_path(row) for row in rows]
             correct = [path for path in paths if path in self.targets]
             if len(correct) == 2 and first_ns is None:
@@ -627,21 +776,75 @@ class Native:
                     return event
         return None
 
+    def reveal_to_main(self, observed_relative_path):
+        """Follow the app's own reveal action; never navigate by an oracle path."""
+        tree = self.snapshot()
+        button = next((node for node in tree["nodes"]
+                       if node.get("name") == "在所在目录中显示" and self.clickable(node)), None)
+        if button is None:
+            raise Unsupported("JWM's native reveal button is not accessible")
+        self.click(button, "reveal the selected result in its native folder")
+        self.wait(lambda: not self.windows(SEARCH_TITLE), "native reveal did not close the search panel")
+        self.panel = None
+        self.focus(self.window)
+        observed_path = self.scope / observed_relative_path
+        expected_title = "JWM Files · " + str(observed_path.parent)
+
+        def ready_selection():
+            visible = self.snapshot(self.window)
+            if visible["title"] != expected_title:
+                raise RuntimeError("native reveal closed in a different visible parent folder")
+            selected = [row for row in self.result_rows(visible) if row["node"].get("selected")]
+            if len(selected) != 1:
+                return None
+            if not any(value.rstrip().endswith(observed_path.name) for value in selected[0]["strings"]):
+                raise RuntimeError("native reveal selected a different visible filename")
+            return visible, selected[0]
+
+        visible, selected = self.wait(ready_selection, "the revealed native result was not uniquely selected")
+        self.event("native-reveal-selection", observed_relative_path=observed_relative_path,
+                   observed_parent_title=visible["title"], selected_row=selected,
+                   search_surface_closed=True, observed_tree=visible)
+        # Return is handled by JWM's native list/grid. Preserve the focus it
+        # supplies; if it is elsewhere, count the extra real focus click.
+        node = selected["node"]
+        focus_ids = set()
+        if "id" in node:
+            focus_ids.update(child["id"] for child in self.descendants(visible, node))
+            parent = node.get("parent")
+            while parent is not None:
+                ancestor = visible["nodes"][parent]
+                if ancestor.get("role") in ("list", "list box", "table", "tree table", "grid"):
+                    focus_ids.add(parent)
+                parent = ancestor.get("parent")
+        if not any(candidate.get("focused") and candidate["id"] in focus_ids for candidate in visible["nodes"]):
+            self.click(node, "focus the already verified native selection for Return")
+        self.key("Return", "open the revealed selection through its text/plain handler")
+
     def trial(self, number, target, warmup=False):
         trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
         self.trace = {"schema": "jwm-search-native-trace-1", "trial": trial,
                       "settings": self.settings_evidence, "events": [],
                       "poll_seconds": POLL_SECONDS,
                       "timing_method": TIMING_METHOD,
-                      "result_completion": "positive-native-completion-plus-clipboard-post-validation",
+                      "open_flow": self.open_flow,
+                      "result_completion": ("positive-native-last-page-ordinal" if self.app == "jwm-files"
+                                            else "positive-native-completion-plus-clipboard-post-validation"),
                       "physical_presentation_measured": False}
         self.actions = 0
+        self.started_ns = None
+        self.task_clock_active = False
+        self.pending_captures = []
+        self.index_ready_observed_ns = None
         row = {**self.config["metadata"], "trial": trial, "outcome": "failed",
                "evidence": "observed", "query": self.query, "scope": self.manifest["root"],
                "mode": "recursive-filename-substring", "expected_target": target,
                "corpus_file_count": self.manifest["file_count"], "manifest_sha256": digest(self.manifest_path),
                "timing_method": TIMING_METHOD, "timeout_ms": self.config["timeout_ms"],
+               "open_flow": self.open_flow,
                "index_prep_ms": None, "index_cost_status": "foreground-search-work-in-e2e"}
+        if self.app == "jwm-files":
+            row["index_cost_status"] = "not-blocked-for-readiness; separate-worker-attachment-profile-required"
         try:
             if warmup or self.config["surface"] == "fresh":
                 self.stop_app()
@@ -655,6 +858,7 @@ class Native:
             self.actions = 0
             self.focus(self.panel or self.window)
             self.started_ns = time.monotonic_ns()
+            self.task_clock_active = True
             self.deadline = time.monotonic() + self.config["timeout_ms"] / 1000
             self.event("search-invoked", monotonic_start_ns=self.started_ns)
             if self.panel is None:
@@ -667,16 +871,11 @@ class Native:
                     self.panel = self.window
             tree = self.wait(lambda: (lambda t: t if self.focused_entry(t) else None)(self.snapshot()),
                              "filename search field is not visibly focused")
-            if self.app == "jwm-files" and (warmup or self.config["surface"] == "fresh"):
-                ready_tree = self.wait(lambda: (lambda t: t if any("目录已读取" in s for n in t["nodes"] for s in self.strings(n)) else None)(self.snapshot()),
-                                       "JWM filename index did not report readiness")
-                row["index_prep_ms"] = (time.monotonic_ns() - self.started_ns) / 1e6
-                row["index_cost_status"] = "observed-panel-invocation-to-index-ready-label"
-                self.event("index-ready-label", observed_tree=ready_tree,
-                           index_prep_ms=row["index_prep_ms"])
             if self.config["surface"] == "reused" and not warmup:
                 self.key("ctrl+a", "select reset query")
-                self.key("BackSpace", "clear reset query")
+            # JWM queues Enter while its on-demand index is building. Input
+            # overlaps index construction just as it does in a normal user
+            # task; no extra readiness wait is inserted for measurement.
             self.query_paste(self.query)
             if self.app != "nautilus":
                 self.key("Return", "submit filename query")
@@ -693,23 +892,7 @@ class Native:
             self.click(selected["node"], "select the instructed duplicate by its visible path")
             offset = self.viewer_events.stat().st_size
             if self.app == "jwm-files":
-                tree = self.snapshot()
-                button = next((n for n in tree["nodes"] if n.get("name") == "复制完整路径" and self.clickable(n)), None)
-                if button is None:
-                    raise Unsupported("JWM copy-result-path button is not accessible")
-                self.click(button, "copy selected result path")
-                selected_paths = self.clipboard_paths()
-                self.event("selected-result-clipboard", result_paths=selected_paths)
-                if selected_paths != [target]:
-                    raise RuntimeError("selected duplicate clipboard is not the instructed target")
-                self.actions += 1
-                self.event("launch-controlled-viewer", ordinal=self.actions)
-                subprocess.Popen([sys.executable, str(Path(__file__).with_name("search_benchmark_viewer.py"))],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None), "controlled viewer did not map")
-                self.focus(viewer)
-                self.key("ctrl+v", "paste the application's selected path into the viewer")
-                self.key("Return", "open the pasted result path")
+                self.reveal_to_main(paths[paths.index(target)])
             else:
                 self.key("Return", "open the selected result through its text/plain handler")
             opened = self.wait(lambda: self.opened_receipt(offset), "text handler did not confirm reading and drawing the selected file")
@@ -719,6 +902,7 @@ class Native:
                                                           for s in self.strings(n)) else None)(self.snapshot(viewer)),
                                "opened content is not visibly accessible")
             finished_ns = self.capture(trial + "-opened", viewed)
+            self.task_clock_active = False
             row.update(opened_path=self.relative(Path(opened["opened_path"])),
                        opened_sha256=opened["opened_sha256"],
                        first_correct_ms=(first_ns - self.started_ns) / 1e6,
@@ -755,18 +939,37 @@ class Native:
                     raise RuntimeError("visible rows and the application's complete selection disagree")
             row["outcome"] = "observed"
         except Unsupported as error:
-            row.update(outcome="unsupported", reason=str(error))
+            row.update(outcome="failed" if self.started_ns is not None else "not_run",
+                       reason=str(error) if self.started_ns is not None else "setup before search invocation: " + str(error))
         except (TimeoutError, subprocess.TimeoutExpired) as error:
-            row.update(outcome="timeout", reason=str(error))
+            row.update(outcome="timeout" if self.started_ns is not None else "not_run",
+                       reason=str(error) if self.started_ns is not None else "setup before search invocation: " + str(error))
         except Exception as error:
-            row.update(outcome="failed", reason=f"{type(error).__name__}: {error}")
+            row.update(outcome="failed" if self.started_ns is not None else "not_run",
+                       reason=("" if self.started_ns is not None else "setup before search invocation: ")
+                              + f"{type(error).__name__}: {error}")
         finally:
+            self.task_clock_active = False
             if row["outcome"] != "observed":
                 try:
                     self.capture(trial + "-failure")
                 except Exception as error:
                     self.event("failure-capture-unavailable", reason=str(error))
-            row.setdefault("actions", self.actions)
+            try:
+                self.flush_captures()
+            except Exception as error:
+                row.update(outcome="failed" if self.started_ns is not None else "not_run", reason=str(error))
+            measured_snapshots = [value for value in self.trace.get("snapshot_observations", [])
+                                  if value["during_task_clock"]]
+            row["observer_snapshot_count"] = len(measured_snapshots)
+            row["observer_snapshot_ms_total"] = sum(value["duration_ms"] for value in measured_snapshots)
+            row["observer_snapshot_ms_max"] = max((value["duration_ms"] for value in measured_snapshots), default=0)
+            row["observer_snapshot_nodes_total"] = sum(value["node_count"] for value in measured_snapshots)
+            if self.index_ready_observed_ns is not None and self.started_ns is not None:
+                row["index_ready_observed_upper_bound_ms"] = (self.index_ready_observed_ns - self.started_ns) / 1e6
+            if self.started_ns is None:
+                row["setup_actions"] = self.actions
+            row.setdefault("actions", self.actions if self.started_ns is not None else 0)
             if warmup:
                 row["surface"] = "warmup-excluded"
                 row["warmup"] = True
@@ -790,6 +993,22 @@ def main():
         raise SystemExit("refusing to overwrite or append to an old trial run")
     native = None
     try:
+        if config["app"] == "jwm-files" and config["surface"] == "reused":
+            # This is a source-backed capability declaration, not a measured
+            # attempt. Fresh trials retain the actual native lifecycle trace.
+            source = Path(__file__).resolve().parents[1] / "src/index_search_ui.rs"
+            content = source.read_text(encoding="utf-8")
+            fragment = "Ok(()) => window.close()"
+            if "fn reveal_selected" not in content or fragment not in content:
+                raise RuntimeError("could not verify the current JWM reveal lifecycle source contract")
+            raise Unsupported(
+                "JWM native-reveal-then-open closes the search panel; a reopened panel is a fresh surface. "
+                "The same-surface reused state is unsupported under the required native open flow. "
+                "This declaration comes from source; runtime lifecycle evidence belongs to fresh trials.",
+                evidence={"kind": "source-contract", "source": "crates/jwm_files/src/index_search_ui.rs",
+                          "source_sha256": digest(source), "source_fragment": fragment,
+                          "function": "SearchPanel::reveal_selected completion callback",
+                          "runtime_observation_claimed": False})
         native = Native(config)
         counts = Counter()
         failures = 0
@@ -799,7 +1018,7 @@ def main():
             if config["surface"] == "reused" and native.process is None:
                 warmup = native.trial(number, target, warmup=True)
                 if warmup["outcome"] != "observed":
-                    raise Unsupported("separate reused-surface warmup failed; see " + warmup["receipt"])
+                    raise RuntimeError("setup: separate reused-surface warmup failed; see " + warmup["receipt"])
             row = native.trial(number, target)
             if row["outcome"] == "observed":
                 counts[target] += 1
@@ -823,15 +1042,19 @@ def main():
     except Exception as error:
         reason = f"{type(error).__name__}: {error}"
         trace = output / "native-preflight.json"
+        capability_evidence = getattr(error, "evidence", None)
         write_json(trace, {"schema": "jwm-search-native-preflight-1", "reason": reason,
-                           "monotonic_ns": time.monotonic_ns(), "application": config["app"]})
+                           "monotonic_ns": time.monotonic_ns(), "application": config["app"],
+                           "capability_evidence": capability_evidence})
         manifest_path = Path(config["manifest"])
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         row = {**config["metadata"], "trial": f"{config['app']}-{config['surface']}-preflight",
-               "evidence": "observed", "outcome": "unsupported" if isinstance(error, Unsupported) else "not_run",
+               "evidence": "observed", "outcome": "unsupported" if capability_evidence and capability_evidence.get("kind") == "source-contract" else "not_run",
                "reason": reason, "receipt": trace.name, "receipt_sha256": digest(trace),
                "corpus_file_count": manifest["file_count"], "manifest_sha256": digest(manifest_path),
                "timing_method": TIMING_METHOD, "timeout_ms": config["timeout_ms"]}
+        if capability_evidence:
+            row["capability_evidence"] = capability_evidence
         with (output / "trials.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(reason, file=sys.stderr)

@@ -47,6 +47,7 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       BENCHMARK_SAMPLES: ${{ inputs.samples || '30' }}
       SEARCH_BENCHMARK_OUTPUT: /tmp/jwm-sb-${{ github.run_id }}
+      SEARCH_BENCHMARK_PILOT: /tmp/jwm-sp-${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,11 +64,12 @@ jobs:
           libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
           dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
           gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
-          desktop-file-utils nemo nautilus
+          desktop-file-utils tesseract-ocr tesseract-ocr-eng nemo nautilus
       - name: Cache the release dependency build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/jwm_files -> target
+          cache-on-failure: true
       - name: Build the release Files binary
         id: build
         run: |
@@ -84,13 +86,49 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
               stream.write('test_binary=' + binaries[0] + '\n')
           PY
-      - name: Run the full private X11 task matrix
-        timeout-minutes: 55
+      - name: Verify both native targets before the formal matrix
+        id: native_smoke
+        timeout-minutes: 6
         run: |
+          /usr/bin/python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          root = Path(os.environ['SEARCH_BENCHMARK_PILOT'])
+          result = subprocess.run([
+              '/usr/bin/python3', 'crates/jwm_files/tests/run-search-benchmark.py',
+              '--output', str(root), '--jwm-binary',
+              os.environ['GITHUB_WORKSPACE'] + '/crates/jwm_files/target/release/jwm-files',
+              '--build-label', 'release', '--files', '10000', '--surfaces', 'fresh',
+              '--samples', '2', '--max-attempts', '2', '--timeout-ms', '20000'])
+          index = json.loads((root / 'index.json').read_text()) if (root / 'index.json').is_file() else {}
+          groups = [group for state in index.get('states', [])
+                    for group in (state.get('summary') or {}).get('cohorts', [])]
+          passed = (result.returncode in (0, 1) and not index.get('unfinished_states')
+                    and len(groups) == 3 and all(group['passed'] == 2 and group['all_trials_passed']
+                                                for group in groups))
+          gate = {'schema': 'jwm-search-native-smoke-gate-1', 'passed': passed,
+                  'purpose': 'two real target opens per app; diagnostic only, excluded from formal samples',
+                  'formal_matrix_policy': 'run only when every native adapter passed both targets',
+                  'runner_exitcode': result.returncode}
+          root.mkdir(exist_ok=True)
+          (root / 'gate.json').write_text(json.dumps(gate, indent=2) + '\n')
+          print(json.dumps(gate))
+          sys.exit(0 if passed else 1)
+          PY
+      - name: Run the full private X11 task matrix
+        if: always() && steps.build.outcome == 'success'
+        timeout-minutes: 55
+        env:
+          NATIVE_SMOKE_PASSED: ${{ steps.native_smoke.outcome == 'success' }}
+        run: |
+          extra=()
+          if test "$NATIVE_SMOKE_PASSED" != true; then
+            extra+=(--preflight-only)
+          fi
           /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
             --output "$SEARCH_BENCHMARK_OUTPUT" \
             --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
-            --build-label release --samples "$BENCHMARK_SAMPLES"
+            --build-label release --samples "$BENCHMARK_SAMPLES" "${extra[@]}"
       - name: Measure the existing index attachment probe separately
         if: always() && steps.build.outcome == 'success'
         env:
@@ -106,6 +144,10 @@ jobs:
         if: always()
         run: |
           mkdir -p "$SEARCH_BENCHMARK_OUTPUT/build"
+          if test -d "$SEARCH_BENCHMARK_PILOT"; then
+            mkdir -p "$SEARCH_BENCHMARK_OUTPUT/pilot"
+            cp -a "$SEARCH_BENCHMARK_PILOT/." "$SEARCH_BENCHMARK_OUTPUT/pilot/"
+          fi
           if test -f "$RUNNER_TEMP/search-test-build.jsonl"; then
             cp "$RUNNER_TEMP/search-test-build.jsonl" "$SEARCH_BENCHMARK_OUTPUT/build/"
           fi
@@ -114,6 +156,13 @@ jobs:
           cargo -V > "$SEARCH_BENCHMARK_OUTPUT/build/cargo.txt"
           sha256sum crates/jwm_files/Cargo.lock > "$SEARCH_BENCHMARK_OUTPUT/build/cargo-lock.sha256"
           cp .github/workflows/file-search-benchmark.yml "$SEARCH_BENCHMARK_OUTPUT/build/workflow.yml"
+      - name: Independently audit native receipts and saved pixels
+        if: always() && steps.build.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          /usr/bin/python3 crates/jwm_files/tests/audit-search-benchmark.py \
+            "$SEARCH_BENCHMARK_OUTPUT" \
+            --output "$SEARCH_BENCHMARK_OUTPUT/independent-audit" --ocr --workers 2
       - name: Upload the complete evidence package
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

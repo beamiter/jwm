@@ -20,9 +20,11 @@ from xml.sax.saxutils import escape
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[2]
 APPS = {"jwm-files": "JWM Files", "nemo": "Nemo", "nautilus": "Nautilus"}
+OPEN_FLOWS = {"jwm-files": "native-reveal-then-open", "nemo": "native-result-open",
+              "nautilus": "native-result-open"}
 DEPENDENCIES = ("Xvfb", "xvfb-run", "xauth", "dbus-run-session", "dbus-daemon", "xdotool", "xclip",
-                "update-desktop-database", "gsettings")
-TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v1"
+                "update-desktop-database", "gsettings", "xprop")
+TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v2"
 RECORDING = "XTEST+AT-SPI+X11 screenshots"
 
 
@@ -76,7 +78,8 @@ def hardware_metadata(output):
     filesystem = filesystem_result.get("stdout", "").strip() or "unknown"
     stable = {"cpu": cpu, "logical_cpus": os.cpu_count(), "memory_kib": memory_kib,
               "kernel": platform.release(), "architecture": platform.machine(),
-              "os": os_release, "filesystem": filesystem, "display": "private-Xvfb-X11-1600x1000x24"}
+              "os": os_release, "filesystem": filesystem, "display": "private-Xvfb-X11-1600x1000x24",
+              "renderer_configuration": {"GDK_BACKEND": "x11", "GSK_RENDERER": "cairo"}}
     stable["machine"] = "setup-" + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()[:20]
     stable["filesystem_probe"] = filesystem_result
     stable["python"] = sys.version
@@ -228,8 +231,11 @@ def preserve_interrupted_trials(cohort_dir):
 
 
 def child_command(args, config, dbus_config):
-    return ["dbus-run-session", "--config-file=" + str(dbus_config), "--", "xvfb-run", "-a", "-s",
-            "-screen 0 1600x1000x24 -nolisten tcp -noreset", args.python, str(Path(__file__).resolve()),
+    # Start X11 first so accessibility services activated by the private bus
+    # inherit its DISPLAY and XAUTHORITY rather than an empty desktop context.
+    return ["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24 -nolisten tcp -noreset",
+            "dbus-run-session", "--config-file=" + str(dbus_config), "--",
+            args.python, str(Path(__file__).resolve()),
             "--worker", str(config)]
 
 
@@ -295,8 +301,8 @@ def write_report(output, index):
              f"Run: `{index['run_id']}`. Planned successful observations per state: **{index['planned_samples_per_state']}**.", "",
              "Unfinished scheduled states (no completed state report yet): " +
              (", ".join(f"{s['app']}/{s['file_count']}/{s['surface']}" for s in index.get('unfinished_states', [])) or "none") + ".", "",
-             "| App | Files | Surface | Recorded / attempted / passed | Error rate | First P50 / P95 (ms) | Both P50 / P95 (ms) | Open P50 / P95 (ms) | Actions P50 / P95 | Index prep P50 / P95 (ms) | Formal sample | Status |",
-             "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|"]
+             "| App | Files | Surface / open flow | Recorded / attempted / passed | Error rate | First P50 / P95 (ms) | Both P50 / P95 (ms) | Open P50 / P95 (ms) | Actions P50 / P95 | Index prep P50 / P95 (ms) | Formal sample | Status |",
+             "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"]
     def formatted(metric):
         return f"{metric['median']:.3f} / {metric['p95_nearest_rank']:.3f}" if metric else "N/A"
     for item in index["states"]:
@@ -307,7 +313,8 @@ def write_report(output, index):
         for group in groups:
             error = f"{group['error_rate']:.2%}" if group["error_rate"] is not None else "N/A"
             status = "passed" if group["all_trials_passed"] else ", ".join(f"{k}={v}" for k, v in group["outcome_counts"].items() if k != "passed")
-            lines.append(f"| {item['app']} | {item['file_count']} | {item['surface']} | "
+            flow = group.get("cohort", {}).get("open_flow", item.get("open_flow", "unknown"))
+            lines.append(f"| {item['app']} | {item['file_count']} | {item['surface']} / {flow} | "
                          f"{group['recorded']} / {group['attempted']} / {group['passed']} | {error} | "
                          f"{formatted(group.get('first_correct_ms'))} | {formatted(group.get('both_correct_ms'))} | "
                          f"{formatted(group.get('verified_open_ms'))} | {formatted(group.get('actions'))} | "
@@ -319,6 +326,8 @@ def write_report(output, index):
               "- A formal sample requires 30 successful observed trials and at least 15 successes for each duplicate. This sample qualification does not erase failures; the complete-run exit status still reports them.",
               "- Timing starts at scoped-search input dispatch and includes automation, AT-SPI polling and X11 capture overhead. It does not measure physical monitor presentation or human deliberation.",
               "- Fresh/reused describe the search surface, not OS cache. OS cache is unknown; no global cache dropping is performed.",
+              "- The primary workflow uses each application's native reveal/open controls. JWM's reveal closes its search panel, so reusing that same panel after a verified native open is unsupported; reopening a panel is a different state.",
+              "- Screenshot encoding, evidence hashing and JSON writes are deferred until after the task clock stops. Pixel acquisition and accessibility observation remain inside the clock and their overhead is reported, not subtracted.",
               "- The private session bus exposes only accessibility activation services. External Tracker/miner services are excluded. Apps may still build their own in-process filename index; implementations are not assumed equivalent.",
               "- Index preparation is null unless independently measured. On-demand work remains in query latency; an unobservable component is not reported as zero.",
               "- Corpus generation, application startup/focus, and initial surface preparation are outside the search interval and retained as setup evidence.", "",
@@ -414,7 +423,7 @@ def main(argv=None):
         metadata = {"app": APPS[app], "app_version": apps[app]["app_version"], "os": hardware["os"],
                     "machine": hardware["machine"], "filesystem": hardware["filesystem"],
                     "display": hardware["display"], "locale": "C.UTF-8", "build": apps[app]["build"],
-                    "recording": RECORDING, "surface": surface,
+                    "recording": RECORDING, "surface": surface, "open_flow": OPEN_FLOWS[app],
                     "index_state": "on-demand-no-background-index" if surface == "fresh" else "reused-search-no-background-index",
                     "os_cache": "unknown", "timeout_ms": args.timeout_ms, "corpus_file_count": count,
                     "manifest_sha256": sha256(manifest), "timing_method": TIMING_METHOD, "run_id": run_id}
@@ -457,6 +466,7 @@ def main(argv=None):
                               {"process": launched, "recovered_trials": recovered}, "watchdog")
         exitcode, summary = summarize_cohort(args, manifest, cohort_dir)
         index["states"].append({"app": APPS[app], "file_count": count, "surface": surface,
+                                "open_flow": OPEN_FLOWS[app],
                                 "directory": cohort_dir.name, "validator_exitcode": exitcode, "summary": summary})
         index["unfinished_states"] = schedule[number + 1:]
         write_json(output / "index.json", index)
