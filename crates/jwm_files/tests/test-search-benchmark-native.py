@@ -54,6 +54,27 @@ class NativeGeometryRegression(unittest.TestCase):
     def rows(self, tree):
         return self.driver.result_rows(tree)
 
+    def test_reveal_return_preserves_focus_on_sibling_in_the_same_list(self):
+        tree = surface()
+        tree["nodes"][1]["focused"] = True
+        self.assertTrue(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
+
+    def test_reveal_return_accepts_focus_on_the_selected_list_itself(self):
+        tree = surface()
+        tree["nodes"][0]["focused"] = True
+        self.assertTrue(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
+
+    def test_reveal_return_rejects_focus_on_another_list_or_toolbar(self):
+        for role in ("list", "button"):
+            with self.subTest(role=role):
+                tree = surface()
+                tree["nodes"].append({"id": 6, "parent": None, "role": role, "focused": True})
+                self.assertFalse(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
+
+    def test_reveal_return_requires_observed_focus(self):
+        tree = surface()
+        self.assertFalse(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
+
     def test_real_four_pixel_rows_and_zero_pixel_labels_are_not_ready(self):
         tree = surface()
         unallocate(tree, 1)

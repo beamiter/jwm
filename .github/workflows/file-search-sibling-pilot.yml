@@ -1,0 +1,134 @@
+name: Files search sibling-focus pilot
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/file-search-sibling-pilot.yml'
+      - 'crates/jwm_files/**'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: startsWith(github.head_ref, 'audit/files-reveal-sibling-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PILOT_OUT: /tmp/jwm-fs-${{ github.run_id }}
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Validate offline focus and geometry fixtures
+        run: python3 crates/jwm_files/tests/test-search-benchmark-native.py -v
+      - name: Install isolated runner dependencies
+        timeout-minutes: 15
+        env:
+          JWM_CI_PREFETCH_CJK: '1'
+        run: >-
+          bash scripts/ci-install-deps.sh
+          libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
+          dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
+          gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
+          desktop-file-utils
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/jwm_files -> target
+          cache-on-failure: true
+      - name: Build exact combined release candidate
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^1)" = 2d220b32dc6c163f4b30b5a5cf267c5b0751f613
+          cargo build --release --locked --manifest-path crates/jwm_files/Cargo.toml
+      - name: Compare native Return routing with and without fallback
+        timeout-minutes: 10
+        run: |
+          mkdir -m 700 "$PILOT_OUT"
+          path=crates/jwm_files/tests/search_benchmark_native.py
+          cp "$path" "$RUNNER_TEMP/sibling-driver.py"
+          trap 'cp "$RUNNER_TEMP/sibling-driver.py" "$path"' EXIT
+          for arm in baseline same-list; do
+            if [ "$arm" = baseline ]; then
+              git show HEAD^1:"$path" > "$path"
+            else
+              cp "$RUNNER_TEMP/sibling-driver.py" "$path"
+            fi
+            code=0
+            /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+              --output "$PILOT_OUT/$arm" --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
+              --apps jwm-files --files 10000 --surfaces fresh --samples 4 --max-attempts 4 \
+              --build-label release --timeout-ms 25000 --post-validation-timeout-ms 15000 || code=$?
+            test "$code" -le 1
+          done
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ["PILOT_OUT"])
+          report = {"intent": "verify keyboard routing and exact opens; not a performance comparison", "arms": {}}
+          roles = {"list", "list box", "table", "tree table", "grid"}
+          for arm in ("baseline", "same-list"):
+              index = json.loads((root / arm / "index.json").read_text())
+              assert not index["unfinished_states"] and len(index["states"]) == 1
+              state = index["states"][0]
+              cohort = root / arm / state["directory"]
+              group, = state["summary"]["cohorts"]
+              assert group["passed"] == 4 and group["all_trials_passed"]
+              items = []
+              for line in (cohort / "trials.jsonl").read_text().splitlines():
+                  row = json.loads(line)
+                  trace = (cohort / row["receipt"]).read_bytes()
+                  assert hashlib.sha256(trace).hexdigest() == row["receipt_sha256"]
+                  events = json.loads(trace)["events"]
+                  reveal, = (e for e in events if e["event"] == "native-reveal-selection")
+                  nodes = reveal["observed_tree"]["nodes"]
+                  selected = reveal["selected_row"]["node"]
+                  def containing_view(node):
+                      p = node.get("parent")
+                      while p is not None:
+                          if nodes[p].get("role") in roles:
+                              return nodes[p]["id"]
+                          p = nodes[p].get("parent")
+                      return None
+                  view = containing_view(selected)
+                  sibling = view is not None and any(
+                      node.get("focused") and node["id"] != selected["id"]
+                      and node.get("parent") == selected.get("parent")
+                      and containing_view(node) == view for node in nodes
+                  )
+                  click = any(e.get("action") == "focus the already verified native selection for Return" for e in events)
+                  key = any(e.get("action") == "open the revealed selection through its text/plain handler" for e in events)
+                  assert key and row["outcome"] == "observed" and row["opened_path"] == row["expected_target"]
+                  items.append({"same_view_sibling": sibling, "fallback_click": click, "actions": row["actions"],
+                                "exact_target": row["opened_path"], "opened_sha256": row["opened_sha256"]})
+              assert len(items) == 4 and len({item["exact_target"] for item in items}) == 2
+              report["arms"][arm] = items
+          old = [row for row in report["arms"]["baseline"] if row["same_view_sibling"] and row["fallback_click"]]
+          new = [row for row in report["arms"]["same-list"] if row["same_view_sibling"] and not row["fallback_click"]]
+          report["proved"] = any(
+              a["exact_target"] == b["exact_target"] and a["opened_sha256"] == b["opened_sha256"]
+              and a["actions"] == b["actions"] + 1 for a in old for b in new
+          )
+          summary = json.dumps(report, ensure_ascii=False, indent=2)
+          (root / "focus-acceptance.json").write_text(summary + "\n")
+          print(summary)
+          assert report["proved"], "did not observe matched sibling focus route in both arms"
+          PY
+      - name: Preserve isolated diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: files-sibling-focus-pilot
+          retention-days: 7
+          path: |
+            ${{ env.PILOT_OUT }}/focus-acceptance.json
+            ${{ env.PILOT_OUT }}/*/index.json
+            ${{ env.PILOT_OUT }}/*/*-fresh/*.json
+            ${{ env.PILOT_OUT }}/*/*-fresh/*.jsonl
+            ${{ env.PILOT_OUT }}/*/*-fresh/*.png
