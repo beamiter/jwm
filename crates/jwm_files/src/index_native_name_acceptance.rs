@@ -190,6 +190,11 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     fs::write(&literal, b"literal backslash payload").unwrap();
     fs::write(&hidden, b"hidden payload stays outside the search scope").unwrap();
     let original = fs::metadata(&raw).unwrap();
+    for (folder, payload) in [("alpha", "alpha preview"), ("beta", "beta preview")] {
+        let folder = sub.join(folder);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("same-preview.txt"), payload).unwrap();
+    }
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.IndexNativeNameAcceptance")
@@ -222,14 +227,30 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     let query: gtk::Entry = named(&first, "jwm-files-index-query");
     let results: gtk::ListBox = named(&first, "jwm-files-index-results");
     let copy: gtk::Button = named(&first, "jwm-files-index-copy-path");
+    let preview: gtk::Button = named(&first, "jwm-files-index-preview");
+    let preview_text: gtk::TextView = named(&first, "jwm-files-index-preview-text");
+    let read_preview = || {
+        let text = preview_text.buffer();
+        text.text(&text.start_iter(), &text.end_iter(), true)
+    };
     let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
     let relevance: gtk::CheckButton = named(&first, "jwm-files-index-relevance");
     for ranked in [false, true] {
         relevance.set_active(ranked);
-        for (term, expected, path) in [
-            (r"\x80", r"sub/hit-\x80.txt", &raw),
-            ("\u{fffd}", "sub/hit-\u{fffd}.txt", &unicode),
-            (r"\\x80", r"sub/hit-\\x80.txt", &literal),
+        for (term, expected, path, payload) in [
+            (r"\x80", r"sub/hit-\x80.txt", &raw, "native raw payload"),
+            (
+                "\u{fffd}",
+                "sub/hit-\u{fffd}.txt",
+                &unicode,
+                "genuine Unicode payload",
+            ),
+            (
+                r"\\x80",
+                r"sub/hit-\\x80.txt",
+                &literal,
+                "literal backslash payload",
+            ),
         ] {
             query.set_text(term);
             query.emit_activate();
@@ -240,7 +261,19 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 },
                 "one exact native name matched its distinct displayed query",
             );
+            assert!(read_preview().is_empty());
             results.select_row(results.row_at_index(0).as_ref());
+            until(
+                || preview.is_sensitive(),
+                "the selected text can be previewed",
+            );
+            preview.emit_clicked();
+            until(
+                || read_preview().as_str() == payload,
+                "the exact native text was previewed",
+            );
+            assert!(first.is_visible());
+            assert_eq!(panel(&app).as_ref(), Some(&first));
             assert!(copy.is_sensitive());
             copy.emit_clicked();
             let text = clipboard_text(&clipboard);
@@ -252,6 +285,42 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             }
         }
     }
+    query.set_text("same-preview.txt");
+    query.emit_activate();
+    until(
+        || row_names(&results) == ["sub/alpha/same-preview.txt", "sub/beta/same-preview.txt"],
+        "both distinct paths for the same filename are visible",
+    );
+    let alpha = results.row_at_index(0).unwrap();
+    let beta = results.row_at_index(1).unwrap();
+    results.select_row(Some(&alpha));
+    assert!(preview.is_sensitive());
+    preview.emit_clicked();
+    // Change the chosen row before pumping the context for the async read.
+    results.select_row(Some(&beta));
+    assert!(read_preview().is_empty());
+    until(
+        || preview.is_sensitive(),
+        "the previous preview finished or was cancelled",
+    );
+    assert!(
+        read_preview().is_empty(),
+        "the cancelled alpha cannot paint"
+    );
+    preview.emit_clicked();
+    until(
+        || read_preview().as_str() == "beta preview",
+        "the same search panel renders only the selected beta payload",
+    );
+    results.select_row(Some(&alpha));
+    assert!(read_preview().is_empty(), "selection clears the old text");
+    preview.emit_clicked();
+    until(
+        || read_preview().as_str() == "alpha preview",
+        "the same search panel renders the selected alpha payload",
+    );
+    assert_eq!(panel(&app).as_ref(), Some(&first));
+
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
     query.set_text(&overlong);
     query.emit_activate();

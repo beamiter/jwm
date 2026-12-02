@@ -4,7 +4,10 @@ use crate::{IndexedReveal, RevealRequest, Shared, native_path, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
-use jwm_file_core::{DirectoryHandle, NameQuery, WalkSummary};
+use jwm_file_core::{
+    Cancellation, DirectoryHandle, FileKind, NameQuery, PreviewError, WalkSummary,
+    open_indexed_preview, validate_indexed_regular,
+};
 use jwm_file_index::{
     IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
 };
@@ -171,6 +174,11 @@ struct SearchPanel {
     refresh: gtk::Button,
     copy: gtk::Button,
     reveal: gtk::Button,
+    preview: gtk::Button,
+    preview_pending: RefCell<Option<Cancellation>>,
+    preview_area: gtk::Box,
+    preview_info: gtk::Label,
+    preview_text: gtk::TextView,
     info: gtk::Label,
     list: gtk::ListBox,
     scroll: gtk::ScrolledWindow,
@@ -200,7 +208,10 @@ pub(super) fn device_paths() -> Vec<PathBuf> {
 pub(super) fn device_preflight(under: &dyn Fn(&Path) -> bool) -> Result<(), String> {
     if open_panels().iter().any(|panel| {
         under(&panel.browser.1)
-            && (panel.reading.get() || panel.querying.get() || panel.revealing.get())
+            && (panel.reading.get()
+                || panel.querying.get()
+                || panel.revealing.get()
+                || panel.preview_pending.borrow().is_some())
     }) {
         return Err("请等此设备上的子目录搜索完成后再试。".into());
     }
@@ -222,6 +233,7 @@ pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) {
 impl SearchPanel {
     fn close(&self) {
         self.closed.set(true);
+        self.clear_preview();
         self.worker.take();
         self.browser.2.take();
     }
@@ -255,12 +267,18 @@ impl SearchPanel {
             .set_sensitive(!self.revealing.get() && root_current);
         let selected = usable && pages.scope.is_some() && self.list.selected_row().is_some();
         self.copy.set_sensitive(selected);
-        let revealable = self
+        let kind = self
             .list
             .selected_row()
             .and_then(|row| pages.items.get(row.index() as usize))
-            .is_some_and(|item| item.reveal_kind().is_some());
-        self.reveal.set_sensitive(selected && revealable);
+            .and_then(|item| item.reveal_kind());
+        self.reveal.set_sensitive(selected && kind.is_some());
+        self.preview.set_sensitive(
+            selected
+                && root_current
+                && kind == Some(FileKind::Regular)
+                && self.preview_pending.borrow().is_none(),
+        );
     }
 
     fn clear_rows(&self) {
@@ -279,6 +297,7 @@ impl SearchPanel {
     }
 
     fn invalidate(&self) {
+        self.clear_preview();
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.queued.set(false);
         if let Some(worker) = self.worker.borrow().as_ref() {
@@ -319,6 +338,7 @@ impl SearchPanel {
     }
 
     fn mark_stale(&self) {
+        self.clear_preview();
         self.stale.set(true);
         self.info
             .set_text("目录已更新。按 Enter 或点击「查找」重新查找。");
@@ -393,6 +413,7 @@ impl SearchPanel {
                 .set_text("暂时无法刷新此目录，请重试或重新打开搜索。");
             return;
         };
+        self.clear_preview();
         // Leave the last completed page visible and inert until its replacement
         // arrives, so a read error preserves the user's location for retry.
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -516,6 +537,7 @@ impl SearchPanel {
         };
         let scope = pages.scope;
         drop(pages);
+        self.clear_preview();
         let order = if self.sort.is_active() {
             SearchOrder::Relevance
         } else {
@@ -752,6 +774,110 @@ impl SearchPanel {
         });
     }
 
+    fn clear_preview(&self) {
+        if let Some(cancel) = self.preview_pending.borrow().as_ref() {
+            cancel.cancel();
+        }
+        self.preview_area.set_visible(false);
+        self.preview_text.buffer().set_text("");
+    }
+
+    fn preview_selected(self: &Rc<Self>) {
+        if self.closed.get() || !self.preview.is_sensitive() || !current(&self.browser) {
+            return;
+        }
+        let Some(row) = self.list.selected_row() else {
+            return;
+        };
+        let index = row.index() as usize;
+        let pages = self.pages.borrow();
+        let (Some(raw), Some(item)) = (pages.paths.get(index), pages.items.get(index)) else {
+            return;
+        };
+        if item.reveal_kind() != Some(FileKind::Regular) {
+            return;
+        }
+        let (raw, item) = (raw.clone(), *item);
+        drop(pages);
+        let Some(root_identity) = self.browser.2.borrow().as_ref().map(|held| held.identity())
+        else {
+            return;
+        };
+        if crate::device_release::is_preparing(&self.browser.1) {
+            self.info.set_text(crate::device_release::PREPARING);
+            return;
+        }
+        self.clear_preview();
+        let cancel = Cancellation::default();
+        self.preview_pending.replace(Some(cancel.clone()));
+        self.preview_info.set_text("正在读取文本预览…");
+        self.preview_area.set_visible(true);
+        self.controls();
+        let root = self.browser.1.clone();
+        let relative = PathBuf::from(OsStr::from_bytes(&raw));
+        let epoch = self.epoch.get();
+        let generation = self.worker_generation.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let read_cancel = cancel.clone();
+            let result = gio::spawn_blocking(move || {
+                let text = open_indexed_preview(
+                    &root,
+                    root_identity,
+                    &relative,
+                    item.parent_identity,
+                    item.identity,
+                    &read_cancel,
+                )?
+                .read_text(&read_cancel)?;
+                validate_indexed_regular(
+                    &root,
+                    root_identity,
+                    &relative,
+                    item.parent_identity,
+                    item.identity,
+                    &read_cancel,
+                )
+                .map_err(|_| PreviewError::Changed)?;
+                Ok::<_, PreviewError>(text)
+            })
+            .await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            ui.preview_pending.take();
+            if cancel.check().is_err()
+                || epoch != ui.epoch.get()
+                || generation != ui.worker_generation.get()
+                || ui.stale.get()
+                || !current(&ui.browser)
+                || ui.selected().as_ref() != Some(&raw)
+                || ui
+                    .pages
+                    .borrow()
+                    .scope
+                    .is_none_or(|scope| ui.index_changed(scope))
+            {
+                ui.clear_preview();
+                ui.controls();
+                return;
+            }
+            match result {
+                Ok(Ok(text)) => {
+                    ui.preview_info.set_text(if text.truncated {
+                        "只读文本预览（已截断）"
+                    } else {
+                        "只读文本预览"
+                    });
+                    ui.preview_text.buffer().set_text(&text.text);
+                }
+                Ok(Err(error)) => ui.preview_info.set_text(&format!("无法预览：{error}")),
+                Err(_) => ui.preview_info.set_text("无法读取文本预览。"),
+            }
+            ui.controls();
+        });
+    }
+
     fn reveal_selected(self: &Rc<Self>) {
         if !self.reveal.is_sensitive() || self.closed.get() {
             return;
@@ -791,6 +917,7 @@ impl SearchPanel {
             self.info.set_text("定位暂不可用，请重试。");
             return;
         };
+        self.clear_preview();
         self.revealing.set(true);
         self.controls();
         self.info.set_text("正在核对位置…");
@@ -972,16 +1099,35 @@ fn show(
         .child(&list)
         .build();
     column.append(&scroll);
+    let preview_area = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    preview_area.set_visible(false);
+    let preview_info = gtk::Label::new(None);
+    preview_info.set_xalign(0.0);
+    preview_info.set_wrap(true);
+    preview_area.append(&preview_info);
+    let preview_text = gtk::TextView::builder()
+        .editable(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    preview_text.set_widget_name("jwm-files-index-preview-text");
+    let preview_scroll = gtk::ScrolledWindow::builder()
+        .min_content_height(104)
+        .child(&preview_text)
+        .build();
+    preview_area.append(&preview_scroll);
+    column.append(&preview_area);
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     footer.set_halign(gtk::Align::End);
     let previous = page_button("上一页", "jwm-files-index-previous-page");
     let next = page_button("下一页", "jwm-files-index-next-page");
     let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
     let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
+    let preview = page_button("预览文本", "jwm-files-index-preview");
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     reveal.set_tooltip_text(Some("结果列表中按 Ctrl+Enter 在所在目录中显示"));
     let close = gtk::Button::with_label("关闭");
-    for button in [&previous, &next, &refresh, &copy, &reveal, &close] {
+    for button in [&previous, &next, &refresh, &copy, &preview, &reveal, &close] {
         footer.append(button);
     }
     column.append(&footer);
@@ -1019,6 +1165,11 @@ fn show(
         refresh,
         copy,
         reveal,
+        preview,
+        preview_pending: RefCell::new(None),
+        preview_area,
+        preview_info,
+        preview_text,
         info,
         list,
         scroll,
@@ -1029,6 +1180,7 @@ fn show(
     on_click(&ui.refresh, &ui, SearchPanel::refresh);
     on_click(&ui.copy, &ui, |ui| ui.copy_path());
     on_click(&ui.reveal, &ui, SearchPanel::reveal_selected);
+    on_click(&ui.preview, &ui, SearchPanel::preview_selected);
     on_click(&close, &ui, |ui| {
         if let Some(panel) = ui.window.upgrade() {
             panel.close();
@@ -1037,6 +1189,7 @@ fn show(
     let weak = Rc::downgrade(&ui);
     ui.list.connect_row_selected(move |_, _| {
         if let Some(ui) = weak.upgrade() {
+            ui.clear_preview();
             ui.controls();
         }
     });
@@ -1119,11 +1272,11 @@ fn show(
         let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
             return glib::ControlFlow::Break;
         };
-        if !ui.stale.get()
-            && ui.idle()
-            && let Some(scope) = ui.pages.borrow().scope
-            && ui.index_changed(scope)
-        {
+        if ui.preview_area.is_visible() && !current(&ui.browser) {
+            ui.root_changed();
+        }
+        let scope = ui.pages.borrow().scope;
+        if !ui.stale.get() && ui.idle() && scope.is_some_and(|scope| ui.index_changed(scope)) {
             ui.mark_stale();
             ui.controls();
         }

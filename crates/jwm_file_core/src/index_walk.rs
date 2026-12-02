@@ -598,19 +598,45 @@ mod tests {
                 &Cancellation::default(),
             )
         };
+        let preview = |observation: (FileIdentity, FileIdentity), cancel: &Cancellation| {
+            crate::open_indexed_preview(
+                &root.0,
+                root.id(),
+                raw,
+                observation.0,
+                observation.1,
+                cancel,
+            )
+            .and_then(|descriptor| descriptor.read_text(cancel))
+        };
+        let cancel = Cancellation::default();
         let first = observe();
         assert!(check(raw, first).is_ok());
+        assert_eq!(preview(first, &cancel).unwrap().text, "original");
         assert!(check(Path::new("../outside"), first).is_err());
-        std::fs::rename(root.0.join(raw), outside.0.join("old")).unwrap();
+        let outside_file = outside.0.join("old");
+        std::fs::rename(root.0.join(raw), &outside_file).unwrap();
+        symlink(&outside_file, root.0.join(raw)).unwrap();
+        assert!(preview(first, &cancel).is_err());
+        std::fs::remove_file(root.0.join(raw)).unwrap();
         std::fs::write(root.0.join(raw), b"replacement").unwrap();
         assert!(check(raw, first).is_err());
+        assert!(preview(first, &cancel).is_err());
         let latest = observe();
         assert_ne!(latest.1, first.1);
         assert_eq!(latest.0, first.0);
         assert!(check(raw, latest).is_ok());
+        assert_eq!(preview(latest, &cancel).unwrap().text, "replacement");
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(matches!(
+            preview(latest, &cancelled),
+            Err(crate::PreviewError::Cancelled)
+        ));
         std::fs::rename(root.0.join("branch"), outside.0.join("branch")).unwrap();
         symlink(outside.0.join("branch"), root.0.join("branch")).unwrap();
         assert!(check(raw, latest).is_err());
+        assert!(preview(latest, &cancel).is_err());
     }
 
     #[test]
