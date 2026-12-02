@@ -29,9 +29,6 @@ CREATE INDEX entries_by_parent ON entries(root_id, parent_key);
 CREATE VIRTUAL TABLE names USING fts5(
     folded, content='entries', content_rowid='id', tokenize='trigram case_sensitive 1'
 );
-CREATE TRIGGER entries_insert AFTER INSERT ON entries BEGIN
-    INSERT INTO names(rowid, folded) VALUES (new.id, new.folded);
-END;
 CREATE TRIGGER entries_delete AFTER DELETE ON entries BEGIN
     INSERT INTO names(names, rowid, folded) VALUES ('delete', old.id, old.folded);
 END;
