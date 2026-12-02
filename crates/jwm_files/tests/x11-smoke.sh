@@ -184,6 +184,25 @@ dialog=$(title_id '^JWM Files · 确认撤销或重做$')
 [[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
 [[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
 xdotool windowfocus --sync "$dialog"
+# The default action must cancel even when the real shortcut opened this dialog.
+xdotool key --clearmodifiers Return
+for attempt in {1..40}; do
+  if ! xdotool getwindowname "$dialog" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if xdotool getwindowname "$dialog" >/dev/null 2>&1; then
+  printf 'GTK4 X11 undo: confirmation did not close after default Cancel\n' >&2
+  exit 1
+fi
+[[ ! -e "$root/rename-fixture/a-source.txt" ]]
+[[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
+[[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
+xdotool windowfocus --sync "$window"
+xdotool key --clearmodifiers ctrl+z
+dialog=$(title_id '^JWM Files · 确认撤销或重做$')
+xdotool windowfocus --sync "$dialog"
 # Cancel initially has focus; explicitly select and activate the undo button.
 xdotool key --clearmodifiers Tab space
 for attempt in {1..40}; do
