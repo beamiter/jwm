@@ -2,6 +2,8 @@
 
 范围为 Image Viewer、Music、Notes、Video 四个原生应用及其 Files 集成。 [原始方案](https://chatgpt.com/share/6b0eb0dc-2c34-83e9-b6a0-3427d1368ef4)
 
+专项设计：[大型 TIFF / JPEG 高性能区域解码](viewer-tiff-jpeg-region-design.md)（2026-12-02）。包含格式能力、统一接口、依赖、资源预算与真实像素验收协议；新增能力和目标尚待实现验证。
+
 [验收矩阵](acceptance-matrix.json)保留方案的 P0–P5、16 个交付边界和各应用指标。实现状态按源码记录。兼容性、性能和发布门禁需检查运行环境及原始证据。
 
 ## Master 基线

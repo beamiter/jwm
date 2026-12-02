@@ -46,3 +46,12 @@ The report records parent VmHWM, sampled worker VmHWM and whole-workflow time.
 `viewer::region`/`viewer::tiles` unit tests additionally cover real sparse-region
 reads, source bounds/cancellation, storage orientation, literal delimiter pixels,
 large-source crop export, center-first admission and sharp fractional tile seams.
+
+## Large TIFF and JPEG design
+
+The [large TIFF/JPEG technical plan](../../../../docs/content-suite/viewer-tiff-jpeg-region-design.md)
+compares source-native random access, scaled decoding, bounded block caches and
+pyramids. It specifies capability-based interfaces, worker protocol changes,
+dependency choices, proposed resource budgets and a real-pixel acceptance
+protocol. Its new TIFF/JPEG capabilities and performance targets are design
+work, not results of the BMP/PNM probe above.
