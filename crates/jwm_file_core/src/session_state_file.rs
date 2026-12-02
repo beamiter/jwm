@@ -60,11 +60,32 @@ fn unsafe_state() -> io::Error {
 }
 
 fn owned_state_parent(dir: DirectoryHandle) -> io::Result<DirectoryHandle> {
+    owned_state_parent_at(dir, None)
+}
+
+fn owned_state_parent_at(dir: DirectoryHandle, path: Option<&Path>) -> io::Result<DirectoryHandle> {
     let stat = fs::fstat(&dir.fd)?;
-    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
-        return Err(unsafe_state());
+    let uid = geteuid().as_raw();
+    let wrong_owner = stat.st_uid != uid;
+    let writable_by_others = stat.st_mode & 0o022 != 0;
+    if !wrong_owner && !writable_by_others {
+        return Ok(dir);
     }
-    Ok(dir)
+    let Some(path) = path else {
+        return Err(unsafe_state());
+    };
+    let reason = if wrong_owner {
+        format!("owner UID {} does not match Files UID {uid}", stat.st_uid)
+    } else {
+        format!(
+            "group or others can write (mode {:04o})",
+            stat.st_mode & 0o7777
+        )
+    };
+    Err(io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!("Files operation state directory {path:?} is not private: {reason}"),
+    ))
 }
 
 /// Resolve the app's state parent without following directory symlinks.
@@ -115,7 +136,7 @@ pub fn open_files_operation_state_root(
             let home = home.filter(|path| path.is_absolute()).ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidInput, "no absolute Files state directory")
             })?;
-            owned_state_parent(DirectoryHandle::open_without_symlinks(home)?)?;
+            owned_state_parent_at(DirectoryHandle::open_without_symlinks(home)?, Some(home))?;
             home.join(".local/state")
         }
     };
@@ -124,13 +145,13 @@ pub fn open_files_operation_state_root(
     }
     let root: PathBuf = root.components().collect();
     if !for_save {
-        return owned_state_parent(DirectoryHandle::open_without_symlinks(&root)?);
+        return owned_state_parent_at(DirectoryHandle::open_without_symlinks(&root)?, Some(&root));
     }
     let mut ancestor = root.clone();
     let mut missing = Vec::new();
     let mut dir = loop {
         match DirectoryHandle::open_without_symlinks(&ancestor) {
-            Ok(dir) => break owned_state_parent(dir)?,
+            Ok(dir) => break owned_state_parent_at(dir, Some(&ancestor))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let name = ancestor
                     .file_name()
@@ -167,7 +188,9 @@ pub fn open_files_operation_state_root(
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        let child = owned_state_parent(DirectoryHandle::from_directory_fd(fd)?)?;
+        let child_path = ancestor.join(&name);
+        let child =
+            owned_state_parent_at(DirectoryHandle::from_directory_fd(fd)?, Some(&child_path))?;
         if created {
             // Restore any owner bits removed by a restrictive umask through
             // the verified descriptor, without resolving the original name.
@@ -181,7 +204,7 @@ pub fn open_files_operation_state_root(
         crate::copy::sync_destination_directory(&child)?;
         crate::copy::sync_destination_directory(&dir)?;
         verify_operation_state_parent(&dir, &ancestor)?;
-        ancestor.push(&name);
+        ancestor = child_path;
         verify_operation_state_parent(&child, &ancestor)?;
         dir = child;
     }
@@ -190,7 +213,7 @@ pub fn open_files_operation_state_root(
 }
 
 fn verify_operation_state_parent(held: &DirectoryHandle, path: &Path) -> io::Result<()> {
-    let current = owned_state_parent(DirectoryHandle::open_without_symlinks(path)?)?;
+    let current = owned_state_parent_at(DirectoryHandle::open_without_symlinks(path)?, Some(path))?;
     if current.identity() != held.identity() {
         return Err(io::Error::other("Files operation state directory changed"));
     }
@@ -713,6 +736,27 @@ mod tests {
                 .mode()
                 & 0o777,
             0o750
+        );
+    }
+
+    #[test]
+    fn operation_state_diagnostic_identifies_the_rejected_directory() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join(".local/state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let error = open_files_operation_state_root(Some(&fixture.0), None, true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&format!("{:?}", fixture.0)));
+        assert!(error.to_string().contains("mode 0775"));
+        let error = open_files_operation_state_root(None, Some(&root), true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&format!("{root:?}")));
+        assert!(error.to_string().contains("mode 0770"));
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o770
         );
     }
 

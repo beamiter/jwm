@@ -1109,6 +1109,91 @@ mod tests {
     }
 
     #[test]
+    fn writable_copy_endpoints_do_not_mask_blocked_operation_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let state = fixture.root.join("state");
+        let store = fixture.store();
+        drop(store);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o770)).unwrap();
+        let error =
+            jwm_file_core::open_files_operation_state_root(None, Some(&state), true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&format!("{state:?}")));
+        assert!(error.to_string().contains("mode 0770"));
+        assert!(!fixture.target_path.join("output").exists());
+
+        // Only the journal parent changes. The same copy then succeeds.
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
+        let base =
+            jwm_file_core::open_files_operation_state_root(None, Some(&state), true).unwrap();
+        let service = OperationService::new(OperationStore::open(&base).unwrap());
+        let key = service.issue_request_key().unwrap();
+        let result = service
+            .execute_resumable_local_copy_reversible_with_origin(
+                fixture.request_with_key(key),
+                &Cancellation::default(),
+                &|_| {},
+                &|| CancellationOrigin::User,
+            )
+            .unwrap();
+        assert!(matches!(result, LocalCopyOutcome::Completed { .. }));
+        assert_eq!(
+            fs::read(fixture.source_path.join("input")).unwrap(),
+            b"durable copy payload"
+        );
+        assert_eq!(
+            fs::read(fixture.target_path.join("output")).unwrap(),
+            b"durable copy payload"
+        );
+    }
+
+    #[test]
+    fn first_reversible_copy_works_below_setgid_state_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let state = fixture.root.join("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o2750)).unwrap();
+        let base =
+            jwm_file_core::open_files_operation_state_root(None, Some(&state), true).unwrap();
+        let store = OperationStore::open(&base).unwrap();
+        let service = OperationService::new(store);
+        let key = service.issue_request_key().unwrap();
+        let result = service
+            .execute_resumable_local_copy_reversible_with_origin(
+                fixture.request_with_key(key),
+                &Cancellation::default(),
+                &|_| {},
+                &|| CancellationOrigin::User,
+            )
+            .unwrap();
+        let LocalCopyOutcome::Completed { record, .. } = result else {
+            panic!("copy did not complete: {result:?}");
+        };
+        drop(service);
+        let reopened = OperationStore::open(&base).unwrap();
+        assert!(reopened.get(record.id).unwrap().is_some());
+        assert_eq!(
+            fs::read(fixture.source_path.join("input")).unwrap(),
+            b"durable copy payload"
+        );
+        assert_eq!(
+            fs::read(fixture.target_path.join("output")).unwrap(),
+            b"durable copy payload"
+        );
+        assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o2750);
+        assert_eq!(
+            fs::metadata(state.join("jwm-files-operations-v1"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
     fn single_copy_undo_proof_survives_reopen_and_matches_synced_output() {
         let fixture = Fixture::new();
         let service = OperationService::new(fixture.store());

@@ -31,22 +31,48 @@ pub(crate) fn open(
     if metadata.st_uid != geteuid().as_raw() || metadata.st_mode & 0o022 != 0 {
         return Err(Error::UnsafeStorage);
     }
-    if create {
+    let created = if create {
         match fs::mkdirat(&parent, DIRECTORY, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => {}
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
             Err(error) => return Err(error.into()),
         }
-    }
-    let directory = match fs::openat(
+    } else {
+        false
+    };
+    let selected = match fs::openat(
         &parent,
         DIRECTORY,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(directory) => directory,
         Err(Errno::NOENT) if !create => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let metadata = fs::fstat(&selected)?;
+    if metadata.st_uid != geteuid().as_raw() || metadata.st_mode & 0o077 != 0 {
+        return Err(Error::UnsafeStorage);
+    }
+    if metadata.st_mode & 0o7777 != 0o700 {
+        if !created {
+            return Err(Error::UnsafeStorage);
+        }
+        // mkdir can inherit setgid from a private parent, and umask can
+        // strip owner permissions. Normalize only the new, pinned directory.
+        fs::chmodat(
+            fs::CWD,
+            format!("/proc/self/fd/{}", selected.as_raw_fd()),
+            Mode::RWXU,
+            AtFlags::empty(),
+        )?;
+    }
+    let directory = fs::openat(
+        &selected,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     let metadata = fs::fstat(&directory)?;
     if metadata.st_uid != geteuid().as_raw() || metadata.st_mode & 0o7777 != 0o700 {
         return Err(Error::UnsafeStorage);
@@ -290,6 +316,24 @@ mod tests {
     use super::*;
     use crate::{OperationStore, tests::Fixture};
     use std::sync::{Arc, Barrier, mpsc};
+
+    #[test]
+    fn existing_noncanonical_namespace_is_not_changed() {
+        let fixture = Fixture::new();
+        let base = fixture.base();
+        fs::mkdirat(&base, DIRECTORY, Mode::RWXU).unwrap();
+        let path = fixture.0.join(DIRECTORY);
+        for mode in [0o2700, 0o750] {
+            let dir = std::fs::File::open(&path).unwrap();
+            fs::fchmod(&dir, Mode::from_bits_truncate(mode)).unwrap();
+            assert!(matches!(
+                OperationStore::open(&base),
+                Err(Error::UnsafeStorage)
+            ));
+            assert_eq!(fs::fstat(&dir).unwrap().st_mode & 0o7777, mode);
+            assert!(!fixture.database().exists());
+        }
+    }
 
     #[test]
     fn first_writer_waits_for_a_slow_database_initializer() {
