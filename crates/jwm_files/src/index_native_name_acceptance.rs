@@ -157,7 +157,7 @@ fn clipboard_text(clipboard: &gtk::gdk::Clipboard) -> String {
 }
 
 #[test]
-#[ignore = "requires a private X11 or Wayland display and session bus; run in its own process"]
+#[ignore = "requires private X11 (JWM_FILE_SEARCH_PRIVATE_DISPLAY, XTEST) or Wayland and a session bus"]
 fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode() {
     let backend = std::env::var("GDK_BACKEND").unwrap();
     assert!(matches!(backend.as_str(), "x11" | "wayland"));
@@ -296,7 +296,44 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     results.select_row(results.row_at_index(0).as_ref());
     let reveal: gtk::Button = named(&second, "jwm-files-index-reveal");
     assert!(reveal.is_sensitive());
-    reveal.emit_clicked();
+    if backend == "x11" {
+        // Never inject XTEST keys on a display not supplied by the private fixture.
+        let display = std::env::var_os("DISPLAY").expect("private X11 display");
+        assert_eq!(
+            std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY"),
+            Some(display)
+        );
+        let xdo = |args: &[&str]| {
+            let result = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "private X11 key injection failed for {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr),
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let pid = std::process::id().to_string();
+        let owned = xdo(&[
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &pid,
+            "--name",
+            "^JWM Files · 查找子目录文件名$",
+        ]);
+        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+        xdo(&["windowfocus", "--sync", &owned]);
+        assert_eq!(xdo(&["getwindowfocus"]), owned);
+        assert!(results.row_at_index(0).unwrap().grab_focus());
+        xdo(&["key", "--clearmodifiers", "ctrl+Return"]);
+    } else {
+        reveal.emit_clicked();
+    }
     until(
         || {
             !second.is_visible()

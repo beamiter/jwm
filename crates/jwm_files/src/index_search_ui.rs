@@ -979,6 +979,7 @@ fn show(
     let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
     let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
+    reveal.set_tooltip_text(Some("结果列表中按 Ctrl+Enter 在所在目录中显示"));
     let close = gtk::Button::with_label("关闭");
     for button in [&previous, &next, &refresh, &copy, &reveal, &close] {
         footer.append(button);
@@ -1080,7 +1081,21 @@ fn show(
             return glib::Propagation::Proceed;
         };
         let alt = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK);
-        if alt && key == gtk::gdk::Key::Left && ui.previous.is_sensitive() {
+        let keyboard_modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+            && keyboard_modifiers == gtk::gdk::ModifierType::CONTROL_MASK
+            && ui.reveal.is_sensitive()
+            && ui
+                .window
+                .upgrade()
+                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                .zip(ui.list.selected_row())
+                .is_some_and(|(focus, row)| {
+                    focus == *row.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&row)
+                })
+        {
+            ui.reveal_selected();
+        } else if alt && key == gtk::gdk::Key::Left && ui.previous.is_sensitive() {
             ui.submit(Direction::Previous);
         } else if alt && key == gtk::gdk::Key::Right && ui.next.is_sensitive() {
             ui.submit(Direction::Next);
