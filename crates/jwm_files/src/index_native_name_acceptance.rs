@@ -296,7 +296,30 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     results.select_row(results.row_at_index(0).as_ref());
     let reveal: gtk::Button = named(&second, "jwm-files-index-reveal");
     assert!(reveal.is_sensitive());
-    reveal.emit_clicked();
+    if backend == "x11" {
+        assert!(results.row_at_index(0).unwrap().grab_focus());
+        let key = std::process::Command::new("xdotool")
+            .args([
+                "search",
+                "--onlyvisible",
+                "--name",
+                "^JWM Files · 查找子目录文件名$",
+                "windowfocus",
+                "--sync",
+                "key",
+                "--clearmodifiers",
+                "ctrl+Return",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            key.status.success(),
+            "private X11 key injection failed: {}",
+            String::from_utf8_lossy(&key.stderr),
+        );
+    } else {
+        reveal.emit_clicked();
+    }
     until(
         || {
             !second.is_visible()
