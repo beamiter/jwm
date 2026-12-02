@@ -1,4 +1,5 @@
 pub mod mpris;
+pub mod network;
 mod queue;
 pub mod resume;
 pub mod screenshot;
@@ -188,13 +189,45 @@ pub struct PlaybackCapabilities {
 
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 
-struct Source {
-    id: u64,
+struct LocalSource {
     file: File,
     path: PathBuf,
     version: FileVersion,
     stamp: Vec<u8>,
+}
+enum MediaSource {
+    Local(LocalSource),
+    Remote(String),
+}
+struct Source {
+    id: u64,
+    media: MediaSource,
     recent_recorded: bool,
+}
+impl Source {
+    fn local(&self) -> Option<&LocalSource> {
+        match &self.media {
+            MediaSource::Local(local) => Some(local),
+            _ => None,
+        }
+    }
+    fn uri(&self) -> String {
+        match &self.media {
+            MediaSource::Local(local) => gtk::gio::File::for_path(&local.path).uri().to_string(),
+            MediaSource::Remote(uri) => uri.clone(),
+        }
+    }
+    fn title(&self) -> String {
+        match &self.media {
+            MediaSource::Local(local) => local
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            MediaSource::Remote(uri) => uri.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +279,8 @@ struct PendingStep {
 
 struct EngineInner {
     pipeline: gst::Element,
+    network_policy: Arc<Mutex<Option<String>>>,
+    allowed_local_sources: Arc<Mutex<Vec<String>>>,
     queue: Mutex<queue::Queue>,
     frame: Arc<Mutex<Option<Frame>>>,
     decoded_frames: Arc<AtomicU64>,
@@ -322,9 +357,18 @@ impl Engine {
         }
         let subtitle_delay_ns = Arc::new(AtomicI64::new(0));
         subtitle_timing::install(&pipeline, subtitle_delay_ns.clone());
+        let network_policy = Arc::new(Mutex::new(None));
+        let allowed_local_sources = Arc::new(Mutex::new(Vec::new()));
+        network::install(
+            &pipeline,
+            network_policy.clone(),
+            allowed_local_sources.clone(),
+        );
         Ok(Self {
             inner: Arc::new(EngineInner {
                 pipeline,
+                network_policy,
+                allowed_local_sources,
                 queue: Mutex::new(queue::Queue::default()),
                 frame,
                 decoded_frames,
@@ -718,10 +762,49 @@ impl Engine {
                 .map_err(|error| error.to_string())?
                 .speed = saved.speed;
         }
+        let uri = gtk::gio::File::for_path(format!("/proc/self/fd/{}", file.as_raw_fd())).uri();
+        self.start_source(
+            MediaSource::Local(LocalSource {
+                file,
+                path,
+                version,
+                stamp,
+            }),
+            uri.as_str(),
+            saved,
+        )
+    }
+
+    fn start_source(
+        &self,
+        media: MediaSource,
+        uri: &str,
+        saved: Option<SavedPlayback>,
+    ) -> Result<(), String> {
         self.inner
             .pipeline
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
+        *self
+            .inner
+            .network_policy
+            .lock()
+            .map_err(|e| e.to_string())? = match &media {
+            MediaSource::Remote(uri) => Some(uri.clone()),
+            _ => None,
+        };
+        *self
+            .inner
+            .allowed_local_sources
+            .lock()
+            .map_err(|e| e.to_string())? = if matches!(media, MediaSource::Local(_)) {
+            vec![uri.to_owned()]
+        } else {
+            Vec::new()
+        };
+        if matches!(media, MediaSource::Remote(_)) {
+            self.inner.playback.lock().map_err(|e| e.to_string())?.speed = 1.;
+        }
         *self.inner.frame.lock().map_err(|error| error.to_string())? = None;
         self.inner.subtitle_delay_ns.store(0, Ordering::Relaxed);
         self.inner.pipeline.set_property("text-offset", 0i64);
@@ -758,17 +841,13 @@ impl Engine {
             .lock()
             .map_err(|error| error.to_string())? = None;
         self.inner.pipeline.set_property("suburi", None::<&str>);
-        let uri = gtk::gio::File::for_path(format!("/proc/self/fd/{}", file.as_raw_fd())).uri();
         *self
             .inner
             .source
             .lock()
             .map_err(|error| error.to_string())? = Some(Source {
             id: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
-            file,
-            path,
-            version,
-            stamp,
+            media,
             recent_recorded: false,
         });
         *self
@@ -776,7 +855,7 @@ impl Engine {
             .resume_restart
             .lock()
             .map_err(|error| error.to_string())? = saved;
-        self.inner.pipeline.set_property("uri", uri.as_str());
+        self.inner.pipeline.set_property("uri", uri);
         let resume_paused = self
             .inner
             .resume_restart
@@ -788,6 +867,7 @@ impl Engine {
             self.inner.target_playing.store(!paused, Ordering::Relaxed);
             self.pause_for_preroll()
         } else {
+            self.inner.target_playing.store(true, Ordering::Relaxed);
             self.play()
         }
     }
@@ -831,6 +911,9 @@ impl Engine {
             .lock()
             .map_err(|error| error.to_string())?;
         let Some(source) = source.as_ref() else {
+            return Ok(());
+        };
+        let Some(source) = source.local() else {
             return Ok(());
         };
         let opened = source.file.metadata().map_err(|error| error.to_string())?;
@@ -1109,11 +1192,12 @@ impl Engine {
             && let Some(source) = current.as_mut()
             && !source.recent_recorded
             && self.last_sink_frame().is_some()
+            && let MediaSource::Local(local) = &source.media
         {
             source.recent_recorded = jwm_content_recent::publish(
-                source.path.clone(),
+                local.path.clone(),
                 jwm_content_recent::Kind::Video,
-                source.version,
+                local.version,
             );
         }
     }
@@ -1138,6 +1222,16 @@ impl Engine {
     }
 
     pub fn play(&self) -> Result<(), String> {
+        if self.is_remote()
+            && (self.inner.failed.load(Ordering::Relaxed)
+                || self.inner.ended.load(Ordering::Relaxed)
+                || (self.inner.pipeline.current_state() == gst::State::Null
+                    && !self.inner.target_playing.load(Ordering::Relaxed)))
+            && let Some(uri) = self.network_uri()
+        {
+            return self.open_url(&uri);
+        }
+
         if self
             .inner
             .source
@@ -1192,6 +1286,10 @@ impl Engine {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        if self.is_remote() {
+            self.inner.decoded_frames.store(0, Ordering::Relaxed);
+        }
+
         *self.inner.step.lock().map_err(|error| error.to_string())? = None;
         self.inner.target_playing.store(false, Ordering::Relaxed);
         self.inner
@@ -1274,6 +1372,10 @@ impl Engine {
     }
 
     pub fn timeline_capability(&self) -> Result<(), String> {
+        if self.is_remote() && !self.is_seekable() {
+            return Err("This network stream is not seekable".into());
+        }
+
         if let Ok(bin) = self.inner.pipeline.clone().dynamic_cast::<gst::Bin>() {
             for element in bin.iterate_recurse().into_iter().flatten() {
                 if element
@@ -1687,6 +1789,10 @@ impl Engine {
     }
 
     pub fn load_subtitle(&self, path: &Path) -> Result<(), String> {
+        if self.is_remote() {
+            return Err("External subtitle files are available for local videos".into());
+        }
+
         self.timeline_capability()?;
         let path = path.canonicalize().map_err(|error| error.to_string())?;
         if !path.is_file() {
@@ -1719,6 +1825,15 @@ impl Engine {
             self.configure_native(self.inner.gl_presentation.load(Ordering::Relaxed))?;
         }
         let uri = gtk::gio::File::for_path(path).uri();
+        {
+            let mut allowed = self
+                .inner
+                .allowed_local_sources
+                .lock()
+                .map_err(|e| e.to_string())?;
+            allowed.truncate(1);
+            allowed.push(uri.to_string());
+        }
         self.inner.pipeline.set_property("suburi", uri.as_str());
         self.inner.pipeline.set_property("current-text", -1i32);
         self.enable_subtitles(true)?;
@@ -1819,7 +1934,7 @@ impl Engine {
                 .take(128)
                 .filter_map(|message| match message.view() {
                     gst::MessageView::Error(error) => {
-                        if self.inner.gl_presentation.load(Ordering::Relaxed) {
+                        if self.inner.gl_presentation.load(Ordering::Relaxed) && !self.is_remote() {
                             match self.use_system_memory_presentation() {
                                 Ok(()) => {
                                     return Some(Err(format!(
@@ -1832,6 +1947,9 @@ impl Engine {
                         }
                         if let Ok(mut step) = self.inner.step.lock() {
                             *step = None;
+                        }
+                        if self.is_remote() {
+                            self.inner.decoded_frames.store(0, Ordering::Relaxed);
                         }
                         self.inner.failed.store(true, Ordering::Relaxed);
                         self.inner.target_playing.store(false, Ordering::Relaxed);
@@ -1947,6 +2065,7 @@ impl Engine {
         );
         if events.iter().any(Result::is_ok)
             && self.inner.target_playing.load(Ordering::Relaxed)
+            && !self.is_remote()
             && !self.queued_paths().is_empty()
         {
             match self.play_next() {

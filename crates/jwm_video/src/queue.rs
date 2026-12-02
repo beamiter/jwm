@@ -39,6 +39,9 @@ impl Engine {
             .unwrap_or_default()
     }
     pub fn enqueue(&self, paths: &[PathBuf]) -> Result<(), String> {
+        if self.is_remote() {
+            return Err("Queues are available for local videos".into());
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -95,6 +98,9 @@ impl Engine {
         Ok(())
     }
     pub fn restore_queue(&self) -> Result<(), String> {
+        if self.is_remote() {
+            return Err("Queues are available for local videos".into());
+        }
         let saved = self
             .inner
             .resume
@@ -112,6 +118,9 @@ impl Engine {
     }
     /// Queue transitions start at zero; history activation retains saved resume state.
     pub fn play_next(&self) -> Result<bool, String> {
+        if self.is_remote() {
+            return Err("Queues are available for local videos".into());
+        }
         let mut q = self.inner.queue.lock().map_err(|e| e.to_string())?;
         let Some(entry) = q.entries.front() else {
             return Ok(false);

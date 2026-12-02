@@ -435,3 +435,39 @@ The owned GUI probe checks actual popover pixels separately from the paused
 background, executable replacement, changed-file invalidation and child-slot
 retirement. The optional 4K gate extracts a real thumbnail during native playback
 and retains the 360-frame, zero-drop and actual GL allocator requirements.
+
+**Open URL…** and the native command-line entry accept direct HTTP or HTTPS
+media. A request starts on confirmation. Enter a URL with a valid host,
+without embedded credentials or a fragment. HTTPS uses strict certificate
+validation. Authorization covers the selected resource. To follow a redirect
+or an indirect reference, open the destination explicitly. Adaptive playlists
+fall outside this direct-media scope.
+
+The player validates uridecodebin URI assignment before creating a source.
+Local playback authorizes the selected descriptor and an explicitly selected
+subtitle file. The thumbnail worker applies the same source check.
+
+Remote sources have their own source identity and URI in MPRIS. Seeking requires
+both demuxer time seeking and the HTTP source's byte-range capability. Streams
+with indefinite length show **Length unavailable** and omit MPRIS duration.
+Nonseekable streams disable timeline/rate actions. **Cancel network video** stops
+the current request, and explicit replay after stop/error creates a new activation.
+HTTP operations have a five-second source timeout with automatic retries disabled.
+
+The queue, saved resume points, history, recent-file entries, descriptor
+thumbnails and external subtitle files apply to local sources. Embedded track
+controls follow the current source's timeline capabilities.
+
+```sh
+GIO_USE_VFS=local cargo +1.92.0 test --locked \
+  --manifest-path crates/jwm_video/Cargo.toml --test network_playback \
+  -- --ignored --nocapture
+python3 crates/jwm_video/tests/gtk-network.py --binary /path/to/jwm-video
+```
+
+These owned loopback fixtures exercise range MP4, chunked indefinite MPEG-TS,
+strict trusted/untrusted HTTPS, 404 errors, stalled cancellation, redirect/playlist
+suppression, local and remote reference checks, stop, replay and local recovery.
+The native GTK probe verifies consent, actual red and blue video pixels, MPRIS
+URI and capabilities, local-control availability, normal URI entry and clean
+quit. The TLS fixture CA is scoped to the test process's GIO database.

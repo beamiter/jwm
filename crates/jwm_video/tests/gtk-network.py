@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Exercise explicit network Video entry on a private D-Bus and X11 session."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import shutil
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+if not args.private_bus_child:
+    with tempfile.TemporaryDirectory(prefix="jwm-video-session-") as session:
+        session_root=Path(session)
+        runtime=session_root/"runtime";runtime.mkdir(mode=0o700)
+        environment={**os.environ,"XDG_STATE_HOME":str(session_root/"state"),
+            "XDG_CONFIG_HOME":str(session_root/"config"),"XDG_DATA_HOME":str(session_root/"data"),"XDG_CACHE_HOME":str(session_root/"cache"),
+            "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
+            "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
+        try:
+            result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
+                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
+        finally:
+            # Portal and GVfs services may leave disconnected FUSE mounts
+            # after the private bus exits. Release only this test's mounts.
+            unmount=shutil.which("fusermount3") or shutil.which("fusermount")
+            if unmount:
+                for mount in ("doc", "gvfs"):
+                    subprocess.run([unmount, "-u", "-z", str(runtime / mount)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise SystemExit(result)
+
+import pyatspi,json
+from gi.repository import Gio,GLib,GdkPixbuf
+with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
+ root=Path(temporary);runtime=root/'runtime';runtime.mkdir(mode=0o700)
+ env={**os.environ,'XDG_RUNTIME_DIR':str(runtime),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config'),'XDG_DATA_HOME':str(root/'data'),'XDG_CACHE_HOME':str(root/'cache'),'GIO_USE_VFS':'local','GTK_USE_PORTAL':'0','GTK_A11Y':'atspi','NO_AT_BRIDGE':'0','GDK_BACKEND':'x11','GST_PLUGIN_FEATURE_RANK':'nvh264sldec:NONE,nvh264dec:NONE'}
+ for name in ('PULSE_SERVER','WAYLAND_DISPLAY','WAYLAND_SOCKET'):env.pop(name,None)
+ movie=root/'video.mp4'
+ subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=red:size=320x180:rate=30:duration=6','-f','lavfi','-i','color=c=blue:size=320x180:rate=30:duration=6','-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[out]','-map','[out]','-c:v','libx264','-preset','ultrafast','-g','30','-pix_fmt','yuv420p','-movflags','+faststart',str(movie)],check=True)
+ subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=lime:size=320x180:rate=30','-t','4','-c:v','libx264','-preset','ultrafast','-f','mpegts',str(root/'live.ts')],check=True)
+ server=subprocess.Popen(['python3',str(Path(__file__).with_name('http_fixture.py')),'--root',str(root)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True);ports=json.loads(server.stdout.readline());base=f'http://127.0.0.1:{ports["http"]}'
+ log=(root/'video.log').open('w+');process=subprocess.Popen([str(args.binary)],env=env,stdout=log,stderr=log);bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination='org.mpris.MediaPlayer2.jwm_video';path='/org/mpris/MediaPlayer2';interface='org.mpris.MediaPlayer2.Player'
+ def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
+ def value(name):return call('org.freedesktop.DBus.Properties','Get',GLib.Variant('(ss)',(interface,name))).get_child_value(0).get_variant().unpack()
+ def windows(title):return subprocess.run(['xdotool','search','--onlyvisible','--name',title],capture_output=True,text=True).stdout.split()
+ def nodes():
+  pending=[pyatspi.Registry.getDesktop(0)];found=[]
+  while pending and len(found)<2000:
+   node=pending.pop();found.append(node)
+   try:pending.extend(node[i] for i in range(min(node.childCount,100)))
+   except Exception:pass
+  return [node for node in found if node.get_process_id()==process.pid]
+ def wait(predicate):
+  deadline=time.monotonic()+12
+  while time.monotonic()<deadline:
+   assert process.poll() is None,'Video exited early'
+   for _ in range(100):
+    if not GLib.MainContext.default().pending():break
+    GLib.MainContext.default().iteration(False)
+   try:
+    result=predicate()
+    if result:return result
+   except GLib.Error:pass
+   time.sleep(.02)
+  log.flush();log.seek(0);raise AssertionError('Network UI timeout '+str([(n.getRoleName(),n.name) for n in nodes() if n.name][-25:])+'\n'+log.read())
+ def button(name):return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
+ def click(name):assert wait(lambda:button(name)).queryAction().doAction(0)
+ def open_dialog(url):
+  click('Open URL…');dialog=wait(lambda:windows('^Open network video$'))[0];subprocess.run(['xdotool','windowfocus','--sync',dialog],check=True);subprocess.run(['xdotool','type','--clearmodifiers',url],check=True);return dialog
+ def open_url(url):open_dialog(url);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:not windows('^Open network video$'))
+ def pixels(color):
+  main=wait(lambda:windows('^JWM Video$'))[0];image=root/f'{color}.png';subprocess.run(['import','-window',main,str(image)],check=True);p=GdkPixbuf.Pixbuf.new_from_file(str(image));data=p.get_pixels();count=0
+  for y in range(p.get_height()):
+   for x in range(p.get_width()):
+    i=y*p.get_rowstride()+x*p.get_n_channels();r,g,b=data[i:i+3];count+=((r>220 and g<30 and b<30)if color=='red'else(b>220 and r<30 and g<30))
+  print(f'HTTP_NATIVE_PIXELS {color}={count}',flush=True);return count
+ try:
+  wait(lambda:button('Open URL…'));open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
+  open_dialog('file:///etc/passwd');subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
+  open_url(base+'/video.mp4');wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');assert pixels('red')>20_000
+  for name in ['Enqueue videos…','Restore queue','Load subtitles…']:wait(lambda:button(name) and not button(name).getState().contains(pyatspi.STATE_SENSITIVE))
+  track=value('Metadata')['mpris:trackid'];call(interface,'SetPosition',GLib.Variant('(ox)',(track,8_000_000)));wait(lambda:abs(value('Position')-8_000_000)<100_000);time.sleep(.15);assert pixels('blue')>20_000
+  open_url(base+'/live.ts');wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
+  click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
+  open_url(base+'/stall');wait(lambda:any('Connecting' in n.name for n in nodes()));began=time.monotonic();click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped');assert time.monotonic()-began<1.;print(f'HTTP_NATIVE_CANCEL ms={(time.monotonic()-began)*1000:.1f}',flush=True)
+  open_url(base+'/missing');wait(lambda:value('PlaybackStatus')=='Stopped' and any('Not Found' in n.name for n in nodes()))
+  subprocess.run([str(args.binary),'--',base+'/video.mp4'],env=env,check=True,timeout=8,stdout=log,stderr=log);wait(lambda:value('PlaybackStatus')=='Playing' and value('Metadata')['xesam:url']==base+'/video.mp4')
+  call('org.mpris.MediaPlayer2','Quit');code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f'Video exit {code}\n'+log.read()
+  requests=(root/'requests.jsonl').read_text();assert '/forbidden' not in requests
+  print('PASS explicit HTTP URL consent, native red/blue frames and range seek, live capabilities, disabled local-only controls, stall cancel, errors, normal URI entry, Quit')
+ finally:
+  print(f'NETWORK_APP_EXIT {process.poll()}',flush=True)
+  if process.poll() is None:process.terminate();process.wait(timeout=5)
+  server.terminate();server.wait(timeout=5);log.close()

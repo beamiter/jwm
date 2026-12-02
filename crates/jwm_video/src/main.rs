@@ -6,6 +6,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+#[derive(Clone)]
+enum OpenTarget {
+    Local(std::path::PathBuf),
+    Url(String),
+}
 fn main() -> gtk::glib::ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
     if args
@@ -79,12 +84,34 @@ fn main() -> gtk::glib::ExitCode {
         )
     });
     application.connect_open(move |application, files, _| {
-        open_window(
-            application,
-            files.iter().filter_map(|file| file.path()).collect(),
-            controls.clone(),
-            service.borrow().clone(),
-        );
+        let targets = files
+            .iter()
+            .map(|file| {
+                file.path()
+                    .map(OpenTarget::Local)
+                    .unwrap_or_else(|| OpenTarget::Url(file.uri().to_string()))
+            })
+            .collect::<Vec<_>>();
+        if targets
+            .iter()
+            .all(|target| matches!(target, OpenTarget::Local(_)))
+        {
+            open_window(
+                application,
+                targets,
+                controls.clone(),
+                service.borrow().clone(),
+            );
+        } else {
+            for target in targets {
+                open_window(
+                    application,
+                    vec![target],
+                    controls.clone(),
+                    service.borrow().clone(),
+                );
+            }
+        }
     });
     let status = application.run();
     jwm_content_recent::flush_pending();
@@ -93,7 +120,7 @@ fn main() -> gtk::glib::ExitCode {
 
 fn open_window(
     application: &gtk::Application,
-    paths: Vec<std::path::PathBuf>,
+    targets: Vec<OpenTarget>,
     controls: Rc<jwm_video::mpris::MediaControls>,
     service: Option<Rc<jwm_mpris::Service>>,
 ) {
@@ -133,6 +160,11 @@ fn open_window(
     transport.set_margin_start(12);
     transport.set_margin_end(12);
     let open = gtk::Button::with_label("Open video");
+    let open_url = gtk::Button::with_label("Open URL…");
+    let cancel_network = gtk::Button::with_label("Cancel network video");
+    let network_state = gtk::Label::new(None);
+    network_state.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    network_state.set_hexpand(true);
     let enqueue = gtk::Button::with_label("Enqueue videos…");
     let next = gtk::Button::with_label("Play next queued video");
     let restore_queue = gtk::Button::with_label("Restore queue");
@@ -175,6 +207,12 @@ fn open_window(
     content.append(&picture);
     content.append(&transport);
     content.append(&queue_actions);
+    let network_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    network_actions.set_margin_start(12);
+    network_actions.append(&open_url);
+    network_actions.append(&cancel_network);
+    network_actions.append(&network_state);
+    content.append(&network_actions);
     content.append(&queue_expander);
     let tracks = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     tracks.set_margin_start(12);
@@ -248,7 +286,11 @@ fn open_window(
     {
         let engine = engine.clone();
         picture.add_tick_callback(move |picture, _| {
-            if !engine.resuming()
+            if engine.decoded_frames() == 0 {
+                picture.set_paintable(gtk::gdk::Paintable::NONE);
+            }
+            if engine.decoded_frames() > 0
+                && !engine.resuming()
                 && let Some(paintable) = engine.paintable()
                 && picture.paintable().as_ref() != Some(&paintable)
             {
@@ -449,6 +491,70 @@ fn open_window(
             }
             dialog.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
             dialog.present();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        let weak = window.downgrade();
+        open_url.connect_clicked(move |_| {
+            let Some(parent) = weak.upgrade() else { return };
+            let dialog = gtk::Dialog::builder()
+                .title("Open network video")
+                .transient_for(&parent)
+                .modal(true)
+                .destroy_with_parent(true)
+                .default_width(540)
+                .build();
+            dialog.add_button("_Cancel", gtk::ResponseType::Cancel);
+            dialog.add_button("_Open", gtk::ResponseType::Accept);
+            dialog.set_default_response(gtk::ResponseType::Accept);
+            let entry = gtk::Entry::builder()
+                .placeholder_text("https://example.org/video.mp4")
+                .max_length(8192)
+                .activates_default(true)
+                .build();
+            let label = gtk::Label::with_mnemonic("HTTP(S) media _URL");
+            label.set_mnemonic_widget(Some(&entry));
+            let feedback = gtk::Label::new(None);
+            feedback.set_wrap(true);
+            let content = dialog.content_area();
+            content.set_spacing(8);
+            content.set_margin_start(12);
+            content.set_margin_end(12);
+            content.set_margin_top(12);
+            content.set_margin_bottom(12);
+            content.append(&label);
+            content.append(&entry);
+            content.append(&feedback);
+            gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&entry));
+            let engine = engine.clone();
+            let status = status.clone();
+            dialog.connect_response(move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    match engine.open_url(entry.text().as_str()) {
+                        Ok(()) => {
+                            status.set_text("Opening network video…");
+                            dialog.destroy();
+                        }
+                        Err(error) => feedback.set_text(&error),
+                    }
+                } else {
+                    dialog.destroy();
+                }
+            });
+            dialog.present();
+        });
+    }
+    {
+        let engine = engine.clone();
+        let status = status.clone();
+        cancel_network.connect_clicked(move |_| {
+            if let Err(error) = engine.cancel_network() {
+                status.set_text(&error)
+            } else {
+                status.set_text("Network video cancelled")
+            }
         });
     }
     {
@@ -735,6 +841,8 @@ fn open_window(
         &window,
         vec![
             (Id::Open, open.clone()),
+            (Id::OpenUrl, open_url.clone()),
+            (Id::CancelNetwork, cancel_network.clone()),
             (Id::Enqueue, enqueue.clone()),
             (Id::Next, next.clone()),
             (Id::RestoreQueue, restore_queue.clone()),
@@ -751,10 +859,34 @@ fn open_window(
             (Id::ResetSubtitleDelay, reset_delay.clone()),
         ],
     );
-    if let Some(path) = paths.first()
-        && let Err(error) = engine.open(path).and_then(|()| engine.enqueue(&paths[1..]))
-    {
-        status.set_text(&error);
+    if let Some(target) = targets.first() {
+        let result = match target {
+            OpenTarget::Local(path) => engine.open(path),
+            OpenTarget::Url(url) => engine.open_url(url),
+        };
+        if let Err(error) = result {
+            status.set_text(&error);
+        }
+        let rest = targets
+            .iter()
+            .skip(1)
+            .filter_map(|target| match target {
+                OpenTarget::Local(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if targets
+            .iter()
+            .skip(1)
+            .any(|target| matches!(target, OpenTarget::Url(_)))
+        {
+            status.set_text("Open one network URL at a time");
+        }
+        if !rest.is_empty()
+            && let Err(error) = engine.enqueue(&rest)
+        {
+            status.set_text(&error);
+        }
     }
     let weak_window = window.downgrade();
     let mut checkpoint_at = std::time::Instant::now();
@@ -766,7 +898,37 @@ fn open_window(
             return gtk::glib::ControlFlow::Break;
         }
         let queued = engine.queued_paths();
-        next.set_sensitive(!queued.is_empty());
+        let remote = engine.is_remote();
+        next.set_sensitive(!remote && !queued.is_empty());
+        enqueue.set_sensitive(!remote);
+        restore_queue.set_sensitive(!remote);
+        queue_expander.set_sensitive(!remote);
+        cancel_network.set_sensitive(remote);
+        queue_expander.set_label(Some(if remote {
+            "Local queue (inactive for network video)"
+        } else {
+            "Upcoming videos"
+        }));
+        if remote {
+            let duration = engine
+                .stream_duration()
+                .map(|seconds| format!("{seconds:.1} s"))
+                .unwrap_or_else(|| "Length unavailable".into());
+            let seeking = if engine.timeline_capability().is_ok() {
+                "Seeking available"
+            } else {
+                "Not seekable"
+            };
+            network_state.set_text(&format!(
+                "{} · {duration} · {seeking}",
+                engine.network_status()
+            ));
+            network_state.set_tooltip_text(engine.network_uri().as_deref());
+        } else {
+            network_state.set_text("");
+            network_state.set_tooltip_text(None);
+        }
+
         if queued != shown_queue {
             while let Some(child) = queue_list.first_child() {
                 queue_list.remove(&child);
@@ -815,7 +977,9 @@ fn open_window(
         seek.set_range(0., duration.max(1.));
         seek.set_value(engine.position());
         load_subtitles.set_sensitive(
-            !engine.subtitles_loading() && (engine.is_paused() || engine.is_playing()),
+            !engine.is_remote()
+                && !engine.subtitles_loading()
+                && (engine.is_paused() || engine.is_playing()),
         );
         let current_audio = engine.audio_tracks();
         if current_audio != audio_labels {
@@ -825,7 +989,7 @@ fn open_window(
             }
             audio_labels = current_audio;
         }
-        audio.set_sensitive(!audio_labels.is_empty());
+        audio.set_sensitive(!audio_labels.is_empty() && (!remote || engine.is_seekable()));
         audio.set_active_id(Some(&engine.selected_audio().to_string()));
         let current_subtitles = engine.subtitle_tracks();
         if current_subtitles != subtitle_labels {
@@ -836,6 +1000,7 @@ fn open_window(
             }
             subtitle_labels = current_subtitles;
         }
+        subtitles.set_sensitive(!remote || engine.is_seekable());
         subtitles.set_active_id(Some(
             &engine
                 .selected_subtitle()

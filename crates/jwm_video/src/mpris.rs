@@ -40,7 +40,9 @@ impl Controls for MediaControls {
             .borrow()
             .as_ref()
             .is_some_and(|(engine, window)| {
-                window.upgrade().is_some() && !engine.queued_paths().is_empty()
+                window.upgrade().is_some()
+                    && !engine.is_remote()
+                    && !engine.queued_paths().is_empty()
             })
     }
     fn next(&self) -> Result<(), String> {
@@ -61,9 +63,12 @@ impl Controls for MediaControls {
         else {
             return Snapshot::default();
         };
-        let source = engine.inner.source.lock().ok();
-        let Some(source) = source.as_deref().and_then(Option::as_ref) else {
-            return Snapshot::default();
+        let (source_id, uri, title) = {
+            let source = engine.inner.source.lock().ok();
+            let Some(source) = source.as_deref().and_then(Option::as_ref) else {
+                return Snapshot::default();
+            };
+            (source.id, source.uri(), source.title())
         };
         let mut seek = gstreamer::query::Seeking::new(gstreamer::Format::Time);
         let can_seek = engine.inner.pipeline.query(&mut seek)
@@ -81,15 +86,10 @@ impl Controls for MediaControls {
             track_id: Some(format!(
                 "/org/jwm/Video/process_{}/track_{}",
                 std::process::id(),
-                source.id
+                source_id
             )),
-            uri: gtk::gio::File::for_path(&source.path).uri().to_string(),
-            title: source
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+            uri,
+            title,
             length_us: (duration > 0.).then_some((duration * 1_000_000.) as i64),
             position_us: (engine.position() * 1_000_000.) as i64,
             volume: engine.inner.pipeline.property("volume"),

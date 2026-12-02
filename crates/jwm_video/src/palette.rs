@@ -4,6 +4,8 @@ use jwm_content_core::commands::Command;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Id {
     Open,
+    OpenUrl,
+    CancelNetwork,
     Enqueue,
     Next,
     RestoreQueue,
@@ -21,6 +23,14 @@ pub enum Id {
 }
 fn command(id: Id) -> Command<Id> {
     let (title, keywords): (&'static str, &'static [&'static str]) = match id {
+        Id::OpenUrl => (
+            "Open network URL",
+            &["network", "http", "https", "stream", "网络视频"],
+        ),
+        Id::CancelNetwork => (
+            "Cancel network video",
+            &["network", "cancel", "stop", "取消网络视频"],
+        ),
         Id::Open => ("Open video", &["open", "file", "打开", "视频"]),
         Id::Enqueue => ("Enqueue videos", &["queue", "add", "playlist", "加入队列"]),
         Id::Next => ("Play next queued video", &["next", "queue", "下一部"]),

@@ -76,12 +76,15 @@ impl Engine {
 fn snapshot(engine: &Engine) -> Result<Selection, String> {
     let source = engine.inner.source.lock().map_err(|e| e.to_string())?;
     let source = source.as_ref().ok_or("Open a video to preview")?;
+    let local = source
+        .local()
+        .ok_or("Thumbnails are available for local videos")?;
     Ok(Selection {
         id: source.id,
-        path: source.path.clone(),
-        version: source.version,
-        stamp: source.stamp.clone(),
-        file: source.file.try_clone().map_err(|e| e.to_string())?,
+        path: local.path.clone(),
+        version: local.version,
+        stamp: local.stamp.clone(),
+        file: local.file.try_clone().map_err(|e| e.to_string())?,
     })
 }
 fn publish(shared: &Shared, request: &Request, frame: Result<Thumbnail, String>) {
@@ -199,7 +202,9 @@ impl Thumbnailer {
         let source = source.as_ref()?;
         if result.epoch != self.shared.epoch.load(Ordering::Acquire)
             || source.id != result.id
-            || source.version != result.version
+            || source
+                .local()
+                .is_none_or(|local| local.version != result.version)
         {
             return None;
         }
@@ -439,23 +444,15 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
     let pipeline = gst::ElementFactory::make("playbin")
         .build()
         .map_err(|e| e.to_string())?;
-    pipeline.connect("source-setup", false, |values| {
-        if let Ok(source) = values[1].get::<gst::Element>() {
-            let permitted = source
-                .factory()
-                .is_some_and(|factory| factory.name() == "filesrc")
-                && source.property::<Option<String>>("location").as_deref()
-                    == Some("/proc/self/fd/0");
-            if !permitted {
-                source.set_locked_state(true);
-                source.post_error_message(gst::error_msg!(
-                    gst::ResourceError::NotAuthorized,
-                    ["Preview source must remain the pinned descriptor"]
-                ));
-            }
-        }
-        None
-    });
+    network::install(
+        &pipeline,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(vec![
+            gtk::gio::File::for_path("/proc/self/fd/0")
+                .uri()
+                .to_string(),
+        ])),
+    );
     if let Ok(bin) = pipeline.clone().dynamic_cast::<gst::Bin>() {
         bin.connect_deep_element_added(|_, _, element| {
             if element

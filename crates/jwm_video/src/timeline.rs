@@ -85,6 +85,10 @@ impl Timeline {
         Ok(state)
     }
     fn motion(&self, x: f64) {
+        if !self.engine.is_local_source() {
+            self.hide();
+            return;
+        }
         self.worker.borrow().cancel();
         self.requested.set(None);
         self.hover.set(Some(x));
@@ -103,6 +107,10 @@ impl Timeline {
         self.popover.popdown();
     }
     fn tick(&self, scale: &gtk::Scale) {
+        if !self.engine.is_local_source() {
+            self.hide();
+            return;
+        }
         let Some(x) = self.hover.get() else { return };
         let source = self.engine.source_generation();
         if self
