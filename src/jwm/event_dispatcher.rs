@@ -497,8 +497,10 @@ impl WMController for Jwm {
     }
 
     fn on_mapping_notify(&mut self, backend: &mut dyn Backend) {
+        self.trace_terminal_focus("mapping-refresh-begin", None, 0);
         backend.key_ops_mut().clear_cache();
         if let Err(e) = self.grabkeys(backend) {
+            self.trace_terminal_focus("mapping-refresh-error", None, 0);
             error!("Error refreshing keys on MappingNotify: {:?}", e);
         }
         // The focused client's ClkClientWin button grabs resolved NumLock to
@@ -510,6 +512,7 @@ impl WMController for Jwm {
         if let Some(client_key) = self.get_selected_client_key() {
             self.grabbuttons(backend, client_key, true);
         }
+        self.trace_terminal_focus("mapping-refresh-complete", None, 0);
     }
 
     // === 输入事件 ===

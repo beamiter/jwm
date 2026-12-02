@@ -74,6 +74,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           shared-key: terminal-focus-${{ matrix.os }}
+          cache-on-failure: true
 
       # The fixture requires tomllib and hashlib.file_digest on both runners.
       - name: Install Python 3.12
@@ -159,6 +160,7 @@ jobs:
             run_arm "$backend" trace --focus-trace
             run_arm "$backend" repro-ipc --focus-repro --focus-repro-transport ipc
             run_arm "$backend" repro-x11 --focus-repro --focus-repro-transport x11
+            run_arm "$backend" repro-x11-audit --focus-repro --focus-repro-transport x11 --focus-input-audit
           done
           exit "$failed"
 

@@ -300,6 +300,84 @@ class ExitHarnessTests(unittest.TestCase):
         self.assertEqual(arguments[-1].phase, "hidden-reveal")
         self.assertEqual(len(calls), 2)
 
+    def test_console_trace_summary_preserves_complete_artifact_arrays(self):
+        python_records = [{"seq": 4}, {"seq": 5}]
+        wm_records = [{"sequence": 8}, {"sequence": 9}]
+        pixels = [{"case": "above", "frames": [{"seconds": .1}]}]
+        report = {"samples": pixels, "focus_journal": {"records": python_records, "total_records": 5},
+                  "wm_focus_trace": {"records": wm_records, "total_events": 9}}
+        summary = FIXTURE.console_report(report)
+        self.assertIs(report["focus_journal"]["records"], python_records)
+        self.assertIs(report["wm_focus_trace"]["records"], wm_records)
+        self.assertEqual(len(report["wm_focus_trace"]["records"]), 2)
+        self.assertNotIn("records", summary["focus_journal"])
+        self.assertNotIn("records", summary["wm_focus_trace"])
+        self.assertEqual(summary["focus_journal"]["record_summary"]["first_sequence"], 4)
+        self.assertEqual(summary["wm_focus_trace"]["record_summary"]["last_sequence"], 9)
+        self.assertIs(summary["samples"], pixels)
+        baseline = {"status": "passed", "samples": pixels}
+        self.assertEqual(FIXTURE.console_report(baseline), baseline)
+
+    def test_input_audit_observes_one_dispatch_without_changing_its_result(self):
+        calls = []
+        class Audit:
+            report = {"errors": []}
+            @staticmethod
+            def observe(label):
+                calls.append(label)
+        def inject():
+            calls.append("original-xdotool-command")
+            return "submitted"
+        self.assertEqual(FIXTURE.audited_input(inject, Audit(), "above/hide"), "submitted")
+        self.assertEqual(calls, ["above/hide:before", "original-xdotool-command", "above/hide:after"])
+
+    def test_input_audit_keeps_dispatch_exception_if_after_probe_also_fails(self):
+        original = RuntimeError("original input failed")
+        class Audit:
+            def __init__(self):
+                self.report = {"errors": []}
+                self.calls = []
+            def observe(self, label):
+                self.calls.append(label)
+                if label.endswith(":after-error"):
+                    raise OSError("audit display closed")
+        audit = Audit()
+        calls = []
+        def inject():
+            calls.append("dispatch")
+            raise original
+        with self.assertRaises(RuntimeError) as caught:
+            FIXTURE.audited_input(inject, audit, "above/hide")
+        self.assertIs(caught.exception, original)
+        self.assertEqual(calls, ["dispatch"])
+        self.assertEqual(audit.calls, ["above/hide:before", "above/hide:after-error"])
+        self.assertIn("audit display closed", audit.report["errors"][0])
+
+    def test_input_receiver_keeps_modifierless_native_events_and_xkb_abi(self):
+        # Public XKBstr.h has 16-bit base/latched groups; the old prose spec's
+        # shorter example is not the ABI used by libX11 on the runners.
+        self.assertEqual(FIXTURE.C.sizeof(FIXTURE.XkbState), 18)
+        self.assertEqual(FIXTURE.XkbState.mods.offset, 6)
+        event = FIXTURE.XEvent()
+        event.key.type, event.key.window, event.key.keycode = 2, 0x1000001, 57
+        event.key.state, event.key.time = 0, 456
+        record = FIXTURE.input_event_record(event)
+        self.assertEqual((record["event"], record["keycode"], record["state"]), ("key-press", 57, 0))
+        self.assertEqual(record["server_time_ms"], 456)
+        self.assertFalse(record["send_event"])
+        event.key.type = 3
+        self.assertEqual(FIXTURE.input_event_record(event)["event"], "key-release")
+        event.type = 9
+        self.assertIsNone(FIXTURE.input_event_record(event))
+
+    def test_input_audit_cannot_silently_instrument_baseline(self):
+        with (patch.object(FIXTURE.sys, "argv", ["test-terminal-exit-x11.py", "--focus-input-audit"]),
+              patch.object(FIXTURE.subprocess, "Popen") as spawn,
+              contextlib.redirect_stderr(io.StringIO())):
+            with self.assertRaises(SystemExit):
+                FIXTURE.main()
+            spawn.assert_not_called()
+
     def test_missing_display_tool_fails_before_any_process(self):
         with (patch.object(FIXTURE.shutil, "which", side_effect=lambda tool: None if tool == "Xephyr" else "/bin/tool"),
               patch.object(FIXTURE.C.util, "find_library", return_value="libX11.so.6"),
