@@ -728,12 +728,22 @@ fn native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal()
         || status.text().contains("已复制并保存记录"),
         "explicit managed copy kept its old journal",
     );
+    let keep_both = OsStr::from_bytes(b"b-file-%\x80 (copy).txt");
+    let mut last_observation = None;
     action("win.paste-as-copy");
     until(
-        || status.text().contains("已复制为副本"),
-        "keep-both regular paste completed",
+        || {
+            let text = status.text();
+            let published = managed_target.join(keep_both).exists();
+            let observation = (text.to_string(), published);
+            if last_observation.as_ref() != Some(&observation) {
+                eprintln!("GTK4 keep-both receipt: status={text:?}; exact output={published}");
+                last_observation = Some(observation);
+            }
+            text.contains("已复制为副本") && published
+        },
+        "keep-both regular paste completed with the exact output",
     );
-    let keep_both = OsStr::from_bytes(b"b-file-%\x80 (copy).txt");
     assert_eq!(
         fs::read(managed_target.join(keep_both)).unwrap(),
         b"regular payload"
