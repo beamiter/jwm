@@ -61,7 +61,7 @@ class TrialSummary(unittest.TestCase):
                              corpus_file_count=10_000,
                              manifest_sha256=hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
                              timing_method="synthetic-regression-only", run_id="regression-1",
-                             open_flow="native-reveal-then-open",
+                             open_flow="native-reveal-then-open", post_validation_timeout_ms=60_000,
                              receipt=receipt.name, receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest()))
         return rows
 
@@ -177,7 +177,8 @@ class TrialSummary(unittest.TestCase):
 
     def test_state_run_and_timing_cohorts_cannot_pool_samples(self):
         for key, value in (("surface", "reused"), ("run_id", "regression-2"),
-                           ("timing_method", "different-clock"), ("open_flow", "clipboard-path-fallback")):
+                           ("timing_method", "different-clock"), ("open_flow", "clipboard-path-fallback"),
+                           ("post_validation_timeout_ms", 30_000)):
             rows = self.bound_rows()
             for row in rows[15:]:
                 row[key] = value
@@ -264,6 +265,46 @@ class TrialSummary(unittest.TestCase):
         self.assertIsNone(group["error_rate"])
         self.assertIsNone(group["verified_open_ms"])
         self.assertFalse(group["comparative_ready"])
+
+    def test_legacy_missing_validation_timeout_keeps_counts_without_new_qualification(self):
+        rows = self.bound_rows()
+        for row in rows:
+            del row["post_validation_timeout_ms"]
+        self.assertEqual(self.strict_cli(rows).returncode, 2)
+        result = self.run_cli(rows, "--evidence-root", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual((group["recorded"], group["attempted"], group["passed"]), (30, 30, 30))
+        self.assertTrue(group["has_30_verified_observations"])
+        self.assertFalse(group["comparative_ready"])
+        self.assertIsNone(group["cohort"]["post_validation_timeout_ms"])
+
+    def test_validation_timeout_requires_a_positive_finite_numeric_duration(self):
+        row, = self.bound_rows(1)
+        for value in (None, 0, -1, True, False, "60000", float("nan"), float("inf"), 1_000_000_001):
+            with self.subTest(value=value):
+                result = self.run_cli([dict(row, post_validation_timeout_ms=value)])
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertIn("invalid post_validation_timeout_ms", result.stderr)
+        self.assertEqual(self.run_cli([dict(row, post_validation_timeout_ms=0.5)]).returncode, 0)
+
+    def test_validation_timeout_does_not_reclassify_setup_or_post_open_failures(self):
+        rows = self.bound_rows(4)
+        rows[1].update(outcome="not_run", reason="setup failed before search invocation")
+        for key in ("first_correct_ms", "both_correct_ms", "verified_open_ms", "actions"):
+            rows[1].pop(key)
+        rows[2].update(outcome="failed", reason="post-validation timed out after the content was visibly open")
+        rows[3].update(outcome="timeout", reason="task timed out after search invocation")
+        result = self.strict_cli(rows)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual((group["recorded"], group["attempted"], group["passed"], group["failed_attempts"]),
+                         (4, 3, 1, 2))
+        self.assertEqual((group["not_run"], group["timeouts"]), (1, 1))
+        self.assertAlmostEqual(group["error_rate"], 2 / 3)
+        self.assertEqual(group["verified_open_ms"]["count"], 1)
+        self.assertEqual(rows[2]["verified_open_ms"], 30)
 
 
 if __name__ == "__main__":
