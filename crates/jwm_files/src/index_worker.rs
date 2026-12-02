@@ -17,6 +17,25 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Synthetic fresh-process benchmarking only. Do not emit paths, query text,
+// row counts or other file data. The ordinary application writes nothing.
+pub(crate) fn search_phase(phase: &'static str) {
+    static ORIGIN: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    let Some(started) = ORIGIN.get_or_init(|| {
+        (std::env::var_os("JWM_FILES_BENCHMARK_PHASES").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+            .then(Instant::now)
+    }) else {
+        return;
+    };
+    use std::io::Write as _;
+    let _ = writeln!(
+        io::stderr().lock(),
+        "jwm-files-search-phase-v1 {phase} {}",
+        started.elapsed().as_nanos()
+    );
+}
+
 pub(crate) type SearchReply = Result<SearchPage, IndexError>;
 pub(crate) type Ready = oneshot::Receiver<Result<WalkSummary, IndexError>>;
 pub(crate) type RevealReply = Result<Option<IndexedItem>, IndexError>;
@@ -103,6 +122,7 @@ impl IndexWorker {
         expected_identity: FileIdentity,
         show_hidden: bool,
     ) -> io::Result<(Self, Ready)> {
+        search_phase("attach-entered");
         let mut services = SERVICES.lock().unwrap_or_else(|poison| poison.into_inner());
         services.recent.retain(|service| {
             service.root == selected_root && service.identity == expected_identity
@@ -322,8 +342,12 @@ fn serve(
         };
         last_request = Instant::now();
         if index.is_none() {
+            search_phase("root-construction-started");
             match cache::RootIndex::new(root.clone(), identity, show_hidden) {
-                Ok(new) => index = Some(new),
+                Ok(new) => {
+                    search_phase("root-construction-finished");
+                    index = Some(new);
+                }
                 Err(error) => {
                     match request {
                         Request::Prepare { reply, .. } => {
@@ -347,8 +371,12 @@ fn serve(
                 cancel,
                 reply,
             } => {
+                search_phase("prepare-started");
                 let result = index.sync(force, true, &cancel);
                 publish(index);
+                if result.is_ok() {
+                    search_phase("prepare-succeeded");
+                }
                 let _ = reply.send(result);
             }
             Request::Query {
@@ -359,8 +387,12 @@ fn serve(
                 cancel,
                 reply,
             } => {
+                search_phase("query-started");
                 let result = index.query_filtered(&literal, after.as_ref(), order, kind, &cancel);
                 publish(index);
+                if result.is_ok() {
+                    search_phase("query-succeeded");
+                }
                 let _ = reply.send(result);
             }
             Request::Reveal {
