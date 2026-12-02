@@ -166,8 +166,22 @@ if ! kill -0 "$weston_pid" 2>/dev/null; then
 fi
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
+  thumbnail_acceptance::grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels \
+  grid::tests::deferred_grid_keeps_shared_model_action_state_zoom_and_reentrant_activation \
+  grid_activation_acceptance::native_primary_grid_factory_is_deferred_and_activation_keeps_shared_state \
   transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
   transfer_queue_acceptance::queued_batch_history_keeps_exact_reports_after_later_completion \
+  operation_history::tests::native_history_rename_undo_redo_preserves_lineage_and_consent \
+  operation_history::batch_member_acceptance::native_history_finishes_synced_batch_member_only_after_exact_consent \
+  operation_history::batch_reversal_acceptance::native_history_batch_undo_redo_reopens_exact_raw_dependency_chain \
+  operation_history::resume_acceptance::native_history_resume_recovers_synced_prefix_after_process_exit \
+  operation_history::copy_publication_acceptance::native_history_finishes_synced_copy_with_offline_directories_after_consent \
+  operation_history::regular_move_acceptance::native_history_resumes_regular_move_after_explicit_consent \
+  operation_history::symlink_move_acceptance::native_history_resumes_raw_symlink_move_after_process_exit \
+  operation_history::restaging_acceptance::native_history_restages_only_after_explicit_confirmation \
+  operation_history::held_republish_acceptance::native_history_republishes_held_sources_only_after_confirmation \
+  operation_history::tree_copy_acceptance::native_history_resumes_directory_copy_after_process_exit \
+  operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit \
   tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
   tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \

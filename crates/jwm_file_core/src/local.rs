@@ -561,21 +561,46 @@ fn read_entry(
     path: &std::path::Path,
     raw_name: &std::ffi::CStr,
 ) -> Option<FileEntry> {
-    use rustix::fs::{self, AtFlags, FileType};
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{self, AtFlags};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let stat = fs::statat(&parent.fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let name = OsStr::from_bytes(raw_name.to_bytes()).to_owned();
+    Some(entry_from_stat(path, name, &stat))
+}
+
+/// Hydrate a consumed native sort key without allocating its filename again.
+#[cfg(target_os = "linux")]
+fn read_owned_entry(
+    parent: &crate::DirectoryHandle,
+    path: &std::path::Path,
+    raw_name: std::ffi::CString,
+) -> Option<FileEntry> {
+    use rustix::fs::{self, AtFlags};
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let stat = fs::statat(&parent.fd, raw_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let name = OsString::from_vec(raw_name.into_bytes());
+    Some(entry_from_stat(path, name, &stat))
+}
+
+#[cfg(target_os = "linux")]
+fn entry_from_stat(
+    path: &std::path::Path,
+    name: std::ffi::OsString,
+    stat: &rustix::fs::Stat,
+) -> FileEntry {
+    use rustix::fs::FileType;
+
     let kind = match FileType::from_raw_mode(stat.st_mode) {
         FileType::Directory => FileKind::Directory,
         FileType::RegularFile => FileKind::Regular,
         FileType::Symlink => FileKind::Symlink,
         _ => FileKind::Other,
     };
-    let name = OsStr::from_bytes(raw_name.to_bytes());
-    Some(FileEntry {
-        location: Location::Local(path.join(name)),
-        name: name.to_owned(),
+    FileEntry {
+        location: Location::Local(path.join(&name)),
+        name,
         kind,
         identity: Some(FileIdentity {
             device: stat.st_dev,
@@ -587,7 +612,7 @@ fn read_entry(
             None
         },
         modified: timestamp(stat.st_mtime, stat.st_mtime_nsec),
-    })
+    }
 }
 
 #[cfg(target_os = "linux")]

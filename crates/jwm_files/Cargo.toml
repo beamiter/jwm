@@ -21,6 +21,10 @@ jwm_content_core = { path = "../jwm_content_core" }
 jwm_content_recent = { path = "../jwm_content_recent" }
 jwm_content_index = { path = "../jwm_content_index" }
 jwm_file_index = { path = "../jwm_file_index" }
+jwm_file_ops = { path = "../jwm_file_ops" }
 jwm_markdown = { path = "../jwm_markdown" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+
+[dev-dependencies]
+rusqlite = { version = "=0.43.0", default-features = false }

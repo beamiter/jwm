@@ -252,6 +252,7 @@ pub(super) fn install_drop(
             let Some(reserved) = crate::transfer_queue::reserve(&state, &status, detail) else {
                 return false;
             };
+            let operations = state.borrow().copy_operations.clone();
             let drop = drop.clone();
             glib::MainContext::default().spawn_local(async move {
                 let result = glib::future_with_timeout(Duration::from_secs(5), async {
@@ -271,6 +272,7 @@ pub(super) fn install_drop(
                         path,
                         transfer.paths,
                         false,
+                        operations,
                     ),
                     Err(error) => {
                         reserved.0.complete(Err(error));

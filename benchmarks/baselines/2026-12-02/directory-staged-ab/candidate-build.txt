@@ -1,0 +1,2 @@
+   Compiling jwm_file_core v0.1.0 (/tmp/jwm-files-merge.JzgJQh/checkout/crates/jwm_file_core)
+    Finished `release` profile [optimized] target(s) in 3.59s

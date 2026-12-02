@@ -1,0 +1,6 @@
+   Compiling jwm_file_core v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_file_core)
+   Compiling jwm_markdown v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_markdown)
+   Compiling jwm_file_index v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_file_index)
+   Compiling jwm_file_ops v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_file_ops)
+   Compiling jwm_files v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_files)
+    Finished `release` profile [optimized] target(s) in 31.49s

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [all|1.92.0|stable] [all|jwm_file_core|jwm_file_index|jwm_markdown|jwm_files]"
+    echo "Usage: $0 [all|1.92.0|stable] [all|jwm_file_core|jwm_file_index|jwm_file_ops|jwm_markdown|jwm_files]"
 }
 
 if [[ ${1:-} == --help ]]; then
@@ -19,8 +19,8 @@ case ${1-all} in
     *) usage >&2; exit 2 ;;
 esac
 case ${2-all} in
-    all) packages=(jwm_file_core jwm_file_index jwm_markdown jwm_files) ;;
-    jwm_file_core|jwm_file_index|jwm_markdown|jwm_files) packages=("$2") ;;
+    all) packages=(jwm_file_core jwm_file_index jwm_file_ops jwm_markdown jwm_files) ;;
+    jwm_file_core|jwm_file_index|jwm_file_ops|jwm_markdown|jwm_files) packages=("$2") ;;
     *) usage >&2; exit 2 ;;
 esac
 

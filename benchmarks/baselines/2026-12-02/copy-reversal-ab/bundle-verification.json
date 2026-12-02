@@ -1,0 +1,37 @@
+{
+  "reports": [
+    {
+      "label": "native-warm-partial",
+      "status": "failed",
+      "raw_commands_verified": 19,
+      "report_sha256": "3dff0407319d09abb4a4485c3bbc537cb1ff7f8f6ea506890bb228810e4c3da5"
+    },
+    {
+      "label": "tmpfs-warm",
+      "status": "passed",
+      "raw_commands_verified": 40,
+      "report_sha256": "69135ace6eb029e104f1a51a4a77c768c45342f48b3fe95ede3dacc8a8edb8d5"
+    },
+    {
+      "label": "cold-source-smoke",
+      "status": "passed",
+      "raw_commands_verified": 4,
+      "report_sha256": "580146f7ad2eafac0813cd5d21791b0dc1d493f8e8365aa6e96d1d5629a71fe1"
+    },
+    {
+      "label": "capacity-10gb",
+      "status": "failed",
+      "raw_commands_verified": 0,
+      "report_sha256": "9746d90dada055e442c95f7b1ee184d853fdf4b3c2fa5f154467437e8a92fc86"
+    },
+    {
+      "label": "capacity-100gb",
+      "status": "failed",
+      "raw_commands_verified": 0,
+      "report_sha256": "1366295a53df135750e8a49f4516f835adaf21e0d1e0a6189ea8f5bb600035ae"
+    }
+  ],
+  "current_worker_hash_verified": true,
+  "phase_sum_checked_by": "verify-original.py and raw per-report receipts",
+  "original_reports_unchanged": true
+}

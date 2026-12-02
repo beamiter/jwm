@@ -2,6 +2,7 @@ use super::{MutationOutcome, Shared};
 use crate::{
     batch_copy_result::{BatchCopyReport, BatchStatus, staging_notice},
     context_scope::Scope,
+    copy_operations::{self, CopyFailure, ReversalScope},
     navigation::PublishedEntry,
     row_model::FileRowModel,
     selection::{self, ObservedSelection, PrimarySelectionExt},
@@ -14,16 +15,22 @@ use gtk4::{gio, glib};
 use jwm_file_core::{
     Cancellation, CopyDestination, CopyError, CopyEvidence, CopyProgress, CopySource,
     DirectoryHandle, FileIdentity, FileKind, FolderMoveError, FolderMoveSource, ListError,
-    MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt, MoveSourceLocation, RegularMoveError,
-    RegularMoveSource, TrackedCopyError, TrackedCopyReceipt, TreeCopyError, TreeCopyPlan,
-    TreeCopyPlanError, TreeCopyTargetError, copy_tree_keep_both_with_progress,
-    copy_tree_no_replace_with_progress, move_folder_across_mounts_no_replace_with_receipt,
-    move_regular_across_mounts_no_replace_with_receipt,
-    move_symlink_across_mounts_no_replace_with_receipt, plan_tree_copy,
+    MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt, MoveCheckpoint, MoveSourceLocation,
+    RegularMoveError, RegularMoveSource, TrackedCopyError, TrackedCopyReceipt, TreeCopyCallbacks,
+    TreeCopyError, TreeCopyPlan, TreeCopyPlanError, TreeCopyPublication, TreeCopyTargetError,
+    copy_tree_keep_both_checkpointed_with_progress,
+    copy_tree_no_replace_checkpointed_with_progress, copy_tree_resumable,
+    move_folder_across_mounts_resumable_with_receipt,
+    move_regular_across_mounts_resumable_with_receipt,
+    move_symlink_across_mounts_resumable_with_receipt, plan_tree_copy,
+};
+use jwm_file_ops::{
+    Destination as OperationDestination, FileReference, MutationEffect, MutationExecution,
+    OperationIntent, OperationKind, record_move_checkpoint,
 };
 use std::{
-    cell::RefCell,
-    ffi::OsString,
+    cell::{Cell, OnceCell, Ref, RefCell},
+    ffi::{OsStr, OsString},
     os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
@@ -82,8 +89,43 @@ pub(super) enum MoveKind {
     Symlink,
 }
 
-/// Keep anchored identities when pasting a file selection from this process.
-pub(super) type CopyBuffer = Rc<RefCell<Option<StoredCopy>>>;
+/// Windows in one Files instance share the anchored clipboard and journal client.
+#[derive(Default)]
+pub(super) struct ClipboardState {
+    stored: RefCell<Option<StoredCopy>>,
+    operations: OnceCell<Arc<copy_operations::Client>>,
+    pub(super) reversal_busy: Rc<Cell<bool>>,
+}
+
+pub(super) type CopyBuffer = Rc<ClipboardState>;
+
+impl ClipboardState {
+    #[cfg(test)]
+    pub(super) fn with_operations(operations: copy_operations::Client) -> CopyBuffer {
+        Rc::new(Self {
+            operations: OnceCell::from(Arc::new(operations)),
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn borrow(&self) -> Ref<'_, Option<StoredCopy>> {
+        self.stored.borrow()
+    }
+
+    pub(super) fn replace(&self, value: Option<StoredCopy>) -> Option<StoredCopy> {
+        self.stored.replace(value)
+    }
+
+    pub(super) fn take(&self) -> Option<StoredCopy> {
+        self.stored.take()
+    }
+
+    pub(super) fn operations(&self, home: &Path) -> Arc<copy_operations::Client> {
+        self.operations
+            .get_or_init(|| Arc::new(copy_operations::Client::new(home)))
+            .clone()
+    }
+}
 
 pub(super) fn clipboard_source_paths(buffer: &CopyBuffer) -> Vec<PathBuf> {
     match buffer.borrow().as_ref() {
@@ -285,6 +327,9 @@ pub(super) fn copy_error_message(error: CopyError) -> String {
     use std::io::ErrorKind;
     match error {
         CopyError::Cancelled => "已取消，未写入目标文件。".into(),
+        CopyError::PublicationCheckpoint(error) => {
+            format!("无法保存复制发布检查点，目标未写入：{error}")
+        }
         CopyError::DestinationExists => "目标已有同名项目，未覆盖。".into(),
         CopyError::SiblingNamesExhausted => "没有可用的副本名，已有文件未更改。".into(),
         CopyError::ParentChanged | CopyError::SourceChanged | CopyError::NotRegular => {
@@ -312,13 +357,17 @@ fn paste(
     status: &gtk::Label,
     mode: PasteMode,
 ) {
-    let (parent, path) = {
+    let (parent, path, operations) = {
         let browser = state.borrow();
         let Some(parent) = browser.parent.clone().filter(|_| browser.pending.is_none()) else {
             notice(status, "请先打开目标目录。");
             return;
         };
-        (parent, browser.path().clone())
+        (
+            parent,
+            browser.path().clone(),
+            browser.copy_operations.clone(),
+        )
     };
     let clipboard = gtk::prelude::WidgetExt::display(window).clipboard();
     if system_transfer::owns(&clipboard) && buffer.borrow().is_some() {
@@ -339,7 +388,14 @@ fn paste(
         glib::MainContext::default().spawn_local(async move {
             match read.await {
                 Ok(transfer) => {
-                    prepare_external(reserved, parent, path, transfer.paths, transfer.cut);
+                    prepare_external(
+                        reserved,
+                        parent,
+                        path,
+                        transfer.paths,
+                        transfer.cut,
+                        operations,
+                    );
                 }
                 Err(error) => {
                     reserved.0.complete(Err(error));
@@ -532,12 +588,15 @@ struct DuplicateReceipt {
     tree: Option<jwm_file_core::TreeCopyReceipt>,
 }
 
-enum DuplicateError {
+#[derive(Debug)]
+enum CopyOperationError {
     File(CopyError),
     Folder(TreeCopyError),
+    Admission(String),
+    NeedsReview(String),
 }
 
-impl DuplicateError {
+impl CopyOperationError {
     fn cancelled(&self) -> bool {
         matches!(
             self,
@@ -553,28 +612,269 @@ impl DuplicateError {
                 tree_error(error, target),
                 crate::trash_ui::display_path(target.as_os_str())
             ),
+            Self::Admission(detail) | Self::NeedsReview(detail) => detail,
+        }
+    }
+
+    fn uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::NeedsReview(_)
+                | Self::File(CopyError::Io(_))
+                | Self::Folder(
+                    TreeCopyError::Io(_)
+                        | TreeCopyError::File(CopyError::Io(_))
+                        | TreeCopyError::CleanupIncomplete { .. }
+                )
+        )
+    }
+
+    fn leaf_failure(self, target: &Path) -> CopyFailure {
+        match self {
+            Self::File(error) => CopyFailure::NoPublication(error),
+            Self::Admission(detail) => CopyFailure::Unavailable(detail),
+            error => CopyFailure::NeedsReview(error.message(target)),
         }
     }
 }
 
+struct CopyJournalRequest<'a> {
+    kind: FileKind,
+    operation: OperationKind,
+    name: Option<&'a OsStr>,
+}
+
+struct CopyPublication<T> {
+    value: T,
+    output: jwm_file_ops::NamespaceOutput,
+    staging_remains: Option<PathBuf>,
+}
+
+type CopyPublicationCheckpoint<'a> = &'a dyn Fn(&OsStr, FileIdentity) -> std::io::Result<()>;
+
+fn copy_metadata_matches(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.mode() == right.mode()
+        && left.nlink() == right.nlink()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+
+fn confirm_copy_publication(
+    target: &DirectoryHandle,
+    path: &Path,
+    output: &jwm_file_ops::NamespaceOutput,
+    kind: FileKind,
+) -> std::io::Result<()> {
+    let pin =
+        std::fs::File::from(target.pin_listed_item(path, &output.name, output.identity, kind)?);
+    let before = pin.metadata()?;
+    target.sync_entries()?;
+    let current =
+        std::fs::File::from(target.pin_listed_item(path, &output.name, output.identity, kind)?);
+    if !copy_metadata_matches(&before, &pin.metadata()?)
+        || !copy_metadata_matches(&before, &current.metadata()?)
+    {
+        return Err(std::io::Error::other(
+            "published copy changed during directory sync",
+        ));
+    }
+    Ok(())
+}
+
+/// Generic admission precedes staging. Each possible publication is checkpointed
+/// with the actual name and staged identity before its syscall. Historical
+/// candidates remain observations and never authorize replay or cleanup.
+fn journal_copy_publication<T>(
+    operations: &copy_operations::Client,
+    source: &StashedCopy,
+    target: &DirectoryHandle,
+    path: &Path,
+    request: CopyJournalRequest<'_>,
+    transfer: &copy_operations::Transfer<'_>,
+    run: impl FnOnce(
+        CopyPublicationCheckpoint<'_>,
+        &dyn Fn(jwm_file_ops::MutationCheckpoint) -> std::io::Result<()>,
+    ) -> Result<CopyPublication<T>, CopyOperationError>,
+) -> Result<T, CopyOperationError> {
+    let parent = jwm_file_ops::canonical_journal_parent(target)
+        .map_err(|error| CopyOperationError::Admission(format!("无法核对复制目标目录：{error}")))?;
+    let source_parent = jwm_file_ops::canonical_journal_parent(&source.parent)
+        .map_err(|error| CopyOperationError::Admission(format!("无法核对复制源目录：{error}")))?;
+    let intent = OperationIntent {
+        kind: request.operation,
+        sources: vec![FileReference {
+            path: source_parent.join(&source.name),
+            identity: source.identity,
+        }],
+        destination: Some(OperationDestination {
+            directory: FileReference {
+                path: parent.clone(),
+                identity: target.identity(),
+            },
+            name: request.name.map(OsStr::to_os_string),
+        }),
+    };
+    let result = operations
+        .run_mutation_checkpointed(intent, "", |checkpoint| {
+            let before_publish = |name: &OsStr, identity| {
+                checkpoint(jwm_file_ops::MutationCheckpoint::PublicationCandidate(
+                    jwm_file_ops::NamespaceOutput {
+                        name: name.to_owned(),
+                        identity,
+                    },
+                ))
+            };
+            match run(&before_publish, checkpoint) {
+                Ok(publication) => {
+                    let output_path = crate::trash_ui::display_path(
+                        parent.join(&publication.output.name).as_os_str(),
+                    );
+                    let mut detail = format!("实际目标：{output_path}");
+                    if let Some(staging) = &publication.staging_remains {
+                        detail.push_str(&format!("。{}", staging_notice(staging)));
+                    }
+                    match confirm_copy_publication(target, path, &publication.output, request.kind)
+                    {
+                        Ok(()) => (
+                            MutationExecution {
+                                value: Ok(publication.value),
+                                effect: MutationEffect::Completed,
+                                detail,
+                            },
+                            Some(publication.output),
+                        ),
+                        Err(error) => {
+                            detail.push_str(&format!(
+                            "。复制已发布，目标身份或同步未确认（{error}），请核对后再继续操作。"
+                        ));
+                            (
+                                MutationExecution {
+                                    value: Err(CopyOperationError::NeedsReview(detail.clone())),
+                                    effect: MutationEffect::NeedsReview,
+                                    detail,
+                                },
+                                None,
+                            )
+                        }
+                    }
+                }
+                Err(error) => {
+                    let effect = if error.cancelled() {
+                        MutationEffect::Cancelled(transfer.progress.cancellation_origin())
+                    } else if error.uncertain() {
+                        MutationEffect::NeedsReview
+                    } else {
+                        MutationEffect::Unchanged
+                    };
+                    let detail = if let CopyOperationError::NeedsReview(detail) = &error {
+                        detail.clone()
+                    } else if error.uncertain() {
+                        format!("复制结果未确认（{error:?}），请核对目标，不要直接重试。")
+                    } else {
+                        format!("{error:?}")
+                    };
+                    let error = if error.uncertain() {
+                        CopyOperationError::NeedsReview(detail.clone())
+                    } else {
+                        error
+                    };
+                    (
+                        MutationExecution {
+                            value: Err(error),
+                            effect,
+                            detail,
+                        },
+                        None,
+                    )
+                }
+            }
+        })
+        .map_err(CopyOperationError::Admission)?;
+    if let Some(error) = result.record_error {
+        return Err(CopyOperationError::NeedsReview(format!(
+            "操作 #{} 的最终记录未确认（{error}）。{} 请核对目标，不要直接重试。",
+            result.id.0, result.execution.detail
+        )));
+    }
+    result.execution.value.map_err(|error| match error {
+        CopyOperationError::NeedsReview(detail) => {
+            CopyOperationError::NeedsReview(format!("操作 #{}：{detail}", result.id.0))
+        }
+        error => error,
+    })
+}
+
 fn duplicate_item(
+    operations: &copy_operations::Client,
+    source: &StashedCopy,
+    kind: FileKind,
+    target: &DirectoryHandle,
+    path: &Path,
+    transfer: &copy_operations::Transfer<'_>,
+) -> Result<DuplicateReceipt, CopyOperationError> {
+    journal_copy_publication(
+        operations,
+        source,
+        target,
+        path,
+        CopyJournalRequest {
+            kind,
+            operation: OperationKind::Duplicate,
+            name: None,
+        },
+        transfer,
+        |before_publish, _| {
+            let receipt = duplicate_item_unjournaled(
+                source,
+                kind,
+                target,
+                path,
+                transfer.cancel,
+                transfer.report,
+                before_publish,
+            )?;
+            let staging_remains = receipt
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.staging_remains.as_ref())
+                .map(|name| path.join(name));
+            Ok(CopyPublication {
+                output: jwm_file_ops::NamespaceOutput {
+                    name: receipt.name.clone(),
+                    identity: receipt.identity,
+                },
+                value: receipt,
+                staging_remains,
+            })
+        },
+    )
+}
+
+fn duplicate_item_unjournaled(
     source: &StashedCopy,
     kind: FileKind,
     target: &DirectoryHandle,
     path: &Path,
     cancel: &Cancellation,
     progress: &dyn Fn(CopyProgress),
-) -> Result<DuplicateReceipt, DuplicateError> {
+    before_publish: CopyPublicationCheckpoint<'_>,
+) -> Result<DuplicateReceipt, CopyOperationError> {
     let receipt = match kind {
         FileKind::Directory => {
             return with_tree_plan(source, cancel, progress, |plan| {
-                copy_tree_keep_both_with_progress(
+                copy_tree_keep_both_checkpointed_with_progress(
                     plan,
                     target,
                     path,
                     &source.name,
                     cancel,
                     progress,
+                    before_publish,
                 )
             })
             .map(|(name, tree)| DuplicateReceipt {
@@ -582,23 +882,25 @@ fn duplicate_item(
                 identity: tree.identity,
                 tree: Some(tree),
             })
-            .map_err(DuplicateError::Folder);
+            .map_err(CopyOperationError::Folder);
         }
-        FileKind::Regular => target.copy_regular_keep_both_with_progress(
+        FileKind::Regular => target.copy_regular_keep_both_checkpointed_with_progress(
             source.as_copy_source(),
             path,
             cancel,
             progress,
+            before_publish,
         ),
-        FileKind::Symlink => target.copy_symlink_keep_both_with_progress(
+        FileKind::Symlink => target.copy_symlink_keep_both_checkpointed_with_progress(
             source.as_copy_source(),
             path,
             cancel,
             progress,
+            before_publish,
         ),
         FileKind::Other => Err(CopyError::NotRegular),
     }
-    .map_err(DuplicateError::File)?;
+    .map_err(CopyOperationError::File)?;
     Ok(DuplicateReceipt {
         name: receipt.name,
         identity: receipt.identity,
@@ -612,6 +914,7 @@ fn dispatch_single_duplicate(
     source: StashedCopy,
     kind: FileKind,
 ) {
+    let operations = state.borrow().copy_operations.clone();
     let detail = crate::trash_ui::display_path(source.path.join(&source.name).as_os_str());
     let initial_status = format!("正在创建副本：{detail}");
     transfer_queue::submit(
@@ -624,25 +927,46 @@ fn dispatch_single_duplicate(
             detail,
             initial_status,
             run: Box::new(move |cancel, progress| {
-                let duplicate = duplicate_item(
-                    &source,
-                    kind,
-                    &source.parent,
+                let report = |phase| progress.update(phase);
+                duplicate_mutation(
+                    duplicate_item(
+                        &operations,
+                        &source,
+                        kind,
+                        &source.parent,
+                        &source.path,
+                        &copy_operations::Transfer {
+                            cancel,
+                            progress,
+                            report: &report,
+                        },
+                    ),
+                    source.parent.identity(),
                     &source.path,
-                    cancel,
-                    &|phase| progress.update(phase),
                 )
-                .map_err(|error| error.message(&source.path))?;
-                Ok(match duplicate.tree {
-                    Some(receipt) => MutationOutcome::TreeCopyAsSibling {
-                        name: duplicate.name,
-                        receipt,
-                    },
-                    None => MutationOutcome::CopyAsSibling(duplicate.name),
-                })
             }),
         },
     );
+}
+
+fn duplicate_mutation(
+    result: Result<DuplicateReceipt, CopyOperationError>,
+    target: FileIdentity,
+    path: &Path,
+) -> Result<MutationOutcome, String> {
+    match result {
+        Ok(duplicate) => Ok(match duplicate.tree {
+            Some(receipt) => MutationOutcome::TreeCopyAsSibling {
+                name: duplicate.name,
+                receipt,
+            },
+            None => MutationOutcome::CopyAsSibling(duplicate.name),
+        }),
+        Err(CopyOperationError::NeedsReview(detail)) => {
+            Ok(MutationOutcome::CopyUnverified { detail, target })
+        }
+        Err(error) => Err(error.message(path)),
+    }
 }
 
 /// True indicates worker dispatch, not a disk result. A future internal
@@ -676,6 +1000,7 @@ fn dispatch_regular_copy_with_policy(
         return false;
     }
     let (target, target_path) = (parent.clone(), path.clone());
+    let operations = state.borrow().copy_operations.clone();
     let label = format!(
         "{} → {}",
         crate::trash_ui::display_path(source.path.join(&source.name).as_os_str()),
@@ -704,57 +1029,230 @@ fn dispatch_regular_copy_with_policy(
                 };
                 let report = |phase| progress.update(phase);
                 match policy {
-                    CopyPolicy::KeepBoth => target
-                        .copy_regular_keep_both_with_progress(from, &target_path, cancel, &report)
-                        .map(|receipt| MutationOutcome::CopyAsSibling(receipt.name))
-                        .map_err(copy_error_message),
-                    CopyPolicy::NoReplace => target
-                        .copy_regular_no_replace_with_progress(from, destination, cancel, &report)
-                        .map(|_| MutationOutcome::FileOperation)
-                        .map_err(copy_error_message),
-                    CopyPolicy::Managed => {
-                        managed_copy(&target, from, destination, cancel, &report)
-                            .map(MutationOutcome::ManagedCopy)
-                    }
+                    CopyPolicy::KeepBoth => duplicate_mutation(
+                        duplicate_item(
+                            &operations,
+                            &source,
+                            FileKind::Regular,
+                            &target,
+                            &target_path,
+                            &copy_operations::Transfer {
+                                cancel,
+                                progress,
+                                report: &report,
+                            },
+                        ),
+                        target.identity(),
+                        &target_path,
+                    ),
+                    CopyPolicy::NoReplace => copy_mutation(
+                        operations.copy_regular(
+                            &target,
+                            from,
+                            destination,
+                            &copy_operations::Transfer {
+                                cancel,
+                                progress,
+                                report: &report,
+                            },
+                            copy_operations::ReversalScope::Single,
+                        ),
+                        target.identity(),
+                        MutationOutcome::FileOperation,
+                    ),
+                    CopyPolicy::Managed => managed_copy(
+                        &operations,
+                        &source,
+                        &target,
+                        &target_path,
+                        &copy_operations::Transfer {
+                            cancel,
+                            progress,
+                            report: &report,
+                        },
+                    ),
                 }
             }),
         },
     )
 }
 
-fn managed_copy(
-    target: &DirectoryHandle,
-    source: CopySource<'_>,
-    destination: CopyDestination<'_>,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
-) -> Result<TrackedCopyReceipt, String> {
-    if cancel.check().is_err() {
-        return Err(copy_error_message(CopyError::Cancelled));
+fn copy_mutation(
+    result: Result<jwm_file_core::CopyReceipt, CopyFailure>,
+    target: FileIdentity,
+    completed: MutationOutcome,
+) -> Result<MutationOutcome, String> {
+    match result {
+        Ok(_) => Ok(completed),
+        Err(CopyFailure::NeedsReview(detail)) => {
+            Ok(MutationOutcome::CopyUnverified { detail, target })
+        }
+        Err(error) => Err(error.message()),
     }
-    let state = crate::copy_journal_ui::open_state(true)
-        .map_err(|_| String::from("无法打开私有复制记录，目标未写入。"))?;
-    target
-        .copy_regular_managed_with_progress(source, destination, &state, cancel, progress)
-        .map_err(|error| match error {
-            TrackedCopyError::Intent(error) if error.kind() == std::io::ErrorKind::StorageFull => {
-                "复制记录已满。请先移出旧记录；目标未写入。".into()
+}
+
+fn managed_copy(
+    operations: &copy_operations::Client,
+    source: &StashedCopy,
+    target: &DirectoryHandle,
+    path: &Path,
+    transfer: &copy_operations::Transfer<'_>,
+) -> Result<MutationOutcome, String> {
+    let source_parent = jwm_file_ops::canonical_journal_parent(&source.parent)
+        .map_err(|error| format!("无法核对复制源目录：{error}"))?;
+    let parent = jwm_file_ops::canonical_journal_parent(target)
+        .map_err(|error| format!("无法核对复制目标目录：{error}"))?;
+    let intent = OperationIntent {
+        kind: OperationKind::CopyWithRecord,
+        sources: vec![FileReference {
+            path: source_parent.join(&source.name),
+            identity: source.identity,
+        }],
+        destination: Some(OperationDestination {
+            directory: FileReference {
+                path: parent.clone(),
+                identity: target.identity(),
+            },
+            name: Some(source.name.clone()),
+        }),
+    };
+    let result = operations.run_mutation_checkpointed(intent, "", |checkpoint| {
+        let before_publish = |name: &OsStr, identity| {
+            checkpoint(jwm_file_ops::MutationCheckpoint::PublicationCandidate(
+                jwm_file_ops::NamespaceOutput {
+                    name: name.to_owned(),
+                    identity,
+                },
+            ))
+        };
+        if transfer.cancel.check().is_err() {
+            return (
+                MutationExecution {
+                    value: Err(copy_error_message(CopyError::Cancelled)),
+                    effect: MutationEffect::Cancelled(transfer.progress.cancellation_origin()),
+                    detail: "复制在原日志操作前取消".into(),
+                },
+                None,
+            );
+        }
+        let state = match crate::copy_journal_ui::open_state(true) {
+            Ok(state) => state,
+            Err(error) => {
+                return (
+                    MutationExecution {
+                        value: Err("无法打开私有复制记录，目标未写入。".into()),
+                        effect: MutationEffect::Unchanged,
+                        detail: error.to_string(),
+                    },
+                    None,
+                );
             }
-            TrackedCopyError::Intent(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                "另有复制日志操作正在进行，目标未写入。".into()
-            }
-            TrackedCopyError::Intent(_) => "无法保存复制开始记录，目标未写入。".into(),
-            TrackedCopyError::Copy { error, intent_slot } => {
-                let mut message = copy_error_message(error);
-                if let Some(slot) = intent_slot {
-                    message.push_str(&format!(
-                        " 已留下开始记录 {:02}，可在「查看复制记录」核对。",
-                        slot + 1
-                    ));
+        };
+        let result = target.copy_regular_managed_checkpointed_with_progress(
+            source.as_copy_source(),
+            CopyDestination {
+                displayed_parent: path,
+                name: &source.name,
+            },
+            &state,
+            transfer.cancel,
+            transfer.report,
+            &before_publish,
+        );
+        // Use the identity returned by the same legacy writer invocation,
+        // without rebinding a historical slot or inferring a new path's owner.
+        let mut confirmation_error = None;
+        let output = match &result {
+            Ok((receipt, identity)) if matches!(receipt.evidence, CopyEvidence::Recorded) => {
+                let output = jwm_file_ops::NamespaceOutput {
+                    name: source.name.clone(),
+                    identity: *identity,
+                };
+                match confirm_copy_publication(target, path, &output, FileKind::Regular) {
+                    Ok(()) => Some(output),
+                    Err(error) => {
+                        confirmation_error = Some(error);
+                        None
+                    }
                 }
-                message
             }
-        })
+            _ => None,
+        };
+        let effect = match &result {
+            Ok(_) if output.is_some() => MutationEffect::Completed,
+            Ok(_) => MutationEffect::NeedsReview,
+            Err(TrackedCopyError::Copy {
+                error: CopyError::Cancelled,
+                ..
+            }) => MutationEffect::Cancelled(transfer.progress.cancellation_origin()),
+            Err(TrackedCopyError::Copy {
+                error: CopyError::Io(_),
+                ..
+            }) => MutationEffect::NeedsReview,
+            Err(_) => MutationEffect::Unchanged,
+        };
+        let value = result
+            .map(|(receipt, _)| receipt)
+            .map_err(managed_copy_error);
+        let mut detail = match &value {
+            Ok(receipt) => format!(
+                "实际目标：{}。原复制日志记录 {:02}。{}",
+                crate::trash_ui::display_path(parent.join(&source.name).as_os_str()),
+                receipt.slot + 1,
+                if matches!(receipt.evidence, CopyEvidence::Recorded) {
+                    "原日志已确认发布和同步"
+                } else {
+                    "原日志结果待核对"
+                }
+            ),
+            Err(detail) => detail.clone(),
+        };
+        if let Some(error) = confirmation_error {
+            detail.push_str(&format!("。当前目标身份或同步未确认（{error}）"));
+        }
+        (
+            MutationExecution {
+                value,
+                effect,
+                detail,
+            },
+            output,
+        )
+    })?;
+    if result.record_error.is_some() || result.execution.effect == MutationEffect::NeedsReview {
+        let mut detail = format!("操作 #{} 需核对。{}", result.id.0, result.execution.detail);
+        if let Some(error) = result.record_error {
+            detail.push_str(&format!("。最终操作记录未确认（{error}）"));
+        }
+        detail.push_str("。请查看原复制记录并核对目标，避免重复粘贴。");
+        return Ok(MutationOutcome::CopyUnverified {
+            detail,
+            target: target.identity(),
+        });
+    }
+    result.execution.value.map(MutationOutcome::ManagedCopy)
+}
+
+fn managed_copy_error(error: TrackedCopyError) -> String {
+    match error {
+        TrackedCopyError::Intent(error) if error.kind() == std::io::ErrorKind::StorageFull => {
+            "复制记录已满。请先移出旧记录；目标未写入。".into()
+        }
+        TrackedCopyError::Intent(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            "另有复制日志操作正在进行，目标未写入。".into()
+        }
+        TrackedCopyError::Intent(_) => "无法保存复制开始记录，目标未写入。".into(),
+        TrackedCopyError::Copy { error, intent_slot } => {
+            let mut message = copy_error_message(error);
+            if let Some(slot) = intent_slot {
+                message.push_str(&format!(
+                    " 已留下开始记录 {:02}，可在「查看复制记录」核对。",
+                    slot + 1
+                ));
+            }
+            message
+        }
+    }
 }
 
 pub(super) fn managed_copy_notice(receipt: TrackedCopyReceipt) -> String {
@@ -777,6 +1275,7 @@ pub(super) fn dispatch_drop_into_folder(
     source: StashedCopy,
     kind: FileKind,
 ) -> bool {
+    let operations = state.borrow().copy_operations.clone();
     let target_path = folder.path.join(&folder.name);
     let path_for_worker = target_path.clone();
     let detail = format!(
@@ -796,13 +1295,18 @@ pub(super) fn dispatch_drop_into_folder(
             detail,
             initial_status,
             run: Box::new(move |cancel, progress| {
+                let report = |phase| progress.update(phase);
                 copy_into_listed_folder(
+                    &operations,
                     &folder,
                     &path_for_worker,
                     &source,
                     kind,
-                    cancel,
-                    &|phase| progress.update(phase),
+                    &copy_operations::Transfer {
+                        cancel,
+                        progress,
+                        report: &report,
+                    },
                 )
             }),
         },
@@ -810,12 +1314,12 @@ pub(super) fn dispatch_drop_into_folder(
 }
 
 fn copy_into_listed_folder(
+    operations: &copy_operations::Client,
     folder: &StashedCopy,
     target_path: &std::path::Path,
     source: &StashedCopy,
     kind: FileKind,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
+    transfer: &copy_operations::Transfer<'_>,
 ) -> Result<MutationOutcome, String> {
     let target = folder
         .parent
@@ -826,14 +1330,35 @@ fn copy_into_listed_folder(
     }
     let tree = match kind {
         FileKind::Regular | FileKind::Symlink => {
-            copy_leaf(source, kind, &target, target_path, cancel, progress)
-                .map_err(copy_error_message)?;
-            None
+            return copy_mutation(
+                copy_leaf(
+                    operations,
+                    source,
+                    kind,
+                    &target,
+                    target_path,
+                    transfer,
+                    copy_operations::ReversalScope::Single,
+                ),
+                target.identity(),
+                MutationOutcome::FolderDrop {
+                    identity: target.identity(),
+                    tree: None,
+                },
+            );
         }
-        FileKind::Directory => Some(
-            copy_selected_tree(source, &target, target_path, cancel, progress)
-                .map_err(|error| tree_error(error, target_path))?,
-        ),
+        FileKind::Directory => {
+            match copy_selected_tree(operations, source, &target, target_path, transfer) {
+                Ok(receipt) => Some(receipt),
+                Err(CopyOperationError::NeedsReview(detail)) => {
+                    return Ok(MutationOutcome::CopyUnverified {
+                        detail,
+                        target: target.identity(),
+                    });
+                }
+                Err(error) => return Err(error.message(target_path)),
+            }
+        }
         FileKind::Other => return Err("此项目不支持拖拽复制。".into()),
     };
     Ok(MutationOutcome::FolderDrop {
@@ -923,32 +1448,175 @@ fn retained_move_notice(
     message
 }
 
+/// The durable gate protects the initial move. Regular cross-mount moves also
+/// record typed recovery evidence before publication and source retirement.
 fn move_selected_item(
+    operations: &copy_operations::Client,
+    source: &StashedCopy,
+    kind: FileKind,
+    target: &DirectoryHandle,
+    target_path: &Path,
+    transfer: &copy_operations::Transfer<'_>,
+    scope: ReversalScope,
+) -> BatchStatus {
+    let intent = (|| {
+        let source_parent = jwm_file_ops::canonical_journal_parent(&source.parent)?;
+        let destination_parent = jwm_file_ops::canonical_journal_parent(target)?;
+        Ok::<_, std::io::Error>(OperationIntent {
+            kind: OperationKind::Move,
+            sources: vec![FileReference {
+                path: source_parent.join(&source.name),
+                identity: source.identity,
+            }],
+            destination: Some(OperationDestination {
+                directory: FileReference {
+                    path: destination_parent,
+                    identity: target.identity(),
+                },
+                name: Some(source.name.clone()),
+            }),
+        })
+    })();
+    let intent = match intent {
+        Ok(intent) => intent,
+        Err(error) => {
+            return BatchStatus::Failed(format!("无法核对移动记录的目录，未移动：{error}"));
+        }
+    };
+    let journaled = operations.run_mutation_reversible(
+        intent,
+        "move requires verified destination before source retirement",
+        scope,
+        |checkpoint| {
+            let reversal = RefCell::new(None);
+            let move_checkpoint = |phase| {
+                record_move_checkpoint(phase, checkpoint, |proof| {
+                    reversal.replace(Some(proof));
+                    Ok(())
+                })
+            };
+            let value = execute_move_selected_item(
+                source,
+                kind,
+                target,
+                target_path,
+                transfer.cancel,
+                transfer.report,
+                &move_checkpoint,
+            );
+            let effect = match &value {
+                BatchStatus::Published
+                | BatchStatus::PublishedWithStaging(_)
+                | BatchStatus::PublishedMove { .. } => MutationEffect::Completed,
+                BatchStatus::Cancelled => {
+                    MutationEffect::Cancelled(transfer.progress.cancellation_origin())
+                }
+                BatchStatus::Uncertain(_) => MutationEffect::NeedsReview,
+                _ => MutationEffect::Unchanged,
+            };
+            let detail = match &value {
+                BatchStatus::Uncertain(detail) | BatchStatus::Failed(detail) => detail.clone(),
+                BatchStatus::PublishedWithStaging(path)
+                | BatchStatus::PublishedMove {
+                    staging_remains: Some(path),
+                    ..
+                } => staging_notice(path),
+                _ => String::new(),
+            };
+            let output = match &value {
+                BatchStatus::PublishedMove { entry, .. } => Some(jwm_file_ops::NamespaceOutput {
+                    name: entry.name.clone(),
+                    identity: entry.identity,
+                }),
+                _ => None,
+            };
+            let reversal = if effect == MutationEffect::Completed {
+                reversal.into_inner()
+            } else {
+                None
+            };
+            (
+                MutationExecution {
+                    value,
+                    effect,
+                    detail,
+                },
+                output,
+                reversal,
+            )
+        },
+    );
+    match journaled {
+        Ok(result) => {
+            if let Some(error) = result.record_error {
+                return BatchStatus::Uncertain(format!(
+                    "移动操作 #{} 的最终记录未确认（{error}）。{} 请核对源和目标，不要直接重试。",
+                    result.id.0, result.execution.detail,
+                ));
+            }
+            match result.execution.value {
+                BatchStatus::Uncertain(detail) => {
+                    BatchStatus::Uncertain(format!("操作 #{}：{detail}", result.id.0))
+                }
+                value => value,
+            }
+        }
+        Err(error) => BatchStatus::Failed(format!("无法保存可靠的移动记录，未移动：{error}")),
+    }
+}
+
+fn execute_move_selected_item(
     source: &StashedCopy,
     kind: FileKind,
     target: &DirectoryHandle,
     target_path: &Path,
     cancel: &Cancellation,
     progress: &dyn Fn(CopyProgress),
+    checkpoint: &dyn Fn(MoveCheckpoint) -> std::io::Result<()>,
 ) -> BatchStatus {
     #[cfg(test)]
     let _test_gate = MOVE_TEST_GATE.lock().unwrap();
+    let stage_observed = Cell::new(false);
+    let destination_confirmed = Cell::new(false);
+    let resumable_checkpoint = |phase| {
+        if matches!(
+            &phase,
+            MoveCheckpoint::RegularStaging { .. }
+                | MoveCheckpoint::TreeStaging { .. }
+                | MoveCheckpoint::SymlinkStaging(_)
+        ) {
+            stage_observed.set(true);
+        }
+        let synced = matches!(
+            &phase,
+            MoveCheckpoint::RegularDestinationSynced { .. }
+                | MoveCheckpoint::TreeDestinationSynced { .. }
+                | MoveCheckpoint::SymlinkDestinationSynced { .. }
+        );
+        checkpoint(phase)?;
+        if synced {
+            destination_confirmed.set(true);
+        }
+        Ok(())
+    };
     let result = match kind {
-        FileKind::Regular => move_regular_across_mounts_no_replace_with_receipt(
+        FileKind::Regular => move_regular_across_mounts_resumable_with_receipt(
             source.as_move_source(),
             target,
             target_path,
             cancel,
             progress,
+            &resumable_checkpoint,
         ),
-        FileKind::Symlink => move_symlink_across_mounts_no_replace_with_receipt(
+        FileKind::Symlink => move_symlink_across_mounts_resumable_with_receipt(
             source.as_move_source(),
             target,
             target_path,
             cancel,
             progress,
+            &resumable_checkpoint,
         ),
-        FileKind::Directory => move_folder_across_mounts_no_replace_with_receipt(
+        FileKind::Directory => move_folder_across_mounts_resumable_with_receipt(
             FolderMoveSource {
                 parent: &source.parent,
                 displayed_parent: &source.path,
@@ -959,6 +1627,7 @@ fn move_selected_item(
             target_path,
             cancel,
             progress,
+            &resumable_checkpoint,
         ),
         FileKind::Other => return BatchStatus::Failed("不支持移动此项目。".into()),
     };
@@ -993,23 +1662,72 @@ fn move_selected_item(
         }
         Ok(MoveAcrossReceipt {
             outcome:
-                MoveAcrossOutcome::CopiedSourceRetained {
-                    source,
+                MoveAcrossOutcome::SourceSyncUnconfirmed {
                     reason,
                     destination_staging_remains,
                 },
             ..
-        }) => BatchStatus::Uncertain(retained_move_notice(
-            source,
-            &reason,
-            destination_staging_remains.as_deref(),
-        )),
+        }) => {
+            let original = source.path.join(&source.name);
+            let destination = target_path.join(&source.name);
+            let mut message = format!(
+                "目标副本已发布，源移除的持久化未确认（{reason}）。请核对源位置 {} 和目标副本 {} 后再继续操作。",
+                crate::trash_ui::display_path(original.as_os_str()),
+                crate::trash_ui::display_path(destination.as_os_str()),
+            );
+            if let Some(path) = destination_staging_remains {
+                message.push_str(&staging_notice(&path));
+            }
+            BatchStatus::Uncertain(message)
+        }
+        Ok(MoveAcrossReceipt {
+            outcome:
+                MoveAcrossOutcome::CopiedSourceRetained {
+                    source: location,
+                    reason,
+                    destination_staging_remains,
+                },
+            ..
+        }) => {
+            if stage_observed.get() && !destination_confirmed.get() {
+                let original = source.path.join(&source.name);
+                let destination = target_path.join(&source.name);
+                BatchStatus::Uncertain(format!(
+                    "目标发布结果待核对（{reason}）。请检查源位置 {} 和目标 {}。",
+                    crate::trash_ui::display_path(original.as_os_str()),
+                    crate::trash_ui::display_path(destination.as_os_str()),
+                ))
+            } else {
+                BatchStatus::Uncertain(retained_move_notice(
+                    location,
+                    &reason,
+                    destination_staging_remains.as_deref(),
+                ))
+            }
+        }
+        Err(
+            MoveAcrossError::Copy(CopyError::DestinationExists)
+            | MoveAcrossError::Regular(RegularMoveError::DestinationExists),
+        ) if kind == FileKind::Symlink && stage_observed.get() => BatchStatus::Uncertain(
+            "目标已被其他项目占用。请从文件操作记录核对符号链接暂存。".into(),
+        ),
         Err(
             MoveAcrossError::Regular(RegularMoveError::DestinationExists)
             | MoveAcrossError::Folder(FolderMoveError::Guard(RegularMoveError::DestinationExists))
             | MoveAcrossError::Copy(CopyError::DestinationExists)
             | MoveAcrossError::TreeCopy(TreeCopyError::DestinationExists),
         ) => BatchStatus::ExistingTarget,
+        Err(MoveAcrossError::TreeCopy(
+            TreeCopyError::Cancelled | TreeCopyError::File(CopyError::Cancelled),
+        )) if stage_observed.get() => {
+            BatchStatus::Uncertain("文件夹移动已暂停。请从文件操作记录核对暂存并继续。".into())
+        }
+        Err(
+            MoveAcrossError::Regular(RegularMoveError::Cancelled)
+            | MoveAcrossError::Copy(CopyError::Cancelled),
+        ) if kind == FileKind::Symlink && stage_observed.get() => {
+            BatchStatus::Uncertain("符号链接移动已暂停。请从文件操作记录核对暂存并继续。".into())
+        }
         Err(
             MoveAcrossError::Regular(RegularMoveError::Cancelled)
             | MoveAcrossError::Folder(FolderMoveError::Guard(RegularMoveError::Cancelled))
@@ -1017,13 +1735,43 @@ fn move_selected_item(
             | MoveAcrossError::TreeCopy(TreeCopyError::Cancelled)
             | MoveAcrossError::Plan(TreeCopyPlanError::Walk(ListError::Cancelled)),
         ) => BatchStatus::Cancelled,
-        Err(error) => BatchStatus::Failed(match error {
-            MoveAcrossError::Regular(error) => move_error(error),
-            MoveAcrossError::Folder(error) => folder_move_error(error),
-            MoveAcrossError::Copy(error) => copy_error_message(error),
-            MoveAcrossError::TreeCopy(error) => tree_error(error, target_path),
-            MoveAcrossError::Plan(error) => plan_error(error),
-        }),
+        Err(error) => {
+            let uncertain = matches!(
+                &error,
+                MoveAcrossError::Regular(RegularMoveError::Io(_))
+                    | MoveAcrossError::Folder(FolderMoveError::Guard(RegularMoveError::Io(_)))
+                    | MoveAcrossError::Copy(CopyError::Io(_))
+                    | MoveAcrossError::TreeCopy(
+                        TreeCopyError::Io(_)
+                            | TreeCopyError::File(CopyError::Io(_))
+                            | TreeCopyError::CleanupIncomplete { .. }
+                    )
+            ) || (stage_observed.get()
+                && matches!(
+                    &error,
+                    MoveAcrossError::Copy(
+                        CopyError::ProgressCheckpoint(_) | CopyError::PublicationCheckpoint(_)
+                    ) | MoveAcrossError::TreeCopy(TreeCopyError::File(
+                        CopyError::ProgressCheckpoint(_) | CopyError::PublicationCheckpoint(_)
+                    ))
+                ))
+                || (kind == FileKind::Symlink && stage_observed.get());
+            if uncertain {
+                return BatchStatus::Uncertain(format!(
+                    "文件系统在移动边界返回错误（{error:?}）。移动结果尚未确认，请核对源和目标，不要直接重试。"
+                ));
+            }
+            BatchStatus::Failed(match error {
+                MoveAcrossError::Checkpoint(error) => {
+                    format!("移动发布前的操作记录未能保存，源和目标未移动：{error}")
+                }
+                MoveAcrossError::Regular(error) => move_error(error),
+                MoveAcrossError::Folder(error) => folder_move_error(error),
+                MoveAcrossError::Copy(error) => copy_error_message(error),
+                MoveAcrossError::TreeCopy(error) => tree_error(error, target_path),
+                MoveAcrossError::Plan(error) => plan_error(error),
+            })
+        }
     }
 }
 
@@ -1040,6 +1788,7 @@ fn paste_move(
     source: StashedCopy,
     kind: MoveKind,
 ) -> bool {
+    let operations = state.borrow().copy_operations.clone();
     if will_wait(state) {
         let detail = format!(
             "核对剪切项目 → {}",
@@ -1048,7 +1797,7 @@ fn paste_move(
         return prepare_job(state, status, detail, move |cancel| {
             let file_kind = move_kind(kind);
             let pin = pin_source(&source, file_kind, cancel)?;
-            let mut job = move_job(parent, path, source, kind);
+            let mut job = move_job(parent, path, source, kind, operations);
             let run = job.run;
             job.run = Box::new(move |cancel, progress| {
                 let _pin = pin;
@@ -1057,7 +1806,11 @@ fn paste_move(
             Ok(job)
         });
     }
-    transfer_queue::submit(state, status, move_job(parent, path, source, kind))
+    transfer_queue::submit(
+        state,
+        status,
+        move_job(parent, path, source, kind, operations),
+    )
 }
 
 fn move_kind(kind: MoveKind) -> FileKind {
@@ -1073,6 +1826,7 @@ fn move_job(
     path: PathBuf,
     source: StashedCopy,
     kind: MoveKind,
+    operations: Arc<copy_operations::Client>,
 ) -> Job {
     let detail = format!(
         "{} → {}",
@@ -1089,9 +1843,20 @@ fn move_job(
         initial_status,
         run: Box::new(move |cancel, progress| {
             let kind = move_kind(kind);
-            match move_selected_item(&source, kind, &target, &target_path, cancel, &|phase| {
-                progress.update(phase)
-            }) {
+            let report = |phase| progress.update(phase);
+            match move_selected_item(
+                &operations,
+                &source,
+                kind,
+                &target,
+                &target_path,
+                &copy_operations::Transfer {
+                    cancel,
+                    progress,
+                    report: &report,
+                },
+                ReversalScope::Single,
+            ) {
                 BatchStatus::Published
                 | BatchStatus::PublishedRename { .. }
                 | BatchStatus::PublishedRestore { .. }
@@ -1159,7 +1924,7 @@ fn tree_error(error: TreeCopyError, target: &std::path::Path) -> String {
     match error {
         TreeCopyError::InvalidName => "目标名称无效。".into(),
         TreeCopyError::TargetNotPrivate => {
-            "整目录复制只支持你拥有、且未向组或其他用户开放写入的目标目录。".into()
+            "请选择由你拥有且仅向你开放写入的目录，或由你或系统管理员拥有、已设置 sticky 位的共享目录。".into()
         }
         TreeCopyError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹复制到自身或子目录。".into()
@@ -1202,6 +1967,7 @@ pub(super) fn dispatch_tree_copy(
     path: PathBuf,
     source: StashedCopy,
 ) -> bool {
+    let operations = state.borrow().copy_operations.clone();
     let source_root = source.path.join(&source.name);
     let detail = format!(
         "{} → {}",
@@ -1220,14 +1986,27 @@ pub(super) fn dispatch_tree_copy(
             detail,
             initial_status,
             run: Box::new(move |cancel, progress| {
-                copy_selected_tree(&source, &target, &target_path, cancel, &|phase| {
-                    progress.update(phase)
-                })
-                .map(MutationOutcome::TreeCopy)
-                .map_err(|error| {
-                    let destination = crate::trash_ui::display_path(target_path.as_os_str());
-                    format!("{} 目标：{destination}", tree_error(error, &target_path))
-                })
+                let report = |phase| progress.update(phase);
+                match copy_selected_tree(
+                    &operations,
+                    &source,
+                    &target,
+                    &target_path,
+                    &copy_operations::Transfer {
+                        cancel,
+                        progress,
+                        report: &report,
+                    },
+                ) {
+                    Ok(receipt) => Ok(MutationOutcome::TreeCopy(receipt)),
+                    Err(CopyOperationError::NeedsReview(detail)) => {
+                        Ok(MutationOutcome::CopyUnverified {
+                            detail,
+                            target: target.identity(),
+                        })
+                    }
+                    Err(error) => Err(error.message(&target_path)),
+                }
             }),
         },
     )
@@ -1244,56 +2023,22 @@ fn paste_batch(
         notice(status, "请选择不同的目标目录。同名项目不会被覆盖。");
         return false;
     }
-    let detail = format!(
-        "{} 个文件 → {}",
-        source.files.len(),
-        crate::trash_ui::display_path(path.as_os_str())
-    );
-    let target = parent.clone();
-    let target_path = path.clone();
-    let initial_status = format!("正在批量复制：{detail}");
-    transfer_queue::submit(
-        state,
-        status,
-        Job {
-            parent,
-            path,
-            operation: "批量复制",
-            detail,
-            initial_status,
-            run: Box::new(move |cancel, progress| {
-                let sources = source
-                    .files
-                    .iter()
-                    .map(|(name, identity)| CopySource {
-                        parent: &source.parent,
-                        displayed_parent: &source.path,
-                        name,
-                        expected_file: *identity,
-                    })
-                    .collect::<Vec<_>>();
-                target
-                    .copy_regular_batch_no_replace_with_progress(
-                        &sources,
-                        &target_path,
-                        cancel,
-                        &|index, total, phase| progress.update_item(index, total, phase),
-                    )
-                    .map(|results| {
-                        let items = source
-                            .files
-                            .iter()
-                            .map(|(name, _)| name.clone())
-                            .zip(results)
-                            .collect();
-                        let report = BatchCopyReport::from_items(&target_path, items)
-                            .with_transfer_destination(&target);
-                        MutationOutcome::BatchOperation(report)
-                    })
-                    .map_err(|error| format!("批量复制未开始：{error:?}"))
-            }),
-        },
-    )
+    let inputs = source
+        .files
+        .into_iter()
+        .map(|(name, identity)| {
+            TransferSource::Observed(
+                StashedCopy {
+                    parent: source.parent.clone(),
+                    path: source.path.clone(),
+                    name,
+                    identity,
+                },
+                FileKind::Regular,
+            )
+        })
+        .collect();
+    dispatch_many_with_mode(state, status, parent, path, inputs, BatchMode::PickedFiles)
 }
 
 enum TransferSource {
@@ -1367,6 +2112,7 @@ pub(super) fn prepare_external(
     path: PathBuf,
     paths: Vec<PathBuf>,
     cut: bool,
+    operations: Arc<copy_operations::Client>,
 ) -> bool {
     if paths.is_empty() || paths.len() > jwm_file_core::COPY_BATCH_LIMIT {
         reserved
@@ -1390,7 +2136,13 @@ pub(super) fn prepare_external(
                     .unwrap_or_else(|error| TransferSource::Refused(path, error)))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(many_job(parent, path, sources, BatchMode::Transfer(intent)))
+        Ok(many_job(
+            parent,
+            path,
+            sources,
+            BatchMode::Transfer(intent),
+            operations,
+        ))
     })
 }
 
@@ -1450,44 +2202,148 @@ fn pin_source(
 }
 
 fn copy_leaf(
+    operations: &copy_operations::Client,
     source: &StashedCopy,
     kind: FileKind,
     target: &DirectoryHandle,
     path: &Path,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
-) -> Result<jwm_file_core::CopyReceipt, CopyError> {
+    transfer: &copy_operations::Transfer<'_>,
+    scope: copy_operations::ReversalScope,
+) -> Result<jwm_file_core::CopyReceipt, CopyFailure> {
     let destination = CopyDestination {
         displayed_parent: path,
         name: &source.name,
     };
     if kind == FileKind::Symlink {
-        target.copy_symlink_no_replace_with_progress(
-            source.as_copy_source(),
-            destination,
-            cancel,
-            progress,
+        journal_copy_publication(
+            operations,
+            source,
+            target,
+            path,
+            CopyJournalRequest {
+                kind,
+                operation: OperationKind::CopySymlink,
+                name: Some(&source.name),
+            },
+            transfer,
+            |before_publish, _| {
+                let receipt = target
+                    .copy_symlink_no_replace_checkpointed_with_progress(
+                        source.as_copy_source(),
+                        destination,
+                        transfer.cancel,
+                        transfer.report,
+                        before_publish,
+                    )
+                    .map_err(CopyOperationError::File)?;
+                Ok(CopyPublication {
+                    output: jwm_file_ops::NamespaceOutput {
+                        name: source.name.clone(),
+                        identity: receipt.identity,
+                    },
+                    value: receipt,
+                    staging_remains: None,
+                })
+            },
         )
+        .map_err(|error| error.leaf_failure(path))
     } else {
-        target.copy_regular_no_replace_with_progress(
+        operations.copy_regular(
+            target,
             source.as_copy_source(),
             destination,
-            cancel,
-            progress,
+            transfer,
+            scope,
         )
     }
 }
 
 fn copy_selected_tree(
+    operations: &copy_operations::Client,
     source: &StashedCopy,
     target: &DirectoryHandle,
     path: &Path,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
-) -> Result<jwm_file_core::TreeCopyReceipt, TreeCopyError> {
-    with_tree_plan(source, cancel, progress, |plan| {
-        copy_tree_no_replace_with_progress(plan, target, path, &source.name, cancel, progress)
-    })
+    transfer: &copy_operations::Transfer<'_>,
+) -> Result<jwm_file_core::TreeCopyReceipt, CopyOperationError> {
+    journal_copy_publication(
+        operations,
+        source,
+        target,
+        path,
+        CopyJournalRequest {
+            kind: FileKind::Directory,
+            operation: OperationKind::CopyTree,
+            name: Some(&source.name),
+        },
+        transfer,
+        |before_publish, checkpoint| {
+            let stage_seen = Cell::new(false);
+            let outcome = with_tree_plan(source, transfer.cancel, transfer.report, |plan| {
+                let result = copy_tree_resumable(
+                    plan,
+                    target,
+                    path,
+                    &source.name,
+                    transfer.cancel,
+                    TreeCopyCallbacks {
+                        progress: transfer.report,
+                        checkpoint: &|stage| {
+                            stage_seen.set(true);
+                            checkpoint(jwm_file_ops::MutationCheckpoint::TreeCopyStaging(
+                                stage.clone(),
+                            ))
+                        },
+                        before_publish: &|identity| before_publish(&source.name, identity),
+                        after_sync: Some(&|identity| {
+                            checkpoint(jwm_file_ops::MutationCheckpoint::TreeCopySynced(identity))
+                        }),
+                    },
+                );
+                match result {
+                    Err(TreeCopyError::Io(error))
+                        if error.kind() == std::io::ErrorKind::Unsupported && !stage_seen.get() =>
+                    {
+                        copy_tree_no_replace_checkpointed_with_progress(
+                            plan,
+                            target,
+                            path,
+                            &source.name,
+                            transfer.cancel,
+                            transfer.report,
+                            before_publish,
+                        )
+                    }
+                    Ok(outcome) => match outcome.publication {
+                        TreeCopyPublication::Synced => Ok(outcome.receipt),
+                        TreeCopyPublication::PublishedUnconfirmed(error)
+                        | TreeCopyPublication::PublicationUnconfirmed(error) => {
+                            Err(TreeCopyError::Io(error))
+                        }
+                    },
+                    Err(error) => Err(error),
+                }
+            });
+            let receipt = match outcome {
+                Ok(receipt) => receipt,
+                Err(error) if stage_seen.get() => {
+                    return Err(CopyOperationError::NeedsReview(format!(
+                        "文件夹复制已停止。请从文件操作记录核对暂存和目标。{}",
+                        tree_error(error, path),
+                    )));
+                }
+                Err(error) => return Err(CopyOperationError::Folder(error)),
+            };
+            let staging_remains = receipt.staging_remains.as_ref().map(|name| path.join(name));
+            Ok(CopyPublication {
+                output: jwm_file_ops::NamespaceOutput {
+                    name: source.name.clone(),
+                    identity: receipt.identity,
+                },
+                value: receipt,
+                staging_remains,
+            })
+        },
+    )
 }
 
 fn with_tree_plan<T>(
@@ -1514,12 +2370,13 @@ fn with_tree_plan<T>(
 }
 
 fn copy_selected_item(
+    operations: &copy_operations::Client,
     source: &StashedCopy,
     kind: FileKind,
     target: &DirectoryHandle,
     path: &Path,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
+    transfer: &copy_operations::Transfer<'_>,
+    scope: copy_operations::ReversalScope,
 ) -> BatchStatus {
     let published = |identity, staging_remains| BatchStatus::PublishedCopy {
         copy: PublishedEntry {
@@ -1530,28 +2387,54 @@ fn copy_selected_item(
         staging_remains,
     };
     if kind == FileKind::Directory {
-        match copy_selected_tree(source, target, path, cancel, progress) {
+        match copy_selected_tree(operations, source, target, path, transfer) {
             Ok(receipt) => published(
                 receipt.identity,
                 receipt.staging_remains.map(|name| path.join(name)),
             ),
-            Err(TreeCopyError::DestinationExists) => BatchStatus::ExistingTarget,
-            Err(TreeCopyError::Cancelled) => BatchStatus::Cancelled,
-            Err(error) => BatchStatus::Failed(tree_error(error, path)),
+            Err(CopyOperationError::Folder(TreeCopyError::DestinationExists)) => {
+                BatchStatus::ExistingTarget
+            }
+            Err(error) if error.cancelled() => BatchStatus::Cancelled,
+            Err(CopyOperationError::NeedsReview(detail)) => BatchStatus::Uncertain(detail),
+            Err(error) => BatchStatus::Failed(error.message(path)),
         }
     } else {
-        match copy_leaf(source, kind, target, path, cancel, progress) {
-            Ok(receipt) => published(receipt.identity, None),
-            Err(CopyError::DestinationExists) => BatchStatus::ExistingTarget,
-            Err(CopyError::Cancelled) => BatchStatus::Cancelled,
-            Err(error) => BatchStatus::Failed(copy_error_message(error)),
+        leaf_batch_status(
+            source,
+            kind,
+            copy_leaf(operations, source, kind, target, path, transfer, scope),
+        )
+    }
+}
+
+fn leaf_batch_status(
+    source: &StashedCopy,
+    kind: FileKind,
+    result: Result<jwm_file_core::CopyReceipt, CopyFailure>,
+) -> BatchStatus {
+    match result {
+        Ok(receipt) => BatchStatus::PublishedCopy {
+            copy: PublishedEntry {
+                name: source.name.clone(),
+                identity: receipt.identity,
+                kind,
+            },
+            staging_remains: None,
+        },
+        Err(CopyFailure::NoPublication(CopyError::DestinationExists)) => {
+            BatchStatus::ExistingTarget
         }
+        Err(CopyFailure::NoPublication(CopyError::Cancelled)) => BatchStatus::Cancelled,
+        Err(CopyFailure::NeedsReview(detail)) => BatchStatus::Uncertain(detail),
+        Err(error) => BatchStatus::Failed(error.message()),
     }
 }
 
 #[derive(Clone, Copy)]
 enum BatchMode {
     Transfer(SelectionIntent),
+    PickedFiles,
     Duplicate,
 }
 
@@ -1581,14 +2464,16 @@ fn dispatch_many_with_mode(
     inputs: Vec<TransferSource>,
     mode: BatchMode,
 ) -> bool {
+    let operations = state.borrow().copy_operations.clone();
     if matches!(
         mode,
         BatchMode::Transfer(SelectionIntent::Cut) | BatchMode::Duplicate
     ) && will_wait(state)
     {
-        let (verb, cancelled) = match mode {
-            BatchMode::Duplicate => ("待创建副本", "已取消核对待创建副本的项目。"),
-            BatchMode::Transfer(_) => ("剪切", "已取消核对剪切项目。"),
+        let (verb, cancelled) = if matches!(mode, BatchMode::Duplicate) {
+            ("待创建副本", "已取消核对待创建副本的项目。")
+        } else {
+            ("剪切", "已取消核对剪切项目。")
         };
         let detail = format!(
             "核对 {} 个{verb}项目 → {}",
@@ -1612,10 +2497,14 @@ fn dispatch_many_with_mode(
                     input => Ok(input),
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok(many_job(parent, path, pinned, mode))
+            Ok(many_job(parent, path, pinned, mode, operations))
         });
     }
-    transfer_queue::submit(state, status, many_job(parent, path, inputs, mode))
+    transfer_queue::submit(
+        state,
+        status,
+        many_job(parent, path, inputs, mode, operations),
+    )
 }
 
 fn many_job(
@@ -1623,9 +2512,11 @@ fn many_job(
     path: PathBuf,
     inputs: Vec<TransferSource>,
     mode: BatchMode,
+    operations: Arc<copy_operations::Client>,
 ) -> Job {
     let (operation, verb) = match mode {
         BatchMode::Duplicate => (DUPLICATE_OPERATION, DUPLICATE_OPERATION),
+        BatchMode::PickedFiles => ("批量复制", "复制"),
         BatchMode::Transfer(SelectionIntent::Cut) => (MOVE_OPERATION, "移动"),
         BatchMode::Transfer(SelectionIntent::Copy) => ("复制", "复制"),
     };
@@ -1645,6 +2536,11 @@ fn many_job(
         run: Box::new(move |cancel, progress| {
             let mut stop = false;
             let count = inputs.len();
+            let reversal_scope = if count == 1 {
+                ReversalScope::Single
+            } else {
+                ReversalScope::BatchMember
+            };
             let show_source_paths = inputs.split_first().is_some_and(|(first, remaining)| {
                 let parent = first.source_parent();
                 remaining
@@ -1663,10 +2559,21 @@ fn many_job(
                 }
                 let report = |phase| progress.update_item(index, count, phase);
                 report(CopyProgress::Preparing);
+                let transfer = copy_operations::Transfer {
+                    cancel,
+                    progress,
+                    report: &report,
+                };
                 let result = match mode {
                     BatchMode::Duplicate => {
-                        match duplicate_item(&source, kind, &target, &target_path, cancel, &report)
-                        {
+                        match duplicate_item(
+                            &operations,
+                            &source,
+                            kind,
+                            &target,
+                            &target_path,
+                            &transfer,
+                        ) {
                             Ok(receipt) => BatchStatus::PublishedAsSibling {
                                 copy: PublishedEntry {
                                     name: receipt.name,
@@ -1679,20 +2586,54 @@ fn many_job(
                                     .map(|name| target_path.join(name)),
                             },
                             Err(error) if error.cancelled() => BatchStatus::Cancelled,
+                            Err(CopyOperationError::NeedsReview(detail)) => {
+                                BatchStatus::Uncertain(detail)
+                            }
                             Err(error) => BatchStatus::Failed(error.message(&target_path)),
                         }
                     }
                     BatchMode::Transfer(_) if source.parent.identity() == target.identity() => {
                         BatchStatus::ExistingTarget
                     }
-                    BatchMode::Transfer(SelectionIntent::Cut) => {
-                        move_selected_item(&source, kind, &target, &target_path, cancel, &report)
-                    }
-                    BatchMode::Transfer(SelectionIntent::Copy) => {
-                        copy_selected_item(&source, kind, &target, &target_path, cancel, &report)
+                    BatchMode::Transfer(SelectionIntent::Cut) => move_selected_item(
+                        &operations,
+                        &source,
+                        kind,
+                        &target,
+                        &target_path,
+                        &transfer,
+                        reversal_scope,
+                    ),
+                    BatchMode::Transfer(SelectionIntent::Copy) => copy_selected_item(
+                        &operations,
+                        &source,
+                        kind,
+                        &target,
+                        &target_path,
+                        &transfer,
+                        reversal_scope,
+                    ),
+                    BatchMode::PickedFiles => {
+                        let result = copy_leaf(
+                            &operations,
+                            &source,
+                            kind,
+                            &target,
+                            &target_path,
+                            &transfer,
+                            copy_operations::ReversalScope::BatchMember,
+                        );
+                        // These files all use one parent and staging facility.
+                        stop = matches!(
+                            &result,
+                            Err(CopyFailure::NoPublication(
+                                CopyError::ParentChanged | CopyError::StagingUnavailable(_)
+                            ) | CopyFailure::Unavailable(_))
+                        );
+                        leaf_batch_status(&source, kind, result)
                     }
                 };
-                stop = matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
+                stop |= matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
                 (name, result)
             });
             let report = BatchCopyReport::from_operations(&target_path, verb, items)
@@ -1728,7 +2669,9 @@ pub(super) fn install(
     files.append(Some("属性（Alt+Enter）"), Some("win.item-properties"));
     files.append(Some("重命名…（F2）"), Some("win.rename"));
     files.append(Some("批量重命名…"), Some("win.batch-rename"));
-    files.append(Some("撤销重命名（Ctrl+Z）"), Some("win.undo-rename"));
+    files.append(Some("撤销文件操作（Ctrl+Z）"), Some("win.undo"));
+    files.append(Some("重做文件操作（Ctrl+Shift+Z）"), Some("win.redo"));
+    files.append(Some("撤销本窗口重命名"), Some("win.undo-rename"));
     crate::archive_ui::install(window, &archives, state, selection, status);
 
     tabs.append(Some("新建标签页（Ctrl+T）"), Some("win.new-tab"));
@@ -1769,6 +2712,7 @@ pub(super) fn install(
     crate::batch_copy_picker::install(window, state, buffer, status);
     transfers.append(Some("查看批量操作结果"), Some("win.batch-copy-result"));
     transfers.append(Some("查看复制记录"), Some("win.copy-journal"));
+    transfers.append(Some("查看文件操作记录"), Some("win.operation-history"));
     transfers.append(
         Some("查看本目录移动记录"),
         Some("win.move-intent-inventory"),
@@ -1826,7 +2770,7 @@ pub(super) fn install(
                     if let Some(work) = &browser.mutation
                         && let Some(transfer) = &work.copy
                     {
-                        transfer.cancel.cancel();
+                        transfer.request_cancel(jwm_file_ops::CancellationOrigin::User);
                         browser.wake.signal();
                         let text = match work.operation {
                             crate::archive_ui::EXTRACT => "正在取消解压…",
@@ -1902,7 +2846,8 @@ pub(super) fn install(
             (Key::x, false) => "win.cut-file",
             (Key::v, false) => "win.paste-file",
             (Key::v | Key::V, true) => "win.paste-as-copy",
-            (Key::z, false) => "win.undo-rename",
+            (Key::z | Key::Z, false) => "win.undo",
+            (Key::z | Key::Z, true) => "win.redo",
             _ => return glib::Propagation::Proceed,
         };
         let Some(window) = weak_window.upgrade() else {
@@ -1911,8 +2856,8 @@ pub(super) fn install(
         if crate::comparison::has_focus(&window) {
             return glib::Propagation::Proceed;
         }
-        let focus_guarded_move = delete
-            || action == "win.cut-file"
+        let needs_primary = delete
+            || matches!(action, "win.cut-file" | "win.undo" | "win.redo")
             || (action == "win.paste-file" && {
                 let clipboard = gtk::prelude::WidgetExt::display(&window).clipboard();
                 if system_transfer::owns(&clipboard) {
@@ -1941,7 +2886,7 @@ pub(super) fn install(
                 .is_some_and(|pane| pane.upcast_ref::<gtk::Widget>() == &widget);
             focused = widget.parent();
         }
-        if focus_guarded_move && !in_primary {
+        if needs_primary && !in_primary {
             return glib::Propagation::Proceed;
         }
         if gtk::prelude::WidgetExt::activate_action(&window, action, None).is_ok() {
@@ -1957,6 +2902,283 @@ pub(super) fn install(
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn generic_copy_receipts_refuse_replaced_outputs_before_recording_completion() {
+        use jwm_file_ops::{EffectState, OperationId, OperationState, OperationStore};
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, symlink},
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("jwm-copy-receipt-{}-{stamp}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let home = root.join("home");
+        let source_path = root.join("source");
+        let target_path = root.join("target");
+        for path in [&home, &source_path, &target_path] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        fs::write(source_path.join("source"), b"source").unwrap();
+        let metadata = fs::metadata(source_path.join("source")).unwrap();
+        let source = StashedCopy {
+            parent: Arc::new(DirectoryHandle::open(&source_path).unwrap()),
+            path: source_path,
+            name: "source".into(),
+            identity: FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        };
+        let target = DirectoryHandle::open(&target_path).unwrap();
+        let operations = copy_operations::Client::for_profile(&home, None);
+        let (wake, _receiver) = crate::wake::Wake::channel();
+        let control = crate::transfer_progress::Transfer::new(wake, "copy fixture".into());
+        let report = |phase| control.progress.update(phase);
+        for (index, kind) in [FileKind::Regular, FileKind::Directory, FileKind::Symlink]
+            .into_iter()
+            .enumerate()
+        {
+            let name = OsString::from(format!("output-{index}"));
+            let path = target_path.join(&name);
+            let held = target_path.join(format!("held-{index}"));
+            let create = |path: &Path| match kind {
+                FileKind::Directory => fs::DirBuilder::new().mode(0o700).create(path).unwrap(),
+                FileKind::Symlink => symlink("missing", path).unwrap(),
+                _ => fs::write(path, b"sentinel").unwrap(),
+            };
+            let result = journal_copy_publication(
+                &operations,
+                &source,
+                &target,
+                &target_path,
+                CopyJournalRequest {
+                    kind,
+                    operation: OperationKind::Duplicate,
+                    name: None,
+                },
+                &copy_operations::Transfer {
+                    cancel: &control.cancel,
+                    progress: &control.progress,
+                    report: &report,
+                },
+                |before_publish, _| {
+                    create(&held);
+                    let original = fs::symlink_metadata(&held).unwrap();
+                    before_publish(
+                        &name,
+                        FileIdentity {
+                            device: original.dev(),
+                            inode: original.ino(),
+                        },
+                    )
+                    .map_err(|error| {
+                        CopyOperationError::File(CopyError::PublicationCheckpoint(error))
+                    })?;
+                    fs::rename(&held, &path).unwrap();
+                    fs::rename(&path, &held).unwrap();
+                    create(&path);
+                    Ok(CopyPublication {
+                        value: (),
+                        output: jwm_file_ops::NamespaceOutput {
+                            name: name.clone(),
+                            identity: FileIdentity {
+                                device: original.dev(),
+                                inode: original.ino(),
+                            },
+                        },
+                        staging_remains: None,
+                    })
+                },
+            );
+            assert!(matches!(result, Err(CopyOperationError::NeedsReview(_))));
+            assert!(fs::symlink_metadata(path).is_ok());
+            assert!(fs::symlink_metadata(held).is_ok());
+        }
+        let state_root = jwm_file_core::open_files_state_root(Some(&home), None, false).unwrap();
+        let reader = OperationStore::open_existing(&state_root).unwrap().unwrap();
+        let records = reader.list(OperationId(0), 10).unwrap();
+        assert_eq!(records.len(), 3);
+        for record in records {
+            assert_eq!(record.state, OperationState::NeedsRecovery);
+            assert_eq!(record.effect, EffectState::Uncertain);
+            assert!(record.namespace_output.is_none());
+            assert_eq!(record.mutation_progress.publication_attempts, 1);
+            assert!(record.mutation_progress.publication_candidate.is_some());
+            assert!(record.detail.contains("实际目标"));
+        }
+    }
+
+    #[test]
+    fn journaled_cross_volume_move_retains_the_exact_source_recovery_hint() {
+        use jwm_file_ops::{EffectState, OperationId, OperationState, OperationStore};
+        use std::{
+            cell::Cell,
+            ffi::OsStr,
+            fs,
+            os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct Cleanup(PathBuf, PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture_name = format!("jwm-journaled-move-{}-{stamp}", std::process::id());
+        let root = std::env::temp_dir().join(&fixture_name);
+        let target_path = Path::new("/dev/shm").join(fixture_name);
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target_path)
+            .unwrap();
+        let _cleanup = Cleanup(root.clone(), target_path.clone());
+        let home = root.join("home");
+        let source_path = root.join("source");
+        for path in [&home, &source_path] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let name = OsStr::from_bytes(b"source-%\x80");
+        let original = source_path.join(name);
+        fs::write(&original, b"retained original").unwrap();
+        let metadata = fs::symlink_metadata(&original).unwrap();
+        let source = StashedCopy {
+            parent: Arc::new(DirectoryHandle::open(&source_path).unwrap()),
+            path: source_path.clone(),
+            name: name.into(),
+            identity: FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        };
+        let target = DirectoryHandle::open(&target_path).unwrap();
+        assert_ne!(source.parent.identity().device, target.identity().device);
+        let operations = copy_operations::Client::for_profile(&home, None);
+        let (wake, _receive) = crate::wake::Wake::channel();
+        let transfer = crate::transfer_progress::Transfer::new(wake, "move fixture".into());
+        let interrupted = Cell::new(false);
+        let report = |phase| {
+            transfer.progress.update(phase);
+            if phase == CopyProgress::Retiring && !interrupted.replace(true) {
+                fs::write(&original, b"new occupant").unwrap();
+                transfer.request_cancel(jwm_file_ops::CancellationOrigin::User);
+            }
+        };
+        let result = move_selected_item(
+            &operations,
+            &source,
+            FileKind::Regular,
+            &target,
+            &target_path,
+            &copy_operations::Transfer {
+                cancel: &transfer.cancel,
+                progress: &transfer.progress,
+                report: &report,
+            },
+            ReversalScope::Single,
+        );
+        let BatchStatus::Uncertain(message) = result else {
+            panic!("a published copy with retained source must require review");
+        };
+        assert!(interrupted.get());
+        let retirement = fs::read_dir(&source_path)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .as_bytes()
+                    .starts_with(b".jwm-files-move-")
+            })
+            .unwrap()
+            .join("item");
+        let hint = crate::trash_ui::display_path(retirement.as_os_str());
+        assert!(message.contains(&hint));
+        assert_eq!(fs::read(&retirement).unwrap(), b"retained original");
+        assert_eq!(fs::read(&original).unwrap(), b"new occupant");
+        assert_eq!(
+            fs::read(target_path.join(name)).unwrap(),
+            b"retained original"
+        );
+        let state_root = jwm_file_core::open_files_state_root(Some(&home), None, false).unwrap();
+        let reader = OperationStore::open_existing(&state_root).unwrap().unwrap();
+        let records = reader.list(OperationId(0), 10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].intent.kind, OperationKind::Move);
+        assert_eq!(records[0].state, OperationState::NeedsRecovery);
+        assert_eq!(records[0].effect, EffectState::Uncertain);
+        assert!(records[0].detail.contains(&hint));
+        let phase = &records[0].mutation_progress;
+        assert_eq!(phase.publication_attempts, 1);
+        let candidate = phase.publication_candidate.as_ref().unwrap();
+        assert_eq!(candidate.name, name);
+        let published = fs::symlink_metadata(target_path.join(name)).unwrap();
+        assert_eq!(
+            candidate.identity,
+            FileIdentity {
+                device: published.dev(),
+                inode: published.ino()
+            }
+        );
+        assert_eq!(phase.move_destination_synced.as_ref(), Some(candidate));
+        let saved_hold = phase.move_retirement.as_ref().unwrap();
+        assert_eq!(saved_hold.path, retirement);
+        assert_eq!(saved_hold.identity, source.identity);
+        assert_eq!(saved_hold.path.file_name(), Some(OsStr::new("item")));
+        let held = fs::symlink_metadata(&saved_hold.path).unwrap();
+        assert_eq!(
+            saved_hold.identity,
+            FileIdentity {
+                device: held.dev(),
+                inode: held.ino()
+            }
+        );
+        drop(reader);
+        let reader = OperationStore::open_existing(&state_root).unwrap().unwrap();
+        let reopened = reader.list(OperationId(0), 10).unwrap();
+        assert_eq!(reopened[0].mutation_progress, records[0].mutation_progress);
+    }
+
+    #[test]
+    fn unconfirmed_folder_drop_refreshes_the_held_child_and_keeps_the_outcome_uncertain() {
+        let child = FileIdentity {
+            device: 5,
+            inode: 19,
+        };
+        let result = copy_mutation(
+            Err(CopyFailure::NeedsReview("操作 #8 待核对".into())),
+            child,
+            MutationOutcome::FolderDrop {
+                identity: child,
+                tree: None,
+            },
+        );
+        assert!(matches!(
+            result,
+            Ok(MutationOutcome::CopyUnverified { detail, target })
+                if target == child && detail == "操作 #8 待核对"
+        ));
+    }
 
     #[test]
     #[ignore = "requires a private graphical display and clipboard"]

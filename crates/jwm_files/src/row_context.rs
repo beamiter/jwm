@@ -1,8 +1,15 @@
 //! Context actions are bound to the committed directory and selection.
-use crate::{context_scope::Scope, drop_copy_ui::RowDragView, row_model::FileRowModel};
+use crate::{
+    context_scope::Scope,
+    drop_copy_ui::{FolderRowTargets, RowDragView},
+    row_model::FileRowModel,
+};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::FileKind;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 fn clear(popup: &gtk::PopoverMenu) {
     popup.set_menu_model(None::<&gio::Menu>);
@@ -53,6 +60,23 @@ fn show(
     selection: &gtk::MultiSelection,
     popup: &gtk::PopoverMenu,
     anchor: gtk::gdk::Rectangle,
+) {
+    show_anchored(primary, state, model, selection, popup, anchor, None);
+}
+
+struct PointerAnchor {
+    live: Cell<bool>,
+    check: Box<dyn Fn() -> bool>,
+}
+
+fn show_anchored(
+    primary: &gtk::Widget,
+    state: &crate::Shared,
+    model: &FileRowModel,
+    selection: &gtk::MultiSelection,
+    popup: &gtk::PopoverMenu,
+    anchor: gtk::gdk::Rectangle,
+    pointer: Option<Rc<PointerAnchor>>,
 ) {
     let selected = selection.selection().copy();
     let (scope, kind, can_duplicate, can_open_tabs, archive_actions) = {
@@ -157,8 +181,16 @@ fn show(
             model.downgrade(),
             selection.downgrade(),
         );
-        let (scope, selected) = (scope.clone(), selected.clone());
+        let (scope, selected, pointer) = (scope.clone(), selected.clone(), pointer.clone());
         action.connect_activate(move |action, _| {
+            // Capture pointer authority before popdown retires its transient
+            // anchor. A retained action cannot be used again after dismissal.
+            let anchored = pointer
+                .as_ref()
+                .is_none_or(|anchor| anchor.live.replace(false) && (anchor.check)());
+            if !anchored {
+                return;
+            }
             if let Some(popup) = popup.upgrade() {
                 popup.popdown();
             }
@@ -180,7 +212,7 @@ fn show(
                     && selected.equals(&selection.selection())
                     && selection.model().as_ref() == Some(model.upcast_ref())
             };
-            if current {
+            if current && anchored && pointer.as_ref().is_none_or(|anchor| (anchor.check)()) {
                 let _ = primary.activate_action(&format!("win.{}", action.name()), None);
             }
         });
@@ -334,6 +366,276 @@ pub(crate) fn install(
     cleanup_on_destroy(child, current);
 }
 
+struct GridAnchorWatch {
+    item: glib::WeakRef<gtk::ListItem>,
+    child: glib::WeakRef<gtk::Widget>,
+    item_notify: glib::SignalHandlerId,
+    position_notify: glib::SignalHandlerId,
+    unmap: glib::SignalHandlerId,
+    authority: Rc<PointerAnchor>,
+}
+
+impl GridAnchorWatch {
+    fn disconnect(self) {
+        self.authority.live.set(false);
+        if let Some(item) = self.item.upgrade() {
+            item.disconnect(self.item_notify);
+            item.disconnect(self.position_notify);
+        }
+        if let Some(child) = self.child.upgrade() {
+            child.disconnect(self.unmap);
+        }
+    }
+}
+
+type GridMenu = Rc<RefCell<Option<gtk::PopoverMenu>>>;
+type GridWatch = Rc<RefCell<Option<GridAnchorWatch>>>;
+
+fn retire_grid_menu(current: &GridMenu, watch: &GridWatch, popdown: bool) {
+    let previous = watch.take();
+    if let Some(previous) = previous {
+        previous.disconnect();
+    }
+    let popup = current.borrow().clone();
+    if let Some(popup) = popup {
+        if popdown {
+            popup.popdown();
+        }
+        // A synchronous close observer may already have opened another anchor.
+        if watch.borrow().is_some() {
+            return;
+        }
+        clear(&popup);
+        if popup.parent().is_some() {
+            popup.unparent();
+        }
+    }
+}
+
+/// One pointer controller and one lazily allocated menu for the primary grid.
+/// The registry maps only exact, currently bound tile children to list items.
+pub(crate) fn install_grid(
+    view: &gtk::GridView,
+    model: &FileRowModel,
+    browser: RowDragView,
+    rows: Rc<FolderRowTargets>,
+) {
+    let current: GridMenu = Rc::new(RefCell::new(None));
+    let watch: GridWatch = Rc::new(RefCell::new(None));
+    view.connect_unmap({
+        let (current, watch) = (current.clone(), watch.clone());
+        move |_| retire_grid_menu(&current, &watch, true)
+    });
+    view.connect_model_notify({
+        let (current, watch) = (current.clone(), watch.clone());
+        move |_| retire_grid_menu(&current, &watch, true)
+    });
+    model.connect_items_changed({
+        let (current, watch) = (Rc::downgrade(&current), Rc::downgrade(&watch));
+        move |_, _, _, _| {
+            if let (Some(current), Some(watch)) = (current.upgrade(), watch.upgrade()) {
+                retire_grid_menu(&current, &watch, true);
+            }
+        }
+    });
+    view.connect_destroy({
+        let (current, watch) = (current.clone(), watch.clone());
+        move |_| {
+            retire_grid_menu(&current, &watch, true);
+            current.take();
+        }
+    });
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    gesture.connect_pressed({
+        let (view, model) = (view.downgrade(), model.downgrade());
+        move |gesture, _, x, y| {
+            let (Some(view), Some(model), Some(state)) =
+                (view.upgrade(), model.upgrade(), browser.borrow().upgrade())
+            else {
+                return;
+            };
+            let Some(selection) = view.model().and_downcast::<gtk::MultiSelection>() else {
+                return;
+            };
+            let Some(item) = rows.at(view.upcast_ref(), x, y) else {
+                return;
+            };
+            let (Some(child), Some(bound)) = (item.child(), item.item()) else {
+                return;
+            };
+            let position = item.position();
+            let scope = {
+                let browser = state.borrow();
+                let Some(scope) = Scope::observe(&browser, &model) else {
+                    return;
+                };
+                if !view.is_mapped()
+                    || !child.is_mapped()
+                    || selection.model().as_ref() != Some(model.upcast_ref())
+                    || model.item(position).as_ref() != Some(&bound)
+                    || position as usize >= browser.entries.len()
+                {
+                    return;
+                }
+                Rc::new(scope)
+            };
+            let authority = Rc::new(PointerAnchor {
+                live: Cell::new(true),
+                check: Box::new({
+                    let (view, model, state, selection, item, child, bound) = (
+                        view.downgrade(),
+                        model.downgrade(),
+                        Rc::downgrade(&state),
+                        selection.downgrade(),
+                        item.downgrade(),
+                        child.downgrade(),
+                        bound.downgrade(),
+                    );
+                    move || {
+                        let (
+                            Some(view),
+                            Some(model),
+                            Some(state),
+                            Some(selection),
+                            Some(item),
+                            Some(child),
+                            Some(bound),
+                        ) = (
+                            view.upgrade(),
+                            model.upgrade(),
+                            state.upgrade(),
+                            selection.upgrade(),
+                            item.upgrade(),
+                            child.upgrade(),
+                            bound.upgrade(),
+                        )
+                        else {
+                            return false;
+                        };
+                        view.is_mapped()
+                            && child.is_mapped()
+                            && child.is_ancestor(&view)
+                            && view.model().as_ref() == Some(selection.upcast_ref())
+                            && selection.model().as_ref() == Some(model.upcast_ref())
+                            && item.position() == position
+                            && item.child().as_ref() == Some(&child)
+                            && item.item().as_ref() == Some(&bound)
+                            && model.item(position).as_ref() == Some(&bound)
+                            && Scope::observe(&state.borrow(), &model)
+                                .is_some_and(|current| scope.matches(&current))
+                    }
+                }),
+            });
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            retire_grid_menu(&current, &watch, true);
+            view.grab_focus();
+            if !selection.is_selected(position) {
+                selection.select_item(position, true);
+            }
+            if !(authority.check)() {
+                return;
+            }
+            let Some(point) =
+                view.compute_point(&child, &gtk::graphene::Point::new(x as f32, y as f32))
+            else {
+                return;
+            };
+            let existing = current.borrow().clone();
+            let popup = if let Some(popup) = existing {
+                popup
+            } else {
+                let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+                popup.set_widget_name("jwm-files-row-menu");
+                popup.connect_closed({
+                    let (current, watch) = (Rc::downgrade(&current), Rc::downgrade(&watch));
+                    move |popup| {
+                        let expected = watch.upgrade().and_then(|watch| {
+                            watch
+                                .borrow()
+                                .as_ref()
+                                .map(|anchor| anchor.authority.clone())
+                        });
+                        // Retire authority synchronously, but leave GTK hierarchy
+                        // cleanup until the closed emission has fully unwound.
+                        if let Some(expected) = &expected {
+                            expected.live.set(false);
+                        }
+                        let popup = popup.downgrade();
+                        let (current, watch) = (current.clone(), watch.clone());
+                        glib::idle_add_local_once(move || {
+                            let (Some(popup), Some(current), Some(watch)) =
+                                (popup.upgrade(), current.upgrade(), watch.upgrade())
+                            else {
+                                return;
+                            };
+                            let same = match (expected.as_ref(), watch.borrow().as_ref()) {
+                                (Some(expected), Some(active)) => {
+                                    Rc::ptr_eq(expected, &active.authority)
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if same && !popup.is_visible() {
+                                retire_grid_menu(&current, &watch, false);
+                            }
+                        });
+                    }
+                });
+                current.replace(Some(popup.clone()));
+                popup
+            };
+            popup.set_parent(&child);
+            if !(authority.check)() {
+                retire_grid_menu(&current, &watch, true);
+                return;
+            }
+            let dismiss = {
+                let (current, watch) = (Rc::downgrade(&current), Rc::downgrade(&watch));
+                move || {
+                    if let (Some(current), Some(watch)) = (current.upgrade(), watch.upgrade()) {
+                        retire_grid_menu(&current, &watch, true);
+                    }
+                }
+            };
+            let item_notify = item.connect_item_notify({
+                let dismiss = dismiss.clone();
+                move |_| dismiss()
+            });
+            let position_notify = item.connect_notify_local(Some("position"), {
+                let dismiss = dismiss.clone();
+                move |_, _| dismiss()
+            });
+            let unmap = child.connect_unmap({
+                let dismiss = dismiss.clone();
+                move |_| dismiss()
+            });
+            watch.replace(Some(GridAnchorWatch {
+                item: item.downgrade(),
+                child: child.downgrade(),
+                item_notify,
+                position_notify,
+                unmap,
+                authority: authority.clone(),
+            }));
+            show_anchored(
+                view.upcast_ref(),
+                &state,
+                &model,
+                &selection,
+                &popup,
+                gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                Some(authority),
+            );
+            if popup.menu_model().is_none() {
+                retire_grid_menu(&current, &watch, true);
+            }
+        }
+    });
+    view.add_controller(gesture);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,37 +713,47 @@ mod tests {
         eprintln!("native row context: locating primary row {name:?}");
         let mut pointer = None;
         until(|| {
-            pointer = descendants(window.upcast_ref())
-                .into_iter()
-                .find_map(|widget| {
-                    let label = widget.downcast::<gtk::Label>().ok()?;
-                    // The comparison pane can contain the same filename.
-                    if !label.is_mapped()
-                        || label.text() != name
-                        || super::selection(label.upcast_ref()).is_none()
-                    {
-                        return None;
-                    }
-                    let bounds = label.compute_bounds(window)?;
-                    if bounds.width() <= 8.0 || bounds.height() <= 8.0 {
-                        return None;
-                    }
-                    let x = f64::from(bounds.x() + bounds.width() / 2.0);
-                    let y = f64::from(bounds.y() + bounds.height() / 2.0);
-                    if window.pick(x, y, gtk::PickFlags::DEFAULT).as_ref()
-                        != Some(label.upcast_ref::<gtk::Widget>())
-                    {
-                        return None;
-                    }
-                    // XTest addresses the native surface, not GtkWindow widgets.
-                    let (tx, ty) = window.surface_transform();
-                    let point = ((x - tx).round() as i32, (y - ty).round() as i32);
-                    eprintln!(
-                        "native row context target {name:?}: bounds={bounds:?}, \
+            if !window.is_active() {
+                return false;
+            }
+            let Some(view) = descendants(window.upcast_ref()).into_iter().find(|widget| {
+                matches!(
+                    widget.widget_name().as_str(),
+                    "jwm-files-list" | "jwm-files-grid"
+                ) && widget.is_mapped()
+            }) else {
+                return false;
+            };
+            pointer = descendants(&view).into_iter().find_map(|widget| {
+                let label = widget.downcast::<gtk::Label>().ok()?;
+                // The comparison pane can contain the same filename.
+                if !label.is_mapped()
+                    || label.text() != name
+                    || super::selection(label.upcast_ref()).is_none()
+                    || !crate::visible_in_file_view(label.upcast_ref(), &view)
+                {
+                    return None;
+                }
+                let bounds = label.compute_bounds(window)?;
+                if bounds.width() <= 8.0 || bounds.height() <= 8.0 {
+                    return None;
+                }
+                let x = f64::from(bounds.x() + bounds.width() / 2.0);
+                let y = f64::from(bounds.y() + bounds.height() / 2.0);
+                if window.pick(x, y, gtk::PickFlags::DEFAULT).as_ref()
+                    != Some(label.upcast_ref::<gtk::Widget>())
+                {
+                    return None;
+                }
+                // XTest addresses the native surface, not GtkWindow widgets.
+                let (tx, ty) = window.surface_transform();
+                let point = ((x - tx).round() as i32, (y - ty).round() as i32);
+                eprintln!(
+                    "native row context target {name:?}: bounds={bounds:?}, \
                          surface_transform=({tx}, {ty}), surface_point={point:?}"
-                    );
-                    Some(point)
-                });
+                );
+                Some(point)
+            });
             pointer.is_some()
         });
         let (x, y) = pointer.unwrap();

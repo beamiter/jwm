@@ -13,6 +13,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -257,6 +258,7 @@ fn show_item_properties(
     paths: Vec<PathBuf>,
     startup: String,
     invocation: gio::DBusMethodInvocation,
+    operations: Arc<crate::copy_operations::Client>,
 ) {
     if paths.iter().any(|path| device_release::is_preparing(path)) {
         invocation.return_dbus_error(
@@ -327,7 +329,7 @@ fn show_item_properties(
         let parent = app
             .active_window()
             .filter(|window| window.is::<gtk::ApplicationWindow>());
-        if !crate::properties_ui::show_resolved(&app, parent.as_ref(), items) {
+        if !crate::properties_ui::show_resolved(&app, parent.as_ref(), items, operations) {
             invocation.return_dbus_error(
                 "org.freedesktop.DBus.Error.LimitsExceeded",
                 "Too many properties windows",
@@ -508,7 +510,14 @@ fn start_binding(
                         }
                     };
                     if method == "ShowItemProperties" {
-                        show_item_properties(&app, &active, paths, startup, invocation);
+                        show_item_properties(
+                            &app,
+                            &active,
+                            paths,
+                            startup,
+                            invocation,
+                            copy_buffer.operations(&home),
+                        );
                         return;
                     }
                     let previous_windows = app.windows();

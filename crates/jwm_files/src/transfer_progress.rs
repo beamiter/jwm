@@ -1,6 +1,7 @@
 use crate::wake::Wake;
 use gtk4::{self as gtk, glib, prelude::*};
 use jwm_file_core::{Cancellation, CopyProgress};
+use jwm_file_ops::CancellationOrigin;
 use std::{
     cell::Cell,
     mem::discriminant,
@@ -17,6 +18,7 @@ struct Snapshot {
 struct Published {
     latest: Snapshot,
     notified_at: Instant,
+    cancellation_origin: Option<CancellationOrigin>,
 }
 
 pub(super) struct Transfer {
@@ -34,6 +36,7 @@ impl Transfer {
                     phase: CopyProgress::Preparing,
                 },
                 notified_at: Instant::now(),
+                cancellation_origin: None,
             })),
             wake,
         };
@@ -44,6 +47,16 @@ impl Transfer {
             progress,
         }
     }
+
+    pub(super) fn request_cancel(&self, origin: CancellationOrigin) {
+        self.progress
+            .published
+            .lock()
+            .expect("transfer progress poisoned")
+            .cancellation_origin
+            .get_or_insert(origin);
+        self.cancel.cancel();
+    }
 }
 
 #[derive(Clone)]
@@ -53,6 +66,14 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub(super) fn cancellation_origin(&self) -> CancellationOrigin {
+        self.published
+            .lock()
+            .expect("transfer progress poisoned")
+            .cancellation_origin
+            .unwrap_or(CancellationOrigin::System)
+    }
+
     pub(super) fn update(&self, phase: CopyProgress) {
         self.publish(Snapshot { item: None, phase });
     }
@@ -118,6 +139,11 @@ impl Panel {
             cancel,
             shown: Cell::new(None),
         }
+    }
+
+    pub(super) fn connect_cancel(&self, cancel: impl Fn() + 'static) {
+        self.cancel.set_action_name(None);
+        self.cancel.connect_clicked(move |_| cancel());
     }
 
     pub(super) fn update(&self, transfer: Option<(&Transfer, &'static str)>) {
@@ -190,6 +216,17 @@ fn status_text(snapshot: Snapshot, cancelling: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_cancellation_origin_survives_later_window_teardown() {
+        let (wake, _receive) = Wake::channel();
+        let transfer = Transfer::new(wake, String::new());
+        let reader = transfer.progress.clone();
+        transfer.request_cancel(CancellationOrigin::User);
+        transfer.request_cancel(CancellationOrigin::System);
+        assert!(transfer.cancel.check().is_err());
+        assert_eq!(reader.cancellation_origin(), CancellationOrigin::User);
+    }
 
     #[test]
     fn coalesced_byte_updates_keep_the_latest_batch_item_and_phase() {

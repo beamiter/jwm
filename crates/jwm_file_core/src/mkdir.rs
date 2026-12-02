@@ -1,5 +1,5 @@
 use crate::{FileIdentity, FileKind};
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -13,6 +13,12 @@ use std::path::{Component, Path, PathBuf};
 pub struct DirectoryHandle {
     pub(crate) fd: OwnedFd,
     identity: FileIdentity,
+}
+
+impl AsFd for DirectoryHandle {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 /// Held observations of a listed regular document or a link to one. These
@@ -272,7 +278,9 @@ impl DirectoryHandle {
         displayed_path: &Path,
         name: &OsStr,
     ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
-        self.create_directory_then_sync(displayed_path, name, Self::sync_entries)
+        self.create_directory_then_sync(displayed_path, name, |parent| {
+            parent.sync_created_child(displayed_path, name, FileType::Directory)
+        })
     }
 
     fn create_directory_then_sync(
@@ -288,7 +296,9 @@ impl DirectoryHandle {
         })
     }
 
-    fn sync_entries(&self) -> io::Result<()> {
+    /// Sync this held directory's namespace on an operation worker. Success
+    /// concerns the held directory, independent of its current pathname.
+    pub fn sync_entries(&self) -> io::Result<()> {
         // The held fd can be O_PATH; reopen "." relative to it for fsync.
         let fd = fs::openat(
             &self.fd,
@@ -297,6 +307,23 @@ impl DirectoryHandle {
             Mode::empty(),
         )?;
         fs::fsync(&fd)?;
+        Ok(())
+    }
+
+    fn sync_created_child(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+        kind: FileType,
+    ) -> io::Result<()> {
+        self.sync_entries()?;
+        if Self::open(displayed_path)?.identity() != self.identity() {
+            return Err(io::Error::other("creation parent changed"));
+        }
+        let named = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(named.st_mode) != kind {
+            return Err(io::Error::other("created entry changed type"));
+        }
         Ok(())
     }
 
@@ -351,18 +378,58 @@ impl DirectoryHandle {
     /// Create a single empty regular file relative to this pinned handle.
     /// Never overwrites an existing entry or follows a dangling symlink.
     pub fn create_file(&self, name: &OsStr) -> Result<(), MakeDirectoryError> {
+        self.open_new_file(name)?;
+        Ok(())
+    }
+
+    fn open_new_file(&self, name: &OsStr) -> Result<OwnedFd, MakeDirectoryError> {
         if !single_name(name) {
             return Err(MakeDirectoryError::InvalidName);
         }
         let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
-        let _fd = fs::openat(
+        fs::openat(
             &self.fd,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode,
         )
-        .map_err(|e| MakeDirectoryError::Io(e.into()))?;
-        Ok(())
+        .map_err(|e| MakeDirectoryError::Io(e.into()))
+    }
+
+    /// Create a single empty file and keep its original descriptor through
+    /// inode and namespace sync and the exact-name check.
+    pub fn create_file_recorded_at(
+        &self,
+        displayed_path: &Path,
+        name: &OsStr,
+    ) -> Result<(MakeDirectoryOutcome, Option<FileIdentity>), MakeDirectoryError> {
+        let current = Self::open(displayed_path).map_err(MakeDirectoryError::Io)?;
+        if current.identity() != self.identity() {
+            return Err(MakeDirectoryError::ParentChanged);
+        }
+        let created = self.open_new_file(name)?;
+        let checked = (|| -> io::Result<FileIdentity> {
+            fs::fsync(&created)?;
+            self.sync_entries()?;
+            if Self::open(displayed_path)?.identity() != self.identity() {
+                return Err(io::Error::other("creation parent changed"));
+            }
+            let held = fs::fstat(&created)?;
+            let named = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
+                || (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+            {
+                return Err(io::Error::other("new file changed before verification"));
+            }
+            Ok(FileIdentity {
+                device: held.st_dev,
+                inode: held.st_ino,
+            })
+        })();
+        Ok(match checked {
+            Ok(identity) => (MakeDirectoryOutcome::Created, Some(identity)),
+            Err(error) => (MakeDirectoryOutcome::CreatedSyncUnconfirmed(error), None),
+        })
     }
 
     /// Require the displayed path to still resolve to this directory before
@@ -389,10 +456,20 @@ impl DirectoryHandle {
         target: &OsStr,
     ) -> Result<MakeDirectoryOutcome, MakeDirectoryError> {
         self.create_symlink_at(displayed_path, name, target)?;
-        Ok(match self.sync_entries() {
-            Ok(()) => MakeDirectoryOutcome::Created,
-            Err(error) => MakeDirectoryOutcome::CreatedSyncUnconfirmed(error),
-        })
+        Ok(
+            match self
+                .sync_created_child(displayed_path, name, FileType::Symlink)
+                .and_then(|()| {
+                    let current = fs::readlinkat(&self.fd, name, Vec::new())?;
+                    if current.as_bytes() != target.as_bytes() {
+                        return Err(io::Error::other("created link target changed"));
+                    }
+                    Ok(())
+                }) {
+                Ok(()) => MakeDirectoryOutcome::Created,
+                Err(error) => MakeDirectoryOutcome::CreatedSyncUnconfirmed(error),
+            },
+        )
     }
 
     /// Create a single symbolic link relative to this pinned handle.

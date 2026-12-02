@@ -1,0 +1,33 @@
+{
+  "revision": "a60f472e656766a834d6f904ca3fe04bd89266b2",
+  "binary_path": "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+  "binary_sha256": "4e4d38b6c57d199edb23ec12ad0aa4c09f60177128333d186806fa2d5ef2fadd",
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "build",
+    "--manifest-path",
+    "crates/jwm_file_ops/Cargo.toml",
+    "--locked",
+    "--release",
+    "--features",
+    "copy-benchmark",
+    "--example",
+    "copy_throughput"
+  ],
+  "build_profile": "release",
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0\nLLVM version: 21.1.3",
+  "cargo": "cargo 1.92.0 (344c4567c 2025-10-21)",
+  "kernel": "6.8.0-149-generic",
+  "gtk": "4.6.9",
+  "logical_cpus": 32,
+  "worker_cpu_affinity": [
+    8
+  ],
+  "storage_device": "SAMSUNG MZVL22T0HBLB-00BH1",
+  "cargo_lock_sha256": "32192e1248056fb5cbb360244f773bf4024dfe6388da4118207f5dc0d81b7b8a",
+  "arms": {
+    "baseline": "same durable resumable operation service with copy proof disabled",
+    "reversible": "same service with ordinary GTK copy proof enabled"
+  }
+}

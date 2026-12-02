@@ -135,7 +135,8 @@ fn prepare_with(
     let root = private_dir(&parent, ROOT)?;
     // One source may have several historical slots. Coordinate on the root,
     // not a slot number. Readers remain independent and non-mutating.
-    fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
+    let _guard =
+        crate::scoped_flock::ScopedFlock::lock(&root, FlockOperation::NonBlockingLockExclusive)?;
     named_is(&parent_at(source, displayed_source)?, ROOT, &root)?;
     endpoint(&parent, &intent.source_name, intent.source_file)?;
     for slot in 0..MOVE_INTENT_SLOTS {

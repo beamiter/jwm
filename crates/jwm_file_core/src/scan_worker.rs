@@ -1220,6 +1220,221 @@ mod tests {
     }
 
     #[test]
+    fn thousand_consecutive_switches_keep_only_latest_preview_and_final_with_bounded_io() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Counts {
+            calls: AtomicUsize,
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            previews: AtomicUsize,
+            late_previews: AtomicUsize,
+            finals: AtomicUsize,
+        }
+        struct Uncancellable {
+            counts: Arc<Counts>,
+            started: Sender<(Location, ListOptions)>,
+            release: Mutex<Receiver<()>>,
+        }
+        fn row(location: &Location, name: &str) -> FileEntry {
+            let Location::Local(directory) = location;
+            FileEntry {
+                location: Location::Local(directory.join(name)),
+                name: name.into(),
+                kind: crate::FileKind::Regular,
+                identity: None,
+                bytes: Some(1),
+                modified: None,
+            }
+        }
+        impl FileProvider for Uncancellable {
+            fn list(
+                &self,
+                _: &Location,
+                _: ListOptions,
+                _: &Cancellation,
+            ) -> Result<DirectorySnapshot, ListError> {
+                unreachable!("the acceptance must exercise progressive production dispatch")
+            }
+            fn list_with_preview(
+                &self,
+                location: &Location,
+                options: ListOptions,
+                cancel: &Cancellation,
+                publish: &mut dyn FnMut(Vec<FileEntry>),
+            ) -> Result<DirectorySnapshot, ListError> {
+                let active = self.counts.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.counts.peak.fetch_max(active, Ordering::SeqCst);
+                let call = self.counts.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(
+                    call <= 2,
+                    "a superseded pending request reached the provider"
+                );
+                let entries = vec![row(location, if call == 1 { "obsolete" } else { "latest" })];
+                self.counts.previews.fetch_add(1, Ordering::SeqCst);
+                publish(entries.clone());
+                self.started.send((location.clone(), options)).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                if call == 1 {
+                    assert!(
+                        cancel.check().is_err(),
+                        "the obsolete active scan was not cancelled"
+                    );
+                    // A blocked filesystem may still deliver both after cancellation.
+                    self.counts.late_previews.fetch_add(1, Ordering::SeqCst);
+                    publish(entries.clone());
+                }
+                self.counts.finals.fetch_add(1, Ordering::SeqCst);
+                self.counts.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(DirectorySnapshot {
+                    location: location.clone(),
+                    entries,
+                    skipped_entries: 0,
+                    #[cfg(target_os = "linux")]
+                    local_parent: None,
+                    #[cfg(target_os = "linux")]
+                    local_watch: None,
+                    #[cfg(target_os = "linux")]
+                    storage_space: None,
+                })
+            }
+        }
+
+        let counts = Arc::new(Counts::default());
+        let (started, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (notify, notifications) = mpsc::channel();
+        let worker = ScanWorker::start_progressive_notifying(
+            Uncancellable {
+                counts: counts.clone(),
+                started,
+                release: Mutex::new(blocked),
+            },
+            move || {
+                let _ = notify.send(());
+            },
+        )
+        .unwrap();
+        // Release blocked fixture calls even if an acceptance assertion panics.
+        struct ReleaseOnDrop(Sender<()>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.0.send(());
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(release.clone());
+        let first_location = Location::Local("directory-a".into());
+        let first = worker.submit(first_location.clone(), ListOptions::default());
+        assert_eq!(
+            calls.recv_timeout(Duration::from_secs(10)).unwrap().0,
+            first_location
+        );
+        notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            worker.shared.0.lock().unwrap().preview.as_ref().unwrap().id,
+            first
+        );
+
+        let mut last = first;
+        for switch in 1..=1_000 {
+            let destination = Location::Local(
+                if switch % 2 == 0 {
+                    "directory-a"
+                } else {
+                    "directory-b"
+                }
+                .into(),
+            );
+            last = worker.submit(
+                destination.clone(),
+                ListOptions {
+                    show_hidden: switch % 2 == 0,
+                },
+            );
+            assert_eq!(last.0, first.0 + switch);
+            assert!(
+                worker.take_preview().is_none(),
+                "obsolete preview became visible at switch {switch}"
+            );
+            assert!(
+                worker.take_reply_for_commit().is_none(),
+                "obsolete final became visible at switch {switch}"
+            );
+            let state = worker.shared.0.lock().unwrap();
+            let pending = state
+                .pending
+                .as_ref()
+                .expect("the latest request must replace the pending slot");
+            assert_eq!(pending.id, last);
+            assert!(
+                matches!(&pending.target, ScanTarget::Location(location) if location == &destination)
+            );
+            assert!(state.active.as_ref().unwrap().check().is_err());
+            assert!(state.preview.is_none());
+            assert!(state.ready.is_none());
+            assert_eq!(counts.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.active.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(last.0, first.0 + 1_000);
+        assert!(notifications.try_recv().is_err());
+        release.send(()).unwrap();
+        let (location, options) = calls.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The pathname is revisited, so pathname equality cannot fence this scan.
+        assert_eq!(location, first_location);
+        assert!(options.show_hidden);
+        notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+        let preview = worker
+            .take_preview()
+            .expect("latest progressive rows missing");
+        assert_eq!(preview.id, last);
+        assert_eq!(preview.entries, vec![row(&first_location, "latest")]);
+        assert!(worker.take_reply_for_commit().is_none());
+        assert!(
+            notifications.try_recv().is_err(),
+            "obsolete late publication triggered a visible notification"
+        );
+        assert_eq!(counts.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.active.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.late_previews.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.finals.load(Ordering::SeqCst), 1);
+
+        release.send(()).unwrap();
+        notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (reply, commit) = worker
+            .take_reply_for_commit()
+            .expect("latest final missing");
+        assert_eq!(reply.id, last);
+        let snapshot = reply.result.unwrap();
+        assert_eq!(snapshot.location, first_location);
+        assert_eq!(snapshot.entries, vec![row(&snapshot.location, "latest")]);
+        commit.commit();
+        assert!(worker.take_preview().is_none());
+        assert!(worker.take_reply_for_commit().is_none());
+        assert!(notifications.try_recv().is_err());
+        // Fence coordinator cleanup so the exact provider-call count is not
+        // merely a sampling-time observation before an extra queued call.
+        worker
+            .release_directory()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(counts.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.previews.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.finals.load(Ordering::SeqCst), 2);
+        println!(
+            "FILES-006 core scope=coordinator-fixture switches=1000 navigation_generations=1001 provider_calls=2 active_peak=1 pending_peak=1 stale_queued_preview=0 stale_late_preview=0 stale_final=0 accepted_preview=1 accepted_final=1 same_path_revisit=true"
+        );
+    }
+
+    #[test]
     fn ordered_requests_sort_on_worker_and_discard_the_prior_generation_without_a_preview() {
         struct OrderedProvider {
             started: Sender<()>,

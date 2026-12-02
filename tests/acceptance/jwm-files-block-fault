@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script=$(realpath -- "$0")
+repo=$(realpath -- "$(dirname -- "$script")/../..")
+source_paths=(crates/jwm_file_core crates/jwm_file_ops tests/acceptance/jwm-files-block-fault)
+
+test_selector() {
+    case $1 in
+        regular-unlink) echo move_regular_unlink_acceptance::pending_regular_unlink_refuses_offline_block_target_then_recovers_after_online ;;
+        symlink-unlink) echo move_symlink_acceptance::pending_symlink_unlink_refuses_offline_block_target_then_recovers_after_online ;;
+        folder-hardlink-unlink) echo hardlink_transfer_acceptance::pending_hardlink_unlink_recovers_after_block_target_reconnect ;;
+        *) return 2 ;;
+    esac
+}
+
+source_digest() {
+    git ls-files -z --cached --others --exclude-standard -- "${source_paths[@]}" |
+        sort -zu | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1
+}
+
+profile_path() {
+    [[ $1 =~ ^/tmp/jwm-files-block-fault\.[a-zA-Z0-9]{6}$ ]]
+    test "$(realpath -- "$1")" = "$1"
+}
+
+current_table() {
+    sudo -n dmsetup table "$1" | sed 's/[[:space:]]*$//'
+}
+
+transition() {
+    local action=$1 profile=$JWM_FILES_BLOCK_FAULT_PROFILE
+    profile_path "$profile"
+    local properties=()
+    mapfile -t properties < "$profile/block-properties"
+    local name=${properties[0]} loop=${properties[1]} sectors=${properties[2]} backing=${properties[3]}
+    [[ $name == "jwm-files-block-${profile##*.}" && $loop =~ ^/dev/loop[0-9]+$ ]]
+    [[ $sectors =~ ^[0-9]+$ && $backing =~ ^[0-9]+:[0-9]+$ ]]
+    test "$(sudo -n losetup -n -O BACK-FILE "$loop")" = "$profile/scratch.ext4"
+    local device="/dev/mapper/$name" mount_path="$profile/target"
+    local online="0 $sectors linear $backing 0" offline="0 $sectors error"
+    if [[ $action == offline ]]; then
+        test "$(current_table "$name")" = "$online"
+        test "$(findmnt -n -o SOURCE -M "$mount_path")" = "$device"
+        sudo -n umount -- "$mount_path"
+        sudo -n dmsetup suspend "$name"
+        sudo -n dmsetup reload "$name" --table "$offline"
+        sudo -n dmsetup resume "$name"
+        test "$(current_table "$name")" = "$offline"
+        local read_result
+        if read_result=$(sudo -n env LC_ALL=C dd if="$device" of=/dev/null bs=4096 count=1 iflag=direct 2>&1); then
+            return 1
+        fi
+        printf '%s\n' "$read_result" > "$profile/offline-read.log"
+        grep -F 'Input/output error' "$profile/offline-read.log"
+    else
+        test "$(current_table "$name")" = "$offline"
+        sudo -n dmsetup suspend "$name"
+        sudo -n dmsetup reload "$name" --table "$online"
+        sudo -n dmsetup resume "$name"
+        test "$(current_table "$name")" = "$online"
+        sudo -n mount -o nodev,nosuid,noexec -t ext4 -- "$device" "$mount_path"
+        findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$mount_path"
+    fi
+}
+
+run_in_namespace() (
+    profile=$1 actor=$2 loop='' device='' status=0
+    umask 0077
+    profile_path "$profile"
+    test "$(id -u)" -eq 0
+    test "$(id -u "$actor")" -ne 0
+    test "$(readlink /proc/self/ns/mnt)" != "$3"
+    selector=$(test_selector "$4")
+    name="jwm-files-block-${profile##*.}" mount_path="$profile/target" image="$profile/scratch.ext4"
+    test ! -e "$image"
+    mkdir -m 0700 "$mount_path"
+    truncate -s 192M "$image"
+    cleanup() {
+        status=$?
+        trap - EXIT
+        if mountpoint -q -- "$mount_path"; then umount -- "$mount_path" || status=1; fi
+        if [[ -n $device ]]; then dmsetup remove --retry "$name" || status=1; fi
+        if [[ -n $loop ]]; then losetup -d "$loop" || status=1; fi
+        if [[ -z $loop || -z $(losetup -j "$image") ]]; then
+            rm -f -- "$image" || status=1
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    loop=$(losetup --find --show --nooverlap "$image")
+    test "$(losetup -n -O BACK-FILE "$loop")" = "$image"
+    sectors=$(blockdev --getsz "$loop")
+    backing=$(lsblk -dn -o MAJ:MIN "$loop" | tr -d ' ')
+    table="0 $sectors linear $backing 0"
+    dmsetup create "$name" --table "$table"
+    device="/dev/mapper/$name"
+    test "$(dmsetup table "$name")" = "$table"
+    mkfs.ext4 -q -F "$device"
+    mount -o nodev,nosuid,noexec -t ext4 -- "$device" "$mount_path"
+    chown -- "$actor" "$mount_path"
+    chmod 0700 "$mount_path"
+    printf '%s\n' "$name" "$loop" "$sectors" "$backing" > "$profile/block-properties"
+    chown -- "$actor" "$profile/block-properties"
+    findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$mount_path"
+    runuser -u "$actor" -- env \
+        JWM_FILES_BLOCK_FAULT_PROFILE="$profile" \
+        JWM_FILES_BLOCK_FAULT_MOUNT="$mount_path" \
+        JWM_FILES_BLOCK_FAULT_CONTROL="$script" \
+        JWM_REGULAR_UNLINK_BLOCK_TARGET="$mount_path" \
+        JWM_REGULAR_UNLINK_BLOCK_CONTROL="$script" \
+        "$profile/test-binary" --exact "$selector" --ignored --nocapture
+)
+
+case ${1-} in
+    --run-in-namespace) run_in_namespace "$2" "$3" "$4" "$5"; exit ;;
+    offline|online) transition "$1"; exit ;;
+    --help|-h)
+        echo 'Usage: jwm-files-block-fault {regular-unlink|symlink-unlink|folder-hardlink-unlink}'
+        echo 'Runs the selected Ops recovery test on a disposable ext4 loop device.'
+        echo 'Requires Linux, non-interactive sudo, device mapper and Rust 1.92.0.'
+        exit ;;
+    regular-unlink|symlink-unlink|folder-hardlink-unlink) selector=$(test_selector "$1") ;;
+    *) echo 'Usage: jwm-files-block-fault {regular-unlink|symlink-unlink|folder-hardlink-unlink}' >&2; exit 2 ;;
+esac
+
+test "$(id -u)" -ne 0
+profile=$(mktemp -d /tmp/jwm-files-block-fault.XXXXXX)
+echo "Block fault evidence directory $profile"
+cd -- "$repo"
+commit=$(git rev-parse HEAD)
+source_before=$(source_digest)
+git_status=$(git status --porcelain -- "${source_paths[@]}")
+echo "Block fault checkout $commit"
+cargo +1.92.0 test --locked --manifest-path crates/jwm_file_ops/Cargo.toml --lib --no-run --message-format=json > "$profile/build.jsonl"
+binary=$(python3 - "$profile/build.jsonl" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as report:
+    executables = [result["executable"] for line in report if (result := json.loads(line)).get("executable")]
+if len(executables) != 1:
+    raise SystemExit(f"expected one Ops test executable, found {len(executables)}")
+print(executables[0])
+PY
+)
+install -m 0700 -- "$binary" "$profile/test-binary"
+result=0
+sudo -n unshare --mount --propagation private "$script" --run-in-namespace \
+    "$profile" "$(id -un)" "$(readlink /proc/self/ns/mnt)" "$1" |& tee "$profile/test.log" || result=$?
+grep -qF 'test result: ok. 1 passed; 0 failed' "$profile/test.log" || result=1
+grep -qF 'Input/output error' "$profile/test.log" || result=1
+test "$(git rev-parse HEAD)" = "$commit" || result=1
+source_after=$(source_digest)
+test "$source_after" = "$source_before" || result=1
+python3 - "$profile" "$commit" "$selector" "$result" "$source_before" "$source_after" "$git_status" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import platform
+import sys
+
+profile, commit, selector, status, before, after, git_status = sys.argv[1:]
+root = Path(profile)
+report = {
+    "schema_version": 1,
+    "git_commit": commit,
+    "git_status_before": git_status.splitlines(),
+    "source_sha256_before": before,
+    "source_sha256_after": after,
+    "test": selector,
+    "platform": platform.platform(),
+    "target_filesystem": "ext4",
+    "fault": "unmount and disable the disposable block device until a direct read returns EIO",
+    "outcome": "passed" if status == "0" else "failed",
+    "test_log_sha256": hashlib.sha256((root / "test.log").read_bytes()).hexdigest(),
+}
+(root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+PY
+exit "$result"

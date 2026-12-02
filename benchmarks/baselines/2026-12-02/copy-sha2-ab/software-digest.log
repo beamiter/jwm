@@ -1,0 +1,39 @@
+    Blocking waiting for file lock on package cache
+   Compiling cfg-if v1.0.5
+   Compiling typenum v1.20.1
+   Compiling simd-adler32 v0.3.10
+   Compiling crc32fast v1.5.3
+   Compiling adler2 v2.0.1
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling pkg-config v0.3.34
+   Compiling rustix v1.1.5
+   Compiling bitflags v2.13.2
+   Compiling cpufeatures v0.3.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling zune-core v0.5.3
+   Compiling miniz_oxide v0.9.1
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling cc v1.11.3
+   Compiling zune-jpeg v0.5.15
+   Compiling flate2 v1.1.10
+   Compiling png v0.18.1
+   Compiling hybrid-array v0.4.15
+   Compiling filetime v0.2.29
+   Compiling tar v0.4.46
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling jwm_file_core v0.1.0 (/home/ubuntu/projects/jwm/crates/jwm_file_core)
+   Compiling digest v0.11.3
+   Compiling sha2 v0.11.1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.28s
+     Running unittests src/lib.rs (/run/user/1000/jwm-copy-sha2.uNLkFA/soft-target/debug/deps/jwm_file_core-f0d225c7dd6f5a05)
+
+running 3 tests
+test checksum::tests::file_sha256_verifies_identity_rejects_links_and_honors_cancellation ... ok
+test checksum::tests::sha256_matches_nist_vectors_and_chunked_streaming ... ok
+test checksum::tests::sha256_preserves_exact_digest_bytes_across_padding_and_io_boundaries ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 360 filtered out; finished in 0.07s

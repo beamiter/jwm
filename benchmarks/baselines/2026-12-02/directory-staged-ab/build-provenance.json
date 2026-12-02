@@ -1,0 +1,38 @@
+{
+  "baseline_revision": "4fcd88c6edc063bfdbad67ef769921d585df6f8f",
+  "candidate_revision": "2be23384dfa4ff6c4fae7fff85c8993700e789ce",
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "build",
+    "--locked",
+    "--release",
+    "--manifest-path",
+    "/tmp/jwm-files-merge.JzgJQh/checkout/crates/jwm_file_core/Cargo.toml",
+    "--example",
+    "directory_latency"
+  ],
+  "build_target": "/home/ubuntu/projects/jwm/crates/jwm_file_core/target",
+  "baseline_production_source_sha256": {
+    "crates/jwm_file_core/src/local.rs": "062daf618e6fd07c596be3e14caca0c27e3e18e05a8efd00c57f92e59b2768cb",
+    "crates/jwm_file_core/src/local/progressive.rs": "50d4c45e9827cb368058277cbe17af6a2bb46f1d9545bcae3bb8628e2b9b3c79"
+  },
+  "candidate_production_source_sha256": {
+    "crates/jwm_file_core/src/local.rs": "5d59269726f29ed1f9bc8bf2c04ae5da3e9691316857aff207ea7c8a18337359",
+    "crates/jwm_file_core/src/local/progressive.rs": "783dd2eaeeaa5a21b2d4d11558a85a9423009f2dbee7d3dc95c5f3d292f0f28b"
+  },
+  "common_observer_source": "crates/jwm_file_core/examples/directory_latency.rs",
+  "common_observer_source_sha256": "8ee9978c907f5caba2fc5a5c17cb4c74f87171159fde873a1c43712d956d3b8f",
+  "cargo_lock_sha256": "267958ca5062453979e8119c0eab4eb9e59eeb91a3a2d43d8964a8ee9e8cd3fb",
+  "binaries": {
+    "baseline": "efa0467cbc3b18327325ec748cd39d9063f0e8f4804355410329a3ef3bac6aca",
+    "candidate": "8124a07bad66b143099e0f6b0a6dede6acd79129954113da2d58c6bac1e6db15"
+  },
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0\nLLVM version: 21.1.3",
+  "hardware": {
+    "model": "Intel(R) Core(TM) i9-14900K",
+    "logical_cpu": 8,
+    "physical_core_siblings": "8-9",
+    "kernel": "6.8.0-149-generic"
+  }
+}

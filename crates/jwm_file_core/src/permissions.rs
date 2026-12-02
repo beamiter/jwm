@@ -3,11 +3,15 @@
 //! and after applying mode bits.
 use crate::{FileIdentity, copy::fd_path};
 use rustix::{
+    fd::OwnedFd,
     fs::{self, AtFlags, FileType, Mode, OFlags},
     io::Errno,
     process::geteuid,
 };
-use std::{fmt, io, path::Path};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
 
 #[cfg(test)]
 mod acceptance;
@@ -47,9 +51,215 @@ pub fn current_effective_uid() -> u32 {
     geteuid().as_raw()
 }
 
-/// Update standard Unix `rwx` bits (`0o0777`) on an owned regular file or
-/// directory while preserving existing special mode bits (`0o7000`).
-/// Runs synchronously; call on a worker thread.
+/// One verified owned inode, retained through permission editing and sync.
+#[derive(Debug)]
+pub struct PermissionTarget {
+    pin: OwnedFd,
+    displayed_path: PathBuf,
+    recorded_path: PathBuf,
+    identity: FileIdentity,
+    mode: u32,
+    kind: FileType,
+}
+
+#[derive(Debug)]
+pub enum PermissionEvidence {
+    Synced,
+    /// The permission syscall returned an error that may follow a change.
+    ChangeUnconfirmed(io::Error),
+    /// The selected inode was changed, but its exact sync was not confirmed.
+    SyncUnconfirmed(io::Error),
+    /// The selected inode or its post-condition could not be verified.
+    ObservationUnconfirmed(io::Error),
+}
+
+/// Native observation retained even after a permission change becomes uncertain.
+/// Keeping this receipt pins the original inode, including at mode 0000.
+#[derive(Debug)]
+pub struct PermissionReceipt {
+    target: PermissionTarget,
+    pub before_mode: u32,
+    pub requested_mode: u32,
+    pub actual_mode: Option<u32>,
+    pub evidence: PermissionEvidence,
+}
+
+impl PermissionReceipt {
+    pub fn identity(&self) -> FileIdentity {
+        self.target.identity
+    }
+    pub fn recorded_path(&self) -> &Path {
+        &self.target.recorded_path
+    }
+    pub fn is_synced(&self) -> bool {
+        matches!(self.evidence, PermissionEvidence::Synced)
+    }
+}
+
+impl PermissionTarget {
+    pub fn open(path: &Path, expected: FileIdentity) -> Result<Self, PermissionError> {
+        if !path.is_absolute() {
+            return Err(PermissionError::InvalidMode);
+        }
+        let pin = fs::open(
+            path,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| PermissionError::Io(error.into()))?;
+        let before = fs::fstat(&pin).map_err(|error| PermissionError::Io(error.into()))?;
+        if before.st_dev != expected.device || before.st_ino != expected.inode {
+            return Err(PermissionError::Changed);
+        }
+        let kind = FileType::from_raw_mode(before.st_mode);
+        if !matches!(kind, FileType::RegularFile | FileType::Directory) {
+            return Err(PermissionError::Unsupported);
+        }
+        if before.st_uid != geteuid().as_raw() {
+            return Err(PermissionError::NotOwned);
+        }
+        let recorded_path = std::fs::read_link(fd_path(&pin)).map_err(PermissionError::Io)?;
+        if !recorded_path.is_absolute() {
+            return Err(PermissionError::Changed);
+        }
+        Ok(Self {
+            pin,
+            displayed_path: path.to_path_buf(),
+            recorded_path,
+            identity: expected,
+            mode: before.st_mode & 0o7777,
+            kind,
+        })
+    }
+
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+    pub fn before_mode(&self) -> u32 {
+        self.mode
+    }
+    pub fn recorded_path(&self) -> &Path {
+        &self.recorded_path
+    }
+
+    /// Change only rwx bits, then sync the exact selected inode when a readable
+    /// descriptor is available. No path is reopened for the chmod itself.
+    pub fn apply(self, rwx_bits: u32) -> Result<PermissionReceipt, PermissionError> {
+        self.apply_with_sync(rwx_bits, |fd| fs::fsync(fd).map_err(io::Error::from))
+    }
+
+    fn readable(&self) -> io::Result<OwnedFd> {
+        let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if self.kind == FileType::Directory {
+            flags |= OFlags::DIRECTORY;
+        }
+        let fd = fs::open(fd_path(&self.pin), flags, Mode::empty())?;
+        let live = fs::fstat(&fd)?;
+        if live.st_dev != self.identity.device || live.st_ino != self.identity.inode {
+            return Err(io::Error::other("permission sync descriptor changed"));
+        }
+        Ok(fd)
+    }
+
+    fn apply_with_sync(
+        self,
+        rwx_bits: u32,
+        sync: impl FnOnce(&OwnedFd) -> io::Result<()>,
+    ) -> Result<PermissionReceipt, PermissionError> {
+        if rwx_bits > 0o777 {
+            return Err(PermissionError::InvalidMode);
+        }
+        let before = fs::fstat(&self.pin).map_err(|error| PermissionError::Io(error.into()))?;
+        if before.st_dev != self.identity.device || before.st_ino != self.identity.inode {
+            return Err(PermissionError::Changed);
+        }
+        if before.st_uid != geteuid().as_raw() {
+            return Err(PermissionError::NotOwned);
+        }
+        let before_mode = before.st_mode & 0o7777;
+        if before_mode != self.mode {
+            return Err(PermissionError::Changed);
+        }
+        let requested_mode = (before_mode & 0o7000) | rwx_bits;
+        let mode = Mode::from_raw_mode(requested_mode);
+        let real = match self.readable() {
+            Ok(fd) => Some(fd),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(error) => return Err(PermissionError::Io(error)),
+        };
+        let changed = if let Some(real) = real.as_ref() {
+            #[cfg(test)]
+            acceptance::before_apply(acceptance::ApplyVia::ReadableFd);
+            fs::fchmod(real, mode)
+        } else {
+            // Only the already verified O_PATH inode is resolved here. The
+            // original parent/leaf can be concurrently replaced or symlinked.
+            #[cfg(test)]
+            acceptance::before_apply(acceptance::ApplyVia::AccessFallback);
+            fs::chmodat(fs::CWD, fd_path(&self.pin), mode, AtFlags::empty())
+        };
+        if let Err(error) = changed
+            && matches!(
+                error,
+                Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::INVAL
+            )
+        {
+            return Err(PermissionError::Io(error.into()));
+        }
+        // A mode-0000 restore may acquire a readable fd only after chmod. It
+        // still reopens the held inode, never the mutable original pathname.
+        let synced = match real {
+            Some(real) => sync(&real),
+            None => self.readable().and_then(|real| sync(&real)),
+        };
+        let after = fs::fstat(&self.pin).map_err(io::Error::from);
+        let actual_mode = after
+            .as_ref()
+            .ok()
+            .filter(|after| {
+                after.st_dev == self.identity.device && after.st_ino == self.identity.inode
+            })
+            .map(|after| after.st_mode & 0o7777);
+        let owner_matches = after
+            .as_ref()
+            .is_ok_and(|after| after.st_uid == before.st_uid);
+        let evidence = if let Err(error) = changed {
+            PermissionEvidence::ChangeUnconfirmed(error.into())
+        } else if let Err(error) = after {
+            PermissionEvidence::ObservationUnconfirmed(error)
+        } else if let Err(error) = synced {
+            PermissionEvidence::SyncUnconfirmed(error)
+        } else if !owner_matches {
+            PermissionEvidence::ObservationUnconfirmed(io::Error::other("permission owner changed"))
+        } else if actual_mode != Some(requested_mode) {
+            PermissionEvidence::ObservationUnconfirmed(io::Error::other(
+                "permission post-condition changed",
+            ))
+        } else if !fs::statat(fs::CWD, &self.displayed_path, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+            |after| {
+                after.st_dev == self.identity.device
+                    && after.st_ino == self.identity.inode
+                    && after.st_mode & 0o7777 == requested_mode
+            },
+        ) {
+            PermissionEvidence::ObservationUnconfirmed(io::Error::other(
+                "selected permission path changed",
+            ))
+        } else {
+            PermissionEvidence::Synced
+        };
+        Ok(PermissionReceipt {
+            target: self,
+            before_mode,
+            requested_mode,
+            actual_mode,
+            evidence,
+        })
+    }
+}
+
+/// Backward-compatible rwx editing. The mode result retains its original
+/// observation semantics. Call PermissionTarget::apply for explicit durability.
 pub fn set_permissions_at(
     path: &Path,
     expected: FileIdentity,
@@ -58,63 +268,14 @@ pub fn set_permissions_at(
     if !path.is_absolute() || rwx_bits > 0o777 {
         return Err(PermissionError::InvalidMode);
     }
-    let pin = fs::open(
-        path,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| PermissionError::Io(error.into()))?;
-    let before = fs::fstat(&pin).map_err(|error| PermissionError::Io(error.into()))?;
-    if before.st_dev != expected.device || before.st_ino != expected.inode {
-        return Err(PermissionError::Changed);
-    }
-    let kind = FileType::from_raw_mode(before.st_mode);
-    if !matches!(kind, FileType::RegularFile | FileType::Directory) {
-        return Err(PermissionError::Unsupported);
-    }
-    if before.st_uid != geteuid().as_raw() {
-        return Err(PermissionError::NotOwned);
-    }
-    let final_mode = (before.st_mode & 0o7000) | (rwx_bits & 0o0777);
-    let mode = Mode::from_raw_mode(final_mode);
-
-    // `pin` was already opened with O_PATH | O_NOFOLLOW and verified as a
-    // regular file or directory; `/proc/self/fd/N` is a procfs magic link, so
-    // reopen it without O_NOFOLLOW and recheck identity before fchmod.
-    let mut open_flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    if kind == FileType::Directory {
-        open_flags |= OFlags::DIRECTORY;
-    }
-    match fs::open(fd_path(&pin), open_flags, Mode::empty()) {
-        Ok(real_fd) => {
-            let live = fs::fstat(&real_fd).map_err(|error| PermissionError::Io(error.into()))?;
-            if live.st_dev != expected.device || live.st_ino != expected.inode {
-                return Err(PermissionError::Changed);
-            }
-            #[cfg(test)]
-            acceptance::before_apply(acceptance::ApplyVia::ReadableFd);
-            fs::fchmod(&real_fd, mode).map_err(|error| PermissionError::Io(error.into()))?;
+    let receipt = PermissionTarget::open(path, expected)?.apply(rwx_bits)?;
+    match receipt.evidence {
+        PermissionEvidence::ChangeUnconfirmed(error) => Err(PermissionError::Io(error)),
+        PermissionEvidence::ObservationUnconfirmed(error) if receipt.actual_mode.is_none() => {
+            Err(PermissionError::Io(error))
         }
-        Err(Errno::ACCESS) => {
-            // A mode-0000 owner cannot reopen O_RDONLY, but can chmod the
-            // verified inode through its held O_PATH descriptor's procfs magic
-            // link. Never resolve the original parent/leaf again: a statat
-            // followed by chmodat would let a replacement (including a symlink)
-            // redirect the mutation. Keep `pin` alive through chmod and fstat.
-            // This also works without newer fchmodat2(AT_EMPTY_PATH) support.
-            #[cfg(test)]
-            acceptance::before_apply(acceptance::ApplyVia::AccessFallback);
-            fs::chmodat(fs::CWD, fd_path(&pin), mode, AtFlags::empty())
-                .map_err(|error| PermissionError::Io(error.into()))?;
-        }
-        Err(error) => return Err(PermissionError::Io(error.into())),
+        _ => receipt.actual_mode.ok_or(PermissionError::Changed),
     }
-
-    let after = fs::fstat(&pin).map_err(|error| PermissionError::Io(error.into()))?;
-    if after.st_dev != expected.device || after.st_ino != expected.inode {
-        return Err(PermissionError::Changed);
-    }
-    Ok(after.st_mode & 0o7777)
 }
 
 #[cfg(test)]
@@ -208,5 +369,42 @@ mod tests {
             set_permissions_at(&script, id, 0o7777),
             Err(PermissionError::InvalidMode)
         ));
+        let prepared = PermissionTarget::open(&script, id).unwrap();
+        assert_eq!(prepared.identity(), id);
+        assert_eq!(prepared.before_mode(), 0o755);
+        let receipt = prepared
+            .apply_with_sync(0o640, |fd| {
+                let observed = fs::fstat(fd).unwrap();
+                assert_eq!(observed.st_dev, id.device);
+                assert_eq!(observed.st_ino, id.inode);
+                Err(io::Error::other("injected exact-inode sync failure"))
+            })
+            .unwrap();
+        assert_eq!(receipt.identity(), id);
+        assert_eq!(receipt.before_mode, 0o755);
+        assert_eq!(receipt.requested_mode, 0o640);
+        assert_eq!(receipt.actual_mode, Some(0o640));
+        assert!(matches!(
+            receipt.evidence,
+            PermissionEvidence::SyncUnconfirmed(_)
+        ));
+        assert!(!receipt.is_synced());
+        let restored = PermissionTarget::open(&script, id)
+            .unwrap()
+            .apply(0o600)
+            .unwrap();
+        assert!(restored.is_synced());
+        assert_eq!(restored.actual_mode, Some(0o600));
+        let prepared = PermissionTarget::open(&script, id).unwrap();
+        stdfs::set_permissions(&script, stdfs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            prepared.apply(0o777),
+            Err(PermissionError::Changed)
+        ));
+        assert_eq!(
+            stdfs::symlink_metadata(&script).unwrap().mode() & 0o7777,
+            0o640
+        );
+        assert_eq!(identity(&script), id);
     }
 }

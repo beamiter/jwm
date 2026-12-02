@@ -35,10 +35,11 @@ REQUIRED = {
         "Video demo (Rust, Python, and shell)": (),
     },
     "file-workspace.yml": {
-        "File Workspace stable Rustfmt and Clippy": ("Format and lint all four Files manifests",),
+        "File Workspace stable Rustfmt and Clippy": ("Format and lint all Files manifests",),
         "File Workspace local provider": (
             "Check and test the isolated core",
             "Check the isolated local filename index",
+            "Check the isolated durable operation service",
             "Review recorded files on two disposable ext4 images",
             "Verify folder usage skips nested mount boundaries",
             "Verify copy and cross-volume moves on disposable FAT volumes",

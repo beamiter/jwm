@@ -79,7 +79,10 @@ fn image_named(grid: &gtk::GridView, label: &str) -> Option<gtk::Image> {
             let image = widget.downcast::<gtk::Image>().ok()?;
             (image.widget_name() == "jwm-files-grid-icon"
                 && image.is_mapped()
-                && image.parent()?.tooltip_text().as_deref() == Some(label))
+                && image
+                    .next_sibling()
+                    .and_downcast::<gtk::Label>()
+                    .is_some_and(|caption| caption.text().as_str() == label))
             .then_some(image)
         })
 }
@@ -274,4 +277,152 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     println!(
         "GTK4 grid thumbnails: exact PNG pixels, JPEG, focused selection, toggle and stale tile replacement verified"
     );
+}
+
+#[test]
+#[ignore = "requires a private X11 or native Wayland display; run in its own process"]
+fn grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("mixed");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("000-visible.png"), PNG).unwrap();
+    fs::write(source.join("001-invalid.png"), b"not an image").unwrap();
+    // Valid image bytes with an unsupported extension must keep their ordinary icon.
+    fs::write(source.join("002-unsupported.txt"), PNG).unwrap();
+    for index in 0..320 {
+        fs::write(source.join(format!("middle-{index:03}.txt")), b"document").unwrap();
+    }
+    fs::write(source.join("zzz-visible.png"), PNG).unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ThumbnailViewportAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let grid = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let grid = widget.downcast::<gtk::GridView>().ok()?;
+            (grid.widget_name() == "jwm-files-grid").then_some(grid)
+        })
+        .unwrap();
+    let selection = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selection
+        .model()
+        .and_downcast::<row_model::FileRowModel>()
+        .unwrap();
+    until(|| rows.n_items() == 324, "mixed listing committed");
+    window.activate_action("win.show-grid", None).unwrap();
+    let visible_image = |name: &str| {
+        image_named(&grid, name).filter(|image| {
+            image.compute_bounds(&grid).is_some_and(|bounds| {
+                bounds.y() >= 0.0 && bounds.y() + bounds.height() <= grid.height() as f32
+            })
+        })
+    };
+    until(
+        || {
+            visible_image("000-visible.png")
+                .and_then(|image| texture(&image))
+                .is_some()
+        },
+        "first viewport image decoded",
+    );
+    for name in ["001-invalid.png", "002-unsupported.txt"] {
+        let image = visible_image(name).unwrap();
+        assert!(texture(&image).is_none(), "{name} retains the generic icon");
+        assert!(image.icon_name().is_some());
+    }
+    let scroll = grid.vadjustment().unwrap();
+    until(
+        || scroll.upper() > scroll.page_size() * 2.0,
+        "grid has multiple viewports",
+    );
+    for _ in 0..2 {
+        scroll.set_value((scroll.upper() - scroll.page_size()).max(0.0));
+        until(
+            || {
+                visible_image("zzz-visible.png")
+                    .and_then(|image| texture(&image))
+                    .is_some()
+            },
+            "last viewport image decoded",
+        );
+        after_paint(&window);
+        scroll.set_value(0.0);
+        until(
+            || {
+                visible_image("000-visible.png")
+                    .and_then(|image| texture(&image))
+                    .is_some()
+            },
+            "revisited first viewport image restored",
+        );
+        after_paint(&window);
+    }
+    scroll.set_value((scroll.upper() - scroll.page_size()).max(0.0));
+    until(
+        || {
+            visible_image("zzz-visible.png")
+                .and_then(|image| texture(&image))
+                .is_some()
+        },
+        "old first row is offscreen",
+    );
+    let old = fs::metadata(source.join("000-visible.png")).unwrap();
+    fs::write(
+        source.join("000-visible.png"),
+        b"invalidated while offscreen",
+    )
+    .unwrap();
+    let changed = fs::metadata(source.join("000-visible.png")).unwrap();
+    assert_eq!((old.dev(), old.ino()), (changed.dev(), changed.ino()));
+    // Return through the production visibility scheduler; stale cached pixels must
+    // never become the final rendered state of this same-inode, changed version.
+    scroll.set_value(0.0);
+    until(
+        || {
+            visible_image("000-visible.png")
+                .is_some_and(|image| texture(&image).is_none() && image.icon_name().is_some())
+        },
+        "offscreen invalidation stays generic on revisit",
+    );
+    after_paint(&window);
+    assert!(texture(&visible_image("000-visible.png").unwrap()).is_none());
+    fs::write(source.join("000-visible.png"), PNG).unwrap();
+    until(
+        || {
+            visible_image("000-visible.png")
+                .and_then(|image| texture(&image))
+                .is_some()
+        },
+        "revisited valid replacement decodes",
+    );
+    let decoded = texture(&visible_image("000-visible.png").unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (2, 1));
+    let mut pixels = [0_u8; 8];
+    decoded.download(&mut pixels, 8);
+    assert_eq!(
+        u32::from_ne_bytes(pixels[..4].try_into().unwrap()),
+        0xffff0000
+    );
+    assert_eq!(
+        u32::from_ne_bytes(pixels[4..].try_into().unwrap()),
+        0xff0000ff
+    );
+    for name in ["001-invalid.png", "002-unsupported.txt"] {
+        assert!(
+            texture(&visible_image(name).unwrap()).is_none(),
+            "{name} never inherits a recycled image texture"
+        );
+    }
+    window.close();
 }

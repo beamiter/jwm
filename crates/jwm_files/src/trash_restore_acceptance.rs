@@ -198,6 +198,44 @@ fn native_trash_undo_locates_verified_restored_originals() {
     );
     assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
     assert!(root.join("data/Trash").is_dir());
+    let records = || {
+        let state = jwm_file_core::open_files_operation_state_root(
+            Some(&home),
+            Some(&root.join("state")),
+            false,
+        )
+        .unwrap();
+        let store = jwm_file_ops::OperationStore::open_existing(&state)
+            .unwrap()
+            .unwrap();
+        let records = store.list(jwm_file_ops::OperationId(0), 100).unwrap();
+        for record in &records {
+            let history = store.history(record.id).unwrap();
+            assert!(
+                history
+                    .iter()
+                    .any(|event| event.state == jwm_file_ops::OperationState::Committing)
+            );
+        }
+        records
+    };
+    let trashed = records();
+    assert_eq!(trashed.len(), 4);
+    assert!(trashed.iter().all(
+        |record| record.intent.kind == jwm_file_ops::OperationKind::Trash
+            && record.state == jwm_file_ops::OperationState::Completed
+    ));
+    assert_eq!(
+        trashed
+            .iter()
+            .map(|record| record.intent.sources[0].path.clone())
+            .collect::<HashSet<_>>(),
+        [regular, folder, link, conflict]
+            .map(|name| source.join(name))
+            .into_iter()
+            .collect()
+    );
+
     fs::write(source.join(conflict), b"occupied original sentinel").unwrap();
     let sentinel = identity(&source.join(conflict));
     action("win.undo-trash");
@@ -211,6 +249,32 @@ fn native_trash_undo_locates_verified_restored_originals() {
         },
         "Undo restores three verified originals and preserves conflict",
     );
+    let undone = records();
+    let restores = undone
+        .iter()
+        .filter(|record| record.intent.kind == jwm_file_ops::OperationKind::Restore)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        restores.len(),
+        4,
+        "each undo attempt has its own journal record"
+    );
+    assert_eq!(
+        restores
+            .iter()
+            .filter(|record| record.state == jwm_file_ops::OperationState::Completed)
+            .count(),
+        3
+    );
+    assert!(restores.iter().any(|record| {
+        record
+            .intent
+            .destination
+            .as_ref()
+            .and_then(|target| target.name.as_deref())
+            == Some(conflict)
+            && record.state != jwm_file_ops::OperationState::Completed
+    }));
     for (name, id) in [regular, folder, link].into_iter().zip(ids) {
         assert_eq!(identity(&source.join(name)), id);
     }
@@ -303,6 +367,139 @@ fn native_trash_undo_locates_verified_restored_originals() {
         b"restored same-name replacement"
     );
     assert_eq!(identity(&source.join(conflict)), sentinel);
+    fs::remove_file(source.join(conflict)).unwrap();
+    action("win.home-trash");
+    let mut panel = None;
+    until(
+        || {
+            panel = app.windows().into_iter().find(|window| {
+                window.is_visible() && window.title().as_deref() == Some("JWM Files · Home Trash")
+            });
+            panel.is_some()
+        },
+        "home Trash panel opened for journaled original restore",
+    );
+    let panel = panel.unwrap();
+    let trash_selection = descendants(panel.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
+        .find_map(|list| list.model().and_downcast::<gtk::SingleSelection>())
+        .unwrap();
+    until(
+        || trash_selection.n_items() == 1,
+        "only conflicted original remains in Trash",
+    );
+    trash_selection.set_selected(0);
+    let recover_button = descendants(panel.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("恢复副本"))
+        .unwrap();
+    until(
+        || recover_button.is_sensitive(),
+        "recover copy enabled for exact regular Trash row",
+    );
+    recover_button.emit_clicked();
+    let mut recover_dialog = None;
+    until(
+        || {
+            recover_dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+                .find(|dialog| {
+                    dialog.is_visible()
+                        && dialog.title().as_deref() == Some("JWM Files · Recover Copy")
+                });
+            recover_dialog.is_some()
+        },
+        "durable recover copy confirmation opened",
+    );
+    recover_dialog.unwrap().response(gtk::ResponseType::Accept);
+    until(
+        || {
+            descendants(panel.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .any(|label| label.text() == "已恢复副本，回收站原件保留。")
+        },
+        "durable recover copy completed with original success receipt",
+    );
+    assert_eq!(
+        fs::read(source.join(conflict)).unwrap(),
+        b"original conflict remains in private Trash"
+    );
+    assert_eq!(
+        trash_selection.n_items(),
+        1,
+        "recover-copy retains the original Trash payload and metadata"
+    );
+    let copied_records = records();
+    assert_eq!(
+        copied_records
+            .iter()
+            .filter(
+                |record| record.intent.kind == jwm_file_ops::OperationKind::Restore
+                    && record.state == jwm_file_ops::OperationState::Completed
+            )
+            .count(),
+        4
+    );
+    let copy_record = copied_records.last().unwrap();
+    assert_ne!(
+        copy_record.intent.sources[0].identity.inode,
+        identity(&source.join(conflict)).1
+    );
+    fs::remove_file(source.join(conflict)).unwrap();
+    let restore_button = descendants(panel.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("恢复原件"))
+        .unwrap();
+    until(
+        || restore_button.is_sensitive(),
+        "original restore enabled for exact selected Trash row",
+    );
+    restore_button.emit_clicked();
+    let mut dialog = None;
+    until(
+        || {
+            dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+                .find(|dialog| {
+                    dialog.is_visible()
+                        && dialog.title().as_deref() == Some(crate::trash_ui::RESTORE_TITLE)
+                });
+            dialog.is_some()
+        },
+        "exact original restore confirmation opened",
+    );
+    dialog.unwrap().response(gtk::ResponseType::Accept);
+    until(
+        || {
+            descendants(panel.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                .any(|label| label.text().starts_with("已恢复原件到原位置。"))
+        },
+        "panel original restore completed",
+    );
+    assert_eq!(
+        fs::read(source.join(conflict)).unwrap(),
+        b"original conflict remains in private Trash"
+    );
+    let restored = records();
+    assert_eq!(
+        restored
+            .iter()
+            .filter(
+                |record| record.intent.kind == jwm_file_ops::OperationKind::Restore
+                    && record.state == jwm_file_ops::OperationState::Completed
+            )
+            .count(),
+        5
+    );
+    panel.close();
     window.close();
     println!(
         "GTK4 private Trash undo locate: verified raw file/folder/link subset, occupied original excluded, grid and current view preserved on stale refusal"

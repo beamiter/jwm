@@ -1,7 +1,7 @@
 //! Read-only metadata for native items. Never follows the last symlink.
 use crate::{
-    browser_chrome, checksum_ui, device_release, directory_usage_ui, native_path, permissions_ui,
-    row_model::FileRowModel, selection,
+    browser_chrome, checksum_ui, copy_operations, device_release, directory_usage_ui, native_path,
+    permissions_ui, row_model::FileRowModel, selection,
 };
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -170,6 +170,7 @@ fn append_item(
     layout: &gtk::Box,
     path: &Path,
     grouped: bool,
+    operations: Arc<copy_operations::Client>,
 ) -> (
     gtk::Label,
     std::rc::Rc<directory_usage_ui::Section>,
@@ -230,7 +231,7 @@ fn append_item(
     card.append(&detail);
     let usage = directory_usage_ui::Section::attach(panel, &card, path);
     let checksum = checksum_ui::Section::attach(panel, &card, path);
-    let permissions = permissions_ui::Section::attach(panel, &card, path, &detail);
+    let permissions = permissions_ui::Section::attach(panel, &card, path, &detail, operations);
     layout.append(&card);
     (detail, usage, checksum, permissions)
 }
@@ -297,6 +298,7 @@ pub(super) fn show_resolved(
     app: &gtk::Application,
     parent: Option<&gtk::Window>,
     items: Vec<(PathBuf, gio::FileInfo)>,
+    operations: Arc<copy_operations::Client>,
 ) -> bool {
     if items.is_empty()
         || items.len() > crate::WINDOW_LIMIT
@@ -314,7 +316,8 @@ pub(super) fn show_resolved(
         if index != 0 {
             layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         }
-        let (detail, usage, checksum, permissions) = append_item(&panel, &layout, &path, grouped);
+        let (detail, usage, checksum, permissions) =
+            append_item(&panel, &layout, &path, grouped, operations.clone());
         detail.set_text(&render(&info));
         enable_sections(&info, &usage, &checksum, &permissions);
     }
@@ -328,12 +331,14 @@ pub(super) fn show(
     parent: Option<&gtk::Window>,
     path: &Path,
     expected: Option<FileIdentity>,
+    operations: Arc<copy_operations::Client>,
 ) -> bool {
     if !path.is_absolute() || !has_room(app, 1) {
         return false;
     }
     let (panel, layout) = panel(app, parent);
-    let (detail, usage, checksum, permissions) = append_item(&panel, &layout, path, false);
+    let (detail, usage, checksum, permissions) =
+        append_item(&panel, &layout, path, false, operations);
     finish_panel(&panel, &layout);
     let cancel = gio::Cancellable::new();
     panel.connect_close_request({
@@ -490,8 +495,15 @@ pub(super) fn install(
             status.set_text(device_release::PREPARING);
             return;
         }
+        let operations = state.borrow().copy_operations.clone();
         if let [(path, identity)] = items.as_slice() {
-            if !show(&app, Some(window.upcast_ref()), path, Some(*identity)) {
+            if !show(
+                &app,
+                Some(window.upcast_ref()),
+                path,
+                Some(*identity),
+                operations,
+            ) {
                 status.set_text(NO_ROOM);
             }
             return;
@@ -553,7 +565,7 @@ pub(super) fn install(
             {
                 status.set_text(CHANGED);
             } else if let Some(app) = window.application()
-                && !show_resolved(&app, Some(window.upcast_ref()), items)
+                && !show_resolved(&app, Some(window.upcast_ref()), items, operations)
             {
                 status.set_text(NO_ROOM);
             }
@@ -610,6 +622,10 @@ mod tests {
                 (PathBuf::from(OsStr::from_bytes(b"/tmp/raw-\x80")), regular),
                 (PathBuf::from("/tmp/raw-�"), link),
             ],
+            Arc::new(copy_operations::Client::for_profile(
+                Path::new("/tmp"),
+                None
+            )),
         ));
         assert_eq!(app.windows().len(), 1);
         let panel = app.windows().pop().unwrap();

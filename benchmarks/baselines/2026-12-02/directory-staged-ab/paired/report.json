@@ -1,0 +1,1775 @@
+{
+  "version": 1,
+  "status": "passed",
+  "system": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "started_at": "2026-12-01T17:08:50.719632+00:00",
+  "cpu_affinity": 8,
+  "trace": false,
+  "samples_per_arm": 30,
+  "cache": "same flat empty-file fixture; warmed by both observers; no eviction",
+  "scope": "production staged provider, excluding GTK, fixture work and sample validation",
+  "variants": {
+    "baseline": {
+      "path": "/tmp/jwm-files-merge.JzgJQh/bin/baseline",
+      "sha256": "efa0467cbc3b18327325ec748cd39d9063f0e8f4804355410329a3ef3bac6aca",
+      "revision": "4fcd88c6"
+    },
+    "candidate": {
+      "path": "/tmp/jwm-files-merge.JzgJQh/bin/candidate",
+      "sha256": "8124a07bad66b143099e0f6b0a6dede6acd79129954113da2d58c6bac1e6db15",
+      "revision": "2be23384dfa4ff6c4fae7fff85c8993700e789ce"
+    }
+  },
+  "measurements": [
+    {
+      "entries": 100000,
+      "fixture": {
+        "type": "ready",
+        "scope": "local_provider",
+        "entries": 100000,
+        "path": "/tmp/jwm-files-merge.JzgJQh/paired/fixture-100000-bvxh2258",
+        "device": 66306,
+        "inode": 22440338
+      },
+      "pairs": [
+        {
+          "sample": 1,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 1,
+            "complete_ms": 122.515851,
+            "prefix_ready_ms": 24.565116,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 1,
+            "complete_ms": 118.461958,
+            "prefix_ready_ms": 24.666812,
+            "validated": true
+          }
+        },
+        {
+          "sample": 2,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 2,
+            "complete_ms": 117.610108,
+            "prefix_ready_ms": 27.01357,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 2,
+            "complete_ms": 122.418333,
+            "prefix_ready_ms": 26.548077,
+            "validated": true
+          }
+        },
+        {
+          "sample": 3,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 3,
+            "complete_ms": 122.34762,
+            "prefix_ready_ms": 23.623247,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 3,
+            "complete_ms": 115.845924,
+            "prefix_ready_ms": 23.657246,
+            "validated": true
+          }
+        },
+        {
+          "sample": 4,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 4,
+            "complete_ms": 117.130171,
+            "prefix_ready_ms": 23.767825,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 4,
+            "complete_ms": 121.32537,
+            "prefix_ready_ms": 23.1098,
+            "validated": true
+          }
+        },
+        {
+          "sample": 5,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 5,
+            "complete_ms": 121.194331,
+            "prefix_ready_ms": 23.868207,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 5,
+            "complete_ms": 115.869089,
+            "prefix_ready_ms": 23.105657,
+            "validated": true
+          }
+        },
+        {
+          "sample": 6,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 6,
+            "complete_ms": 115.587229,
+            "prefix_ready_ms": 23.126792,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 6,
+            "complete_ms": 121.718013,
+            "prefix_ready_ms": 23.123729,
+            "validated": true
+          }
+        },
+        {
+          "sample": 7,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 7,
+            "complete_ms": 126.205918,
+            "prefix_ready_ms": 27.917449,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 7,
+            "complete_ms": 118.037977,
+            "prefix_ready_ms": 23.110354,
+            "validated": true
+          }
+        },
+        {
+          "sample": 8,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 8,
+            "complete_ms": 118.43536,
+            "prefix_ready_ms": 23.510666,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 8,
+            "complete_ms": 124.300657,
+            "prefix_ready_ms": 23.81414,
+            "validated": true
+          }
+        },
+        {
+          "sample": 9,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 9,
+            "complete_ms": 124.492147,
+            "prefix_ready_ms": 24.415801,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 9,
+            "complete_ms": 121.54186,
+            "prefix_ready_ms": 24.029645,
+            "validated": true
+          }
+        },
+        {
+          "sample": 10,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 10,
+            "complete_ms": 118.122711,
+            "prefix_ready_ms": 23.325373,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 10,
+            "complete_ms": 123.304322,
+            "prefix_ready_ms": 23.712496,
+            "validated": true
+          }
+        },
+        {
+          "sample": 11,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 11,
+            "complete_ms": 122.763542,
+            "prefix_ready_ms": 23.557316,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 11,
+            "complete_ms": 118.799861,
+            "prefix_ready_ms": 23.751797,
+            "validated": true
+          }
+        },
+        {
+          "sample": 12,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 12,
+            "complete_ms": 119.1134,
+            "prefix_ready_ms": 23.360761,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 12,
+            "complete_ms": 139.033632,
+            "prefix_ready_ms": 23.550469,
+            "validated": true
+          }
+        },
+        {
+          "sample": 13,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 13,
+            "complete_ms": 129.941858,
+            "prefix_ready_ms": 24.813151,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 13,
+            "complete_ms": 123.402713,
+            "prefix_ready_ms": 25.307575,
+            "validated": true
+          }
+        },
+        {
+          "sample": 14,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 14,
+            "complete_ms": 117.308552,
+            "prefix_ready_ms": 24.736416,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 14,
+            "complete_ms": 118.848767,
+            "prefix_ready_ms": 23.340431,
+            "validated": true
+          }
+        },
+        {
+          "sample": 15,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 15,
+            "complete_ms": 117.938257,
+            "prefix_ready_ms": 23.850876,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 15,
+            "complete_ms": 116.105471,
+            "prefix_ready_ms": 23.544673,
+            "validated": true
+          }
+        },
+        {
+          "sample": 16,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 16,
+            "complete_ms": 115.411838,
+            "prefix_ready_ms": 23.251161,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 16,
+            "complete_ms": 130.221604,
+            "prefix_ready_ms": 23.674973,
+            "validated": true
+          }
+        },
+        {
+          "sample": 17,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 17,
+            "complete_ms": 121.290335,
+            "prefix_ready_ms": 23.646727,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 17,
+            "complete_ms": 116.02682,
+            "prefix_ready_ms": 23.385249,
+            "validated": true
+          }
+        },
+        {
+          "sample": 18,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 18,
+            "complete_ms": 115.55599,
+            "prefix_ready_ms": 23.20279,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 18,
+            "complete_ms": 120.126338,
+            "prefix_ready_ms": 23.452874,
+            "validated": true
+          }
+        },
+        {
+          "sample": 19,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 19,
+            "complete_ms": 117.280276,
+            "prefix_ready_ms": 23.042388,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 19,
+            "complete_ms": 116.112462,
+            "prefix_ready_ms": 24.1006,
+            "validated": true
+          }
+        },
+        {
+          "sample": 20,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 20,
+            "complete_ms": 115.923724,
+            "prefix_ready_ms": 23.278087,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 20,
+            "complete_ms": 119.733693,
+            "prefix_ready_ms": 23.334002,
+            "validated": true
+          }
+        },
+        {
+          "sample": 21,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 21,
+            "complete_ms": 117.338431,
+            "prefix_ready_ms": 23.24315,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 21,
+            "complete_ms": 112.258264,
+            "prefix_ready_ms": 22.735963,
+            "validated": true
+          }
+        },
+        {
+          "sample": 22,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 22,
+            "complete_ms": 114.682553,
+            "prefix_ready_ms": 23.288449,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 22,
+            "complete_ms": 125.814942,
+            "prefix_ready_ms": 23.909176,
+            "validated": true
+          }
+        },
+        {
+          "sample": 23,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 23,
+            "complete_ms": 121.838022,
+            "prefix_ready_ms": 23.780357,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 23,
+            "complete_ms": 113.210925,
+            "prefix_ready_ms": 23.080931,
+            "validated": true
+          }
+        },
+        {
+          "sample": 24,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 24,
+            "complete_ms": 114.500537,
+            "prefix_ready_ms": 23.042104,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 24,
+            "complete_ms": 119.152539,
+            "prefix_ready_ms": 23.193059,
+            "validated": true
+          }
+        },
+        {
+          "sample": 25,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 25,
+            "complete_ms": 119.09714,
+            "prefix_ready_ms": 22.825703,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 25,
+            "complete_ms": 114.567124,
+            "prefix_ready_ms": 23.172388,
+            "validated": true
+          }
+        },
+        {
+          "sample": 26,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 26,
+            "complete_ms": 116.51715,
+            "prefix_ready_ms": 23.422457,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 26,
+            "complete_ms": 117.807998,
+            "prefix_ready_ms": 23.550811,
+            "validated": true
+          }
+        },
+        {
+          "sample": 27,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 27,
+            "complete_ms": 122.230097,
+            "prefix_ready_ms": 23.371133,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 27,
+            "complete_ms": 113.524264,
+            "prefix_ready_ms": 23.806857,
+            "validated": true
+          }
+        },
+        {
+          "sample": 28,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 28,
+            "complete_ms": 115.818345,
+            "prefix_ready_ms": 23.797485,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 28,
+            "complete_ms": 117.331218,
+            "prefix_ready_ms": 23.275672,
+            "validated": true
+          }
+        },
+        {
+          "sample": 29,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 29,
+            "complete_ms": 116.956218,
+            "prefix_ready_ms": 23.54949,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 29,
+            "complete_ms": 112.693833,
+            "prefix_ready_ms": 22.891224,
+            "validated": true
+          }
+        },
+        {
+          "sample": 30,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 30,
+            "complete_ms": 114.881994,
+            "prefix_ready_ms": 22.854228,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 100000,
+            "sample": 30,
+            "complete_ms": 119.52682,
+            "prefix_ready_ms": 24.762335,
+            "validated": true
+          }
+        }
+      ],
+      "metrics": {
+        "complete_ms": {
+          "baseline": {
+            "p50": 121.32537,
+            "p95": 130.221604,
+            "p99": 139.033632
+          },
+          "candidate": {
+            "p50": 115.923724,
+            "p95": 121.54186,
+            "p99": 123.402713
+          },
+          "paired_median_candidate_minus_baseline": -4.730113500000009,
+          "paired_median_bootstrap_95_ci": [
+            -5.595269500000001,
+            -4.228792000000006
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -19.920232000000013,
+            -4.504460999999992
+          ],
+          "candidate_faster_pairs": 30
+        },
+        "prefix_ready_ms": {
+          "baseline": {
+            "p50": 23.557316,
+            "p95": 26.548077,
+            "p99": 27.917449
+          },
+          "candidate": {
+            "p50": 23.360761,
+            "p95": 25.307575,
+            "p99": 27.01357
+          },
+          "paired_median_candidate_minus_baseline": -0.1703315000000014,
+          "paired_median_bootstrap_95_ci": [
+            -0.34617949999999986,
+            0.06784750000000095
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -3.8168490000000013,
+            0.49442399999999864
+          ],
+          "candidate_faster_pairs": 18
+        }
+      }
+    },
+    {
+      "entries": 1000000,
+      "fixture": {
+        "type": "ready",
+        "scope": "local_provider",
+        "entries": 1000000,
+        "path": "/tmp/jwm-files-merge.JzgJQh/paired/fixture-1000000-2o6uo8yu",
+        "device": 66306,
+        "inode": 22440338
+      },
+      "pairs": [
+        {
+          "sample": 1,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 1,
+            "complete_ms": 1273.862609,
+            "prefix_ready_ms": 235.348507,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 1,
+            "complete_ms": 1257.727603,
+            "prefix_ready_ms": 238.980635,
+            "validated": true
+          }
+        },
+        {
+          "sample": 2,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 2,
+            "complete_ms": 1336.924865,
+            "prefix_ready_ms": 302.000778,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 2,
+            "complete_ms": 1396.486998,
+            "prefix_ready_ms": 329.110212,
+            "validated": true
+          }
+        },
+        {
+          "sample": 3,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 3,
+            "complete_ms": 1344.63247,
+            "prefix_ready_ms": 298.084773,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 3,
+            "complete_ms": 1286.39583,
+            "prefix_ready_ms": 290.155044,
+            "validated": true
+          }
+        },
+        {
+          "sample": 4,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 4,
+            "complete_ms": 1323.614406,
+            "prefix_ready_ms": 289.126454,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 4,
+            "complete_ms": 1320.554949,
+            "prefix_ready_ms": 295.916998,
+            "validated": true
+          }
+        },
+        {
+          "sample": 5,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 5,
+            "complete_ms": 1313.662055,
+            "prefix_ready_ms": 296.925945,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 5,
+            "complete_ms": 1275.471993,
+            "prefix_ready_ms": 283.244493,
+            "validated": true
+          }
+        },
+        {
+          "sample": 6,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 6,
+            "complete_ms": 1307.940235,
+            "prefix_ready_ms": 297.052564,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 6,
+            "complete_ms": 1317.343515,
+            "prefix_ready_ms": 288.675289,
+            "validated": true
+          }
+        },
+        {
+          "sample": 7,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 7,
+            "complete_ms": 1304.478581,
+            "prefix_ready_ms": 280.752434,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 7,
+            "complete_ms": 1271.570202,
+            "prefix_ready_ms": 278.937989,
+            "validated": true
+          }
+        },
+        {
+          "sample": 8,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 8,
+            "complete_ms": 1443.607439,
+            "prefix_ready_ms": 281.692483,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 8,
+            "complete_ms": 1334.379474,
+            "prefix_ready_ms": 297.223424,
+            "validated": true
+          }
+        },
+        {
+          "sample": 9,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 9,
+            "complete_ms": 1321.449051,
+            "prefix_ready_ms": 289.238013,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 9,
+            "complete_ms": 1276.395981,
+            "prefix_ready_ms": 278.030202,
+            "validated": true
+          }
+        },
+        {
+          "sample": 10,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 10,
+            "complete_ms": 1304.233033,
+            "prefix_ready_ms": 288.026007,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 10,
+            "complete_ms": 1337.633721,
+            "prefix_ready_ms": 287.571337,
+            "validated": true
+          }
+        },
+        {
+          "sample": 11,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 11,
+            "complete_ms": 1340.569779,
+            "prefix_ready_ms": 305.020648,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 11,
+            "complete_ms": 1293.537758,
+            "prefix_ready_ms": 293.326091,
+            "validated": true
+          }
+        },
+        {
+          "sample": 12,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 12,
+            "complete_ms": 1296.914051,
+            "prefix_ready_ms": 287.703128,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 12,
+            "complete_ms": 1328.211415,
+            "prefix_ready_ms": 290.172714,
+            "validated": true
+          }
+        },
+        {
+          "sample": 13,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 13,
+            "complete_ms": 1322.07966,
+            "prefix_ready_ms": 286.065438,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 13,
+            "complete_ms": 1289.959662,
+            "prefix_ready_ms": 287.589382,
+            "validated": true
+          }
+        },
+        {
+          "sample": 14,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 14,
+            "complete_ms": 1301.619454,
+            "prefix_ready_ms": 292.767414,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 14,
+            "complete_ms": 1468.413366,
+            "prefix_ready_ms": 284.342268,
+            "validated": true
+          }
+        },
+        {
+          "sample": 15,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 15,
+            "complete_ms": 1326.585284,
+            "prefix_ready_ms": 291.906839,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 15,
+            "complete_ms": 1288.489711,
+            "prefix_ready_ms": 284.190578,
+            "validated": true
+          }
+        },
+        {
+          "sample": 16,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 16,
+            "complete_ms": 1281.879435,
+            "prefix_ready_ms": 283.610482,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 16,
+            "complete_ms": 1315.012179,
+            "prefix_ready_ms": 285.613094,
+            "validated": true
+          }
+        },
+        {
+          "sample": 17,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 17,
+            "complete_ms": 1322.843171,
+            "prefix_ready_ms": 284.365438,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 17,
+            "complete_ms": 1290.630765,
+            "prefix_ready_ms": 287.186004,
+            "validated": true
+          }
+        },
+        {
+          "sample": 18,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 18,
+            "complete_ms": 1335.974482,
+            "prefix_ready_ms": 304.365969,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 18,
+            "complete_ms": 1359.000887,
+            "prefix_ready_ms": 303.277501,
+            "validated": true
+          }
+        },
+        {
+          "sample": 19,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 19,
+            "complete_ms": 1361.558381,
+            "prefix_ready_ms": 294.040291,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 19,
+            "complete_ms": 1413.102427,
+            "prefix_ready_ms": 295.551436,
+            "validated": true
+          }
+        },
+        {
+          "sample": 20,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 20,
+            "complete_ms": 1333.473147,
+            "prefix_ready_ms": 326.934443,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 20,
+            "complete_ms": 1324.823667,
+            "prefix_ready_ms": 288.850384,
+            "validated": true
+          }
+        },
+        {
+          "sample": 21,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 21,
+            "complete_ms": 1320.42742,
+            "prefix_ready_ms": 287.09011,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 21,
+            "complete_ms": 1282.825863,
+            "prefix_ready_ms": 286.146423,
+            "validated": true
+          }
+        },
+        {
+          "sample": 22,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 22,
+            "complete_ms": 1289.67614,
+            "prefix_ready_ms": 289.305241,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 22,
+            "complete_ms": 1319.727699,
+            "prefix_ready_ms": 284.970349,
+            "validated": true
+          }
+        },
+        {
+          "sample": 23,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 23,
+            "complete_ms": 1348.679045,
+            "prefix_ready_ms": 300.906227,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 23,
+            "complete_ms": 1321.956064,
+            "prefix_ready_ms": 296.562132,
+            "validated": true
+          }
+        },
+        {
+          "sample": 24,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 24,
+            "complete_ms": 1323.356303,
+            "prefix_ready_ms": 296.133971,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 24,
+            "complete_ms": 1340.810006,
+            "prefix_ready_ms": 292.435946,
+            "validated": true
+          }
+        },
+        {
+          "sample": 25,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 25,
+            "complete_ms": 1349.658023,
+            "prefix_ready_ms": 297.084293,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 25,
+            "complete_ms": 1348.45367,
+            "prefix_ready_ms": 302.556892,
+            "validated": true
+          }
+        },
+        {
+          "sample": 26,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 26,
+            "complete_ms": 1344.262194,
+            "prefix_ready_ms": 314.105193,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 26,
+            "complete_ms": 1343.409529,
+            "prefix_ready_ms": 287.584598,
+            "validated": true
+          }
+        },
+        {
+          "sample": 27,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 27,
+            "complete_ms": 1539.670352,
+            "prefix_ready_ms": 311.82455,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 27,
+            "complete_ms": 1375.757062,
+            "prefix_ready_ms": 343.023069,
+            "validated": true
+          }
+        },
+        {
+          "sample": 28,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 28,
+            "complete_ms": 1323.33093,
+            "prefix_ready_ms": 297.750866,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 28,
+            "complete_ms": 1350.598274,
+            "prefix_ready_ms": 305.321955,
+            "validated": true
+          }
+        },
+        {
+          "sample": 29,
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 29,
+            "complete_ms": 1341.628061,
+            "prefix_ready_ms": 292.721327,
+            "validated": true
+          },
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 29,
+            "complete_ms": 1309.61738,
+            "prefix_ready_ms": 295.004232,
+            "validated": true
+          }
+        },
+        {
+          "sample": 30,
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 30,
+            "complete_ms": 1321.469957,
+            "prefix_ready_ms": 282.546851,
+            "validated": true
+          },
+          "baseline": {
+            "type": "sample",
+            "scope": "local_provider",
+            "strategy": "staged",
+            "entries": 1000000,
+            "sample": 30,
+            "complete_ms": 1357.012988,
+            "prefix_ready_ms": 333.736577,
+            "validated": true
+          }
+        }
+      ],
+      "metrics": {
+        "complete_ms": {
+          "baseline": {
+            "p50": 1334.379474,
+            "p95": 1468.413366,
+            "p99": 1539.670352
+          },
+          "candidate": {
+            "p50": 1304.233033,
+            "p95": 1413.102427,
+            "p99": 1443.607439
+          },
+          "paired_median_candidate_minus_baseline": -32.06533950000005,
+          "paired_median_bootstrap_95_ci": [
+            -34.47185949999994,
+            -24.87469299999998
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -163.9132900000002,
+            82.04905800000006
+          ],
+          "candidate_faster_pairs": 25
+        },
+        "prefix_ready_ms": {
+          "baseline": {
+            "p50": 291.906839,
+            "p95": 329.110212,
+            "p99": 333.736577
+          },
+          "candidate": {
+            "p50": 289.305241,
+            "p95": 326.934443,
+            "p99": 343.023069
+          },
+          "paired_median_candidate_minus_baseline": -0.2445084999999949,
+          "paired_median_bootstrap_95_ci": [
+            -5.567319499999968,
+            2.551735500000035
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -29.370608000000004,
+            31.198519000000033
+          ],
+          "candidate_faster_pairs": 15
+        }
+      }
+    }
+  ],
+  "filesystem": "/dev/nvme0n1p2 ext4",
+  "finished_at": "2026-12-01T17:10:59.688937+00:00",
+  "raw_sha256": {
+    "100000-baseline.jsonl": "9f4683b1dbad37a2f3dd49175e1751af42c5d99fbc2cd5fa961710b228990004",
+    "100000-baseline.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "100000-candidate.jsonl": "06a686573adcc19a19d656e28109ead5d4591ee1839bc198fd42cf8e33600cd6",
+    "100000-candidate.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "1000000-baseline.jsonl": "6b4560159f59d57629a1efca42d6f83c82a4f98b6aa06f2ac22bb5b8d80f7c2a",
+    "1000000-baseline.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "1000000-candidate.jsonl": "d0f06319d076b20422cb58617614940095ce18ba71fc08ca2a038d9fccc40147",
+    "1000000-candidate.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

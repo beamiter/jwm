@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Interleave two release directory_latency binaries on the same warm fixture."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import random
+import select
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+SIZES = (100, 1_000, 10_000, 100_000, 1_000_000)
+ARMS = ("baseline", "candidate")
+
+
+def sizes(value):
+    try:
+        entries = [int(part) for part in value.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected comma-separated fixture sizes") from error
+    if len(entries) != len(set(entries)) or any(n not in SIZES for n in entries):
+        raise argparse.ArgumentTypeError(f"select unique fixture sizes from {SIZES}")
+    return entries
+
+
+def digest(path):
+    with path.open("rb") as handle:
+        sha = hashlib.sha256()
+        for data in iter(lambda: handle.read(1024 * 1024), b""):
+            sha.update(data)
+        return sha.hexdigest()
+
+
+def nearest(values, fraction):
+    ranked = sorted(values)
+    return ranked[math.ceil(len(ranked) * fraction) - 1]
+
+
+def summarize(pairs, field, seed):
+    baseline, candidate = ([pair[arm][field] for pair in pairs] for arm in ARMS)
+    deltas = [b - a for a, b in zip(baseline, candidate)]
+    randomizer = random.Random(seed)
+    median_resamples = []
+    p95_resamples = []
+    for _ in range(4_000):
+        indices = randomizer.choices(range(len(pairs)), k=len(pairs))
+        median_resamples.append(statistics.median(deltas[i] for i in indices))
+        p95_resamples.append(
+            nearest([candidate[i] for i in indices], .95)
+            - nearest([baseline[i] for i in indices], .95)
+        )
+    return {
+        **{arm: {p: nearest(values, f) for p, f in (("p50", .50), ("p95", .95), ("p99", .99))}
+           for arm, values in zip(ARMS, (baseline, candidate))},
+        "paired_median_candidate_minus_baseline": statistics.median(deltas),
+        "paired_median_bootstrap_95_ci": [nearest(median_resamples, f) for f in (.025, .975)],
+        "p95_difference_bootstrap_95_ci": [nearest(p95_resamples, f) for f in (.025, .975)],
+        "candidate_faster_pairs": sum(delta < 0 for delta in deltas),
+    }
+
+
+class Probe:
+    def __init__(self, command, environment, stack, root, arm, entries, timeout):
+        self.timeout = timeout
+        self.buffer = bytearray()
+        self.raw = stack.enter_context((root / f"{entries}-{arm}.jsonl").open("wb"))
+        stderr = stack.enter_context((root / f"{entries}-{arm}.stderr").open("wb"))
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+            env=environment, start_new_session=True,
+        )
+        stack.callback(self.stop)
+
+    def response(self):
+        deadline = time.monotonic() + self.timeout
+        fd = self.process.stdout.fileno()
+        while (newline := self.buffer.find(b"\n")) < 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError("directory observer did not return a receipt")
+            data = os.read(fd, 65_536)
+            if not data:
+                raise ValueError("directory observer ended without a receipt")
+            self.buffer.extend(data)
+            if len(self.buffer) > 65_536:
+                raise ValueError("directory observer receipt exceeded 64 KiB")
+        line = bytes(self.buffer[:newline + 1])
+        del self.buffer[:newline + 1]
+        self.raw.write(line)
+        self.raw.flush()
+        receipt = json.loads(line)
+        if not isinstance(receipt, dict):
+            raise ValueError("directory observer receipt must be an object")
+        return receipt
+
+    def measure(self, entries, index):
+        self.process.stdin.write(b"measure\n")
+        self.process.stdin.flush()
+        row = self.response()
+        if (row.get("type"), row.get("scope"), row.get("strategy"), row.get("entries"),
+                row.get("sample"), row.get("validated")) != (
+                    "sample", "local_provider", "staged", entries, index, True):
+            raise ValueError(f"incorrect sample receipt {row}")
+        complete = row["complete_ms"]
+        prefix = row["prefix_ready_ms"]
+        if not math.isfinite(complete) or complete < 0 or (
+                prefix is not None and (not math.isfinite(prefix) or not 0 <= prefix <= complete)):
+            raise ValueError(f"invalid timing receipt {row}")
+        return row
+
+    def finish(self):
+        self.process.stdin.close()
+        if self.process.wait(timeout=self.timeout) != 0 or self.buffer or self.process.stdout.read():
+            raise ValueError("directory observer did not finish exactly the requested samples")
+
+    def stop(self):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+def compare(args, entries, path, raw):
+    environment = dict(os.environ, JWM_FILE_LIST_TRACE="1" if args.trace else "0")
+    affinity = [] if args.cpu is None else ["taskset", "-c", str(args.cpu)]
+    arguments = ["--observe", str(path), "--entries", str(entries), "--samples", str(args.samples)]
+    with ExitStack() as stack:
+        observers = {}
+        readies = {}
+        for arm in ARMS:
+            command = affinity + [str(getattr(args, arm))] + arguments
+            observer = Probe(command, environment, stack, raw, arm, entries, args.timeout)
+            readies[arm] = observer.response()
+            observers[arm] = observer
+        stat = path.stat()
+        expected = {"type": "ready", "scope": "local_provider", "entries": entries,
+                    "path": str(path), "device": stat.st_dev, "inode": stat.st_ino}
+        identity_fields = ("type", "scope", "entries", "device", "inode")
+        if any(
+            any(ready.get(field) != expected[field] for field in identity_fields)
+            for ready in readies.values()
+        ):
+            raise ValueError("observers did not open the same directory fixture")
+        pairs = []
+        for index in range(1, args.samples + 1):
+            order = ARMS if index % 2 else ARMS[::-1]
+            pair = {"sample": index, "order": order}
+            for arm in order:
+                pair[arm] = observers[arm].measure(entries, index)
+            pairs.append(pair)
+            if index % 10 == 0 or index == args.samples:
+                print(f"{entries} entries: {index}/{args.samples} pairs", flush=True)
+        for observer in observers.values():
+            observer.finish()
+    metrics = {"complete_ms": summarize(pairs, "complete_ms", entries)}
+    prefix_count = sum(pair[arm]["prefix_ready_ms"] is not None for pair in pairs for arm in ARMS)
+    if prefix_count == 2 * len(pairs):
+        metrics["prefix_ready_ms"] = summarize(pairs, "prefix_ready_ms", entries)
+    elif prefix_count != 0:
+        raise ValueError("inconsistent provisional prefix receipts")
+    return {"entries": entries, "fixture": expected, "pairs": pairs, "metrics": metrics}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arm in ARMS:
+        parser.add_argument(f"--{arm}", type=Path, required=True)
+        parser.add_argument(f"--{arm}-revision", required=True)
+    parser.add_argument("--entries", type=sizes, default=[100_000, 1_000_000])
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--cpu", type=int, help="pin both observer processes to this logical CPU")
+    parser.add_argument("--trace", action="store_true", help="enable phase logs for attribution")
+    parser.add_argument("--timeout", type=int, default=60, help="seconds per observer response")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not 5 <= args.samples <= 100 or args.timeout < 1:
+        parser.error("samples must be 5–100 and timeout must be positive")
+    if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
+        parser.error("selected CPU is outside the current affinity mask")
+    output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        parser.error("output directory must be empty")
+    output.mkdir(parents=True, exist_ok=True)
+    raw = output / "raw"
+    raw.mkdir()
+    report = {"version": 1, "status": "running", "system": platform.platform(),
+              "started_at": datetime.now(timezone.utc).isoformat(),
+              "cpu_affinity": args.cpu, "trace": args.trace, "samples_per_arm": args.samples,
+              "cache": "same flat empty-file fixture; warmed by both observers; no eviction",
+              "scope": "production staged provider, excluding GTK, fixture work and sample validation",
+              "variants": {}, "measurements": []}
+    try:
+        report["filesystem"] = subprocess.check_output(
+            ["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", str(output)], text=True, timeout=10
+        ).strip()
+        for arm in ARMS:
+            binary = getattr(args, arm).resolve(strict=True)
+            setattr(args, arm, binary)
+            report["variants"][arm] = {"path": str(binary), "sha256": digest(binary),
+                                       "revision": getattr(args, arm + "_revision")}
+        for entries in args.entries:
+            with tempfile.TemporaryDirectory(prefix=f"fixture-{entries}-", dir=output) as directory:
+                path = Path(directory)
+                for index in range(entries):
+                    (path / f"file-{index:06d}").touch(exist_ok=False)
+                report["measurements"].append(compare(args, entries, path, raw))
+        if any(digest(getattr(args, arm)) != report["variants"][arm]["sha256"] for arm in ARMS):
+            raise ValueError("observer binary changed during measurement")
+        report["status"] = "passed"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        report.update(status="failed", error=str(error) or type(error).__name__)
+    finally:
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        report["raw_sha256"] = {file.name: digest(file) for file in sorted(raw.iterdir())}
+        pending = output / ".report.json.tmp"
+        with pending.open("x", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
+            handle.write("\n")
+        pending.replace(output / "report.json")
+    print(f"{report['status']}: {output / 'report.json'}")
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

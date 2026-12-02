@@ -39,8 +39,8 @@ pub enum HomeTrashWriteOutcome {
     Moved {
         storage_key: OsString,
     },
-    /// Rename succeeded, but the original identity and matching sidecar
-    /// could not both be verified. Do not retry or automatically undo.
+    /// Rename succeeded, but identity, sidecar or namespace sync could not
+    /// be confirmed. Do not retry or automatically undo.
     MovedUnverified {
         storage_key: OsString,
     },
@@ -49,7 +49,8 @@ pub enum HomeTrashWriteOutcome {
 /// Explicitly move one observed regular file into the Home Trash on the
 /// same mount. The XDG data directory must already exist. Call on a worker.
 /// This operation has no permanent-unlink or cross-mount fallback and does
-/// not promise power-loss durability or protection from every same-user race.
+/// confirms namespace barriers for a verified outcome. This does not establish
+/// durability of pre-existing payload writes or protect from every same-user race.
 pub fn trash_regular_at_home(
     source: RegularMoveSource<'_>,
     data_home: &Path,
@@ -209,6 +210,19 @@ fn trash_item_at_with_receipt(
     .map_err(refused)?;
     require_same_mount(&roots.files, source.parent).map_err(refused)?;
     let (key, sidecar) = reserve_unique(&roots, source.name, encoded, cancel)?;
+    (|| -> io::Result<()> {
+        sidecar.fd.sync_all()?;
+        // Persist the sidecar name and newly created Trash directories before
+        // the source name can disappear, including a crash between barriers.
+        for directory in [&roots.info, &roots.trash, &roots.data_home] {
+            crate::copy::sync_destination_directory(directory)?;
+        }
+        Ok(())
+    })()
+    .map_err(|cause| HomeTrashWriteError::SidecarMayRemain {
+        storage_key: key.clone(),
+        cause,
+    })?;
     before_publish();
     let attempted = (|| -> io::Result<()> {
         roots.revalidate(cancel)?;
@@ -249,13 +263,68 @@ fn trash_item_at_with_receipt(
     } else {
         None
     };
+    let namespace_synced = independently_verified
+        && (|| -> io::Result<()> {
+            for directory in [
+                &roots.files,
+                &roots.info,
+                &roots.trash,
+                &roots.data_home,
+                source.parent,
+            ] {
+                sync_namespace(directory)?;
+            }
+            roots.revalidate(&Cancellation::default())?;
+            sidecar.verify(&roots)?;
+            let parent = DirectoryHandle::open_without_symlinks(source.displayed_parent)?;
+            let published = fs::statat(&roots.files.fd, &key, AtFlags::SYMLINK_NOFOLLOW)?;
+            if parent.identity() != source.parent.identity()
+                || identity(&published) != source.identity
+                || FileType::from_raw_mode(published.st_mode) != expected_type
+            {
+                return Err(io::Error::other(
+                    "Trash endpoints changed during directory sync",
+                ));
+            }
+            Ok(())
+        })()
+        .is_ok();
     drop(pin);
-    let outcome = if independently_verified {
+    let outcome = if namespace_synced {
         HomeTrashWriteOutcome::Moved { storage_key: key }
     } else {
         HomeTrashWriteOutcome::MovedUnverified { storage_key: key }
     };
     Ok((outcome, receipt))
+}
+
+fn sync_namespace(directory: &DirectoryHandle) -> io::Result<()> {
+    #[cfg(test)]
+    namespace_sync_probe::check()?;
+    crate::copy::sync_destination_directory(directory)
+}
+
+#[cfg(test)]
+pub(super) mod namespace_sync_probe {
+    use std::{cell::Cell, io};
+    thread_local! { static FAIL: Cell<bool> = const { Cell::new(false) }; }
+    pub(super) fn check() -> io::Result<()> {
+        if FAIL.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("injected Trash directory sync failure"));
+        }
+        Ok(())
+    }
+    pub(super) fn with_failure<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL.with(|flag| flag.set(false));
+            }
+        }
+        FAIL.with(|flag| flag.set(true));
+        let _reset = Reset;
+        run()
+    }
 }
 
 fn reserve_unique(
@@ -973,6 +1042,44 @@ mod tests {
         assert_eq!(
             files::read(info.join("second")).unwrap(),
             b"new information"
+        );
+    }
+
+    #[test]
+    fn trash_namespace_sync_failure_keeps_payload_and_exact_undo_receipt() {
+        let temp = Fixture::new();
+        let origin = temp.0.join("source");
+        let data = temp.0.join("data");
+        files::create_dir(&origin).unwrap();
+        files::create_dir(&data).unwrap();
+        files::write(origin.join("item"), b"payload retained").unwrap();
+        let parent = DirectoryHandle::open(&origin).unwrap();
+        let location = TrashLocation::home(&data).unwrap();
+        let (outcome, receipt) = namespace_sync_probe::with_failure(|| {
+            trash_item_at_with_undo(
+                &location,
+                selected(&parent, &origin, OsStr::new("item")),
+                FileKind::Regular,
+                WHEN,
+                &Cancellation::default(),
+            )
+        })
+        .unwrap();
+        let HomeTrashWriteOutcome::MovedUnverified { storage_key } = outcome else {
+            panic!("a failed namespace barrier cannot confirm a completed Trash move");
+        };
+        assert!(!origin.join("item").exists());
+        assert_eq!(
+            files::read(data.join("Trash/files").join(storage_key)).unwrap(),
+            b"payload retained"
+        );
+        assert_eq!(
+            receipt.unwrap().restore(&Cancellation::default()).unwrap(),
+            HomeTrashRestoreOutcome::Restored
+        );
+        assert_eq!(
+            files::read(origin.join("item")).unwrap(),
+            b"payload retained"
         );
     }
 }

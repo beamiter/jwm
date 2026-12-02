@@ -1,6 +1,6 @@
 //! Ordered presentation prefix for the primary browser. Names must all be known
 //! before publishing: a directory added at the end of readdir can sort first.
-use super::read_entry;
+use super::{read_entry, read_owned_entry};
 use crate::{Cancellation, DirectoryHandle, FileEntry, FileKind, ListError};
 use rustix::fs::FileType;
 use std::cmp::Reverse;
@@ -110,7 +110,7 @@ impl Names {
                 cancel.check()?;
                 let entry = match observed {
                     Some(index) => self.fallback[index].take(),
-                    None => read_entry(parent, path, &name),
+                    None => read_owned_entry(parent, path, name),
                 };
                 // A concurrent rename may change the directory group after readdir.
                 // Count the race, never publish a misordered row. A pre-armed watch
@@ -210,11 +210,16 @@ impl Iterator for OrderedNames {
         match self {
             Self::Single(names) => names.next(),
             Self::Merge { runs, heads } => {
-                let Reverse((name, index)) = heads.pop()?;
+                let mut head = heads.peek_mut()?;
+                let index = head.0.1;
                 if let Some(next) = runs[index].next() {
-                    heads.push(Reverse((next, index)));
+                    // The successor stays in the same run. Replacing the root
+                    // needs one reheapification instead of a pop followed by push.
+                    Some(std::mem::replace(&mut head.0.0, next))
+                } else {
+                    let Reverse((name, _)) = std::collections::binary_heap::PeekMut::pop(head);
+                    Some(name)
                 }
-                Some(name)
             }
         }
     }
@@ -246,6 +251,34 @@ mod tests {
             assert_eq!(group, n % 17 != 0);
             assert_eq!(name.as_bytes(), format!("{n:06}").as_bytes());
         }
+    }
+
+    #[test]
+    fn uneven_runs_preserve_native_keys_and_fallback_indices_through_exhaustion() {
+        let key = |directory: bool, bytes: &[u8], fallback: Option<usize>| {
+            (!directory, CString::new(bytes).unwrap(), fallback)
+        };
+        let chunks = vec![
+            vec![key(false, b"same", Some(2))],
+            vec![key(false, b"\xff", None), key(true, b"z", None)],
+            vec![
+                key(false, b"same", Some(1)),
+                key(false, b"a", None),
+                key(true, b"\x80", Some(0)),
+                key(false, b"same", None),
+                key(true, b"a", None),
+            ],
+        ];
+        let mut expected: Vec<_> = chunks.iter().flatten().cloned().collect();
+        expected.sort_unstable();
+        let mut merged = OrderedNames::new(chunks, &Cancellation::default()).unwrap();
+        for expected in expected {
+            assert_eq!(merged.next(), Some(expected));
+        }
+        assert!(merged.next().is_none());
+        assert!(merged.next().is_none());
+        let mut empty = OrderedNames::new(Vec::new(), &Cancellation::default()).unwrap();
+        assert!(empty.next().is_none());
     }
 
     #[test]

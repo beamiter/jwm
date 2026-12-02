@@ -7,7 +7,7 @@ use crate::{
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::gio;
-use jwm_file_core::{CopyBatchItem, DirectoryHandle, FileKind, ObservedDirectory};
+use jwm_file_core::{DirectoryHandle, ObservedDirectory};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -67,32 +67,6 @@ impl BatchCopyReport {
     pub(super) fn with_observed_destination(mut self, destination: ObservedDirectory) -> Self {
         self.observed_destination = Some(destination);
         self
-    }
-
-    pub(super) fn from_items(target: &Path, items: Vec<(OsString, CopyBatchItem)>) -> Self {
-        Self::from_operations(
-            target,
-            "复制",
-            items.into_iter().map(|(name, item)| {
-                let result = match item {
-                    CopyBatchItem::Published(receipt) => BatchStatus::PublishedCopy {
-                        copy: PublishedEntry {
-                            name: name.clone(),
-                            identity: receipt.identity,
-                            kind: FileKind::Regular,
-                        },
-                        staging_remains: None,
-                    },
-                    CopyBatchItem::ExistingTarget => BatchStatus::ExistingTarget,
-                    CopyBatchItem::CancelledBeforePublication => BatchStatus::Cancelled,
-                    CopyBatchItem::Failed(error) => {
-                        BatchStatus::Failed(crate::copy_ui::copy_error_message(error))
-                    }
-                    CopyBatchItem::NotStarted => BatchStatus::NotStarted,
-                };
-                (name, result)
-            }),
-        )
     }
 
     pub(super) fn from_operations(
@@ -545,7 +519,7 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jwm_file_core::{CopyReceipt, FileIdentity, FileKind};
+    use jwm_file_core::{FileIdentity, FileKind};
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
@@ -618,25 +592,30 @@ mod tests {
 
     #[test]
     fn mixed_result_reports_cancel_without_negating_published_items() {
-        let report = BatchCopyReport::from_items(
+        let report = BatchCopyReport::from_operations(
             Path::new("/fixture"),
+            "复制",
             vec![
                 (
                     "文档".into(),
-                    CopyBatchItem::Published(CopyReceipt {
-                        bytes: 5,
-                        identity: FileIdentity {
-                            device: 2,
-                            inode: 4,
+                    BatchStatus::PublishedCopy {
+                        copy: PublishedEntry {
+                            name: "文档".into(),
+                            identity: FileIdentity {
+                                device: 2,
+                                inode: 4,
+                            },
+                            kind: FileKind::Regular,
                         },
-                    }),
+                        staging_remains: None,
+                    },
                 ),
-                ("同名".into(), CopyBatchItem::ExistingTarget),
+                ("同名".into(), BatchStatus::ExistingTarget),
                 (
                     OsString::from_vec(b"raw%\x80".to_vec()),
-                    CopyBatchItem::CancelledBeforePublication,
+                    BatchStatus::Cancelled,
                 ),
-                ("第四项".into(), CopyBatchItem::NotStarted),
+                ("第四项".into(), BatchStatus::NotStarted),
             ],
         );
         assert!(report.has_publication);

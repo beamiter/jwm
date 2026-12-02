@@ -150,7 +150,7 @@ pub struct CopyJournalReservation {
     slot: u8,
     dir: OwnedFd,
     intent: CopyJournalRecord,
-    _managed_lock: Option<OwnedFd>,
+    _managed_lock: Option<crate::scoped_flock::ScopedFlock<OwnedFd>>,
 }
 
 impl CopyJournalReservation {
@@ -180,7 +180,7 @@ pub fn prepare_copy_journal(
     intent: CopyJournalRecord,
 ) -> io::Result<CopyJournalReservation> {
     validate_intent(&intent)?;
-    reserve_intent(open_journal(base, true)?, intent, false)
+    reserve_intent(&open_journal(base, true)?, intent)
 }
 
 fn validate_intent(intent: &CopyJournalRecord) -> io::Result<()> {
@@ -191,25 +191,24 @@ fn validate_intent(intent: &CopyJournalRecord) -> io::Result<()> {
 }
 
 fn reserve_intent(
-    journal: OwnedFd,
+    journal: &OwnedFd,
     intent: CopyJournalRecord,
-    managed: bool,
 ) -> io::Result<CopyJournalReservation> {
     for slot in 0..COPY_JOURNAL_SLOTS {
         let name = slot_name(slot)?;
-        match fs::mkdirat(&journal, name.as_str(), Mode::RWXU) {
+        match fs::mkdirat(journal, name.as_str(), Mode::RWXU) {
             Ok(()) => {}
             Err(Errno::EXIST) => continue,
             Err(error) => return Err(error.into()),
         }
-        let dir = open_dir(&journal, &name, true)?;
+        let dir = open_dir(journal, &name, true)?;
         write_record(&dir, INTENT, &intent)?;
-        fs::fsync(&journal)?;
+        fs::fsync(journal)?;
         return Ok(CopyJournalReservation {
             slot,
             dir,
             intent,
-            _managed_lock: managed.then_some(journal),
+            _managed_lock: None,
         });
     }
     Err(io::Error::new(

@@ -1,0 +1,813 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-12-01T08:02:48.619986+00:00",
+  "status": "passed",
+  "environment": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "memory": "MemTotal:       131611636 kB",
+    "cpu_count": 32,
+    "kernel": "6.8.0-149-generic",
+    "git": {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "1b3907f23603714289df6b2164b20871f97243ab",
+      "stderr": ""
+    },
+    "git_status": {
+      "command": [
+        "git",
+        "status",
+        "--porcelain"
+      ],
+      "exit_code": 0,
+      "stdout": "?? benchmarks/",
+      "stderr": ""
+    },
+    "rustc": {
+      "command": [
+        "rustc",
+        "+stable",
+        "--version",
+        "--verbose"
+      ],
+      "exit_code": 0,
+      "stdout": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6",
+      "stderr": ""
+    },
+    "cargo": {
+      "command": [
+        "cargo",
+        "+stable",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "cargo 1.97.1 (c980f4866 2026-06-30)",
+      "stderr": ""
+    },
+    "gtk": {
+      "command": [
+        "pkg-config",
+        "--modversion",
+        "gtk4"
+      ],
+      "exit_code": 0,
+      "stdout": "4.6.9",
+      "stderr": ""
+    },
+    "filesystem": {
+      "command": [
+        "findmnt",
+        "-J",
+        "-T",
+        "/tmp/jwm-files-baseline-harness-20261201",
+        "-o",
+        "SOURCE,FSTYPE,OPTIONS,TARGET"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"filesystems\": [\n      {\n         \"source\": \"/dev/nvme0n1p2\",\n         \"fstype\": \"ext4\",\n         \"options\": \"rw,relatime,errors=remount-ro\",\n         \"target\": \"/\"\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "storage": {
+      "command": [
+        "lsblk",
+        "-J",
+        "-o",
+        "NAME,TYPE,ROTA,MODEL,SIZE,FSTYPE"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"blockdevices\": [\n      {\n         \"name\": \"loop0\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop1\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"4K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop2\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop3\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop4\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop5\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop6\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.4M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop7\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"505.1M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop8\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"531.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop9\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"614.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop10\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"615.3M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop11\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"91.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop12\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"402M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop13\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"891.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop14\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"12M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop15\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"11.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop16\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"44.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop17\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"32.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop18\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"576K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop19\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"828K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop20\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop21\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"nvme0n1\",\n         \"type\": \"disk\",\n         \"rota\": false,\n         \"model\": \"SAMSUNG MZVL22T0HBLB-00BH1\",\n         \"size\": \"1.9T\",\n         \"fstype\": null,\n         \"children\": [\n            {\n               \"name\": \"nvme0n1p1\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"512M\",\n               \"fstype\": \"vfat\"\n            },{\n               \"name\": \"nvme0n1p2\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"1.9T\",\n               \"fstype\": \"ext4\"\n            }\n         ]\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "hardware": {
+      "command": [
+        "uname",
+        "-a"
+      ],
+      "exit_code": 0,
+      "stdout": "Linux <hostname> 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux",
+      "stderr": ""
+    },
+    "display": "private Xvfb when ui selected",
+    "renderer": "cairo when ui selected"
+  },
+  "configuration": {
+    "suites": [
+      "directory",
+      "preview"
+    ],
+    "samples": 5,
+    "profile": "release",
+    "toolchain": "stable",
+    "cache": "warm filesystem metadata and file caches; no kernel cache eviction",
+    "fixture_root": "/tmp/jwm-files-baseline-harness-20261201/fixtures",
+    "image": {
+      "path": "$REPO/crates/jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg",
+      "bytes": 762,
+      "sha256": "8b6d7ca640595811671ecf50f440182b316e032a0f9813ea41a6bfb30634ca24",
+      "viewport": [
+        640,
+        480
+      ]
+    }
+  },
+  "commands": [
+    {
+      "command": [
+        "cargo",
+        "+stable",
+        "build",
+        "--locked",
+        "--manifest-path",
+        "$REPO/crates/jwm_file_core/Cargo.toml",
+        "--examples",
+        "--release"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 5.022851631001686,
+      "stdout": "raw/build-core.stdout",
+      "stderr": "raw/build-core.stderr"
+    },
+    {
+      "command": [
+        "$REPO/crates/jwm_file_core/target/release/examples/directory_latency",
+        "--staged",
+        "5"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 3.771178176990361,
+      "stdout": "raw/directory.stdout",
+      "stderr": "raw/directory.stderr"
+    },
+    {
+      "command": [
+        "$REPO/crates/jwm_file_core/target/release/examples/preview_profile",
+        "$REPO/crates/jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg",
+        "5",
+        "640",
+        "480"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.003697307998663746,
+      "stdout": "raw/preview.stdout",
+      "stderr": "raw/preview.stderr"
+    }
+  ],
+  "measurements": [
+    {
+      "name": "directory.eager.complete",
+      "unit": "ms",
+      "samples": [
+        0.173,
+        0.152,
+        0.18,
+        0.241,
+        0.145
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.173,
+      "p95": 0.241,
+      "p99": 0.241,
+      "minimum": 0.145,
+      "maximum": 0.241,
+      "entries": 100,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.complete",
+      "unit": "ms",
+      "samples": [
+        0.168,
+        0.151,
+        0.164,
+        0.149,
+        0.121
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.151,
+      "p95": 0.168,
+      "p99": 0.168,
+      "minimum": 0.121,
+      "maximum": 0.168,
+      "entries": 100,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.eager.complete",
+      "unit": "ms",
+      "samples": [
+        1.607,
+        1.412,
+        1.517,
+        0.91,
+        0.718
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 1.412,
+      "p95": 1.607,
+      "p99": 1.607,
+      "minimum": 0.718,
+      "maximum": 1.607,
+      "entries": 1000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.complete",
+      "unit": "ms",
+      "samples": [
+        1.481,
+        1.463,
+        0.928,
+        0.689,
+        0.957
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.957,
+      "p95": 1.481,
+      "p99": 1.481,
+      "minimum": 0.689,
+      "maximum": 1.481,
+      "entries": 1000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.prefix_ready",
+      "unit": "ms",
+      "samples": [
+        0.457,
+        0.45,
+        0.295,
+        0.238,
+        0.299
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.299,
+      "p95": 0.457,
+      "p99": 0.457,
+      "minimum": 0.238,
+      "maximum": 0.457,
+      "entries": 1000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.eager.complete",
+      "unit": "ms",
+      "samples": [
+        10.647,
+        10.882,
+        21.569,
+        21.058,
+        20.943
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 20.943,
+      "p95": 21.569,
+      "p99": 21.569,
+      "minimum": 10.647,
+      "maximum": 21.569,
+      "entries": 10000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.complete",
+      "unit": "ms",
+      "samples": [
+        10.679,
+        10.48,
+        21.305,
+        19.152,
+        20.015
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 19.152,
+      "p95": 21.305,
+      "p99": 21.305,
+      "minimum": 10.48,
+      "maximum": 21.305,
+      "entries": 10000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.prefix_ready",
+      "unit": "ms",
+      "samples": [
+        2.424,
+        2.475,
+        4.438,
+        4.11,
+        4.084
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 4.084,
+      "p95": 4.438,
+      "p99": 4.438,
+      "minimum": 2.424,
+      "maximum": 4.438,
+      "entries": 10000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.eager.complete",
+      "unit": "ms",
+      "samples": [
+        129.35,
+        120.291,
+        125.292,
+        126.121,
+        129.07
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 126.121,
+      "p95": 129.35,
+      "p99": 129.35,
+      "minimum": 120.291,
+      "maximum": 129.35,
+      "entries": 100000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.complete",
+      "unit": "ms",
+      "samples": [
+        125.262,
+        112.991,
+        114.296,
+        113.124,
+        113.213
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 113.213,
+      "p95": 125.262,
+      "p99": 125.262,
+      "minimum": 112.991,
+      "maximum": 125.262,
+      "entries": 100000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "directory.staged.prefix_ready",
+      "unit": "ms",
+      "samples": [
+        30.683,
+        23.36,
+        23.837,
+        23.368,
+        23.304
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 23.368,
+      "p95": 30.683,
+      "p99": 30.683,
+      "minimum": 23.304,
+      "maximum": 30.683,
+      "entries": 100000,
+      "cache": "warm",
+      "scope": "production local provider; excludes GTK, fixture creation, cleanup",
+      "fixture": "empty regular files",
+      "correctness": "production example validates complete snapshots and exact prefix"
+    },
+    {
+      "name": "preview.fit.open",
+      "unit": "us",
+      "samples": [
+        11.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 11.0,
+      "p99": 11.0,
+      "minimum": 7.0,
+      "maximum": 11.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.read",
+      "unit": "us",
+      "samples": [
+        8.0,
+        2.0,
+        2.0,
+        2.0,
+        2.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 2.0,
+      "p95": 8.0,
+      "p99": 8.0,
+      "minimum": 2.0,
+      "maximum": 8.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.header",
+      "unit": "us",
+      "samples": [
+        24.0,
+        8.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 24.0,
+      "p99": 24.0,
+      "minimum": 7.0,
+      "maximum": 24.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.alloc",
+      "unit": "us",
+      "samples": [
+        3.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.0,
+      "p95": 3.0,
+      "p99": 3.0,
+      "minimum": 0.0,
+      "maximum": 3.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.decode",
+      "unit": "us",
+      "samples": [
+        16.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 16.0,
+      "p99": 16.0,
+      "minimum": 7.0,
+      "maximum": 16.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.orient",
+      "unit": "us",
+      "samples": [
+        6.0,
+        4.0,
+        4.0,
+        4.0,
+        4.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 4.0,
+      "p95": 6.0,
+      "p99": 6.0,
+      "minimum": 4.0,
+      "maximum": 6.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.resize",
+      "unit": "us",
+      "samples": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "minimum": 0.0,
+      "maximum": 0.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.fit.total",
+      "unit": "us",
+      "samples": [
+        85.0,
+        31.0,
+        30.0,
+        29.0,
+        29.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 30.0,
+      "p95": 85.0,
+      "p99": 85.0,
+      "minimum": 29.0,
+      "maximum": 85.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.open",
+      "unit": "us",
+      "samples": [
+        10.0,
+        8.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 10.0,
+      "p99": 10.0,
+      "minimum": 7.0,
+      "maximum": 10.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.read",
+      "unit": "us",
+      "samples": [
+        3.0,
+        2.0,
+        2.0,
+        2.0,
+        2.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 2.0,
+      "p95": 3.0,
+      "p99": 3.0,
+      "minimum": 2.0,
+      "maximum": 3.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.header",
+      "unit": "us",
+      "samples": [
+        10.0,
+        8.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 10.0,
+      "p99": 10.0,
+      "minimum": 7.0,
+      "maximum": 10.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.alloc",
+      "unit": "us",
+      "samples": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "minimum": 0.0,
+      "maximum": 0.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.decode",
+      "unit": "us",
+      "samples": [
+        8.0,
+        7.0,
+        7.0,
+        7.0,
+        7.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 7.0,
+      "p95": 8.0,
+      "p99": 8.0,
+      "minimum": 7.0,
+      "maximum": 8.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.orient",
+      "unit": "us",
+      "samples": [
+        8.0,
+        4.0,
+        4.0,
+        4.0,
+        4.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 4.0,
+      "p95": 8.0,
+      "p99": 8.0,
+      "minimum": 4.0,
+      "maximum": 8.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.resize",
+      "unit": "us",
+      "samples": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "minimum": 0.0,
+      "maximum": 0.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    },
+    {
+      "name": "preview.original.total",
+      "unit": "us",
+      "samples": [
+        41.0,
+        32.0,
+        30.0,
+        29.0,
+        29.0
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 30.0,
+      "p95": 41.0,
+      "p99": 41.0,
+      "minimum": 29.0,
+      "maximum": 41.0,
+      "cache": "warm",
+      "scope": "production file reader and decoder; excludes GTK and GPU upload",
+      "source": "32x64",
+      "raster": "32x64",
+      "backend": "zune-jpeg",
+      "rgba_bytes": 8192
+    }
+  ],
+  "unmeasured": [
+    "cold storage and cold process launch",
+    "physical display input latency and scrolling frame distribution at 60/120/144 Hz",
+    "1M-entry directory",
+    "1000 rapid directory switches",
+    "thumbnail cache hits and memory peaks",
+    "1080p/4K/8K preview corpus unless supplied",
+    "10K/100K/1M search",
+    "1GB/10GB/100GB copy and small-file copy",
+    "1/4/8/16 concurrent transfers",
+    "remote providers with injected network latency"
+  ],
+  "finished_at": "2026-12-01T08:02:57.480185+00:00"
+}

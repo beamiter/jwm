@@ -1,25 +1,50 @@
 //! Verified copy followed by source retirement for a cross-volume move.
+mod regular_resumable;
+mod symlink_resumable;
+pub use symlink_resumable::{
+    SymlinkCopyOutcome, SymlinkCopyPhase, SymlinkMoveEvidence, SymlinkMoveResume, SymlinkMoveStage,
+    SymlinkRetirementEvidence, copy_symlink_resumable_with_receipt,
+    move_symlink_across_mounts_resumable_with_receipt,
+    resume_cross_mount_symlink_move_with_receipt,
+};
+mod tree_resumable;
+mod tree_retirement;
 use super::{
     FolderMoveError, FolderMoveOutcome, FolderMoveSource, RegularMoveError, RegularMoveOutcome,
-    RegularMoveSource, identity, move_folder_no_replace, move_regular_no_replace,
-    move_symlink_no_replace, verify_parent,
+    RegularMoveSource, identity, verify_parent,
 };
 use crate::{
     Cancellation, ContentMatch, ContentSelection, CopyDestination, CopyError, CopySource,
-    DirectoryHandle, FileIdentity, FileKind, TreeCopyError, TreeCopyPlan, TreeCopyPlanError,
-    compare_regular_content, plan_tree_copy,
+    DirectoryHandle, FileIdentity, FileKind, NamespaceObservation, TreeCopyError, TreeCopyPlan,
+    TreeCopyPlanError, compare_regular_content, plan_tree_copy,
     tree_copy_payload::{self, pinned_child_dir},
 };
-use crate::{copy::CopyProgress, tree_copy::copy_tree_no_replace_with_progress};
+use crate::{copy::CopyProgress, tree_copy::copy_tree_no_replace_checkpointed_with_progress};
+pub use regular_resumable::{
+    RegularMoveHold, RegularMoveResume, RegularRetirementEvidence,
+    move_regular_across_mounts_resumable_with_receipt,
+    resume_cross_mount_regular_move_with_receipt,
+};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 use std::{
+    cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
 };
+pub use tree_resumable::{
+    FolderMoveHold, FolderMoveResume, move_folder_across_mounts_resumable_with_receipt,
+    resume_cross_mount_folder_move_with_receipt,
+};
+pub use tree_retirement::{
+    TreeRetirementCursor, TreeRetirementGate, TreeRetirementJournal, TreeRetirementLinkState,
+    TreeRetirementManifest, TreeRetirementMember, TreeRetirementParent, TreeRetirementReceipt,
+};
 
 #[derive(Debug)]
 pub enum MoveAcrossError {
+    /// Admission failed before this move's destination publication syscall.
+    Checkpoint(io::Error),
     Regular(RegularMoveError),
     Folder(FolderMoveError),
     Copy(CopyError),
@@ -36,6 +61,12 @@ pub enum MoveAcrossOutcome {
         staging_remains: PathBuf,
     },
     MovedUnverified,
+    /// The destination was verified and the source was removed, but source
+    /// namespace persistence could not be confirmed. Do not replay the move.
+    SourceSyncUnconfirmed {
+        reason: io::Error,
+        destination_staging_remains: Option<PathBuf>,
+    },
     /// A complete destination was published. Review the source using the
     /// native route below, which may have changed since this observation.
     /// The operation must not be replayed as a failed copy.
@@ -61,11 +92,157 @@ pub enum MoveSourceLocation {
     Retirement(PathBuf),
 }
 
-fn regular_outcome(result: RegularMoveOutcome) -> MoveAcrossOutcome {
-    match result {
-        RegularMoveOutcome::Moved => MoveAcrossOutcome::Moved,
-        RegularMoveOutcome::MovedUnverified => MoveAcrossOutcome::MovedUnverified,
+/// Durable phase observations. A ready retirement route is emitted before the
+/// original source is renamed into that private hold.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MoveCheckpoint {
+    SymlinkStaging(Box<SymlinkMoveStage>),
+    SymlinkPublished,
+    SymlinkDestinationSynced {
+        name: OsString,
+        output: NamespaceObservation,
+    },
+    SymlinkRetirementPrepared(SymlinkRetirementEvidence),
+    SymlinkRetirementUnlinked,
+    SymlinkRetirementSynced,
+    SymlinkSourceRetired,
+    RegularRetirementPrepared(RegularRetirementEvidence),
+    RegularRetirementUnlinked,
+    RegularRetirementSynced,
+    TreeStaging {
+        source: NamespaceObservation,
+        stage: Box<crate::TreeCopyStageCheckpoint>,
+    },
+    TreeDestinationSynced {
+        name: OsString,
+        identity: FileIdentity,
+    },
+    TreeRetirementPrepared(Box<TreeRetirementManifest>),
+    TreeRetirementGate(TreeRetirementGate),
+    /// A transient notification. The affected parent might not be synchronized yet.
+    TreeRetirementUnlinked(u32),
+    /// A transient notification. The durable ledger still has the pending gate.
+    TreeRetirementSynced(u32),
+    TreeRetirementAck(TreeRetirementReceipt),
+    TreeSourceRetired,
+    RegularStaging {
+        original_parent: FileIdentity,
+        stage: crate::RegularCopyCheckpoint,
+    },
+    RegularDestinationSynced {
+        name: OsString,
+        output: NamespaceObservation,
+    },
+    RegularSourceRetired,
+
+    PublicationCandidate {
+        name: OsString,
+        identity: FileIdentity,
+    },
+    DestinationSynced {
+        name: OsString,
+        identity: FileIdentity,
+    },
+    /// Legacy path-only observation. New workers emit RetirementBound.
+    RetirementReady {
+        path: PathBuf,
+        identity: FileIdentity,
+    },
+    RetirementBound {
+        path: PathBuf,
+        identity: FileIdentity,
+        original_parent: FileIdentity,
+        hold_parent: FileIdentity,
+    },
+    /// Persist before the first source unlink, including an empty tree root.
+    SourceDeleteStarted,
+    /// Snapshot after both namespaces sync, while the pre-rename pin is held.
+    SameMountSynced {
+        original_parent: FileIdentity,
+        output: NamespaceObservation,
+    },
+}
+
+struct MoveHooks<'a> {
+    cancel: &'a Cancellation,
+    progress: &'a dyn Fn(CopyProgress),
+    checkpoint: &'a dyn Fn(MoveCheckpoint) -> io::Result<()>,
+}
+
+impl MoveHooks<'_> {
+    fn same_mount_synced(
+        &self,
+        source: &RegularMoveSource<'_>,
+        destination: &DirectoryHandle,
+        displayed_destination: &Path,
+        pin: &rustix::fd::OwnedFd,
+    ) -> io::Result<()> {
+        (self.progress)(CopyProgress::Finalizing);
+        sync_same_mount_move(
+            RegularMoveSource {
+                parent: source.parent,
+                displayed_parent: source.displayed_parent,
+                name: source.name,
+                identity: source.identity,
+            },
+            destination,
+            displayed_destination,
+        )?;
+        // A successful move remains successful if a full reversal snapshot is
+        // unavailable. Only a verified, complete observation grants a witness.
+        if let Ok(output) =
+            crate::namespace_reversal::observe_named_pin(destination, source.name, pin)
+        {
+            (self.checkpoint)(MoveCheckpoint::SameMountSynced {
+                original_parent: source.parent.identity(),
+                output,
+            })?;
+        }
+        Ok(())
     }
+
+    fn rename(
+        &self,
+        source: &RegularMoveSource<'_>,
+        destination: &DirectoryHandle,
+        displayed_destination: &Path,
+    ) -> Result<(), MoveAcrossError> {
+        (self.checkpoint)(MoveCheckpoint::PublicationCandidate {
+            name: source.name.to_os_string(),
+            identity: source.identity,
+        })
+        .map_err(MoveAcrossError::Checkpoint)?;
+        super::check(self.cancel).map_err(MoveAcrossError::Regular)?;
+        verify_parent(source.parent, source.displayed_parent).map_err(MoveAcrossError::Regular)?;
+        verify_parent(destination, displayed_destination).map_err(MoveAcrossError::Regular)?;
+        let latest = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| MoveAcrossError::Regular(super::source_error(error)))?;
+        if identity(&latest) != source.identity {
+            return Err(MoveAcrossError::Regular(RegularMoveError::SourceChanged));
+        }
+        super::rename_regular(source.parent, source.name, destination).map_err(|error| {
+            MoveAcrossError::Regular(match error {
+                rustix::io::Errno::EXIST => RegularMoveError::DestinationExists,
+                rustix::io::Errno::XDEV => RegularMoveError::CrossMount,
+                other => super::source_error(other),
+            })
+        })
+    }
+}
+
+fn sync_same_mount_move(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_same_mount_sync()?;
+    crate::copy::sync_destination_directory(destination)?;
+    crate::copy::sync_destination_directory(source.parent)?;
+    verify_parent(source.parent, source.displayed_parent)
+        .and_then(|_| verify_parent(destination, displayed_destination))
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    verify_published_identity(destination, source.name, source.identity)
 }
 
 fn stat(parent: &DirectoryHandle, name: &OsStr) -> io::Result<Stat> {
@@ -164,13 +341,41 @@ struct Retirement<'a> {
     expected: FileIdentity,
     taken: Option<FileIdentity>,
     contains_item: bool,
+    preserve_adopted: bool,
+    _adopted_pin: Option<rustix::fd::OwnedFd>,
     modified: bool,
     path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceSyncPhase {
+    Held,
+    Restored,
+    Retired,
+}
+
 impl<'a> Retirement<'a> {
+    #[cfg(test)]
     fn take(source: &'a RegularMoveSource<'_>, cancel: &Cancellation) -> io::Result<Self> {
+        Self::take_checkpointed(source, cancel, &|_| Ok(()))
+    }
+
+    fn take_checkpointed(
+        source: &'a RegularMoveSource<'_>,
+        cancel: &Cancellation,
+        checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::take_with_route_policy(source, cancel, checkpoint, false)
+    }
+
+    fn take_with_route_policy(
+        source: &'a RegularMoveSource<'_>,
+        cancel: &Cancellation,
+        checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+        strict: bool,
+    ) -> io::Result<Self> {
         cancelled(cancel)?;
+        regular_resumable::verify_route(source.parent, source.displayed_parent, strict)?;
         verify_parent(source.parent, source.displayed_parent)
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         let name = OsString::from(format!(
@@ -193,22 +398,43 @@ impl<'a> Retirement<'a> {
         if current.st_uid != rustix::process::geteuid().as_raw() || current.st_mode & 0o022 != 0 {
             return Err(io::Error::other("source retirement folder is unavailable"));
         }
+        let path = std::fs::read_link(crate::copy::fd_path(&wrapper.fd))?.join("item");
         let mut retirement = Self {
             parent: source.parent,
             wrapper,
-            path: source.displayed_parent.join(&name).join("item"),
+            path,
             name,
             original: source.name,
             expected: source.identity,
             taken: None,
             contains_item: false,
+            preserve_adopted: false,
+            _adopted_pin: None,
             modified: false,
         };
         let current = stat(source.parent, source.name)?;
         if identity(&current) != source.identity {
             return Err(io::Error::other("source changed before retirement"));
         }
+        crate::copy::sync_destination_directory(&retirement.wrapper)?;
+        crate::copy::sync_destination_directory(source.parent)?;
+        checkpoint(MoveCheckpoint::RetirementBound {
+            path: retirement.path.clone(),
+            identity: source.identity,
+            original_parent: source.parent.identity(),
+            hold_parent: retirement.wrapper.identity(),
+        })?;
         cancelled(cancel)?;
+        regular_resumable::verify_route(source.parent, source.displayed_parent, strict)?;
+        verify_parent(source.parent, source.displayed_parent)
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        if identity(&stat(source.parent, &retirement.name)?) != retirement.wrapper.identity()
+            || identity(&stat(source.parent, source.name)?) != source.identity
+        {
+            return Err(io::Error::other(
+                "source retirement route changed before take",
+            ));
+        }
         fs::renameat_with(
             &source.parent.fd,
             source.name,
@@ -237,8 +463,18 @@ impl<'a> Retirement<'a> {
                 RenameFlags::NOREPLACE,
             )?;
             self.contains_item = false;
+            self.sync_namespace(SourceSyncPhase::Restored)?;
         }
         Ok(())
+    }
+
+    fn sync_namespace(&self, phase: SourceSyncPhase) -> io::Result<()> {
+        #[cfg(test)]
+        tests::before_source_sync(phase)?;
+        #[cfg(not(test))]
+        let _ = phase;
+        crate::copy::sync_destination_directory(&self.wrapper)?;
+        crate::copy::sync_destination_directory(self.parent)
     }
 
     fn retained(
@@ -246,8 +482,38 @@ impl<'a> Retirement<'a> {
         error: io::Error,
         destination_staging_remains: Option<PathBuf>,
     ) -> MoveAcrossOutcome {
-        let restored = self.restore().is_ok() && !self.modified;
-        if !restored {
+        if self.preserve_adopted {
+            return MoveAcrossOutcome::CopiedSourceRetained {
+                source: if self.contains_item {
+                    MoveSourceLocation::Retirement(self.path.clone())
+                } else {
+                    MoveSourceLocation::Original(
+                        self.path
+                            .parent()
+                            .unwrap()
+                            .parent()
+                            .unwrap()
+                            .join(self.original),
+                    )
+                },
+                reason: error,
+                destination_staging_remains,
+            };
+        }
+        let restoration = self.restore();
+        // A failed sync after rename still leaves the original route present.
+        // The recovery hint must describe that route, even though persistence
+        // remains uncertain. Do not retry the namespace mutation in Drop.
+        let restored = !self.contains_item && !self.modified;
+        let restoration_failed = restoration.is_err();
+        let error = match restoration {
+            Ok(()) => error,
+            Err(restore_error) => io::Error::new(
+                error.kind(),
+                format!("{error}; source restoration was not confirmed: {restore_error}"),
+            ),
+        };
+        if !restored || restoration_failed {
             self.modified = true;
         }
         let source = if restored {
@@ -279,6 +545,9 @@ impl<'a> Retirement<'a> {
 
 impl Drop for Retirement<'_> {
     fn drop(&mut self) {
+        if self.preserve_adopted {
+            return;
+        }
         let _ = self.restore();
         if !self.contains_item
             && stat(self.parent, &self.name)
@@ -333,6 +602,25 @@ pub fn move_regular_across_mounts_no_replace_with_receipt(
     cancel: &Cancellation,
     progress: &dyn Fn(CopyProgress),
 ) -> Result<MoveAcrossReceipt, MoveAcrossError> {
+    move_regular_across_mounts_no_replace_checkpointed_with_receipt(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        progress,
+        &|_| Ok(()),
+    )
+}
+
+/// Report prepublication and source-retirement phases before their syscalls.
+pub fn move_regular_across_mounts_no_replace_checkpointed_with_receipt(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+    checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+) -> Result<MoveAcrossReceipt, MoveAcrossError> {
     let mut identity = None;
     let outcome = move_leaf(
         source,
@@ -340,7 +628,11 @@ pub fn move_regular_across_mounts_no_replace_with_receipt(
         displayed_destination,
         cancel,
         FileKind::Regular,
-        progress,
+        &MoveHooks {
+            cancel,
+            progress,
+            checkpoint,
+        },
         &mut identity,
     )?;
     Ok(MoveAcrossReceipt { outcome, identity })
@@ -389,6 +681,25 @@ pub fn move_symlink_across_mounts_no_replace_with_receipt(
     cancel: &Cancellation,
     progress: &dyn Fn(CopyProgress),
 ) -> Result<MoveAcrossReceipt, MoveAcrossError> {
+    move_symlink_across_mounts_no_replace_checkpointed_with_receipt(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        progress,
+        &|_| Ok(()),
+    )
+}
+
+/// Report prepublication and source-retirement phases before their syscalls.
+pub fn move_symlink_across_mounts_no_replace_checkpointed_with_receipt(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+    checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+) -> Result<MoveAcrossReceipt, MoveAcrossError> {
     let mut identity = None;
     let outcome = move_leaf(
         source,
@@ -396,7 +707,11 @@ pub fn move_symlink_across_mounts_no_replace_with_receipt(
         displayed_destination,
         cancel,
         FileKind::Symlink,
-        progress,
+        &MoveHooks {
+            cancel,
+            progress,
+            checkpoint,
+        },
         &mut identity,
     )?;
     Ok(MoveAcrossReceipt { outcome, identity })
@@ -408,15 +723,40 @@ fn move_leaf(
     displayed_destination: &Path,
     cancel: &Cancellation,
     kind: FileKind,
-    progress: &dyn Fn(CopyProgress),
+    hooks: &MoveHooks<'_>,
     published_identity: &mut Option<FileIdentity>,
 ) -> Result<MoveAcrossOutcome, MoveAcrossError> {
+    let progress = hooks.progress;
     progress(CopyProgress::Preparing);
-    let rename = match kind {
-        FileKind::Symlink => move_symlink_no_replace,
-        _ => move_regular_no_replace,
+    let witness = RegularMoveSource {
+        parent: source.parent,
+        displayed_parent: source.displayed_parent,
+        name: source.name,
+        identity: source.identity,
     };
-    let attempt = rename(
+    let failure = RefCell::new(None);
+    let rename = |_: &DirectoryHandle, _: &OsStr, target: &DirectoryHandle| match hooks.rename(
+        &witness,
+        target,
+        displayed_destination,
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            failure.replace(Some(error));
+            Err(rustix::io::Errno::CANCELED)
+        }
+    };
+    let file_type = if kind == FileKind::Symlink {
+        FileType::Symlink
+    } else {
+        FileType::RegularFile
+    };
+    let finalizing = Cell::new(false);
+    let observe = |pin: &rustix::fd::OwnedFd| {
+        finalizing.set(true);
+        hooks.same_mount_synced(&witness, destination, displayed_destination, pin)
+    };
+    let attempt = super::move_leaf_observed(
         RegularMoveSource {
             parent: source.parent,
             displayed_parent: source.displayed_parent,
@@ -426,14 +766,26 @@ fn move_leaf(
         destination,
         displayed_destination,
         cancel,
+        file_type,
+        rename,
+        Some(&observe),
     );
+    let attempt = match failure.into_inner() {
+        Some(MoveAcrossError::Regular(error)) => Err(error),
+        Some(error) => return Err(error),
+        None => attempt,
+    };
     match attempt {
         Ok(outcome) => {
-            progress(CopyProgress::Finalizing);
-            if outcome == RegularMoveOutcome::Moved {
-                *published_identity = Some(source.identity);
+            if !finalizing.get() {
+                progress(CopyProgress::Finalizing);
             }
-            return Ok(regular_outcome(outcome));
+            let identity = source.identity;
+            if outcome == RegularMoveOutcome::Moved {
+                *published_identity = Some(identity);
+                return Ok(MoveAcrossOutcome::Moved);
+            }
+            return Ok(MoveAcrossOutcome::MovedUnverified);
         }
         Err(RegularMoveError::CrossMount) => {}
         Err(error) => return Err(MoveAcrossError::Regular(error)),
@@ -453,10 +805,30 @@ fn move_leaf(
         name: source.name,
     };
     let copy = match kind {
-        FileKind::Symlink => {
-            destination.copy_symlink_no_replace_with_progress(selection, output, cancel, progress)
-        }
-        _ => destination.copy_regular_no_replace_with_progress(selection, output, cancel, progress),
+        FileKind::Symlink => destination.copy_symlink_no_replace_checkpointed_with_progress(
+            selection,
+            output,
+            cancel,
+            progress,
+            &|name, identity| {
+                (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
+                    name: name.to_os_string(),
+                    identity,
+                })
+            },
+        ),
+        _ => destination.copy_regular_no_replace_checkpointed_with_progress(
+            selection,
+            output,
+            cancel,
+            progress,
+            &|name, identity| {
+                (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
+                    name: name.to_os_string(),
+                    identity,
+                })
+            },
+        ),
     }
     .map_err(MoveAcrossError::Copy)?;
     let retained = |error: io::Error| MoveAcrossOutcome::CopiedSourceRetained {
@@ -474,10 +846,19 @@ fn move_leaf(
     if let Err(error) = verify_published_identity(destination, source.name, copy.identity) {
         return Ok(retained(error));
     }
-    let mut retired = match Retirement::take(&source, cancel) {
+    if let Err(error) = (hooks.checkpoint)(MoveCheckpoint::DestinationSynced {
+        name: source.name.to_os_string(),
+        identity: copy.identity,
+    }) {
+        return Ok(retained(error));
+    }
+    let mut retired = match Retirement::take_checkpointed(&source, cancel, hooks.checkpoint) {
         Ok(retired) => retired,
         Err(error) => return Ok(retained(error)),
     };
+    if let Err(error) = retired.sync_namespace(SourceSyncPhase::Held) {
+        return Ok(retired.retained(error, None));
+    }
     let retired_stat = match stat(&retired.wrapper, OsStr::new("item")) {
         Ok(meta) => meta,
         Err(error) => return Ok(retired.retained(error, None)),
@@ -506,10 +887,21 @@ fn move_leaf(
         verify_parent(destination, displayed_destination)
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         same(destination, source.name, &destination_at_comparison)?;
+        (hooks.checkpoint)(MoveCheckpoint::SourceDeleteStarted)?;
+        cancelled(cancel)?;
+        verify_parent(destination, displayed_destination)
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        same(destination, source.name, &destination_at_comparison)?;
         retired.remove_leaf(&source_at_comparison)
     })();
     if let Err(error) = verification {
         return Ok(retired.retained(error, None));
+    }
+    if let Err(reason) = retired.sync_namespace(SourceSyncPhase::Retired) {
+        return Ok(MoveAcrossOutcome::SourceSyncUnconfirmed {
+            reason,
+            destination_staging_remains: None,
+        });
     }
     *published_identity = Some(copy.identity);
     Ok(MoveAcrossOutcome::Moved)
@@ -609,13 +1001,36 @@ pub fn move_folder_across_mounts_no_replace_with_receipt(
     cancel: &Cancellation,
     progress: &dyn Fn(CopyProgress),
 ) -> Result<MoveAcrossReceipt, MoveAcrossError> {
+    move_folder_across_mounts_no_replace_checkpointed_with_receipt(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        progress,
+        &|_| Ok(()),
+    )
+}
+
+/// Keep source retirement behind durable destination and native hold records.
+pub fn move_folder_across_mounts_no_replace_checkpointed_with_receipt(
+    source: FolderMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    progress: &dyn Fn(CopyProgress),
+    checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+) -> Result<MoveAcrossReceipt, MoveAcrossError> {
     let mut identity = None;
     let outcome = move_folder_with_identity(
         source,
         destination,
         displayed_destination,
         cancel,
-        progress,
+        &MoveHooks {
+            cancel,
+            progress,
+            checkpoint,
+        },
         &mut identity,
     )?;
     Ok(MoveAcrossReceipt { outcome, identity })
@@ -626,24 +1041,70 @@ fn move_folder_with_identity(
     destination: &DirectoryHandle,
     displayed_destination: &Path,
     cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
+    hooks: &MoveHooks<'_>,
     published_identity: &mut Option<FileIdentity>,
 ) -> Result<MoveAcrossOutcome, MoveAcrossError> {
+    let progress = hooks.progress;
     progress(CopyProgress::Preparing);
-    let attempt = move_folder_no_replace(
-        FolderMoveSource {
-            parent: source.parent,
-            displayed_parent: source.displayed_parent,
-            name: source.name,
-            identity: source.identity,
-        },
-        destination,
-        displayed_destination,
-        cancel,
-    );
+    let witness = RegularMoveSource {
+        parent: source.parent,
+        displayed_parent: source.displayed_parent,
+        name: source.name,
+        identity: source.identity,
+    };
+    let failure = RefCell::new(None);
+    let finalizing = Cell::new(false);
+    let observe = |pin: &rustix::fd::OwnedFd| {
+        finalizing.set(true);
+        hooks.same_mount_synced(&witness, destination, displayed_destination, pin)
+    };
+    let sticky_cross = regular_resumable::distinct_mounts(source.parent, destination)
+        && matches!(
+            crate::tree_copy_stage::check_destination_protection(destination),
+            Ok(crate::tree_copy_stage::DestinationProtection::Sticky)
+        );
+    let attempt = if sticky_cross {
+        if !crate::mkdir::single_name(source.name) || source.name.len() > 255 {
+            return Err(MoveAcrossError::Folder(
+                RegularMoveError::InvalidName.into(),
+            ));
+        }
+        super::check(cancel).map_err(|error| MoveAcrossError::Folder(error.into()))?;
+        verify_parent(source.parent, source.displayed_parent).map_err(MoveAcrossError::Regular)?;
+        regular_resumable::verify_route(destination, displayed_destination, true)
+            .map_err(|error| MoveAcrossError::Regular(RegularMoveError::Io(error)))?;
+        Err(FolderMoveError::Guard(RegularMoveError::CrossMount))
+    } else {
+        super::folder::move_folder_observed(
+            FolderMoveSource {
+                parent: source.parent,
+                displayed_parent: source.displayed_parent,
+                name: source.name,
+                identity: source.identity,
+            },
+            destination,
+            displayed_destination,
+            cancel,
+            |_, _, target| match hooks.rename(&witness, target, displayed_destination) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure.replace(Some(error));
+                    Err(rustix::io::Errno::CANCELED)
+                }
+            },
+            Some(&observe),
+        )
+    };
+    let attempt = match failure.into_inner() {
+        Some(MoveAcrossError::Regular(error)) => Err(FolderMoveError::Guard(error)),
+        Some(error) => return Err(error),
+        None => attempt,
+    };
     match attempt {
         Ok(outcome) => {
-            progress(CopyProgress::Finalizing);
+            if !finalizing.get() {
+                progress(CopyProgress::Finalizing);
+            }
             return Ok(match outcome {
                 FolderMoveOutcome::Moved => {
                     *published_identity = Some(source.identity);
@@ -656,25 +1117,34 @@ fn move_folder_with_identity(
         Err(error) => return Err(MoveAcrossError::Folder(error)),
     }
     verify_parent(source.parent, source.displayed_parent).map_err(MoveAcrossError::Regular)?;
-    verify_parent(destination, displayed_destination).map_err(MoveAcrossError::Regular)?;
+    regular_resumable::verify_route(destination, displayed_destination, true)
+        .map_err(|error| MoveAcrossError::Regular(RegularMoveError::Io(error)))?;
     let root = source.displayed_parent.join(source.name);
     let plan = plan_tree_copy(&root, source.identity, cancel).map_err(MoveAcrossError::Plan)?;
     let payload = tree_copy_payload::measure(&plan, cancel).map_err(|error| {
         MoveAcrossError::Regular(RegularMoveError::Io(io::Error::other(format!("{error:?}"))))
     })?;
-    let copy = copy_tree_no_replace_with_progress(
+    let copy = copy_tree_no_replace_checkpointed_with_progress(
         &plan,
         destination,
         displayed_destination,
         source.name,
         cancel,
         progress,
+        &|name, identity| {
+            (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
+                name: name.to_os_string(),
+                identity,
+            })
+        },
     )
     .map_err(MoveAcrossError::TreeCopy)?;
     let destination_staging_remains = copy
         .staging_remains
         .map(|name| displayed_destination.join(name));
-    if let Err(error) = crate::copy::sync_destination_directory(destination) {
+    if let Err(error) = crate::tree_copy_stage::check_destination_protection(destination)
+        .and_then(|_| crate::copy::sync_destination_directory(destination))
+    {
         return Ok(MoveAcrossOutcome::CopiedSourceRetained {
             source: MoveSourceLocation::Original(root),
             reason: error,
@@ -696,13 +1166,28 @@ fn move_folder_with_identity(
             destination_staging_remains,
         });
     }
+    if let Err(error) = (hooks.checkpoint)(MoveCheckpoint::DestinationSynced {
+        name: source.name.to_os_string(),
+        identity: copy.identity,
+    }) {
+        return Ok(MoveAcrossOutcome::CopiedSourceRetained {
+            source: MoveSourceLocation::Original(root),
+            reason: error,
+            destination_staging_remains,
+        });
+    }
     let leaf = RegularMoveSource {
         parent: source.parent,
         displayed_parent: source.displayed_parent,
         name: source.name,
         identity: source.identity,
     };
-    let mut retired = match Retirement::take(&leaf, cancel) {
+    let bind = |checkpoint| {
+        crate::tree_copy_stage::check_destination_protection(destination)?;
+        (hooks.checkpoint)(checkpoint)?;
+        crate::tree_copy_stage::check_destination_protection(destination).map(|_| ())
+    };
+    let mut retired = match Retirement::take_checkpointed(&leaf, cancel, &bind) {
         Ok(retired) => retired,
         Err(error) => {
             return Ok(MoveAcrossOutcome::CopiedSourceRetained {
@@ -712,23 +1197,84 @@ fn move_folder_with_identity(
             });
         }
     };
+    if let Err(error) = retired.sync_namespace(SourceSyncPhase::Held) {
+        return Ok(retired.retained(error, destination_staging_remains));
+    }
     match retire_tree(
         &mut retired,
         (&plan, copy.identity),
         destination,
         displayed_destination,
         source.name,
-        cancel,
-        progress,
+        hooks,
     ) {
-        Ok(()) => {
+        Ok(output) => {
+            if let Err(reason) = retired
+                .sync_namespace(SourceSyncPhase::Retired)
+                .and_then(|_| output.check(destination, displayed_destination, source.name))
+            {
+                return Ok(MoveAcrossOutcome::SourceSyncUnconfirmed {
+                    reason,
+                    destination_staging_remains,
+                });
+            }
             *published_identity = Some(copy.identity);
             Ok(match destination_staging_remains {
                 Some(staging_remains) => MoveAcrossOutcome::MovedWithStaging { staging_remains },
                 None => MoveAcrossOutcome::Moved,
             })
         }
+        Err(error) if !retired.contains_item => {
+            let reason = match retired.sync_namespace(SourceSyncPhase::Retired) {
+                Ok(()) => error,
+                Err(sync) => io::Error::other(format!("{error}; source sync unconfirmed: {sync}")),
+            };
+            Ok(MoveAcrossOutcome::SourceSyncUnconfirmed {
+                reason,
+                destination_staging_remains,
+            })
+        }
         Err(error) => Ok(retired.retained(error, destination_staging_remains)),
+    }
+}
+
+#[derive(Debug)]
+struct LegacyTreeOutput {
+    root: DirectoryHandle,
+    observed: NamespaceObservation,
+    members: Vec<(PathBuf, NamespaceObservation)>,
+    confined: bool,
+}
+impl LegacyTreeOutput {
+    fn check(&self, destination: &DirectoryHandle, path: &Path, name: &OsStr) -> io::Result<()> {
+        regular_resumable::verify_route(destination, path, true)?;
+        crate::tree_copy_stage::check_destination_protection(destination)?
+            .require_confined_tree(self.confined)?;
+        if NamespaceObservation::from_stat(&stat(destination, name)?) != Some(self.observed)
+            || NamespaceObservation::from_stat(&fs::fstat(&self.root.fd)?) != Some(self.observed)
+        {
+            return Err(io::Error::other("copied root changed after source sync"));
+        }
+        for (relative, expected) in &self.members {
+            let parent = pinned_child_dir(
+                &self.root,
+                relative
+                    .parent()
+                    .ok_or_else(|| io::Error::other("invalid copied parent"))?,
+            )
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            if NamespaceObservation::from_stat(&stat(
+                &parent,
+                relative
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("invalid copied name"))?,
+            )?) != Some(*expected)
+            {
+                return Err(io::Error::other("copied member changed after source sync"));
+            }
+        }
+        crate::tree_copy_stage::check_destination_protection(destination)?
+            .require_confined_tree(self.confined)
     }
 }
 
@@ -738,10 +1284,16 @@ fn retire_tree(
     destination: &DirectoryHandle,
     displayed_destination: &Path,
     name: &OsStr,
-    cancel: &Cancellation,
-    progress: &dyn Fn(CopyProgress),
-) -> io::Result<()> {
+    hooks: &MoveHooks<'_>,
+) -> io::Result<LegacyTreeOutput> {
+    let cancel = hooks.cancel;
+    let progress = hooks.progress;
     let (original, published_identity) = original;
+    let destination_route = || -> io::Result<()> {
+        regular_resumable::verify_route(destination, displayed_destination, true)?;
+        crate::tree_copy_stage::check_destination_protection(destination).map(|_| ())
+    };
+    destination_route()?;
     let source = DirectoryHandle::open_without_symlinks(&retired.path)?;
     if source.identity() != retired.expected {
         return Err(io::Error::other("retired source directory changed"));
@@ -754,6 +1306,8 @@ fn retire_tree(
         ));
     }
 
+    let output_root = NamespaceObservation::from_stat(&fs::fstat(&target.fd)?)
+        .ok_or_else(|| io::Error::other("copied root observation unavailable"))?;
     let source_plan = plan_tree_copy(&retired.path, source.identity(), cancel)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
     let target_plan = plan_tree_copy(&published_path, target.identity(), cancel)
@@ -809,19 +1363,83 @@ fn retire_tree(
         same(&to, leaf, &target_observation)?;
         observations.push((source_observation, target_observation));
     }
+    let output_members: Vec<_> = observations
+        .iter()
+        .map(|(_, copied)| {
+            NamespaceObservation::from_stat(copied)
+                .ok_or_else(|| io::Error::other("copied member observation unavailable"))
+        })
+        .collect::<io::Result<_>>()?;
+    let confined =
+        crate::tree_copy_stage::confined_output(output_root, output_members.iter().copied());
+    let destination_scope = || -> io::Result<()> {
+        destination_route()?;
+        crate::tree_copy_stage::check_destination_protection(destination)?
+            .require_confined_tree(confined)?;
+        if NamespaceObservation::from_stat(&stat(destination, name)?) != Some(output_root)
+            || NamespaceObservation::from_stat(&fs::fstat(&target.fd)?) != Some(output_root)
+        {
+            return Err(io::Error::other("copied root scope changed"));
+        }
+        Ok(())
+    };
+    let full_output_scope = || -> io::Result<()> {
+        destination_scope()?;
+        for (entry, expected) in target_plan.entries.iter().zip(&output_members) {
+            let parent = pinned_child_dir(
+                &target,
+                entry
+                    .relative
+                    .parent()
+                    .ok_or_else(|| io::Error::other("invalid output parent"))?,
+            )
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            if NamespaceObservation::from_stat(&stat(
+                &parent,
+                entry
+                    .relative
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("invalid output name"))?,
+            )?) != Some(*expected)
+            {
+                return Err(io::Error::other("copied member scope changed"));
+            }
+        }
+        destination_scope()
+    };
+    full_output_scope()?;
     let payload = tree_copy_payload::measure(&source_plan, cancel)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
     payload
         .validate_current(&source_plan, cancel)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
-    verify_parent(destination, displayed_destination)
-        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    destination_route()?;
     if identity(&stat(destination, name)?) != target.identity() {
         return Err(io::Error::other("copied destination changed"));
     }
     progress(CopyProgress::Retiring);
-    for (entry, (observed, copied)) in source_plan.entries.iter().zip(&observations).rev() {
+    cancelled(cancel)?;
+    let groups = crate::tree_copy_links::TreeLinkGroups::new(&source_plan.entries);
+    for (index, entry) in target_plan.entries.iter().enumerate() {
+        if let Some(group) = groups.get(index)
+            && target_plan.entries[group.first].identity != entry.identity
+        {
+            return Err(io::Error::other("copied hard-link group changed"));
+        }
+    }
+    full_output_scope()?;
+    (hooks.checkpoint)(MoveCheckpoint::SourceDeleteStarted)?;
+    full_output_scope()?;
+    let mut last_unlink = std::collections::HashMap::new();
+    for (index, (entry, (observed, copied))) in source_plan
+        .entries
+        .iter()
+        .zip(&observations)
+        .enumerate()
+        .rev()
+    {
         cancelled(cancel)?;
+        destination_scope()?;
         let relative_parent = entry.relative.parent().unwrap();
         let parent = pinned_child_dir(&source, relative_parent)
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -834,37 +1452,89 @@ fn retire_tree(
         let output_parent = pinned_child_dir(&target, relative_parent)
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         same(&output_parent, leaf, copied)?;
-        if entry.kind == FileKind::Directory {
+        if NamespaceObservation::from_stat(&stat(&output_parent, leaf)?)
+            != Some(output_members[index])
+        {
+            return Err(io::Error::other(
+                "copied member permissions changed during retirement",
+            ));
+        }
+        let pin = if let Some(group) = groups.get(index) {
+            let expected = last_unlink
+                .get(&group.first)
+                .copied()
+                .or_else(|| NamespaceObservation::from_stat(observed))
+                .ok_or_else(|| io::Error::other("source hard-link observation unavailable"))?;
+            let pin = fs::openat2(
+                &parent.fd,
+                leaf,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                fs::ResolveFlags::BENEATH
+                    | fs::ResolveFlags::NO_SYMLINKS
+                    | fs::ResolveFlags::NO_XDEV,
+            )?;
+            if NamespaceObservation::from_stat(&fs::fstat(&pin)?) != Some(expected)
+                || NamespaceObservation::from_stat(&stat(&parent, leaf)?) != Some(expected)
+            {
+                return Err(io::Error::other("source hard-link group changed"));
+            }
+            Some((group.first, expected, pin))
+        } else if entry.kind == FileKind::Directory {
             if identity(&stat(&parent, leaf)?) != entry.identity {
                 return Err(io::Error::other(
                     "source directory changed during retirement",
                 ));
             }
+            None
         } else {
             same(&parent, leaf, observed)?;
-        }
+            None
+        };
         let flags = if entry.kind == FileKind::Directory {
             AtFlags::REMOVEDIR
         } else {
             AtFlags::empty()
         };
+        destination_scope()?;
         fs::unlinkat(&parent.fd, leaf, flags)?;
         retired.modified = true;
+        if let Some((group, before, pin)) = pin {
+            let after = NamespaceObservation::from_stat(&fs::fstat(&pin)?)
+                .ok_or_else(|| io::Error::other("source hard-link observation unavailable"))?;
+            if !crate::tree_copy_links::follows_link_removal(before, after) {
+                return Err(io::Error::other(
+                    "source hard-link count changed during unlink",
+                ));
+            }
+            last_unlink.insert(group, after);
+        }
     }
     if identity(&stat(&retired.wrapper, OsStr::new("item"))?) != retired.expected {
         return Err(io::Error::other("source tree changed during retirement"));
     }
     cancelled(cancel)?;
-    verify_parent(destination, displayed_destination)
-        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    destination_route()?;
     if identity(&stat(destination, name)?) != target.identity() {
         return Err(io::Error::other(
             "copied destination changed during retirement",
         ));
     }
+    full_output_scope()?;
     fs::unlinkat(&retired.wrapper.fd, "item", AtFlags::REMOVEDIR)?;
     retired.contains_item = false;
-    Ok(())
+    full_output_scope()?;
+    Ok(LegacyTreeOutput {
+        root: target,
+        observed: output_root,
+        members: target_plan
+            .entries
+            .into_iter()
+            .zip(output_members)
+            .map(|(entry, witness)| (entry.relative, witness))
+            .collect(),
+        confined,
+    })
 }
 
 #[cfg(test)]
@@ -879,6 +1549,38 @@ mod tests {
 
     thread_local! {
         static COMPARISON_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        static SOURCE_SYNC_FAILURE: std::cell::Cell<Option<SourceSyncPhase>> = const { std::cell::Cell::new(None) };
+        static SAME_MOUNT_SYNC_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn before_source_sync(phase: SourceSyncPhase) -> io::Result<()> {
+        if SOURCE_SYNC_FAILURE.with(|slot| slot.get() == Some(phase)) {
+            return Err(io::Error::other("injected source namespace sync failure"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_same_mount_sync() -> io::Result<()> {
+        if SAME_MOUNT_SYNC_FAILURE.with(|slot| slot.replace(false)) {
+            return Err(io::Error::other(
+                "injected same-mount directory sync failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_source_sync_failure<T>(phase: SourceSyncPhase, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SOURCE_SYNC_FAILURE.with(|slot| slot.set(None));
+            }
+        }
+        SOURCE_SYNC_FAILURE.with(|slot| {
+            assert!(slot.replace(Some(phase)).is_none());
+        });
+        let _reset = Reset;
+        run()
     }
 
     pub(super) fn after_comparison() {
@@ -962,7 +1664,10 @@ mod tests {
             let local = self.from.join("same-target");
             let local_handle;
             let (target, path) = if same_mount {
-                std::fs::create_dir(&local).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&local)
+                    .unwrap();
                 local_handle = DirectoryHandle::open_without_symlinks(&local).unwrap();
                 (&local_handle, local.as_path())
             } else {
@@ -1007,11 +1712,129 @@ mod tests {
             FileKind::Regular => std::fs::write(path, b"payload").unwrap(),
             FileKind::Symlink => symlink("missing", path).unwrap(),
             FileKind::Directory => {
-                std::fs::create_dir(&path).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
                 std::fs::write(path.join("leaf"), b"payload").unwrap();
             }
             FileKind::Other => unreachable!(),
         }
+    }
+
+    #[test]
+    fn source_hold_sync_failure_restores_all_kinds_before_retirement() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                println!("cross-volume source-sync fixture unavailable");
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            let source_identity = fixture.leaf(OsStr::new("item")).identity;
+            let retiring = std::cell::Cell::new(false);
+            let receipt = with_source_sync_failure(SourceSyncPhase::Held, || {
+                fixture.receipt(kind, false, &|phase| {
+                    if phase == CopyProgress::Retiring {
+                        retiring.set(true);
+                    }
+                })
+            })
+            .unwrap();
+            let MoveAcrossOutcome::CopiedSourceRetained { source, reason, .. } = receipt.outcome
+            else {
+                panic!("unconfirmed source hold must preserve the source");
+            };
+            assert_eq!(
+                source,
+                MoveSourceLocation::Original(fixture.from.join("item"))
+            );
+            assert!(
+                reason
+                    .to_string()
+                    .contains("injected source namespace sync failure")
+            );
+            assert!(!retiring.get());
+            assert_eq!(receipt.identity, None);
+            assert_eq!(fixture.leaf(OsStr::new("item")).identity, source_identity);
+            assert!(std::fs::symlink_metadata(fixture.to.join("item")).is_ok());
+            assert_eq!(std::fs::read_dir(&fixture.from).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn source_retirement_sync_failure_never_reports_a_complete_move() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                println!("cross-volume source-sync fixture unavailable");
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            let receipt = with_source_sync_failure(SourceSyncPhase::Retired, || {
+                fixture.receipt(kind, false, &|_| {})
+            })
+            .unwrap();
+            let MoveAcrossOutcome::SourceSyncUnconfirmed {
+                reason,
+                destination_staging_remains,
+            } = receipt.outcome
+            else {
+                panic!("unconfirmed retirement must remain uncertain");
+            };
+            assert!(
+                reason
+                    .to_string()
+                    .contains("injected source namespace sync failure")
+            );
+            assert!(destination_staging_remains.is_none());
+            assert_eq!(receipt.identity, None);
+            assert!(std::fs::symlink_metadata(fixture.from.join("item")).is_err());
+            match kind {
+                FileKind::Regular => {
+                    assert_eq!(std::fs::read(fixture.to.join("item")).unwrap(), b"payload")
+                }
+                FileKind::Symlink => assert_eq!(
+                    std::fs::read_link(fixture.to.join("item")).unwrap(),
+                    Path::new("missing")
+                ),
+                FileKind::Directory => assert_eq!(
+                    std::fs::read(fixture.to.join("item/leaf")).unwrap(),
+                    b"payload"
+                ),
+                FileKind::Other => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn restoration_sync_failure_keeps_the_actual_original_route() {
+        let Some(fixture) = Fixture::new() else {
+            println!("cross-volume source-sync fixture unavailable");
+            return;
+        };
+        make_receipt_source(&fixture, FileKind::Regular);
+        let source = fixture.leaf(OsStr::new("item"));
+        let mut retired = Retirement::take(&source, &Cancellation::default()).unwrap();
+        let outcome = with_source_sync_failure(SourceSyncPhase::Restored, || {
+            retired.retained(io::Error::other("verification interrupted"), None)
+        });
+        let MoveAcrossOutcome::CopiedSourceRetained { source, reason, .. } = outcome else {
+            panic!("restoration uncertainty must retain a review route");
+        };
+        assert_eq!(
+            source,
+            MoveSourceLocation::Original(fixture.from.join("item"))
+        );
+        assert!(
+            reason
+                .to_string()
+                .contains("source restoration was not confirmed")
+        );
+        assert_eq!(
+            std::fs::read(fixture.from.join("item")).unwrap(),
+            b"payload"
+        );
+        drop(retired);
+        assert_eq!(std::fs::read_dir(&fixture.from).unwrap().count(), 1);
     }
 
     #[test]
@@ -1039,6 +1862,27 @@ mod tests {
                 assert_eq!(expected == before, same_mount);
                 assert!(std::fs::symlink_metadata(fixture.from.join("item")).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn same_mount_sync_failure_is_uncertain_after_exact_move_for_all_kinds() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                println!("move fixture unavailable");
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            SAME_MOUNT_SYNC_FAILURE.with(|slot| slot.set(true));
+            let receipt = fixture.receipt(kind, true, &|_| {}).unwrap();
+            assert!(matches!(
+                receipt.outcome,
+                MoveAcrossOutcome::MovedUnverified
+            ));
+            assert_eq!(receipt.identity, None);
+            assert!(std::fs::symlink_metadata(fixture.from.join("item")).is_err());
+            assert!(std::fs::symlink_metadata(fixture.from.join("same-target/item")).is_ok());
+            SAME_MOUNT_SYNC_FAILURE.with(|slot| assert!(!slot.get()));
         }
     }
 
@@ -1689,8 +2533,11 @@ mod tests {
             &fixture.target,
             &fixture.to,
             name,
-            &Cancellation::default(),
-            &|_| {},
+            &MoveHooks {
+                cancel: &Cancellation::default(),
+                progress: &|_| {},
+                checkpoint: &|_| Ok(()),
+            },
         )
         .unwrap_err();
         assert!(matches!(
@@ -1747,8 +2594,11 @@ mod tests {
                 &fixture.target,
                 &fixture.to,
                 name,
-                &Cancellation::default(),
-                &|_| {},
+                &MoveHooks {
+                    cancel: &Cancellation::default(),
+                    progress: &|_| {},
+                    checkpoint: &|_| Ok(()),
+                },
             )
             .unwrap_err();
             assert!(matches!(
@@ -1816,5 +2666,588 @@ mod tests {
             b"new destination"
         );
         std::fs::remove_dir_all(renamed).unwrap();
+    }
+
+    fn checkpointed_receipt(
+        fixture: &Fixture,
+        kind: FileKind,
+        name: &OsStr,
+        destination: &DirectoryHandle,
+        displayed_destination: &Path,
+        cancel: &Cancellation,
+        checkpoint: &dyn Fn(MoveCheckpoint) -> io::Result<()>,
+    ) -> Result<MoveAcrossReceipt, MoveAcrossError> {
+        checkpointed_receipt_observed(
+            fixture,
+            kind,
+            name,
+            destination,
+            displayed_destination,
+            &MoveHooks {
+                cancel,
+                progress: &|_| {},
+                checkpoint,
+            },
+        )
+    }
+
+    fn checkpointed_receipt_observed(
+        fixture: &Fixture,
+        kind: FileKind,
+        name: &OsStr,
+        destination: &DirectoryHandle,
+        displayed_destination: &Path,
+        hooks: &MoveHooks<'_>,
+    ) -> Result<MoveAcrossReceipt, MoveAcrossError> {
+        let source = fixture.leaf(name);
+        match kind {
+            FileKind::Regular => move_regular_across_mounts_no_replace_checkpointed_with_receipt(
+                source,
+                destination,
+                displayed_destination,
+                hooks.cancel,
+                hooks.progress,
+                hooks.checkpoint,
+            ),
+            FileKind::Symlink => move_symlink_across_mounts_no_replace_checkpointed_with_receipt(
+                source,
+                destination,
+                displayed_destination,
+                hooks.cancel,
+                hooks.progress,
+                hooks.checkpoint,
+            ),
+            FileKind::Directory => move_folder_across_mounts_no_replace_checkpointed_with_receipt(
+                FolderMoveSource {
+                    parent: source.parent,
+                    displayed_parent: source.displayed_parent,
+                    name: source.name,
+                    identity: source.identity,
+                },
+                destination,
+                displayed_destination,
+                hooks.cancel,
+                hooks.progress,
+                hooks.checkpoint,
+            ),
+            FileKind::Other => unreachable!(),
+        }
+    }
+
+    fn checkpoint_item(fixture: &Fixture, kind: FileKind, name: &OsStr) {
+        let path = fixture.from.join(name);
+        match kind {
+            FileKind::Regular => std::fs::write(path, b"checkpoint verified bytes").unwrap(),
+            FileKind::Symlink => symlink(OsStr::from_bytes(b"missing-\x81"), path).unwrap(),
+            FileKind::Directory => {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                std::fs::write(path.join("inner"), b"checkpoint verified bytes").unwrap();
+            }
+            FileKind::Other => unreachable!(),
+        }
+    }
+
+    fn check_checkpoint_item(path: &Path, kind: FileKind) {
+        match kind {
+            FileKind::Regular => {
+                assert_eq!(std::fs::read(path).unwrap(), b"checkpoint verified bytes")
+            }
+            FileKind::Symlink => assert_eq!(
+                std::fs::read_link(path).unwrap().as_os_str(),
+                OsStr::from_bytes(b"missing-\x81")
+            ),
+            FileKind::Directory => assert_eq!(
+                std::fs::read(path.join("inner")).unwrap(),
+                b"checkpoint verified bytes"
+            ),
+            FileKind::Other => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn cross_volume_checkpoints_precede_source_take_and_refusal_retains_each_kind() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            // Refuse each destructive boundary independently after a synced
+            // destination, including before the first source deletion.
+            for refuse in 0..=3 {
+                let Some(fixture) = Fixture::new().map(Fixture::raw_parent) else {
+                    println!("cross-volume checkpoint test unavailable on this filesystem setup");
+                    return;
+                };
+                println!(
+                    "checkpoint actual source_device={} destination_device={} kind={kind:?} refusal={refuse}",
+                    fixture.source.identity().device,
+                    fixture.target.identity().device
+                );
+                assert_ne!(
+                    fixture.source.identity().device,
+                    fixture.target.identity().device
+                );
+                let name = OsStr::from_bytes(b"checkpoint-\x80");
+                checkpoint_item(&fixture, kind, name);
+                let original = fixture.from.join(name);
+                let expected = fixture.leaf(name).identity;
+                let phases = RefCell::new(Vec::new());
+                let candidate = std::cell::Cell::new(None);
+                let recorded_hold = RefCell::new(None);
+                let hook = |phase| {
+                    match &phase {
+                        MoveCheckpoint::PublicationCandidate {
+                            name: actual,
+                            identity,
+                        } => {
+                            assert_eq!(actual, name);
+                            assert!(std::fs::symlink_metadata(fixture.to.join(name)).is_err());
+                            assert_eq!(identity.device, fixture.target.identity().device);
+                            candidate.set(Some(*identity));
+                            assert_eq!(phases.borrow().len(), 0);
+                        }
+                        MoveCheckpoint::DestinationSynced {
+                            name: actual,
+                            identity,
+                        } => {
+                            assert_eq!(actual, name);
+                            assert_eq!(Some(*identity), candidate.get());
+                            assert_eq!(
+                                super::identity(&stat(&fixture.target, name).unwrap()),
+                                *identity
+                            );
+                            check_checkpoint_item(&fixture.to.join(name), kind);
+                            assert_eq!(std::fs::read_dir(&fixture.from).unwrap().count(), 1);
+                            assert_eq!(phases.borrow().len(), 1);
+                        }
+                        MoveCheckpoint::RetirementBound {
+                            path,
+                            identity,
+                            original_parent,
+                            hold_parent,
+                        } => {
+                            assert_eq!(*original_parent, fixture.source.identity());
+                            let wrapper =
+                                std::fs::symlink_metadata(path.parent().unwrap()).unwrap();
+                            assert_eq!(
+                                *hold_parent,
+                                FileIdentity {
+                                    device: wrapper.dev(),
+                                    inode: wrapper.ino()
+                                }
+                            );
+                            assert_eq!(*identity, expected);
+                            assert_eq!(path.parent().unwrap().parent().unwrap(), fixture.from);
+                            assert_eq!(path.file_name(), Some(OsStr::new("item")));
+                            assert!(
+                                std::fs::symlink_metadata(path).is_err(),
+                                "source must not enter its hold before the route is recorded"
+                            );
+                            assert_eq!(
+                                std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+                                0o700
+                            );
+                            recorded_hold.replace(Some(path.clone()));
+                            assert_eq!(phases.borrow().len(), 2);
+                        }
+                        MoveCheckpoint::SourceDeleteStarted => {
+                            assert_eq!(phases.borrow().len(), 3);
+                            assert!(std::fs::symlink_metadata(&original).is_err());
+                            let hold = recorded_hold.borrow();
+                            let hold = hold.as_ref().unwrap();
+                            let item = std::fs::symlink_metadata(hold).unwrap();
+                            assert_eq!(
+                                FileIdentity {
+                                    device: item.dev(),
+                                    inode: item.ino()
+                                },
+                                expected
+                            );
+                            check_checkpoint_item(hold, kind);
+                            check_checkpoint_item(&fixture.to.join(name), kind);
+                        }
+                        MoveCheckpoint::TreeStaging { .. }
+                        | MoveCheckpoint::TreeDestinationSynced { .. }
+                        | MoveCheckpoint::TreeRetirementPrepared(_)
+                        | MoveCheckpoint::TreeRetirementGate(_)
+                        | MoveCheckpoint::TreeRetirementUnlinked(_)
+                        | MoveCheckpoint::TreeRetirementSynced(_)
+                        | MoveCheckpoint::TreeRetirementAck(_)
+                        | MoveCheckpoint::TreeSourceRetired
+                        | MoveCheckpoint::SymlinkPublished
+                        | MoveCheckpoint::SymlinkStaging(_)
+                        | MoveCheckpoint::SymlinkDestinationSynced { .. }
+                        | MoveCheckpoint::SymlinkRetirementPrepared(_)
+                        | MoveCheckpoint::SymlinkRetirementUnlinked
+                        | MoveCheckpoint::SymlinkRetirementSynced
+                        | MoveCheckpoint::SymlinkSourceRetired
+                        | MoveCheckpoint::RegularRetirementPrepared(_)
+                        | MoveCheckpoint::RegularRetirementUnlinked
+                        | MoveCheckpoint::RegularRetirementSynced
+                        | MoveCheckpoint::RegularStaging { .. }
+                        | MoveCheckpoint::RegularDestinationSynced { .. }
+                        | MoveCheckpoint::RegularSourceRetired => {
+                            panic!("legacy worker must not emit resumable checkpoints")
+                        }
+                        MoveCheckpoint::SameMountSynced { .. } => {
+                            panic!("cross-volume copy must not get a same-mount reversal witness")
+                        }
+                        MoveCheckpoint::RetirementReady { .. } => {
+                            panic!("new moves must bind the original and hold parent identities")
+                        }
+                    }
+                    if !matches!(phase, MoveCheckpoint::SourceDeleteStarted) {
+                        assert_eq!(identity(&stat(&fixture.source, name).unwrap()), expected);
+                        check_checkpoint_item(&original, kind);
+                    }
+                    let reject = matches!(phase, MoveCheckpoint::DestinationSynced { .. })
+                        && refuse == 1
+                        || matches!(phase, MoveCheckpoint::RetirementBound { .. }) && refuse == 2
+                        || matches!(phase, MoveCheckpoint::SourceDeleteStarted) && refuse == 3;
+                    phases.borrow_mut().push(phase);
+                    if reject {
+                        Err(io::Error::other("injected durable move checkpoint refusal"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let result = checkpointed_receipt(
+                    &fixture,
+                    kind,
+                    name,
+                    &fixture.target,
+                    &fixture.to,
+                    &Cancellation::default(),
+                    &hook,
+                )
+                .unwrap();
+                if refuse == 0 {
+                    assert!(matches!(result.outcome, MoveAcrossOutcome::Moved));
+                    assert_eq!(result.identity, candidate.get());
+                    assert!(std::fs::symlink_metadata(&original).is_err());
+                    assert_eq!(phases.borrow().len(), 4);
+                } else {
+                    let MoveAcrossOutcome::CopiedSourceRetained { source, .. } = result.outcome
+                    else {
+                        panic!("refused source retirement must retain published-copy status")
+                    };
+                    assert_eq!(source, MoveSourceLocation::Original(original.clone()));
+                    assert!(result.identity.is_none());
+                    assert_eq!(identity(&stat(&fixture.source, name).unwrap()), expected);
+                    check_checkpoint_item(&original, kind);
+                }
+                check_checkpoint_item(&fixture.to.join(name), kind);
+                if let Some(path) = recorded_hold.borrow().as_ref() {
+                    assert!(std::fs::symlink_metadata(path.parent().unwrap()).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_mount_candidate_gate_revalidates_source_and_cancel_for_all_kinds() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            for refusal in 0..=3 {
+                let Some(fixture) = Fixture::new() else {
+                    return;
+                };
+                let name = OsStr::from_bytes(b"same-candidate-\x80");
+                checkpoint_item(&fixture, kind, name);
+                let path = fixture.from.join("same-target");
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                let target = DirectoryHandle::open_without_symlinks(&path).unwrap();
+                let expected = fixture.leaf(name).identity;
+                let cancel = Cancellation::default();
+                let phases = std::cell::Cell::new(0);
+                let original = fixture.from.join(name);
+                let held = fixture.from.join("held-original");
+                let hook = |phase| {
+                    let (actual, observed) = match phase {
+                        MoveCheckpoint::SameMountSynced {
+                            original_parent,
+                            output,
+                        } => {
+                            assert_eq!(refusal, 0);
+                            assert_eq!(original_parent, fixture.source.identity());
+                            assert_eq!(output.metadata.file, expected);
+                            let named = stat(&target, name).unwrap();
+                            assert_eq!(
+                                output,
+                                crate::NamespaceObservation {
+                                    metadata: crate::CopyObservation::from_stat(&named).unwrap(),
+                                    mode: named.st_mode,
+                                    uid: named.st_uid,
+                                    gid: named.st_gid,
+                                    links: named.st_nlink,
+                                }
+                            );
+                            assert_eq!(phases.get(), 1);
+                            phases.set(2);
+                            return Ok(());
+                        }
+                        MoveCheckpoint::PublicationCandidate { name, identity } => (name, identity),
+                        _ => {
+                            panic!("same-mount atomic rename has no cross-volume retirement phase")
+                        }
+                    };
+                    assert_eq!(actual, name);
+                    assert_eq!(observed, expected);
+                    assert_eq!(identity(&stat(&fixture.source, name).unwrap()), expected);
+                    assert!(std::fs::symlink_metadata(path.join(name)).is_err());
+                    phases.set(phases.get() + 1);
+                    match refusal {
+                        1 => return Err(io::Error::other("candidate was not durably recorded")),
+                        2 => cancel.cancel(),
+                        3 => {
+                            std::fs::rename(&original, &held).unwrap();
+                            std::fs::write(&original, b"foreign replacement stays").unwrap();
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                };
+                let result =
+                    checkpointed_receipt(&fixture, kind, name, &target, &path, &cancel, &hook);
+                assert_eq!(phases.get(), if refusal == 0 { 2 } else { 1 });
+                match refusal {
+                    0 => {
+                        let receipt = result.unwrap();
+                        assert!(matches!(receipt.outcome, MoveAcrossOutcome::Moved));
+                        assert_eq!(receipt.identity, Some(expected));
+                        check_checkpoint_item(&path.join(name), kind);
+                    }
+                    1 => {
+                        assert!(matches!(result, Err(MoveAcrossError::Checkpoint(_))));
+                        check_checkpoint_item(&original, kind);
+                    }
+                    2 => {
+                        assert!(matches!(
+                            result,
+                            Err(MoveAcrossError::Regular(RegularMoveError::Cancelled))
+                                | Err(MoveAcrossError::Folder(FolderMoveError::Guard(
+                                    RegularMoveError::Cancelled
+                                )))
+                        ));
+                        check_checkpoint_item(&original, kind);
+                    }
+                    3 => {
+                        assert!(matches!(
+                            result,
+                            Err(MoveAcrossError::Regular(RegularMoveError::SourceChanged))
+                                | Err(MoveAcrossError::Folder(FolderMoveError::Guard(
+                                    RegularMoveError::SourceChanged
+                                )))
+                        ));
+                        assert_eq!(
+                            std::fs::read(&original).unwrap(),
+                            b"foreign replacement stays"
+                        );
+                        check_checkpoint_item(&held, kind);
+                    }
+                    _ => unreachable!(),
+                }
+                if refusal != 0 {
+                    assert!(std::fs::symlink_metadata(path.join(name)).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn actual_cross_volume_retained_hold_restores_exact_source_and_keeps_copy_for_all_kinds() {
+        use crate::{
+            InterruptedMoveSource, MoveSourceRestoreOutcome, restore_interrupted_move_source,
+            validate_interrupted_move_source,
+        };
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new().map(Fixture::raw_parent) else {
+                println!("actual cross-volume source restore unavailable on this filesystem setup");
+                return;
+            };
+            assert_ne!(
+                fixture.source.identity().device,
+                fixture.target.identity().device
+            );
+            let name = OsStr::from_bytes(b"restore-%\x80");
+            checkpoint_item(&fixture, kind, name);
+            let original = fixture.from.join(name);
+            let expected = fixture.leaf(name).identity;
+            let cancel = Cancellation::default();
+            let binding = RefCell::new(None);
+            let delete_started = std::cell::Cell::new(false);
+            let checkpoint = |phase| {
+                match phase {
+                    MoveCheckpoint::RetirementBound {
+                        path,
+                        identity,
+                        original_parent,
+                        hold_parent,
+                    } => {
+                        assert_eq!(identity, expected);
+                        binding.replace(Some(InterruptedMoveSource {
+                            original: original.clone(),
+                            original_parent,
+                            hold: path,
+                            hold_parent,
+                            identity,
+                        }));
+                    }
+                    MoveCheckpoint::SourceDeleteStarted => delete_started.set(true),
+                    _ => {}
+                }
+                Ok(())
+            };
+            let interrupted = std::cell::Cell::new(false);
+            let progress = |phase| {
+                if phase == CopyProgress::Retiring && !interrupted.replace(true) {
+                    assert!(std::fs::symlink_metadata(&original).is_err());
+                    std::fs::write(&original, b"protected original-name occupant").unwrap();
+                    cancel.cancel();
+                }
+            };
+            let receipt = checkpointed_receipt_observed(
+                &fixture,
+                kind,
+                name,
+                &fixture.target,
+                &fixture.to,
+                &MoveHooks {
+                    cancel: &cancel,
+                    progress: &progress,
+                    checkpoint: &checkpoint,
+                },
+            )
+            .unwrap();
+            assert!(interrupted.get());
+            assert!(
+                !delete_started.get(),
+                "cancelled source retirement must remain before the deletion marker"
+            );
+            let plan = binding.into_inner().unwrap();
+            assert!(
+                matches!(receipt.outcome,MoveAcrossOutcome::CopiedSourceRetained {source:MoveSourceLocation::Retirement(ref path),..} if path==&plan.hold)
+            );
+            check_checkpoint_item(&plan.hold, kind);
+            check_checkpoint_item(&fixture.to.join(name), kind);
+            let copied = identity(&stat(&fixture.target, name).unwrap());
+            assert_eq!(
+                validate_interrupted_move_source(&plan).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(
+                std::fs::read(&original).unwrap(),
+                b"protected original-name occupant"
+            );
+            std::fs::rename(&original, fixture.from.join("preserved-occupant")).unwrap();
+            validate_interrupted_move_source(&plan).unwrap();
+            assert!(matches!(
+                restore_interrupted_move_source(&plan).unwrap(),
+                MoveSourceRestoreOutcome::Restored
+            ));
+            check_checkpoint_item(&original, kind);
+            check_checkpoint_item(&fixture.to.join(name), kind);
+            assert_eq!(identity(&stat(&fixture.target, name).unwrap()), copied);
+            assert_eq!(
+                std::fs::read(fixture.from.join("preserved-occupant")).unwrap(),
+                b"protected original-name occupant"
+            );
+            let wrapper = std::fs::symlink_metadata(plan.hold.parent().unwrap()).unwrap();
+            assert_eq!(
+                FileIdentity {
+                    device: wrapper.dev(),
+                    inode: wrapper.ino()
+                },
+                plan.hold_parent
+            );
+            assert!(std::fs::symlink_metadata(&plan.hold).is_err());
+            println!(
+                "actual retained source restore kind={kind:?} source_device={} copy_device={} target copy unchanged",
+                fixture.source.identity().device,
+                fixture.target.identity().device
+            );
+        }
+    }
+    #[test]
+    fn legacy_sticky_move_requires_a_confined_output_tree_and_live_parent_policy() {
+        for variant in 0..4 {
+            let Some(fixture) = Fixture::new() else {
+                return;
+            };
+            std::fs::set_permissions(&fixture.to, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            let root = fixture.from.join("folder");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("file"), b"preserved source bytes").unwrap();
+            std::fs::set_permissions(
+                &root,
+                std::fs::Permissions::from_mode(if variant == 1 { 0o777 } else { 0o755 }),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                root.join("file"),
+                std::fs::Permissions::from_mode(if variant == 0 { 0o666 } else { 0o644 }),
+            )
+            .unwrap();
+            symlink(OsStr::from_bytes(b"../missing-\x80"), root.join("link")).unwrap();
+            let source = FolderMoveSource {
+                parent: &fixture.source,
+                displayed_parent: &fixture.from,
+                name: OsStr::new("folder"),
+                identity: DirectoryHandle::open_without_symlinks(&root)
+                    .unwrap()
+                    .identity(),
+            };
+            let deleting = std::cell::Cell::new(false);
+            let receipt = move_folder_across_mounts_no_replace_checkpointed_with_receipt(
+                source,
+                &fixture.target,
+                &fixture.to,
+                &Cancellation::default(),
+                &|_| {},
+                &|event| {
+                    if matches!(event, MoveCheckpoint::SourceDeleteStarted) {
+                        deleting.set(true);
+                        if variant == 2 {
+                            std::fs::set_permissions(
+                                &fixture.to,
+                                std::fs::Permissions::from_mode(0o777),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            if variant < 3 {
+                assert!(matches!(
+                    receipt.outcome,
+                    MoveAcrossOutcome::CopiedSourceRetained { .. }
+                ));
+                assert_eq!(receipt.identity, None);
+                assert_eq!(
+                    std::fs::read(root.join("file")).unwrap(),
+                    b"preserved source bytes"
+                );
+                assert_eq!(deleting.get(), variant == 2);
+            } else {
+                assert!(matches!(
+                    receipt.outcome,
+                    MoveAcrossOutcome::Moved | MoveAcrossOutcome::MovedWithStaging { .. }
+                ));
+                assert!(!root.exists());
+            }
+            assert_eq!(
+                std::fs::read(fixture.to.join("folder/file")).unwrap(),
+                b"preserved source bytes"
+            );
+            assert_eq!(
+                std::fs::read_link(fixture.to.join("folder/link"))
+                    .unwrap()
+                    .as_os_str(),
+                OsStr::from_bytes(b"../missing-\x80")
+            );
+        }
     }
 }

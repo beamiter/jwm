@@ -64,6 +64,797 @@ fn named_labels(window: &gtk::Window, name: &str) -> Vec<gtk::Label> {
 
 #[test]
 #[ignore = "requires a private X11 or native Wayland display; run in its own process"]
+fn native_ordinary_copy_persists_history_and_reviews_the_exact_target() {
+    use jwm_file_ops::{OperationId, OperationState, OperationStore};
+    use std::{ffi::OsStr, os::unix::fs::DirBuilderExt};
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let home = fixture.0.join("private-home");
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let origin = fixture.0.join("source");
+    let target = fixture.0.join("target");
+    let detour = fixture.0.join("detour");
+    fs::create_dir(&origin).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&detour).unwrap();
+    let name = OsStr::from_bytes(b"copy-%\x80.txt");
+    fs::write(origin.join(name), b"original content").unwrap();
+    let state_home = home.join("test-profile/state");
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_home.clone())),
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.OrdinaryCopyHistoryAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &detour.join("../source"), &home, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let history = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|popup| {
+                popup.is_visible()
+                    && popup.title().as_deref() == Some(crate::operation_history::TITLE)
+            })
+            .unwrap()
+    };
+    action("win.operation-history");
+    history().close();
+    action("win.operation-history");
+    let popup = history();
+    until(
+        || {
+            named_labels(&popup, "jwm-files-operation-history-status")[0].text()
+                == "没有文件操作记录。"
+        },
+        "empty operation history opened",
+    );
+    assert!(!state_home.exists());
+    popup.close();
+
+    let list = descendants(window.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
+        .find(|view| {
+            view.is_mapped()
+                && view
+                    .model()
+                    .is_some_and(|model| model.is::<gtk::MultiSelection>())
+        })
+        .unwrap();
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection
+        .model()
+        .and_downcast::<row_model::FileRowModel>()
+        .unwrap();
+    until(
+        || model.native_name_at(0).as_deref() == Some(name),
+        "exact source listed",
+    );
+    assert!(list.grab_focus());
+    assert!(selection.select_item(0, true));
+    action("win.copy-file");
+    action("win.location");
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .find(gtk::prelude::WidgetExt::is_mapped)
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(&target).0);
+    address.emit_activate();
+    until(
+        || window.title().as_deref() == Some(crate::browser_title(target.as_os_str()).as_str()),
+        "exact destination committed",
+    );
+    let status = &named_labels(window.upcast_ref(), "jwm-files-operation-status")[0];
+    action("win.paste-file");
+    until(
+        || status.text().contains("已复制"),
+        "ordinary paste completed",
+    );
+    assert_eq!(fs::read(target.join(name)).unwrap(), b"original content");
+    action("win.paste-file");
+    until(
+        || status.text().contains("目标已有同名项目"),
+        "duplicate paste conflict reported",
+    );
+    assert_eq!(fs::read(target.join(name)).unwrap(), b"original content");
+
+    let root =
+        jwm_file_core::open_files_operation_state_root(Some(&home), Some(&state_home), false)
+            .unwrap();
+    let reader = OperationStore::open_existing(&root).unwrap().unwrap();
+    let records = reader.list(OperationId(0), 10).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].state, OperationState::Completed);
+    assert_eq!(records[0].intent.sources[0].path, origin.join(name));
+    let staging = &records[0].copy_staging.as_ref().unwrap().stage;
+    assert_eq!(staging.synced_bytes, b"original content".len() as u64);
+    assert!(!target.join(&staging.staging_name).exists());
+    assert_eq!(records[1].state, OperationState::Failed);
+    assert!(
+        reader
+            .read_copy_evidence(records[0].id)
+            .unwrap()
+            .unwrap()
+            .observation
+            .is_some()
+    );
+    drop(reader);
+
+    action("win.operation-history");
+    let popup = history();
+    until(
+        || !named_labels(&popup, "jwm-files-operation-history-review-status").is_empty(),
+        "saved operations rendered in GTK",
+    );
+    let button = descendants(popup.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.widget_name() == "jwm-files-operation-history-review")
+        .unwrap();
+    let feedback = &named_labels(&popup, "jwm-files-operation-history-review-status")[0];
+    button.emit_clicked();
+    until(
+        || feedback.text().contains("属性与发布记录一致"),
+        "completed target review verified metadata",
+    );
+    fs::write(target.join(name), b"modified after copy").unwrap();
+    button.emit_clicked();
+    until(
+        || feedback.text().contains("属性已有变化"),
+        "changed metadata distinguished from the original observation",
+    );
+    assert_eq!(fs::read(target.join(name)).unwrap(), b"modified after copy");
+    popup.close();
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display and /dev/shm on another device; run in its own process"]
+fn native_cut_paste_journals_local_and_external_cross_volume_items() {
+    use jwm_file_ops::{EffectState, OperationId, OperationKind, OperationState, OperationStore};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = fixture.0.join("home");
+    let source = fixture.0.join("source");
+    let external_source = fixture.0.join("external-source");
+    let target = fixture.0.join("target");
+    for path in [&home, &source, &external_source, &target] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let cross_target = Path::new("/dev/shm").join(fixture.0.file_name().unwrap());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&cross_target)
+        .unwrap();
+    let cross_fixture = Fixture(cross_target.clone());
+    assert_ne!(
+        fs::metadata(&source).unwrap().dev(),
+        fs::metadata(&cross_target).unwrap().dev()
+    );
+    let file_name = std::ffi::OsStr::from_bytes(b"b-file-%\x80");
+    let names = [
+        std::ffi::OsStr::new("a-folder"),
+        file_name,
+        std::ffi::OsStr::new("c-link"),
+    ];
+    for root in [&source, &external_source] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(names[0]))
+            .unwrap();
+        fs::write(root.join(names[0]).join("leaf"), b"folder payload").unwrap();
+        fs::write(root.join(file_name), b"regular payload").unwrap();
+        symlink("../unrelated", root.join(names[2])).unwrap();
+    }
+    fs::write(fixture.0.join("unrelated"), b"unchanged link target").unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, None),
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.JournaledMoveAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &source, &home, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let (list, selection, rows) = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let list = widget.downcast::<gtk::ListView>().ok()?;
+            let selection = list.model().and_downcast::<gtk::MultiSelection>()?;
+            let rows = selection
+                .model()
+                .and_downcast::<row_model::FileRowModel>()?;
+            Some((list, selection, rows))
+        })
+        .unwrap();
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let navigate = |path: &Path| {
+        action("win.location");
+        address.set_text(&crate::native_path::path_text(path).0);
+        address.emit_activate();
+        until(
+            || window.title().as_deref() == Some(crate::browser_title(path.as_os_str()).as_str()),
+            "move destination committed",
+        );
+    };
+    until(|| rows.n_items() == 3, "three local move sources ready");
+    assert!(list.grab_focus());
+    selection.select_all();
+    action("win.cut-file");
+    navigate(&target);
+    let status = &named_labels(window.upcast_ref(), "jwm-files-operation-status")[0];
+    action("win.paste-file");
+    until(
+        || status.text().contains("已移动 3"),
+        "local batch move completed",
+    );
+    assert!(buffer.borrow().is_none());
+
+    let clipboard = gtk::prelude::WidgetExt::display(&window).clipboard();
+    crate::system_transfer::publish(
+        &clipboard,
+        &names
+            .iter()
+            .map(|name| external_source.join(name))
+            .collect::<Vec<_>>(),
+        true,
+    )
+    .unwrap();
+    navigate(&cross_target);
+    action("win.paste-file");
+    until(
+        || status.text().contains("已移动 3"),
+        "external cross-volume batch move completed",
+    );
+    for (origin, destination) in [(&source, &target), (&external_source, &cross_target)] {
+        for name in names {
+            assert!(fs::symlink_metadata(origin.join(name)).is_err());
+        }
+        assert_eq!(
+            fs::read(destination.join(file_name)).unwrap(),
+            b"regular payload"
+        );
+        assert_eq!(
+            fs::read(destination.join("a-folder/leaf")).unwrap(),
+            b"folder payload"
+        );
+        assert_eq!(
+            fs::read_link(destination.join("c-link")).unwrap(),
+            Path::new("../unrelated")
+        );
+    }
+    assert_eq!(
+        fs::read(fixture.0.join("unrelated")).unwrap(),
+        b"unchanged link target"
+    );
+    fs::write(source.join("single-file"), b"single move payload").unwrap();
+    navigate(&source);
+    until(|| rows.n_items() == 1, "single cut source committed");
+    assert!(list.grab_focus());
+    selection.select_item(0, true);
+    action("win.cut-file");
+    navigate(&target);
+    action("win.paste-file");
+    until(
+        || status.text().starts_with("已移动："),
+        "ordinary single cut completed",
+    );
+    assert!(!source.join("single-file").exists());
+    assert_eq!(
+        fs::read(target.join("single-file")).unwrap(),
+        b"single move payload"
+    );
+    let root = jwm_file_core::open_files_state_root(Some(&home), None, false).unwrap();
+    let reader = OperationStore::open_existing(&root).unwrap().unwrap();
+    let records = reader.list(OperationId(0), 20).unwrap();
+    assert_eq!(records.len(), 7);
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.intent.kind, OperationKind::Move);
+        assert_eq!(record.state, OperationState::Completed);
+        assert_eq!(record.effect, EffectState::Confirmed);
+        let expected_source = if index < 3 || index == 6 {
+            &source
+        } else {
+            &external_source
+        };
+        let expected_target = if index < 3 || index == 6 {
+            &target
+        } else {
+            &cross_target
+        };
+        assert!(record.intent.sources[0].path.starts_with(expected_source));
+        let recorded_name = record
+            .intent
+            .destination
+            .as_ref()
+            .unwrap()
+            .name
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            record.intent.sources[0].path,
+            expected_source.join(recorded_name)
+        );
+        if index < 6 {
+            assert!(names.contains(&recorded_name.as_os_str()));
+        } else {
+            assert_eq!(recorded_name, "single-file");
+        }
+        assert_eq!(
+            &record.intent.destination.as_ref().unwrap().directory.path,
+            expected_target
+        );
+        if index < 3 || index == 6 {
+            assert!(record.move_regular.is_none());
+            assert!(record.move_symlink.is_none());
+            assert!(record.move_tree.is_none());
+            let evidence = record
+                .reversal_evidence
+                .as_ref()
+                .expect("actual same-mount move saves its held-inode reversal witness");
+            let parent = fs::symlink_metadata(expected_source).unwrap();
+            assert_eq!(
+                evidence.original_parent,
+                jwm_file_core::FileIdentity {
+                    device: parent.dev(),
+                    inode: parent.ino()
+                }
+            );
+            let output = record.namespace_output.as_ref().unwrap();
+            assert_eq!(&output.name, recorded_name);
+            let metadata = fs::symlink_metadata(expected_target.join(&output.name)).unwrap();
+            assert_eq!(
+                evidence.output,
+                jwm_file_core::NamespaceObservation {
+                    metadata: jwm_file_core::CopyObservation {
+                        file: jwm_file_core::FileIdentity {
+                            device: metadata.dev(),
+                            inode: metadata.ino()
+                        },
+                        size: metadata.len(),
+                        mtime_seconds: metadata.mtime(),
+                        mtime_nanos: metadata.mtime_nsec() as u32,
+                        ctime_seconds: metadata.ctime(),
+                        ctime_nanos: metadata.ctime_nsec() as u32,
+                    },
+                    mode: metadata.mode(),
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                    links: metadata.nlink(),
+                }
+            );
+            assert_eq!(
+                evidence.output.metadata.file,
+                record.intent.sources[0].identity
+            );
+        } else {
+            assert!(
+                record.reversal_evidence.is_none(),
+                "cross-volume copy and retirement cannot be reversed as an inode-preserving rename"
+            );
+            let metadata = fs::symlink_metadata(expected_target.join(recorded_name)).unwrap();
+            if metadata.is_file() {
+                let transfer = record
+                    .move_regular
+                    .expect("ordinary cross-mount cut uses typed recovery");
+                let witness = transfer
+                    .destination
+                    .expect("destination sync precedes retirement");
+                assert!(transfer.source_retired);
+                assert_eq!(
+                    record.copy_staging.as_ref().unwrap().stage.synced_bytes,
+                    metadata.len()
+                );
+                assert_eq!(
+                    witness.metadata.file,
+                    record.namespace_output.as_ref().unwrap().identity
+                );
+                assert_eq!(
+                    (witness.metadata.file.device, witness.metadata.file.inode),
+                    (metadata.dev(), metadata.ino())
+                );
+                assert!(
+                    record
+                        .mutation_progress
+                        .move_hold_binding
+                        .unwrap()
+                        .deletion_started
+                );
+            } else if metadata.is_dir() {
+                let move_proof = record
+                    .move_tree
+                    .expect("ordinary cross-mount folder cut uses tree recovery");
+                let tree = record.tree_copy.as_ref().unwrap();
+                let output = record.namespace_output.as_ref().unwrap();
+                assert!(tree.synced && move_proof.source_retired);
+                assert_eq!(tree.stage.completed, tree.stage.entries);
+                assert_eq!(output.identity, tree.stage.tree_identity);
+                assert_eq!(
+                    (output.identity.device, output.identity.inode),
+                    (metadata.dev(), metadata.ino())
+                );
+                assert!(
+                    record
+                        .mutation_progress
+                        .move_hold_binding
+                        .unwrap()
+                        .deletion_started
+                );
+            } else {
+                assert!(record.move_regular.is_none());
+                assert!(record.move_tree.is_none());
+                assert!(metadata.is_symlink());
+                let transfer = record
+                    .move_symlink
+                    .as_ref()
+                    .expect("ordinary cross-mount link cut uses typed recovery");
+                let witness = transfer.destination.expect("link destination synced");
+                assert!(transfer.source_retired && transfer.retirement.is_some());
+                assert_eq!(
+                    transfer.stage.evidence.target,
+                    fs::read_link(expected_target.join(recorded_name))
+                        .unwrap()
+                        .into_os_string()
+                );
+                assert_eq!(
+                    witness.metadata.file,
+                    record.namespace_output.as_ref().unwrap().identity
+                );
+                assert_eq!(
+                    (witness.metadata.file.device, witness.metadata.file.inode),
+                    (metadata.dev(), metadata.ino())
+                );
+            }
+        }
+
+        assert!(
+            reader
+                .history(record.id)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.state == OperationState::Committing)
+        );
+    }
+    let sticky_target = cross_target.join("sticky-target");
+    fs::create_dir(&sticky_target).unwrap();
+    fs::set_permissions(&sticky_target, fs::Permissions::from_mode(0o1777)).unwrap();
+    let sticky_source = external_source.join("sticky-folder");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&sticky_source)
+        .unwrap();
+    fs::write(sticky_source.join("leaf"), b"sticky target payload").unwrap();
+    crate::system_transfer::publish(&clipboard, std::slice::from_ref(&sticky_source), true)
+        .unwrap();
+    navigate(&sticky_target);
+    action("win.paste-file");
+    let sticky_output = sticky_target.join("sticky-folder");
+    until(
+        || sticky_output.join("leaf").is_file() && !sticky_source.exists(),
+        "ordinary folder cut completed on the sticky shared target",
+    );
+    assert_eq!(
+        fs::read(sticky_output.join("leaf")).unwrap(),
+        b"sticky target payload"
+    );
+    until(
+        || {
+            reader
+                .list(OperationId(0), 20)
+                .unwrap()
+                .iter()
+                .any(|record| {
+                    record
+                        .intent
+                        .sources
+                        .first()
+                        .is_some_and(|source| source.path == sticky_source)
+                        && record.state == OperationState::Completed
+                        && record
+                            .move_tree
+                            .as_ref()
+                            .is_some_and(|proof| proof.source_retired)
+                })
+        },
+        "ordinary folder cut on the shared target saves a durable retirement record",
+    );
+    window.close();
+    drop(cross_fixture);
+}
+
+#[test]
+#[ignore = "requires a private display and disposable existing XDG_STATE_HOME; run in its own process"]
+fn native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal() {
+    use jwm_file_core::{CopyJournalSlotState, CopyJournalState};
+    use jwm_file_ops::{EffectState, OperationId, OperationKind, OperationState, OperationStore};
+    use std::{
+        ffi::OsStr,
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    };
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = fixture.0.join("home");
+    let source = fixture.0.join("source");
+    let target = fixture.0.join("target");
+    let managed_target = fixture.0.join("managed-target");
+    for path in [&home, &source, &target, &managed_target] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let state_path = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .expect("a disposable existing XDG_STATE_HOME is required");
+    assert!(state_path.is_absolute());
+    let state_root =
+        jwm_file_core::open_files_state_root(Some(&home), Some(&state_path), false).unwrap();
+    assert!(
+        OperationStore::open_existing(&state_root)
+            .unwrap()
+            .is_none(),
+        "use a fresh disposable operation-state profile"
+    );
+    let regular = OsStr::from_bytes(b"b-file-%\x80.txt");
+    let names = [OsStr::new("a-folder"), regular, OsStr::new("c-link")];
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(source.join(names[0]))
+        .unwrap();
+    fs::write(source.join("a-folder/leaf"), b"tree payload").unwrap();
+    fs::write(source.join(regular), b"regular payload").unwrap();
+    symlink("../unrelated", source.join(names[2])).unwrap();
+    fs::write(fixture.0.join("unrelated"), b"unchanged link target").unwrap();
+    let buffer = copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&home, Some(state_path)),
+    );
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.AllCopyJournalAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &source, &home, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let (list, selection, rows) = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let list = widget.downcast::<gtk::ListView>().ok()?;
+            let selection = list.model().and_downcast::<gtk::MultiSelection>()?;
+            let rows = selection
+                .model()
+                .and_downcast::<row_model::FileRowModel>()?;
+            Some((list, selection, rows))
+        })
+        .unwrap();
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let navigate = |path: &Path| {
+        action("win.location");
+        address.set_text(&crate::native_path::path_text(path).0);
+        address.emit_activate();
+        until(
+            || window.title().as_deref() == Some(crate::browser_title(path.as_os_str()).as_str()),
+            "copy destination committed",
+        );
+    };
+    let select = |chosen: &[&OsStr]| {
+        until(
+            || {
+                chosen.iter().all(|name| {
+                    (0..rows.n_items())
+                        .any(|index| rows.native_name_at(index).as_deref() == Some(*name))
+                })
+            },
+            "requested native copy rows ready",
+        );
+        assert!(list.grab_focus());
+        selection.unselect_all();
+        for name in chosen {
+            let index = (0..rows.n_items())
+                .find(|index| rows.native_name_at(*index).as_deref() == Some(*name))
+                .unwrap();
+            assert!(selection.select_item(index, false));
+        }
+    };
+    select(&names);
+    action("win.copy-file");
+    navigate(&target);
+    let status = &named_labels(window.upcast_ref(), "jwm-files-operation-status")[0];
+    action("win.paste-file");
+    until(
+        || status.text().contains("已复制 3"),
+        "three copy kinds completed",
+    );
+    let occupied = [
+        OsStr::new("a-folder (copy)"),
+        OsStr::from_bytes(b"b-file-%\x80 (copy).txt"),
+        OsStr::new("c-link (copy)"),
+    ];
+    for name in occupied {
+        fs::write(target.join(name), b"existing sibling sentinel").unwrap();
+    }
+    select(&names);
+    action("win.duplicate-file");
+    until(
+        || status.text().contains("已创建副本 3"),
+        "mixed duplicates completed",
+    );
+    let duplicates = [
+        OsStr::new("a-folder (copy 2)"),
+        OsStr::from_bytes(b"b-file-%\x80 (copy 2).txt"),
+        OsStr::new("c-link (copy 2)"),
+    ];
+    assert_eq!(
+        fs::read(target.join(duplicates[0]).join("leaf")).unwrap(),
+        b"tree payload"
+    );
+    assert_eq!(
+        fs::read(target.join(duplicates[1])).unwrap(),
+        b"regular payload"
+    );
+    assert_eq!(
+        fs::read_link(target.join(duplicates[2])).unwrap(),
+        Path::new("../unrelated")
+    );
+    for name in occupied {
+        assert_eq!(
+            fs::read(target.join(name)).unwrap(),
+            b"existing sibling sentinel"
+        );
+    }
+
+    navigate(&source);
+    select(&[regular]);
+    action("win.copy-file");
+    navigate(&managed_target);
+    action("win.paste-with-record");
+    until(
+        || status.text().contains("已复制并保存记录"),
+        "explicit managed copy kept its old journal",
+    );
+    action("win.paste-as-copy");
+    until(
+        || status.text().contains("已复制为副本"),
+        "keep-both regular paste completed",
+    );
+    let keep_both = OsStr::from_bytes(b"b-file-%\x80 (copy).txt");
+    assert_eq!(
+        fs::read(managed_target.join(keep_both)).unwrap(),
+        b"regular payload"
+    );
+    navigate(&target);
+    select(&[names[0]]);
+    action("win.duplicate-file");
+    until(
+        || target.join("a-folder (copy 3)/leaf").exists() && status.text().contains("已复制为副本"),
+        "single tree duplicate completed",
+    );
+    until(
+        || {
+            (0..rows.n_items()).any(|index| {
+                rows.native_name_at(index).as_deref() == Some(names[0])
+                    && selection.is_selected(index)
+            })
+        },
+        "single duplicate preserves the original selection",
+    );
+    assert_eq!(
+        fs::read(fixture.0.join("unrelated")).unwrap(),
+        b"unchanged link target"
+    );
+
+    let reader = OperationStore::open_existing(&state_root).unwrap().unwrap();
+    let records = reader.list(OperationId(0), 20).unwrap();
+    assert_eq!(records.len(), 9);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.intent.kind == OperationKind::Duplicate)
+            .count(),
+        5
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.intent.kind == OperationKind::CopyTree)
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.intent.kind == OperationKind::CopySymlink)
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.intent.kind == OperationKind::CopyWithRecord)
+            .count(),
+        1
+    );
+    for record in records {
+        assert_eq!(record.state, OperationState::Completed);
+        assert_eq!(record.effect, EffectState::Confirmed);
+        if matches!(
+            record.intent.kind,
+            OperationKind::Duplicate
+                | OperationKind::CopyTree
+                | OperationKind::CopySymlink
+                | OperationKind::CopyWithRecord
+        ) {
+            let output = record
+                .namespace_output
+                .as_ref()
+                .expect("verified generic copy output");
+            assert_eq!(
+                record.mutation_progress.publication_candidate.as_ref(),
+                Some(output)
+            );
+            assert!(record.mutation_progress.publication_attempts >= 1);
+            let path = record
+                .intent
+                .destination
+                .as_ref()
+                .unwrap()
+                .directory
+                .path
+                .join(&output.name);
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                (metadata.dev(), metadata.ino()),
+                (output.identity.device, output.identity.inode)
+            );
+            assert!(
+                record
+                    .detail
+                    .contains(&crate::trash_ui::display_path(path.as_os_str()))
+            );
+            if record.intent.kind == OperationKind::Duplicate {
+                assert!(record.intent.destination.as_ref().unwrap().name.is_none());
+            }
+        }
+        if record.intent.kind == OperationKind::Copy {
+            assert!(
+                reader
+                    .read_copy_evidence(record.id)
+                    .unwrap()
+                    .unwrap()
+                    .observation
+                    .is_some()
+            );
+        }
+    }
+    let legacy = jwm_file_core::inspect_managed_copy_journal(&state_root).unwrap();
+    assert_eq!(legacy.occupied().len(), 1);
+    let CopyJournalSlotState::Readable(record) = &legacy.occupied()[0].state else {
+        panic!("legacy managed record must remain readable")
+    };
+    assert!(matches!(record.state, CopyJournalState::Published(_)));
+    assert_eq!(record.destination_parent, managed_target);
+    assert_eq!(record.name, regular);
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 or native Wayland display; run in its own process"]
 fn queued_transfers_keep_sources_destinations_and_fifo_order() {
     gtk::init().unwrap();
     let fixture = Fixture::new();
@@ -1506,6 +2297,39 @@ fn native_ordinary_batch_copy_locates_only_published_outputs() {
     assert_eq!(
         fs::read(target.join(folder).join("nested")).unwrap(),
         b"ordinary published tree"
+    );
+    let state_home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    let root = jwm_file_core::open_files_operation_state_root(
+        Some(&fixture.0),
+        state_home.as_deref(),
+        false,
+    )
+    .unwrap();
+    let store = jwm_file_ops::OperationStore::open_existing(&root)
+        .unwrap()
+        .unwrap();
+    let completed_folder = || {
+        store
+            .list(jwm_file_ops::OperationId(0), 20)
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                record.intent.kind == jwm_file_ops::OperationKind::CopyTree
+                    && record.intent.sources[0].path == source.join(folder)
+                    && record.state == jwm_file_ops::OperationState::Completed
+            })
+    };
+    until(
+        || completed_folder().is_some(),
+        "ordinary folder copy stored its final receipt",
+    );
+    let record = completed_folder().unwrap();
+    let evidence = record.tree_copy.unwrap();
+    assert!(evidence.synced);
+    assert_eq!((evidence.stage.completed, evidence.stage.entries), (1, 1));
+    assert_eq!(
+        record.namespace_output.unwrap().identity,
+        evidence.stage.tree_identity
     );
     assert!(
         fs::symlink_metadata(target.join(link))

@@ -1,0 +1,432 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/main.rs (crates/jwm_files/target/release/deps/jwm_files-7d1a441c04bd0d60)
+
+running 1 test
+test bench_ui::fresh_window_benchmark ... fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.197
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=29.298 sort_ms=7.429 merge_ms=21.930 prefix_metadata_ms=0.133 tail_metadata_ms=159.512 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=48.815
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.587 app_register_ms=13.620 open_window_ms=24.608 open_return_to_committed_row_ms=330.023 committed_row_to_confirmed_paint_ms=1.259 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=1 entries=100000 committed_paint_ms=384.343
+files-list-sample sample=1 entries=100000 process_peak_rss_kib=122600
+files-list-sample sample=1 entries=100000 first_correct_paint_ms=88.507
+files-scroll-sample frame=1 entries=100000 frame_interval_ms=7.588
+files-scroll-sample frame=2 entries=100000 frame_interval_ms=9.022
+files-scroll-sample frame=3 entries=100000 frame_interval_ms=17.646
+files-scroll-sample frame=4 entries=100000 frame_interval_ms=16.867
+files-scroll-sample frame=5 entries=100000 frame_interval_ms=17.103
+files-scroll-sample frame=6 entries=100000 frame_interval_ms=15.526
+files-scroll-sample frame=7 entries=100000 frame_interval_ms=16.396
+files-scroll-sample frame=8 entries=100000 frame_interval_ms=16.509
+files-scroll-sample frame=9 entries=100000 frame_interval_ms=16.215
+files-scroll-sample frame=10 entries=100000 frame_interval_ms=16.719
+files-scroll-sample frame=11 entries=100000 frame_interval_ms=15.699
+files-scroll-sample frame=12 entries=100000 frame_interval_ms=16.905
+files-scroll-sample frame=13 entries=100000 frame_interval_ms=16.989
+files-scroll-sample frame=14 entries=100000 frame_interval_ms=15.786
+files-scroll-sample frame=15 entries=100000 frame_interval_ms=18.054
+files-scroll-sample frame=16 entries=100000 frame_interval_ms=14.950
+files-scroll-sample frame=17 entries=100000 frame_interval_ms=19.247
+files-scroll-sample frame=18 entries=100000 frame_interval_ms=14.739
+files-scroll-sample frame=19 entries=100000 frame_interval_ms=16.991
+files-scroll-sample frame=20 entries=100000 frame_interval_ms=15.796
+files-scroll-sample frame=21 entries=100000 frame_interval_ms=18.904
+files-scroll-sample frame=22 entries=100000 frame_interval_ms=14.730
+files-scroll-sample frame=23 entries=100000 frame_interval_ms=16.863
+files-scroll-sample frame=24 entries=100000 frame_interval_ms=16.804
+files-scroll-sample frame=25 entries=100000 frame_interval_ms=15.889
+files-scroll-sample frame=26 entries=100000 frame_interval_ms=16.789
+files-scroll-sample frame=27 entries=100000 frame_interval_ms=16.946
+files-scroll-sample frame=28 entries=100000 frame_interval_ms=16.797
+files-scroll-sample frame=29 entries=100000 frame_interval_ms=16.823
+files-scroll-sample frame=30 entries=100000 frame_interval_ms=16.873
+files-scroll-sample frame=31 entries=100000 frame_interval_ms=16.870
+files-scroll-sample frame=32 entries=100000 frame_interval_ms=16.400
+files-scroll-sample frame=33 entries=100000 frame_interval_ms=17.028
+files-scroll-sample frame=34 entries=100000 frame_interval_ms=15.985
+files-scroll-sample frame=35 entries=100000 frame_interval_ms=16.977
+files-scroll-sample frame=36 entries=100000 frame_interval_ms=15.587
+files-scroll-sample frame=37 entries=100000 frame_interval_ms=16.891
+files-scroll-sample frame=38 entries=100000 frame_interval_ms=16.715
+files-scroll-sample frame=39 entries=100000 frame_interval_ms=16.798
+files-scroll-sample frame=40 entries=100000 frame_interval_ms=16.695
+files-scroll-sample frame=41 entries=100000 frame_interval_ms=16.793
+files-scroll-sample frame=42 entries=100000 frame_interval_ms=16.587
+files-scroll-sample frame=43 entries=100000 frame_interval_ms=16.681
+files-scroll-sample frame=44 entries=100000 frame_interval_ms=16.671
+files-scroll-sample frame=45 entries=100000 frame_interval_ms=15.773
+files-scroll-sample frame=46 entries=100000 frame_interval_ms=18.002
+files-scroll-sample frame=47 entries=100000 frame_interval_ms=15.865
+files-scroll-sample frame=48 entries=100000 frame_interval_ms=16.986
+files-scroll-sample frame=49 entries=100000 frame_interval_ms=15.833
+files-scroll-sample frame=50 entries=100000 frame_interval_ms=17.948
+files-scroll-sample frame=51 entries=100000 frame_interval_ms=15.810
+files-scroll-sample frame=52 entries=100000 frame_interval_ms=15.872
+files-scroll-sample frame=53 entries=100000 frame_interval_ms=16.808
+files-scroll-sample frame=54 entries=100000 frame_interval_ms=17.859
+files-scroll-sample frame=55 entries=100000 frame_interval_ms=15.756
+files-scroll-sample frame=56 entries=100000 frame_interval_ms=16.870
+files-scroll-sample frame=57 entries=100000 frame_interval_ms=16.894
+files-scroll-sample frame=58 entries=100000 frame_interval_ms=16.828
+files-scroll-sample frame=59 entries=100000 frame_interval_ms=15.896
+files-scroll-sample frame=60 entries=100000 frame_interval_ms=16.751
+files-scroll-sample frame=61 entries=100000 frame_interval_ms=16.823
+files-scroll-sample frame=62 entries=100000 frame_interval_ms=16.825
+files-scroll-sample frame=63 entries=100000 frame_interval_ms=16.763
+files-scroll-sample frame=64 entries=100000 frame_interval_ms=16.952
+files-scroll-sample frame=65 entries=100000 frame_interval_ms=16.944
+files-scroll-sample frame=66 entries=100000 frame_interval_ms=15.797
+files-scroll-sample frame=67 entries=100000 frame_interval_ms=17.883
+files-scroll-sample frame=68 entries=100000 frame_interval_ms=16.787
+files-scroll-sample frame=69 entries=100000 frame_interval_ms=15.852
+files-scroll-sample frame=70 entries=100000 frame_interval_ms=16.696
+files-scroll-sample frame=71 entries=100000 frame_interval_ms=16.788
+files-scroll-sample frame=72 entries=100000 frame_interval_ms=16.918
+files-scroll-sample frame=73 entries=100000 frame_interval_ms=15.756
+files-scroll-sample frame=74 entries=100000 frame_interval_ms=16.732
+files-scroll-sample frame=75 entries=100000 frame_interval_ms=17.883
+files-scroll-sample frame=76 entries=100000 frame_interval_ms=16.835
+files-scroll-sample frame=77 entries=100000 frame_interval_ms=16.774
+files-scroll-sample frame=78 entries=100000 frame_interval_ms=15.648
+files-scroll-sample frame=79 entries=100000 frame_interval_ms=18.017
+files-scroll-sample frame=80 entries=100000 frame_interval_ms=15.748
+files-scroll-sample frame=81 entries=100000 frame_interval_ms=15.815
+files-scroll-sample frame=82 entries=100000 frame_interval_ms=16.724
+files-scroll-sample frame=83 entries=100000 frame_interval_ms=16.824
+files-scroll-sample frame=84 entries=100000 frame_interval_ms=16.810
+files-scroll-sample frame=85 entries=100000 frame_interval_ms=15.746
+files-scroll-sample frame=86 entries=100000 frame_interval_ms=17.865
+files-scroll-sample frame=87 entries=100000 frame_interval_ms=17.022
+files-scroll-sample frame=88 entries=100000 frame_interval_ms=15.782
+files-scroll-sample frame=89 entries=100000 frame_interval_ms=16.830
+files-scroll-sample frame=90 entries=100000 frame_interval_ms=17.047
+files-scroll-sample frame=91 entries=100000 frame_interval_ms=15.866
+files-scroll-sample frame=92 entries=100000 frame_interval_ms=16.865
+files-scroll-sample frame=93 entries=100000 frame_interval_ms=16.816
+files-scroll-sample frame=94 entries=100000 frame_interval_ms=16.716
+files-scroll-sample frame=95 entries=100000 frame_interval_ms=17.410
+files-scroll-sample frame=96 entries=100000 frame_interval_ms=15.694
+files-scroll-sample frame=97 entries=100000 frame_interval_ms=16.960
+files-scroll-sample frame=98 entries=100000 frame_interval_ms=16.881
+files-scroll-sample frame=99 entries=100000 frame_interval_ms=15.799
+files-scroll-sample frame=100 entries=100000 frame_interval_ms=17.934
+files-scroll-sample frame=101 entries=100000 frame_interval_ms=15.833
+files-scroll-sample frame=102 entries=100000 frame_interval_ms=16.853
+files-scroll-sample frame=103 entries=100000 frame_interval_ms=16.899
+files-scroll-sample frame=104 entries=100000 frame_interval_ms=16.814
+files-scroll-sample frame=105 entries=100000 frame_interval_ms=15.875
+files-scroll-sample frame=106 entries=100000 frame_interval_ms=16.830
+files-scroll-sample frame=107 entries=100000 frame_interval_ms=16.808
+files-scroll-sample frame=108 entries=100000 frame_interval_ms=16.858
+files-scroll-sample frame=109 entries=100000 frame_interval_ms=15.823
+files-scroll-sample frame=110 entries=100000 frame_interval_ms=18.108
+files-scroll-sample frame=111 entries=100000 frame_interval_ms=15.861
+files-scroll-sample frame=112 entries=100000 frame_interval_ms=16.862
+files-scroll-sample frame=113 entries=100000 frame_interval_ms=15.749
+files-scroll-sample frame=114 entries=100000 frame_interval_ms=18.195
+files-scroll-sample frame=115 entries=100000 frame_interval_ms=15.809
+files-scroll-sample frame=116 entries=100000 frame_interval_ms=16.948
+files-scroll-sample frame=117 entries=100000 frame_interval_ms=15.708
+files-scroll-sample frame=118 entries=100000 frame_interval_ms=17.872
+files-scroll-sample frame=119 entries=100000 frame_interval_ms=15.786
+files-scroll-sample frame=120 entries=100000 frame_interval_ms=16.778
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.132
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.000 sort_ms=4.602 merge_ms=17.613 prefix_metadata_ms=0.069 tail_metadata_ms=93.500 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=21.653
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.520 app_register_ms=8.265 open_window_ms=14.201 open_return_to_committed_row_ms=187.659 committed_row_to_confirmed_paint_ms=1.169 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=2 entries=100000 committed_paint_ms=223.419
+files-list-sample sample=2 entries=100000 process_peak_rss_kib=123160
+files-list-sample sample=2 entries=100000 first_correct_paint_ms=69.216
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.337
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.262 sort_ms=4.306 merge_ms=17.541 prefix_metadata_ms=0.068 tail_metadata_ms=91.894 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=20.998
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.192 app_register_ms=8.127 open_window_ms=15.919 open_return_to_committed_row_ms=188.744 committed_row_to_confirmed_paint_ms=1.326 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=3 entries=100000 committed_paint_ms=225.928
+files-list-sample sample=3 entries=100000 process_peak_rss_kib=122616
+files-list-sample sample=3 entries=100000 first_correct_paint_ms=72.999
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.121
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.023 sort_ms=4.322 merge_ms=17.774 prefix_metadata_ms=0.067 tail_metadata_ms=93.367 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.006
+files-list-views rows=100000 list_grid_set_model_ms=21.353
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.665 app_register_ms=9.598 open_window_ms=14.043 open_return_to_committed_row_ms=189.489 committed_row_to_confirmed_paint_ms=1.281 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=4 entries=100000 committed_paint_ms=226.386
+files-list-sample sample=4 entries=100000 process_peak_rss_kib=123124
+files-list-sample sample=4 entries=100000 first_correct_paint_ms=66.659
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.369
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.134 sort_ms=4.415 merge_ms=17.721 prefix_metadata_ms=0.072 tail_metadata_ms=93.914 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.006
+files-list-views rows=100000 list_grid_set_model_ms=21.475
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.697 app_register_ms=12.945 open_window_ms=24.992 open_return_to_committed_row_ms=213.874 committed_row_to_confirmed_paint_ms=2.311 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=5 entries=100000 committed_paint_ms=267.711
+files-list-sample sample=5 entries=100000 process_peak_rss_kib=123184
+files-list-sample sample=5 entries=100000 first_correct_paint_ms=94.786
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.064
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=29.111 sort_ms=6.824 merge_ms=24.984 prefix_metadata_ms=0.127 tail_metadata_ms=191.907 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=22.370
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.538 app_register_ms=12.860 open_window_ms=21.717 open_return_to_committed_row_ms=307.303 committed_row_to_confirmed_paint_ms=3.084 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=6 entries=100000 committed_paint_ms=358.539
+files-list-sample sample=6 entries=100000 process_peak_rss_kib=122920
+files-list-sample sample=6 entries=100000 first_correct_paint_ms=100.914
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.124
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=16.564 sort_ms=4.581 merge_ms=18.045 prefix_metadata_ms=0.066 tail_metadata_ms=93.963 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=47.005
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.686 app_register_ms=12.825 open_window_ms=24.087 open_return_to_committed_row_ms=238.962 committed_row_to_confirmed_paint_ms=2.296 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=7 entries=100000 committed_paint_ms=292.221
+files-list-sample sample=7 entries=100000 process_peak_rss_kib=122712
+files-list-sample sample=7 entries=100000 first_correct_paint_ms=83.110
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=9.030
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=23.257 sort_ms=4.338 merge_ms=17.405 prefix_metadata_ms=0.065 tail_metadata_ms=93.479 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.009
+files-list-views rows=100000 list_grid_set_model_ms=50.723
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.540 app_register_ms=12.891 open_window_ms=26.135 open_return_to_committed_row_ms=245.640 committed_row_to_confirmed_paint_ms=1.219 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=8 entries=100000 committed_paint_ms=299.314
+files-list-sample sample=8 entries=100000 process_peak_rss_kib=122880
+files-list-sample sample=8 entries=100000 first_correct_paint_ms=110.875
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=8.680
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.048 sort_ms=4.388 merge_ms=17.515 prefix_metadata_ms=0.063 tail_metadata_ms=94.167 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=36.778
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.654 app_register_ms=12.838 open_window_ms=23.948 open_return_to_committed_row_ms=193.354 committed_row_to_confirmed_paint_ms=1.166 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=9 entries=100000 committed_paint_ms=245.066
+files-list-sample sample=9 entries=100000 process_peak_rss_kib=122776
+files-list-sample sample=9 entries=100000 first_correct_paint_ms=105.595
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.200
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.244 sort_ms=4.384 merge_ms=17.464 prefix_metadata_ms=0.065 tail_metadata_ms=93.056 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=21.145
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.635 app_register_ms=8.952 open_window_ms=14.840 open_return_to_committed_row_ms=187.040 committed_row_to_confirmed_paint_ms=1.174 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=10 entries=100000 committed_paint_ms=224.154
+files-list-sample sample=10 entries=100000 process_peak_rss_kib=122992
+files-list-sample sample=10 entries=100000 first_correct_paint_ms=70.569
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.006
+files-list-views rows=64 list_grid_set_model_ms=8.510
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.137 sort_ms=4.394 merge_ms=21.169 prefix_metadata_ms=0.063 tail_metadata_ms=141.716 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=21.710
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.534 app_register_ms=13.006 open_window_ms=26.166 open_return_to_committed_row_ms=229.528 committed_row_to_confirmed_paint_ms=1.154 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=11 entries=100000 committed_paint_ms=283.247
+files-list-sample sample=11 entries=100000 process_peak_rss_kib=122952
+files-list-sample sample=11 entries=100000 first_correct_paint_ms=103.385
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.006
+files-list-views rows=64 list_grid_set_model_ms=8.569
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=29.132 sort_ms=6.761 merge_ms=17.235 prefix_metadata_ms=0.125 tail_metadata_ms=93.821 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.012
+files-list-views rows=100000 list_grid_set_model_ms=25.550
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.371 app_register_ms=12.755 open_window_ms=23.372 open_return_to_committed_row_ms=205.227 committed_row_to_confirmed_paint_ms=1.183 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=12 entries=100000 committed_paint_ms=255.796
+files-list-sample sample=12 entries=100000 process_peak_rss_kib=122836
+files-list-sample sample=12 entries=100000 first_correct_paint_ms=100.012
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.006
+files-list-views rows=64 list_grid_set_model_ms=8.484
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=28.822 sort_ms=6.751 merge_ms=24.777 prefix_metadata_ms=0.122 tail_metadata_ms=185.231 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.005
+files-list-views rows=100000 list_grid_set_model_ms=21.097
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.519 app_register_ms=12.750 open_window_ms=17.232 open_return_to_committed_row_ms=300.327 committed_row_to_confirmed_paint_ms=1.358 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=13 entries=100000 committed_paint_ms=345.104
+files-list-sample sample=13 entries=100000 process_peak_rss_kib=122888
+files-list-sample sample=13 entries=100000 first_correct_paint_ms=96.688
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=8.724
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.698 sort_ms=4.259 merge_ms=17.299 prefix_metadata_ms=0.064 tail_metadata_ms=91.221 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=48.573
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=2.913 app_register_ms=8.535 open_window_ms=15.661 open_return_to_committed_row_ms=251.261 committed_row_to_confirmed_paint_ms=2.461 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=14 entries=100000 committed_paint_ms=286.996
+files-list-sample sample=14 entries=100000 process_peak_rss_kib=122868
+files-list-sample sample=14 entries=100000 first_correct_paint_ms=86.964
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.846
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=29.277 sort_ms=6.876 merge_ms=24.991 prefix_metadata_ms=0.128 tail_metadata_ms=191.321 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.012
+files-list-views rows=100000 list_grid_set_model_ms=21.399
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.858 app_register_ms=12.977 open_window_ms=26.251 open_return_to_committed_row_ms=301.519 committed_row_to_confirmed_paint_ms=1.226 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=15 entries=100000 committed_paint_ms=352.709
+files-list-sample sample=15 entries=100000 process_peak_rss_kib=122696
+files-list-sample sample=15 entries=100000 first_correct_paint_ms=102.717
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=3.993
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=16.993 sort_ms=4.241 merge_ms=17.537 prefix_metadata_ms=0.064 tail_metadata_ms=93.459 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.007
+files-list-views rows=100000 list_grid_set_model_ms=21.362
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=2.932 app_register_ms=8.739 open_window_ms=14.055 open_return_to_committed_row_ms=186.655 committed_row_to_confirmed_paint_ms=1.269 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=16 entries=100000 committed_paint_ms=220.034
+files-list-sample sample=16 entries=100000 process_peak_rss_kib=123008
+files-list-sample sample=16 entries=100000 first_correct_paint_ms=64.472
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.195
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=16.958 sort_ms=4.395 merge_ms=24.502 prefix_metadata_ms=0.066 tail_metadata_ms=182.786 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=50.792
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.492 app_register_ms=12.653 open_window_ms=25.813 open_return_to_committed_row_ms=339.303 committed_row_to_confirmed_paint_ms=2.364 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=17 entries=100000 committed_paint_ms=393.014
+files-list-sample sample=17 entries=100000 process_peak_rss_kib=122800
+files-list-sample sample=17 entries=100000 first_correct_paint_ms=99.711
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.007
+files-list-views rows=64 list_grid_set_model_ms=8.468
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=16.744 sort_ms=4.392 merge_ms=17.401 prefix_metadata_ms=0.063 tail_metadata_ms=92.080 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.009
+files-list-views rows=100000 list_grid_set_model_ms=21.084
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.513 app_register_ms=12.609 open_window_ms=25.193 open_return_to_committed_row_ms=173.743 committed_row_to_confirmed_paint_ms=1.246 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=18 entries=100000 committed_paint_ms=226.405
+files-list-sample sample=18 entries=100000 process_peak_rss_kib=122976
+files-list-sample sample=18 entries=100000 first_correct_paint_ms=102.251
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.512
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=16.772 sort_ms=4.394 merge_ms=17.126 prefix_metadata_ms=0.066 tail_metadata_ms=90.609 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.008
+files-list-views rows=100000 list_grid_set_model_ms=49.303
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.573 app_register_ms=12.688 open_window_ms=24.692 open_return_to_committed_row_ms=235.013 committed_row_to_confirmed_paint_ms=2.376 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=19 entries=100000 committed_paint_ms=288.376
+files-list-sample sample=19 entries=100000 process_peak_rss_kib=122952
+files-list-sample sample=19 entries=100000 first_correct_paint_ms=99.969
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.741
+files-list-scan enumerated=100000 fallback_stats=0 enumerate_ms=17.045 sort_ms=4.410 merge_ms=18.076 prefix_metadata_ms=0.068 tail_metadata_ms=94.942 prefix_rows=64 complete_rows=100000 skipped=0
+files-list-model old_rows=0 new_rows=100000 replace_notify_ms=0.011
+files-list-views rows=100000 list_grid_set_model_ms=21.508
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.066 app_register_ms=13.114 open_window_ms=27.023 open_return_to_committed_row_ms=177.278 committed_row_to_confirmed_paint_ms=1.200 model_rows=100000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=20 entries=100000 committed_paint_ms=232.241
+files-list-sample sample=20 entries=100000 process_peak_rss_kib=122880
+files-list-sample sample=20 entries=100000 first_correct_paint_ms=104.959
+files-list-first-correct samples=20 p50_ms=96.688 p95_ms=105.595
+measure: spawn fresh GTK test client to confirmed first Files listing paint; GDK_BACKEND=wayland; warm OS cache; fixture has 100000 entries
+samples,p50_ms,p95_ms,max_ms
+20,267.711,384.343,393.014
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 248 filtered out; finished in 10.46s
+

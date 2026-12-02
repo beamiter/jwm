@@ -1,0 +1,25 @@
+creating 100 empty files in /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/100
+fixture ready in 0.001s
+removing fixture /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/100
+creating 1000 empty files in /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/1000
+fixture ready in 0.017s
+removing fixture /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/1000
+creating 10000 empty files in /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/10000
+fixture ready in 0.183s
+removing fixture /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/10000
+creating 100000 empty files in /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/100000
+fixture ready in 1.881s
+removing fixture /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/100000
+creating 1000000 empty files in /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/1000000
+created 100000 / 1000000 files
+created 200000 / 1000000 files
+created 300000 / 1000000 files
+created 400000 / 1000000 files
+created 500000 / 1000000 files
+created 600000 / 1000000 files
+created 700000 / 1000000 files
+created 800000 / 1000000 files
+created 900000 / 1000000 files
+created 1000000 / 1000000 files
+fixture ready in 12.802s
+removing fixture /tmp/jwm-files-scale.9xnies/release-matrix/pinned-x11/fixtures/jwm-files-latency-2535176-1796143950433529760/1000000

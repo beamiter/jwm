@@ -1,0 +1,20 @@
+{
+  "reports": [
+    {
+      "label": "1gb-tmpfs-warm",
+      "pairs_verified": 20,
+      "raw_commands_verified": 40,
+      "report_sha256": "fa44009998c90ee932b317896373a293c8ac9acdaea39f0590f4b12e81887b20"
+    },
+    {
+      "label": "10gb-tmpfs-warm",
+      "pairs_verified": 5,
+      "raw_commands_verified": 10,
+      "report_sha256": "ee20913ce9c64cf522a229369e9aef5f76ea947d69a97794f13df30374c2480f"
+    }
+  ],
+  "original_reports_unchanged": true,
+  "both_current_binary_hashes_verified": true,
+  "all_worker_arguments": "reversible",
+  "raw_hash_and_phase_checks": true
+}

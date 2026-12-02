@@ -1,0 +1,2 @@
+   Compiling jwm_files v0.1.0 (/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_files)
+    Finished `release` profile [optimized] target(s) in 23.40s

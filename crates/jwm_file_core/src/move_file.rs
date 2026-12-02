@@ -7,18 +7,38 @@ use rustix::{
 };
 use std::{ffi::OsStr, io, path::Path};
 
+type MovePinObserver<'a> = Option<&'a dyn Fn(&rustix::fd::OwnedFd) -> io::Result<()>>;
+
 mod cross_mount;
 mod folder;
+mod restore;
 pub use cross_mount::{
-    MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt, MoveSourceLocation,
-    move_folder_across_mounts_no_replace, move_folder_across_mounts_no_replace_with_progress,
-    move_folder_across_mounts_no_replace_with_receipt, move_regular_across_mounts_no_replace,
+    FolderMoveHold, FolderMoveResume, MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt,
+    MoveCheckpoint, MoveSourceLocation, RegularMoveHold, RegularMoveResume,
+    RegularRetirementEvidence, SymlinkCopyOutcome, SymlinkCopyPhase, SymlinkMoveEvidence,
+    SymlinkMoveResume, SymlinkMoveStage, SymlinkRetirementEvidence, TreeRetirementCursor,
+    TreeRetirementGate, TreeRetirementJournal, TreeRetirementLinkState, TreeRetirementManifest,
+    TreeRetirementMember, TreeRetirementParent, TreeRetirementReceipt,
+    copy_symlink_resumable_with_receipt, move_folder_across_mounts_no_replace,
+    move_folder_across_mounts_no_replace_checkpointed_with_receipt,
+    move_folder_across_mounts_no_replace_with_progress,
+    move_folder_across_mounts_no_replace_with_receipt,
+    move_folder_across_mounts_resumable_with_receipt, move_regular_across_mounts_no_replace,
+    move_regular_across_mounts_no_replace_checkpointed_with_receipt,
     move_regular_across_mounts_no_replace_with_progress,
-    move_regular_across_mounts_no_replace_with_receipt, move_symlink_across_mounts_no_replace,
+    move_regular_across_mounts_no_replace_with_receipt,
+    move_regular_across_mounts_resumable_with_receipt, move_symlink_across_mounts_no_replace,
+    move_symlink_across_mounts_no_replace_checkpointed_with_receipt,
     move_symlink_across_mounts_no_replace_with_progress,
     move_symlink_across_mounts_no_replace_with_receipt,
+    move_symlink_across_mounts_resumable_with_receipt, resume_cross_mount_folder_move_with_receipt,
+    resume_cross_mount_regular_move_with_receipt, resume_cross_mount_symlink_move_with_receipt,
 };
 pub use folder::{FolderMoveError, FolderMoveOutcome, FolderMoveSource, move_folder_no_replace};
+pub use restore::{
+    InterruptedMoveSource, MoveSourceRestoreOutcome, restore_interrupted_move_source,
+    validate_interrupted_move_source,
+};
 
 pub struct RegularMoveSource<'a> {
     pub parent: &'a DirectoryHandle,
@@ -169,6 +189,26 @@ fn move_leaf_with(
     kind: FileType,
     rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
 ) -> Result<RegularMoveOutcome, RegularMoveError> {
+    move_leaf_observed(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        kind,
+        rename,
+        None,
+    )
+}
+
+fn move_leaf_observed(
+    source: RegularMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    kind: FileType,
+    rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
+    observe: MovePinObserver<'_>,
+) -> Result<RegularMoveOutcome, RegularMoveError> {
     if !crate::mkdir::single_name(source.name) || source.name.len() > 255 {
         return Err(RegularMoveError::InvalidName);
     }
@@ -209,8 +249,11 @@ fn move_leaf_with(
         other => source_error(other),
     })?;
     let published = fs::statat(&destination.fd, source.name, AtFlags::SYMLINK_NOFOLLOW);
-    let verified = published.is_ok_and(|stat| identity(&stat) == identity(&before))
+    let mut verified = published.is_ok_and(|stat| identity(&stat) == identity(&before))
         && verify_parent(destination, displayed_destination).is_ok();
+    if verified && let Some(observe) = observe {
+        verified = observe(&pin).is_ok();
+    }
     // Keep a reference to the inode across both the publication and check.
     drop(pin);
     Ok(if verified {

@@ -45,6 +45,7 @@ pub(crate) struct Namespace<'a> {
     parent: &'a DirectoryHandle,
     pub(crate) directory: DirectoryHandle,
     name: OsString,
+    cleanup: bool,
 }
 
 impl<'a> Namespace<'a> {
@@ -77,17 +78,105 @@ impl<'a> Namespace<'a> {
                 parent,
                 directory,
                 name,
+                cleanup: true,
             });
         }
         Err(CopyError::StagingUnavailable(
             io::ErrorKind::AlreadyExists.into(),
         ))
     }
+
+    pub(crate) fn name(&self) -> &OsStr {
+        &self.name
+    }
+
+    pub(crate) fn retain(&mut self) {
+        self.cleanup = false;
+    }
+
+    pub(super) fn cleanup_on_drop(&mut self) {
+        self.cleanup = true;
+    }
+
+    pub(crate) fn open_retained(
+        parent: &'a DirectoryHandle,
+        name: &OsStr,
+        expected: FileIdentity,
+    ) -> Result<Self, CopyError> {
+        use std::os::unix::ffi::OsStrExt;
+        if !crate::mkdir::single_name(name)
+            || name.len() > 255
+            || !name.as_bytes().starts_with(b".jwm-files-part-")
+        {
+            return Err(CopyError::InvalidName);
+        }
+        let fd = fs::openat(
+            &parent.fd,
+            name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(super::io_error)?;
+        let directory = DirectoryHandle::from_directory_fd(fd).map_err(CopyError::Io)?;
+        let current = fs::fstat(&directory.fd).map_err(super::io_error)?;
+        if directory.identity() != expected
+            || current.st_uid != rustix::process::geteuid().as_raw()
+            || !matches!(current.st_mode & 0o7777, 0o700 | 0o2700)
+        {
+            return Err(CopyError::Io(io::Error::other(
+                "resumable copy namespace changed",
+            )));
+        }
+        Ok(Self {
+            parent,
+            directory,
+            name: name.to_owned(),
+            cleanup: false,
+        })
+    }
+
+    pub(crate) fn verify_name(&self) -> io::Result<()> {
+        let held = fs::fstat(&self.directory.fd)?;
+        let named = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if identity(&named) != self.directory.identity()
+            || identity(&held) != self.directory.identity()
+            || FileType::from_raw_mode(named.st_mode) != FileType::Directory
+            || held.st_uid != rustix::process::geteuid().as_raw()
+            || !matches!(held.st_mode & 0o7777, 0o700 | 0o2700)
+        {
+            return Err(io::Error::other("resumable copy namespace changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_empty(&self) -> io::Result<()> {
+        self.verify_name()?;
+        fs::unlinkat(&self.parent.fd, &self.name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    pub(super) fn publish_payload(&self, file: &File, name: &OsStr) -> Result<(), Errno> {
+        let pinned = fs::fstat(file)?;
+        let named = fs::statat(&self.directory.fd, "payload", AtFlags::SYMLINK_NOFOLLOW)?;
+        if identity(&pinned) != identity(&named)
+            || FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
+        {
+            return Err(Errno::STALE);
+        }
+        fs::renameat_with(
+            &self.directory.fd,
+            "payload",
+            &self.parent.fd,
+            name,
+            RenameFlags::NOREPLACE,
+        )
+    }
 }
 
 impl Drop for Namespace<'_> {
     fn drop(&mut self) {
-        if let Ok(current) = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)
+        if self.cleanup
+            && let Ok(current) = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)
             && identity(&current) == self.directory.identity()
         {
             let _ = fs::unlinkat(&self.parent.fd, &self.name, AtFlags::REMOVEDIR);
@@ -140,22 +229,7 @@ impl<'a> Staging<'a> {
                 name,
                 AtFlags::SYMLINK_FOLLOW,
             ),
-            Some(staged) => {
-                let pinned = fs::fstat(&self.file)?;
-                let named = fs::statat(&staged.directory.fd, "payload", AtFlags::SYMLINK_NOFOLLOW)?;
-                if identity(&pinned) != identity(&named)
-                    || FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
-                {
-                    return Err(Errno::STALE);
-                }
-                fs::renameat_with(
-                    &staged.directory.fd,
-                    "payload",
-                    &self.parent.fd,
-                    name,
-                    RenameFlags::NOREPLACE,
-                )
-            }
+            Some(staged) => staged.publish_payload(&self.file, name),
         }
     }
 }

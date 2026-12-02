@@ -1,0 +1,56 @@
+{
+  "baseline_revision": "0cdc4007b8c1595bf255e9f68877c1007b05ac8a",
+  "candidate_revision": "5c3f4cd829c13f73fb5cd53f3a1a119a5046d1b9",
+  "baseline_built_source_sha256": {
+    "crates/jwm_files/src/bench_ui.rs": "e08d38eff9f079c1c2ea8adad0c40432ce3b8c57bece80f0255243c05583a38a",
+    "crates/jwm_files/src/bench_ui/thumbnail_probe.rs": "9003b50a33f96559b8827cc843cc19865772c20dad7c240493c29bbb632d2460",
+    "crates/jwm_files/src/thumbnail_loader.rs": "40de6a6a66add860afd45d9fa3df2c94e9e16bf06d2e5a60cffb7fbe4423f79d",
+    "crates/jwm_files/src/grid.rs": "46af90424230b2ac06330901162d47ffd2bde820d0b11a37ddc84510ee6d1feb",
+    "crates/jwm_files/src/grid_thumbnails.rs": "51cdb472c220075282af4a5567a731bd698a0e20212ad98db1f8afc8384e1c8a"
+  },
+  "candidate_built_source_sha256": {
+    "crates/jwm_files/src/bench_ui.rs": "e08d38eff9f079c1c2ea8adad0c40432ce3b8c57bece80f0255243c05583a38a",
+    "crates/jwm_files/src/bench_ui/thumbnail_probe.rs": "9003b50a33f96559b8827cc843cc19865772c20dad7c240493c29bbb632d2460",
+    "crates/jwm_files/src/thumbnail_loader.rs": "6fcc7ef6728309a8dbc92596d2937b7ffc6f8efd3756d66f9e5f21c486ab419f",
+    "crates/jwm_files/src/grid.rs": "27c0e4bb36ed64e0d5058f6221f17f8e52f4daeb7dc86dc464aaf07e4fca2762",
+    "crates/jwm_files/src/grid_thumbnails.rs": "71fb92bed1ebc105c47f132cab4e3e72ddb280076b4a8ce6a6c75d1003ba7442",
+    "crates/jwm_files/src/thumbnail_acceptance.rs": "339cd189705690a06fa38bb29798466f902341c1e57e43c70fb79b4bb511427b"
+  },
+  "baseline_note": "Baseline grid and original loader ordering with the same optional metrics hooks and native probe",
+  "binaries": {
+    "baseline": "f0cd6c4f980ab847496d78767bbff29f8c016cd552aff8576f129f3c75be840b",
+    "candidate": "d798f5ac48316e359f129a59993756c0592c9ce3cd4bb3ca626ae69ef97df397"
+  },
+  "cargo_lock_sha256": "c939c48ed5a030001274db1a704f324494a4ef1b045e853121156be3b8cea1a8",
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "test",
+    "--release",
+    "--locked",
+    "--manifest-path",
+    "/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_files/Cargo.toml",
+    "--bin",
+    "jwm-files",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "gtk": "4.6.9",
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0\nLLVM version: 21.1.3",
+  "host": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "kernel": "6.8.0-149-generic",
+    "logical_processors": 32,
+    "mem_total_kib": 131611636
+  },
+  "filesystem": "ext4   /dev/nvme0n1p2",
+  "production_candidate_revision": "c09de689a711fbb8c77710057b8897de1f32ed10",
+  "bundled_baseline_metrics_patch": {
+    "original_sha256": "97b0055fdf02b2a7424a3b93d271577106ddee2fa42259fb45101b0babc81096",
+    "bundled_sha256": "42b14e42dfe123c29834b3dfceb2080dc1168385a0a5bd4cc999b44d12d98c0e",
+    "context_lines": 0,
+    "apply_option": "--unidiff-zero",
+    "verified_result_sha256": "40de6a6a66add860afd45d9fa3df2c94e9e16bf06d2e5a60cffb7fbe4423f79d",
+    "note": "Only diff context was omitted; applied source bytes exactly match the instrumented baseline build."
+  }
+}

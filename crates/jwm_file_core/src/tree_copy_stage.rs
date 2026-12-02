@@ -1,7 +1,7 @@
 //! Publication inside a unique private destination-side namespace.
-use crate::{DirectoryHandle, FileIdentity};
+use crate::{DirectoryHandle, FileIdentity, NamespaceObservation};
 use rustix::{
-    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags},
+    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
     process::geteuid,
 };
@@ -37,26 +37,76 @@ pub(super) struct Stage<'a> {
     name: OsString,
 }
 
-fn stat_identity(stat: &fs::Stat) -> FileIdentity {
-    FileIdentity {
-        device: stat.st_dev,
-        inode: stat.st_ino,
-    }
-}
-
-fn private_error() -> io::Error {
+fn protection_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "copy staging requires a private writable destination",
+        "folder staging requires a private destination or a sticky directory owned by the current user or root",
     )
 }
 
+pub(super) enum DestinationProtection {
+    Private,
+    Sticky,
+}
+
+impl DestinationProtection {
+    pub(super) fn require_confined_tree(self, confined: bool) -> io::Result<()> {
+        if matches!(self, Self::Sticky) && !confined {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the published folder contains entries writable by other users",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn confined_output(
+    root: NamespaceObservation,
+    members: impl IntoIterator<Item = NamespaceObservation>,
+) -> bool {
+    let user = geteuid().as_raw();
+    std::iter::once(root)
+        .chain(members)
+        .all(|item| match FileType::from_raw_mode(item.mode) {
+            FileType::Symlink => true,
+            FileType::Directory | FileType::RegularFile => {
+                (item.uid == user || item.uid == 0) && item.mode & 0o022 == 0
+            }
+            _ => false,
+        })
+}
+
+fn destination_protection(stat: &fs::Stat) -> Option<DestinationProtection> {
+    let user = geteuid().as_raw();
+    if stat.st_uid == user && stat.st_mode & 0o022 == 0 {
+        return Some(DestinationProtection::Private);
+    }
+    // In a sticky directory the entry owner and directory owner can rename or
+    // unlink an entry. Other writers can occupy a free final name, which the
+    // no-replace publication handles separately.
+    (stat.st_mode & 0o1000 != 0 && (stat.st_uid == user || stat.st_uid == 0))
+        .then_some(DestinationProtection::Sticky)
+}
+
+pub(super) fn check_destination_protection(
+    parent: &DirectoryHandle,
+) -> io::Result<DestinationProtection> {
+    destination_protection(&fs::fstat(&parent.fd)?).ok_or_else(protection_error)
+}
+
+fn private_wrapper(wrapper: &DirectoryHandle) -> io::Result<bool> {
+    let current = fs::fstat(&wrapper.fd)?;
+    Ok(current.st_uid == geteuid().as_raw() && matches!(current.st_mode & 0o7777, 0o700 | 0o2700))
+}
+
 fn open_dir(parent: &DirectoryHandle, name: &OsStr) -> io::Result<DirectoryHandle> {
-    let fd = fs::openat(
+    let fd = fs::openat2(
         &parent.fd,
         name,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )?;
     DirectoryHandle::from_directory_fd(fd)
 }
@@ -64,9 +114,9 @@ fn open_dir(parent: &DirectoryHandle, name: &OsStr) -> io::Result<DirectoryHandl
 impl<'a> Stage<'a> {
     pub(super) fn create(parent: &'a DirectoryHandle) -> Result<Self, StageCreateError> {
         let stat = fs::fstat(&parent.fd).map_err(io::Error::from)?;
-        if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
+        if destination_protection(&stat).is_none() {
             return Err(StageCreateError {
-                error: private_error(),
+                error: protection_error(),
                 residue: None,
                 target_not_private: true,
             });
@@ -93,17 +143,13 @@ impl<'a> Stage<'a> {
                 target_not_private: false,
             };
             let wrapper = open_dir(parent, &name).map_err(&after_mkdir)?;
-            let current = fs::fstat(&wrapper.fd)
-                .map_err(io::Error::from)
-                .map_err(&after_mkdir)?;
-            if current.st_uid != geteuid().as_raw() || current.st_mode & 0o022 != 0 {
-                return Err(after_mkdir(private_error()));
-            }
-            return Ok(Self {
+            let stage = Self {
                 parent,
                 wrapper,
-                name,
-            });
+                name: name.clone(),
+            };
+            stage.check_wrapper().map_err(after_mkdir)?;
+            return Ok(stage);
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -112,26 +158,46 @@ impl<'a> Stage<'a> {
         .into())
     }
 
+    pub(super) fn wrapper(&self) -> &DirectoryHandle {
+        &self.wrapper
+    }
+
+    pub(super) fn reopen(
+        parent: &'a DirectoryHandle,
+        name: &OsStr,
+        expected: FileIdentity,
+    ) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        if !crate::mkdir::single_name(name) || !name.as_bytes().starts_with(b".jwm-files-copy-") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        check_destination_protection(parent)?;
+        let wrapper = open_dir(parent, name)?;
+        if wrapper.identity() != expected {
+            return Err(io::Error::other("copy wrapper identity changed"));
+        }
+        let stage = Self {
+            parent,
+            wrapper,
+            name: name.to_owned(),
+        };
+        stage.check_wrapper()?;
+        Ok(stage)
+    }
     pub(super) fn name(&self) -> &OsStr {
         &self.name
     }
 
     pub(super) fn make_tree(&self) -> io::Result<DirectoryHandle> {
+        self.check_wrapper()?;
         fs::mkdirat(&self.wrapper.fd, STAGED_ROOT, Mode::RWXU)?;
         open_dir(&self.wrapper, OsStr::new(STAGED_ROOT))
     }
 
-    fn check_wrapper(&self) -> io::Result<()> {
-        let parent = fs::fstat(&self.parent.fd)?;
-        if parent.st_uid != geteuid().as_raw() || parent.st_mode & 0o022 != 0 {
-            return Err(private_error());
-        }
-        let current = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(current.st_mode) != FileType::Directory
-            || stat_identity(&current) != self.wrapper.identity()
-            || current.st_uid != geteuid().as_raw()
-            || current.st_mode & 0o022 != 0
-        {
+    pub(super) fn check_wrapper(&self) -> io::Result<()> {
+        check_destination_protection(self.parent)?;
+        let named = open_dir(self.parent, &self.name)?;
+        if named.identity() != self.wrapper.identity() || !private_wrapper(&named)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "copy staging folder changed",
@@ -147,10 +213,8 @@ impl<'a> Stage<'a> {
                 "expected a single final name",
             ));
         }
-        let current = fs::statat(&self.wrapper.fd, STAGED_ROOT, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(current.st_mode) != FileType::Directory
-            || stat_identity(&current) != tree.identity()
-        {
+        let current = open_dir(&self.wrapper, OsStr::new(STAGED_ROOT))?;
+        if current.identity() != tree.identity() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "staged folder changed",
@@ -168,10 +232,9 @@ impl<'a> Stage<'a> {
     }
 
     pub(super) fn remove_empty_tree(&self, tree: &DirectoryHandle) -> io::Result<()> {
-        let current = fs::statat(&self.wrapper.fd, STAGED_ROOT, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(current.st_mode) != FileType::Directory
-            || stat_identity(&current) != tree.identity()
-        {
+        self.check_wrapper()?;
+        let current = open_dir(&self.wrapper, OsStr::new(STAGED_ROOT))?;
+        if current.identity() != tree.identity() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "staged folder changed",

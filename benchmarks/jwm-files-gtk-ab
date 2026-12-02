@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Pair already-built GTK benchmark children on caller-provided private displays.
+
+Run inside dbus-run-session and private Xvfb, or the existing private Sway
+wrapper. This driver never builds Rust or starts a display server. Timings are
+client receipts, not physical scanout or cold-cache application launch.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import runpy
+import selectors
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+summarize = runpy.run_path(str(HERE / "jwm-files-scan-ab"))["summarize"]
+SIZES = (100, 1000, 10000, 100000, 1000000)
+ARMS = ("baseline", "candidate")
+CHILD = "bench_ui::fresh_window_child"
+FIRST = "JWM_FILES_FIRST_CORRECT_ROW_PAINTED"
+COMMITTED = "JWM_FILES_FRESH_WINDOW_PAINTED"
+GRID = re.compile(rb"(?:^|\s)JWM_FILES_FRESH_GRID_PAINT_MS=([^\s]+)\s*$")
+SCROLL = re.compile(rb"^JWM_FILES_SCROLL_FRAME_US=(\d+)$")
+PAINT_FIELDS = ("first_ms", "committed_ms", "grid_ms")
+THUMBNAIL_TIMES = {
+    b"JWM_FILES_THUMBNAIL_PAINT_MS=": "thumbnail_paint_ms",
+    b"JWM_FILES_THUMBNAIL_REVISIT_MS=": "thumbnail_revisit_ms",
+    b"JWM_FILES_THUMBNAIL_REVISIT_HITS=": "thumbnail_revisit_hits",
+}
+THUMBNAIL_STATS = b"JWM_FILES_THUMBNAIL_STATS "
+THUMBNAIL_FIELDS = (
+    "thumbnail_decode_mean_ms", "thumbnail_decode_max_ms", "thumbnail_rss_kib",
+    "thumbnail_cache_hits", "thumbnail_cache_hit_fraction",
+)
+
+
+def thumbnail_fixtures():
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    width, height = 256, 192
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows.extend((x // 16 * 17, y // 16 * 21, (x + y) // 16 * 7))
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    jpeg = HERE.parent / "crates/jwm_file_core/tests/fixtures/preview-oriented-quadrants.jpg"
+    return png, jpeg.read_bytes()
+
+
+def thumbnail_values(counts, revisit_hits):
+    starts, hits, misses = (counts[k] for k in ("decode_starts", "cache_hits", "cache_misses"))
+    if (not 0 < counts["decode_successes"] <= starts <= misses
+            or not 0 < revisit_hits <= hits or counts["rss_kib"] <= 0):
+        raise ValueError("thumbnail workload did not decode and revisit a cached image")
+    for peak, limit in (("pending_peak", "visible_limit"), ("ready_peak", "visible_limit"),
+                        ("requested_peak", "visible_limit"), ("cache_entries_peak", "cache_entry_limit"),
+                        ("cache_bytes_peak", "cache_byte_limit")):
+        if not 0 < counts[peak] <= counts[limit]:
+            raise ValueError(f"thumbnail workload violated {peak} bounds")
+    if counts["active_loads_peak"] != 1 or not 0 < counts["decode_wall_ns_max"] <= counts["decode_wall_ns_total"]:
+        raise ValueError("thumbnail workload lacks bounded decoder timing receipts")
+    return {
+        "thumbnail_decode_mean_ms": counts["decode_wall_ns_total"] / starts / 1_000_000,
+        "thumbnail_decode_max_ms": counts["decode_wall_ns_max"] / 1_000_000,
+        "thumbnail_rss_kib": counts["rss_kib"],
+        "thumbnail_cache_hits": hits,
+        "thumbnail_cache_hit_fraction": hits / (hits + misses),
+    }
+
+
+def sizes(value):
+    try:
+        values = [int(part) for part in value.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected comma-separated fixture sizes") from error
+    if not values or len(values) != len(set(values)) or any(n not in SIZES for n in values):
+        raise argparse.ArgumentTypeError(f"select unique sizes from {SIZES}")
+    return values
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+class ChildFailure(RuntimeError):
+    def __init__(self, message, receipt):
+        super().__init__(message)
+        self.receipt = receipt
+
+
+def kill_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def child_environment(args, fixture, entries, profile):
+    environment = dict(os.environ)
+    # Preserve the caller's private Wayland connection when giving each fresh
+    # child its own runtime directory. Absolute WAYLAND_DISPLAY is supported by
+    # libwayland and avoids resolving it against the replacement runtime path.
+    if args.backend == "wayland":
+        display = environment["WAYLAND_DISPLAY"]
+        if not os.path.isabs(display):
+            display = str(Path(environment["XDG_RUNTIME_DIR"]) / display)
+        environment["WAYLAND_DISPLAY"] = display
+        environment.pop("DISPLAY", None)
+        environment.pop("WAYLAND_SOCKET", None)
+    else:
+        environment.pop("WAYLAND_DISPLAY", None)
+        environment.pop("WAYLAND_SOCKET", None)
+    for name in ("home", "cache", "config", "data", "state", "runtime"):
+        path = profile / name
+        path.mkdir(mode=0o700)
+        if name == "home":
+            environment["HOME"] = str(path)
+        else:
+            suffix = "_DIR" if name == "runtime" else "_HOME"
+            environment["XDG_" + name.upper() + suffix] = str(path)
+    environment.update(
+        GDK_BACKEND=args.backend, GSK_RENDERER="cairo", GTK_A11Y="none",
+        GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix", GSETTINGS_BACKEND="memory",
+        JWM_FILE_FRESH_WINDOW_ROOT=str(fixture), JWM_FILE_FRESH_WINDOW_ENTRIES=str(entries),
+        JWM_FILE_MEASURE_FIRST_PAINT="1", JWM_FILE_MEASURE_GRID_PAINT="1",
+        JWM_FILE_FRESH_WINDOW_SCROLL_FRAMES=str(args.grid_scroll_frames),
+        JWM_FILE_LIST_TRACE="1" if args.trace else "0",
+        TMPDIR=str(profile),
+    )
+    environment.pop("JWM_FILE_FRESH_THUMBNAIL_IMAGES", None)
+    environment.pop("JWM_FILE_THUMBNAIL_METRICS", None)
+    if args.thumbnail_images:
+        environment["JWM_FILE_FRESH_THUMBNAIL_IMAGES"] = str((entries - 1) // 2)
+        environment["JWM_FILE_THUMBNAIL_METRICS"] = "1"
+    return environment
+
+
+def run_child(args, binary, arm, entries, fixture, profile_parent, raw, label):
+    stdout_path = raw / f"{entries}-{label}-{arm}.stdout"
+    stderr_path = raw / f"{entries}-{label}-{arm}.stderr"
+    command = (["taskset", "-c", str(args.cpu)] if args.cpu is not None else [])
+    command += [str(binary), CHILD, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+    received = {}
+    counts = None
+    scroll = []
+    error = None
+    status = None
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=f"{arm}-", dir=profile_parent) as directory:
+        environment = child_environment(args, fixture, entries, Path(directory))
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            started = time.monotonic()
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=stderr, env=environment, start_new_session=True)
+            deadline = started + args.timeout
+            buffer = bytearray()
+            selector = selectors.DefaultSelector()
+            selector.register(process.stdout, selectors.EVENT_READ)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise TimeoutError("GTK child stdout deadline expired")
+                    block = os.read(process.stdout.fileno(), 65536)
+                    received_at = time.monotonic()
+                    if not block:
+                        break
+                    stdout.write(block)
+                    buffer.extend(block)
+                    while (newline := buffer.find(b"\n")) >= 0:
+                        line = bytes(buffer[:newline]).rstrip(b"\r")
+                        del buffer[:newline + 1]
+                        elapsed_ms = (received_at - started) * 1000
+                        field = None
+                        value = None
+                        if line.endswith(FIRST.encode()):
+                            field, value = "first_ms", elapsed_ms
+                        elif line.endswith(COMMITTED.encode()):
+                            field, value = "committed_ms", elapsed_ms
+                        elif match := GRID.search(line):
+                            field, value = "grid_ms", float(match.group(1))
+                        elif match := SCROLL.fullmatch(line):
+                            interval = int(match.group(1))
+                            if not interval or len(scroll) >= args.grid_scroll_frames:
+                                raise ValueError("unexpected grid scroll interval")
+                            scroll.append(interval)
+                        elif line.startswith(THUMBNAIL_STATS):
+                            if not args.thumbnail_images or counts is not None:
+                                raise ValueError("unexpected thumbnail statistics")
+                            counts = {}
+                            for part in line[len(THUMBNAIL_STATS):].split():
+                                key, number = part.decode("ascii").split("=", 1)
+                                if key in counts or not number.isdecimal():
+                                    raise ValueError("invalid thumbnail statistic")
+                                counts[key] = int(number)
+                        elif args.thumbnail_images:
+                            for prefix, metric in THUMBNAIL_TIMES.items():
+                                if line.startswith(prefix):
+                                    field = metric
+                                    value = (int(line[len(prefix):]) if metric.endswith("_hits")
+                                             else float(line[len(prefix):]))
+                                    break
+                        if field is not None:
+                            if field in received or not math.isfinite(value) or value < 0:
+                                raise ValueError(f"duplicate or invalid {field} receipt")
+                            received[field] = value
+                    if len(buffer) > 1024 * 1024:
+                        raise ValueError("GTK child stdout line exceeded one MiB")
+                # Do not reap the leader until stdout EOF: this keeps its PID
+                # reserved if timeout cleanup must kill its original group.
+                status = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+                if status != 0:
+                    raise ValueError(f"GTK child exited with {status}")
+                expected = set(PAINT_FIELDS)
+                if args.thumbnail_images:
+                    expected.update(THUMBNAIL_TIMES.values())
+                if set(received) != expected:
+                    raise ValueError("GTK child did not provide all three paint receipts")
+                if received["first_ms"] > received["committed_ms"]:
+                    raise ValueError("first row receipt followed committed listing receipt")
+                if len(scroll) != args.grid_scroll_frames:
+                    raise ValueError("GTK child did not provide the requested grid scroll intervals")
+                if scroll:
+                    index = math.ceil(len(scroll) * .95) - 1
+                    received["grid_scroll_p95_ms"] = sorted(scroll)[index] / 1000
+                if args.thumbnail_images:
+                    if counts is None:
+                        raise ValueError("GTK child did not provide thumbnail statistics")
+                    received.update(thumbnail_values(counts, received["thumbnail_revisit_hits"]))
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as failure:
+                error = str(failure) or type(failure).__name__
+                if status is None:
+                    if process.returncode is None:
+                        kill_group(process)
+                    status = process.returncode
+            finally:
+                selector.close()
+                process.stdout.close()
+    receipt = {"command": command, "arm": arm, "entries": entries, "label": label,
+               "exit_code": status, "elapsed_seconds": time.monotonic() - started,
+               "stdout": stdout_path.name, "stderr": stderr_path.name,
+               "stdout_sha256": digest(stdout_path), "stderr_sha256": digest(stderr_path),
+               "metrics": received}
+    if counts is not None:
+        receipt["thumbnail"] = counts
+    if error is not None:
+        receipt["error"] = error
+        raise ChildFailure(error, receipt)
+    return received, receipt
+
+
+def write_report(output, report):
+    pending = output / ".report.json.tmp"
+    with pending.open("x", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(pending, output / "report.json")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arm in ARMS:
+        parser.add_argument(f"--{arm}", type=Path, required=True)
+        parser.add_argument(f"--{arm}-revision", required=True)
+    fixture_size = parser.add_mutually_exclusive_group()
+    fixture_size.add_argument("--entries", type=sizes)
+    fixture_size.add_argument("--thumbnail-images", type=sizes,
+                              help="valid PNG and JPEG image counts, plus as many ordinary files")
+    parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--backend", choices=("x11", "wayland"), required=True)
+    parser.add_argument("--timeout", type=int, default=120, help="seconds per fresh child")
+    parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--grid-scroll-frames", type=int, default=0,
+                        help="0 disables, or record 60–400 grid client after-paint intervals per child")
+    parser.add_argument("--cpu", type=int)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not 5 <= args.samples <= 100 or args.timeout < 1:
+        parser.error("samples must be 5–100 and timeout must be positive")
+    if args.grid_scroll_frames and not 60 <= args.grid_scroll_frames <= 400:
+        parser.error("grid scroll frames must be 0 or 60–400")
+    if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
+        parser.error("selected CPU is outside the current affinity mask")
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        parser.error("invoke inside a private dbus-run-session")
+    if args.backend == "x11" and not os.environ.get("DISPLAY"):
+        parser.error("x11 requires a caller-provided private DISPLAY")
+    if args.backend == "wayland" and (not os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("XDG_RUNTIME_DIR")):
+        parser.error("wayland requires a caller-provided private Wayland display/runtime")
+    output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        parser.error("output directory must be empty")
+    output.mkdir(parents=True, exist_ok=True)
+    raw = output / "raw"
+    raw.mkdir()
+    report = {"version": 1, "status": "running", "system": platform.platform(),
+              "started_at": datetime.now(timezone.utc).isoformat(), "backend": args.backend,
+              "cpu_affinity": args.cpu, "trace": args.trace, "samples_per_arm": args.samples,
+              "scope": {"first_ms": "fresh child spawn through received first-correct-row client-paint marker",
+                        "committed_ms": "fresh child spawn through received committed-list client-paint marker",
+                        "grid_ms": "child-measured first grid action through confirmed client paint"},
+              "limitations": ["caller must provide the private display and session bus",
+                              "warm filesystem/ELF caches; no physical input or scanout",
+                              "revision labels are supplied by caller; binary SHA-256 authenticates bytes"],
+              "variants": {}, "commands": [], "measurements": []}
+    report["grid_scroll_frames"] = args.grid_scroll_frames
+    fields = PAINT_FIELDS
+    if args.grid_scroll_frames:
+        fields += ("grid_scroll_p95_ms",)
+        report["scope"]["grid_scroll_p95_ms"] = (
+            "nearest-rank P95 per child of client after-paint intervals during grid scrolling"
+        )
+    if args.thumbnail_images:
+        fields += (*THUMBNAIL_TIMES.values(), *THUMBNAIL_FIELDS)
+        report["scope"].update(
+            thumbnail_paint_ms="show-grid action through confirmed visible PNG texture",
+            thumbnail_revisit_ms="return to grid top through confirmed previously decoded PNG",
+            thumbnail_revisit_hits="verified cache replies during the return to top",
+            thumbnail_decode_mean_ms="wall time in actual decode calls divided by decode starts",
+            thumbnail_decode_max_ms="maximum wall time of an actual decode call",
+            thumbnail_rss_kib="process peak RSS through the thumbnail and scroll phases",
+            thumbnail_cache_hits="verified cache replies over all viewport phases",
+            thumbnail_cache_hit_fraction="verified cache hits divided by verified hits plus cache misses",
+        )
+    owned = None
+    try:
+        if args.thumbnail_images:
+            images = thumbnail_fixtures()
+            report["thumbnail_fixture"] = {
+                "png_size": [256, 192], "png_sha256": hashlib.sha256(images[0]).hexdigest(),
+                "jpeg_sha256": hashlib.sha256(images[1]).hexdigest(),
+                "shape": "alternating valid PNG and JPEG, each paired with an empty text file",
+            }
+        with tempfile.TemporaryDirectory(prefix="fixtures-", dir=output) as directory:
+            owned = Path(directory)
+            profiles = owned / "profiles"
+            profiles.mkdir(mode=0o700)
+            binaries = {}
+            for arm in ARMS:
+                source = getattr(args, arm).resolve(strict=True)
+                before = digest(source)
+                pinned = owned / f"{arm}-gtk-test"
+                shutil.copyfile(source, pinned)
+                pinned.chmod(0o500)
+                if digest(pinned) != before or digest(source) != before:
+                    raise ValueError(f"{arm} binary changed while being pinned")
+                binaries[arm] = pinned
+                report["variants"][arm] = {"path": str(source), "sha256": before,
+                                           "revision": getattr(args, arm + "_revision")}
+            for count in args.thumbnail_images or args.entries or [100, 1000, 100000]:
+                entries = count * 2 + 1 if args.thumbnail_images else count
+                with tempfile.TemporaryDirectory(prefix=f"entries-{entries}-", dir=owned) as fixture_directory:
+                    fixture = Path(fixture_directory)
+                    (fixture / "00-fresh-window-probe").touch(exist_ok=False)
+                    if args.thumbnail_images:
+                        for index in range(count):
+                            suffix = ("png", "jpg")[index % 2]
+                            (fixture / f"entry-{index:06}.{suffix}").write_bytes(images[index % 2])
+                            (fixture / f"entry-{index:06}.txt").touch(exist_ok=False)
+                    else:
+                        for index in range(1, entries):
+                            (fixture / f"entry-{index:06}").touch(exist_ok=False)
+                    initial = fixture.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(initial.st_mode):
+                        raise ValueError("fixture is not a real directory")
+                    fixture_identity = {"path": str(fixture), "device": initial.st_dev,
+                                        "inode": initial.st_ino, "entries": entries}
+                    if args.thumbnail_images:
+                        fixture_identity["images"] = count
+                        fixture_identity["ordinary_files"] = count + 1
+                    for arm in ARMS:
+                        _, receipt = run_child(args, binaries[arm], arm, entries, fixture, profiles, raw, "warmup")
+                        report["commands"].append(receipt)
+                    pairs = []
+                    for index in range(1, args.samples + 1):
+                        order = ARMS if index % 2 else ARMS[::-1]
+                        pair = {"sample": index, "order": order}
+                        for arm in order:
+                            values, receipt = run_child(args, binaries[arm], arm, entries, fixture,
+                                                        profiles, raw, f"pair-{index}")
+                            pair[arm] = values
+                            report["commands"].append(receipt)
+                        pairs.append(pair)
+                        print(f"{entries} entries: {index}/{args.samples} pairs", flush=True)
+                    current = fixture.stat(follow_symlinks=False)
+                    if (not stat.S_ISDIR(current.st_mode)
+                            or (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino)):
+                        raise ValueError("shared fixture identity changed during measurement")
+                    fixture_identity["identity_verified_after"] = True
+                    report["measurements"].append({"entries": entries, "fixture": fixture_identity, "pairs": pairs,
+                        "metrics": {field: summarize(pairs, field, entries) for field in fields}})
+            for arm in ARMS:
+                if digest(Path(report["variants"][arm]["path"])) != report["variants"][arm]["sha256"]:
+                    raise ValueError(f"{arm} source binary changed during measurement")
+                if digest(binaries[arm]) != report["variants"][arm]["sha256"]:
+                    raise ValueError(f"{arm} pinned binary changed during measurement")
+        report["cleanup"] = {"success": True, "scope": "owned fixtures, binary copies and per-child HOME/XDG profiles"}
+        report["status"] = "passed"
+    except ChildFailure as error:
+        report.update(status="failed", error=str(error))
+        report["commands"].append(error.receipt)
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        report.update(status="failed", error=str(error) or type(error).__name__)
+    finally:
+        if owned is not None:
+            removed = not os.path.lexists(owned)
+            report["cleanup"] = {"success": removed, "path": str(owned),
+                "scope": "owned fixtures, binary copies and per-child HOME/XDG profiles"}
+            if not removed:
+                report.update(status="failed", error="owned fixture cleanup did not remove its root")
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        report["raw_sha256"] = {path.name: digest(path) for path in sorted(raw.iterdir())}
+        write_report(output, report)
+    print(f"{report['status']}: {output / 'report.json'}")
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

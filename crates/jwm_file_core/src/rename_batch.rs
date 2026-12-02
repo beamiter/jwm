@@ -151,6 +151,17 @@ impl RenameBatchRecordedItem {
     }
 }
 
+/// Worker-side admission and observation around one dependency-ordered rename.
+/// The executor may reject admission before invoking `rename`, and must invoke
+/// it at most once. Returned receipts retain the original core identity checks.
+pub trait RenameBatchExecutor {
+    fn execute(
+        &mut self,
+        entry: &RenameBatchEntry,
+        rename: &mut dyn FnMut() -> Result<RenameBatchRecordedItem, RenameError>,
+    ) -> Result<RenameBatchRecordedItem, RenameError>;
+}
+
 struct RenameBatchStep {
     item: RenameBatchRecordedItem,
     verified: bool,
@@ -423,7 +434,7 @@ impl DirectoryHandle {
         plan: &RenameBatchPlan,
         cancel: &Cancellation,
     ) -> Result<Vec<RenameBatchItem>, RenameBatchInputError> {
-        self.rename_batch_using(displayed_path, plan, cancel, false)
+        self.rename_batch_using(displayed_path, plan, cancel, false, None)
             .map(|items| items.into_iter().map(|item| item.outcome).collect())
     }
 
@@ -437,7 +448,19 @@ impl DirectoryHandle {
         plan: &RenameBatchPlan,
         cancel: &Cancellation,
     ) -> Result<Vec<RenameBatchRecordedItem>, RenameBatchInputError> {
-        self.rename_batch_using(displayed_path, plan, cancel, true)
+        self.rename_batch_using(displayed_path, plan, cancel, true, None)
+    }
+
+    /// Retain the normal preview, cancellation and dependency semantics while
+    /// a worker executor journals each exact source/target before its syscall.
+    pub fn rename_batch_recorded_with_executor(
+        &self,
+        displayed_path: &Path,
+        plan: &RenameBatchPlan,
+        cancel: &Cancellation,
+        executor: &mut dyn RenameBatchExecutor,
+    ) -> Result<Vec<RenameBatchRecordedItem>, RenameBatchInputError> {
+        self.rename_batch_using(displayed_path, plan, cancel, true, Some(executor))
     }
 
     fn rename_batch_using(
@@ -446,6 +469,7 @@ impl DirectoryHandle {
         plan: &RenameBatchPlan,
         cancel: &Cancellation,
         recorded: bool,
+        mut executor: Option<&mut dyn RenameBatchExecutor>,
     ) -> Result<Vec<RenameBatchRecordedItem>, RenameBatchInputError> {
         if !plan.can_execute() {
             return Err(RenameBatchInputError::InvalidPlan);
@@ -478,7 +502,24 @@ impl DirectoryHandle {
                     RenameBatchRecordedItem::without_receipt(RenameBatchItem::DependencyBlocked);
                 continue;
             }
-            let outcome = self.rename_batch_entry(displayed_path, entry, cancel, recorded);
+            let outcome = if let Some(executor) = executor.as_deref_mut() {
+                let mut invoked = false;
+                executor
+                    .execute(entry, &mut || {
+                        if invoked {
+                            return Err(RenameError::InvalidName);
+                        }
+                        invoked = true;
+                        self.rename_batch_entry(displayed_path, entry, cancel, true)
+                            .map(|step| step.item)
+                    })
+                    .map(|item| RenameBatchStep {
+                        verified: item.receipt.is_some(),
+                        item,
+                    })
+            } else {
+                self.rename_batch_entry(displayed_path, entry, cancel, recorded)
+            };
             let item = match outcome {
                 Ok(step) => {
                     stopped = matches!(step.item.outcome, RenameBatchItem::NotStarted);
@@ -1456,5 +1497,64 @@ mod tests {
             fs::read(fixture.0.join("new-b")).unwrap(),
             b"new replacement"
         );
+    }
+
+    #[test]
+    fn journal_executor_gates_each_dependency_once_and_preserves_independent_receipts() {
+        struct Executor {
+            attempted: Vec<OsString>,
+        }
+        impl RenameBatchExecutor for Executor {
+            fn execute(
+                &mut self,
+                entry: &RenameBatchEntry,
+                rename: &mut dyn FnMut() -> Result<RenameBatchRecordedItem, RenameError>,
+            ) -> Result<RenameBatchRecordedItem, RenameError> {
+                self.attempted.push(entry.source.name.clone());
+                if entry.source.name == OsStr::new("aa") {
+                    return Err(RenameError::Io(io::Error::other(
+                        "journal admission rejected",
+                    )));
+                }
+                let item = rename()?;
+                assert!(
+                    matches!(rename(), Err(RenameError::InvalidName)),
+                    "one admitted step must never execute twice"
+                );
+                Ok(item)
+            }
+        }
+        let fixture = Fixture::new();
+        for name in ["a", "aa", "x"] {
+            fs::write(fixture.0.join(name), name.as_bytes()).unwrap();
+        }
+        let plan = chain_plan(
+            &fixture,
+            &[OsStr::new("a"), OsStr::new("aa"), OsStr::new("x")],
+        );
+        let parent = DirectoryHandle::open(&fixture.0).unwrap();
+        let mut executor = Executor {
+            attempted: Vec::new(),
+        };
+        let items = parent
+            .rename_batch_recorded_with_executor(
+                &fixture.0,
+                &plan,
+                &Cancellation::default(),
+                &mut executor,
+            )
+            .unwrap();
+        assert!(matches!(
+            items[0].outcome,
+            RenameBatchItem::DependencyBlocked
+        ));
+        assert!(matches!(items[1].outcome, RenameBatchItem::Failed(_)));
+        assert!(matches!(items[2].outcome, RenameBatchItem::Renamed));
+        assert!(items[2].receipt.is_some());
+        assert!(!executor.attempted.contains(&OsString::from("a")));
+        assert_eq!(fs::read(fixture.0.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(fixture.0.join("aa")).unwrap(), b"aa");
+        assert_eq!(fs::read(fixture.0.join("ax")).unwrap(), b"x");
+        assert!(!fixture.0.join("aaa").exists());
     }
 }

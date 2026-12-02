@@ -1,0 +1,14 @@
+   Compiling jwm_file_core v0.1.0 (<repository>/crates/jwm_file_core)
+   Compiling jwm_file_index v0.1.0 (<repository>/crates/jwm_file_index)
+   Compiling jwm_files v0.1.0 (<repository>/crates/jwm_files)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.44s
+     Running unittests src/main.rs (crates/jwm_files/target/debug/deps/jwm_files-e9e9287f02ad4d7f)
+permissions_ui::tests::native_properties_permissions_restore_zero_reject_stale_and_links_and_close_safely: test
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running unittests src/main.rs (crates/jwm_files/target/debug/deps/jwm_files-e9e9287f02ad4d7f)
+
+running 1 test
+GTK permissions: execute controls, 0000 file/directory recovery, stale identity, hidden symlink editor, and close-before-completion passed
+test permissions_ui::tests::native_properties_permissions_restore_zero_reject_stale_and_links_and_close_safely ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 221 filtered out; finished in 0.44s

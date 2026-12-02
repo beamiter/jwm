@@ -181,6 +181,19 @@ impl TrashUndoReceipt {
             .restore_with_receipt(cancel, || {}, || {})
     }
 
+    /// Descriptor-free historical endpoints for an explicit journaled undo.
+    pub fn storage_path(&self) -> PathBuf {
+        self.location.root().join("files").join(&self.storage_key)
+    }
+
+    pub fn source_identity(&self) -> FileIdentity {
+        self.source_identity
+    }
+
+    pub fn original_parent_identity(&self) -> FileIdentity {
+        self.parent.identity
+    }
+
     fn prepare(&self, cancel: &Cancellation) -> io::Result<HomeTrashRestorePlan> {
         check(cancel)?;
         let roots = TrashWriteRoots::open_at(&self.location, cancel)?;
@@ -257,8 +270,8 @@ pub struct HomeTrashRestorePlan {
 #[derive(Debug, Eq, PartialEq)]
 pub enum HomeTrashRestoreOutcome {
     Restored,
-    /// The original payload was verified, but matching metadata could not
-    /// be safely removed. Leave it untouched and do not automatically replay.
+    /// The original payload was verified, but metadata cleanup or namespace
+    /// sync could not be confirmed. Leave any remainder and do not replay.
     RestoredWithMetadataRemnant,
     /// Rename succeeded, but the observed file could not be verified in
     /// the original directory. Retain metadata and do not undo or replay.
@@ -407,6 +420,27 @@ impl HomeTrashRestorePlan {
         &self.storage_key
     }
 
+    /// Held source and destination observations for immutable operation history.
+    pub fn source_parent(&self) -> &DirectoryHandle {
+        &self.roots.files
+    }
+
+    pub fn destination_parent(&self) -> &DirectoryHandle {
+        &self.parent
+    }
+
+    pub fn source_identity(&self) -> FileIdentity {
+        self.source_identity
+    }
+
+    /// Consume the confirmed plan and preserve exact verified output evidence.
+    pub fn restore_observed(
+        self,
+        cancel: &Cancellation,
+    ) -> io::Result<(HomeTrashRestoreOutcome, Option<TrashRestoredItem>)> {
+        self.restore_with_receipt(cancel, || {}, || {})
+    }
+
     /// Consume the exact confirmed plan. No overwrite, new directory,
     /// permanent payload unlink, cross-mount fallback, or automatic replay.
     pub fn restore(self, cancel: &Cancellation) -> io::Result<HomeTrashRestoreOutcome> {
@@ -483,7 +517,29 @@ impl HomeTrashRestorePlan {
             )
             && self.sidecar.verify(&self.roots.info.fd).is_ok()
             && fs::unlinkat(&self.roots.info.fd, self.sidecar.name(), AtFlags::empty()).is_ok();
-        Ok(if removed {
+        let synced = removed
+            && (|| -> io::Result<()> {
+                for directory in [
+                    &self.parent,
+                    &self.roots.files,
+                    &self.roots.info,
+                    &self.roots.trash,
+                    &self.roots.data_home,
+                ] {
+                    super::sync_namespace(directory)?;
+                }
+                self.verify_parent()?;
+                self.roots.revalidate(&Cancellation::default())?;
+                let stat = fs::statat(&self.parent.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if identity(&stat) != self.source_identity
+                    || FileType::from_raw_mode(stat.st_mode) != self.source_type
+                {
+                    return Err(changed());
+                }
+                Ok(())
+            })()
+            .is_ok();
+        Ok(if synced {
             HomeTrashRestoreOutcome::Restored
         } else {
             HomeTrashRestoreOutcome::RestoredWithMetadataRemnant
@@ -549,6 +605,32 @@ mod undo_tests {
         },
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn restore_namespace_sync_failure_keeps_restored_bytes_without_completion_claim() {
+        let fixture = Fixture::new();
+        let name = OsStr::new("sync-fault");
+        disk::write(fixture.original.join(name), b"restored payload").unwrap();
+        let (receipt, _, _) = fixture.trash(name, FileKind::Regular);
+        let (outcome, observed) = crate::trash_write::namespace_sync_probe::with_failure(|| {
+            receipt.restore_with_receipt(&Cancellation::default())
+        })
+        .unwrap();
+        assert_eq!(
+            outcome,
+            HomeTrashRestoreOutcome::RestoredWithMetadataRemnant
+        );
+        assert!(observed.is_none());
+        assert_eq!(
+            disk::read(fixture.original.join(name)).unwrap(),
+            b"restored payload"
+        );
+        assert!(receipt.restore(&Cancellation::default()).is_err());
+        assert_eq!(
+            disk::read(fixture.original.join(name)).unwrap(),
+            b"restored payload"
+        );
+    }
 
     #[test]
     fn restored_receipt_uses_exact_prepared_parent_and_native_item_metadata() {

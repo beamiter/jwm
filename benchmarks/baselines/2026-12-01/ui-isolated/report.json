@@ -1,0 +1,214 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-12-01T08:15:08.084724+00:00",
+  "status": "passed",
+  "environment": {
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "memory": "MemTotal:       131611636 kB",
+    "cpu_count": 32,
+    "kernel": "6.8.0-149-generic",
+    "git": {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "1b3907f23603714289df6b2164b20871f97243ab",
+      "stderr": ""
+    },
+    "git_status": {
+      "command": [
+        "git",
+        "status",
+        "--porcelain"
+      ],
+      "exit_code": 0,
+      "stdout": "M .github/workflows/file-workspace.yml\n M CONTRIBUTING.md\n M crates/jwm_file_core/src/copy.rs\n M crates/jwm_file_core/src/lib.rs\n M crates/jwm_file_core/src/mkdir.rs\n M crates/jwm_file_core/src/move_file/cross_mount.rs\n M crates/jwm_files/src/copy_ui.rs\n M crates/jwm_files/src/permissions_ui.rs\n M crates/jwm_files/tests/permissions-x11.sh\n M crates/jwm_files/tests/preview-regression-pilot.py\n M crates/jwm_files/tests/preview-x11-pixel-pilot.py\n M crates/jwm_files/tests/test-preview-race.py\n M docs/file-workspace.md\n M scripts/check-rust-preflight-runs.py\n M scripts/files-rust-preflight.sh\n?? benchmarks/\n?? crates/jwm_file_ops/\n?? docs/files/\n?? tests/acceptance/",
+      "stderr": ""
+    },
+    "rustc": {
+      "command": [
+        "rustc",
+        "+1.92.0",
+        "--version",
+        "--verbose"
+      ],
+      "exit_code": 0,
+      "stdout": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0\nLLVM version: 21.1.3",
+      "stderr": ""
+    },
+    "cargo": {
+      "command": [
+        "cargo",
+        "+1.92.0",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "cargo 1.92.0 (344c4567c 2025-10-21)",
+      "stderr": ""
+    },
+    "gtk": {
+      "command": [
+        "pkg-config",
+        "--modversion",
+        "gtk4"
+      ],
+      "exit_code": 0,
+      "stdout": "4.6.9",
+      "stderr": ""
+    },
+    "filesystem": {
+      "command": [
+        "findmnt",
+        "-J",
+        "-T",
+        "/tmp/jwm-files-isolated-ui.VIXiZY",
+        "-o",
+        "SOURCE,FSTYPE,OPTIONS,TARGET"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"filesystems\": [\n      {\n         \"source\": \"/dev/nvme0n1p2\",\n         \"fstype\": \"ext4\",\n         \"options\": \"rw,relatime,errors=remount-ro\",\n         \"target\": \"/\"\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "storage": {
+      "command": [
+        "lsblk",
+        "-J",
+        "-o",
+        "NAME,TYPE,ROTA,MODEL,SIZE,FSTYPE"
+      ],
+      "exit_code": 0,
+      "stdout": "{\n   \"blockdevices\": [\n      {\n         \"name\": \"loop0\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop1\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"4K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop2\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop3\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"74M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop4\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"66.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop5\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop6\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"286.4M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop7\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"505.1M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop8\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"531.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop9\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"614.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop10\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"615.3M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop11\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"91.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop12\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"402M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop13\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"891.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop14\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"12M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop15\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"11.6M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop16\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"44.7M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop17\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"32.5M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop18\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"576K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop19\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"828K\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop20\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"loop21\",\n         \"type\": \"loop\",\n         \"rota\": false,\n         \"model\": null,\n         \"size\": \"36.8M\",\n         \"fstype\": \"squashfs\"\n      },{\n         \"name\": \"nvme0n1\",\n         \"type\": \"disk\",\n         \"rota\": false,\n         \"model\": \"SAMSUNG MZVL22T0HBLB-00BH1\",\n         \"size\": \"1.9T\",\n         \"fstype\": null,\n         \"children\": [\n            {\n               \"name\": \"nvme0n1p1\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"512M\",\n               \"fstype\": \"vfat\"\n            },{\n               \"name\": \"nvme0n1p2\",\n               \"type\": \"part\",\n               \"rota\": false,\n               \"model\": null,\n               \"size\": \"1.9T\",\n               \"fstype\": \"ext4\"\n            }\n         ]\n      }\n   ]\n}",
+      "stderr": ""
+    },
+    "system_model": {
+      "command": [
+        "cat",
+        "/sys/class/dmi/id/sys_vendor",
+        "/sys/class/dmi/id/product_name"
+      ],
+      "exit_code": 0,
+      "stdout": "ASUS\nSystem Product Name",
+      "stderr": ""
+    },
+    "display": "private Xvfb when ui selected",
+    "renderer": "cairo when ui selected"
+  },
+  "configuration": {
+    "suites": [
+      "ui"
+    ],
+    "samples": 5,
+    "profile": "release",
+    "toolchain": "1.92.0",
+    "cache": "warm filesystem metadata and file caches; no kernel cache eviction",
+    "fixture_root": "/tmp/jwm-files-isolated-ui.VIXiZY/fixtures"
+  },
+  "commands": [
+    {
+      "command": [
+        "cargo",
+        "+1.92.0",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "$REPO/crates/jwm_files/Cargo.toml",
+        "--release",
+        "--no-run"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 45.00745533200097,
+      "stdout": "raw/build-ui.stdout",
+      "stderr": "raw/build-ui.stderr"
+    },
+    {
+      "command": [
+        "dbus-run-session",
+        "--config-file",
+        "/tmp/jwm-files-isolated-ui.VIXiZY/fixtures/session.conf",
+        "--",
+        "xvfb-run",
+        "-a",
+        "-s",
+        "-screen 0 1280x800x24 -nolisten tcp",
+        "cargo",
+        "+1.92.0",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "$REPO/crates/jwm_files/Cargo.toml",
+        "--release",
+        "bench_ui::fresh_window_benchmark",
+        "--",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.9707689490023768,
+      "stdout": "raw/ui.stdout",
+      "stderr": "raw/ui.stderr"
+    }
+  ],
+  "measurements": [
+    {
+      "name": "ui.committed_paint",
+      "unit": "ms",
+      "samples": [
+        260.005,
+        728.014,
+        722.6,
+        216.63,
+        244.999
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 260.005,
+      "p95": 728.014,
+      "p99": 728.014,
+      "minimum": 216.63,
+      "maximum": 728.014,
+      "entries": 10000,
+      "cache": "warm filesystem; fresh test process",
+      "scope": "spawn through confirmed GTK client paint; virtual X11; no physical scanout"
+    },
+    {
+      "name": "ui.first_correct_paint",
+      "unit": "ms",
+      "samples": [
+        258.798,
+        727.473,
+        721.021,
+        211.814,
+        241.015
+      ],
+      "sample_count": 5,
+      "percentile_method": "nearest_rank",
+      "p50": 258.798,
+      "p95": 727.473,
+      "p99": 727.473,
+      "minimum": 211.814,
+      "maximum": 727.473,
+      "entries": 10000,
+      "cache": "warm filesystem; fresh test process",
+      "scope": "spawn through confirmed GTK client paint; virtual X11; no physical scanout"
+    }
+  ],
+  "unmeasured": [
+    "cold storage and ordinary application cold launch",
+    "physical display input latency and scrolling frame distribution at 60/120/144 Hz",
+    "1M-entry directory",
+    "1000 rapid directory switches",
+    "thumbnail cache hits and memory peaks",
+    "1080p/4K/8K preview corpus unless supplied",
+    "10K/100K/1M search",
+    "1GB/10GB/100GB copy and small-file copy",
+    "1/4/8/16 concurrent transfers",
+    "remote providers with injected network latency"
+  ],
+  "finished_at": "2026-12-01T08:15:56.121299+00:00"
+}

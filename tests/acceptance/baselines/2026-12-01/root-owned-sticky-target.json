@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "git_commit": "d913f43bab7cdc35255f180a6a1461c32751ee02",
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "mount_namespace": "private",
+  "filesystem": "tmpfs",
+  "parent_uid": 0,
+  "parent_mode_octal": "01777",
+  "worker_uid": 1000,
+  "other_writer_uid": 65534,
+  "protected_entry_identity": "50:2:1000",
+  "other_writer_create": "passed",
+  "other_writer_rename_and_rmdir_of_protected_entry": "EPERM",
+  "ops_test": "sticky_tree_transfer_acceptance::root_owned_sticky_copy_resumes_with_an_ordinary_worker",
+  "outcome": "passed",
+  "test_log_sha256": "703f7a3292736358b2e47d88fc58373736143e155dda8bfe10a0b1c3154153de"
+}

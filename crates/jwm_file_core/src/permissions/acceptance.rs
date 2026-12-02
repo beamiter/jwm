@@ -174,6 +174,27 @@ fn restores_zero_mode_file_and_directory_through_access_fallback() {
         assert_eq!(mode(&path), actual);
         assert_eq!(identity(&path), expected);
     }
+    let execute_only = fixture.file("execute-only", 0o100);
+    let expected = identity(&execute_only);
+    assert_read_denied(&execute_only);
+    let uncertain = PermissionTarget::open(&execute_only, expected)
+        .unwrap()
+        .apply(0o111)
+        .unwrap();
+    assert_eq!(uncertain.before_mode, 0o100);
+    assert_eq!(uncertain.actual_mode, Some(0o111));
+    assert!(matches!(
+        uncertain.evidence,
+        PermissionEvidence::SyncUnconfirmed(_)
+    ));
+    assert!(!uncertain.is_synced());
+    let restored = PermissionTarget::open(&execute_only, expected)
+        .unwrap()
+        .apply(0o600)
+        .unwrap();
+    assert!(restored.is_synced());
+    assert_eq!(restored.actual_mode, Some(0o600));
+    assert_eq!(restored.identity(), expected);
 }
 
 #[test]

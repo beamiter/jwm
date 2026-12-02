@@ -60,7 +60,7 @@ scripts/rust-preflight.sh
 
 For a shorter iteration, use `scripts/rust-preflight.sh profile xcb-remote` or
 `scripts/files-rust-preflight.sh stable jwm_files`. The root package builds on
-1.89.0. The four independent Files workspaces each use their own lockfile and
+1.89.0. The independent Files workspaces each use their own lockfile and
 declare 1.92. File Workspace runs their tests on 1.92.0 and formats and lints
 each manifest with 1.92.0 and stable. The root repository selects stable with
 `rust-toolchain.toml`, so the scripts select Cargo explicitly and the native

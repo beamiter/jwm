@@ -1,0 +1,472 @@
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running unittests src/main.rs (crates/jwm_files/target/release/deps/jwm_files-7d1a441c04bd0d60)
+
+running 1 test
+test bench_ui::fresh_window_benchmark ... fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.007
+files-list-views rows=64 list_grid_set_model_ms=4.639
+
+(process:2578613): Gdk-WARNING **: 00:57:45.708: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=176.860 sort_ms=44.053 merge_ms=322.866 prefix_metadata_ms=0.073 tail_metadata_ms=1043.484 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=22.717
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.779 app_register_ms=12.243 open_window_ms=19.165 open_return_to_committed_row_ms=1721.194 committed_row_to_confirmed_paint_ms=1.171 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=1 entries=1000000 committed_paint_ms=1767.959
+files-list-sample sample=1 entries=1000000 process_peak_rss_kib=494892
+files-list-sample sample=1 entries=1000000 first_correct_paint_ms=343.281
+files-scroll-sample frame=1 entries=1000000 frame_interval_ms=8.545
+files-scroll-sample frame=2 entries=1000000 frame_interval_ms=17.046
+files-scroll-sample frame=3 entries=1000000 frame_interval_ms=16.947
+files-scroll-sample frame=4 entries=1000000 frame_interval_ms=16.600
+files-scroll-sample frame=5 entries=1000000 frame_interval_ms=15.294
+files-scroll-sample frame=6 entries=1000000 frame_interval_ms=17.427
+files-scroll-sample frame=7 entries=1000000 frame_interval_ms=16.157
+files-scroll-sample frame=8 entries=1000000 frame_interval_ms=18.338
+files-scroll-sample frame=9 entries=1000000 frame_interval_ms=16.178
+files-scroll-sample frame=10 entries=1000000 frame_interval_ms=17.196
+files-scroll-sample frame=11 entries=1000000 frame_interval_ms=15.900
+files-scroll-sample frame=12 entries=1000000 frame_interval_ms=16.673
+files-scroll-sample frame=13 entries=1000000 frame_interval_ms=16.215
+files-scroll-sample frame=14 entries=1000000 frame_interval_ms=16.595
+files-scroll-sample frame=15 entries=1000000 frame_interval_ms=17.211
+files-scroll-sample frame=16 entries=1000000 frame_interval_ms=17.888
+files-scroll-sample frame=17 entries=1000000 frame_interval_ms=16.028
+files-scroll-sample frame=18 entries=1000000 frame_interval_ms=14.642
+files-scroll-sample frame=19 entries=1000000 frame_interval_ms=17.414
+files-scroll-sample frame=20 entries=1000000 frame_interval_ms=16.738
+files-scroll-sample frame=21 entries=1000000 frame_interval_ms=16.508
+files-scroll-sample frame=22 entries=1000000 frame_interval_ms=18.702
+files-scroll-sample frame=23 entries=1000000 frame_interval_ms=17.080
+files-scroll-sample frame=24 entries=1000000 frame_interval_ms=14.225
+files-scroll-sample frame=25 entries=1000000 frame_interval_ms=16.005
+files-scroll-sample frame=26 entries=1000000 frame_interval_ms=17.761
+files-scroll-sample frame=27 entries=1000000 frame_interval_ms=16.198
+files-scroll-sample frame=28 entries=1000000 frame_interval_ms=16.606
+files-scroll-sample frame=29 entries=1000000 frame_interval_ms=19.294
+files-scroll-sample frame=30 entries=1000000 frame_interval_ms=16.100
+files-scroll-sample frame=31 entries=1000000 frame_interval_ms=17.399
+files-scroll-sample frame=32 entries=1000000 frame_interval_ms=14.580
+files-scroll-sample frame=33 entries=1000000 frame_interval_ms=16.418
+files-scroll-sample frame=34 entries=1000000 frame_interval_ms=18.527
+files-scroll-sample frame=35 entries=1000000 frame_interval_ms=14.082
+files-scroll-sample frame=36 entries=1000000 frame_interval_ms=18.291
+files-scroll-sample frame=37 entries=1000000 frame_interval_ms=16.019
+files-scroll-sample frame=38 entries=1000000 frame_interval_ms=17.512
+files-scroll-sample frame=39 entries=1000000 frame_interval_ms=16.519
+files-scroll-sample frame=40 entries=1000000 frame_interval_ms=16.297
+files-scroll-sample frame=41 entries=1000000 frame_interval_ms=17.208
+files-scroll-sample frame=42 entries=1000000 frame_interval_ms=16.219
+files-scroll-sample frame=43 entries=1000000 frame_interval_ms=17.711
+files-scroll-sample frame=44 entries=1000000 frame_interval_ms=15.343
+files-scroll-sample frame=45 entries=1000000 frame_interval_ms=18.169
+files-scroll-sample frame=46 entries=1000000 frame_interval_ms=15.630
+files-scroll-sample frame=47 entries=1000000 frame_interval_ms=16.533
+files-scroll-sample frame=48 entries=1000000 frame_interval_ms=17.972
+files-scroll-sample frame=49 entries=1000000 frame_interval_ms=17.027
+files-scroll-sample frame=50 entries=1000000 frame_interval_ms=16.837
+files-scroll-sample frame=51 entries=1000000 frame_interval_ms=15.441
+files-scroll-sample frame=52 entries=1000000 frame_interval_ms=16.181
+files-scroll-sample frame=53 entries=1000000 frame_interval_ms=15.473
+files-scroll-sample frame=54 entries=1000000 frame_interval_ms=15.844
+files-scroll-sample frame=55 entries=1000000 frame_interval_ms=16.497
+files-scroll-sample frame=56 entries=1000000 frame_interval_ms=18.086
+files-scroll-sample frame=57 entries=1000000 frame_interval_ms=17.561
+files-scroll-sample frame=58 entries=1000000 frame_interval_ms=16.486
+files-scroll-sample frame=59 entries=1000000 frame_interval_ms=17.551
+files-scroll-sample frame=60 entries=1000000 frame_interval_ms=18.083
+files-scroll-sample frame=61 entries=1000000 frame_interval_ms=15.656
+files-scroll-sample frame=62 entries=1000000 frame_interval_ms=14.481
+files-scroll-sample frame=63 entries=1000000 frame_interval_ms=18.836
+files-scroll-sample frame=64 entries=1000000 frame_interval_ms=18.976
+files-scroll-sample frame=65 entries=1000000 frame_interval_ms=14.603
+files-scroll-sample frame=66 entries=1000000 frame_interval_ms=16.368
+files-scroll-sample frame=67 entries=1000000 frame_interval_ms=17.241
+files-scroll-sample frame=68 entries=1000000 frame_interval_ms=14.776
+files-scroll-sample frame=69 entries=1000000 frame_interval_ms=18.438
+files-scroll-sample frame=70 entries=1000000 frame_interval_ms=16.730
+files-scroll-sample frame=71 entries=1000000 frame_interval_ms=17.458
+files-scroll-sample frame=72 entries=1000000 frame_interval_ms=12.766
+files-scroll-sample frame=73 entries=1000000 frame_interval_ms=16.343
+files-scroll-sample frame=74 entries=1000000 frame_interval_ms=19.593
+files-scroll-sample frame=75 entries=1000000 frame_interval_ms=16.632
+files-scroll-sample frame=76 entries=1000000 frame_interval_ms=15.269
+files-scroll-sample frame=77 entries=1000000 frame_interval_ms=16.425
+files-scroll-sample frame=78 entries=1000000 frame_interval_ms=17.851
+files-scroll-sample frame=79 entries=1000000 frame_interval_ms=16.433
+files-scroll-sample frame=80 entries=1000000 frame_interval_ms=18.339
+files-scroll-sample frame=81 entries=1000000 frame_interval_ms=13.896
+files-scroll-sample frame=82 entries=1000000 frame_interval_ms=16.836
+files-scroll-sample frame=83 entries=1000000 frame_interval_ms=15.530
+files-scroll-sample frame=84 entries=1000000 frame_interval_ms=18.685
+files-scroll-sample frame=85 entries=1000000 frame_interval_ms=16.940
+files-scroll-sample frame=86 entries=1000000 frame_interval_ms=16.018
+files-scroll-sample frame=87 entries=1000000 frame_interval_ms=17.540
+files-scroll-sample frame=88 entries=1000000 frame_interval_ms=16.855
+files-scroll-sample frame=89 entries=1000000 frame_interval_ms=16.569
+files-scroll-sample frame=90 entries=1000000 frame_interval_ms=16.702
+files-scroll-sample frame=91 entries=1000000 frame_interval_ms=17.015
+files-scroll-sample frame=92 entries=1000000 frame_interval_ms=16.377
+files-scroll-sample frame=93 entries=1000000 frame_interval_ms=14.268
+files-scroll-sample frame=94 entries=1000000 frame_interval_ms=17.231
+files-scroll-sample frame=95 entries=1000000 frame_interval_ms=15.575
+files-scroll-sample frame=96 entries=1000000 frame_interval_ms=17.729
+files-scroll-sample frame=97 entries=1000000 frame_interval_ms=15.475
+files-scroll-sample frame=98 entries=1000000 frame_interval_ms=16.485
+files-scroll-sample frame=99 entries=1000000 frame_interval_ms=16.295
+files-scroll-sample frame=100 entries=1000000 frame_interval_ms=19.545
+files-scroll-sample frame=101 entries=1000000 frame_interval_ms=15.242
+files-scroll-sample frame=102 entries=1000000 frame_interval_ms=15.434
+files-scroll-sample frame=103 entries=1000000 frame_interval_ms=16.621
+files-scroll-sample frame=104 entries=1000000 frame_interval_ms=16.456
+files-scroll-sample frame=105 entries=1000000 frame_interval_ms=18.150
+files-scroll-sample frame=106 entries=1000000 frame_interval_ms=15.127
+files-scroll-sample frame=107 entries=1000000 frame_interval_ms=20.113
+files-scroll-sample frame=108 entries=1000000 frame_interval_ms=15.009
+files-scroll-sample frame=109 entries=1000000 frame_interval_ms=16.394
+files-scroll-sample frame=110 entries=1000000 frame_interval_ms=17.279
+files-scroll-sample frame=111 entries=1000000 frame_interval_ms=16.457
+files-scroll-sample frame=112 entries=1000000 frame_interval_ms=16.656
+files-scroll-sample frame=113 entries=1000000 frame_interval_ms=16.140
+files-scroll-sample frame=114 entries=1000000 frame_interval_ms=16.659
+files-scroll-sample frame=115 entries=1000000 frame_interval_ms=17.821
+files-scroll-sample frame=116 entries=1000000 frame_interval_ms=15.097
+files-scroll-sample frame=117 entries=1000000 frame_interval_ms=17.444
+files-scroll-sample frame=118 entries=1000000 frame_interval_ms=15.649
+files-scroll-sample frame=119 entries=1000000 frame_interval_ms=18.347
+files-scroll-sample frame=120 entries=1000000 frame_interval_ms=15.712
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=8.907
+
+(process:2578877): Gdk-WARNING **: 00:57:49.534: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=175.918 sort_ms=43.861 merge_ms=290.264 prefix_metadata_ms=0.070 tail_metadata_ms=925.356 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.006
+files-list-views rows=1000000 list_grid_set_model_ms=22.460
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.934 app_register_ms=9.800 open_window_ms=15.210 open_return_to_committed_row_ms=1566.548 committed_row_to_confirmed_paint_ms=1.157 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=2 entries=1000000 committed_paint_ms=1604.997
+files-list-sample sample=2 entries=1000000 process_peak_rss_kib=495048
+files-list-sample sample=2 entries=1000000 first_correct_paint_ms=334.835
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=10.086
+
+(process:2579060): Gdk-WARNING **: 00:57:51.280: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=244.445 sort_ms=70.064 merge_ms=460.468 prefix_metadata_ms=0.148 tail_metadata_ms=1972.395 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=48.441
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.294 app_register_ms=8.613 open_window_ms=14.802 open_return_to_committed_row_ms=2942.750 committed_row_to_confirmed_paint_ms=6.122 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=3 entries=1000000 committed_paint_ms=2982.548
+files-list-sample sample=3 entries=1000000 process_peak_rss_kib=494664
+files-list-sample sample=3 entries=1000000 first_correct_paint_ms=437.361
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=10.102
+
+(process:2579288): Gdk-WARNING **: 00:57:54.188: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=167.646 sort_ms=42.483 merge_ms=280.891 prefix_metadata_ms=0.068 tail_metadata_ms=928.732 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.009
+files-list-views rows=1000000 list_grid_set_model_ms=22.301
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.509 app_register_ms=13.259 open_window_ms=25.030 open_return_to_committed_row_ms=1502.055 committed_row_to_confirmed_paint_ms=1.150 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=4 entries=1000000 committed_paint_ms=1556.168
+files-list-sample sample=4 entries=1000000 process_peak_rss_kib=494808
+files-list-sample sample=4 entries=1000000 first_correct_paint_ms=300.751
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.432
+
+(process:2579463): Gdk-WARNING **: 00:57:55.813: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=170.646 sort_ms=42.659 merge_ms=407.411 prefix_metadata_ms=0.063 tail_metadata_ms=1668.404 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=20.923
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.709 app_register_ms=8.500 open_window_ms=16.095 open_return_to_committed_row_ms=2411.240 committed_row_to_confirmed_paint_ms=3.493 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=5 entries=1000000 committed_paint_ms=2449.589
+files-list-sample sample=5 entries=1000000 process_peak_rss_kib=495020
+files-list-sample sample=5 entries=1000000 first_correct_paint_ms=314.156
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=9.685
+
+(process:2579582): Gdk-WARNING **: 00:57:58.308: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=169.699 sort_ms=42.986 merge_ms=375.586 prefix_metadata_ms=0.070 tail_metadata_ms=1477.069 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.010
+files-list-views rows=1000000 list_grid_set_model_ms=48.243
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.596 app_register_ms=8.933 open_window_ms=22.246 open_return_to_committed_row_ms=2246.430 committed_row_to_confirmed_paint_ms=2.439 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=6 entries=1000000 committed_paint_ms=2291.246
+files-list-sample sample=6 entries=1000000 process_peak_rss_kib=494944
+files-list-sample sample=6 entries=1000000 first_correct_paint_ms=321.717
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=8.992
+
+(process:2580065): Gdk-WARNING **: 00:58:00.653: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=170.933 sort_ms=42.958 merge_ms=315.580 prefix_metadata_ms=0.067 tail_metadata_ms=1164.863 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.008
+files-list-views rows=1000000 list_grid_set_model_ms=23.005
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.054 app_register_ms=13.279 open_window_ms=25.370 open_return_to_committed_row_ms=1818.581 committed_row_to_confirmed_paint_ms=1.178 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=7 entries=1000000 committed_paint_ms=1868.733
+files-list-sample sample=7 entries=1000000 process_peak_rss_kib=494640
+files-list-sample sample=7 entries=1000000 first_correct_paint_ms=328.992
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.568
+
+(process:2580256): Gdk-WARNING **: 00:58:02.538: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=175.181 sort_ms=43.905 merge_ms=284.805 prefix_metadata_ms=0.074 tail_metadata_ms=910.409 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.654
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.840 app_register_ms=13.314 open_window_ms=26.049 open_return_to_committed_row_ms=1498.278 committed_row_to_confirmed_paint_ms=1.153 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=8 entries=1000000 committed_paint_ms=1548.985
+files-list-sample sample=8 entries=1000000 process_peak_rss_kib=494752
+files-list-sample sample=8 entries=1000000 first_correct_paint_ms=297.785
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=5.411
+
+(process:2580472): Gdk-WARNING **: 00:58:04.139: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=168.803 sort_ms=42.501 merge_ms=286.618 prefix_metadata_ms=0.070 tail_metadata_ms=938.203 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.012
+files-list-views rows=1000000 list_grid_set_model_ms=21.826
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.627 app_register_ms=13.484 open_window_ms=24.871 open_return_to_committed_row_ms=1552.158 committed_row_to_confirmed_paint_ms=2.260 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=9 entries=1000000 committed_paint_ms=1604.147
+files-list-sample sample=9 entries=1000000 process_peak_rss_kib=494652
+files-list-sample sample=9 entries=1000000 first_correct_paint_ms=316.875
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.914
+
+(process:2580567): Gdk-WARNING **: 00:58:05.911: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=291.567 sort_ms=68.763 merge_ms=325.152 prefix_metadata_ms=0.136 tail_metadata_ms=1251.771 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.020
+files-list-views rows=1000000 list_grid_set_model_ms=22.322
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.555 app_register_ms=8.552 open_window_ms=14.843 open_return_to_committed_row_ms=2034.563 committed_row_to_confirmed_paint_ms=1.354 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=10 entries=1000000 committed_paint_ms=2069.879
+files-list-sample sample=10 entries=1000000 process_peak_rss_kib=495164
+files-list-sample sample=10 entries=1000000 first_correct_paint_ms=431.568
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.007
+files-list-views rows=64 list_grid_set_model_ms=10.399
+
+(process:2580674): Gdk-WARNING **: 00:58:08.025: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=258.358 sort_ms=68.025 merge_ms=365.219 prefix_metadata_ms=0.130 tail_metadata_ms=1434.478 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.009
+files-list-views rows=1000000 list_grid_set_model_ms=50.334
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.527 app_register_ms=9.295 open_window_ms=14.419 open_return_to_committed_row_ms=2325.427 committed_row_to_confirmed_paint_ms=2.570 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=11 entries=1000000 committed_paint_ms=2364.918
+files-list-sample sample=11 entries=1000000 process_peak_rss_kib=495104
+files-list-sample sample=11 entries=1000000 first_correct_paint_ms=440.336
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=9.989
+
+(process:2580883): Gdk-WARNING **: 00:58:10.325: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=167.258 sort_ms=42.290 merge_ms=286.279 prefix_metadata_ms=0.083 tail_metadata_ms=946.730 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.013
+files-list-views rows=1000000 list_grid_set_model_ms=21.396
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=5.465 app_register_ms=13.022 open_window_ms=25.069 open_return_to_committed_row_ms=1556.769 committed_row_to_confirmed_paint_ms=1.158 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=12 entries=1000000 committed_paint_ms=1607.655
+files-list-sample sample=12 entries=1000000 process_peak_rss_kib=494592
+files-list-sample sample=12 entries=1000000 first_correct_paint_ms=330.006
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=9.798
+
+(process:2581054): Gdk-WARNING **: 00:58:11.968: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=169.564 sort_ms=43.382 merge_ms=282.395 prefix_metadata_ms=0.068 tail_metadata_ms=919.581 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.530
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.727 app_register_ms=8.438 open_window_ms=16.895 open_return_to_committed_row_ms=1543.664 committed_row_to_confirmed_paint_ms=1.150 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=13 entries=1000000 committed_paint_ms=1579.713
+files-list-sample sample=13 entries=1000000 process_peak_rss_kib=494920
+files-list-sample sample=13 entries=1000000 first_correct_paint_ms=335.357
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=4.458
+
+(process:2581169): Gdk-WARNING **: 00:58:13.607: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=172.503 sort_ms=43.011 merge_ms=289.722 prefix_metadata_ms=0.072 tail_metadata_ms=913.708 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.559
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.545 app_register_ms=12.998 open_window_ms=14.771 open_return_to_committed_row_ms=1568.882 committed_row_to_confirmed_paint_ms=2.478 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=14 entries=1000000 committed_paint_ms=1612.705
+files-list-sample sample=14 entries=1000000 process_peak_rss_kib=494976
+files-list-sample sample=14 entries=1000000 first_correct_paint_ms=334.970
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.009
+files-list-views rows=64 list_grid_set_model_ms=9.948
+
+(process:2581312): Gdk-WARNING **: 00:58:15.264: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=169.497 sort_ms=42.660 merge_ms=282.816 prefix_metadata_ms=0.074 tail_metadata_ms=937.503 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.200
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.527 app_register_ms=8.430 open_window_ms=14.389 open_return_to_committed_row_ms=1554.667 committed_row_to_confirmed_paint_ms=1.219 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=15 entries=1000000 committed_paint_ms=1592.414
+files-list-sample sample=15 entries=1000000 process_peak_rss_kib=494952
+files-list-sample sample=15 entries=1000000 first_correct_paint_ms=330.062
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=6.582
+
+(process:2581407): Gdk-WARNING **: 00:58:16.887: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=168.146 sort_ms=42.854 merge_ms=273.968 prefix_metadata_ms=0.069 tail_metadata_ms=897.602 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.006
+files-list-views rows=1000000 list_grid_set_model_ms=21.074
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.845 app_register_ms=8.204 open_window_ms=15.353 open_return_to_committed_row_ms=1507.983 committed_row_to_confirmed_paint_ms=1.136 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=16 entries=1000000 committed_paint_ms=1542.046
+files-list-sample sample=16 entries=1000000 process_peak_rss_kib=494976
+files-list-sample sample=16 entries=1000000 first_correct_paint_ms=324.744
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=10.038
+
+(process:2581503): Gdk-WARNING **: 00:58:18.474: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=174.251 sort_ms=42.857 merge_ms=273.656 prefix_metadata_ms=0.080 tail_metadata_ms=902.610 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.017
+files-list-views rows=1000000 list_grid_set_model_ms=47.037
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.092 app_register_ms=8.255 open_window_ms=15.515 open_return_to_committed_row_ms=1578.552 committed_row_to_confirmed_paint_ms=2.220 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=17 entries=1000000 committed_paint_ms=1616.335
+files-list-sample sample=17 entries=1000000 process_peak_rss_kib=495144
+files-list-sample sample=17 entries=1000000 first_correct_paint_ms=326.100
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.398
+
+(process:2581623): Gdk-WARNING **: 00:58:20.294: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=288.765 sort_ms=66.977 merge_ms=328.499 prefix_metadata_ms=0.125 tail_metadata_ms=1413.180 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.146
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.584 app_register_ms=13.312 open_window_ms=24.127 open_return_to_committed_row_ms=2211.699 committed_row_to_confirmed_paint_ms=1.325 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=18 entries=1000000 committed_paint_ms=2263.909
+files-list-sample sample=18 entries=1000000 process_peak_rss_kib=494712
+files-list-sample sample=18 entries=1000000 first_correct_paint_ms=463.889
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.002
+files-list-views rows=64 list_grid_set_model_ms=9.836
+
+(process:2581734): Gdk-WARNING **: 00:58:22.613: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=294.758 sort_ms=67.672 merge_ms=376.403 prefix_metadata_ms=0.134 tail_metadata_ms=1879.918 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=21.802
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=4.605 app_register_ms=12.922 open_window_ms=24.583 open_return_to_committed_row_ms=2730.725 committed_row_to_confirmed_paint_ms=3.094 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=19 entries=1000000 committed_paint_ms=2784.480
+files-list-sample sample=19 entries=1000000 process_peak_rss_kib=494828
+files-list-sample sample=19 entries=1000000 first_correct_paint_ms=481.457
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=64 replace_notify_ms=0.001
+files-list-views rows=64 list_grid_set_model_ms=4.285
+
+(process:2581897): Gdk-WARNING **: 00:58:25.323: Compositor doesn't support moving popups, relying on remapping
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=212.179 sort_ms=42.660 merge_ms=283.014 prefix_metadata_ms=0.066 tail_metadata_ms=945.096 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-model old_rows=0 new_rows=1000000 replace_notify_ms=0.005
+files-list-views rows=1000000 list_grid_set_model_ms=20.750
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=3.121 app_register_ms=8.657 open_window_ms=15.230 open_return_to_committed_row_ms=1603.427 committed_row_to_confirmed_paint_ms=1.164 model_rows=1000000 realized_labels=205 first_painted_rows=64 provisional=true
+files-list-sample sample=20 entries=1000000 committed_paint_ms=1640.405
+files-list-sample sample=20 entries=1000000 process_peak_rss_kib=494640
+files-list-sample sample=20 entries=1000000 first_correct_paint_ms=355.928
+files-list-first-correct samples=20 p50_ms=330.062 p95_ms=463.889
+measure: spawn fresh GTK test client to confirmed first Files listing paint; GDK_BACKEND=wayland; warm OS cache; fixture has 1000000 entries
+samples,p50_ms,p95_ms,max_ms
+20,1616.335,2784.480,2982.548
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 248 filtered out; finished in 70.03s
+

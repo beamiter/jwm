@@ -1,0 +1,45 @@
+{
+  "baseline_revision": "5cd4159e487add5d3ef628fa101cd4b26844fe3c",
+  "candidate_revision": "124a8d42f74c8b312c8f99f7a3890773a0269086",
+  "common_test_probe_sha256": "0947718b29501b3fab7a23ef3102e4c937939eb0c52055cb9b9f013ce66d2daa",
+  "baseline_production_sha256": {
+    "main.rs": "94dd6faa2baa51de6f1897d898bbd99ff76433ce7873396c2ad55c51f11d71e2",
+    "grid.rs": "a760c1f5e50296bd97a3fee88f1c9bd23a65895c385a09bc84736cd9c1740228",
+    "grid_thumbnails.rs": "6662c33b87539c5d65bf66218f8526e4124b36dea8b0a82a561f4a5398c30e3d"
+  },
+  "candidate_source_sha256": {
+    "bench_ui.rs": "0947718b29501b3fab7a23ef3102e4c937939eb0c52055cb9b9f013ce66d2daa",
+    "main.rs": "49a0c63e16caf8b9bf5513487084588795726b81e5540a571f49a6494e1ba14f",
+    "grid.rs": "335f52b3e6f8e398f38b0f7d9317beb8516c976cd1e26a408d2787a4623c11fc",
+    "grid_thumbnails.rs": "51cdb472c220075282af4a5567a731bd698a0e20212ad98db1f8afc8384e1c8a",
+    "grid_activation_acceptance.rs": "eca4014dad182880790b72470390a37b6abd6e0b63dbb02bf4a421fa945ce936"
+  },
+  "binaries": {
+    "baseline": "920460bb8c62eff513f138b8e24892b4deba799058b658c37bffdf8ca9e84575",
+    "candidate": "9b7e6353c397a7e964a2feb7a4f3248405ea4a7de4193e70d4abd0856bd2eb64"
+  },
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "test",
+    "--release",
+    "--locked",
+    "--manifest-path",
+    "/tmp/jwm-files-grid-ab.CKAcCI/checkout/crates/jwm_files/Cargo.toml",
+    "--bin",
+    "jwm-files",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "cargo_lock_sha256": "c939c48ed5a030001274db1a704f324494a4ef1b045e853121156be3b8cea1a8",
+  "toolchain": "Rust 1.92.0 release",
+  "gtk": "4.6.9",
+  "host": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "kernel": "6.8.0-149-generic",
+    "logical_processors": 32,
+    "mem_total_kib": 131611636
+  },
+  "filesystems": "ext4   /dev/nvme0n1p2",
+  "baseline_build_note": "Baseline revision plus the identical current fresh-window test probe only"
+}

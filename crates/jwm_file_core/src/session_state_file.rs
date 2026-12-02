@@ -9,7 +9,7 @@ use rustix::{
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -98,6 +98,103 @@ pub fn open_files_state_root(
         dir = owned_state_parent(DirectoryHandle::from_directory_fd(fd)?)?;
     }
     Ok(dir)
+}
+
+/// Resolve the existing Files operation-state location. Explicit saves may
+/// create missing components below a private owned ancestor, with held-directory
+/// relative operations and directory syncs. Reads never create directories.
+/// Existing components keep their modes. Symlink traversal is refused.
+pub fn open_files_operation_state_root(
+    home: Option<&Path>,
+    configured: Option<&Path>,
+    for_save: bool,
+) -> io::Result<DirectoryHandle> {
+    let root = match configured.filter(|path| path.is_absolute()) {
+        Some(root) => root.to_path_buf(),
+        None => {
+            let home = home.filter(|path| path.is_absolute()).ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "no absolute Files state directory")
+            })?;
+            owned_state_parent(DirectoryHandle::open_without_symlinks(home)?)?;
+            home.join(".local/state")
+        }
+    };
+    if root.components().any(|part| part == Component::ParentDir) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root: PathBuf = root.components().collect();
+    if !for_save {
+        return owned_state_parent(DirectoryHandle::open_without_symlinks(&root)?);
+    }
+    let mut ancestor = root.clone();
+    let mut missing = Vec::new();
+    let mut dir = loop {
+        match DirectoryHandle::open_without_symlinks(&ancestor) {
+            Ok(dir) => break owned_state_parent(dir)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let name = ancestor
+                    .file_name()
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                missing.push(name.to_os_string());
+                if !ancestor.pop() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    // A prior attempt may have created this last existing component and then
+    // failed its parent sync. Confirm that boundary again before descending.
+    verify_operation_state_parent(&dir, &ancestor)?;
+    crate::copy::sync_destination_directory(&dir)?;
+    if let Some(parent_path) = ancestor.parent() {
+        let parent = DirectoryHandle::open_without_symlinks(parent_path)?;
+        crate::copy::sync_destination_directory(&parent)?;
+    }
+    verify_operation_state_parent(&dir, &ancestor)?;
+    for name in missing.into_iter().rev() {
+        #[cfg(test)]
+        tests::before_operation_component(&ancestor);
+        verify_operation_state_parent(&dir, &ancestor)?;
+        let created = match fs::mkdirat(&dir.fd, &name, Mode::RWXU) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let fd = fs::openat(
+            &dir.fd,
+            &name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let child = owned_state_parent(DirectoryHandle::from_directory_fd(fd)?)?;
+        if created {
+            // Restore any owner bits removed by a restrictive umask through
+            // the verified descriptor, without resolving the original name.
+            fs::chmodat(
+                fs::CWD,
+                crate::copy::fd_path(&child.fd),
+                Mode::RWXU,
+                AtFlags::empty(),
+            )?;
+        }
+        crate::copy::sync_destination_directory(&child)?;
+        crate::copy::sync_destination_directory(&dir)?;
+        verify_operation_state_parent(&dir, &ancestor)?;
+        ancestor.push(&name);
+        verify_operation_state_parent(&child, &ancestor)?;
+        dir = child;
+    }
+    verify_operation_state_parent(&dir, &root)?;
+    Ok(dir)
+}
+
+fn verify_operation_state_parent(held: &DirectoryHandle, path: &Path) -> io::Result<()> {
+    let current = owned_state_parent(DirectoryHandle::open_without_symlinks(path)?)?;
+    if current.identity() != held.identity() {
+        return Err(io::Error::other("Files operation state directory changed"));
+    }
+    Ok(())
 }
 
 fn open_private(base: &DirectoryHandle, ensure: bool) -> io::Result<OwnedFd> {
@@ -321,6 +418,17 @@ mod tests {
         path::PathBuf,
     };
 
+    type OperationComponentProbe = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        static OPERATION_COMPONENT_PROBE: std::cell::RefCell<Option<OperationComponentProbe>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_operation_component(path: &Path) {
+        if let Some(probe) = OPERATION_COMPONENT_PROBE.with(|slot| slot.borrow_mut().take()) {
+            probe(path);
+        }
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -529,6 +637,145 @@ mod tests {
         let configured = root.0.join("unexpected");
         assert!(open_files_state_root(Some(&root.0), Some(&configured), true).is_err());
         assert!(!configured.exists());
+    }
+
+    #[test]
+    fn operation_state_root_creates_missing_configured_components_only_for_save() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Fixture::new();
+        let configured = root
+            .0
+            .join(std::ffi::OsStr::from_bytes(b"state-\x80"))
+            .join("nested/state");
+        assert_eq!(
+            open_files_operation_state_root(None, Some(&configured), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+        let target = open_files_operation_state_root(None, Some(&configured), true).unwrap();
+        assert_eq!(
+            target.identity(),
+            DirectoryHandle::open(&configured).unwrap().identity()
+        );
+        for path in [
+            configured.parent().unwrap().parent().unwrap(),
+            configured.parent().unwrap(),
+            configured.as_path(),
+        ] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+        assert_eq!(
+            open_files_operation_state_root(None, Some(&configured), false)
+                .unwrap()
+                .identity(),
+            target.identity()
+        );
+        assert_eq!(
+            open_files_state_root(None, Some(&configured), false)
+                .unwrap()
+                .identity(),
+            target.identity()
+        );
+    }
+
+    #[test]
+    fn operation_state_root_syncs_default_components_and_preserves_existing_modes() {
+        let root = Fixture::new();
+        assert!(open_files_operation_state_root(Some(&root.0), None, false).is_err());
+        assert!(!root.0.join(".local").exists());
+        let target = open_files_operation_state_root(Some(&root.0), None, true).unwrap();
+        for path in [root.0.join(".local"), root.0.join(".local/state")] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+        std::fs::set_permissions(
+            root.0.join(".local"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        assert_eq!(
+            open_files_operation_state_root(Some(&root.0), None, true)
+                .unwrap()
+                .identity(),
+            target.identity()
+        );
+        assert_eq!(
+            std::fs::metadata(root.0.join(".local"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn operation_state_root_refuses_symlink_and_unsafe_creation_ancestors() {
+        let root = Fixture::new();
+        let private = root.0.join("private");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .unwrap();
+        symlink(&private, root.0.join("alias")).unwrap();
+        let via_link = root.0.join("alias/missing/state");
+        assert!(open_files_operation_state_root(None, Some(&via_link), true).is_err());
+        assert!(!private.join("missing").exists());
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            open_files_operation_state_root(None, Some(&private.join("missing/state")), true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!private.join("missing").exists());
+        let traversing = root.0.join("private/../unexpected");
+        assert_eq!(
+            open_files_operation_state_root(None, Some(&traversing), true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(!root.0.join("unexpected").exists());
+    }
+
+    #[test]
+    fn operation_state_root_rejects_parent_replacement_before_creating_components() {
+        let root = Fixture::new();
+        let ancestor = root.0.join("selected");
+        let held = root.0.join("held-selected");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ancestor)
+            .unwrap();
+        let configured = ancestor.join("new/state");
+        let selected = ancestor.clone();
+        let held_for_probe = held.clone();
+        OPERATION_COMPONENT_PROBE.with(|slot| {
+            assert!(
+                slot.borrow_mut()
+                    .replace(Box::new(move |current| {
+                        assert_eq!(current, selected);
+                        std::fs::rename(&selected, &held_for_probe).unwrap();
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&selected)
+                            .unwrap();
+                    }))
+                    .is_none()
+            );
+        });
+        assert!(open_files_operation_state_root(None, Some(&configured), true).is_err());
+        assert_eq!(std::fs::read_dir(&ancestor).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&held).unwrap().count(), 0);
+        OPERATION_COMPONENT_PROBE.with(|slot| assert!(slot.borrow().is_none()));
     }
 
     #[test]

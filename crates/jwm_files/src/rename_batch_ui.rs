@@ -4,16 +4,17 @@ use crate::{
     batch_copy_result::{BatchCopyReport, BatchStatus},
     comparison, copy_ui, device_release,
     navigation::PublishedEntry,
-    rename_undo_ui::UndoBatch,
+    rename_undo_ui::{self, UndoBatch},
     row_model::FileRowModel,
     selection::{self, ObservedSelection},
-    transfer_progress::Transfer,
+    transfer_progress::{Progress, Transfer},
     trash_ui::display_path,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{
-    Cancellation, CopyProgress, RenameBatchItem, RenameBatchNumbering, RenameBatchPlan,
-    RenameBatchPreview, RenameBatchRule, RenameBatchSource, RenameError, plan_rename_batch,
+    Cancellation, CopyProgress, DirectoryHandle, RenameBatchEntry, RenameBatchExecutor,
+    RenameBatchItem, RenameBatchNumbering, RenameBatchPlan, RenameBatchPreview,
+    RenameBatchRecordedItem, RenameBatchRule, RenameBatchSource, RenameError, plan_rename_batch,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -518,6 +519,70 @@ fn row_factory() -> gtk::SignalListItemFactory {
     factory
 }
 
+struct JournalExecutor<'a> {
+    session: &'a jwm_file_ops::RenameBatchSession,
+    parent: &'a DirectoryHandle,
+    cancel: &'a Cancellation,
+    progress: &'a Progress,
+    notices: Vec<String>,
+}
+
+impl RenameBatchExecutor for JournalExecutor<'_> {
+    fn execute(
+        &mut self,
+        entry: &RenameBatchEntry,
+        rename: &mut dyn FnMut() -> Result<RenameBatchRecordedItem, RenameError>,
+    ) -> Result<RenameBatchRecordedItem, RenameError> {
+        let intent = rename_undo_ui::journal_intent(
+            &self.session.directory().path,
+            self.parent.identity(),
+            &entry.source.name,
+            entry.source.identity,
+            &entry.target,
+        );
+        let execution = rename_undo_ui::journal_forward_in_batch(
+            self.session,
+            self.parent,
+            intent,
+            rename,
+            |item| {
+                use jwm_file_ops::MutationEffect;
+                match item.outcome {
+                    RenameBatchItem::Renamed if item.receipt.is_some() => MutationEffect::Completed,
+                    RenameBatchItem::Renamed | RenameBatchItem::Failed(_) => {
+                        MutationEffect::NeedsReview
+                    }
+                    RenameBatchItem::NotStarted => {
+                        MutationEffect::Cancelled(self.progress.cancellation_origin())
+                    }
+                    RenameBatchItem::Unchanged
+                    | RenameBatchItem::ExistingTarget
+                    | RenameBatchItem::DependencyBlocked => MutationEffect::Unchanged,
+                }
+            },
+            |item| {
+                item.receipt
+                    .as_ref()
+                    .and_then(|receipt| rename_undo_ui::forward_observation(self.parent, receipt))
+            },
+        );
+        match execution {
+            Ok(execution) => {
+                if let Some(notice) = execution.notice {
+                    self.notices.push(notice);
+                }
+                execution.result
+            }
+            Err(error) => {
+                // Admission failed before the closure ran. Preserve completed
+                // receipts and leave all later rows explicitly unstarted.
+                self.cancel.cancel();
+                Err(RenameError::Io(std::io::Error::other(error)))
+            }
+        }
+    }
+}
+
 fn dispatch(
     preview: &Preview,
     state: &Shared,
@@ -546,6 +611,7 @@ fn dispatch(
     let directory_identity = picked.parent.identity();
     let path = picked.path.clone();
     let detail = format!("{} 个项目", plan.changed_count());
+    let operations = browser.copy_operations.clone();
     let wake = browser.wake.clone();
     let transfer = Transfer::new(wake.clone(), detail.clone());
     let (cancel, progress) = (transfer.cancel.clone(), transfer.progress.clone());
@@ -555,10 +621,56 @@ fn dispatch(
         .spawn(move || {
             let _notify = SignalOnDrop(wake);
             progress.update(CopyProgress::Finalizing);
-            let result = picked
-                .parent
-                .rename_batch_recorded(&picked.path, &plan, &cancel)
-                .map(|items| {
+            let result = operations
+                .begin_rename_batch(&picked.parent, &plan)
+                .and_then(|session| {
+                    let root = session.id();
+                    let (items, mut notices) = {
+                        let mut executor = JournalExecutor {
+                            session: &session,
+                            parent: &picked.parent,
+                            cancel: &cancel,
+                            progress: &progress,
+                            notices: Vec::new(),
+                        };
+                        let items = picked.parent.rename_batch_recorded_with_executor(
+                            &picked.path,
+                            &plan,
+                            &cancel,
+                            &mut executor,
+                        );
+                        (items, executor.notices)
+                    };
+                    let origin = cancel
+                        .check()
+                        .is_err()
+                        .then(|| progress.cancellation_origin());
+                    match session.finish(origin) {
+                        Ok(review) => {
+                            let completed = review
+                                .members
+                                .iter()
+                                .filter(|member| member.is_confirmed())
+                                .count();
+                            notices.push(format!(
+                                "批量记录 #{} 已核实 {completed} / {} 项。",
+                                root.0,
+                                review.members.len()
+                            ));
+                            if review.root.state != jwm_file_ops::OperationState::Completed {
+                                notices.push("可在文件操作记录中核对本批次的成员状态。".into());
+                            }
+                        }
+                        Err(error) => {
+                            notices.push(format!("批量记录 #{} 的完成状态待核查。{error}", root.0))
+                        }
+                    }
+                    let items = items.map_err(|error| {
+                        format!("批量重命名遇到错误。{error} {}", notices.join(" "))
+                    })?;
+                    Ok((items, notices, root))
+                })
+                .map(|(items, notices, root)| {
                     let mut receipts = Vec::with_capacity(items.len());
                     let mut rows = Vec::with_capacity(items.len());
                     for (entry, item) in plan.entries().iter().zip(items) {
@@ -607,13 +719,19 @@ fn dispatch(
                         .collect();
                     let mut report = BatchCopyReport::from_operations(&picked.path, "重命名", rows)
                         .with_transfer_destination(&picked.parent);
-                    let undo = UndoBatch::new(&picked.path, directory_identity, receipts);
+                    let undo = UndoBatch::new(&picked.path, directory_identity, receipts)
+                        .map(|batch| batch.with_root(root));
+                    if !notices.is_empty() {
+                        report.summary.push(' ');
+                        report.summary.push_str(&notices.join(" "));
+                    }
                     if undo.is_some() {
-                        report.summary.push_str(" 可按 Ctrl+Z 撤销已核实的项目。");
+                        report.summary.push_str(
+                            " 在文件操作菜单选择「撤销本窗口重命名」可撤销已核实的项目。",
+                        );
                     }
                     MutationOutcome::BatchRename { report, undo }
-                })
-                .map_err(|error| format!("无法批量重命名：{error}"));
+                });
             let _ = send.send(result);
         });
     match result {

@@ -14,6 +14,7 @@ mod comparison;
 mod content_search_ui;
 mod context_scope;
 mod copy_journal_ui;
+mod copy_operations;
 mod copy_ui;
 mod default_handler_ui;
 mod device_release;
@@ -35,7 +36,14 @@ mod folder_context;
 mod folder_context_acceptance;
 mod folder_terminal_handoff;
 mod grid;
+#[cfg(all(test, target_os = "linux"))]
+mod grid_activation_acceptance;
+#[cfg(all(test, target_os = "linux"))]
+mod grid_row_context_acceptance;
 mod grid_thumbnails;
+#[cfg(all(test, target_os = "linux"))]
+mod grid_tooltip_acceptance;
+mod grid_tooltips;
 mod gtk_bookmarks;
 #[cfg(all(test, target_os = "linux"))]
 mod index_native_name_acceptance;
@@ -51,6 +59,9 @@ mod navigation_history_acceptance;
 #[cfg(all(test, target_os = "linux"))]
 mod navigation_shortcut_acceptance;
 mod open_with;
+mod operation_history;
+#[cfg(all(test, target_os = "linux"))]
+mod operation_shortcuts_acceptance;
 mod path_completion;
 #[cfg(all(test, target_os = "linux"))]
 mod path_completion_acceptance;
@@ -170,6 +181,7 @@ struct Browser {
     selection_epoch: Rc<Cell<u64>>,
     mutation: Option<MutationWork>,
     transfer_queue: transfer_queue::Queue,
+    copy_operations: Arc<copy_operations::Client>,
     last_copy_batch: Option<Rc<batch_copy_result::BatchCopyReport>>,
     rename_undo: Option<RenameUndo>,
     trash_undo: Option<trash_undo_ui::UndoBatch>,
@@ -415,11 +427,13 @@ struct MutationWork {
 enum MutationOutcome {
     FileOperation,
     ArchiveOutput(OsString),
-    NewFolder(jwm_file_core::MakeDirectoryOutcome, OsString),
-    NewFile(jwm_file_core::MakeDirectoryOutcome, OsString),
-    NewSymlink(jwm_file_core::MakeDirectoryOutcome, OsString),
+    CreatedNode(OsString),
     CopyAsSibling(OsString),
     ManagedCopy(jwm_file_core::TrackedCopyReceipt),
+    CopyUnverified {
+        detail: String,
+        target: FileIdentity,
+    },
     MoveWithStaging(PathBuf),
     MoveUnverified(String),
     TrashMove {
@@ -452,8 +466,14 @@ enum MutationOutcome {
         report: batch_copy_result::BatchCopyReport,
         remaining: Option<rename_undo_ui::UndoBatch>,
     },
-    Rename(Option<RenameReceipt>),
-    RenameUndone,
+    Rename {
+        receipt: Option<RenameReceipt>,
+        notice: Option<String>,
+        operation: jwm_file_ops::OperationId,
+    },
+    RenameUndone {
+        notice: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -487,6 +507,128 @@ fn format_create_error(error: jwm_file_core::MakeDirectoryError) -> String {
         }
         other => other.to_string(),
     }
+}
+
+enum CreatedNodeKind<'a> {
+    Directory,
+    File,
+    Symlink(&'a std::ffi::OsStr),
+}
+
+fn create_node(
+    operations: &copy_operations::Client,
+    parent: &DirectoryHandle,
+    path: &Path,
+    name: &std::ffi::OsStr,
+    kind: CreatedNodeKind<'_>,
+) -> Result<MutationOutcome, String> {
+    use jwm_file_core::{MakeDirectoryError, MakeDirectoryOutcome};
+    use jwm_file_ops::{
+        Destination, FileReference, MutationEffect, MutationExecution, NamespaceOutput,
+        OperationIntent, OperationKind, canonical_journal_parent,
+    };
+    let canonical = canonical_journal_parent(parent)
+        .map_err(|error| format!("无法核对创建目录，未执行：{error}"))?;
+    let target_path = canonical.join(name);
+    let (kind_id, gate_detail) = match kind {
+        CreatedNodeKind::Directory => (OperationKind::CreateDirectory, String::new()),
+        CreatedNodeKind::File => (OperationKind::CreateFile, String::new()),
+        CreatedNodeKind::Symlink(target) => (
+            OperationKind::CreateSymlink,
+            format!("请求的链接文本：{}", trash_ui::display_path(target)),
+        ),
+    };
+    let intent = OperationIntent {
+        kind: kind_id,
+        sources: Vec::new(),
+        destination: Some(Destination {
+            directory: FileReference {
+                path: canonical,
+                identity: parent.identity(),
+            },
+            name: Some(name.to_os_string()),
+        }),
+    };
+    let recorded = operations.run_mutation_recording(intent, &gate_detail, || {
+        let created = match kind {
+            CreatedNodeKind::Directory => parent
+                .create_directory_synced_at(path, name)
+                .map(|outcome| (outcome, None)),
+            CreatedNodeKind::File => parent.create_file_recorded_at(path, name),
+            CreatedNodeKind::Symlink(target) => parent
+                .create_symlink_synced_at(path, name, target)
+                .map(|outcome| (outcome, None)),
+        };
+        let (effect, detail, output) = match &created {
+            Ok((MakeDirectoryOutcome::Created, identity)) => (
+                MutationEffect::Completed,
+                "已创建并确认目录同步。".into(),
+                identity.map(|identity| NamespaceOutput {
+                    name: name.to_os_string(),
+                    identity,
+                }),
+            ),
+            Ok((MakeDirectoryOutcome::CreatedSyncUnconfirmed(error), _)) => (
+                MutationEffect::NeedsReview,
+                format!("已创建，最终确认失败：{error}"),
+                None,
+            ),
+            Err(error) => {
+                use std::io::ErrorKind;
+                let unchanged = match error {
+                    MakeDirectoryError::InvalidName | MakeDirectoryError::ParentChanged => true,
+                    MakeDirectoryError::Io(error) => matches!(
+                        error.kind(),
+                        ErrorKind::AlreadyExists
+                            | ErrorKind::PermissionDenied
+                            | ErrorKind::InvalidInput
+                            | ErrorKind::NotFound
+                            | ErrorKind::NotADirectory
+                            | ErrorKind::ReadOnlyFilesystem
+                    ),
+                };
+                (
+                    if unchanged {
+                        MutationEffect::Unchanged
+                    } else {
+                        MutationEffect::NeedsReview
+                    },
+                    error.to_string(),
+                    None,
+                )
+            }
+        };
+        (
+            MutationExecution {
+                value: created,
+                effect,
+                detail,
+            },
+            output,
+        )
+    })?;
+    if recorded.execution.effect == MutationEffect::NeedsReview
+        || recorded.record_error.is_some() && recorded.execution.effect == MutationEffect::Completed
+    {
+        let note = recorded.record_error.map_or_else(
+            || recorded.execution.detail,
+            |error| format!("最终记录未确认：{error}"),
+        );
+        return Ok(MutationOutcome::CopyUnverified {
+            detail: format!(
+                "操作 #{} 的创建结果需要核对。{} 目标：{}",
+                recorded.id.0,
+                note,
+                trash_ui::display_path(target_path.as_os_str()),
+            ),
+            target: parent.identity(),
+        });
+    }
+    recorded
+        .execution
+        .value
+        .map(|_| MutationOutcome::CreatedNode(name.to_os_string()))
+        .map_err(format_create_error)
 }
 
 fn format_rename_error(error: RenameError) -> String {
@@ -554,25 +696,55 @@ impl Mutation {
 
     fn apply(
         &self,
+        operations: &copy_operations::Client,
         parent: &DirectoryHandle,
         path: &Path,
         name: &std::ffi::OsStr,
     ) -> Result<MutationOutcome, String> {
         match self {
-            Self::NewFolder => parent
-                .create_directory_synced_at(path, name)
-                .map(|outcome| MutationOutcome::NewFolder(outcome, name.to_os_string()))
-                .map_err(format_create_error),
-            Self::NewFile => parent
-                .create_file_synced_at(path, name)
-                .map(|outcome| MutationOutcome::NewFile(outcome, name.to_os_string()))
-                .map_err(format_create_error),
+            Self::NewFolder => {
+                create_node(operations, parent, path, name, CreatedNodeKind::Directory)
+            }
+            Self::NewFile => create_node(operations, parent, path, name, CreatedNodeKind::File),
             Self::Rename {
                 source, identity, ..
-            } => parent
-                .rename_child_recorded(path, source, *identity, name)
-                .map(MutationOutcome::Rename)
-                .map_err(format_rename_error),
+            } => {
+                let intent = rename_undo_ui::intent_for(parent, source, *identity, name)?;
+                let execution = rename_undo_ui::journal_forward(
+                    operations,
+                    parent,
+                    intent,
+                    copy_operations::ReversalScope::Single,
+                    || parent.rename_child_recorded(path, source, *identity, name),
+                    |receipt| {
+                        if receipt.is_some() {
+                            jwm_file_ops::MutationEffect::Completed
+                        } else {
+                            jwm_file_ops::MutationEffect::NeedsReview
+                        }
+                    },
+                    |receipt| {
+                        receipt.as_ref().and_then(|receipt| {
+                            rename_undo_ui::forward_observation(parent, receipt)
+                        })
+                    },
+                )?;
+                match execution.result {
+                    Ok(receipt) => Ok(MutationOutcome::Rename {
+                        receipt,
+                        notice: execution.notice,
+                        operation: execution.id,
+                    }),
+                    Err(error) => {
+                        let mut message = format_rename_error(error);
+                        if let Some(notice) = execution.notice {
+                            message.push(' ');
+                            message.push_str(&notice);
+                        }
+                        Err(message)
+                    }
+                }
+            }
         }
     }
 }
@@ -583,7 +755,12 @@ fn start_undo_rename(state: &Shared, status: &gtk::Label) {
         status.set_text("有文件操作正在进行，请稍候。");
         return;
     }
-    let Some(RenameUndo::Single { receipt, .. }) = browser.rename_undo.clone() else {
+    let Some(RenameUndo::Single {
+        directory,
+        operation: root,
+        ..
+    }) = browser.rename_undo.clone()
+    else {
         status.set_text("没有可撤销的重命名。");
         return;
     };
@@ -591,13 +768,13 @@ fn start_undo_rename(state: &Shared, status: &gtk::Label) {
         status.set_text("请等目录加载完成再撤销。");
         return;
     };
-    if parent.identity() != receipt.directory_identity() {
+    if parent.identity() != directory {
         status.set_text("请回到执行重命名的目录再撤销。");
         return;
     }
 
     let path = browser.path().clone();
-    let (target, target_path) = (parent.clone(), path.clone());
+    let operations = browser.copy_operations.clone();
     let wake = browser.wake.clone();
     let (send, reply) = mpsc::sync_channel(1);
     let operation = "撤销重命名";
@@ -605,21 +782,23 @@ fn start_undo_rename(state: &Shared, status: &gtk::Label) {
         .name("jwm-file-undo-rename".into())
         .spawn(move || {
             let _notify = SignalOnDrop(wake);
-            let send = send;
-            let result = receipt
-                .undo(&target, &target_path)
-                .map(|_| MutationOutcome::RenameUndone)
-                .map_err(|err| match err {
-                    RenameError::Io(ref inner)
-                        if inner.kind() == std::io::ErrorKind::AlreadyExists =>
-                    {
-                        "原名称已被占用，未覆盖任何文件。".to_string()
+            let result = (|| {
+                use jwm_file_ops::{ReversalApplied, ReversalDirection};
+                let Some(plan) = operations
+                    .prepare_reversal(root)?
+                    .filter(|plan| plan.direction() == ReversalDirection::Undo)
+                else {
+                    return Err("没有可撤销的重命名。".to_owned());
+                };
+                let notice = match operations.apply_reversal(plan)? {
+                    ReversalApplied::Undone => None,
+                    ReversalApplied::NeedsReview(detail) => {
+                        Some(format!("撤销重命名的结果需要核对。{detail}"))
                     }
-                    RenameError::ParentChanged | RenameError::SourceChanged => {
-                        "原目录或项目已变化，未执行。".to_string()
-                    }
-                    other => other.to_string(),
-                });
+                    ReversalApplied::Redone => unreachable!("an Undo plan cannot apply Redo"),
+                };
+                Ok(MutationOutcome::RenameUndone { notice })
+            })();
             let _ = send.send(result);
         }) {
         Ok(_) => {
@@ -790,13 +969,14 @@ fn show_name_dialog(
         let original_path = path.clone();
         let action = mutation.clone();
         let operation = mutation.operation();
+        let operations = browser.copy_operations.clone();
         let wake = browser.wake.clone();
         match thread::Builder::new()
             .name("jwm-file-mutation".into())
             .spawn(move || {
                 let _notify = SignalOnDrop(wake);
                 let send = send;
-                let _ = send.send(action.apply(&target, &original_path, &value));
+                let _ = send.send(action.apply(&operations, &target, &original_path, &value));
             }) {
             Ok(_) => {
                 browser.mutation = Some(MutationWork {
@@ -978,21 +1158,20 @@ fn show_symlink_dialog(
         let (send, reply) = mpsc::sync_channel(1);
         let dir = parent.clone();
         let original_path = path.clone();
+        let operations = browser.copy_operations.clone();
         let operation = "创建符号链接";
         let wake = browser.wake.clone();
         match thread::Builder::new()
             .name("jwm-file-symlink".into())
             .spawn(move || {
                 let _notify = SignalOnDrop(wake);
-                let result = dir
-                    .create_symlink_synced_at(&original_path, &link_name, &link_target)
-                    .map(|outcome| MutationOutcome::NewSymlink(outcome, link_name))
-                    .map_err(|error| match error {
-                        jwm_file_core::MakeDirectoryError::InvalidName => {
-                            "链接名称或目标无效：名称不能包含 /，且目标不能为空。".to_string()
-                        }
-                        other => format_create_error(other),
-                    });
+                let result = create_node(
+                    &operations,
+                    &dir,
+                    &original_path,
+                    &link_name,
+                    CreatedNodeKind::Symlink(&link_target),
+                );
                 let _ = send.send(result);
             }) {
             Ok(_) => {
@@ -1498,15 +1677,14 @@ fn open_window_for_tabs(
         }),
     );
     list.set_widget_name("jwm-files-list");
-    let folder_drop_tiles =
-        row_drag_enabled.then(|| Rc::new(drop_copy_ui::FolderRowTargets::default()));
-    let (grid, grid_zoom) = grid::new(
+    let grid_rows = Rc::new(drop_copy_ui::FolderRowTargets::default());
+    let (grid, grid_zoom, initialize_grid) = grid::new(
         &window,
         &selection,
         &model,
         reveal_widget.clone(),
         row_drag_view.clone(),
-        folder_drop_tiles.clone(),
+        grid_rows.clone(),
     );
     grid.set_widget_name("jwm-files-grid");
     grid_zoom.install_actions(app, &window, &zoom_reset);
@@ -1581,6 +1759,11 @@ fn open_window_for_tabs(
         &view_toggle,
         initial_view.details,
     );
+    // A transferred tab can carry a saved grid scroll position even when
+    // the destination window initially shows its list.
+    if initial_icons || transfer.is_some() {
+        initialize_grid.initialize();
+    }
     views.set_visible_child_name(if initial_icons { "grid" } else { "list" });
     {
         let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
@@ -1588,8 +1771,12 @@ fn open_window_for_tabs(
             if let (Some(views), Some(list), Some(grid)) =
                 (views.upgrade(), list.upgrade(), grid.upgrade())
             {
-                views.set_visible_child_name(if toggle.is_active() { "grid" } else { "list" });
                 if toggle.is_active() {
+                    initialize_grid.initialize();
+                }
+                let show_grid = toggle.is_active();
+                views.set_visible_child_name(if show_grid { "grid" } else { "list" });
+                if show_grid {
                     grid.grab_focus();
                 } else {
                     list.grab_focus();
@@ -1770,6 +1957,7 @@ fn open_window_for_tabs(
         selection_epoch,
         mutation: None,
         transfer_queue: transfer_queue::Queue::default(),
+        copy_operations: copy_buffer.operations(home),
         last_copy_batch: None,
         rename_undo: None,
         trash_undo: None,
@@ -1996,18 +2184,23 @@ fn open_window_for_tabs(
     session_ui::install(app, &window, &state, &status, home, special, copy_buffer);
     shortcuts_ui::install(app, &window);
     copy_journal_ui::install(&window);
+    operation_history::install(&window, state.borrow().copy_operations.clone());
+    operation_history::install_recent(
+        &window,
+        &copy_status,
+        state.borrow().copy_operations.clone(),
+        copy_buffer.reversal_busy.clone(),
+    );
     move_intent_ui::install(&window, &state, &status);
-    trash_ui::install(&window);
+    trash_ui::install(&window, &state.borrow().copy_operations);
     trash_ui::install_current_volume(&window, &state, &status);
     trash_move_ui::install(&window, &state, &selection, &copy_status);
     trash_undo_ui::install(&window, &state, &copy_status);
-    if drop_copy_ui::available() {
+    if row_drag_enabled {
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
         system_transfer::install_drop(&primary_overlay, &state, &copy_status);
         drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
-        if let Some(targets) = folder_drop_tiles {
-            drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, targets);
-        }
+        drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, grid_rows);
     }
     copy_ui::install(
         &window,
@@ -2813,7 +3006,7 @@ fn open_window_for_tabs(
                 active.cancel.cancel();
             }
             if let Some(transfer) = state.mutation.as_ref().and_then(|work| work.copy.as_ref()) {
-                transfer.cancel.cancel();
+                transfer.request_cancel(jwm_file_ops::CancellationOrigin::System);
             }
             state.transfer_queue.close();
             glib::Propagation::Proceed
@@ -3528,63 +3721,30 @@ fn open_window_for_tabs(
             let mut archive_output = None;
             let mut created_output: Option<OsString> = None;
             let mut managed_copy = None;
+            let mut copy_unverified = None;
             let mut move_status = None;
             let mut trash_unverified = None;
             let result = result.map(|outcome| match outcome {
-                MutationOutcome::Rename(receipt) => {
+                MutationOutcome::Rename {
+                    receipt,
+                    notice,
+                    operation,
+                } => {
+                    copy_unverified = notice;
                     browser.rename_undo = receipt.map(|receipt| RenameUndo::Single {
                         path: work.path.clone(),
-                        receipt: Arc::new(receipt),
+                        directory: receipt.directory_identity(),
+                        operation,
                     });
                     None
                 }
-                MutationOutcome::RenameUndone => {
+                MutationOutcome::RenameUndone { notice } => {
+                    copy_unverified = notice;
                     browser.rename_undo = None;
                     None
                 }
                 MutationOutcome::FileOperation => None,
-                MutationOutcome::NewFolder(outcome, name) => {
-                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
-                        outcome
-                    {
-                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
-                        copy_ui::notice(
-                            &copy_status,
-                            &format!(
-                                "文件夹已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
-                            ),
-                        );
-                    }
-                    created_output = Some(name);
-                    None
-                }
-                MutationOutcome::NewFile(outcome, name) => {
-                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
-                        outcome
-                    {
-                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
-                        copy_ui::notice(
-                            &copy_status,
-                            &format!(
-                                "文件已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
-                            ),
-                        );
-                    }
-                    created_output = Some(name);
-                    None
-                }
-                MutationOutcome::NewSymlink(outcome, name) => {
-                    if let jwm_file_core::MakeDirectoryOutcome::CreatedSyncUnconfirmed(error) =
-                        outcome
-                    {
-                        let target = trash_ui::display_path(work.path.join(&name).as_os_str());
-                        copy_ui::notice(
-                            &copy_status,
-                            &format!(
-                                "符号链接已创建，但无法确认同步。请检查目标，不要直接重试：{target}（{error}）"
-                            ),
-                        );
-                    }
+                MutationOutcome::CreatedNode(name) => {
                     created_output = Some(name);
                     None
                 }
@@ -3596,6 +3756,11 @@ fn open_window_for_tabs(
                 MutationOutcome::CopyAsSibling(name) => Some(name),
                 MutationOutcome::ManagedCopy(receipt) => {
                     managed_copy = Some(receipt);
+                    None
+                }
+                MutationOutcome::CopyUnverified { detail, target } => {
+                    copy_unverified = Some(detail);
+                    actual_target = target;
                     None
                 }
                 MutationOutcome::MoveWithStaging(path) => {
@@ -3674,6 +3839,8 @@ fn open_window_for_tabs(
                 copy_ui::notice(&copy_status, &format!("已{}到：{output}", work.operation));
             } else if let Some(receipt) = managed_copy {
                 copy_ui::notice(&copy_status, &copy_ui::managed_copy_notice(receipt));
+            } else if let Some(detail) = copy_unverified {
+                copy_ui::notice(&copy_status, &detail);
             } else if let Some(report) = &batch {
                 copy_ui::notice(&copy_status, &report.summary);
             } else if let Some(receipt) = tree {
@@ -3856,7 +4023,7 @@ fn open_window_for_tabs(
             {
                 if let Some(transfer) = state.mutation.as_ref().and_then(|work| work.copy.as_ref())
                 {
-                    transfer.cancel.cancel();
+                    transfer.request_cancel(jwm_file_ops::CancellationOrigin::System);
                 }
                 state.transfer_queue.close();
             }
@@ -3998,6 +4165,78 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod activation_tests {
     use super::*;
+
+    #[test]
+    fn creation_handlers_journal_distinct_kinds_and_refuse_replacement() {
+        use jwm_file_ops::{OperationId, OperationKind, OperationState};
+        use std::{ffi::OsStr, fs, os::unix::fs::DirBuilderExt};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("jwm-create-journal-{}-{stamp}", std::process::id())),
+        );
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.0)
+            .unwrap();
+        let directory = DirectoryHandle::open(&fixture.0).unwrap();
+        let client = copy_operations::Client::for_profile(&fixture.0, None);
+        for (name, kind) in [
+            ("directory", CreatedNodeKind::Directory),
+            ("file", CreatedNodeKind::File),
+            ("link", CreatedNodeKind::Symlink(OsStr::new("file"))),
+        ] {
+            assert!(matches!(
+                create_node(&client, &directory, &fixture.0, OsStr::new(name), kind),
+                Ok(MutationOutcome::CreatedNode(created)) if created == name
+            ));
+        }
+        fs::write(fixture.0.join("file"), b"preserve").unwrap();
+        assert!(
+            create_node(
+                &client,
+                &directory,
+                &fixture.0,
+                OsStr::new("file"),
+                CreatedNodeKind::File
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(fixture.0.join("file")).unwrap(), b"preserve");
+        assert_eq!(
+            fs::read_link(fixture.0.join("link")).unwrap(),
+            Path::new("file")
+        );
+        let records = client.records(OperationId(0), 10, false).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records[..3]
+                .iter()
+                .map(|record| record.intent.kind)
+                .collect::<Vec<_>>(),
+            [
+                OperationKind::CreateDirectory,
+                OperationKind::CreateFile,
+                OperationKind::CreateSymlink
+            ],
+        );
+        assert!(
+            records[..3]
+                .iter()
+                .all(|record| record.state == OperationState::Completed)
+        );
+        assert_eq!(records[1].namespace_output.as_ref().unwrap().name, "file");
+        assert_eq!(records[3].state, OperationState::Failed);
+    }
     #[test]
     fn desktop_launch_preserves_literal_local_directory_argument() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -8816,7 +9055,13 @@ mod wayland_acceptance {
         println!("GTK4 Wayland reveal: exact native item selected and scrolled into view");
         let dangling = root.join(std::ffi::OsStr::from_bytes(b"properties-%\x80"));
         std::os::unix::fs::symlink("missing-properties-target", &dangling).unwrap();
-        assert!(properties_ui::show(&app, Some(&window), &dangling, None));
+        assert!(properties_ui::show(
+            &app,
+            Some(&window),
+            &dangling,
+            None,
+            Arc::new(copy_operations::Client::for_profile(&root, None)),
+        ));
         let property_panel = app
             .windows()
             .into_iter()
@@ -9370,7 +9615,7 @@ mod wayland_acceptance {
         at(&shared_target, "unchanged.txt");
         action("win.paste-file");
         until(
-            || copy_noticed("未向组或其他用户开放写入的目标目录"),
+            || copy_noticed("已设置 sticky 位的共享目录"),
             "native folder copy explained shared target policy",
         );
         assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 1);

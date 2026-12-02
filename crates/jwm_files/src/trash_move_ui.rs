@@ -14,7 +14,7 @@ use jwm_file_core::{
     trash_item_at_with_undo,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::ErrorKind,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -162,6 +162,7 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
         format!("{} 个项目", picked.rows.len())
     };
     let wake = browser.wake.clone();
+    let operations = browser.copy_operations.clone();
     let transfer = crate::transfer_progress::Transfer::new(wake.clone(), display.clone());
     let (on_worker, progress) = (transfer.cancel.clone(), transfer.progress.clone());
     let (send, reply) = mpsc::sync_channel(1);
@@ -180,33 +181,131 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
                         &on_worker,
                     )
                     .map_err(|cause| error_message(HomeTrashWriteError::Refused(cause)))?;
+                    let canonical_parent = jwm_file_ops::canonical_journal_parent(&current.parent)
+                        .map_err(|error| error.to_string())?;
+                    let warnings = RefCell::new(Vec::new());
                     let move_row = |row: &selection::ObservedRow| {
-                        trash_item_at_with_undo(
-                            &location,
-                            RegularMoveSource {
-                                parent: &current.parent,
-                                displayed_parent: &current.path,
-                                name: &row.name,
+                        use jwm_file_ops::{
+                            FileReference, MutationEffect, MutationExecution, OperationIntent,
+                            OperationKind,
+                        };
+                        let intent = OperationIntent {
+                            kind: OperationKind::Trash,
+                            sources: vec![FileReference {
+                                path: canonical_parent.join(&row.name),
                                 identity: row.identity,
-                            },
-                            row.kind,
-                            date.as_str(),
-                            &on_worker,
-                        )
+                            }],
+                            destination: None,
+                        };
+                        let recorded = operations
+                            .run_mutation(intent, || {
+                                let value = trash_item_at_with_undo(
+                                    &location,
+                                    RegularMoveSource {
+                                        parent: &current.parent,
+                                        displayed_parent: &current.path,
+                                        name: &row.name,
+                                        identity: row.identity,
+                                    },
+                                    row.kind,
+                                    date.as_str(),
+                                    &on_worker,
+                                );
+                                let effect = match &value {
+                                    Ok((HomeTrashWriteOutcome::Moved { .. }, _)) => {
+                                        MutationEffect::Completed
+                                    }
+                                    Ok(_) | Err(HomeTrashWriteError::SidecarMayRemain { .. }) => {
+                                        MutationEffect::NeedsReview
+                                    }
+                                    Err(HomeTrashWriteError::Refused(error))
+                                        if error.kind() == ErrorKind::Interrupted =>
+                                    {
+                                        MutationEffect::Cancelled(progress.cancellation_origin())
+                                    }
+                                    Err(_) => MutationEffect::Unchanged,
+                                };
+                                let mut detail = match &value {
+                                    Ok((HomeTrashWriteOutcome::Moved { storage_key }, _)) => {
+                                        format!(
+                                            "已移入回收站，存储键 {}。",
+                                            trash_ui::display_path(storage_key)
+                                        )
+                                    }
+                                    Ok((
+                                        HomeTrashWriteOutcome::MovedUnverified { storage_key },
+                                        _,
+                                    )) => format!(
+                                        "移动已执行，存储键 {} 待核对。",
+                                        trash_ui::display_path(storage_key)
+                                    ),
+                                    Err(HomeTrashWriteError::SidecarMayRemain {
+                                        storage_key,
+                                        ..
+                                    }) => format!(
+                                        "回收站记录 {} 可能保留，请核对。",
+                                        trash_ui::display_path(storage_key)
+                                    ),
+                                    Err(HomeTrashWriteError::Refused(error)) => {
+                                        format!("未移入回收站：{error}")
+                                    }
+                                };
+                                if !matches!(&value, Err(HomeTrashWriteError::Refused(_))) {
+                                    detail.push_str(&format!(
+                                        " 回收站位置：{}",
+                                        trash_ui::display_path(location.root().as_os_str())
+                                    ));
+                                }
+                                MutationExecution {
+                                    value,
+                                    effect,
+                                    detail,
+                                }
+                            })
+                            .map_err(|error| {
+                                HomeTrashWriteError::Refused(std::io::Error::other(error))
+                            })?;
+                        if let Some(warning) =
+                            trash_ui::journal_warning(recorded.id, recorded.record_error.as_ref())
+                        {
+                            warnings.borrow_mut().push(warning);
+                        }
+                        recorded.execution.value
                     };
                     if let [row] = current.rows.as_slice() {
                         progress.update(CopyProgress::Finalizing);
-                        return move_row(row)
-                            .map(|(outcome, receipt)| MutationOutcome::TrashMove {
-                                undo: UndoBatch::new(&current, receipt.into_iter().collect()),
-                                unverified: match outcome {
-                                    HomeTrashWriteOutcome::Moved { .. } => None,
-                                    HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
-                                        Some(storage_key)
-                                    }
-                                },
-                            })
-                            .map_err(error_message);
+                        let (outcome, receipt) = move_row(row).map_err(|error| {
+                            let mut message = error_message(error);
+                            for warning in warnings.borrow().iter() {
+                                message.push_str(&format!(" {warning}"));
+                            }
+                            message
+                        })?;
+                        let undo = UndoBatch::new(&current, receipt.into_iter().collect());
+                        let unverified = match outcome {
+                            HomeTrashWriteOutcome::Moved { .. } => None,
+                            HomeTrashWriteOutcome::MovedUnverified { storage_key } => {
+                                Some(storage_key)
+                            }
+                        };
+                        let warnings = warnings.into_inner();
+                        if !warnings.is_empty() {
+                            let mut warning = warnings.join(" ");
+                            if let Some(key) = &unverified {
+                                warning.push_str(&format!(
+                                    " 回收站项目 {} 的身份或目录同步待核对。",
+                                    trash_ui::display_path(key)
+                                ));
+                            }
+                            let status = BatchStatus::Uncertain(warning);
+                            let report = BatchCopyReport::from_operations(
+                                location.root(),
+                                OPERATION,
+                                [(row.name.clone(), status)],
+                            );
+                            return Ok(MutationOutcome::TrashBatch { report, undo });
+                        }
+                        return Ok(MutationOutcome::TrashMove { undo, unverified });
                     }
                     let mut stop = false;
                     let mut undo = Vec::new();
@@ -242,8 +341,12 @@ fn dispatch(state: &Shared, status: &gtk::Label, picked: &ObservedSelection) {
                             || matches!(result, BatchStatus::Cancelled | BatchStatus::Uncertain(_));
                         (row.name.clone(), result)
                     });
-                    let report =
+                    let mut report =
                         BatchCopyReport::from_operations(location.root(), OPERATION, items);
+                    for warning in warnings.into_inner() {
+                        report.summary.push_str(&format!(" {warning}"));
+                        report.details.push_str(&format!("\n{warning}"));
+                    }
                     Ok(MutationOutcome::TrashBatch {
                         report,
                         undo: UndoBatch::new(&current, undo),

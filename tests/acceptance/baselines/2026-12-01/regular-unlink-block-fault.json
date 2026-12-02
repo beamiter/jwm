@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "git_commit": "3e0e244cc3c6f741df2fd0c0647d8771eba529e2",
+  "git_status_before": [],
+  "source_sha256_before": "6749d9b9105824a1e7043c6dd70f7740d58d8e17c569a47a2e0a717f5fa185b3",
+  "source_sha256_after": "6749d9b9105824a1e7043c6dd70f7740d58d8e17c569a47a2e0a717f5fa185b3",
+  "test": "move_regular_unlink_acceptance::pending_regular_unlink_refuses_offline_block_target_then_recovers_after_online",
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "target_filesystem": "ext4",
+  "fault": "unmount and disable the disposable block device until a direct read returns EIO",
+  "outcome": "passed",
+  "test_log_sha256": "85580f8c0f2c8ea6f5975c76f8481cc73964647121ce4dd8b38b14f4d5edc066"
+}

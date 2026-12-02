@@ -26,7 +26,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Shift+N", "新建文件夹"),
             ("Ctrl+Alt+N", "新建空文件"),
             ("F2", "重命名（多选时批量重命名）"),
-            ("Ctrl+Z", "撤销最近一次重命名"),
+            ("Ctrl+Z / Ctrl+Shift+Z", "撤销 / 重做文件操作"),
             ("Ctrl+C / Ctrl+X", "复制 / 剪切选中项目"),
             ("Ctrl+V", "粘贴到当前目录"),
             ("Ctrl+Shift+V", "粘贴为不覆盖副本"),

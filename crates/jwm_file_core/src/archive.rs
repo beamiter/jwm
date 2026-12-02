@@ -1,11 +1,11 @@
 //! Extract a listed archive into a new sibling folder on a worker thread.
 use crate::{
     Cancellation, DirectoryHandle, FileIdentity, FileKind,
-    copy::{Namespace, content_observation, fd_path},
+    copy::{Namespace, PublicationCheckpoint, content_observation, fd_path},
     copy_names::prefix_within,
     mkdir::single_name,
 };
-use rustix::fs::{self, Mode, RenameFlags};
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, remove_dir_all},
@@ -50,6 +50,75 @@ fn format_and_stem(name: &OsStr) -> Option<(&'static str, &OsStr)> {
             )
         })
     })
+}
+
+/// Publication evidence for a newly chosen archive output name.
+#[derive(Debug)]
+pub enum ArchivePublicationEvidence {
+    Synced,
+    PublishedUnconfirmed(io::Error),
+    PublicationUnconfirmed(io::Error),
+}
+
+#[derive(Debug)]
+pub struct ArchiveOutputReceipt {
+    pub name: OsString,
+    /// Held staged identity, including when publication remains uncertain.
+    pub identity: FileIdentity,
+    pub evidence: ArchivePublicationEvidence,
+    /// A historical private namespace hint, with no cleanup authority.
+    pub staging_remains: Option<PathBuf>,
+}
+
+pub(crate) struct ArchivePublication<'a> {
+    pub(crate) durable: bool,
+    pub(crate) checkpoint: Option<PublicationCheckpoint<'a>>,
+}
+
+pub(crate) fn confirm_archive_output(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    name: &OsStr,
+    identity: FileIdentity,
+    kind: FileKind,
+) -> io::Result<()> {
+    let pin = parent.pin_listed_item(displayed_parent, name, identity, kind)?;
+    let before = content_observation(&fs::fstat(&pin)?);
+    sync_archive_directory(parent)?;
+    parent.pin_listed_item(displayed_parent, name, identity, kind)?;
+    if content_observation(&fs::fstat(&pin)?) != before {
+        return Err(io::Error::other("归档输出在目录同步期间发生变化"));
+    }
+    Ok(())
+}
+
+fn sync_archive_directory(parent: &DirectoryHandle) -> io::Result<()> {
+    #[cfg(test)]
+    archive_sync_probe::check()?;
+    crate::copy::sync_destination_directory(parent)
+}
+
+#[cfg(test)]
+pub(crate) mod archive_sync_probe {
+    use std::{cell::Cell, io};
+    thread_local! { static FAIL: Cell<bool> = const { Cell::new(false) }; }
+    pub(super) fn check() -> io::Result<()> {
+        if FAIL.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("injected archive namespace sync failure"));
+        }
+        Ok(())
+    }
+    pub(crate) fn with_failure<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL.with(|flag| flag.set(false));
+            }
+        }
+        FAIL.with(|flag| flag.set(true));
+        let _reset = Reset;
+        run()
+    }
 }
 
 pub const ARCHIVE_PREVIEW_LIMIT: usize = 500;
@@ -315,6 +384,74 @@ pub fn extract_archive(
     expected: FileIdentity,
     cancel: &Cancellation,
 ) -> io::Result<OsString> {
+    extract_archive_using(
+        parent,
+        displayed_parent,
+        name,
+        expected,
+        cancel,
+        ArchivePublication {
+            durable: false,
+            checkpoint: None,
+        },
+    )
+    .map(|receipt| receipt.name)
+}
+
+/// Sync decoded payloads and their directories before no-replace publication.
+/// Publication uncertainty retains the chosen raw name and staged identity.
+pub fn extract_archive_durable(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    name: &OsStr,
+    expected: FileIdentity,
+    cancel: &Cancellation,
+) -> io::Result<ArchiveOutputReceipt> {
+    extract_archive_using(
+        parent,
+        displayed_parent,
+        name,
+        expected,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: None,
+        },
+    )
+}
+
+/// Persist each exact candidate after staging has synced and before its
+/// no-replace rename. A refused checkpoint prevents publication and uses the
+/// normal identity-guarded cleanup of the private staging directory.
+pub fn extract_archive_checkpointed(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    name: &OsStr,
+    expected: FileIdentity,
+    cancel: &Cancellation,
+    checkpoint: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+) -> io::Result<ArchiveOutputReceipt> {
+    extract_archive_using(
+        parent,
+        displayed_parent,
+        name,
+        expected,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: Some(checkpoint),
+        },
+    )
+}
+
+fn extract_archive_using(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    name: &OsStr,
+    expected: FileIdentity,
+    cancel: &Cancellation,
+    publication: ArchivePublication<'_>,
+) -> io::Result<ArchiveOutputReceipt> {
     check_cancel(cancel)?;
     let (format, stem) = format_and_stem(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "不支持此归档后缀"))?;
@@ -332,16 +469,30 @@ pub fn extract_archive(
             Err(io::Error::other("解压临时目录发生变化"))
         }
     };
-    let result = (|| {
-        decode(input, Path::new(&fd_path(&tree.fd)), format, cancel)?;
+    let verify_input = || -> io::Result<()> {
         parent.pin_listed_item(displayed_parent, name, expected, FileKind::Regular)?;
         if content_observation(&fs::fstat(&pin)?) != before {
             return Err(io::Error::other("解压期间归档发生变化"));
         }
+        Ok(())
+    };
+    let result = (|| {
+        decode(input, Path::new(&fd_path(&tree.fd)), format, cancel)?;
+        verify_input()?;
+        if publication.durable {
+            sync_extracted_tree(&tree, cancel, 0, &mut 0)?;
+        }
         for attempt in 1..=u16::MAX {
             check_cancel(cancel)?;
             verify_tree()?;
+            verify_input()?;
             let folder = archive_sibling_name(stem, "", attempt);
+            if let Some(checkpoint) = publication.checkpoint {
+                checkpoint(&folder, tree.identity())?;
+                check_cancel(cancel)?;
+                verify_tree()?;
+                verify_input()?;
+            }
             match fs::renameat_with(
                 &namespace.directory.fd,
                 "tree",
@@ -349,8 +500,40 @@ pub fn extract_archive(
                 &folder,
                 RenameFlags::NOREPLACE,
             ) {
-                Ok(()) => return Ok(folder),
+                Ok(()) => {
+                    let evidence = if publication.durable {
+                        match confirm_archive_output(
+                            parent,
+                            displayed_parent,
+                            &folder,
+                            tree.identity(),
+                            FileKind::Directory,
+                        ) {
+                            Ok(()) => ArchivePublicationEvidence::Synced,
+                            Err(error) => ArchivePublicationEvidence::PublishedUnconfirmed(error),
+                        }
+                    } else {
+                        ArchivePublicationEvidence::PublishedUnconfirmed(io::Error::other(
+                            "legacy extraction has no namespace-sync receipt",
+                        ))
+                    };
+                    return Ok(ArchiveOutputReceipt {
+                        name: folder,
+                        identity: tree.identity(),
+                        evidence,
+                        staging_remains: None,
+                    });
+                }
                 Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) if publication.durable => {
+                    let staging_remains = std::fs::read_link(fd_path(&namespace.directory.fd)).ok();
+                    return Ok(ArchiveOutputReceipt {
+                        name: folder,
+                        identity: tree.identity(),
+                        evidence: ArchivePublicationEvidence::PublicationUnconfirmed(error.into()),
+                        staging_remains,
+                    });
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -367,4 +550,63 @@ pub fn extract_archive(
         )));
     }
     result
+}
+
+fn sync_extracted_tree(
+    root: &DirectoryHandle,
+    cancel: &Cancellation,
+    depth: usize,
+    nodes: &mut usize,
+) -> io::Result<()> {
+    if depth > 128 {
+        return Err(io::Error::other("解压目录超过 128 层"));
+    }
+    check_cancel(cancel)?;
+    let directory = fs::openat(
+        &root.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let before = content_observation(&fs::fstat(&directory)?);
+    for entry in Dir::read_from(&directory)? {
+        check_cancel(cancel)?;
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        *nodes += 1;
+        if *nodes > 100_000 {
+            return Err(io::Error::other("解压目录超过 100,000 个条目"));
+        }
+        let child = fs::openat2(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )?;
+        let observed = fs::fstat(&child)?;
+        match FileType::from_raw_mode(observed.st_mode) {
+            FileType::RegularFile => fs::fsync(&child)?,
+            FileType::Directory => {
+                let child = DirectoryHandle::from_directory_fd(child)?;
+                sync_extracted_tree(&child, cancel, depth + 1, nodes)?;
+            }
+            _ => return Err(io::Error::other("解压目录包含链接或特殊文件")),
+        }
+        let current = fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if current.st_dev != observed.st_dev
+            || current.st_ino != observed.st_ino
+            || content_observation(&current) != content_observation(&observed)
+        {
+            return Err(io::Error::other("解压内容在同步期间发生变化"));
+        }
+    }
+    fs::fsync(&directory)?;
+    if content_observation(&fs::fstat(&directory)?) != before {
+        return Err(io::Error::other("解压目录在同步期间发生变化"));
+    }
+    Ok(())
 }

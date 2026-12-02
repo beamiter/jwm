@@ -9,6 +9,10 @@ on:
       - 'scripts/files-rust-preflight.sh'
       - 'scripts/rust-preflight.sh'
       - 'scripts/check-rust-preflight-runs.py'
+      - 'benchmarks/jwm-files-benchmark'
+      - 'benchmarks/jwm-files-gtk-ab'
+      - 'benchmarks/run-files-bench-wayland.sh'
+      - 'benchmarks/test_jwm_files_benchmark.py'
       - '.github/workflows/ci.yml'
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
@@ -21,6 +25,7 @@ on:
       - 'crates/jwm_apps/Cargo.lock'
       - 'crates/jwm_file_core/**'
       - 'crates/jwm_file_index/**'
+      - 'crates/jwm_file_ops/**'
       - 'crates/jwm_files/**'
       - 'scripts/test-files-terminal-wayland.py'
       - 'scripts/test-shared-image-disk-cache.py'
@@ -32,6 +37,10 @@ on:
       - 'scripts/files-rust-preflight.sh'
       - 'scripts/rust-preflight.sh'
       - 'scripts/check-rust-preflight-runs.py'
+      - 'benchmarks/jwm-files-benchmark'
+      - 'benchmarks/jwm-files-gtk-ab'
+      - 'benchmarks/run-files-bench-wayland.sh'
+      - 'benchmarks/test_jwm_files_benchmark.py'
       - '.github/workflows/ci.yml'
       - 'rust-toolchain.toml'
       - '.cargo/config.toml'
@@ -44,6 +53,7 @@ on:
       - 'crates/jwm_apps/Cargo.lock'
       - 'crates/jwm_file_core/**'
       - 'crates/jwm_file_index/**'
+      - 'crates/jwm_file_ops/**'
       - 'crates/jwm_files/**'
       - 'scripts/test-files-terminal-wayland.py'
       - 'scripts/test-shared-image-disk-cache.py'
@@ -74,7 +84,7 @@ jobs:
           components: rustfmt, clippy
       - name: Install Linux build dependencies
         run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev
-      - name: Format and lint all four Files manifests
+      - name: Format and lint all Files manifests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/files-stable
         run: bash scripts/files-rust-preflight.sh stable
@@ -97,6 +107,8 @@ jobs:
         run: |
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
           cargo test --locked --manifest-path crates/jwm_content_image/Cargo.toml --features native-jpeg,disk-cache
+      - name: Verify benchmark receipt contracts
+        run: python3 -m unittest discover -s benchmarks -p test_jwm_files_benchmark.py
       - name: Check and test the isolated core
         working-directory: crates/jwm_file_core
         run: |
@@ -106,6 +118,12 @@ jobs:
         working-directory: crates/jwm_file_index
         run: |
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_index
+          cargo test --locked
+
+      - name: Check the isolated durable operation service
+        working-directory: crates/jwm_file_ops
+        run: |
+          bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_ops
           cargo test --locked
 
       - name: Review recorded files on two disposable ext4 images
@@ -192,6 +210,12 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked row_context::tests::archive_row_actions_refresh_list_and_round_trip_in_grid -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked grid_row_context_acceptance::native_grid_pointer_rejects_watched_stale_anchor_and_rebinds_exact_row -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked grid_tooltip_acceptance::native_grid_tooltips_follow_exact_pointer_focus_watch_and_live_zoom -- --exact --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked ui_evolution_acceptance::native_files_evolution_covers_new_file_rename_states_archive_preview_sha256_and_shortcuts -- --exact --ignored --nocapture
@@ -245,6 +269,9 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked rename_batch_acceptance::native_batch_rename_and_undo_locate_only_verified_names -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked rename_batch_acceptance::native_single_rename_and_undo_journal_exact_native_identities -- --exact --ignored --nocapture
       - name: Verify native current-folder match selection
         working-directory: crates/jwm_files
         timeout-minutes: 2
@@ -348,13 +375,35 @@ jobs:
         run: |
           state_dir=$(mktemp -d)
           trap 'rm -rf -- "$state_dir"' EXIT
-          export XDG_STATE_HOME="$state_dir"
           for test_name in \
             gtk_bookmarks::native_tests::bookmark_context_actions_rename_and_remove_exact_rows \
             thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
+            thumbnail_acceptance::grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels \
+            grid::tests::deferred_grid_keeps_shared_model_action_state_zoom_and_reentrant_activation \
+            grid_activation_acceptance::native_primary_grid_factory_is_deferred_and_activation_keeps_shared_state \
             transfer_queue_acceptance::queued_transfers_keep_sources_destinations_and_fifo_order \
             transfer_queue_acceptance::queued_batch_history_keeps_exact_reports_after_later_completion \
             transfer_queue_acceptance::native_ordinary_batch_copy_locates_only_published_outputs \
+            transfer_queue_acceptance::native_ordinary_copy_persists_history_and_reviews_the_exact_target \
+            transfer_queue_acceptance::native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal \
+            archive_ui::tests::native_archive_actions_journal_exact_outputs_and_preserve_conflicts \
+            operation_history::tests::native_history_reviews_dynamic_checkpoint_without_final_receipt \
+            operation_history::tests::native_history_recovery_requires_consent_and_rejects_duplicate_response \
+            operation_history::tests::native_history_restores_retained_move_source_only_after_consent \
+            operation_history::tests::native_history_rename_undo_redo_preserves_lineage_and_consent \
+            operation_history::batch_member_acceptance::native_history_finishes_synced_batch_member_only_after_exact_consent \
+            operation_history::batch_reversal_acceptance::native_history_batch_undo_redo_reopens_exact_raw_dependency_chain \
+            operation_shortcuts_acceptance::native_file_undo_redo_cross_windows_preserves_consent_lineage_and_text_undo \
+            operation_shortcuts_acceptance::native_regular_copy_undo_redo_survives_profile_reopen_without_original_source \
+            operation_history::resume_acceptance::native_history_resume_recovers_synced_prefix_after_process_exit \
+            operation_history::copy_publication_acceptance::native_history_finishes_synced_copy_with_offline_directories_after_consent \
+            operation_history::regular_move_acceptance::native_history_resumes_regular_move_after_explicit_consent \
+            operation_history::symlink_move_acceptance::native_history_resumes_raw_symlink_move_after_process_exit \
+            operation_history::restaging_acceptance::native_history_restages_only_after_explicit_confirmation \
+            operation_history::held_republish_acceptance::native_history_republishes_held_sources_only_after_confirmation \
+            operation_history::tree_copy_acceptance::native_history_resumes_directory_copy_after_process_exit \
+            operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit \
+            transfer_queue_acceptance::native_cut_paste_journals_local_and_external_cross_volume_items \
             transfer_queue_acceptance::native_batch_locates_verified_moved_projects \
             trash_restore_acceptance::native_trash_undo_locates_verified_restored_originals \
             selection::tests::saved_selection_restores_native_witnesses_and_rejects_changes_without_truncation \
@@ -372,8 +421,10 @@ jobs:
             tab_transfer_acceptance::native_moves_exact_tab_to_ready_window_without_losing_source \
             tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
             volumes::tests::native_devices_panel_reopen_does_not_open_a_location; do
+            case_state="$state_dir/$test_name"
+            mkdir -m 700 "$case_state"
             cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
-            GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test GIO_USE_VOLUME_MONITOR=unix \
+            XDG_STATE_HOME="$case_state" GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test GIO_USE_VOLUME_MONITOR=unix \
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               cargo test --locked "$test_name" -- --exact --ignored --nocapture
           done
@@ -490,7 +541,7 @@ jobs:
         working-directory: crates/jwm_files
         timeout-minutes: 3
         run: |
-          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 \
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES=5 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 JWM_FILE_FRESH_WINDOW_SCROLL_FRAMES=60 \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             cargo test --locked bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture
       - name: Trace first useful and committed listing paints at 10k and 100k

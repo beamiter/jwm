@@ -1,0 +1,10 @@
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=162.155 sort_ms=40.085 merge_ms=257.085 prefix_metadata_ms=0.060 tail_metadata_ms=773.830 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=215.023 sort_ms=41.261 merge_ms=263.435 prefix_metadata_ms=0.062 tail_metadata_ms=784.984 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=217.869 sort_ms=40.325 merge_ms=268.445 prefix_metadata_ms=0.068 tail_metadata_ms=787.979 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=223.025 sort_ms=40.524 merge_ms=278.524 prefix_metadata_ms=0.061 tail_metadata_ms=815.216 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=241.153 sort_ms=41.394 merge_ms=280.229 prefix_metadata_ms=0.063 tail_metadata_ms=819.569 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=239.451 sort_ms=41.868 merge_ms=270.674 prefix_metadata_ms=0.062 tail_metadata_ms=797.156 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=225.323 sort_ms=40.396 merge_ms=276.785 prefix_metadata_ms=0.064 tail_metadata_ms=803.174 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=238.564 sort_ms=41.605 merge_ms=261.677 prefix_metadata_ms=0.059 tail_metadata_ms=791.681 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=242.019 sort_ms=40.781 merge_ms=260.537 prefix_metadata_ms=0.060 tail_metadata_ms=791.174 prefix_rows=64 complete_rows=1000000 skipped=0
+files-list-scan enumerated=1000000 fallback_stats=0 enumerate_ms=268.199 sort_ms=41.413 merge_ms=274.849 prefix_metadata_ms=0.060 tail_metadata_ms=812.248 prefix_rows=64 complete_rows=1000000 skipped=0

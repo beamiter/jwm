@@ -1,7 +1,10 @@
 //! Create a sibling tar.gz from observed local files and directories.
 use crate::{
     COPY_BATCH_LIMIT, Cancellation, DirectoryHandle, FileEntry, FileIdentity, FileKind,
-    archive::archive_sibling_name,
+    archive::{
+        ArchiveOutputReceipt, ArchivePublication, ArchivePublicationEvidence, archive_sibling_name,
+        confirm_archive_output,
+    },
     copy::{Staging, content_observation, fd_path},
 };
 use flate2::{
@@ -152,7 +155,15 @@ fn publish_archive(
     entries: &[FileEntry],
     suffix: &str,
     cancel: &Cancellation,
-) -> io::Result<OsString> {
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    publication: ArchivePublication<'_>,
+) -> io::Result<ArchiveOutputReceipt> {
+    let output = fs::fstat(&stage.file)?;
+    let identity = FileIdentity {
+        device: output.st_dev,
+        inode: output.st_ino,
+    };
     let stem = if entries.len() == 1 {
         &entries[0].name
     } else {
@@ -161,9 +172,62 @@ fn publish_archive(
     for attempt in 1..=u16::MAX {
         check(cancel)?;
         let name = archive_sibling_name(stem, suffix, attempt);
+        if DirectoryHandle::open(displayed_parent)?.identity() != parent.identity() {
+            return Err(io::Error::other("归档目标目录发生变化"));
+        }
+        if let Some(checkpoint) = publication.checkpoint {
+            checkpoint(&name, identity)?;
+            check(cancel)?;
+            if DirectoryHandle::open(displayed_parent)?.identity() != parent.identity() {
+                return Err(io::Error::other("归档目标目录发生变化"));
+            }
+            for entry in entries {
+                parent.pin_listed_item(
+                    displayed_parent,
+                    &entry.name,
+                    observed(entry)?,
+                    entry.kind,
+                )?;
+            }
+        }
         match stage.publish(&name) {
-            Ok(()) => return Ok(name),
+            Ok(()) => {
+                let evidence = if publication.durable {
+                    match confirm_archive_output(
+                        parent,
+                        displayed_parent,
+                        &name,
+                        identity,
+                        FileKind::Regular,
+                    ) {
+                        Ok(()) => ArchivePublicationEvidence::Synced,
+                        Err(error) => ArchivePublicationEvidence::PublishedUnconfirmed(error),
+                    }
+                } else {
+                    ArchivePublicationEvidence::PublishedUnconfirmed(io::Error::other(
+                        "legacy compression has no namespace-sync receipt",
+                    ))
+                };
+                return Ok(ArchiveOutputReceipt {
+                    name,
+                    identity,
+                    evidence,
+                    staging_remains: None,
+                });
+            }
             Err(Errno::EXIST) => continue,
+            Err(error) if publication.durable => {
+                let staging_remains = std::fs::read_link(fd_path(&stage.file))
+                    .ok()
+                    .filter(|path| path.file_name() == Some(OsStr::new("payload")))
+                    .and_then(|path| path.parent().map(Path::to_owned));
+                return Ok(ArchiveOutputReceipt {
+                    name,
+                    identity,
+                    evidence: ArchivePublicationEvidence::PublicationUnconfirmed(error.into()),
+                    staging_remains,
+                });
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -181,6 +245,66 @@ pub fn create_tar_gz(
     entries: &[FileEntry],
     cancel: &Cancellation,
 ) -> io::Result<OsString> {
+    create_tar_gz_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: false,
+            checkpoint: None,
+        },
+    )
+    .map(|receipt| receipt.name)
+}
+
+/// Return exact publication and namespace-sync evidence for a new archive.
+pub fn create_tar_gz_durable(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+) -> io::Result<ArchiveOutputReceipt> {
+    create_tar_gz_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: None,
+        },
+    )
+}
+
+/// Persist each exact candidate after archive data sync and before publication.
+/// Checkpoint errors prevent publication and safely clean private staging.
+pub fn create_tar_gz_checkpointed(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+    checkpoint: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+) -> io::Result<ArchiveOutputReceipt> {
+    create_tar_gz_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: Some(checkpoint),
+        },
+    )
+}
+
+fn create_tar_gz_using(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+    publication: ArchivePublication<'_>,
+) -> io::Result<ArchiveOutputReceipt> {
     check(cancel)?;
     validate_selection(entries)?;
     let stage = Staging::create(parent).map_err(io::Error::other)?;
@@ -206,7 +330,15 @@ pub fn create_tar_gz(
     for entry in entries {
         parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
     }
-    publish_archive(stage, entries, ".tar.gz", cancel)
+    publish_archive(
+        stage,
+        entries,
+        ".tar.gz",
+        cancel,
+        parent,
+        displayed_parent,
+        publication,
+    )
 }
 
 const CRC32_TABLE: [u32; 256] = {
@@ -331,7 +463,9 @@ impl ZipWriter<'_> {
                     cancel: self.cancel,
                 };
                 let mut encoder = DeflateEncoder::new(&mut *self.out, Compression::fast());
-                let mut buf = [0u8; 32 * 1024];
+                // Directory recursion must not reserve a file's streaming
+                // buffer on every stack frame up to the supported depth.
+                let mut buf = vec![0u8; 32 * 1024];
                 loop {
                     check(self.cancel)?;
                     let n = source.read(&mut buf)?;
@@ -503,6 +637,66 @@ pub fn create_zip(
     entries: &[FileEntry],
     cancel: &Cancellation,
 ) -> io::Result<OsString> {
+    create_zip_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: false,
+            checkpoint: None,
+        },
+    )
+    .map(|receipt| receipt.name)
+}
+
+/// Return exact publication and namespace-sync evidence for a new archive.
+pub fn create_zip_durable(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+) -> io::Result<ArchiveOutputReceipt> {
+    create_zip_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: None,
+        },
+    )
+}
+
+/// Persist each exact candidate after archive data sync and before publication.
+/// Checkpoint errors prevent publication and safely clean private staging.
+pub fn create_zip_checkpointed(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+    checkpoint: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+) -> io::Result<ArchiveOutputReceipt> {
+    create_zip_using(
+        parent,
+        displayed_parent,
+        entries,
+        cancel,
+        ArchivePublication {
+            durable: true,
+            checkpoint: Some(checkpoint),
+        },
+    )
+}
+
+fn create_zip_using(
+    parent: &DirectoryHandle,
+    displayed_parent: &Path,
+    entries: &[FileEntry],
+    cancel: &Cancellation,
+    publication: ArchivePublication<'_>,
+) -> io::Result<ArchiveOutputReceipt> {
     check(cancel)?;
     validate_selection(entries)?;
     let mut stage = Staging::create(parent).map_err(io::Error::other)?;
@@ -528,7 +722,15 @@ pub fn create_zip(
     for entry in entries {
         parent.pin_listed_item(displayed_parent, &entry.name, observed(entry)?, entry.kind)?;
     }
-    publish_archive(stage, entries, ".zip", cancel)
+    publish_archive(
+        stage,
+        entries,
+        ".zip",
+        cancel,
+        parent,
+        displayed_parent,
+        publication,
+    )
 }
 
 #[cfg(test)]
@@ -687,5 +889,298 @@ mod tests {
             b"Hello ZIP world!\n".repeat(64)
         );
         assert_eq!(fs::read(out.join("empty.bin")).unwrap(), b"");
+    }
+
+    #[test]
+    fn durable_archive_publication_preserves_conflicts_and_exact_outputs() {
+        for zip in [false, true] {
+            let folder = Folder::new();
+            let held = DirectoryHandle::open(&folder.0).unwrap();
+            fs::write(folder.0.join("input.txt"), b"archive input bytes").unwrap();
+            let entries = folder.list();
+            let occupied = if zip {
+                "input.txt.zip"
+            } else {
+                "input.txt.tar.gz"
+            };
+            fs::write(folder.0.join(occupied), b"existing sibling").unwrap();
+            let receipt = if zip {
+                create_zip_durable(&held, &folder.0, &entries, &Cancellation::default())
+            } else {
+                create_tar_gz_durable(&held, &folder.0, &entries, &Cancellation::default())
+            }
+            .unwrap();
+            assert!(matches!(
+                receipt.evidence,
+                ArchivePublicationEvidence::Synced
+            ));
+            assert_ne!(receipt.name, OsStr::new(occupied));
+            assert_eq!(
+                fs::read(folder.0.join(occupied)).unwrap(),
+                b"existing sibling"
+            );
+            let stat = rustix::fs::statat(
+                &held.fd,
+                &receipt.name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .unwrap();
+            assert_eq!(
+                receipt.identity,
+                FileIdentity {
+                    device: stat.st_dev,
+                    inode: stat.st_ino
+                }
+            );
+            let extracted = crate::extract_archive_durable(
+                &held,
+                &folder.0,
+                &receipt.name,
+                receipt.identity,
+                &Cancellation::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                extracted.evidence,
+                ArchivePublicationEvidence::Synced
+            ));
+            assert_eq!(
+                fs::read(folder.0.join(&extracted.name).join("input.txt")).unwrap(),
+                b"archive input bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_archive_sync_failure_retains_published_names_and_source_bytes() {
+        for zip in [false, true] {
+            let folder = Folder::new();
+            let held = DirectoryHandle::open(&folder.0).unwrap();
+            fs::write(folder.0.join("input.txt"), b"source survives sync fault").unwrap();
+            let entries = folder.list();
+            let receipt = crate::archive::archive_sync_probe::with_failure(|| {
+                if zip {
+                    create_zip_durable(&held, &folder.0, &entries, &Cancellation::default())
+                } else {
+                    create_tar_gz_durable(&held, &folder.0, &entries, &Cancellation::default())
+                }
+            })
+            .unwrap();
+            assert!(matches!(
+                receipt.evidence,
+                ArchivePublicationEvidence::PublishedUnconfirmed(_)
+            ));
+            assert!(folder.0.join(&receipt.name).is_file());
+            let extracted = crate::archive::archive_sync_probe::with_failure(|| {
+                crate::extract_archive_durable(
+                    &held,
+                    &folder.0,
+                    &receipt.name,
+                    receipt.identity,
+                    &Cancellation::default(),
+                )
+            })
+            .unwrap();
+            assert!(matches!(
+                extracted.evidence,
+                ArchivePublicationEvidence::PublishedUnconfirmed(_)
+            ));
+            assert_eq!(
+                fs::read(folder.0.join(&extracted.name).join("input.txt")).unwrap(),
+                b"source survives sync fault"
+            );
+            assert_eq!(
+                fs::read(folder.0.join("input.txt")).unwrap(),
+                b"source survives sync fault"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_extraction_preserves_supported_deep_tree_limits() {
+        let folder = Folder::new();
+        let held = DirectoryHandle::open(&folder.0).unwrap();
+        let mut relative = PathBuf::from("tree");
+        fs::create_dir(folder.0.join(&relative)).unwrap();
+        for depth in 0..126 {
+            relative.push(format!("d{depth}"));
+            fs::create_dir(folder.0.join(&relative)).unwrap();
+        }
+        relative.push("payload");
+        fs::write(folder.0.join(&relative), b"deep tree bytes").unwrap();
+        let receipt =
+            create_zip_durable(&held, &folder.0, &folder.list(), &Cancellation::default()).unwrap();
+        let extracted = crate::extract_archive_durable(
+            &held,
+            &folder.0,
+            &receipt.name,
+            receipt.identity,
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            extracted.evidence,
+            ArchivePublicationEvidence::Synced
+        ));
+        assert_eq!(
+            fs::read(folder.0.join(extracted.name).join(relative)).unwrap(),
+            b"deep tree bytes"
+        );
+    }
+
+    #[test]
+    fn archive_checkpoints_precede_each_actual_publication_attempt() {
+        use std::cell::RefCell;
+        for zip in [false, true] {
+            let folder = Folder::new();
+            let held = DirectoryHandle::open(&folder.0).unwrap();
+            fs::write(folder.0.join("input.txt"), b"checkpoint payload").unwrap();
+            let selected = folder.list();
+            let candidates = RefCell::new(Vec::new());
+            let checkpoint = |name: &OsStr, identity: FileIdentity| {
+                let mut candidates = candidates.borrow_mut();
+                if candidates.is_empty() {
+                    assert!(
+                        !folder.0.join(name).exists(),
+                        "candidate is journaled before publication"
+                    );
+                    fs::write(folder.0.join(name), b"concurrent target").unwrap();
+                } else {
+                    assert!(!folder.0.join(name).exists());
+                }
+                candidates.push((name.to_owned(), identity));
+                Ok(())
+            };
+            let receipt = if zip {
+                create_zip_checkpointed(
+                    &held,
+                    &folder.0,
+                    &selected,
+                    &Cancellation::default(),
+                    &checkpoint,
+                )
+            } else {
+                create_tar_gz_checkpointed(
+                    &held,
+                    &folder.0,
+                    &selected,
+                    &Cancellation::default(),
+                    &checkpoint,
+                )
+            }
+            .unwrap();
+            assert!(matches!(
+                receipt.evidence,
+                ArchivePublicationEvidence::Synced
+            ));
+            let candidates = candidates.into_inner();
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(receipt.name, candidates[1].0);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|(_, identity)| *identity == receipt.identity)
+            );
+            assert_eq!(
+                fs::read(folder.0.join(&candidates[0].0)).unwrap(),
+                b"concurrent target"
+            );
+            let extracted_candidates = RefCell::new(Vec::new());
+            let extracted = crate::extract_archive_checkpointed(
+                &held,
+                &folder.0,
+                &receipt.name,
+                receipt.identity,
+                &Cancellation::default(),
+                &|name, identity| {
+                    let mut candidates = extracted_candidates.borrow_mut();
+                    assert!(!folder.0.join(name).exists());
+                    if candidates.is_empty() {
+                        fs::write(folder.0.join(name), b"concurrent extraction target").unwrap();
+                    }
+                    candidates.push((name.to_owned(), identity));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let candidates = extracted_candidates.into_inner();
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(extracted.name, candidates[1].0);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|(_, identity)| *identity == extracted.identity)
+            );
+            assert_eq!(
+                fs::read(folder.0.join(&candidates[0].0)).unwrap(),
+                b"concurrent extraction target"
+            );
+            assert_eq!(
+                fs::read(folder.0.join(extracted.name).join("input.txt")).unwrap(),
+                b"checkpoint payload"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_checkpoint_refusal_never_publishes_or_advances_the_candidate() {
+        use std::cell::Cell;
+        for zip in [false, true] {
+            let folder = Folder::new();
+            let held = DirectoryHandle::open(&folder.0).unwrap();
+            fs::write(folder.0.join("input.txt"), b"intact source").unwrap();
+            let selected = folder.list();
+            let calls = Cell::new(0);
+            let refuse = |_: &OsStr, _: FileIdentity| {
+                calls.set(calls.get() + 1);
+                Err(io::Error::other("injected checkpoint refusal"))
+            };
+            let failed = if zip {
+                create_zip_checkpointed(
+                    &held,
+                    &folder.0,
+                    &selected,
+                    &Cancellation::default(),
+                    &refuse,
+                )
+            } else {
+                create_tar_gz_checkpointed(
+                    &held,
+                    &folder.0,
+                    &selected,
+                    &Cancellation::default(),
+                    &refuse,
+                )
+            };
+            assert!(failed.is_err());
+            assert_eq!(calls.get(), 1);
+            assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+            let name = create_zip(&held, &folder.0, &selected, &Cancellation::default()).unwrap();
+            let stat =
+                rustix::fs::statat(&held.fd, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap();
+            calls.set(0);
+            let failed = crate::extract_archive_checkpointed(
+                &held,
+                &folder.0,
+                &name,
+                FileIdentity {
+                    device: stat.st_dev,
+                    inode: stat.st_ino,
+                },
+                &Cancellation::default(),
+                &refuse,
+            );
+            assert!(failed.is_err());
+            assert_eq!(
+                calls.get(),
+                1,
+                "a checkpoint failure cannot select another basename"
+            );
+            assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+            assert_eq!(
+                fs::read(folder.0.join("input.txt")).unwrap(),
+                b"intact source"
+            );
+        }
     }
 }

@@ -1,0 +1,15 @@
+test_empty_or_unexecuted_output_has_no_test_evidence (test_runner.EvidenceTests) ... ok
+test_python_skips_and_failures_are_visible (test_runner.EvidenceTests) ... ok
+test_report_replacement_preserves_complete_json (test_runner.EvidenceTests) ... ok
+test_rust_counts_accumulate_each_binary_and_preserve_ignored (test_runner.EvidenceTests) ... ok
+test_zero_executed_rust_tests_never_pass_acceptance (test_runner.EvidenceTests) ... Running core
+core: incomplete
+ok
+test_zero_executed_tests_never_pass_acceptance (test_runner.EvidenceTests) ... Running empty
+empty: incomplete
+ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.048s
+
+OK

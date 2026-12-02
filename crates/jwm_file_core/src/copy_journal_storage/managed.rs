@@ -4,6 +4,7 @@ use super::{
     invalid, open_dir, open_journal_at, private_error, read_slot, reserve_intent, slot_name,
     validate_intent,
 };
+use crate::scoped_flock::ScopedFlock;
 use rustix::{
     fd::OwnedFd,
     fs::{
@@ -39,9 +40,12 @@ fn same_dir(first: &Stat, second: &Stat) -> bool {
     first.st_dev == second.st_dev && first.st_ino == second.st_ino && private_dir(second)
 }
 
-fn locked(base: &DirectoryHandle, create: bool, operation: FlockOperation) -> io::Result<OwnedFd> {
-    let journal = open_journal_at(base, MANAGED, create)?;
-    fs::flock(&journal, operation)?;
+fn locked(
+    base: &DirectoryHandle,
+    create: bool,
+    operation: FlockOperation,
+) -> io::Result<ScopedFlock<OwnedFd>> {
+    let journal = ScopedFlock::lock(open_journal_at(base, MANAGED, create)?, operation)?;
     verify_named(&base.fd, MANAGED, &journal)?;
     Ok(journal)
 }
@@ -54,7 +58,9 @@ pub fn prepare_managed_copy_journal(
 ) -> io::Result<CopyJournalReservation> {
     validate_intent(&intent)?;
     let journal = locked(base, true, FlockOperation::NonBlockingLockShared)?;
-    reserve_intent(journal, intent, true)
+    let mut reservation = reserve_intent(&journal, intent)?;
+    reservation._managed_lock = Some(journal);
+    Ok(reservation)
 }
 
 /// Bounded inspection. No destination is opened and missing state is not created.
@@ -173,9 +179,8 @@ fn select_managed_slot(
     verify_named(&journal, &name, &dir)?;
     // Drop the lock, not the pin; final confirmation must independently lock
     // and revalidate both identities rather than upgrade or reuse this lock.
-    fs::flock(&journal, FlockOperation::Unlock)?;
     Ok(ManagedCopyJournalSelection {
-        journal,
+        journal: journal.unlock()?,
         dir,
         slot,
         artifacts: snapshot,
@@ -247,9 +252,11 @@ fn revalidate_unmounted(parent: &OwnedFd, name: &str, held: &OwnedFd) -> io::Res
     Ok(())
 }
 
-fn acquire_retired_root(base: &DirectoryHandle, operation: FlockOperation) -> io::Result<OwnedFd> {
-    let journal = unmounted_private_child(&base.fd, MANAGED)?;
-    fs::flock(&journal, operation)?;
+fn acquire_retired_root(
+    base: &DirectoryHandle,
+    operation: FlockOperation,
+) -> io::Result<ScopedFlock<OwnedFd>> {
+    let journal = ScopedFlock::lock(unmounted_private_child(&base.fd, MANAGED)?, operation)?;
     revalidate_unmounted(&base.fd, MANAGED, &journal)?;
     Ok(journal)
 }
@@ -328,9 +335,8 @@ pub fn select_managed_retired(base: &DirectoryHandle) -> io::Result<ManagedRetir
     let dir = unmounted_private_child(&journal, RETIRED)?;
     let expected = artifacts(&dir)?;
     revalidate_unmounted(&journal, RETIRED, &dir)?;
-    fs::flock(&journal, FlockOperation::Unlock)?;
     Ok(ManagedRetiredSelection {
-        journal,
+        journal: journal.unlock()?,
         dir,
         artifacts: expected,
     })

@@ -1,14 +1,13 @@
 //! Send mapped icon-grid rows to the thumbnail worker and paint on GTK.
 use crate::{
     drop_copy_ui::RowDragView,
-    preview_ui::image_format,
     row_model::FileRowModel,
     thumbnail_loader::{Loader, Request, VISIBLE_LIMIT},
     wake::Wake,
 };
 use futures_channel::mpsc::Receiver;
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_file_core::FileKind;
+use gtk4::{self as gtk, gdk, glib, prelude::*};
+use jwm_file_core::{FileKind, PreviewFormat};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -24,6 +23,7 @@ struct Tile {
     image: glib::WeakRef<gtk::Image>,
     row: glib::WeakRef<glib::Object>,
     fallback_icon: &'static str,
+    format: PreviewFormat,
     token: u64,
     done: bool,
 }
@@ -204,23 +204,15 @@ impl Thumbnails {
         }
     }
 
-    pub(super) fn attach_action(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
-        let action = gio::SimpleAction::new_stateful("grid-thumbnails", None, &true.to_variant());
-        let controller = Rc::downgrade(self);
-        action.connect_activate(move |action, _| {
-            let Some(controller) = controller.upgrade() else {
-                return;
-            };
-            let show = !controller.enabled.get();
-            controller.enabled.set(show);
-            action.set_state(&show.to_variant());
-            if show {
-                controller.schedule();
-            } else {
-                controller.reset();
-            }
-        });
-        window.add_action(&action);
+    pub(super) fn set_enabled(self: &Rc<Self>, enabled: bool) {
+        if self.enabled.replace(enabled) == enabled {
+            return;
+        }
+        if enabled {
+            self.schedule();
+        } else {
+            self.reset();
+        }
     }
 
     pub(super) fn bind(
@@ -229,6 +221,7 @@ impl Thumbnails {
         image: &gtk::Image,
         row: &glib::Object,
         fallback_icon: &'static str,
+        format: PreviewFormat,
     ) {
         let key = item.as_ptr() as usize;
         let token = self.next.get() + 1;
@@ -240,6 +233,7 @@ impl Thumbnails {
                 image: image.downgrade(),
                 row: row.downgrade(),
                 fallback_icon,
+                format,
                 token,
                 done: false,
             },
@@ -248,12 +242,21 @@ impl Thumbnails {
     }
 
     pub(super) fn unbind(self: &Rc<Self>, item: &gtk::ListItem) {
-        if self
-            .tiles
-            .borrow_mut()
-            .remove(&(item.as_ptr() as usize))
-            .is_some()
-        {
+        let (removed, empty) = {
+            let mut tiles = self.tiles.borrow_mut();
+            let removed = tiles.remove(&(item.as_ptr() as usize)).is_some();
+            (removed, tiles.is_empty())
+        };
+        if !removed {
+            return;
+        }
+        if empty {
+            // No row remains eligible. Retire wanted work immediately so later
+            // non-image scrolling needs no thumbnail tick or queued draw.
+            if let Some(loader) = self.loader.borrow().as_ref() {
+                loader.clear();
+            }
+        } else {
             self.schedule();
         }
     }
@@ -277,6 +280,9 @@ impl Thumbnails {
     }
 
     fn schedule(self: &Rc<Self>) {
+        if !self.enabled.get() || self.tiles.try_borrow().is_ok_and(|tiles| tiles.is_empty()) {
+            return;
+        }
         let Some(grid) = self.grid.upgrade().filter(|grid| grid.is_mapped()) else {
             return;
         };
@@ -342,7 +348,7 @@ impl Thumbnails {
                                     path: browser.path().clone(),
                                     name: entry.name.clone(),
                                     identity: entry.identity?,
-                                    format: image_format(Path::new(&entry.name))?,
+                                    format: tile.format,
                                     size: EDGE as u32,
                                 },
                             ))

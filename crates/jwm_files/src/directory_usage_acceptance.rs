@@ -231,7 +231,13 @@ fn native_properties_measure_nested_directory_without_following_links() {
     // FileManager1 properties requests have no pre-existing browser identity.
     // Their metadata lookup must still bind the later calculation to that
     // same directory instead of accepting a replacement at the displayed path.
-    assert!(crate::properties_ui::show(&app, None, &folder, None));
+    assert!(crate::properties_ui::show(
+        &app,
+        None,
+        &folder,
+        None,
+        buffer.operations(&fixture.0)
+    ));
     until(
         || {
             properties(&app).is_some_and(|panel| {

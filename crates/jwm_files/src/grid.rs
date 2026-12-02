@@ -7,7 +7,10 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::FileKind;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
 
 #[derive(Clone, Copy)]
 struct ZoomLevel {
@@ -42,22 +45,37 @@ const ZOOM_LEVELS: [ZoomLevel; 3] = [
         label: "150%",
     },
 ];
+const _: () = assert!(
+    ZOOM_LEVELS[0].tile_height != ZOOM_LEVELS[1].tile_height
+        && ZOOM_LEVELS[0].tile_height != ZOOM_LEVELS[2].tile_height
+        && ZOOM_LEVELS[1].tile_height != ZOOM_LEVELS[2].tile_height
+);
 
 fn spec(level: u8) -> ZoomLevel {
     ZOOM_LEVELS[usize::from(level.min(2))]
 }
 
+fn tile_label(tile: &gtk::Box) -> Option<gtk::Label> {
+    // A row menu can be parented to the tile after the label.
+    tile.first_child()?.next_sibling().and_downcast()
+}
+
 fn apply_tile_zoom(tile: &gtk::Box, level: u8) {
     let z = spec(level);
-    tile.set_size_request(-1, z.tile_height);
+    // Each level has a distinct height. Setup and recycled binds share
+    // this layout, so the height also records the last applied zoom.
+    if tile.height_request() == z.tile_height {
+        return;
+    }
     if let Some(image) = tile.first_child().and_downcast::<gtk::Image>() {
         image.set_pixel_size(z.icon_px);
         image.set_size_request(z.edge, z.edge);
     }
-    if let Some(label) = tile.last_child().and_downcast::<gtk::Label>() {
+    if let Some(label) = tile_label(tile) {
         label.set_width_chars(z.label_width);
         label.set_max_width_chars(z.label_width + 2);
     }
+    tile.set_size_request(-1, z.tile_height);
 }
 
 #[derive(Clone)]
@@ -69,11 +87,11 @@ pub(crate) struct GridZoom {
 impl GridZoom {
     fn set(&self, level: u8, indicator: Option<&gtk::Button>) {
         let clamped = level.min((ZOOM_LEVELS.len() - 1) as u8);
-        self.level.set(clamped);
+        let changed = self.level.replace(clamped) != clamped;
         if let Some(button) = indicator {
             button.set_label(spec(clamped).label);
         }
-        if let Some(view) = self.view.upgrade() {
+        if changed && let Some(view) = self.view.upgrade() {
             let mut child = view.first_child();
             while let Some(cell) = child {
                 child = cell.next_sibling();
@@ -124,21 +142,124 @@ impl GridZoom {
     }
 }
 
+struct PendingGrid {
+    reveal: Rc<crate::RevealWidget>,
+    browser: RowDragView,
+    rows: Rc<FolderRowTargets>,
+}
+
+pub(crate) struct GridInitializer {
+    view: glib::WeakRef<gtk::GridView>,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+    model: glib::WeakRef<FileRowModel>,
+    zoom_level: Rc<Cell<u8>>,
+    action: gio::SimpleAction,
+    thumbnails: Rc<RefCell<Weak<Thumbnails>>>,
+    pending: RefCell<Option<PendingGrid>>,
+}
+
+impl GridInitializer {
+    pub(crate) fn initialize(&self) {
+        // Take the setup before GTK calls: synchronous factory/action
+        // notifications may activate this same initializer again.
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let (Some(view), Some(_window), Some(model)) = (
+            self.view.upgrade(),
+            self.window.upgrade(),
+            self.model.upgrade(),
+        ) else {
+            return;
+        };
+        let (thumbnails, receive) = Thumbnails::new(&model, pending.browser.clone());
+        thumbnails.set_enabled(
+            self.action
+                .state()
+                .and_then(|value| value.get::<bool>())
+                .unwrap_or(true),
+        );
+        *self.thumbnails.borrow_mut() = Rc::downgrade(&thumbnails);
+        crate::row_context::install_grid(&view, &model, pending.browser, pending.rows.clone());
+        crate::grid_tooltips::install(&view, pending.rows.clone());
+        let factory = row_factory(
+            pending.reveal,
+            pending.rows,
+            self.zoom_level.clone(),
+            thumbnails.clone(),
+        );
+        thumbnails.attach_grid(&view, receive);
+        view.set_factory(Some(&factory));
+    }
+}
+
 pub(crate) fn new(
     window: &gtk::ApplicationWindow,
     selection: &gtk::MultiSelection,
     model: &FileRowModel,
     reveal: Rc<crate::RevealWidget>,
     browser: RowDragView,
-    targets: Option<Rc<FolderRowTargets>>,
-) -> (gtk::GridView, GridZoom) {
+    rows: Rc<FolderRowTargets>,
+) -> (gtk::GridView, GridZoom, GridInitializer) {
     let zoom_level = Rc::new(Cell::new(DEFAULT_ZOOM));
-    let (thumbnails, receive) = Thumbnails::new(model, browser.clone());
+    let view = gtk::GridView::builder()
+        .model(selection)
+        .min_columns(1)
+        .max_columns(12)
+        .single_click_activate(false)
+        .build();
+    let thumbnails = Rc::new(RefCell::new(Weak::<Thumbnails>::new()));
+    let action = gio::SimpleAction::new_stateful("grid-thumbnails", None, &true.to_variant());
+    action.connect_activate({
+        let thumbnails = thumbnails.clone();
+        move |action, _| {
+            let enabled = !action
+                .state()
+                .and_then(|value| value.get::<bool>())
+                .unwrap_or(true);
+            action.set_state(&enabled.to_variant());
+            // State observers may initialize the grid synchronously. Use the
+            // current weak slot after the notification, without retaining a view.
+            let enabled = action
+                .state()
+                .and_then(|value| value.get::<bool>())
+                .unwrap_or(true);
+            let controller = thumbnails.borrow().upgrade();
+            if let Some(controller) = controller {
+                controller.set_enabled(enabled);
+            }
+        }
+    });
+    window.add_action(&action);
+    let initializer = GridInitializer {
+        view: view.downgrade(),
+        window: window.downgrade(),
+        model: model.downgrade(),
+        zoom_level: zoom_level.clone(),
+        action,
+        thumbnails,
+        pending: RefCell::new(Some(PendingGrid {
+            reveal,
+            browser,
+            rows,
+        })),
+    };
+    let zoom = GridZoom {
+        level: zoom_level,
+        view: view.downgrade(),
+    };
+    (view, zoom, initializer)
+}
+
+fn row_factory(
+    reveal: Rc<crate::RevealWidget>,
+    rows: Rc<FolderRowTargets>,
+    zoom_level: Rc<Cell<u8>>,
+    thumbnails: Rc<Thumbnails>,
+) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup({
-        let targets = targets.clone();
-        let model = model.downgrade();
-        let browser = browser.clone();
+        let rows = rows.clone();
         let zoom_level = zoom_level.clone();
         move |_, object| {
             let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
@@ -159,39 +280,29 @@ pub(crate) fn new(
             label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             tile.append(&label);
             apply_tile_zoom(&tile, zoom_level.get());
-            if let Some(targets) = &targets {
-                targets.setup(item, &tile);
-            }
-            if let Some(model) = model.upgrade() {
-                crate::row_context::install(tile.upcast_ref(), item, &model, browser.clone());
-            }
+            rows.setup(item, &tile);
             item.set_child(Some(&tile));
         }
     });
     factory.connect_unbind({
-        let (targets, thumbnails) = (targets.clone(), thumbnails.clone());
+        let (rows, thumbnails) = (rows.clone(), thumbnails.clone());
         move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
                 }
                 thumbnails.unbind(item);
-                if let Some(targets) = &targets {
-                    targets.unbind(item);
-                }
+                rows.unbind(item);
             }
         }
     });
     factory.connect_teardown({
-        let targets = targets.clone();
         move |_, object| {
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
                 }
-                if let Some(targets) = &targets {
-                    targets.teardown(item);
-                }
+                rows.teardown(item);
             }
         }
     });
@@ -223,31 +334,92 @@ pub(crate) fn new(
             crate::row_model::bind_cut_visual(tile.upcast_ref(), &shown.path);
             if let Some(image) = tile.first_child().and_downcast::<gtk::Image>() {
                 shown.icon.apply(&image);
-                if shown.kind == FileKind::Regular {
-                    thumbnails.bind(item, &image, row.upcast_ref(), shown.icon.name);
+                if shown.kind == FileKind::Regular
+                    && let Some(format) = crate::preview_ui::image_format(&shown.path)
+                {
+                    thumbnails.bind(item, &image, row.upcast_ref(), shown.icon.name, format);
+                } else {
+                    thumbnails.unbind(item);
                 }
             }
-            if let Some(text) = tile.last_child().and_downcast::<gtk::Label>() {
+            if let Some(text) = tile_label(&tile) {
                 text.set_text(&shown.name);
             }
-            tile.set_tooltip_text(Some(&shown.name));
             if reveal.position.get() == Some(item.position()) {
                 reveal.grid_item.set(Some(item));
             }
         }
     });
-    let view = gtk::GridView::builder()
-        .model(selection)
-        .factory(&factory)
-        .min_columns(1)
-        .max_columns(12)
-        .single_click_activate(false)
-        .build();
-    thumbnails.attach_action(window);
-    thumbnails.attach_grid(&view, receive);
-    let zoom = GridZoom {
-        level: zoom_level,
-        view: view.downgrade(),
-    };
-    (view, zoom)
+    factory
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display and session bus"]
+    fn deferred_grid_keeps_shared_model_action_state_zoom_and_reentrant_activation() {
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.DeferredGridAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::new(&app);
+        let model = FileRowModel::new();
+        let selection = gtk::MultiSelection::new(Some(model.clone()));
+        let (view, zoom, initializer) = new(
+            &window,
+            &selection,
+            &model,
+            Rc::new(crate::RevealWidget::default()),
+            Rc::new(RefCell::new(Weak::new())),
+            Rc::new(FolderRowTargets::default()),
+        );
+        let initializer = Rc::new(initializer);
+        window.set_child(Some(&view));
+        assert!(view.factory().is_none());
+        assert_eq!(view.model().as_ref(), Some(selection.upcast_ref()));
+        let action = window
+            .lookup_action("grid-thumbnails")
+            .unwrap()
+            .downcast::<gio::SimpleAction>()
+            .unwrap();
+        action.activate(None);
+        assert_eq!(
+            action.state().and_then(|value| value.get::<bool>()),
+            Some(false)
+        );
+        zoom.set(2, None);
+        let notifications = Rc::new(Cell::new(0));
+        let handler = view.connect_factory_notify({
+            let initializer = initializer.clone();
+            let action = action.clone();
+            let notifications = notifications.clone();
+            move |_| {
+                notifications.set(notifications.get() + 1);
+                initializer.initialize();
+                action.activate(None);
+            }
+        });
+        initializer.initialize();
+        let factory = view.factory().unwrap();
+        assert_eq!(notifications.get(), 1);
+        assert_eq!(
+            action.state().and_then(|value| value.get::<bool>()),
+            Some(true)
+        );
+        assert_eq!(
+            window.lookup_action("grid-thumbnails").as_ref(),
+            Some(action.upcast_ref())
+        );
+        assert_eq!(view.model().as_ref(), Some(selection.upcast_ref()));
+        assert_eq!(zoom.level.get(), 2);
+        initializer.initialize();
+        assert_eq!(view.factory().as_ref(), Some(&factory));
+        assert_eq!(notifications.get(), 1);
+        view.disconnect(handler);
+        window.destroy();
+    }
 }

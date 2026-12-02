@@ -209,10 +209,17 @@ impl FolderRowTargets {
         self.unbind(item);
     }
 
-    fn at(&self, list: &gtk::Widget, x: f64, y: f64) -> Option<gtk::ListItem> {
+    pub(super) fn at(&self, list: &gtk::Widget, x: f64, y: f64) -> Option<gtk::ListItem> {
+        let hit = list.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        self.row_ancestor(list, &hit)
+    }
+
+    // Keep coordinate hit testing identical for drag-and-drop: only the picked
+    // widget and its ancestors can identify the registered item child.
+    fn row_ancestor(&self, view: &gtk::Widget, descendant: &gtk::Widget) -> Option<gtk::ListItem> {
         let rows = self.rows.borrow();
-        let mut hit = list.pick(x, y, gtk::PickFlags::DEFAULT)?;
-        while &hit != list {
+        let mut hit = descendant.clone();
+        while &hit != view {
             if let Some(item) = rows
                 .get(&(hit.as_ptr() as usize))
                 .and_then(glib::WeakRef::upgrade)
@@ -223,6 +230,45 @@ impl FolderRowTargets {
             hit = hit.parent()?;
         }
         None
+    }
+
+    /// Locate an already-realized row from a focused descendant. GTK can focus
+    /// the internal cell containing the registered child rather than the child
+    /// itself; handle that direct-parent case without reading the data model.
+    pub(super) fn for_widget(
+        &self,
+        view: &gtk::Widget,
+        focused: &gtk::Widget,
+    ) -> Option<gtk::ListItem> {
+        if focused == view || !focused.is_ancestor(view) {
+            return None;
+        }
+        if let Some(item) = self.row_ancestor(view, focused) {
+            return Some(item);
+        }
+        self.rows.borrow().iter().find_map(|(key, weak)| {
+            let item = weak.upgrade()?;
+            let child = item.child()?;
+            (child.as_ptr() as usize == *key && child.parent().as_ref() == Some(focused))
+                .then_some(item)
+        })
+    }
+
+    /// Search only currently realized cells, never all model positions. Callers
+    /// must still compare the item's object against the active model's object.
+    pub(super) fn realized_position(
+        &self,
+        view: &gtk::Widget,
+        position: u32,
+    ) -> Option<gtk::ListItem> {
+        self.rows.borrow().iter().find_map(|(key, weak)| {
+            let item = weak.upgrade()?;
+            let child = item.child()?;
+            (item.position() == position
+                && child.as_ptr() as usize == *key
+                && child.is_ancestor(view))
+            .then_some(item)
+        })
     }
 
     fn set_highlight(item: &gtk::ListItem, active: bool) {

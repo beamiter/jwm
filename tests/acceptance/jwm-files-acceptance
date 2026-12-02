@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Run existing JWM Files acceptance suites and preserve their evidence scope."""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+RUST_TEST = ["bash", "scripts/test.sh"]
+SUITES = {
+    "core": {
+        "command": RUST_TEST + ["--manifest-path", "crates/jwm_file_core/Cargo.toml", "--all-targets", "--", "--nocapture"],
+        "scope": "isolated-filesystem",
+        "coverage": "Core operation, journal, identity, cancellation, archive and preview regressions. Ignored mounted-volume checks remain unexecuted.",
+    },
+    "index": {
+        "command": RUST_TEST + ["--manifest-path", "crates/jwm_file_index/Cargo.toml", "--all-targets", "--", "--nocapture"],
+        "scope": "isolated-filesystem",
+        "coverage": "Existing index consistency and query regressions.",
+    },
+    "operations": {
+        "command": RUST_TEST + ["--manifest-path", "crates/jwm_file_ops/Cargo.toml", "--all-targets", "--", "--nocapture"],
+        "scope": "isolated-operation-store",
+        "coverage": "Durable operation history, replay, process exit and local executor invariants. Physical storage faults remain separate.",
+    },
+    "defaults": {
+        "command": [sys.executable, "crates/jwm_files/tests/default-handler-regression.py"],
+        "scope": "isolated-profile",
+        "coverage": "Existing private HOME/XDG default association lifecycle and interrupted recovery suite.",
+    },
+    "preview-driver": {
+        "command": [sys.executable, "tests/acceptance/jwm-files-acceptance", "--run-preview-driver"],
+        "scope": "isolated-driver",
+        "coverage": "Preview evidence readers and scripted gesture driver regressions using fixtures and mocks.",
+    },
+    "permissions-owner": {
+        "command": RUST_TEST + ["--manifest-path", "crates/jwm_file_core/Cargo.toml", "--lib", "permissions::", "--", "--include-ignored", "--nocapture", "--test-threads=1"],
+        "scope": "unprivileged-isolated-filesystem",
+        "coverage": "Owner-only real mode-0000 fallback and deterministic identity replacement races. Requires uid != 0 and zero effective capabilities.",
+    },
+}
+PROFILES = {"isolated": tuple(SUITES), "security": ("core", "operations", "permissions-owner", "defaults"), "quick": ("defaults", "preview-driver")}
+RELEASE_GATES = [
+    {"id": "random-faults", "status": "unverified", "required_runs": 10000, "observed_runs": 0},
+    {"id": "concurrent-races", "status": "unverified", "required_runs": 1000, "observed_runs": 0},
+    {"id": "recovery-cycles", "status": "unverified", "required_runs": 1000, "observed_runs": 0},
+    {"id": "desktop-matrix", "status": "unverified", "required_environments": ["GNOME Wayland", "GNOME X11", "Plasma Wayland", "Plasma X11", "XFCE", "JWM direct DRM/KMS"]},
+    {"id": "stability", "status": "unverified", "required_hours": [24, 72]},
+]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def git(*arguments):
+    result = subprocess.run(["git", *arguments], cwd=REPOSITORY, capture_output=True, text=True, check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def rust_versions(toolchain):
+    versions = {}
+    for tool in ("rustc", "cargo"):
+        try:
+            completed = subprocess.run([tool, "+" + toolchain, "--version"], cwd=REPOSITORY,
+                                       capture_output=True, text=True, check=False, timeout=10)
+            versions[tool] = {"exit_code": completed.returncode,
+                              "output": (completed.stdout + completed.stderr).strip()}
+        except (OSError, subprocess.TimeoutExpired) as error:
+            versions[tool] = {"error": str(error)}
+    return versions
+
+
+def source_hashes(suite_names):
+    roots = {"scripts/test.sh"}
+    if any(name in suite_names for name in ("core", "index", "operations", "permissions-owner")):
+        roots.add("crates/jwm_file_core")
+    if "index" in suite_names:
+        roots.add("crates/jwm_file_index")
+    if "operations" in suite_names:
+        roots.add("crates/jwm_file_ops")
+    if "defaults" in suite_names:
+        roots.update(("crates/jwm_files/scripts", "crates/jwm_files/data",
+                      "crates/jwm_files/tests/test-default-handler.py",
+                      "crates/jwm_files/tests/test-session-choice.py",
+                      "crates/jwm_files/tests/default-handler-regression.py",
+                      "scripts/set-jwm-defaults.py", "bridge/dist/jwm-player.desktop",
+                      "bridge/dist/jwm-video.desktop", "crates/jwm_apps/dist/org.jwm.Notes.desktop",
+                      "crates/jwm_apps/dist/org.jwm.ImageViewer.desktop"))
+    if "preview-driver" in suite_names:
+        roots.add("crates/jwm_files/tests")
+    paths = git("ls-files", "--cached", "--others", "--exclude-standard", *sorted(roots))
+    if paths is None:
+        return {}
+    names = set(paths.splitlines())
+    names.update(("tests/acceptance/jwm-files-acceptance", "tests/acceptance/test_runner.py"))
+    return {name: hashlib.sha256((REPOSITORY / name).read_bytes()).hexdigest()
+            for name in sorted(names) if (REPOSITORY / name).is_file()}
+
+
+def atomic_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=".files-acceptance-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(payload, output, indent=2, ensure_ascii=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def rust_counts(log):
+    totals = Counter()
+    for match in re.finditer(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", log):
+        totals.update(dict(zip(("passed", "failed", "ignored", "measured", "filtered_out"), map(int, match.groups()))))
+    return dict(totals)
+
+
+def python_counts(log):
+    matches = re.findall(r"Ran (\d+) tests? in", log)
+    if not matches:
+        return {}
+    counts = {"tests_run": sum(map(int, matches))}
+    for name in ("failures", "errors", "skipped", "expected failures", "unexpected successes"):
+        values = re.findall(re.escape(name) + r"=(\d+)", log)
+        if values:
+            counts[name.replace(" ", "_")] = sum(map(int, values))
+    return counts
+
+
+def permission_precondition():
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+    if os.geteuid() == 0 or int(status["CapEff"].strip(), 16):
+        return "An ordinary file owner with zero effective capabilities is required to exercise ACCESS."
+    return None
+
+
+def run_suite(name, definition, directory, environment):
+    command = list(definition["command"])
+    record = {"id": name, "validation_scope": definition["scope"], "coverage": definition["coverage"], "command": command, "started_at_utc": now()}
+    if name == "permissions-owner":
+        reason = permission_precondition()
+        if reason:
+            record.update(outcome="blocked", reason=reason, test_counts={})
+            return record
+    detail_path = directory / (name + ".details.json")
+    if name == "defaults":
+        command += ["--json-report", str(detail_path)]
+    record["command"] = command
+    log_path = directory / (name + ".log")
+    started = time.monotonic()
+    print(f"Running {name}", flush=True)
+    try:
+        with log_path.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command, cwd=REPOSITORY, env=environment, stdout=output, stderr=subprocess.STDOUT, umask=0o022)
+            try:
+                code = process.wait()
+            except KeyboardInterrupt:
+                process.terminate()
+                process.wait()
+                raise
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        counts = rust_counts(log) if command[:len(RUST_TEST)] == RUST_TEST else python_counts(log)
+        record.update(exit_code=code, outcome="passed" if code == 0 else "failed", test_counts=counts)
+        if name == "defaults" and detail_path.exists():
+            details = json.loads(detail_path.read_text())
+            record.update(outcome=details["outcome"] if code == 0 else "failed", test_counts=details["summary"], details=str(detail_path))
+        if name == "permissions-owner" and counts.get("passed", 0) != 10 and record["outcome"] == "passed":
+            record.update(outcome="incomplete", reason="The owner acceptance suite must execute all 10 permission tests.")
+        executed = counts.get("tests_run", counts.get("passed", 0) + counts.get("failed", 0))
+        if executed == 0 and record["outcome"] == "passed":
+            record.update(outcome="incomplete", reason="The command reported no recognizable executed test counts.")
+        if any(counts.get(key, 0) for key in ("skipped", "expected_failures", "unexpected_successes")) and record["outcome"] == "passed":
+            record.update(outcome="incomplete", reason="The suite skipped checks or reported expected failures or unexpected successes.")
+        record.update(log=str(log_path), log_sha256=hashlib.sha256(log_path.read_bytes()).hexdigest())
+    except OSError as error:
+        record.update(outcome="blocked", reason=str(error), test_counts={})
+    record.update(duration_seconds=round(time.monotonic() - started, 6), finished_at_utc=now())
+    print(f"{name}: {record['outcome']}", flush=True)
+    return record
+
+
+def preview_driver_tests():
+    # unittest discovery ignores the existing hyphenated filenames. Load each
+    # source explicitly so a successful empty discovery cannot imply coverage.
+    tests = REPOSITORY / "crates/jwm_files/tests"
+    sys.path.insert(0, str(tests))
+    suite = unittest.TestSuite()
+    for path in sorted(tests.glob("test-preview-*.py")):
+        name = path.stem.replace("-", "_")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.testsRun > 0 and result.wasSuccessful() else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=PROFILES, default="isolated")
+    parser.add_argument("--suite", choices=SUITES, action="append", help="run only selected suites from the profile")
+    parser.add_argument("--json-report", type=Path)
+    parser.add_argument("--toolchain", default="stable", help="explicit installed Rust toolchain, recorded in report")
+    parser.add_argument("--list", action="store_true", help="print commands without running them")
+    arguments = parser.parse_args()
+    names = arguments.suite or PROFILES[arguments.profile]
+    if any(name not in PROFILES[arguments.profile] for name in names):
+        parser.error("Selected suite is outside the selected profile")
+    if arguments.list:
+        print(json.dumps({"schema_version": 1, "profile": arguments.profile, "suites": {name: SUITES[name] for name in names}}, indent=2))
+        return 0
+    if arguments.json_report is None:
+        parser.error("--json-report is required when executing suites")
+    report_path = arguments.json_report.resolve()
+    directory = report_path.with_name(report_path.stem + ".logs")
+    directory.mkdir(parents=True, exist_ok=True)
+    before = git("rev-parse", "HEAD")
+    sources_before = source_hashes(names)
+    report = {"schema_version": 1, "tool": "jwm-files-acceptance", "profile": arguments.profile, "started_at_utc": now(), "git_commit": before, "source_sha256": sources_before, "git_status_before": git("status", "--porcelain"), "runtime": {"platform": platform.platform(), "python": platform.python_version(), "effective_uid": os.geteuid(), "rust_toolchain": arguments.toolchain, "child_umask": "0022", "rust_versions": rust_versions(arguments.toolchain)}, "suites": [], "release_gates": RELEASE_GATES, "release_outcome": "unverified", "limits": ["Passing isolated suites establishes only the stated coverage.", "Cross-device tests may return early when /tmp and /dev/shm are unavailable or share a device. Their Rust counts alone do not prove cross-device execution.", "Deterministic unit fault hooks do not establish randomized process-crash or storage-disconnect acceptance counts.", "Ignored mounted-volume and native GTK tests require their existing separate disposable test fixtures."]}
+    environment = os.environ.copy()
+    environment["RUSTUP_TOOLCHAIN"] = arguments.toolchain
+    with tempfile.TemporaryDirectory(prefix="jwm-files-acceptance-") as temporary:
+        fixture = Path(temporary)
+        for variable, child in (("TMPDIR", "tmp"), ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"), ("XDG_RUNTIME_DIR", "runtime")):
+            path = fixture / child
+            path.mkdir(mode=0o700)
+            environment[variable] = str(path)
+        environment.update(DISPLAY="", WAYLAND_DISPLAY="", DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(fixture / "unavailable-bus"))
+        for name in dict.fromkeys(names):
+            report["suites"].append(run_suite(name, SUITES[name], directory, environment))
+            atomic_json(report_path, report)
+    report["finished_at_utc"] = now()
+    report["git_commit_after"] = git("rev-parse", "HEAD")
+    outcomes = Counter(record["outcome"] for record in report["suites"])
+    report["summary"] = dict(outcomes)
+    report["outcome"] = "passed" if outcomes == {"passed": len(report["suites"])} else "failed" if outcomes["failed"] else "incomplete"
+    sources_after = source_hashes(names)
+    report["source_files_changed_during_run"] = sorted(name for name in sources_before.keys() | sources_after.keys() if sources_before.get(name) != sources_after.get(name))
+    if before != report["git_commit_after"] or report["source_files_changed_during_run"]:
+        report.update(outcome="incomplete", source_changed_during_run=True)
+    atomic_json(report_path, report)
+    print(f"Acceptance {report['outcome']}; report {report_path}; full release {report['release_outcome']}")
+    return 0 if report["outcome"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(preview_driver_tests() if sys.argv[1:] == ["--run-preview-driver"] else main())

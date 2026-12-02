@@ -32,6 +32,46 @@ impl Drop for Fixture {
     }
 }
 
+fn operation_clipboard(fixture: &Fixture) -> copy_ui::CopyBuffer {
+    copy_ui::ClipboardState::with_operations(crate::copy_operations::Client::for_profile(
+        &fixture.0,
+        Some(fixture.0.join("operation-state")),
+    ))
+}
+
+fn operation_records(fixture: &Fixture) -> Vec<jwm_file_ops::OperationRecord> {
+    let root = jwm_file_core::open_files_operation_state_root(
+        Some(&fixture.0),
+        Some(&fixture.0.join("operation-state")),
+        false,
+    )
+    .unwrap();
+    jwm_file_ops::OperationStore::open_existing(&root)
+        .unwrap()
+        .unwrap()
+        .list(jwm_file_ops::OperationId(0), 100)
+        .unwrap()
+}
+
+fn reopened_batch_review(
+    fixture: &Fixture,
+    id: jwm_file_ops::OperationId,
+) -> jwm_file_ops::RenameBatchReview {
+    let root = jwm_file_core::open_files_operation_state_root(
+        Some(&fixture.0),
+        Some(&fixture.0.join("operation-state")),
+        false,
+    )
+    .unwrap();
+    let store = jwm_file_ops::OperationStore::open_existing(&root)
+        .unwrap()
+        .unwrap();
+    jwm_file_ops::OperationService::new(store)
+        .inspect_rename_batch(id)
+        .unwrap()
+        .expect("durable batch membership survives a fresh service")
+}
+
 fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     let mut found = vec![widget.clone()];
     let mut child = widget.first_child();
@@ -164,7 +204,7 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
         &source,
         &fixture.0,
         &[],
-        &copy_ui::CopyBuffer::default(),
+        &operation_clipboard(&fixture),
     );
     let browser = app.active_window().unwrap();
     let selection = primary_selection(&browser);
@@ -305,6 +345,126 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
     assert_eq!(identity(&folder), original_identities[1]);
     assert_eq!(identity(&link_target), original_identities[2]);
     assert_eq!(identity(&folder_target), conflict_identity);
+    let records = operation_records(&fixture);
+    assert_eq!(
+        records.len(),
+        4,
+        "one group root and three attempted members"
+    );
+    let root_record = records
+        .iter()
+        .find(|record| record.intent.kind == jwm_file_ops::OperationKind::BatchRename)
+        .unwrap();
+    let review = reopened_batch_review(&fixture, root_record.id);
+    assert_eq!(review.root, *root_record);
+    assert_eq!(review.members.len(), 3);
+    assert!(
+        review
+            .members
+            .iter()
+            .all(|member| member.operation.is_some())
+    );
+    assert_eq!(
+        review
+            .members
+            .iter()
+            .filter(|member| member.operation.as_ref().unwrap().state
+                == jwm_file_ops::OperationState::Completed)
+            .count(),
+        2
+    );
+    for member in &review.members {
+        let operation = member.operation.as_ref().unwrap();
+        assert_eq!(operation.intent.sources[0], member.member.source);
+        assert_eq!(
+            operation.intent.destination.as_ref().unwrap().name.as_ref(),
+            Some(&member.member.target)
+        );
+        assert!(records.iter().any(|record| record == operation));
+    }
+    assert_eq!(
+        records
+            .iter()
+            .filter(
+                |record| record.intent.kind == jwm_file_ops::OperationKind::Rename
+                    && record.state == jwm_file_ops::OperationState::Completed
+            )
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(
+                |record| record.intent.kind == jwm_file_ops::OperationKind::Rename
+                    && record.state == jwm_file_ops::OperationState::Failed
+            )
+            .count(),
+        1
+    );
+    for (old, target) in [
+        (raw_name, raw_target_name),
+        (
+            OsStr::new("draft folder"),
+            OsStr::new("done-final folder-v2"),
+        ),
+        (OsStr::new("draft-link"), OsStr::new("done-final-link-v2")),
+    ] {
+        let record = records
+            .iter()
+            .find(|record| {
+                record.intent.kind == jwm_file_ops::OperationKind::Rename
+                    && record.intent.sources[0].path == source.join(old)
+            })
+            .unwrap();
+        assert_eq!(record.intent.kind, jwm_file_ops::OperationKind::Rename);
+        assert_eq!(
+            record.intent.destination.as_ref().unwrap().name.as_deref(),
+            Some(target)
+        );
+        assert_eq!(
+            record.intent.destination.as_ref().unwrap().directory.path,
+            source
+        );
+    }
+    gtk::prelude::WidgetExt::activate_action(&browser, "win.operation-history", None).unwrap();
+    let history = || {
+        app.windows()
+            .into_iter()
+            .find(|window| window.title().as_deref() == Some(crate::operation_history::TITLE))
+    };
+    until(
+        || history().is_some(),
+        "persistent batch History window mapped",
+    );
+    let history = history().unwrap();
+    let group_summary = || {
+        descendants(history.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.widget_name() == "jwm-files-operation-history-batch-review")
+    };
+    until(
+        || group_summary().is_some(),
+        "persistent History renders typed batch member snapshot",
+    );
+    let summary = group_summary().unwrap().text();
+    assert!(summary.contains("计划 3 项"));
+    assert!(summary.contains("已完成 2 项"));
+    let members = descendants(history.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Expander>().ok())
+        .find(|widget| widget.widget_name() == "jwm-files-operation-history-batch-members")
+        .unwrap();
+    assert!(members.child().is_none());
+    members.set_expanded(true);
+    let details = members.child().and_downcast::<gtk::Label>().unwrap().text();
+    assert!(details.contains(&crate::trash_ui::display_path(source.as_os_str())));
+    assert!(details.contains(&crate::trash_ui::display_path(raw_name)));
+    assert!(details.contains(&crate::trash_ui::display_path(raw_target_name)));
+    assert!(details.contains("已完成"));
+    assert!(details.contains("未发布"));
+    history.close();
     assert_eq!(fs::read(&raw_target).unwrap(), b"exact native payload");
     assert_eq!(fs::read(&lookalike).unwrap(), b"unselected lookalike");
     assert_eq!(
@@ -521,6 +681,14 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
             .success()
     );
     until(
+        || operation_status.text().contains("最近的操作暂无法撤销"),
+        "global shortcut did not reverse a single member of the batch",
+    );
+    for (index, name) in ["aa", "aaa", "az"].iter().enumerate() {
+        assert_eq!(identity(&chain.join(name)), originals[index]);
+    }
+    gtk::prelude::WidgetExt::activate_action(&browser, "win.undo-rename", None).unwrap();
+    until(
         || {
             operation_status.text().starts_with("批量撤销重命名")
                 && operation_status.text().contains("已撤销重命名 3")
@@ -529,7 +697,7 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
                 && !chain.join("aaa").exists()
                 && !chain.join("az").exists()
         },
-        "real Ctrl+Z reversed the dependency order and restored all exact original names",
+        "the scoped action reversed the dependency order and restored all exact original names",
     );
     for (index, name) in ["a", "aa", "z"].iter().enumerate() {
         assert_eq!(identity(&chain.join(name)), originals[index]);
@@ -638,21 +806,7 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
         fs::read(numbered.join(number_raw_target)).unwrap(),
         b"numbered raw inode"
     );
-    assert!(list.grab_focus());
-    assert!(
-        std::process::Command::new("xdotool")
-            .args(["windowfocus", "--sync", ids.trim()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new("xdotool")
-            .args(["key", "--clearmodifiers", "ctrl+z"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    gtk::prelude::WidgetExt::activate_action(&browser, "win.undo-rename", None).unwrap();
     until(
         || {
             operation_status.text().starts_with("批量撤销重命名")
@@ -662,7 +816,7 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
                 && !numbered.join("007-alpha").exists()
                 && !numbered.join(number_raw_target).exists()
         },
-        "real Ctrl+Z restored the original numbered sources",
+        "the scoped action restored the original numbered sources",
     );
     assert_eq!(identity(&numbered.join("alpha")), normal_identity);
     assert_eq!(identity(&numbered.join(number_raw)), raw_identity);
@@ -691,15 +845,15 @@ fn native_batch_rename_previews_exact_names_and_refuses_late_conflicts() {
         "GTK4 batch rename Undo: navigation kept the original scope, conflicts stayed intact and an explicit retry restored only the retained exact inode"
     );
     println!(
-        "GTK4 batch rename chain: safe selected-name dependencies preserved every inode and real Ctrl+Z restored the original names"
+        "GTK4 batch rename chain: Ctrl+Z preserved the batch and the scoped action restored every original name and inode"
     );
     println!(
-        "GTK4 batch numbering: visible order assigned padded names despite reverse clicks, conflicts stayed intact and real Ctrl+Z restored exact source inodes"
+        "GTK4 batch numbering: visible order assigned padded names despite reverse clicks, conflicts stayed intact and the scoped action restored exact source inodes"
     );
 }
 
 #[test]
-#[ignore = "requires a private X11 or native Wayland display (X11 uses xdotool); run in its own process"]
+#[ignore = "requires a private X11 or native Wayland display; run in its own process"]
 fn native_batch_rename_and_undo_locate_only_verified_names() {
     use std::collections::HashSet;
     gtk::init().unwrap();
@@ -730,7 +884,7 @@ fn native_batch_rename_and_undo_locate_only_verified_names() {
         &source,
         &fixture.0,
         &[],
-        &copy_ui::CopyBuffer::default(),
+        &operation_clipboard(&fixture),
     );
     let window = app.active_window().unwrap();
     let selection = primary_selection(&window);
@@ -836,31 +990,7 @@ fn native_batch_rename_and_undo_locate_only_verified_names() {
     );
     assert!(grid().is_some());
     // Undo publishes a new report whose identities refer to the names actually restored.
-    if std::env::var("GDK_BACKEND").as_deref() == Ok("x11") {
-        assert!(grid().unwrap().grab_focus());
-        let xdo = |args: &[&str]| {
-            let output = std::process::Command::new("xdotool")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
-        let xid = xdo(&[
-            "search",
-            "--all",
-            "--onlyvisible",
-            "--pid",
-            &std::process::id().to_string(),
-            "--name",
-            "^JWM Files · /tmp/",
-        ]);
-        assert_eq!(xid.lines().count(), 1);
-        xdo(&["windowfocus", "--sync", xid.trim()]);
-        xdo(&["key", "--clearmodifiers", "ctrl+z"]);
-    } else {
-        action("win.undo-rename");
-    }
+    action("win.undo-rename");
     until(
         || {
             operation_status.text().starts_with("批量撤销重命名")
@@ -877,6 +1007,94 @@ fn native_batch_rename_and_undo_locate_only_verified_names() {
     );
     for (name, id) in [raw, folder, link].into_iter().zip(original_ids) {
         assert_eq!(identity(&source.join(name)), id);
+    }
+    let records = operation_records(&fixture);
+    assert_eq!(
+        records.len(),
+        7,
+        "typed forward root plus six forward/scoped inverse members"
+    );
+    let root = records
+        .iter()
+        .find(|record| record.intent.kind == jwm_file_ops::OperationKind::BatchRename)
+        .unwrap();
+    let review = reopened_batch_review(&fixture, root.id);
+    assert_eq!(review.root, *root);
+    assert_eq!(review.members.len(), 3);
+    assert!(review.members.iter().all(|member| {
+        member
+            .operation
+            .as_ref()
+            .is_some_and(|record| record.state == jwm_file_ops::OperationState::Completed)
+    }));
+    let rename_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.intent.kind == jwm_file_ops::OperationKind::Rename)
+        .collect();
+    assert_eq!(rename_records.len(), 6);
+    for (index, record) in rename_records.iter().enumerate() {
+        if index < 3 {
+            let evidence = record
+                .reversal_evidence
+                .as_ref()
+                .expect("each forward batch rename saves its own held-pin witness");
+            assert_eq!(
+                evidence.output.metadata.file,
+                record.intent.sources[0].identity
+            );
+            assert_eq!(
+                evidence.original_parent,
+                record
+                    .intent
+                    .destination
+                    .as_ref()
+                    .unwrap()
+                    .directory
+                    .identity
+            );
+            assert_eq!(
+                record.namespace_output.as_ref().unwrap().identity,
+                evidence.output.metadata.file
+            );
+        } else {
+            assert!(record.reversal_evidence.is_none());
+        }
+    }
+
+    assert!(
+        records
+            .iter()
+            .all(|record| record.state == jwm_file_ops::OperationState::Completed)
+    );
+    for member in &review.members {
+        let operation = member.operation.as_ref().unwrap();
+        assert_eq!(operation.intent.sources[0], member.member.source);
+        assert_eq!(
+            operation.intent.destination.as_ref().unwrap().name.as_ref(),
+            Some(&member.member.target)
+        );
+        assert!(rename_records.iter().any(|record| **record == *operation));
+    }
+    for (old, renamed) in [
+        (raw, renamed_raw),
+        (folder, renamed_folder),
+        (link, renamed_link),
+    ] {
+        assert!(
+            rename_records
+                .iter()
+                .any(|record| record.intent.sources[0].path == source.join(old)
+                    && record.intent.destination.as_ref().unwrap().name.as_deref()
+                        == Some(renamed))
+        );
+        assert!(
+            rename_records
+                .iter()
+                .any(
+                    |record| record.intent.sources[0].path == source.join(renamed)
+                        && record.intent.destination.as_ref().unwrap().name.as_deref() == Some(old)
+                )
+        );
     }
     let report = open_report();
     let locate = locate_button(&report);
@@ -925,5 +1143,177 @@ fn native_batch_rename_and_undo_locate_only_verified_names() {
     window.close();
     println!(
         "GTK4 batch rename locate: exact verified raw names and identities after rename and Undo, grid retained, stale restored output refused without changing prior view"
+    );
+}
+
+#[test]
+#[ignore = "requires a private native display; run in its own process"]
+fn native_single_rename_and_undo_journal_exact_native_identities() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let old = OsStr::from_bytes(b"single-\x80.txt");
+    let target = OsStr::new("renamed.txt");
+    let lookalike = source.join("single-\u{fffd}.txt");
+    fs::write(source.join(old), b"exact original inode").unwrap();
+    fs::write(&lookalike, b"unselected lookalike").unwrap();
+    let original = identity(&source.join(old));
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SingleRenameJournalAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &operation_clipboard(&fixture),
+    );
+    let window = app.active_window().unwrap();
+    let selection = primary_selection(&window);
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    let status: gtk::Label = widget(&window, "jwm-files-directory-status");
+    let action =
+        |name: &str| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    until(
+        || model.n_items() == 2 && status.text() != "正在读取目录…",
+        "ordinary rename sources ready",
+    );
+    let row = (0..model.n_items())
+        .find(|row| model.native_name_at(*row).as_deref() == Some(old))
+        .unwrap();
+    selection.select_item(row, true);
+    action("win.rename");
+    let rename_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.is_mapped() && dialog.title().as_deref() == Some("JWM Files · Rename")
+            })
+    };
+    until(
+        || rename_dialog().is_some(),
+        "ordinary rename dialog mapped",
+    );
+    let dialog = rename_dialog().unwrap();
+    let entry = descendants(dialog.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    entry.set_text(target.to_str().unwrap());
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            source.join(target).exists()
+                && !source.join(old).exists()
+                && !status.text().starts_with("正在")
+        },
+        "ordinary rename published",
+    );
+    assert_eq!(identity(&source.join(target)), original);
+    assert_eq!(fs::read(&lookalike).unwrap(), b"unselected lookalike");
+    let records = operation_records(&fixture);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].state, jwm_file_ops::OperationState::Completed);
+    assert_eq!(records[0].intent.sources[0].path, source.join(old));
+    assert_eq!(
+        records[0]
+            .intent
+            .destination
+            .as_ref()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some(target)
+    );
+
+    let evidence = records[0]
+        .reversal_evidence
+        .as_ref()
+        .expect("forward F2 rename saves a post-sync held-inode witness");
+    let parent = fs::symlink_metadata(&source).unwrap();
+    assert_eq!(
+        evidence.original_parent,
+        jwm_file_core::FileIdentity {
+            device: parent.dev(),
+            inode: parent.ino()
+        }
+    );
+    let metadata = fs::symlink_metadata(source.join(target)).unwrap();
+    assert_eq!(
+        evidence.output,
+        jwm_file_core::NamespaceObservation {
+            metadata: jwm_file_core::CopyObservation {
+                file: jwm_file_core::FileIdentity {
+                    device: metadata.dev(),
+                    inode: metadata.ino()
+                },
+                size: metadata.len(),
+                mtime_seconds: metadata.mtime(),
+                mtime_nanos: metadata.mtime_nsec() as u32,
+                ctime_seconds: metadata.ctime(),
+                ctime_nanos: metadata.ctime_nsec() as u32,
+            },
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            links: metadata.nlink(),
+        }
+    );
+    assert_eq!(records[0].namespace_output.as_ref().unwrap().name, target);
+
+    fs::write(source.join(old), b"foreign original-name occupant").unwrap();
+    let foreign = identity(&source.join(old));
+    action("win.undo-rename");
+    until(
+        || status.text().contains("原名称已被占用"),
+        "ordinary undo preserved its conflict",
+    );
+    assert_eq!(identity(&source.join(target)), original);
+    assert_eq!(identity(&source.join(old)), foreign);
+    assert_eq!(
+        fs::read(source.join(old)).unwrap(),
+        b"foreign original-name occupant"
+    );
+    let records = operation_records(&fixture);
+    assert_eq!(records.len(), 1, "conflict rejected before child admission");
+    let held = fixture.0.join("preserved-conflict");
+    fs::rename(source.join(old), &held).unwrap();
+    action("win.undo-rename");
+    until(
+        || {
+            source.join(old).exists()
+                && !source.join(target).exists()
+                && !status.text().starts_with("正在")
+        },
+        "explicit ordinary undo restored exact raw name",
+    );
+    assert_eq!(identity(&source.join(old)), original);
+    assert_eq!(identity(&held), foreign);
+    assert_eq!(fs::read(&held).unwrap(), b"foreign original-name occupant");
+    let records = operation_records(&fixture);
+    assert_eq!(records.len(), 2);
+    let undo = &records[1];
+    assert_eq!(undo.state, jwm_file_ops::OperationState::Completed);
+    assert!(undo.reversal_evidence.is_some());
+    assert_eq!(undo.intent.kind, jwm_file_ops::OperationKind::Rename);
+    assert_eq!(undo.intent.sources[0].path, source.join(target));
+    assert_eq!(
+        undo.intent.destination.as_ref().unwrap().name.as_deref(),
+        Some(old)
+    );
+    let link = undo
+        .reversal_link
+        .as_ref()
+        .expect("Undo uses the forward root lineage");
+    assert_eq!(link.root, records[0].id);
+    assert_eq!(link.previous, records[0].id);
+    assert_eq!(link.direction, jwm_file_ops::ReversalDirection::Undo);
+    window.close();
+    println!(
+        "GTK4 ordinary rename journal: exact raw source and reverse destination, no-replace conflict retained, explicit native Undo retry restored the pinned inode"
     );
 }

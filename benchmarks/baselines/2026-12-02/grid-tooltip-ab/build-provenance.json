@@ -1,0 +1,46 @@
+{
+  "baseline_revision": "ee1a27c058b473235bb956728dbbaa94ec02d061",
+  "candidate_revision": "a24a2d7d8401a0842603ad30152399659f1797ad",
+  "common_probe_sha256": "427218dee7e1537e7b2ff715bcf9a8bc1f4d6252f1935d0ced9ddb0fd3f24faf",
+  "baseline_note": "Baseline production plus the same fresh-window and grid scroll test probe",
+  "baseline_production_source_sha256": {
+    "grid.rs": "192bd408b31003e9d054530b7191ecf90d7548737e590c23f6b376ed1123039c",
+    "drop_copy_ui.rs": "027493748da460527fc49a2d68307abf02cf3257859e75ed3b69aa70743c926d",
+    "main.rs": "1c9fce9a003af2405b7c100ac4f0cd73fc11a1c007ee6225b46aa15c2012f3e6"
+  },
+  "candidate_source_sha256": {
+    "bench_ui.rs": "427218dee7e1537e7b2ff715bcf9a8bc1f4d6252f1935d0ced9ddb0fd3f24faf",
+    "main.rs": "dcf3b4d781dc56630cff646d88f74954c4b06ef1330912bac121d4d70295a52a",
+    "grid.rs": "46af90424230b2ac06330901162d47ffd2bde820d0b11a37ddc84510ee6d1feb",
+    "drop_copy_ui.rs": "aea997b1e5bca762c1b37f2d24ebb9d8eb21507acad1fd6ccbc80a4dc3d26da8",
+    "grid_tooltips.rs": "15ecdc0529d6275b043562075cf2fc09e1d789e1baabdcba0017d204a21aa206",
+    "grid_tooltip_acceptance.rs": "4e6c86723b4bcd3d4407fac783730317011e4e405a62767c2e49f40886b92274",
+    "thumbnail_acceptance.rs": "c578a9967bd62b4bf7a628fe52691f8befecfca21be16744b4ffef539d8a8aec"
+  },
+  "binaries": {
+    "baseline": "dcd166cf321b2f0ab1ac4a8ba8e4d0fe78d49e69e66a1db9c98ee6b0152c7998",
+    "candidate": "6803528676851f633652e1bd8e338ffb8c2b82926631fba90c70a21dfda984c4"
+  },
+  "cargo_lock_sha256": "c939c48ed5a030001274db1a704f324494a4ef1b045e853121156be3b8cea1a8",
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "test",
+    "--release",
+    "--locked",
+    "--manifest-path",
+    "/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_files/Cargo.toml",
+    "--bin",
+    "jwm-files",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "gtk": "4.6.9",
+  "host": {
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "logical_processors": 32,
+    "kernel": "6.8.0-149-generic",
+    "mem_total_kib": 131611636
+  },
+  "filesystem": "ext4   /dev/nvme0n1p2"
+}

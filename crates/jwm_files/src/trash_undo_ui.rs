@@ -90,6 +90,7 @@ fn dispatch(state: &Shared, status: &gtk::Label) {
         trash_ui::display_path(batch.path.as_os_str())
     );
     let wake = browser.wake.clone();
+    let operations = browser.copy_operations.clone();
     let transfer = Transfer::new(wake.clone(), detail.clone());
     let (cancel, progress) = (transfer.cancel.clone(), transfer.progress.clone());
     let path = batch.path.clone();
@@ -99,7 +100,7 @@ fn dispatch(state: &Shared, status: &gtk::Label) {
         .name("jwm-files-undo-trash".into())
         .spawn(move || {
             let _notify = SignalOnDrop(wake);
-            let _ = send.send(Ok(restore(batch, &cancel, &progress)));
+            let _ = send.send(Ok(restore(batch, &cancel, &progress, &operations)));
         }) {
         Ok(_) => {
             // A disconnected worker cannot authorize a replay. Only its
@@ -123,7 +124,12 @@ fn dispatch(state: &Shared, status: &gtk::Label) {
     }
 }
 
-fn restore(batch: UndoBatch, cancel: &Cancellation, progress: &Progress) -> MutationOutcome {
+fn restore(
+    batch: UndoBatch,
+    cancel: &Cancellation,
+    progress: &Progress,
+    operations: &crate::copy_operations::Client,
+) -> MutationOutcome {
     let UndoBatch {
         path,
         directory_identity,
@@ -133,6 +139,7 @@ fn restore(batch: UndoBatch, cancel: &Cancellation, progress: &Progress) -> Muta
     let mut remaining = Vec::new();
     let mut items = Vec::with_capacity(count);
     let mut stopped = false;
+    let mut warnings = Vec::new();
     let mut destination: Option<ObservedDirectory> = None;
     let mut compatible_destination = true;
     for (index, receipt) in receipts.into_iter().enumerate() {
@@ -147,7 +154,23 @@ fn restore(batch: UndoBatch, cancel: &Cancellation, progress: &Progress) -> Muta
             BatchStatus::NotStarted
         } else {
             progress.update_item(index, count, CopyProgress::Finalizing);
-            match receipt.restore_with_receipt(cancel) {
+            let result = match trash_ui::undo_recorded(operations, &receipt, cancel, &|| {
+                progress.cancellation_origin()
+            }) {
+                Ok((result, warning)) => {
+                    warnings.extend(warning);
+                    result
+                }
+                Err(error) => {
+                    remaining.push(receipt);
+                    items.push((
+                        name,
+                        BatchStatus::Failed(format!("未恢复，操作记录不可用：{error}")),
+                    ));
+                    continue;
+                }
+            };
+            match result {
                 Ok((HomeTrashRestoreOutcome::Restored, Some(restored))) => {
                     compatible_destination &= restored.directory.path == path
                         && restored.directory.identity == directory_identity
@@ -167,7 +190,9 @@ fn restore(batch: UndoBatch, cancel: &Cancellation, progress: &Progress) -> Muta
                 }
                 Ok((HomeTrashRestoreOutcome::Restored, None)) => BatchStatus::Published,
                 Ok((HomeTrashRestoreOutcome::RestoredWithMetadataRemnant, _)) => {
-                    BatchStatus::Uncertain("原件已恢复，回收站记录可能保留。请检查回收站。".into())
+                    BatchStatus::Uncertain(
+                        "原件已恢复，回收站记录或目录持久化待核对。请检查回收站。".into(),
+                    )
                 }
                 Ok((HomeTrashRestoreOutcome::RenamedUnverified, _)) => {
                     stopped = true;
@@ -200,6 +225,10 @@ fn restore(batch: UndoBatch, cancel: &Cancellation, progress: &Progress) -> Muta
     let mut report = BatchCopyReport::from_operations(&path, "恢复原件", items);
     if compatible_destination && let Some(destination) = destination {
         report = report.with_observed_destination(destination);
+    }
+    for warning in warnings {
+        report.summary.push_str(&format!(" {warning}"));
+        report.details.push_str(&format!("\n{warning}"));
     }
     if remaining.is_some() {
         report

@@ -1,0 +1,11 @@
+{"type":"ready","scope":"local_provider","entries":1000000,"path":"/tmp/jwm-files-merge.JzgJQh/traced/fixture-1000000-e21wufy0","device":66306,"inode":26111265}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":1,"complete_ms":1232.464545,"prefix_ready_ms":235.843876,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":2,"complete_ms":1288.207257,"prefix_ready_ms":286.803582,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":3,"complete_ms":1363.149478,"prefix_ready_ms":321.621803,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":4,"complete_ms":1348.059341,"prefix_ready_ms":318.269895,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":5,"complete_ms":1348.364075,"prefix_ready_ms":309.274518,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":6,"complete_ms":1349.052150,"prefix_ready_ms":301.042018,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":7,"complete_ms":1319.267362,"prefix_ready_ms":297.984059,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":8,"complete_ms":1325.076027,"prefix_ready_ms":302.096254,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":9,"complete_ms":1319.176960,"prefix_ready_ms":300.912131,"validated":true}
+{"type":"sample","scope":"local_provider","strategy":"staged","entries":1000000,"sample":10,"complete_ms":1331.207555,"prefix_ready_ms":302.880549,"validated":true}

@@ -1,0 +1,28 @@
+test_cache_hit_is_for_displayed_request (test_preview_pixel_receipts.Receipts) ... ok
+test_marker_with_asymmetric_bars (test_preview_pixel_receipts.Receipts) ... ok
+test_same_size_rewrite_changes_decoded_color (test_preview_pixel_receipts.Receipts) ... ok
+test_timeout_preserves_finished_samples (test_preview_pixel_receipts.Receipts) ... ok
+test_close_reopen_selects_the_same_row_at_distinct_single_click_points (test_preview_race.EvidenceTests) ... ok
+test_hole_and_overflow_do_not_invent_events (test_preview_race.EvidenceTests) ... ok
+test_incomplete_gtk_and_x11_leave_dispatch_and_original_raw_evidence (test_preview_race.EvidenceTests) ... ok
+test_only_startup_gets_a_longer_deadline_and_an_exited_owner_fails_immediately (test_preview_race.EvidenceTests) ... ok
+test_original_and_recorded_dispatch_exact_close_reopen_transcript (test_preview_race.EvidenceTests) ... ok
+test_acknowledgment_must_belong_to_the_latest_request (test_preview_regression_pilot.RegressionOracle) ... ok
+test_bound_without_after_paint_is_not_a_pixel_receipt (test_preview_regression_pilot.RegressionOracle) ... ok
+test_close_receipt_distinguishes_completed_work_from_late_binding (test_preview_regression_pilot.RegressionOracle) ... ok
+test_close_requires_latest_generation_after_the_key_witness (test_preview_regression_pilot.RegressionOracle) ... ok
+test_error_surface_rejects_even_one_retained_image_probe (test_preview_regression_pilot.RegressionOracle) ... ok
+test_latest_generation_must_not_change_during_pixel_sampling (test_preview_regression_pilot.RegressionOracle) ... ok
+test_old_frame_cannot_return_after_the_final_image (test_preview_regression_pilot.RegressionOracle) ... ok
+test_partial_trace_line_is_not_a_completed_receipt (test_preview_regression_pilot.RegressionOracle) ... ok
+test_private_cookie_is_display_specific_and_complete (test_preview_regression_pilot.RegressionOracle) ... ok
+test_remote_or_unproven_loopback_display_is_rejected (test_preview_regression_pilot.RegressionOracle) ... ok
+test_viewport_request_and_old_yellow_cannot_fake_the_unique_final_cyan (test_preview_regression_pilot.RegressionOracle) ... ok
+test_device_has_no_recipient_and_batched_keys_keep_order (test_preview_x11_observer.RecordDecoderTests) ... ok
+test_focus_request_reply_delivery_and_window_destruction (test_preview_x11_observer.RecordDecoderTests) ... ok
+test_incomplete_wire_element_is_never_a_receipt (test_preview_x11_observer.RecordDecoderTests) ... ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 0.063s
+
+OK

@@ -1,12 +1,15 @@
 //! Safe Unix permission editing inside the file properties window.
-use crate::{device_release, wake::Completion};
+use crate::{copy_operations, device_release, wake::Completion};
 use gtk4::{self as gtk, gio, glib, prelude::*};
-use jwm_file_core::{FileIdentity, PermissionError, set_permissions_at};
+use jwm_file_core::{
+    DirectoryHandle, FileIdentity, PermissionError, PermissionEvidence, PermissionReceipt,
+    PermissionTarget,
+};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 struct Work {
@@ -16,19 +19,37 @@ struct Work {
 
 thread_local! {
     static ACTIVE: RefCell<Vec<Weak<Work>>> = const { RefCell::new(Vec::new()) };
+    static SECTIONS: RefCell<Vec<Weak<Section>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn device_paths() -> Vec<PathBuf> {
-    ACTIVE.with_borrow(|active| {
+    let mut paths = ACTIVE.with_borrow(|active| {
         active
             .iter()
             .filter_map(Weak::upgrade)
             .map(|work| work.path.clone())
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    SECTIONS.with_borrow(|sections| {
+        for section in sections.iter().filter_map(Weak::upgrade) {
+            if section.receipt.borrow().is_some() && !paths.contains(&section.path) {
+                paths.push(section.path.clone());
+            }
+        }
+    });
+    paths
 }
 
 pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) -> Vec<mpsc::Receiver<()>> {
+    SECTIONS.with_borrow(|sections| {
+        for section in sections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|section| under(&section.path))
+        {
+            section.receipt.borrow_mut().take();
+        }
+    });
     ACTIVE.with_borrow(|active| {
         active
             .iter()
@@ -37,6 +58,151 @@ pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) -> Vec<mpsc::Recei
             .map(|work| work.completion.wait())
             .collect()
     })
+}
+
+struct CompletedWork(Rc<Work>);
+impl Drop for CompletedWork {
+    fn drop(&mut self) {
+        self.0.completion.finish();
+    }
+}
+
+struct SavedPermission {
+    receipt: PermissionReceipt,
+    notice: Option<String>,
+}
+
+enum ApplyError {
+    Permission(PermissionError),
+    Journal(String),
+}
+
+fn apply_recorded(
+    operations: &copy_operations::Client,
+    path: &Path,
+    identity: FileIdentity,
+    rwx: u32,
+) -> Result<SavedPermission, ApplyError> {
+    use jwm_file_ops::{
+        Destination, FileReference, MutationEffect, MutationExecution, NamespaceOutput,
+        OperationIntent, OperationKind,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let target = PermissionTarget::open(path, identity).map_err(ApplyError::Permission)?;
+    let recorded_path = target.recorded_path().to_path_buf();
+    let location = recorded_path
+        .parent()
+        .zip(recorded_path.file_name())
+        .map(|(path, name)| DirectoryHandle::open(path).map(|parent| (parent, name.to_os_string())))
+        .transpose()
+        .map_err(|error| ApplyError::Permission(PermissionError::Io(error)))?;
+    let destination = location.as_ref().map(|(parent, name)| Destination {
+        directory: FileReference {
+            path: recorded_path.parent().unwrap().to_path_buf(),
+            identity: parent.identity(),
+        },
+        name: Some(name.clone()),
+    });
+    let intent = OperationIntent {
+        kind: OperationKind::SetPermissions,
+        sources: vec![FileReference {
+            path: recorded_path.clone(),
+            identity,
+        }],
+        destination,
+    };
+    let gate = format!(
+        "permissions before={:04o} requested={:04o} requested_rwx={rwx:04o}",
+        target.before_mode(),
+        (target.before_mode() & 0o7000) | rwx
+    );
+    let saved = operations
+        .run_mutation_recording(intent, &gate, || {
+            let result = target.apply(rwx);
+            let (effect, detail, output) = match &result {
+                Ok(receipt) => {
+                    let actual = receipt
+                        .actual_mode
+                        .map_or_else(|| "unknown".to_owned(), |mode| format!("{mode:04o}"));
+                    let mut detail = format!(
+                        "permissions before={:04o} requested={:04o} observed={actual}",
+                        receipt.before_mode, receipt.requested_mode
+                    );
+                    let matches = std::fs::symlink_metadata(&recorded_path).is_ok_and(|metadata| {
+                        metadata.dev() == identity.device
+                            && metadata.ino() == identity.inode
+                            && Some(metadata.mode() & 0o7777) == receipt.actual_mode
+                    });
+                    let route = matches
+                        && location.as_ref().is_none_or(|(parent, _)| {
+                            DirectoryHandle::open(recorded_path.parent().unwrap())
+                                .is_ok_and(|current| current.identity() == parent.identity())
+                        });
+                    let output = route
+                        .then(|| {
+                            location.as_ref().map(|(_, name)| NamespaceOutput {
+                                name: name.clone(),
+                                identity,
+                            })
+                        })
+                        .flatten();
+                    let effect = if receipt.is_synced() && route {
+                        MutationEffect::Completed
+                    } else {
+                        MutationEffect::NeedsReview
+                    };
+                    match &receipt.evidence {
+                        PermissionEvidence::Synced => {}
+                        PermissionEvidence::ChangeUnconfirmed(error) => detail.push_str(&format!(
+                            "; permission syscall outcome unconfirmed: {error}"
+                        )),
+                        PermissionEvidence::SyncUnconfirmed(error) => {
+                            detail.push_str(&format!("; inode sync unconfirmed: {error}"))
+                        }
+                        PermissionEvidence::ObservationUnconfirmed(error) => {
+                            detail.push_str(&format!("; post-condition unconfirmed: {error}"))
+                        }
+                    }
+                    if !route {
+                        detail.push_str("; selected path requires review");
+                    }
+                    (effect, detail, output)
+                }
+                Err(error) => (MutationEffect::Unchanged, error.to_string(), None),
+            };
+            (
+                MutationExecution {
+                    value: result,
+                    effect,
+                    detail,
+                },
+                output,
+            )
+        })
+        .map_err(ApplyError::Journal)?;
+    let mut notice = matches!(saved.execution.effect, MutationEffect::NeedsReview).then(|| {
+        format!(
+            "操作 #{} 的权限持久化或后置状态尚未确认：{}。请核对文件操作记录，避免直接重试。",
+            saved.id.0, saved.execution.detail
+        )
+    });
+    if let Some(error) = saved.record_error {
+        let text = format!(
+            "操作 #{} 的最终记录未确认：{error}。请核对文件操作记录。",
+            saved.id.0
+        );
+        if let Some(notice) = notice.as_mut() {
+            notice.push(' ');
+            notice.push_str(&text);
+        } else {
+            notice = Some(text);
+        }
+    }
+    saved
+        .execution
+        .value
+        .map(|receipt| SavedPermission { receipt, notice })
+        .map_err(ApplyError::Permission)
 }
 
 const BITS: [(u32, &str); 9] = [
@@ -53,6 +219,8 @@ const BITS: [(u32, &str); 9] = [
 
 pub(super) struct Section {
     path: PathBuf,
+    operations: Arc<copy_operations::Client>,
+    receipt: RefCell<Option<PermissionReceipt>>,
     identity: Cell<Option<FileIdentity>>,
     special_bits: Cell<u32>,
     committed_rwx: Cell<u32>,
@@ -93,6 +261,7 @@ impl Section {
         layout: &gtk::Box,
         path: &Path,
         detail: &gtk::Label,
+        operations: Arc<copy_operations::Client>,
     ) -> Rc<Self> {
         let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
         container.set_widget_name("jwm-files-permissions-section");
@@ -162,6 +331,8 @@ impl Section {
 
         let section = Rc::new(Self {
             path: path.to_path_buf(),
+            operations,
+            receipt: RefCell::new(None),
             identity: Cell::new(None),
             special_bits: Cell::new(0),
             committed_rwx: Cell::new(0),
@@ -240,6 +411,10 @@ impl Section {
             let section = section.clone();
             move |_| section.closed.set(true)
         });
+        SECTIONS.with_borrow_mut(|sections| {
+            sections.retain(|section| section.strong_count() > 0);
+            sections.push(Rc::downgrade(&section));
+        });
         section
     }
 
@@ -313,10 +488,13 @@ impl Section {
 
         let weak = Rc::downgrade(self);
         let path = self.path.clone();
+        let operations = self.operations.clone();
         glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || set_permissions_at(&path, identity, target_rwx)).await;
-            work.completion.finish();
+            let result = gio::spawn_blocking(move || {
+                apply_recorded(&operations, &path, identity, target_rwx)
+            })
+            .await;
+            let _completed = CompletedWork(work);
             let Some(section) = weak.upgrade() else {
                 return;
             };
@@ -325,7 +503,19 @@ impl Section {
                 return;
             }
             match result {
-                Ok(Ok(actual_mode)) => {
+                Ok(Ok(saved)) => {
+                    let Some(actual_mode) = saved.receipt.actual_mode else {
+                        section.status.set_text(saved.notice.as_deref().unwrap_or(
+                            "权限变更后的状态未能确认，请核对文件操作记录并重新打开属性。",
+                        ));
+                        if !device_release::is_preparing(&section.path) {
+                            section.receipt.replace(Some(saved.receipt));
+                        }
+                        section.identity.set(None);
+                        section.refresh_preview();
+                        section.apply.set_sensitive(false);
+                        return;
+                    };
                     section.special_bits.set(actual_mode & 0o7000);
                     section.committed_rwx.set(actual_mode & 0o0777);
                     section.syncing.set(true);
@@ -336,22 +526,46 @@ impl Section {
                     section.syncing.set(false);
                     section.refresh_preview();
                     let symbolic = crate::properties_ui::format_symbolic_mode(actual_mode);
-                    section
-                        .status
-                        .set_text(&format!("已更新权限：{actual_mode:04o}（{symbolic}）"));
+                    let applied = matches!(
+                        saved.receipt.evidence,
+                        PermissionEvidence::Synced | PermissionEvidence::SyncUnconfirmed(_)
+                    );
+                    let prefix = if applied {
+                        "已更新权限"
+                    } else {
+                        "当前观察到权限"
+                    };
+                    let retain =
+                        saved.notice.is_some() && !device_release::is_preparing(&section.path);
+                    let mut message = format!("{prefix}：{actual_mode:04o}（{symbolic}）");
+                    if let Some(notice) = saved.notice {
+                        message.push(' ');
+                        message.push_str(&notice);
+                    }
+                    section.status.set_text(&message);
+                    section.receipt.replace(retain.then_some(saved.receipt));
                     if let Some(detail) = section.detail.upgrade() {
                         replace_permission_line(&detail, actual_mode);
                     }
                 }
                 Ok(Err(error)) => {
                     let message = match error {
-                        PermissionError::Changed => "目标项目已变化，请重新打开属性。".to_owned(),
-                        PermissionError::NotOwned => "只有文件所有者可以修改权限。".to_owned(),
-                        PermissionError::Unsupported => {
+                        ApplyError::Journal(message) => message,
+                        ApplyError::Permission(PermissionError::Changed) => {
+                            "目标项目已变化，请重新打开属性。".to_owned()
+                        }
+                        ApplyError::Permission(PermissionError::NotOwned) => {
+                            "只有文件所有者可以修改权限。".to_owned()
+                        }
+                        ApplyError::Permission(PermissionError::Unsupported) => {
                             "仅支持修改普通文件和目录的权限。".to_owned()
                         }
-                        PermissionError::InvalidMode => "权限位无效。".to_owned(),
-                        PermissionError::Io(io) => format!("无法修改权限：{io}"),
+                        ApplyError::Permission(PermissionError::InvalidMode) => {
+                            "权限位无效。".to_owned()
+                        }
+                        ApplyError::Permission(PermissionError::Io(io)) => {
+                            format!("无法修改权限：{io}")
+                        }
                     };
                     section.status.set_text(&message);
                     section.refresh_preview();
@@ -468,7 +682,11 @@ mod tests {
                 app,
                 None,
                 path,
-                Some(identity(path))
+                Some(identity(path)),
+                Arc::new(copy_operations::Client::for_profile(
+                    path.parent().unwrap(),
+                    Some(path.parent().unwrap().join("operation-state"))
+                ))
             ));
             let panel = app
                 .windows()
@@ -593,6 +811,57 @@ mod tests {
         props.apply_and_wait(&directory, 0o700);
         props.close();
 
+        // An execute-only inode cannot be reopened for an exact fsync. The
+        // applied mode remains observable, while its journal stays uncertain.
+        use std::os::unix::ffi::OsStrExt;
+        let execute_name = std::ffi::OsStr::from_bytes(b"execute-only-\x80");
+        let execute_only = fixture.0.join(execute_name);
+        fs::write(&execute_only, b"exact execute-only inode").unwrap();
+        fs::set_permissions(&execute_only, fs::Permissions::from_mode(0o100)).unwrap();
+        let expected = identity(&execute_only);
+        let props = Properties::open(&app, &execute_only);
+        props.select(0o111);
+        props.apply_and_wait(&execute_only, 0o111);
+        assert!(props.status.text().contains("尚未确认"));
+        assert!(device_paths().contains(&execute_only));
+        let state = jwm_file_core::open_files_operation_state_root(
+            Some(&fixture.0),
+            Some(&fixture.0.join("operation-state")),
+            false,
+        )
+        .unwrap();
+        let reader = jwm_file_ops::OperationStore::open_existing(&state)
+            .unwrap()
+            .unwrap();
+        let records = reader.list(jwm_file_ops::OperationId(0), 100).unwrap();
+        assert_eq!(records.len(), 7);
+        assert!(records[..6].iter().all(|record| record.intent.kind
+            == jwm_file_ops::OperationKind::SetPermissions
+            && record.state == jwm_file_ops::OperationState::Completed));
+        let uncertain = records.last().unwrap();
+        assert_eq!(uncertain.state, jwm_file_ops::OperationState::NeedsRecovery);
+        assert_eq!(uncertain.effect, jwm_file_ops::EffectState::Uncertain);
+        assert_eq!(uncertain.intent.sources[0].path, execute_only);
+        assert_eq!(uncertain.intent.sources[0].identity, expected);
+        assert_eq!(
+            uncertain.namespace_output.as_ref().unwrap().name,
+            execute_name
+        );
+        assert!(uncertain.detail.contains("observed=0111"));
+        let history = reader.history(uncertain.id).unwrap();
+        let gate = history
+            .iter()
+            .find(|event| event.state == jwm_file_ops::OperationState::Committing)
+            .unwrap();
+        assert!(gate.detail.contains("before=0100 requested=0111"));
+        drop(reader);
+        assert!(release_on_mount(&|path| path == execute_only).is_empty());
+        assert!(!device_paths().contains(&execute_only));
+        props.select(0o600);
+        props.apply_and_wait(&execute_only, 0o600);
+        assert!(!props.status.text().contains("尚未确认"));
+        props.close();
+
         let stale = fixture.0.join("stale.txt");
         fs::write(&stale, b"original").unwrap();
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
@@ -646,8 +915,29 @@ mod tests {
         assert_eq!(props.detail.text(), detail_before);
         assert!(!props.panel.is_visible());
         assert!(!device_paths().contains(&pending));
+        let reader = jwm_file_ops::OperationStore::open_existing(&state)
+            .unwrap()
+            .unwrap();
+        let records = reader.list(jwm_file_ops::OperationId(0), 100).unwrap();
+        assert_eq!(records.len(), 9);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.state == jwm_file_ops::OperationState::NeedsRecovery)
+                .count(),
+            1
+        );
+        assert!(
+            records
+                .last()
+                .unwrap()
+                .detail
+                .contains("before=0000 requested=0600 observed=0600")
+        );
+        assert!(records.last().unwrap().namespace_output.is_some());
+
         println!(
-            "GTK permissions: execute controls, 0000 file/directory recovery, stale identity, hidden symlink editor, and close-before-completion passed"
+            "GTK permissions: exact before/requested/post journal bits, execute-only sync uncertainty and pin release, 0000 restoration, stale identity and symlink rejection, closed-panel completion passed"
         );
     }
 }

@@ -377,6 +377,14 @@ def rewrite_same_size(path, alternate):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as executable:
+        for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def measure(binary, fixture, trials, scenario, emit, report):
     images, entries = verified_fixture(fixture)
     timings = {}
@@ -488,8 +496,7 @@ def main():
             fixture = args.fixture.resolve(strict=True)
             if args.report:
                 (args.report / "manifest.json").write_bytes((fixture / "manifest.json").read_bytes())
-                with binary.open("rb") as executable:
-                    digest = hashlib.file_digest(executable, "sha256").hexdigest()
+                digest = file_sha256(binary)
                 emit("run", schema=1, scenario=scenario, trials=args.trials, binary=str(binary),
                      binary_sha256=digest, git_sha=os.environ.get("GITHUB_SHA"),
                      renderer="cairo", backend="x11", geometry=xdo("getdisplaygeometry"),

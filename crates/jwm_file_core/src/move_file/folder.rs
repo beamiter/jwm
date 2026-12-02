@@ -129,12 +129,30 @@ pub fn move_folder_no_replace(
     )
 }
 
-fn move_folder_with(
+pub(super) fn move_folder_with(
     source: FolderMoveSource<'_>,
     destination: &DirectoryHandle,
     displayed_destination: &Path,
     cancel: &Cancellation,
     rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
+) -> Result<FolderMoveOutcome, FolderMoveError> {
+    move_folder_observed(
+        source,
+        destination,
+        displayed_destination,
+        cancel,
+        rename,
+        None,
+    )
+}
+
+pub(super) fn move_folder_observed(
+    source: FolderMoveSource<'_>,
+    destination: &DirectoryHandle,
+    displayed_destination: &Path,
+    cancel: &Cancellation,
+    rename: impl FnOnce(&DirectoryHandle, &OsStr, &DirectoryHandle) -> Result<(), Errno>,
+    observe: super::MovePinObserver<'_>,
 ) -> Result<FolderMoveOutcome, FolderMoveError> {
     if !crate::mkdir::single_name(source.name) || source.name.len() > 255 {
         return Err(RegularMoveError::InvalidName.into());
@@ -175,10 +193,13 @@ fn move_folder_with(
             Err(Errno::NOENT) => true,
             Err(_) => false,
         };
-    let verified = at_destination
+    let mut verified = at_destination
         && old_name_does_not_hold_original
         && verify_mounted_parent(source.parent, source.displayed_parent, mount_id).is_ok()
         && verify_mounted_parent(destination, displayed_destination, mount_id).is_ok();
+    if verified && let Some(observe) = observe {
+        verified = observe(&pin).is_ok();
+    }
     drop(latest);
     drop(pin);
     Ok(if verified {

@@ -20,6 +20,33 @@ pub(super) const PREPARING: &str = "此设备正在卸载或弹出，请稍后�
 thread_local! {
     static WINDOWS: RefCell<Vec<Weak<Registered>>> = const { RefCell::new(Vec::new()) };
     static DETACHING: RefCell<HashMap<PathBuf, HashSet<PathBuf>>> = RefCell::new(HashMap::new());
+    static ACTIVE_RESUMES: RefCell<Vec<Weak<[PathBuf; 2]>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct ResumeGuard {
+    _paths: Rc<[PathBuf; 2]>,
+}
+
+pub(super) fn hold_resume(source: &Path, destination: &Path) -> Result<ResumeGuard, &'static str> {
+    if [source, destination].into_iter().any(is_preparing) {
+        return Err(PREPARING);
+    }
+    let paths = Rc::new([source.to_path_buf(), destination.to_path_buf()]);
+    ACTIVE_RESUMES.with_borrow_mut(|active| {
+        active.retain(|entry| entry.strong_count() > 0);
+        active.push(Rc::downgrade(&paths));
+    });
+    Ok(ResumeGuard { _paths: paths })
+}
+
+fn resume_paths() -> Vec<PathBuf> {
+    ACTIVE_RESUMES.with_borrow(|active| {
+        active
+            .iter()
+            .filter_map(Weak::upgrade)
+            .flat_map(|paths| (*paths).clone())
+            .collect()
+    })
 }
 
 pub(super) struct View<'a> {
@@ -41,7 +68,7 @@ struct Registered {
     model: glib::WeakRef<FileRowModel>,
     selection: glib::WeakRef<gtk::MultiSelection>,
     comparison: comparison::Controller,
-    copy_buffer: Weak<RefCell<Option<copy_ui::StoredCopy>>>,
+    copy_buffer: Weak<copy_ui::ClipboardState>,
     closed: Cell<bool>,
 }
 
@@ -269,6 +296,7 @@ fn paths(windows: &[Rc<Registered>]) -> HashSet<PathBuf> {
         .chain(directory_usage_ui::device_paths())
         .chain(checksum_ui::device_paths())
         .chain(permissions_ui::device_paths())
+        .chain(resume_paths())
         .collect()
 }
 
@@ -355,6 +383,9 @@ pub(super) async fn prepare(root: PathBuf, cancel: gio::Cancellable) -> Result<L
         return Err("已取消设备操作。".into());
     }
     let under = |path: &Path| scope.contains(path);
+    if resume_paths().iter().any(|path| under(path)) {
+        return Err("请等此设备上的复制续传完成后再试。".into());
+    }
     for browser in &browsers {
         browser.preflight(&under)?;
     }
@@ -381,4 +412,25 @@ pub(super) async fn prepare(root: PathBuf, cancel: gio::Cancellable) -> Result<L
         return Err("已取消设备操作。".into());
     }
     Ok(lease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_resume_registers_both_paths_and_respects_a_preparing_mount() {
+        let source = Path::new("/mnt/source/file");
+        let target = Path::new("/mnt/target/file");
+        let guard = hold_resume(source, target).unwrap();
+        assert_eq!(resume_paths(), [source.to_path_buf(), target.to_path_buf()]);
+        drop(guard);
+        assert!(resume_paths().is_empty());
+
+        let detaching = Lease::begin(PathBuf::from("/mnt/target")).unwrap();
+        assert!(matches!(hold_resume(source, target), Err(PREPARING)));
+        assert!(resume_paths().is_empty());
+        drop(detaching);
+        assert!(hold_resume(source, target).is_ok());
+    }
 }

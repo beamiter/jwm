@@ -2,8 +2,8 @@
 use crate::copy::content_observation;
 use crate::{
     Cancellation, CopyDestination, CopyError, CopyReceipt, CopySource, DirectoryChange,
-    DirectoryHandle, DirectoryWatch, FileIdentity, FileKind, HomeTrashInfo, TRASH_INFO_LIMIT,
-    TrashLocation, parse_trash_info,
+    DirectoryHandle, DirectoryWatch, DurableCopyReceipt, FileIdentity, FileKind, HomeTrashInfo,
+    TRASH_INFO_LIMIT, TrashLocation, parse_trash_info,
 };
 use rustix::{
     fd::{AsRawFd, OwnedFd},
@@ -451,6 +451,50 @@ pub fn recover_trash_copy_at(
     entry: &HomeTrashEntry,
     cancel: &Cancellation,
 ) -> Result<CopyReceipt, RecoverCopyError> {
+    recover_copy_using(
+        location,
+        entry,
+        cancel,
+        None,
+        |parent, source, destination, version| {
+            parent.copy_with_observation(source, destination, cancel, Some(version))
+        },
+    )
+}
+
+/// Recover a listed regular payload with exact parent bindings and a durable
+/// destination receipt. The caller must admit the Restore intent before calling.
+/// Unconfirmed publication is returned as evidence and never a retryable error.
+pub fn recover_trash_copy_durable_at(
+    location: &TrashLocation,
+    entry: &HomeTrashEntry,
+    cancel: &Cancellation,
+    expected_source_parent: FileIdentity,
+    expected_target_parent: FileIdentity,
+) -> Result<DurableCopyReceipt, RecoverCopyError> {
+    recover_copy_using(
+        location,
+        entry,
+        cancel,
+        Some((expected_source_parent, expected_target_parent)),
+        |parent, source, destination, version| {
+            parent.copy_regular_durable_with_observation(source, destination, cancel, version)
+        },
+    )
+}
+
+fn recover_copy_using<T>(
+    location: &TrashLocation,
+    entry: &HomeTrashEntry,
+    cancel: &Cancellation,
+    expected_parents: Option<(FileIdentity, FileIdentity)>,
+    copy: impl FnOnce(
+        &DirectoryHandle,
+        CopySource<'_>,
+        CopyDestination<'_>,
+        [i128; 5],
+    ) -> Result<T, CopyError>,
+) -> Result<T, RecoverCopyError> {
     check(cancel).map_err(RecoverCopyError::Io)?;
     if entry.kind != FileKind::Regular {
         return Err(RecoverCopyError::NotRegular);
@@ -501,8 +545,14 @@ pub fn recover_trash_copy_at(
     if parent.identity() == from.identity() {
         return Err(RecoverCopyError::InvalidTarget);
     }
+    if expected_parents
+        .is_some_and(|(source, target)| source != from.identity() || target != parent.identity())
+    {
+        return Err(RecoverCopyError::EntryChanged);
+    }
     location.revalidate(cancel).map_err(RecoverCopyError::Io)?;
-    let result = parent.copy_with_observation(
+    let result = copy(
+        &parent,
         CopySource {
             parent: &from,
             displayed_parent: &trash.join("files"),
@@ -513,9 +563,161 @@ pub fn recover_trash_copy_at(
             displayed_parent: parent_path,
             name,
         },
-        cancel,
-        Some(entry.version),
+        entry.version,
     );
     drop(pin); // Keep the observed inode alive until the copy finishes.
     result.map_err(RecoverCopyError::Copy)
+}
+
+#[cfg(test)]
+mod durable_recovery_tests {
+    use super::*;
+    use std::{
+        fs as disk,
+        os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Fixture {
+        root: PathBuf,
+        location: TrashLocation,
+        target: PathBuf,
+        entry: HomeTrashEntry,
+        metadata: Vec<u8>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "jwm-durable-recover-{}-{stamp}",
+                std::process::id()
+            ));
+            disk::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let target = root.join("original");
+            for path in [
+                root.join("data"),
+                target.clone(),
+                root.join("data/Trash"),
+                root.join("data/Trash/files"),
+                root.join("data/Trash/info"),
+            ] {
+                disk::DirBuilder::new().mode(0o700).create(path).unwrap();
+            }
+            let metadata = crate::trash_info::encode_home_trash_info(
+                &target.join(OsStr::from_bytes(b"recover-%\x80")),
+                "2026-12-01T12:00:00",
+            )
+            .unwrap();
+            disk::write(
+                root.join("data/Trash/files/slot"),
+                b"exact observed Trash bytes",
+            )
+            .unwrap();
+            disk::write(root.join("data/Trash/info/slot.trashinfo"), &metadata).unwrap();
+            let location = TrashLocation::home(&root.join("data")).unwrap();
+            let entry = list_trash_at(&location, &Cancellation::default())
+                .unwrap()
+                .entries
+                .remove(0);
+            Self {
+                root,
+                location,
+                target,
+                entry,
+                metadata,
+            }
+        }
+        fn parents(&self) -> (DirectoryHandle, DirectoryHandle) {
+            (
+                DirectoryHandle::open(&self.location.root().join("files")).unwrap(),
+                DirectoryHandle::open(&self.target).unwrap(),
+            )
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = disk::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn durable_recovery_syncs_exact_output_and_preserves_trash_metadata() {
+        let fixture = Fixture::new();
+        let (source, target) = fixture.parents();
+        let receipt = recover_trash_copy_durable_at(
+            &fixture.location,
+            &fixture.entry,
+            &Cancellation::default(),
+            source.identity(),
+            target.identity(),
+        )
+        .unwrap();
+        let crate::DurableCopyEvidence::Synced(observation) = receipt.evidence else {
+            panic!("successful recovery needs exact output and directory sync evidence");
+        };
+        assert_eq!(observation.file, receipt.identity);
+        let path = &fixture.entry.info.as_ref().unwrap().original;
+        assert_eq!(disk::read(path).unwrap(), b"exact observed Trash bytes");
+        assert_eq!(
+            disk::read(fixture.location.root().join("files/slot")).unwrap(),
+            b"exact observed Trash bytes"
+        );
+        assert_eq!(
+            disk::read(fixture.location.root().join("info/slot.trashinfo")).unwrap(),
+            fixture.metadata
+        );
+        assert!(matches!(
+            recover_trash_copy_durable_at(
+                &fixture.location,
+                &fixture.entry,
+                &Cancellation::default(),
+                source.identity(),
+                target.identity()
+            ),
+            Err(RecoverCopyError::Copy(CopyError::DestinationExists))
+        ));
+    }
+
+    #[test]
+    fn durable_recovery_refuses_rebound_target_and_unbound_source_before_staging() {
+        let fixture = Fixture::new();
+        let (source, target) = fixture.parents();
+        disk::rename(&fixture.target, fixture.root.join("held-original")).unwrap();
+        disk::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.target)
+            .unwrap();
+        let result = recover_trash_copy_durable_at(
+            &fixture.location,
+            &fixture.entry,
+            &Cancellation::default(),
+            source.identity(),
+            target.identity(),
+        );
+        assert!(matches!(result, Err(RecoverCopyError::EntryChanged)));
+        assert_eq!(disk::read_dir(&fixture.target).unwrap().count(), 0);
+        assert_eq!(
+            disk::read_dir(fixture.root.join("held-original"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let replacement = DirectoryHandle::open(&fixture.target).unwrap();
+        let result = recover_trash_copy_durable_at(
+            &fixture.location,
+            &fixture.entry,
+            &Cancellation::default(),
+            target.identity(),
+            replacement.identity(),
+        );
+        assert!(matches!(result, Err(RecoverCopyError::EntryChanged)));
+        assert_eq!(disk::read_dir(&fixture.target).unwrap().count(), 0);
+        assert_eq!(
+            disk::read(fixture.location.root().join("files/slot")).unwrap(),
+            b"exact observed Trash bytes"
+        );
+    }
 }

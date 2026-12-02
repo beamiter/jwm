@@ -1,0 +1,56 @@
+   edafb:	41 0f 38 cb dd       	sha256rnds2 %xmm0,%xmm13,%xmm3
+   edb0a:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edb20:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edb29:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edb3f:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edb4e:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edb64:	41 0f 38 cc fe       	sha256msg1 %xmm14,%xmm7
+   edb69:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edb7c:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edb84:	41 0f 38 cd f0       	sha256msg2 %xmm8,%xmm6
+   edb9a:	44 0f 38 cc f2       	sha256msg1 %xmm2,%xmm14
+   edb9f:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edbb2:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edbbb:	0f 38 cd fe          	sha256msg2 %xmm6,%xmm7
+   edbd0:	41 0f 38 cc d0       	sha256msg1 %xmm8,%xmm2
+   edbd5:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edbe9:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edbf2:	44 0f 38 cd ff       	sha256msg2 %xmm7,%xmm15
+   edc04:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edc08:	44 0f 38 cc c6       	sha256msg1 %xmm6,%xmm8
+   edc1d:	41 0f 38 cd d7       	sha256msg2 %xmm15,%xmm2
+   edc35:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edc3e:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edc42:	0f 38 cc f7          	sha256msg1 %xmm7,%xmm6
+   edc55:	0f 38 cd ca          	sha256msg2 %xmm2,%xmm1
+   edc6b:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edc73:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edc77:	41 0f 38 cc ff       	sha256msg1 %xmm15,%xmm7
+   edc8d:	44 0f 38 cd f1       	sha256msg2 %xmm1,%xmm14
+   edc9c:	44 0f 38 cc fa       	sha256msg1 %xmm2,%xmm15
+   edca1:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edcc3:	41 0f 38 cd fe       	sha256msg2 %xmm14,%xmm7
+   edccc:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edcd0:	0f 38 cc d1          	sha256msg1 %xmm1,%xmm2
+   edcf4:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edcf8:	0f 38 cd f7          	sha256msg2 %xmm7,%xmm6
+   edcfc:	41 0f 38 cc ce       	sha256msg1 %xmm14,%xmm1
+   edd05:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edd2b:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edd2f:	44 0f 38 cd c6       	sha256msg2 %xmm6,%xmm8
+   edd34:	44 0f 38 cc f7       	sha256msg1 %xmm7,%xmm14
+   edd3d:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edd56:	41 0f 38 cd d0       	sha256msg2 %xmm8,%xmm2
+   edd5b:	0f 38 cc fe          	sha256msg1 %xmm6,%xmm7
+   edd5f:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edd6f:	41 0f 38 cc f0       	sha256msg1 %xmm8,%xmm6
+   edd81:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   edd8f:	44 0f 38 cd f2       	sha256msg2 %xmm2,%xmm14
+   edd94:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   eddac:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   eddb5:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   eddbd:	41 0f 38 cd ce       	sha256msg2 %xmm14,%xmm1
+   eddcc:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   eddd5:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4
+   edde2:	0f 38 cb dc          	sha256rnds2 %xmm0,%xmm4,%xmm3
+   eddeb:	0f 38 cb e3          	sha256rnds2 %xmm0,%xmm3,%xmm4

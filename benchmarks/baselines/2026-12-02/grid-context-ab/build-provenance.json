@@ -1,0 +1,51 @@
+{
+  "baseline_revision": "98d52af4791888faa94d1f26f27fbb8e3c5b396b",
+  "candidate_revision": "ed82a0a03f8495530b60f6155baab616219fa695",
+  "source_bench_probe_sha256": "7fabf10fc144bc01e479487b7e478de48ce03a25775b6139579506440de7ad9f",
+  "baseline_production_source_sha256": {
+    "main.rs": "49a0c63e16caf8b9bf5513487084588795726b81e5540a571f49a6494e1ba14f",
+    "grid.rs": "335f52b3e6f8e398f38b0f7d9317beb8516c976cd1e26a408d2787a4623c11fc",
+    "row_context.rs": "6c820d2004cdc8132fd8f7534d2cb6d563e35aa83cb5fe091e943961f7c290e9",
+    "drop_copy_ui.rs": "a8b2708438adc9b0411323593e4ffdca94ffb9143d5fe8635003c6089f339bbf"
+  },
+  "baseline_built_probe_source_sha256": {
+    "bench_ui.rs": "7fabf10fc144bc01e479487b7e478de48ce03a25775b6139579506440de7ad9f",
+    "row_context.rs": "6dc69488eb16df5ab53fc2d57137ed63a8721444ab490f48322e3ac76c45f42b"
+  },
+  "baseline_build_note": "Baseline production plus the identical fresh-window probe and the same test-only X11 click helper",
+  "candidate_built_source_sha256": {
+    "bench_ui.rs": "7fabf10fc144bc01e479487b7e478de48ce03a25775b6139579506440de7ad9f",
+    "main.rs": "1c9fce9a003af2405b7c100ac4f0cd73fc11a1c007ee6225b46aa15c2012f3e6",
+    "grid.rs": "192bd408b31003e9d054530b7191ecf90d7548737e590c23f6b376ed1123039c",
+    "drop_copy_ui.rs": "027493748da460527fc49a2d68307abf02cf3257859e75ed3b69aa70743c926d",
+    "row_context.rs": "6081e41d8cbfb6d1f938b81540bb7cb627bce70f12768506119a8bb038e5816d",
+    "grid_row_context_acceptance.rs": "6fb6c09df010984f40b7c078dbe4e1b042ea9cb695e161f017400861f9c3bcc8"
+  },
+  "binaries": {
+    "baseline": "d4801ca55a9138c3ea8ad77a459af671c2b0cc6c63bb29773af2116b3d3edeff",
+    "candidate": "032e639d13a1d62926b4c3652126ea2ebe68a11811d9c0398ed5e372c6fc51a4"
+  },
+  "toolchain": "rustc 1.92.0 (ded5c06cf 2025-12-08)\nbinary: rustc\ncommit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\ncommit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0\nLLVM version: 21.1.3",
+  "cargo_lock_sha256": "c939c48ed5a030001274db1a704f324494a4ef1b045e853121156be3b8cea1a8",
+  "build_command": [
+    "cargo",
+    "+1.92.0",
+    "test",
+    "--release",
+    "--locked",
+    "--manifest-path",
+    "/tmp/jwm-files-grid-context.OYl0po/checkout/crates/jwm_files/Cargo.toml",
+    "--bin",
+    "jwm-files",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "gtk": "4.6.9",
+  "host": {
+    "kernel": "6.8.0-149-generic",
+    "logical_processors": 32,
+    "mem_total_kib": 131611636,
+    "cpu": "Intel(R) Core(TM) i9-14900K"
+  },
+  "filesystem": "ext4   /dev/nvme0n1p2"
+}

@@ -24,6 +24,8 @@ mod directory_order;
 mod directory_usage;
 #[cfg(target_os = "linux")]
 mod index_walk;
+#[cfg(target_os = "linux")]
+mod intact_move_hold;
 mod local;
 #[cfg(target_os = "linux")]
 mod mkdir;
@@ -32,6 +34,8 @@ mod move_file;
 #[cfg(target_os = "linux")]
 mod move_intent;
 mod name_find;
+#[cfg(target_os = "linux")]
+mod namespace_reversal;
 mod native_display;
 #[cfg(target_os = "linux")]
 mod permissions;
@@ -43,9 +47,13 @@ mod rename;
 mod rename_batch;
 mod scan_worker;
 #[cfg(target_os = "linux")]
+mod scoped_flock;
+#[cfg(target_os = "linux")]
 mod session_state_file;
 #[cfg(target_os = "linux")]
 mod terminal_handoff;
+#[cfg(target_os = "linux")]
+mod transfer_restaging;
 #[cfg(target_os = "linux")]
 mod trash_info;
 #[cfg(target_os = "linux")]
@@ -57,9 +65,14 @@ mod trash_write;
 #[cfg(target_os = "linux")]
 mod tree_copy;
 #[cfg(target_os = "linux")]
+mod tree_copy_links;
+#[cfg(target_os = "linux")]
 mod tree_copy_payload;
 #[cfg(target_os = "linux")]
 mod tree_copy_plan;
+#[cfg(target_os = "linux")]
+mod tree_copy_resumable;
+mod tree_copy_resume_manifest;
 #[cfg(target_os = "linux")]
 mod tree_copy_stage;
 #[cfg(target_os = "linux")]
@@ -67,8 +80,9 @@ mod watch;
 
 #[cfg(target_os = "linux")]
 pub use archive::{
-    ARCHIVE_PREVIEW_LIMIT, ArchiveEntryKind, ArchivePreview, ArchivePreviewEntry,
-    archive_output_name, extract_archive, read_archive_preview,
+    ARCHIVE_PREVIEW_LIMIT, ArchiveEntryKind, ArchiveOutputReceipt, ArchivePreview,
+    ArchivePreviewEntry, ArchivePublicationEvidence, archive_output_name, extract_archive,
+    extract_archive_checkpointed, extract_archive_durable, read_archive_preview,
 };
 #[cfg(target_os = "linux")]
 pub use checksum::{ChecksumError, FileDigest, file_sha256};
@@ -79,7 +93,8 @@ pub use content_verify::{
 #[cfg(target_os = "linux")]
 pub use copy::{
     CopyDestination, CopyError, CopyEvidence, CopyProgress, CopyReceipt, CopySiblingReceipt,
-    CopySource, TrackedCopyError, TrackedCopyReceipt,
+    CopySource, DurableCopyEvidence, DurableCopyReceipt, REGULAR_COPY_SYNC_BYTES,
+    RegularCopyCallbacks, RegularCopyCheckpoint, TrackedCopyError, TrackedCopyReceipt,
 };
 #[cfg(target_os = "linux")]
 pub use copy_batch::{COPY_BATCH_LIMIT, CopyBatchInputError, CopyBatchItem};
@@ -98,7 +113,10 @@ pub use copy_journal_storage::{
     select_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
 #[cfg(target_os = "linux")]
-pub use create_archive::{create_tar_gz, create_zip};
+pub use create_archive::{
+    create_tar_gz, create_tar_gz_checkpointed, create_tar_gz_durable, create_zip,
+    create_zip_checkpointed, create_zip_durable,
+};
 pub use directory_order::DirectoryOrder;
 #[cfg(target_os = "linux")]
 pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
@@ -117,14 +135,32 @@ pub use mkdir::{
 };
 #[cfg(target_os = "linux")]
 pub use move_file::{
-    FolderMoveError, FolderMoveOutcome, FolderMoveSource, MoveAcrossError, MoveAcrossOutcome,
-    MoveAcrossReceipt, MoveSourceLocation, RegularMoveError, RegularMoveOutcome, RegularMoveSource,
-    move_folder_across_mounts_no_replace, move_folder_across_mounts_no_replace_with_progress,
-    move_folder_across_mounts_no_replace_with_receipt, move_folder_no_replace,
-    move_regular_across_mounts_no_replace, move_regular_across_mounts_no_replace_with_progress,
-    move_regular_across_mounts_no_replace_with_receipt, move_regular_no_replace,
-    move_symlink_across_mounts_no_replace, move_symlink_across_mounts_no_replace_with_progress,
-    move_symlink_across_mounts_no_replace_with_receipt, move_symlink_no_replace,
+    FolderMoveError, FolderMoveHold, FolderMoveOutcome, FolderMoveResume, FolderMoveSource,
+    InterruptedMoveSource, MoveAcrossError, MoveAcrossOutcome, MoveAcrossReceipt, MoveCheckpoint,
+    MoveSourceLocation, MoveSourceRestoreOutcome, RegularMoveError, RegularMoveHold,
+    RegularMoveOutcome, RegularMoveResume, RegularMoveSource, RegularRetirementEvidence,
+    SymlinkCopyOutcome, SymlinkCopyPhase, SymlinkMoveEvidence, SymlinkMoveResume, SymlinkMoveStage,
+    SymlinkRetirementEvidence, TreeRetirementCursor, TreeRetirementGate, TreeRetirementJournal,
+    TreeRetirementLinkState, TreeRetirementManifest, TreeRetirementMember, TreeRetirementParent,
+    TreeRetirementReceipt, copy_symlink_resumable_with_receipt,
+    move_folder_across_mounts_no_replace,
+    move_folder_across_mounts_no_replace_checkpointed_with_receipt,
+    move_folder_across_mounts_no_replace_with_progress,
+    move_folder_across_mounts_no_replace_with_receipt,
+    move_folder_across_mounts_resumable_with_receipt, move_folder_no_replace,
+    move_regular_across_mounts_no_replace,
+    move_regular_across_mounts_no_replace_checkpointed_with_receipt,
+    move_regular_across_mounts_no_replace_with_progress,
+    move_regular_across_mounts_no_replace_with_receipt,
+    move_regular_across_mounts_resumable_with_receipt, move_regular_no_replace,
+    move_symlink_across_mounts_no_replace,
+    move_symlink_across_mounts_no_replace_checkpointed_with_receipt,
+    move_symlink_across_mounts_no_replace_with_progress,
+    move_symlink_across_mounts_no_replace_with_receipt,
+    move_symlink_across_mounts_resumable_with_receipt, move_symlink_no_replace,
+    restore_interrupted_move_source, resume_cross_mount_folder_move_with_receipt,
+    resume_cross_mount_regular_move_with_receipt, resume_cross_mount_symlink_move_with_receipt,
+    validate_interrupted_move_source,
 };
 #[cfg(target_os = "linux")]
 pub use move_intent::{
@@ -132,9 +168,18 @@ pub use move_intent::{
     prepare_move_intent, read_move_intent, review_move_intent_contents,
 };
 pub use name_find::NameQuery;
+#[cfg(target_os = "linux")]
+pub use namespace_reversal::{
+    COPY_UNDO_VAULT, CopyUndoProof, NamespaceObservation, NamespaceReversalOutcome,
+    NamespaceReversalRequest, reverse_copy_namespace_checkpointed, reverse_namespace,
+    reverse_namespace_checkpointed, validate_namespace_reversal,
+};
 pub use native_display::{display_contains, display_native_name, fold_display_query};
 #[cfg(target_os = "linux")]
-pub use permissions::{PermissionError, current_effective_uid, set_permissions_at};
+pub use permissions::{
+    PermissionError, PermissionEvidence, PermissionReceipt, PermissionTarget,
+    current_effective_uid, set_permissions_at,
+};
 #[cfg(target_os = "linux")]
 pub use preview::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImageDiskCache, ImagePreview, PreviewDecodeTimings, PreviewError,
@@ -146,18 +191,18 @@ pub use preview::{
 pub use rename::{RenameError, RenameReceipt};
 #[cfg(target_os = "linux")]
 pub use rename_batch::{
-    RenameBatchEntry, RenameBatchInputError, RenameBatchItem, RenameBatchNumbering,
-    RenameBatchPlan, RenameBatchPreview, RenameBatchRecordedItem, RenameBatchRule,
-    RenameBatchSource, plan_rename_batch,
+    RenameBatchEntry, RenameBatchExecutor, RenameBatchInputError, RenameBatchItem,
+    RenameBatchNumbering, RenameBatchPlan, RenameBatchPreview, RenameBatchRecordedItem,
+    RenameBatchRule, RenameBatchSource, plan_rename_batch,
 };
 #[cfg(target_os = "linux")]
 pub use scan_worker::WatchNotice;
 pub use scan_worker::{ScanCommit, ScanId, ScanPreview, ScanReply, ScanWorker};
 #[cfg(target_os = "linux")]
 pub use session_state_file::{
-    FILES_TAB_STATE_CAP, FilesViewPreferencePatch, FilesViewPreferences, open_files_state_root,
-    read_files_tab_state, read_files_view_preferences, update_files_view_preferences,
-    write_files_tab_state,
+    FILES_TAB_STATE_CAP, FilesViewPreferencePatch, FilesViewPreferences,
+    open_files_operation_state_root, open_files_state_root, read_files_tab_state,
+    read_files_view_preferences, update_files_view_preferences, write_files_tab_state,
 };
 #[cfg(target_os = "linux")]
 pub use terminal_handoff::{TerminalChildSetup, TerminalHandoff, TerminalLocator};
@@ -169,6 +214,7 @@ pub use trash_location::TrashLocation;
 pub use trash_snapshot::{
     HOME_TRASH_INSPECT_LIMIT, HomeTrashCursor, HomeTrashEntry, HomeTrashSnapshot, RecoverCopyError,
     list_home_trash, list_trash_at, recover_home_trash_copy, recover_trash_copy_at,
+    recover_trash_copy_durable_at,
 };
 #[cfg(target_os = "linux")]
 pub use trash_write::{
@@ -178,13 +224,19 @@ pub use trash_write::{
 };
 #[cfg(target_os = "linux")]
 pub use tree_copy::{
-    TreeCopyError, TreeCopyReceipt, copy_tree_keep_both_with_progress, copy_tree_no_replace,
-    copy_tree_no_replace_with_progress,
+    TreeCopyError, TreeCopyReceipt, copy_tree_keep_both_checkpointed_with_progress,
+    copy_tree_keep_both_with_progress, copy_tree_no_replace,
+    copy_tree_no_replace_checkpointed_with_progress, copy_tree_no_replace_with_progress,
 };
 #[cfg(target_os = "linux")]
 pub use tree_copy_plan::{
     TreeCopyEntry, TreeCopyPlan, TreeCopyPlanError, TreeCopyTargetError, check_tree_copy_target,
     plan_tree_copy,
+};
+#[cfg(target_os = "linux")]
+pub use tree_copy_resumable::{
+    DurableTreeCopyReceipt, TreeCopyCallbacks, TreeCopyPublication, TreeCopyRegularStage,
+    TreeCopyStageCheckpoint, continue_tree_copy_publication, copy_tree_resumable, resume_tree_copy,
 };
 #[cfg(target_os = "linux")]
 pub use watch::{DirectoryChange, DirectoryWatch, IndexChanges, IndexWatchSet, WatchedDirectory};
@@ -344,3 +396,15 @@ pub trait FileProvider: Send + Sync {
         self.list_with_watch(location, options, cancellation)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use transfer_restaging::{
+    MissingStageRoutes, check_fresh_stage_route, check_missing_stage_routes,
+    preflight_regular_restaging, preflight_symlink_restaging, preflight_tree_restaging,
+};
+
+#[cfg(target_os = "linux")]
+pub use intact_move_hold::{
+    IntactMoveHold, open_intact_regular_move_hold, open_intact_symlink_move_hold,
+    open_intact_tree_move_hold,
+};

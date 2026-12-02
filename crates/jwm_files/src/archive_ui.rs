@@ -112,6 +112,7 @@ impl Action {
             )
         };
         let operation = self.operation();
+        let operations = browser.copy_operations.clone();
         // Closing the last window cancels active work. Keep the application
         // alive until its worker has reaped the decoder and removed staging.
         let hold = app.hold();
@@ -126,33 +127,107 @@ impl Action {
             operation,
             initial_status: format!("正在{operation}：{detail}"),
             detail,
-            run: Box::new(move |cancel, _| {
-                let _worker_lifetime = worker_lifetime;
-                let result = match self {
-                    Self::Extract => {
-                        let entry = &entries[0];
-                        jwm_file_core::extract_archive(
-                            &parent,
-                            &path,
-                            &entry.name,
-                            entry.identity.expect("observed archive"),
-                            cancel,
-                        )
-                    }
-                    Self::Compress => {
-                        jwm_file_core::create_tar_gz(&parent, &path, &entries, cancel)
-                    }
-                    Self::CompressZip => {
-                        jwm_file_core::create_zip(&parent, &path, &entries, cancel)
-                    }
+            run: Box::new(move |cancel, progress| {
+                use jwm_file_core::ArchivePublicationEvidence;
+                use jwm_file_ops::{
+                    Destination, FileReference, MutationEffect, MutationExecution, NamespaceOutput,
+                    OperationIntent, OperationKind, canonical_journal_parent,
                 };
-                result.map(MutationOutcome::ArchiveOutput).map_err(|error| {
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        format!("已取消{operation}。")
-                    } else {
-                        format!("无法{operation}：{error}")
+                let _worker_lifetime = worker_lifetime;
+                let canonical_parent =
+                    canonical_journal_parent(&parent).map_err(|error| error.to_string())?;
+                let intent = OperationIntent {
+                    kind: match self {
+                        Self::Extract => OperationKind::ExtractArchive,
+                        _ => OperationKind::CompressArchive,
+                    },
+                    sources: entries
+                        .iter()
+                        .map(|entry| FileReference {
+                            path: canonical_parent.join(&entry.name),
+                            identity: entry.identity.expect("observed archive source"),
+                        })
+                        .collect(),
+                    destination: Some(Destination {
+                        directory: FileReference {
+                            path: canonical_parent,
+                            identity: parent.identity(),
+                        },
+                        name: None,
+                    }),
+                };
+                let recorded = operations.run_mutation_checkpointed(intent, "归档输出名将在每次发布尝试前单独核实并记录。", |checkpoint| {
+                    let before_publish = |name: &std::ffi::OsStr, identity: jwm_file_core::FileIdentity| {
+                        checkpoint(jwm_file_ops::MutationCheckpoint::PublicationCandidate(NamespaceOutput { name: name.to_owned(), identity }))
+                    };
+                    let value = match self {
+                        Self::Extract => {
+                            let entry = &entries[0];
+                            jwm_file_core::extract_archive_checkpointed(&parent, &path, &entry.name,
+                                entry.identity.expect("observed archive"), cancel, &before_publish)
+                        }
+                        Self::Compress => jwm_file_core::create_tar_gz_checkpointed(&parent, &path, &entries, cancel, &before_publish),
+                        Self::CompressZip => jwm_file_core::create_zip_checkpointed(&parent, &path, &entries, cancel, &before_publish),
+                    };
+                    let effect = match &value {
+                        Ok(receipt) if matches!(receipt.evidence, ArchivePublicationEvidence::Synced) => MutationEffect::Completed,
+                        Ok(_) => MutationEffect::NeedsReview,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => MutationEffect::Cancelled(progress.cancellation_origin()),
+                        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) => MutationEffect::Unchanged,
+                        Err(_) => MutationEffect::NeedsReview,
+                    };
+                    let detail = match &value {
+                        Ok(receipt) => {
+                            let output = crate::trash_ui::display_path(path.join(&receipt.name).as_os_str());
+                            let mut detail = match &receipt.evidence {
+                                ArchivePublicationEvidence::Synced => format!("已{operation}到 {output}，输出身份和目录同步已确认。"),
+                                ArchivePublicationEvidence::PublishedUnconfirmed(error) => format!("{operation}已发布，输出 {output} 的身份或目录同步待核对：{error}"),
+                                ArchivePublicationEvidence::PublicationUnconfirmed(error) => format!("{operation}发布结果待核对，候选输出 {output}：{error}"),
+                            };
+                            if let Some(stage) = &receipt.staging_remains {
+                                detail.push_str(&format!(" 暂存位置 {} 可能保留。", crate::trash_ui::display_path(stage.as_os_str())));
+                            }
+                            detail
+                        }
+                        Err(error) => format!("未完成{operation}：{error}"),
+                    };
+                    let output = match &value {
+                        Ok(receipt) if matches!(receipt.evidence, ArchivePublicationEvidence::Synced) => Some(NamespaceOutput { name: receipt.name.clone(), identity: receipt.identity }),
+                        _ => None,
+                    };
+                    (MutationExecution { value, effect, detail }, output)
+                })?;
+                let warning =
+                    crate::trash_ui::journal_warning(recorded.id, recorded.record_error.as_ref());
+                match recorded.execution.value {
+                    Ok(receipt)
+                        if matches!(receipt.evidence, ArchivePublicationEvidence::Synced)
+                            && warning.is_none() =>
+                    {
+                        Ok(MutationOutcome::ArchiveOutput(receipt.name))
                     }
-                })
+                    Ok(_) => {
+                        let mut detail = recorded.execution.detail;
+                        if let Some(warning) = warning {
+                            detail.push_str(&format!(" {warning}"));
+                        }
+                        Ok(MutationOutcome::CopyUnverified {
+                            detail,
+                            target: parent.identity(),
+                        })
+                    }
+                    Err(error) => {
+                        let mut message = if error.kind() == io::ErrorKind::Interrupted {
+                            format!("已取消{operation}。")
+                        } else {
+                            format!("无法{operation}：{error}")
+                        };
+                        if let Some(warning) = warning {
+                            message.push_str(&format!(" {warning}"));
+                        }
+                        Err(message)
+                    }
+                }
             }),
         })
     }
@@ -193,5 +268,229 @@ pub(super) fn install(
         });
         window.add_action(&action);
         command.append(menu, "win");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jwm_file_core::FileIdentity;
+    use jwm_file_ops::{OperationId, OperationKind, OperationState, OperationStore};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, MetadataExt},
+        path::PathBuf,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![widget.clone()];
+        let mut next = widget.first_child();
+        while let Some(child) = next {
+            next = child.next_sibling();
+            found.extend(descendants(&child));
+        }
+        found
+    }
+    fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "archive acceptance timed out: {reason}"
+            );
+            for _ in 0..16 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 or Wayland display with an isolated session bus"]
+    fn native_archive_actions_journal_exact_outputs_and_preserve_conflicts() {
+        gtk::init().unwrap();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "jwm-archive-admission-{}-{stamp}",
+            std::process::id()
+        )));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.0)
+            .unwrap();
+        let home = fixture.0.join("home");
+        let source = fixture.0.join("source");
+        let state = fixture.0.join("state");
+        for path in [&home, &source, &state] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        fs::write(source.join("input.txt"), b"archive source bytes").unwrap();
+        fs::write(source.join("input.txt.zip"), b"existing archive sentinel").unwrap();
+        let buffer = copy_ui::ClipboardState::with_operations(
+            crate::copy_operations::Client::for_profile(&home, Some(state.clone())),
+        );
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ArchiveJournalAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(&app, &source, &home, &[], &buffer);
+        let window = app.active_window().unwrap();
+        let selection = descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::ListView>().ok())
+            .find_map(|view| view.model().and_downcast::<gtk::MultiSelection>())
+            .unwrap();
+        let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+        let position = |name: &std::ffi::OsStr| {
+            (0..model.n_items())
+                .find(|position| model.native_name_at(*position).as_deref() == Some(name))
+        };
+        let directory_status = descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-directory-status")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        let choose = |name: &str| {
+            until(
+                || {
+                    position(std::ffi::OsStr::new(name)).is_some()
+                        && directory_status.text() != "正在读取目录…"
+                },
+                "exact selected source visible",
+            );
+            selection.unselect_all();
+            selection.select_item(position(std::ffi::OsStr::new(name)).unwrap(), true);
+        };
+        let records = || {
+            let root =
+                jwm_file_core::open_files_operation_state_root(Some(&home), Some(&state), false)
+                    .unwrap();
+            let store = OperationStore::open_existing(&root).unwrap().unwrap();
+            store.list(OperationId(0), 100).unwrap()
+        };
+        let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+        choose("input.txt");
+        action("win.create-zip");
+        until(
+            || {
+                source.join("input.txt (2).zip").is_file()
+                    && position(std::ffi::OsStr::new("input.txt (2).zip")).is_some()
+            },
+            "ZIP output published and revealed",
+        );
+        let zip = records();
+        assert_eq!(zip.len(), 1);
+        assert_eq!(zip[0].intent.kind, OperationKind::CompressArchive);
+        assert_eq!(zip[0].state, OperationState::Completed);
+        assert!(zip[0].intent.destination.as_ref().unwrap().name.is_none());
+        let output = zip[0].namespace_output.as_ref().unwrap();
+        assert_eq!(output.name, "input.txt (2).zip");
+        let metadata = fs::metadata(source.join(&output.name)).unwrap();
+        assert_eq!(
+            output.identity,
+            FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino()
+            }
+        );
+        choose("input.txt (2).zip");
+        action("win.extract-archive");
+        until(
+            || {
+                source.join("input.txt (2)/input.txt").is_file()
+                    && position(std::ffi::OsStr::new("input.txt (2)")).is_some()
+            },
+            "exact extracted output published",
+        );
+        choose("input.txt");
+        action("win.create-tar-gz");
+        until(
+            || {
+                source.join("input.txt.tar.gz").is_file()
+                    && position(std::ffi::OsStr::new("input.txt.tar.gz")).is_some()
+            },
+            "TAR.GZ output published",
+        );
+        let all = records();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].intent.kind, OperationKind::ExtractArchive);
+        assert_eq!(
+            all.iter()
+                .map(|record| record.mutation_progress.publication_attempts)
+                .collect::<Vec<_>>(),
+            vec![2, 1, 1]
+        );
+        for record in &all {
+            assert_eq!(record.state, OperationState::Completed);
+            let output = record.namespace_output.as_ref().unwrap();
+            assert_eq!(
+                record.mutation_progress.publication_candidate.as_ref(),
+                Some(output)
+            );
+            assert!(record.mutation_progress.publication_attempts > 0);
+            assert_eq!(
+                record.intent.destination.as_ref().unwrap().directory.path,
+                source
+            );
+            let metadata = fs::metadata(source.join(&output.name)).unwrap();
+            assert_eq!(
+                output.identity,
+                FileIdentity {
+                    device: metadata.dev(),
+                    inode: metadata.ino()
+                }
+            );
+        }
+        assert_eq!(
+            fs::read(source.join("input.txt.zip")).unwrap(),
+            b"existing archive sentinel"
+        );
+        assert_eq!(
+            fs::read(source.join("input.txt")).unwrap(),
+            b"archive source bytes"
+        );
+        assert_eq!(
+            fs::read(source.join("input.txt (2)/input.txt")).unwrap(),
+            b"archive source bytes"
+        );
+        let status = descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-operation-status")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        choose("input.txt.zip");
+        action("win.extract-archive");
+        until(
+            || status.text().starts_with("无法解压"),
+            "invalid archive refusal reported",
+        );
+        let refused = records();
+        assert_eq!(refused.len(), 4);
+        assert_eq!(refused[3].intent.kind, OperationKind::ExtractArchive);
+        assert_eq!(refused[3].state, OperationState::Failed);
+        assert!(refused[3].namespace_output.is_none());
+        assert_eq!(refused[3].mutation_progress.publication_attempts, 0);
+        assert!(refused[3].mutation_progress.publication_candidate.is_none());
+        assert_eq!(
+            fs::read(source.join("input.txt.zip")).unwrap(),
+            b"existing archive sentinel"
+        );
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 5);
+        window.close();
     }
 }

@@ -1,0 +1,1 @@
+10 GB tmpfs capacity at decision was 18186567680 bytes of mount space and 50087208 KiB of available RAM

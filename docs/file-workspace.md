@@ -656,6 +656,149 @@ Removing a waiting item leaves the source and destination untouched.
 **取消** requests cancellation of the active transfer. Closing the window
 clears its pending queue.
 
+### Persistent file operation history
+
+The durable operation service records local copies, keep-both and duplicate
+copies, cut and paste, single and batch renames, prepared Trash writes and
+restores, creation of files, folders and links, archive writes and extraction,
+and the Properties permission editor. A batch records each attempt in execution
+order, including the rename and Trash undo attempts.
+
+Before a file change, Files saves an operation ID and a publication gate.
+Ordinary regular copies also record the staged file identity. Archive
+publication and keep-both operations can save the actual chosen name and
+staged identity before a no-replace attempt, then save the verified output
+with their final state. Files confirms completion after
+checking the filesystem result, completing the required syncs, and saving
+the final state. If confirmation is incomplete, the status and operation
+history identify the item to inspect.
+
+Open **操作 → 传输与记录 → 查看文件操作记录** to see the actions across
+windows and restarts. Use **仅显示待处理** for unfinished or uncertain
+operations and **核对当前目标** to check an exact target. Review opens the saved physical parent,
+checks its identity, and inspects the exact leaf without following a symlink.
+The panel can review a saved candidate even when the final receipt is absent.
+Cross-volume movement records a verified, synced destination before source
+retirement. Before moving the source into a private hold, it records the
+reserved path and original identity. The panel can check an unresolved hold
+and the current destination. Review leaves the logged state and file
+contents untouched.
+
+The history can offer **结束未发布操作** when its lease confirms the worker
+has stopped and the log shows that publishing never began. This closes the
+record without changing files. For an interrupted cross-volume move with a
+bound source hold and no recorded start of source deletion, **恢复保留的源**
+shows the old and new locations for confirmation. Files rechecks both
+directories and the exact held item, refuses an occupied original name, and
+keeps the destination copy. Older logs and uncertain leases still support
+read-only inspection.
+
+The original history row for a verified rename or same-mount move offers
+**撤销此操作**. Confirm the displayed source and destination to move the item back.
+After success, the same row offers **重做此操作**. Both actions are available after
+reopening Files while their history is retained. Each action checks the saved
+item and directory identities and refuses occupied names. Once these checks
+pass, Files adds a linked history row before attempting the change. A result
+awaiting review pauses further Undo and Redo on that row.
+
+After an interruption, **结束未发布操作** can close a reversal that never
+reached its publication checkpoint. **补记已同步的反向操作** confirms the
+journal result when Files already verified and synced the rename. Both
+actions write only to the journal. A reversal interrupted
+between those checkpoints remains available for **核对当前目标**.
+
+After an interrupted ordinary file copy, **续传复制** shows the saved source,
+destination and synced byte count when Files has a private staging receipt.
+Confirm to compare the saved prefix with the source and continue. The progress
+bar includes **取消**. Files publishes the result at the original destination
+only when that name is available.
+
+If a regular file copy stops at publication, **继续发布复制** checks the original
+source and complete private stage before publishing to a free original target.
+When the exact recorded candidate already exists at the target name, Files can
+verify the complete contents and sync the destination again.
+When the output was already verified and synced, **补记已同步的复制** writes
+the completed state to the journal. The target can also be inspected through
+**核对当前目标**.
+
+For an interrupted regular file move across mounts, **继续移动普通文件** shows
+the source, destination and synced byte count. Files verifies the saved stage
+or destination before retiring the original. **补记已退役源的移动** records
+completion once both the destination and source removal have been synced.
+Use **恢复保留的源** when the history offers to return an intact held original.
+For a regular move with a bound hold, **继续移动保留的源** verifies
+the recorded locations and exact destination, then finishes removing the
+original. The history offers both choices before deletion starts. When the
+delete record includes the saved file digest, Files can also verify that the
+bound hold is empty, recheck the target bytes and sync the source directories
+before recording completion. Older marker-only records with no held file stay
+in review.
+
+For a cross-mount symbolic link move, **继续移动符号链接** verifies the
+original link and the recorded staged or published link. It preserves the
+link's exact target bytes, including relative paths and dangling targets.
+**继续移动保留的符号链接** checks the original hold and deletion record. A
+synced source removal can be recorded with **补记已同步的符号链接移动**.
+
+For an interrupted folder copy, **继续复制文件夹** shows the saved source,
+destination, and number of synced members. Confirm to verify that prefix and
+continue from the private staged directory. When the final folder was already
+published and synced, **补记已同步的文件夹复制** records the completed state.
+If the folder has reached its publication gate, **继续发布文件夹** checks the
+saved source and complete tree. It publishes to the original free name or
+verifies and syncs an already visible copy with matching identities and contents.
+The same published-target check works when the private staging directory has
+gone.
+
+If both the recorded target and private staging directory are absent, use
+**重新暂存** for an interrupted regular file or folder copy, or an eligible
+cross-mount move. Files verifies the original and existing directory identities
+after confirmation. The first saved checkpoint of the new stage keeps the same
+operation ID and archives the previous attempt. A new attempt uses the original
+target name and no-replace publication.
+
+If the intact source of a cross-mount move is already in a private hold and
+deletion has yet to start, use **从保留位置重新暂存**. The confirmation shows
+the original, held and destination paths. Files leaves any item now at the
+original name in place and retires the held source only after verifying and
+syncing the new target. An interrupted replacement can resume with
+**继续从保留位置移动**. A held regular file needs the SHA-256 saved before
+deletion. A file held before that checkpoint can still be restored to a free
+original name.
+
+While an ordinary file inside the folder is being copied, the confirmation
+also shows its synced byte count. Continuation verifies the saved file prefix
+and keeps the earlier completed members in the same staged tree.
+
+New folder copies preserve hard links between selected members. The first
+name supplies the copied file or link, and additional names refer to that
+same inode in the destination. During a move, any hard-linked names outside
+the selected folder remain in place.
+
+Folder copies and cross-mount folder moves can stage inside a sticky shared
+directory owned by you or the system administrator. Files checks the sticky
+bit again when recovering a saved operation. For a move to a shared directory,
+copied files and directories must be protected from writes by other users
+before Files removes the original.
+
+For an interrupted folder move across mounts, **继续移动文件夹** resumes the
+saved tree while the original is still in place. Files verifies the complete
+destination and original contents before retiring the source. **补记已同步的文件夹移动**
+records completion after the source removal receipt is saved. **恢复保留的源**
+can return an intact original before deletion starts.
+**继续移动保留的文件夹** can complete a move through its bound source hold
+after verifying the remaining original tree, the complete destination and any
+pending removal. Before deletion starts, both the restore and continuation
+choices are available. An unexplained missing member or a changed destination
+keeps the operation available for review.
+
+The journal lives under the private Files state directory and is created
+on the first recorded operation. When the record limit is reached, Files keeps
+the latest 1,024 terminal records and preserves active and uncertain
+records. A retired request key cannot replay its operation. The explicit
+**粘贴并保留复制记录** action and its older inspection panel are still
+available for their established record format.
+
 ### Extract and create archives
 
 Right-click one ZIP or TAR archive in the list or grid and choose **解压到当前文件夹**.
@@ -708,6 +851,14 @@ publishes the destination, verifies the published object's identity and
 contents, and syncs the destination before retiring the source. The source
 and destination parents must be owned by the effective user and unwritable
 by other users or groups.
+
+Across mounts, Files also syncs the private source hold and original parent
+before deleting the held item, then syncs both directories again before
+confirming source retirement. A sync failure before deletion retains the
+source for review. A sync failure after deletion reports that the destination
+was published and source removal could not be confirmed durable. Check both
+locations before continuing. These checks cover filesystem sync results.
+Power-loss and device-disconnect behavior require separate acceptance.
 A conflict leaves the source and existing destination intact. If publication
 succeeds and verification or cleanup is interrupted, the status reports that
 the destination copy was published. The status and batch details identify
@@ -1026,22 +1177,53 @@ cycles, and targets that will stay occupied are flagged in the preview.
 A name occupied after confirmation is skipped without overwriting it.
 Items waiting on a skipped rename are also skipped, and independent items
 can finish. Cancellation leaves completed renames in place.
-**查看批量操作结果** shows each outcome. The most recent published batch offers
-**Ctrl+Z** for its verified renames in reverse execution order.
+**查看批量操作结果** shows each outcome. Use **撤销本窗口重命名** for
+the verified renames in the latest batch, in reverse execution order.
 
-### Undo the last rename
+The operation history keeps a batch row with the planned native names,
+dependencies, and recorded results. After an interruption, use
+**结束批量重命名记录** when the attempted members all have a conclusive
+result. Confirming closes the existing journal record and preserves the
+unattempted names. Rows with an unresolved result remain available for review.
 
-**Ctrl+Z** from the file view, or **撤销重命名** in the operation menu,
-reverses the latest verified single rename or batch in this window. For a
-single rename, return to the original directory first. A batch uses its
-recorded original directory even if you have navigated elsewhere. Occupied
-original names are skipped, and other eligible items can still be restored.
-After resolving a conflict, run Undo again for the remaining items.
+New batch members also track their publication checkpoint and synced result.
+When History offers **结束未发布成员** or **补记已同步改名成员**, confirm the
+displayed member and paths to update its journal entry. The names and file
+contents stay in place. You can close the batch record separately once all
+attempted members have a conclusive result.
+
+For a verified batch, use **撤销此批量重命名** or **重做此批量重命名** in
+History, including after restart. Confirm the displayed names and execution
+order. If a member stops the operation, use the member and batch recovery
+actions in History, then confirm the remaining steps in the same direction.
+This History action uses the members with verified results in the original
+batch. The per-window Undo entry continues to use its original scoped flow.
+
+### Undo and redo file operations
+
+From the file view, use **Ctrl+Z** to undo and **Ctrl+Shift+Z** to redo.
+The file operation menu offers **撤销文件操作** and **重做文件操作**. Files
+uses the shared operation journal across windows and after restart, then
+asks for confirmation with the recorded source and destination. Verified
+single renames, same-mount moves and ordinary single-file copies can use
+these actions. Undo for a copy holds the exact copied file in a private
+directory alongside its destination. Redo restores the held file to its
+published name, even if the original copy source was removed. The held file
+continues to occupy storage. If the latest operation requires review or
+lacks a supported inverse, Files reports it and preserves the journal order.
+Use the history panel to inspect individual records. Text entry fields keep
+their usual keyboard shortcuts.
+
+**撤销本窗口重命名** operates on the last rename started in this window.
+For a single rename, return to its original directory. A batch uses its
+recorded directory after navigation. Occupied original names are skipped,
+and other eligible items can still be restored. After resolving a conflict,
+use the same action for the remaining items.
 Batch rename and batch undo reports offer **定位重命名结果** for their
 verified results. It selects the items under the names written by that
 operation.
-Undo history is kept in memory for the window and released before its
-device is detached. Text-entry undo remains available.
+The batch receipt is kept in memory for the window and released before its
+device is detached.
 
 ### Tabs
 

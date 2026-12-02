@@ -1,0 +1,67 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/main.rs (crates/jwm_files/target/release/deps/jwm_files-42b4c55846a2f6e4)
+
+running 1 test
+test bench_ui::fresh_window_benchmark ... fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+GNOME_KEYRING_CONTROL=<private-path>
+fresh-window child: application registered
+files-list-scan enumerated=10000 fallback_stats=0 enumerate_ms=2.200 sort_ms=0.405 merge_ms=0.561 prefix_metadata_ms=0.051 tail_metadata_ms=8.216 prefix_rows=64 complete_rows=10000 skipped=0
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=10000 replace_notify_ms=37.289
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=37.781 app_register_ms=174.769 open_window_ms=37.772 open_return_to_committed_row_ms=90.633 committed_row_to_confirmed_paint_ms=3.944 model_rows=10000 realized_labels=205 first_painted_rows=10000 provisional=false
+files-list-sample sample=1 entries=10000 committed_paint_ms=352.694
+files-list-sample sample=1 entries=10000 first_correct_paint_ms=348.753
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+files-list-scan enumerated=10000 fallback_stats=0 enumerate_ms=2.936 sort_ms=0.742 merge_ms=0.523 prefix_metadata_ms=0.053 tail_metadata_ms=8.254 prefix_rows=64 complete_rows=10000 skipped=0
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=10000 replace_notify_ms=36.263
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=42.620 app_register_ms=12.714 open_window_ms=40.303 open_return_to_committed_row_ms=84.960 committed_row_to_confirmed_paint_ms=4.010 model_rows=10000 realized_labels=205 first_painted_rows=10000 provisional=false
+files-list-sample sample=2 entries=10000 committed_paint_ms=189.440
+files-list-sample sample=2 entries=10000 first_correct_paint_ms=185.437
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+files-list-scan enumerated=10000 fallback_stats=0 enumerate_ms=2.960 sort_ms=0.608 merge_ms=1.098 prefix_metadata_ms=0.114 tail_metadata_ms=17.616 prefix_rows=64 complete_rows=10000 skipped=0
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=10000 replace_notify_ms=46.968
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=47.484 app_register_ms=8.058 open_window_ms=37.314 open_return_to_committed_row_ms=101.318 committed_row_to_confirmed_paint_ms=0.622 model_rows=10000 realized_labels=205 first_painted_rows=10000 provisional=false
+files-list-sample sample=3 entries=10000 committed_paint_ms=203.112
+files-list-sample sample=3 entries=10000 first_correct_paint_ms=202.476
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+files-list-scan enumerated=10000 fallback_stats=0 enumerate_ms=1.688 sort_ms=0.385 merge_ms=0.601 prefix_metadata_ms=0.053 tail_metadata_ms=8.408 prefix_rows=64 complete_rows=10000 skipped=0
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=10000 replace_notify_ms=37.030
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=47.507 app_register_ms=8.774 open_window_ms=46.339 open_return_to_committed_row_ms=87.834 committed_row_to_confirmed_paint_ms=2.875 model_rows=10000 realized_labels=205 first_painted_rows=10000 provisional=false
+files-list-sample sample=4 entries=10000 committed_paint_ms=199.371
+files-list-sample sample=4 entries=10000 first_correct_paint_ms=196.492
+fresh-window child: initializing GTK
+fresh-window child: GTK initialized
+fresh-window child: application registered
+files-list-scan enumerated=10000 fallback_stats=0 enumerate_ms=1.836 sort_ms=0.392 merge_ms=0.550 prefix_metadata_ms=0.051 tail_metadata_ms=8.058 prefix_rows=64 complete_rows=10000 skipped=0
+fresh-window child: open_window returned
+files-list-model old_rows=0 new_rows=10000 replace_notify_ms=46.523
+fresh-window child: known row allocated
+fresh-window child: confirmed after-paint
+files-list-gtk gtk_init_ms=47.676 app_register_ms=8.225 open_window_ms=43.627 open_return_to_committed_row_ms=100.262 committed_row_to_confirmed_paint_ms=2.900 model_rows=10000 realized_labels=205 first_painted_rows=10000 provisional=false
+files-list-sample sample=5 entries=10000 committed_paint_ms=207.886
+files-list-sample sample=5 entries=10000 first_correct_paint_ms=204.949
+files-list-first-correct samples=5 p50_ms=202.476 p95_ms=348.753
+measure: spawn fresh GTK test client to confirmed first Files listing paint; GDK_BACKEND=x11; warm OS cache; fixture has 10000 entries
+samples,p50_ms,p95_ms,max_ms
+5,203.112,352.694,352.694
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 221 filtered out; finished in 1.43s

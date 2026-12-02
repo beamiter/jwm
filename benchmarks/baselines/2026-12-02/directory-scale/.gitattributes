@@ -1,0 +1,2 @@
+# Preserve the exact stdout and stderr bytes, including libtest's final blank line.
+**/raw/** -text whitespace=-blank-at-eof

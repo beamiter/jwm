@@ -1,0 +1,657 @@
+{
+  "schema": "jwm-files-copy-ab-v1",
+  "status": "passed",
+  "started_utc": "2026-12-01T19:15:31.387111+00:00",
+  "binary": "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+  "binary_sha256": "4e4d38b6c57d199edb23ec12ad0aa4c09f60177128333d186806fa2d5ef2fadd",
+  "source_commit": "597e3b8414a3fb7be496d05bfa45ad7bff8a6a30",
+  "source_dirty": "M benchmarks/README.md\n M benchmarks/jwm-files-benchmark\n M crates/jwm_file_ops/Cargo.toml\n M crates/jwm_file_ops/src/lib.rs\n M crates/jwm_file_ops/src/local_copy.rs\n?? benchmarks/jwm-files-copy-ab\n?? benchmarks/test_jwm_files_copy_ab.py\n?? crates/jwm_file_ops/examples/\n?? crates/jwm_file_ops/src/copy_benchmark.rs",
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "machine": "x86_64",
+  "kernel_release": "6.8.0-149-generic",
+  "cpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  32\nOn-line CPU(s) list:                     0-31\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Core(TM) i9-14900K\nCPU family:                              6\nModel:                                   183\nThread(s) per core:                      2\nCore(s) per socket:                      24\nSocket(s):                               1\nStepping:                                1\nCPU max MHz:                             6000.0000\nCPU min MHz:                             800.0000\nBogoMIPS:                                6374.40\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect user_shstk avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi vnmi umip pku ospke waitpkg gfni vaes vpclmulqdq tme rdpid movdiri movdir64b fsrm md_clear serialize pconfig arch_lbr ibt flush_l1d arch_capabilities ibpb_exit_to_user\nVirtualization:                          VT-x\nL1d cache:                               896 KiB (24 instances)\nL1i cache:                               1.3 MiB (24 instances)\nL2 cache:                                32 MiB (12 instances)\nL3 cache:                                36 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-31\nVulnerability Gather data sampling:      Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Reg file data sampling:    Mitigation; Clear Register File\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace",
+  "gtk_version": "4.6.9",
+  "memory_total_bytes": 134770315264,
+  "fixture_storage": {
+    "target": "/",
+    "source": "/dev/nvme0n1p2",
+    "fstype": "ext4",
+    "options": "rw,relatime,errors=remount-ro",
+    "maj:min": "259:2",
+    "block_devices": [
+      {
+        "path": "/dev/nvme0n1",
+        "pkname": "nvme0n1p2",
+        "model": "SAMSUNG MZVL22T0HBLB-00BH1",
+        "tran": "nvme",
+        "rota": false,
+        "size": 2048408248320,
+        "type": "disk"
+      },
+      {
+        "path": "/dev/nvme0n1p2",
+        "pkname": "nvme0n1",
+        "model": null,
+        "tran": "nvme",
+        "rota": false,
+        "size": 2047870311936,
+        "type": "part"
+      }
+    ]
+  },
+  "state_storage": {
+    "target": "/",
+    "source": "/dev/nvme0n1p2",
+    "fstype": "ext4",
+    "options": "rw,relatime,errors=remount-ro",
+    "maj:min": "259:2",
+    "block_devices": [
+      {
+        "path": "/dev/nvme0n1",
+        "pkname": "nvme0n1p2",
+        "model": "SAMSUNG MZVL22T0HBLB-00BH1",
+        "tran": "nvme",
+        "rota": false,
+        "size": 2048408248320,
+        "type": "disk"
+      },
+      {
+        "path": "/dev/nvme0n1p2",
+        "pkname": "nvme0n1",
+        "model": null,
+        "tran": "nvme",
+        "rota": false,
+        "size": 2047870311936,
+        "type": "part"
+      }
+    ]
+  },
+  "cache_state": "cold",
+  "samples": 2,
+  "scope": "worker durable Copy through terminal journal; independent full output/source verification excluded",
+  "limits": [
+    "No global cache drop; sampled source page-cache verification only",
+    "tmpfs cold eviction may be unsupported; no memory-backed run proves physical storage throughput",
+    "Repeated deterministic block is allocated; storage compression/deduplication uncontrolled",
+    "Stage times are worker-reported; process CPU includes worker startup and shutdown"
+  ],
+  "series": [
+    {
+      "bytes": 1000009,
+      "size_unit": "bytes_smoke",
+      "decimal_gb": null,
+      "source_sha256": "1d1a05ff1965a137596eaf3058ed584eef90a43dadfff5026d4a3dfb46884c8b",
+      "source_identity": {
+        "device": 66306,
+        "inode": 29108737,
+        "bytes": 1000009,
+        "allocated_bytes": 1003520,
+        "mode": 33204,
+        "mtime_ns": 1796152531423272745,
+        "ctime_ns": 1796152531423272745
+      },
+      "pairs": [
+        {
+          "baseline": {
+            "bytes": 1000009,
+            "elapsed_ns": 142652677,
+            "preparing_ns": 71470010,
+            "staging_ns": 19132111,
+            "finalizing_ns": 34616398,
+            "proof_ns": 0,
+            "closing_ns": 17434158,
+            "operation_id": 1,
+            "proof_available": false,
+            "evidence": {
+              "command": [
+                "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+                "baseline",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/1-baseline/destination",
+                "/tmp/jwm-copy-state-npybfnmb/1000009-1-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-baseline.stderr",
+              "stdout_sha256": "483cc9403a24136a03121c9dacdf3b41fb99faf024330334801211045cabbdc7",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 264238656,
+              "user_cpu_seconds": 0.010737,
+              "system_cpu_seconds": 0.0023859999999999992
+            },
+            "user_cpu_seconds": 0.010737,
+            "system_cpu_seconds": 0.0023859999999999992,
+            "cpu_seconds": 0.013123,
+            "throughput_bytes_per_second": 7010096.2774081,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 0,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "cold",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 66306,
+              "inode": 29108763,
+              "bytes": 1000009,
+              "allocated_bytes": 1003520,
+              "mode": 33204,
+              "mtime_ns": 1796152531423272745,
+              "ctime_ns": 1796152531625276894,
+              "sha256": "1d1a05ff1965a137596eaf3058ed584eef90a43dadfff5026d4a3dfb46884c8b"
+            },
+            "validated": true
+          },
+          "reversible": {
+            "bytes": 1000009,
+            "elapsed_ns": 460988170,
+            "preparing_ns": 136298749,
+            "staging_ns": 50287429,
+            "finalizing_ns": 157090900,
+            "proof_ns": 70955812,
+            "closing_ns": 46355280,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "command": [
+                "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+                "reversible",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/1-reversible/destination",
+                "/tmp/jwm-copy-state-npybfnmb/1000009-1-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-reversible.stderr",
+              "stdout_sha256": "30142623fe463cd3cb2bb610a0adc10b83e4b36118ee2d91589ceba9a205477c",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 614978107,
+              "user_cpu_seconds": 0.012982999999999998,
+              "system_cpu_seconds": 0.0074189999999999985
+            },
+            "user_cpu_seconds": 0.012982999999999998,
+            "system_cpu_seconds": 0.0074189999999999985,
+            "cpu_seconds": 0.020401999999999997,
+            "throughput_bytes_per_second": 2169272.586756402,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 0,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "cold",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 66306,
+              "inode": 29108766,
+              "bytes": 1000009,
+              "allocated_bytes": 1003520,
+              "mode": 33204,
+              "mtime_ns": 1796152531423272745,
+              "ctime_ns": 1796152532070286033,
+              "sha256": "1d1a05ff1965a137596eaf3058ed584eef90a43dadfff5026d4a3dfb46884c8b"
+            },
+            "validated": true
+          }
+        },
+        {
+          "reversible": {
+            "bytes": 1000009,
+            "elapsed_ns": 501877992,
+            "preparing_ns": 169686707,
+            "staging_ns": 61079643,
+            "finalizing_ns": 128827679,
+            "proof_ns": 92580289,
+            "closing_ns": 49703674,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "command": [
+                "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+                "reversible",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/2-reversible/destination",
+                "/tmp/jwm-copy-state-npybfnmb/1000009-2-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-reversible.stderr",
+              "stdout_sha256": "f3dcaa466e7884b9958fd77b706ce000d15fc9329c0e39e0cbea7661032e429d",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 715154298,
+              "user_cpu_seconds": 0.010924000000000003,
+              "system_cpu_seconds": 0.009931000000000002
+            },
+            "user_cpu_seconds": 0.010924000000000003,
+            "system_cpu_seconds": 0.009931000000000002,
+            "cpu_seconds": 0.020855000000000005,
+            "throughput_bytes_per_second": 1992534.0738989806,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 0,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "cold",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 66306,
+              "inode": 29108776,
+              "bytes": 1000009,
+              "allocated_bytes": 1003520,
+              "mode": 33204,
+              "mtime_ns": 1796152531423272745,
+              "ctime_ns": 1796152532830301641,
+              "sha256": "1d1a05ff1965a137596eaf3058ed584eef90a43dadfff5026d4a3dfb46884c8b"
+            },
+            "validated": true
+          },
+          "baseline": {
+            "bytes": 1000009,
+            "elapsed_ns": 246215253,
+            "preparing_ns": 150823010,
+            "staging_ns": 18624774,
+            "finalizing_ns": 51147128,
+            "proof_ns": 0,
+            "closing_ns": 25620341,
+            "operation_id": 1,
+            "proof_available": false,
+            "evidence": {
+              "command": [
+                "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+                "baseline",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+                "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/2-baseline/destination",
+                "/tmp/jwm-copy-state-npybfnmb/1000009-2-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-baseline.stderr",
+              "stdout_sha256": "edf48c0128973f0b968120cf8e3e60f500f6a9c8224875bc40dd0b477fc6135e",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 515037131,
+              "user_cpu_seconds": 0.005156999999999995,
+              "system_cpu_seconds": 0.005157000000000002
+            },
+            "user_cpu_seconds": 0.005156999999999995,
+            "system_cpu_seconds": 0.005157000000000002,
+            "cpu_seconds": 0.010313999999999997,
+            "throughput_bytes_per_second": 4061523.3533074413,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 0,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "cold",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 66306,
+              "inode": 29108796,
+              "bytes": 1000009,
+              "allocated_bytes": 1003520,
+              "mode": 33204,
+              "mtime_ns": 1796152531423272745,
+              "ctime_ns": 1796152533550316426,
+              "sha256": "1d1a05ff1965a137596eaf3058ed584eef90a43dadfff5026d4a3dfb46884c8b"
+            },
+            "validated": true
+          }
+        }
+      ],
+      "summary": {
+        "elapsed_ns": {
+          "baseline": {
+            "p50": 142652677,
+            "p95": 246215253,
+            "p99": 246215253
+          },
+          "candidate": {
+            "p50": 460988170,
+            "p95": 501877992,
+            "p99": 501877992
+          },
+          "paired_median_candidate_minus_baseline": 286999116.0,
+          "paired_median_bootstrap_95_ci": [
+            255662739.0,
+            318335493.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            255662739,
+            318335493
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "preparing_ns": {
+          "baseline": {
+            "p50": 71470010,
+            "p95": 150823010,
+            "p99": 150823010
+          },
+          "candidate": {
+            "p50": 136298749,
+            "p95": 169686707,
+            "p99": 169686707
+          },
+          "paired_median_candidate_minus_baseline": 41846218.0,
+          "paired_median_bootstrap_95_ci": [
+            18863697.0,
+            64828739.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            18863697,
+            64828739
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "staging_ns": {
+          "baseline": {
+            "p50": 18624774,
+            "p95": 19132111,
+            "p99": 19132111
+          },
+          "candidate": {
+            "p50": 50287429,
+            "p95": 61079643,
+            "p99": 61079643
+          },
+          "paired_median_candidate_minus_baseline": 36805093.5,
+          "paired_median_bootstrap_95_ci": [
+            31155318.0,
+            42454869.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            31155318,
+            42454869
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "finalizing_ns": {
+          "baseline": {
+            "p50": 34616398,
+            "p95": 51147128,
+            "p99": 51147128
+          },
+          "candidate": {
+            "p50": 128827679,
+            "p95": 157090900,
+            "p99": 157090900
+          },
+          "paired_median_candidate_minus_baseline": 100077526.5,
+          "paired_median_bootstrap_95_ci": [
+            77680551.0,
+            122474502.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            77680551,
+            122474502
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "proof_ns": {
+          "baseline": {
+            "p50": 0,
+            "p95": 0,
+            "p99": 0
+          },
+          "candidate": {
+            "p50": 70955812,
+            "p95": 92580289,
+            "p99": 92580289
+          },
+          "paired_median_candidate_minus_baseline": 81768050.5,
+          "paired_median_bootstrap_95_ci": [
+            70955812.0,
+            92580289.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            70955812,
+            92580289
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "closing_ns": {
+          "baseline": {
+            "p50": 17434158,
+            "p95": 25620341,
+            "p99": 25620341
+          },
+          "candidate": {
+            "p50": 46355280,
+            "p95": 49703674,
+            "p99": 49703674
+          },
+          "paired_median_candidate_minus_baseline": 26502227.5,
+          "paired_median_bootstrap_95_ci": [
+            24083333.0,
+            28921122.0
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            24083333,
+            28921122
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "throughput_bytes_per_second": {
+          "baseline": {
+            "p50": 4061523.3533074413,
+            "p95": 7010096.2774081,
+            "p99": 7010096.2774081
+          },
+          "candidate": {
+            "p50": 1992534.0738989806,
+            "p95": 2169272.586756402,
+            "p99": 2169272.586756402
+          },
+          "paired_median_candidate_minus_baseline": -3454906.4850300793,
+          "paired_median_bootstrap_95_ci": [
+            -4840823.690651698,
+            -2068989.2794084607
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -4840823.690651698,
+            -2068989.2794084607
+          ],
+          "candidate_faster_pairs": 2
+        },
+        "cpu_seconds": {
+          "baseline": {
+            "p50": 0.010313999999999997,
+            "p95": 0.013123,
+            "p99": 0.013123
+          },
+          "candidate": {
+            "p50": 0.020401999999999997,
+            "p95": 0.020855000000000005,
+            "p99": 0.020855000000000005
+          },
+          "paired_median_candidate_minus_baseline": 0.008910000000000003,
+          "paired_median_bootstrap_95_ci": [
+            0.007278999999999997,
+            0.010541000000000009
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            0.007278999999999997,
+            0.010541000000000009
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "user_cpu_seconds": {
+          "baseline": {
+            "p50": 0.005156999999999995,
+            "p95": 0.010737,
+            "p99": 0.010737
+          },
+          "candidate": {
+            "p50": 0.010924000000000003,
+            "p95": 0.012982999999999998,
+            "p99": 0.012982999999999998
+          },
+          "paired_median_candidate_minus_baseline": 0.004006500000000003,
+          "paired_median_bootstrap_95_ci": [
+            0.002245999999999998,
+            0.005767000000000008
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            0.002245999999999998,
+            0.005767000000000008
+          ],
+          "candidate_faster_pairs": 0
+        },
+        "system_cpu_seconds": {
+          "baseline": {
+            "p50": 0.0023859999999999992,
+            "p95": 0.005157000000000002,
+            "p99": 0.005157000000000002
+          },
+          "candidate": {
+            "p50": 0.0074189999999999985,
+            "p95": 0.009931000000000002,
+            "p99": 0.009931000000000002
+          },
+          "paired_median_candidate_minus_baseline": 0.0049035,
+          "paired_median_bootstrap_95_ci": [
+            0.0047740000000000005,
+            0.005032999999999999
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            0.0047740000000000005,
+            0.005032999999999999
+          ],
+          "candidate_faster_pairs": 0
+        }
+      }
+    }
+  ],
+  "cleanup": [
+    {
+      "path": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn",
+      "success": true
+    },
+    {
+      "path": "/tmp/jwm-copy-state-npybfnmb",
+      "success": true
+    }
+  ],
+  "capacity": {
+    "free_bytes": 5265125376,
+    "required_bytes": 270435474,
+    "reserve_bytes": 268435456
+  },
+  "raw_commands": [
+    {
+      "command": [
+        "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+        "baseline",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/1-baseline/destination",
+        "/tmp/jwm-copy-state-npybfnmb/1000009-1-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-baseline.stderr",
+      "stdout_sha256": "483cc9403a24136a03121c9dacdf3b41fb99faf024330334801211045cabbdc7",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 264238656,
+      "user_cpu_seconds": 0.010737,
+      "system_cpu_seconds": 0.0023859999999999992
+    },
+    {
+      "command": [
+        "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+        "reversible",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/1-reversible/destination",
+        "/tmp/jwm-copy-state-npybfnmb/1000009-1-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-1-reversible.stderr",
+      "stdout_sha256": "30142623fe463cd3cb2bb610a0adc10b83e4b36118ee2d91589ceba9a205477c",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 614978107,
+      "user_cpu_seconds": 0.012982999999999998,
+      "system_cpu_seconds": 0.0074189999999999985
+    },
+    {
+      "command": [
+        "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+        "baseline",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/2-baseline/destination",
+        "/tmp/jwm-copy-state-npybfnmb/1000009-2-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-baseline.stderr",
+      "stdout_sha256": "edf48c0128973f0b968120cf8e3e60f500f6a9c8224875bc40dd0b477fc6135e",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 515037131,
+      "user_cpu_seconds": 0.005156999999999995,
+      "system_cpu_seconds": 0.005157000000000002
+    },
+    {
+      "command": [
+        "/run/user/1000/jwm-files-copy-bench.5WBDVz/target/release/examples/copy_throughput",
+        "reversible",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/source.bin",
+        "/tmp/jwm-files-copy-throughput.NndmgW/smoke-fixtures/jwm-copy-ab-odrpwxwn/1000009/2-reversible/destination",
+        "/tmp/jwm-copy-state-npybfnmb/1000009-2-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-throughput.NndmgW/smoke-final-cold/raw/1000009-2-reversible.stderr",
+      "stdout_sha256": "f3dcaa466e7884b9958fd77b706ce000d15fc9329c0e39e0cbea7661032e429d",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 715154298,
+      "user_cpu_seconds": 0.010924000000000003,
+      "system_cpu_seconds": 0.009931000000000002
+    }
+  ],
+  "ended_utc": "2026-12-01T19:15:33.727072+00:00",
+  "binary_sha256_after": "4e4d38b6c57d199edb23ec12ad0aa4c09f60177128333d186806fa2d5ef2fadd",
+  "source_commit_after": "597e3b8414a3fb7be496d05bfa45ad7bff8a6a30"
+}

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Paired, foreground durable-copy benchmark; builds nothing and drops no global caches."""
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import mmap
+import os
+import platform
+import resource
+import runpy
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ARMS = ('baseline', 'reversible')
+TIMES = ('preparing_ns', 'staging_ns', 'finalizing_ns', 'proof_ns', 'closing_ns')
+METRICS = ('elapsed_ns', *TIMES, 'throughput_bytes_per_second', 'cpu_seconds',
+           'user_cpu_seconds', 'system_cpu_seconds')
+RESERVE = 256 * 1024 * 1024
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def positive_csv(value):
+    try:
+        result = [int(part) for part in value.split(',')]
+        if not result or len(set(result)) != len(result) or min(result) <= 0:
+            raise ValueError()
+        return result
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('expected unique positive comma-separated integers') from error
+
+
+def command_text(command):
+    try:
+        return subprocess.check_output(command, cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def storage(path):
+    output = command_text(['findmnt', '--json', '--target', str(path),
+                           '--output', 'TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN'])
+    if output is None:
+        return None
+    mount = json.loads(output)['filesystems'][0]
+    device = mount.get('source') or ''
+    if device.startswith('/dev/'):
+        device = device.split('[', 1)[0]
+        block = command_text(['lsblk', '--json', '--bytes', '--inverse', '--output',
+                              'PATH,PKNAME,MODEL,TRAN,ROTA,SIZE,TYPE', device])
+        if block is not None:
+            mount['block_devices'] = json.loads(block)['blockdevices']
+    return mount
+
+
+def identity(path):
+    s = os.stat(path, follow_symlinks=False)
+    return {'device': s.st_dev, 'inode': s.st_ino, 'bytes': s.st_size,
+            'allocated_bytes': s.st_blocks * 512, 'mode': s.st_mode,
+            'mtime_ns': s.st_mtime_ns, 'ctime_ns': s.st_ctime_ns}
+
+
+def residency(path):
+    """mincore 16 evenly-spaced windows, without faulting file data into memory."""
+    page = mmap.PAGESIZE
+    size = path.stat().st_size
+    offsets = sorted({((i * max(0, size - page)) // 15 // page) * page for i in range(16)})
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    resident = pages = 0
+    with path.open('rb') as stream:
+        for offset in offsets:
+            length = min(16 * page, size - offset)
+            with mmap.mmap(stream.fileno(), length, access=mmap.ACCESS_COPY, offset=offset) as mapping:
+                count = (length + page - 1) // page
+                vector = (ctypes.c_ubyte * count)()
+                address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+                if libc.mincore(address, length, vector) != 0:
+                    raise OSError(ctypes.get_errno(), 'mincore failed')
+                resident += sum(bool(v & 1) for v in vector)
+                pages += count
+    return {'sampled_pages': pages, 'resident_pages': resident,
+            'sample_windows': len(offsets), 'verified': pages > 0}
+
+
+def prepare_cache(path, state):
+    with path.open('rb') as stream:
+        if state == 'warm':
+            for _ in iter(lambda: stream.read(1024 * 1024), b''):
+                pass
+        else:
+            os.fsync(stream.fileno())
+            os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    result = residency(path)
+    result['verified'] = result['verified'] and (
+        result['resident_pages'] == (result['sampled_pages'] if state == 'warm' else 0))
+    result['requested'] = state
+    result['scope'] = 'sampled source OS page cache only; device/server caches uncontrolled'
+    if not result['verified']:
+        raise ValueError(f'cache preparation not verified: {result}')
+    return result
+
+
+def fixture(path, size):
+    # Fully write deterministic nonzero pseudo-random blocks; never truncate/fallocate-only.
+    block = hashlib.shake_256(b'jwm-files-copy-ab-v1').digest(1024 * 1024)
+    h = hashlib.sha256()
+    with path.open('xb') as output:
+        left = size
+        while left:
+            data = block[:min(left, len(block))]
+            output.write(data)
+            h.update(data)
+            left -= len(data)
+        output.flush()
+        os.fsync(output.fileno())
+    info = identity(path)
+    if info['bytes'] != size or info['allocated_bytes'] < size:
+        raise ValueError(f'source is not actually allocated: {info}')
+    return h.hexdigest(), info
+
+
+def kill_group(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def run_worker(binary, arm, source, destination, state, raw, timeout, worker_arm=None):
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.monotonic_ns()
+    worker_arm = worker_arm or arm
+    command = [str(binary), worker_arm, str(source), str(destination), str(state)]
+    timed_out = False
+    with raw.with_suffix('.stdout').open('wb') as stdout, raw.with_suffix('.stderr').open('wb') as stderr:
+        process = subprocess.Popen(command,
+                                   stdout=stdout, stderr=stderr, start_new_session=True,
+                                   umask=0o022)
+        try:
+            status = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(process)
+            status = process.returncode
+            timed_out = True
+        except BaseException:
+            kill_group(process)
+            raise
+    stopped = time.monotonic_ns()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    evidence = {'comparison_arm': arm, 'worker_arm': worker_arm, 'command': command, 'timed_out': timed_out, 'stdout': str(raw.with_suffix('.stdout')), 'stderr': str(raw.with_suffix('.stderr')),
+                'stdout_sha256': sha(raw.with_suffix('.stdout')), 'stderr_sha256': sha(raw.with_suffix('.stderr')),
+                'returncode': status, 'process_wall_ns': stopped - started,
+                'user_cpu_seconds': after.ru_utime - before.ru_utime,
+                'system_cpu_seconds': after.ru_stime - before.ru_stime}
+    atomic_report(raw.with_suffix('.process.json'), evidence)
+    if timed_out:
+        raise TimeoutError(f'worker timed out: {evidence}')
+    if status != 0:
+        raise ValueError(f'worker failed: {evidence}')
+    lines = raw.with_suffix('.stdout').read_text().splitlines()
+    if len(lines) != 1:
+        raise ValueError('worker must emit exactly one JSON stdout line')
+    receipt = json.loads(lines[0])
+    for field in ('bytes', 'elapsed_ns', *TIMES, 'operation_id'):
+        value = receipt.get(field)
+        if type(value) is not int or value < 0:
+            raise ValueError(f'invalid numeric worker field {field}: {receipt}')
+    if receipt['bytes'] != source.stat().st_size or receipt['elapsed_ns'] <= 0 or receipt['operation_id'] <= 0:
+        raise ValueError(f'incorrect worker receipt: {receipt}')
+    if sum(receipt[field] for field in TIMES) != receipt['elapsed_ns']:
+        raise ValueError(f'phase sum differs from elapsed: {receipt}')
+    if type(receipt.get('proof_available')) is not bool or receipt['proof_available'] != (worker_arm == 'reversible'):
+        raise ValueError(f'wrong proof arm: {receipt}')
+    if worker_arm == 'baseline' and receipt['proof_ns'] != 0:
+        raise ValueError('baseline must not perform proof work')
+    receipt['evidence'] = evidence
+    receipt['user_cpu_seconds'] = evidence['user_cpu_seconds']
+    receipt['system_cpu_seconds'] = evidence['system_cpu_seconds']
+    receipt['cpu_seconds'] = receipt['user_cpu_seconds'] + receipt['system_cpu_seconds']
+    receipt['throughput_bytes_per_second'] = receipt['bytes'] * 1_000_000_000 / receipt['elapsed_ns']
+    return receipt
+
+
+def verify_output(destination, expected_sha, size, arm, expected_name):
+    outputs = []
+    for item in destination.iterdir():
+        mode = item.lstat().st_mode
+        if stat.S_ISREG(mode):
+            outputs.append(item)
+        elif arm == 'reversible' and item.name == '.jwm-files-copy-undo-v1' and stat.S_ISDIR(mode):
+            if stat.S_IMODE(mode) != 0o700 or item.lstat().st_uid != os.geteuid():
+                raise ValueError('copy undo vault must be owner-private 0700')
+            if list(item.iterdir()):
+                raise ValueError('copy undo vault must contain no payload after forward Copy')
+        else:
+            raise ValueError(f'unexpected destination entry: {item.name}')
+    if len(outputs) != 1:
+        raise ValueError(f'expected one output, found {len(outputs)}')
+    output = outputs[0]
+    if output.name != expected_name:
+        raise ValueError('output must retain source basename')
+    if arm == 'reversible' and not (destination / '.jwm-files-copy-undo-v1').is_dir():
+        raise ValueError('reversible arm omitted its private vault')
+    info = identity(output)
+    info['sha256'] = sha(output)
+    if info['bytes'] != size or info['allocated_bytes'] < size or info['sha256'] != expected_sha:
+        raise ValueError(f'output size/allocation/SHA256 mismatch: {info}')
+    return info
+
+
+def atomic_report(path, report):
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w') as output:
+            json.dump(report, output, indent=2, allow_nan=False)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
+def summarize_series(series, summarize):
+    valid = [{'baseline': pair['baseline'], 'candidate': pair['reversible']}
+             for pair in series['pairs'] if set(pair) == set(ARMS)
+             and all(receipt.get('validated') for receipt in pair.values())]
+    series['validated_pairs'] = len(valid)
+    if not valid:
+        return
+    summary = {}
+    for field in METRICS:
+        statistics = summarize(valid, field, 20261202)
+        lower_count = statistics.pop('candidate_faster_pairs')
+        higher = field == 'throughput_bytes_per_second'
+        statistics['improvement_direction'] = 'higher' if higher else 'lower'
+        statistics['candidate_improved_pairs'] = (
+            sum(pair['candidate'][field] > pair['baseline'][field] for pair in valid)
+            if higher else lower_count)
+        summary[field] = statistics
+    series['summary'] = summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', required=True, type=Path, help='candidate worker binary')
+    parser.add_argument('--reference-binary', type=Path, help='compare two workers, both with reversible proof enabled')
+    parser.add_argument('--reference-revision', help='informational pinned reference revision; does not attest binary build')
+    parser.add_argument('--output', required=True, type=Path, help='report directory: report.json and raw/')
+    parser.add_argument('--fixture-root', required=True, type=Path)
+    parser.add_argument('--state-root', type=Path, default=Path('/tmp'),
+                        help='trusted directory for disposable operation stores')
+    sizes = parser.add_mutually_exclusive_group()
+    sizes.add_argument('--sizes-gb', type=positive_csv, default=[1, 10, 100], help='decimal GB')
+    sizes.add_argument('--fixture-bytes', type=positive_csv, help='small smoke only; never labelled GB')
+    parser.add_argument('--samples', type=int, default=5)
+    parser.add_argument('--cache-state', choices=('warm', 'cold'), required=True)
+    parser.add_argument('--timeout', type=float, default=7200)
+    args = parser.parse_args()
+    if args.samples < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error('samples and timeout must be positive')
+    binary, output_directory = args.binary.resolve(strict=True), args.output.resolve()
+    reference = args.reference_binary.resolve(strict=True) if args.reference_binary else None
+    if args.reference_revision and reference is None:
+        parser.error('--reference-revision requires --reference-binary')
+    if reference is not None and not os.access(reference, os.X_OK):
+        parser.error('reference binary must be executable')
+    if not os.access(binary, os.X_OK):
+        parser.error('binary must be executable')
+    args.fixture_root = args.fixture_root.resolve(strict=True)
+    args.state_root = args.state_root.resolve(strict=True)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    output = output_directory / 'report.json'
+    if output.exists():
+        parser.error('report.json already exists')
+    raw = output_directory / 'raw'
+    raw.mkdir()  # Refuse accidental replacement of prior evidence.
+    start_hash = sha(binary)
+    reference_hash = sha(reference) if reference is not None else None
+    head = command_text(['git', 'rev-parse', 'HEAD'])
+    report = {'schema': 'jwm-files-copy-ab-v1', 'status': 'failed',
+              'started_utc': datetime.now(timezone.utc).isoformat(),
+              'mode': 'reference-reversible-vs-candidate-reversible' if reference else 'proof-off-vs-proof-on',
+              'arms': {'baseline': 'reference' if reference else 'proof-off',
+                       'reversible': 'candidate' if reference else 'proof-on'},
+              'binary': str(binary), 'binary_sha256': start_hash, 'source_commit': head,
+              'reference_binary': str(reference) if reference is not None else None,
+              'reference_binary_sha256': reference_hash,
+              'reference_revision': args.reference_revision,
+              'source_dirty': command_text(['git', 'status', '--porcelain']),
+              'cpu_affinity': sorted(os.sched_getaffinity(0)),
+              'platform': platform.platform(), 'machine': platform.machine(),
+              'kernel_release': platform.release(),
+              'cpu': command_text(['lscpu']), 'gtk_version': command_text(['pkg-config', '--modversion', 'gtk4']),
+              'memory_total_bytes': os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'),
+              'fixture_storage': storage(args.fixture_root),
+              'state_storage': storage(args.state_root),
+              'cache_state': args.cache_state, 'samples': args.samples,
+              'scope': 'worker durable Copy through terminal journal; independent full output/source verification excluded',
+              'limits': ['No global cache drop; sampled source page-cache verification only',
+                         'tmpfs cold eviction may be unsupported; no memory-backed run proves physical storage throughput',
+                         'Repeated deterministic block is allocated; storage compression/deduplication uncontrolled',
+                         'Stage times are worker-reported; process CPU includes worker startup and shutdown'],
+              'series': [], 'cleanup': []}
+    owned = state_owned = None
+    summarize = None
+    try:
+        byte_sizes = args.fixture_bytes or [n * 1_000_000_000 for n in args.sizes_gb]
+        required = 2 * max(byte_sizes) + RESERVE
+        capacity = shutil.disk_usage(args.fixture_root)
+        report['capacity'] = {'free_bytes': capacity.free, 'required_bytes': required, 'reserve_bytes': RESERVE}
+        if capacity.free < required:
+            raise ValueError(f'insufficient capacity before fixture creation: need {required}, free {capacity.free}')
+        owned = Path(tempfile.mkdtemp(prefix='jwm-copy-ab-', dir=args.fixture_root))
+        state_owned = Path(tempfile.mkdtemp(prefix='jwm-copy-state-', dir=args.state_root))
+        summarize = runpy.run_path(str(ROOT / 'benchmarks/jwm-files-scan-ab'))['summarize']
+        for size in byte_sizes:
+            folder = owned / str(size)
+            folder.mkdir(mode=0o700)
+            source = folder / 'source.bin'
+            expected_sha, source_info = fixture(source, size)
+            series = {'bytes': size, 'size_unit': 'bytes_smoke' if args.fixture_bytes else 'decimal_GB',
+                      'decimal_gb': None if args.fixture_bytes else size // 1_000_000_000,
+                      'source_sha256': expected_sha, 'source_identity': source_info, 'pairs': []}
+            report['series'].append(series)
+            for sample in range(1, args.samples + 1):
+                pair = {}
+                series['pairs'].append(pair)
+                for arm in (ARMS if sample % 2 else tuple(reversed(ARMS))):
+                    run = folder / f'{sample}-{arm}'
+                    run.mkdir(mode=0o700)
+                    destination = run / 'destination'
+                    state = state_owned / f'{size}-{sample}-{arm}'
+                    destination.mkdir(mode=0o700)
+                    state.mkdir(mode=0o700)
+                    cache = prepare_cache(source, args.cache_state)
+                    worker_binary = reference if reference is not None and arm == 'baseline' else binary
+                    worker_arm = 'reversible' if reference is not None else arm
+                    receipt = run_worker(worker_binary, arm, source, destination, state,
+                                         raw / f'{size}-{sample}-{arm}', args.timeout, worker_arm)
+                    pair[arm] = receipt
+                    receipt['cache'] = cache
+                    receipt['output_identity'] = verify_output(destination, expected_sha, size, worker_arm, source.name)
+                    output_info = receipt['output_identity']
+                    if (output_info['device'], output_info['inode']) == (source_info['device'], source_info['inode']):
+                        raise ValueError('worker produced an alias of the source inode')
+                    if identity(source) != source_info or sha(source) != expected_sha:
+                        raise ValueError('source identity/content changed')
+                    receipt['validated'] = True
+                    shutil.rmtree(run)
+                    shutil.rmtree(state)
+                print(f'{size} bytes, completed pair {sample}/{args.samples}',
+                      file=sys.stderr, flush=True)
+            shutil.rmtree(folder)
+        if sha(binary) != start_hash or command_text(['git', 'rev-parse', 'HEAD']) != head:
+            raise ValueError('binary or Git HEAD changed during benchmark')
+        report['status'] = 'passed'
+    except BaseException as error:
+        report['error'] = f'{type(error).__name__}: {error}'
+    finally:
+        for temporary in (owned, state_owned):
+            if temporary is None:
+                continue
+            cleanup = {'path': str(temporary), 'success': False}
+            try:
+                try:
+                    shutil.rmtree(temporary)
+                except FileNotFoundError:
+                    if os.path.lexists(temporary):
+                        raise
+                cleanup['success'] = not os.path.lexists(temporary)
+            except BaseException as error:
+                cleanup['error'] = str(error)
+            report['cleanup'].append(cleanup)
+            if not cleanup['success']:
+                report['status'] = 'failed'
+        if summarize is not None:
+            try:
+                for series in report['series']:
+                    summarize_series(series, summarize)
+            except Exception as error:
+                report['status'] = 'failed'
+                report['summary_error'] = f'{type(error).__name__}: {error}'
+        report['raw_commands'] = [json.loads(path.read_text()) for path in sorted(raw.glob('*.process.json'))]
+        report['ended_utc'] = datetime.now(timezone.utc).isoformat()
+        report['binary_sha256_after'] = sha(binary) if binary.exists() else None
+        report['reference_binary_sha256_after'] = sha(reference) if reference is not None and reference.exists() else None
+        report['source_commit_after'] = command_text(['git', 'rev-parse', 'HEAD'])
+        if (report['binary_sha256_after'] != start_hash
+                or report['reference_binary_sha256_after'] != reference_hash
+                or report['source_commit_after'] != head):
+            report['status'] = 'failed'
+            report['integrity_error'] = 'candidate/reference binary or Git HEAD changed'
+        atomic_report(output, report)
+    print(f"{report['status']} {output}", file=sys.stderr)
+    return 0 if report['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,1072 @@
+{
+  "schema": "jwm-files-copy-ab-v1",
+  "status": "passed",
+  "started_utc": "2026-12-01T19:32:37.780035+00:00",
+  "mode": "reference-reversible-vs-candidate-reversible",
+  "arms": {
+    "baseline": "reference",
+    "reversible": "candidate"
+  },
+  "binary": "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+  "binary_sha256": "8170785085675d9352ffb7f54fd33f23a1136aa50f95b1a8ea6a8052150098c3",
+  "source_commit": "a5742213d820f118d903a5737c7828def201c92b",
+  "reference_binary": "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+  "reference_binary_sha256": "4e4d38b6c57d199edb23ec12ad0aa4c09f60177128333d186806fa2d5ef2fadd",
+  "reference_revision": "a60f472e656766a834d6f904ca3fe04bd89266b2",
+  "source_dirty": "",
+  "cpu_affinity": [
+    8
+  ],
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "machine": "x86_64",
+  "kernel_release": "6.8.0-149-generic",
+  "cpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  32\nOn-line CPU(s) list:                     0-31\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Core(TM) i9-14900K\nCPU family:                              6\nModel:                                   183\nThread(s) per core:                      2\nCore(s) per socket:                      24\nSocket(s):                               1\nStepping:                                1\nCPU max MHz:                             6000.0000\nCPU min MHz:                             800.0000\nBogoMIPS:                                6374.40\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect user_shstk avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi vnmi umip pku ospke waitpkg gfni vaes vpclmulqdq tme rdpid movdiri movdir64b fsrm md_clear serialize pconfig arch_lbr ibt flush_l1d arch_capabilities ibpb_exit_to_user\nVirtualization:                          VT-x\nL1d cache:                               896 KiB (24 instances)\nL1i cache:                               1.3 MiB (24 instances)\nL2 cache:                                32 MiB (12 instances)\nL3 cache:                                36 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-31\nVulnerability Gather data sampling:      Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Reg file data sampling:    Mitigation; Clear Register File\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace",
+  "gtk_version": "4.6.9",
+  "memory_total_bytes": 134770315264,
+  "fixture_storage": {
+    "target": "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku",
+    "source": "tmpfs",
+    "fstype": "tmpfs",
+    "options": "rw,nosuid,nodev,relatime,size=25165824k,mode=700,uid=1000,gid=1000,inode64",
+    "maj:min": "0:54"
+  },
+  "state_storage": {
+    "target": "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku",
+    "source": "tmpfs",
+    "fstype": "tmpfs",
+    "options": "rw,nosuid,nodev,relatime,size=25165824k,mode=700,uid=1000,gid=1000,inode64",
+    "maj:min": "0:54"
+  },
+  "cache_state": "warm",
+  "samples": 5,
+  "scope": "worker durable Copy through terminal journal; independent full output/source verification excluded",
+  "limits": [
+    "No global cache drop; sampled source page-cache verification only",
+    "tmpfs cold eviction may be unsupported; no memory-backed run proves physical storage throughput",
+    "Repeated deterministic block is allocated; storage compression/deduplication uncontrolled",
+    "Stage times are worker-reported; process CPU includes worker startup and shutdown"
+  ],
+  "series": [
+    {
+      "bytes": 10000000000,
+      "size_unit": "decimal_GB",
+      "decimal_gb": 10,
+      "source_sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2",
+      "source_identity": {
+        "device": 54,
+        "inode": 5,
+        "bytes": 10000000000,
+        "allocated_bytes": 10000003072,
+        "mode": 33188,
+        "mtime_ns": 1796153563399214249,
+        "ctime_ns": 1796153563399214249
+      },
+      "pairs": [
+        {
+          "baseline": {
+            "bytes": 10000000000,
+            "elapsed_ns": 51558556324,
+            "preparing_ns": 846365,
+            "staging_ns": 27311571939,
+            "finalizing_ns": 423074,
+            "proof_ns": 24245421632,
+            "closing_ns": 293314,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "baseline",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/1-baseline/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-1-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-baseline.stderr",
+              "stdout_sha256": "be5d5b0aba001642d4ba9557b6028b1d12b5afc684eacdac84c1894e56bb8407",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 51572150064,
+              "user_cpu_seconds": 23.044208,
+              "system_cpu_seconds": 28.312424
+            },
+            "user_cpu_seconds": 23.044208,
+            "system_cpu_seconds": 28.312424,
+            "cpu_seconds": 51.356632000000005,
+            "throughput_bytes_per_second": 193954228.2207987,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 18,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153591924058930,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          },
+          "reversible": {
+            "bytes": 10000000000,
+            "elapsed_ns": 36567357151,
+            "preparing_ns": 873161,
+            "staging_ns": 31839259517,
+            "finalizing_ns": 454162,
+            "proof_ns": 4726471412,
+            "closing_ns": 298899,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "reversible",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/1-reversible/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-1-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-reversible.stderr",
+              "stdout_sha256": "097c6cc5896970be4750a818f081fef5a9dbc1efb1cc129da993b25f28f51f2a",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 36600910005,
+              "user_cpu_seconds": 3.9013019999999976,
+              "system_cpu_seconds": 32.45979200000001
+            },
+            "user_cpu_seconds": 3.9013019999999976,
+            "system_cpu_seconds": 32.45979200000001,
+            "cpu_seconds": 36.36109400000001,
+            "throughput_bytes_per_second": 273467944.612632,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 32,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153659955505428,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          }
+        },
+        {
+          "reversible": {
+            "bytes": 10000000000,
+            "elapsed_ns": 36064185760,
+            "preparing_ns": 835874,
+            "staging_ns": 31320339674,
+            "finalizing_ns": 420662,
+            "proof_ns": 4742299849,
+            "closing_ns": 289701,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "reversible",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/2-reversible/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-2-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-reversible.stderr",
+              "stdout_sha256": "33a5c81b7c82bf464ea5db1aaa5f284e7af0998e18a89e5b0ecff27557db4601",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 36074127738,
+              "user_cpu_seconds": 3.869810000000001,
+              "system_cpu_seconds": 31.972665999999997
+            },
+            "user_cpu_seconds": 3.869810000000001,
+            "system_cpu_seconds": 31.972665999999997,
+            "cpu_seconds": 35.842476,
+            "throughput_bytes_per_second": 277283398.7310296,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 46,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153707394864544,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          },
+          "baseline": {
+            "bytes": 10000000000,
+            "elapsed_ns": 55438779190,
+            "preparing_ns": 834231,
+            "staging_ns": 31369341045,
+            "finalizing_ns": 412343,
+            "proof_ns": 24067886464,
+            "closing_ns": 305107,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "baseline",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/2-baseline/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-2-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-baseline.stderr",
+              "stdout_sha256": "d927c6e38bd64082175034fb118fff477e716f46f0b0d035a106e50eefd134f2",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 55490249312,
+              "user_cpu_seconds": 23.021294,
+              "system_cpu_seconds": 32.19594000000001
+            },
+            "user_cpu_seconds": 23.021294,
+            "system_cpu_seconds": 32.19594000000001,
+            "cpu_seconds": 55.217234000000005,
+            "throughput_bytes_per_second": 180379152.39309222,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 60,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153754983311592,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          }
+        },
+        {
+          "baseline": {
+            "bytes": 10000000000,
+            "elapsed_ns": 56143629130,
+            "preparing_ns": 834455,
+            "staging_ns": 31688499048,
+            "finalizing_ns": 438501,
+            "proof_ns": 24453554735,
+            "closing_ns": 302391,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "baseline",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/3-baseline/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-3-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-baseline.stderr",
+              "stdout_sha256": "8bd4d8ebdc04a21a71fca3c931f0ce0e689efe3673e31d50835dc4ef62030749",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 56169656441,
+              "user_cpu_seconds": 23.400997999999994,
+              "system_cpu_seconds": 32.52220599999998
+            },
+            "user_cpu_seconds": 23.400997999999994,
+            "system_cpu_seconds": 32.52220599999998,
+            "cpu_seconds": 55.92320399999998,
+            "throughput_bytes_per_second": 178114599.19780216,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 74,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153822249245385,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          },
+          "reversible": {
+            "bytes": 10000000000,
+            "elapsed_ns": 37408192699,
+            "preparing_ns": 870788,
+            "staging_ns": 32514704326,
+            "finalizing_ns": 409594,
+            "proof_ns": 4891914094,
+            "closing_ns": 293897,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "reversible",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/3-reversible/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-3-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-reversible.stderr",
+              "stdout_sha256": "b8ce39bf291f4ca87f1aea88ea3ebc80bcd62a4534853addd032107f998e5e8c",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 37412770249,
+              "user_cpu_seconds": 3.915582999999998,
+              "system_cpu_seconds": 33.27400500000002
+            },
+            "user_cpu_seconds": 3.915582999999998,
+            "system_cpu_seconds": 33.27400500000002,
+            "cpu_seconds": 37.189588000000015,
+            "throughput_bytes_per_second": 267321120.81606448,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 88,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153890905886707,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          }
+        },
+        {
+          "reversible": {
+            "bytes": 10000000000,
+            "elapsed_ns": 36703595887,
+            "preparing_ns": 853112,
+            "staging_ns": 31897071585,
+            "finalizing_ns": 426505,
+            "proof_ns": 4804951033,
+            "closing_ns": 293652,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "reversible",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/4-reversible/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-4-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-reversible.stderr",
+              "stdout_sha256": "16c12bf1cd4225d45542f0a45df549f6e15bc9ee7e1b141201c86db83fa72eff",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 36727281544,
+              "user_cpu_seconds": 3.91683900000001,
+              "system_cpu_seconds": 32.58427799999998
+            },
+            "user_cpu_seconds": 3.91683900000001,
+            "system_cpu_seconds": 32.58427799999998,
+            "cpu_seconds": 36.501116999999994,
+            "throughput_bytes_per_second": 272452868.94469887,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 102,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153939437749933,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          },
+          "baseline": {
+            "bytes": 10000000000,
+            "elapsed_ns": 57047383507,
+            "preparing_ns": 838104,
+            "staging_ns": 32533293035,
+            "finalizing_ns": 435421,
+            "proof_ns": 24512521197,
+            "closing_ns": 295750,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "baseline",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/4-baseline/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-4-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-baseline.stderr",
+              "stdout_sha256": "a7a9e484f42ba4c751660e7e1fe7e0801b99925bda9ca52cb81f7e4be15510b2",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 57086680142,
+              "user_cpu_seconds": 23.41562499999999,
+              "system_cpu_seconds": 33.407899000000015
+            },
+            "user_cpu_seconds": 23.41562499999999,
+            "system_cpu_seconds": 33.407899000000015,
+            "cpu_seconds": 56.823524000000006,
+            "throughput_bytes_per_second": 175292877.34595138,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 116,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796153988403460595,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          }
+        },
+        {
+          "baseline": {
+            "bytes": 10000000000,
+            "elapsed_ns": 56352287807,
+            "preparing_ns": 1215926,
+            "staging_ns": 31738994843,
+            "finalizing_ns": 444217,
+            "proof_ns": 24611309083,
+            "closing_ns": 323738,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "baseline",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/5-baseline/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-5-baseline"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-baseline.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-baseline.stderr",
+              "stdout_sha256": "0599d4718aa5c4a248ca191b31f988e4629814eae9524919adcc70f9d0074c9d",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 56397586447,
+              "user_cpu_seconds": 23.456503999999995,
+              "system_cpu_seconds": 32.66871199999997
+            },
+            "user_cpu_seconds": 23.456503999999995,
+            "system_cpu_seconds": 32.66871199999997,
+            "cpu_seconds": 56.125215999999966,
+            "throughput_bytes_per_second": 177455084.59654436,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 130,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796154056491208489,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          },
+          "reversible": {
+            "bytes": 10000000000,
+            "elapsed_ns": 37127490090,
+            "preparing_ns": 848990,
+            "staging_ns": 32252490640,
+            "finalizing_ns": 427700,
+            "proof_ns": 4873420706,
+            "closing_ns": 302054,
+            "operation_id": 1,
+            "proof_available": true,
+            "evidence": {
+              "comparison_arm": "reversible",
+              "worker_arm": "reversible",
+              "command": [
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+                "reversible",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/5-reversible/destination",
+                "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-5-reversible"
+              ],
+              "timed_out": false,
+              "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-reversible.stdout",
+              "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-reversible.stderr",
+              "stdout_sha256": "e4464076876b5b3cf98a56c8138b1cb34a737a7b56a4e1871790bfc0341a8532",
+              "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "returncode": 0,
+              "process_wall_ns": 37177121510,
+              "user_cpu_seconds": 3.8287500000000136,
+              "system_cpu_seconds": 33.07578500000005
+            },
+            "user_cpu_seconds": 3.8287500000000136,
+            "system_cpu_seconds": 33.07578500000005,
+            "cpu_seconds": 36.90453500000007,
+            "throughput_bytes_per_second": 269342203.7352701,
+            "cache": {
+              "sampled_pages": 242,
+              "resident_pages": 242,
+              "sample_windows": 16,
+              "verified": true,
+              "requested": "warm",
+              "scope": "sampled source OS page cache only; device/server caches uncontrolled"
+            },
+            "output_identity": {
+              "device": 54,
+              "inode": 144,
+              "bytes": 10000000000,
+              "allocated_bytes": 10000003072,
+              "mode": 33188,
+              "mtime_ns": 1796153563399214249,
+              "ctime_ns": 1796154124957710660,
+              "sha256": "afc669d9ff21d55b240f52e33c881ee03993cd314e6311a9de5765c1eb5546c2"
+            },
+            "validated": true
+          }
+        }
+      ],
+      "validated_pairs": 5,
+      "summary": {
+        "elapsed_ns": {
+          "baseline": {
+            "p50": 56143629130,
+            "p95": 57047383507,
+            "p99": 57047383507
+          },
+          "candidate": {
+            "p50": 36703595887,
+            "p95": 37408192699,
+            "p99": 37408192699
+          },
+          "paired_median_candidate_minus_baseline": -19224797717,
+          "paired_median_bootstrap_95_ci": [
+            -20343787620,
+            -14991199173
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -20343787620,
+            -18735436431
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 5
+        },
+        "preparing_ns": {
+          "baseline": {
+            "p50": 838104,
+            "p95": 1215926,
+            "p99": 1215926
+          },
+          "candidate": {
+            "p50": 853112,
+            "p95": 873161,
+            "p99": 873161
+          },
+          "paired_median_candidate_minus_baseline": 15008,
+          "paired_median_bootstrap_95_ci": [
+            -366936,
+            36333
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -362814,
+            32684
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 1
+        },
+        "staging_ns": {
+          "baseline": {
+            "p50": 31688499048,
+            "p95": 32533293035,
+            "p99": 32533293035
+          },
+          "candidate": {
+            "p50": 31897071585,
+            "p95": 32514704326,
+            "p99": 32514704326
+          },
+          "paired_median_candidate_minus_baseline": 513495797,
+          "paired_median_bootstrap_95_ci": [
+            -636221450,
+            4527687578
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -636221450,
+            826205278
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 2
+        },
+        "finalizing_ns": {
+          "baseline": {
+            "p50": 435421,
+            "p95": 444217,
+            "p99": 444217
+          },
+          "candidate": {
+            "p50": 426505,
+            "p95": 454162,
+            "p99": 454162
+          },
+          "paired_median_candidate_minus_baseline": -8916,
+          "paired_median_bootstrap_95_ci": [
+            -28907,
+            31088
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -16517,
+            18741
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 3
+        },
+        "proof_ns": {
+          "baseline": {
+            "p50": 24453554735,
+            "p95": 24611309083,
+            "p99": 24611309083
+          },
+          "candidate": {
+            "p50": 4804951033,
+            "p95": 4891914094,
+            "p99": 4891914094
+          },
+          "paired_median_candidate_minus_baseline": -19561640641,
+          "paired_median_bootstrap_95_ci": [
+            -19737888377,
+            -19325586615
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -19737888377,
+            -19561640641
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 5
+        },
+        "closing_ns": {
+          "baseline": {
+            "p50": 302391,
+            "p95": 323738,
+            "p99": 323738
+          },
+          "candidate": {
+            "p50": 293897,
+            "p95": 302054,
+            "p99": 302054
+          },
+          "paired_median_candidate_minus_baseline": -8494,
+          "paired_median_bootstrap_95_ci": [
+            -21684,
+            5585
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -21684,
+            -3492
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 4
+        },
+        "throughput_bytes_per_second": {
+          "baseline": {
+            "p50": 178114599.19780216,
+            "p95": 193954228.2207987,
+            "p99": 193954228.2207987
+          },
+          "candidate": {
+            "p50": 272452868.94469887,
+            "p95": 277283398.7310296,
+            "p99": 277283398.7310296
+          },
+          "paired_median_candidate_minus_baseline": 91887119.13872573,
+          "paired_median_bootstrap_95_ci": [
+            79513716.39183328,
+            97159991.59874749
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            79513716.39183328,
+            96904246.33793741
+          ],
+          "improvement_direction": "higher",
+          "candidate_improved_pairs": 5
+        },
+        "cpu_seconds": {
+          "baseline": {
+            "p50": 55.92320399999998,
+            "p95": 56.823524000000006,
+            "p99": 56.823524000000006
+          },
+          "candidate": {
+            "p50": 36.501116999999994,
+            "p95": 37.189588000000015,
+            "p99": 37.189588000000015
+          },
+          "paired_median_candidate_minus_baseline": -19.2206809999999,
+          "paired_median_bootstrap_95_ci": [
+            -20.322407000000013,
+            -14.995537999999996
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -20.322407000000013,
+            -18.733615999999962
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 5
+        },
+        "user_cpu_seconds": {
+          "baseline": {
+            "p50": 23.400997999999994,
+            "p95": 23.456503999999995,
+            "p99": 23.456503999999995
+          },
+          "candidate": {
+            "p50": 3.9013019999999976,
+            "p95": 3.91683900000001,
+            "p99": 3.91683900000001
+          },
+          "paired_median_candidate_minus_baseline": -19.485414999999996,
+          "paired_median_bootstrap_95_ci": [
+            -19.62775399999998,
+            -19.142906000000004
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -19.555201999999998,
+            -19.485414999999996
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 5
+        },
+        "system_cpu_seconds": {
+          "baseline": {
+            "p50": 32.52220599999998,
+            "p95": 33.407899000000015,
+            "p99": 33.407899000000015
+          },
+          "candidate": {
+            "p50": 32.58427799999998,
+            "p95": 33.27400500000002,
+            "p99": 33.27400500000002
+          },
+          "paired_median_candidate_minus_baseline": 0.4070730000000822,
+          "paired_median_bootstrap_95_ci": [
+            -0.8236210000000312,
+            4.147368000000007
+          ],
+          "p95_difference_bootstrap_95_ci": [
+            -0.8236210000000312,
+            0.7517990000000339
+          ],
+          "improvement_direction": "lower",
+          "candidate_improved_pairs": 2
+        }
+      }
+    }
+  ],
+  "cleanup": [
+    {
+      "path": "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_",
+      "success": true
+    },
+    {
+      "path": "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5",
+      "success": true
+    }
+  ],
+  "capacity": {
+    "free_bytes": 25769803776,
+    "required_bytes": 20268435456,
+    "reserve_bytes": 268435456
+  },
+  "raw_commands": [
+    {
+      "comparison_arm": "baseline",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/1-baseline/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-1-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-baseline.stderr",
+      "stdout_sha256": "be5d5b0aba001642d4ba9557b6028b1d12b5afc684eacdac84c1894e56bb8407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 51572150064,
+      "user_cpu_seconds": 23.044208,
+      "system_cpu_seconds": 28.312424
+    },
+    {
+      "comparison_arm": "reversible",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/1-reversible/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-1-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-1-reversible.stderr",
+      "stdout_sha256": "097c6cc5896970be4750a818f081fef5a9dbc1efb1cc129da993b25f28f51f2a",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 36600910005,
+      "user_cpu_seconds": 3.9013019999999976,
+      "system_cpu_seconds": 32.45979200000001
+    },
+    {
+      "comparison_arm": "baseline",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/2-baseline/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-2-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-baseline.stderr",
+      "stdout_sha256": "d927c6e38bd64082175034fb118fff477e716f46f0b0d035a106e50eefd134f2",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 55490249312,
+      "user_cpu_seconds": 23.021294,
+      "system_cpu_seconds": 32.19594000000001
+    },
+    {
+      "comparison_arm": "reversible",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/2-reversible/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-2-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-2-reversible.stderr",
+      "stdout_sha256": "33a5c81b7c82bf464ea5db1aaa5f284e7af0998e18a89e5b0ecff27557db4601",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 36074127738,
+      "user_cpu_seconds": 3.869810000000001,
+      "system_cpu_seconds": 31.972665999999997
+    },
+    {
+      "comparison_arm": "baseline",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/3-baseline/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-3-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-baseline.stderr",
+      "stdout_sha256": "8bd4d8ebdc04a21a71fca3c931f0ce0e689efe3673e31d50835dc4ef62030749",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 56169656441,
+      "user_cpu_seconds": 23.400997999999994,
+      "system_cpu_seconds": 32.52220599999998
+    },
+    {
+      "comparison_arm": "reversible",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/3-reversible/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-3-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-3-reversible.stderr",
+      "stdout_sha256": "b8ce39bf291f4ca87f1aea88ea3ebc80bcd62a4534853addd032107f998e5e8c",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 37412770249,
+      "user_cpu_seconds": 3.915582999999998,
+      "system_cpu_seconds": 33.27400500000002
+    },
+    {
+      "comparison_arm": "baseline",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/4-baseline/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-4-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-baseline.stderr",
+      "stdout_sha256": "a7a9e484f42ba4c751660e7e1fe7e0801b99925bda9ca52cb81f7e4be15510b2",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 57086680142,
+      "user_cpu_seconds": 23.41562499999999,
+      "system_cpu_seconds": 33.407899000000015
+    },
+    {
+      "comparison_arm": "reversible",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/4-reversible/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-4-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-4-reversible.stderr",
+      "stdout_sha256": "16c12bf1cd4225d45542f0a45df549f6e15bc9ee7e1b141201c86db83fa72eff",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 36727281544,
+      "user_cpu_seconds": 3.91683900000001,
+      "system_cpu_seconds": 32.58427799999998
+    },
+    {
+      "comparison_arm": "baseline",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/reference",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/5-baseline/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-5-baseline"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-baseline.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-baseline.stderr",
+      "stdout_sha256": "0599d4718aa5c4a248ca191b31f988e4629814eae9524919adcc70f9d0074c9d",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 56397586447,
+      "user_cpu_seconds": 23.456503999999995,
+      "system_cpu_seconds": 32.66871199999997
+    },
+    {
+      "comparison_arm": "reversible",
+      "worker_arm": "reversible",
+      "command": [
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/candidate",
+        "reversible",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/source.bin",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-ab-wuui8lq_/10000000000/5-reversible/destination",
+        "/run/user/1000/jwm-copy-sha2.uNLkFA/private-10gb.2nWbku/jwm-copy-state-xizso7w5/10000000000-5-reversible"
+      ],
+      "timed_out": false,
+      "stdout": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-reversible.stdout",
+      "stderr": "/tmp/jwm-files-copy-sha2.yqDLTw/10gb-tmpfs-warm/raw/10000000000-5-reversible.stderr",
+      "stdout_sha256": "e4464076876b5b3cf98a56c8138b1cb34a737a7b56a4e1871790bfc0341a8532",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "returncode": 0,
+      "process_wall_ns": 37177121510,
+      "user_cpu_seconds": 3.8287500000000136,
+      "system_cpu_seconds": 33.07578500000005
+    }
+  ],
+  "ended_utc": "2026-12-01T19:42:20.947920+00:00",
+  "binary_sha256_after": "8170785085675d9352ffb7f54fd33f23a1136aa50f95b1a8ea6a8052150098c3",
+  "reference_binary_sha256_after": "4e4d38b6c57d199edb23ec12ad0aa4c09f60177128333d186806fa2d5ef2fadd",
+  "source_commit_after": "a5742213d820f118d903a5737c7828def201c92b"
+}

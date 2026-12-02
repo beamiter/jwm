@@ -19,7 +19,10 @@ use std::{
 };
 
 mod portable;
+mod resumable;
 pub(crate) use portable::{Namespace, Staging, preserve_metadata};
+pub use resumable::{REGULAR_COPY_SYNC_BYTES, RegularCopyCallbacks, RegularCopyCheckpoint};
+pub(crate) type PublicationCheckpoint<'a> = &'a dyn Fn(&OsStr, FileIdentity) -> io::Result<()>;
 
 #[cfg(test)]
 pub(crate) mod publication_probe {
@@ -85,14 +88,18 @@ struct CopyOptions<'a, 'b> {
     expected: Option<[i128; 5]>,
     tracking: Option<&'a mut CopyTracking<'b>>,
     progress: Option<&'a dyn Fn(CopyProgress)>,
+    durability: Option<&'a mut CopyDurability<'b>>,
+    before_publish: Option<PublicationCheckpoint<'a>>,
 }
 
 struct JournalOptions<'a> {
     namespace: JournalNamespace,
     sync_destination: fn(&DirectoryHandle) -> io::Result<()>,
     progress: Option<&'a dyn Fn(CopyProgress)>,
+    before_publish: Option<PublicationCheckpoint<'a>>,
 }
 
+#[derive(Clone, Copy)]
 pub struct CopySource<'a> {
     pub parent: &'a DirectoryHandle,
     pub displayed_parent: &'a Path,
@@ -100,6 +107,7 @@ pub struct CopySource<'a> {
     pub expected_file: FileIdentity,
 }
 
+#[derive(Clone, Copy)]
 pub struct CopyDestination<'a> {
     pub displayed_parent: &'a Path,
     pub name: &'a OsStr,
@@ -110,6 +118,60 @@ pub struct CopyReceipt {
     pub bytes: u64,
     /// Identity observed from the staged output before publication.
     pub identity: FileIdentity,
+}
+
+/// Publication evidence for a regular copy whose staged data was synced.
+#[derive(Debug)]
+pub enum DurableCopyEvidence {
+    /// The exact held output matched its published name before and after the
+    /// destination directory sync. This remains a point-in-time observation.
+    Synced(CopyObservation),
+    /// Publication completed, but its identity or namespace sync could not be
+    /// confirmed. Do not retry or remove a source based on this result.
+    PublishedUnconfirmed(io::Error),
+    /// An I/O failure occurred at the publication boundary. Filesystem/provider
+    /// error semantics do not establish whether the name was published.
+    PublicationUnconfirmed(io::Error),
+}
+
+#[derive(Debug)]
+pub struct DurableCopyReceipt {
+    pub bytes: u64,
+    /// Identity of the held staged output, including uncertain publication.
+    pub identity: FileIdentity,
+    pub evidence: DurableCopyEvidence,
+}
+
+struct CopyDurability<'a> {
+    before_publish: &'a dyn Fn(FileIdentity) -> io::Result<()>,
+    sync_destination: fn(&DirectoryHandle) -> io::Result<()>,
+    evidence: Option<DurableCopyEvidence>,
+}
+
+impl CopyDurability<'_> {
+    fn after_link(
+        &mut self,
+        destination: &DirectoryHandle,
+        displayed_parent: &Path,
+        name: &OsStr,
+        output: &File,
+    ) {
+        let confirmation = (|| {
+            let before = observe_linked_copy(destination, displayed_parent, name, output)
+                .ok_or_else(|| io::Error::other("published output could not be confirmed"))?;
+            (self.sync_destination)(destination)?;
+            if observe_linked_copy(destination, displayed_parent, name, output) != Some(before) {
+                return Err(io::Error::other(
+                    "published output changed during directory sync",
+                ));
+            }
+            Ok(before)
+        })();
+        self.evidence = Some(match confirmation {
+            Ok(observation) => DurableCopyEvidence::Synced(observation),
+            Err(reason) => DurableCopyEvidence::PublishedUnconfirmed(reason),
+        });
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -284,6 +346,10 @@ pub enum CopyError {
     DestinationExists,
     SiblingNamesExhausted,
     StagingUnavailable(io::Error),
+    /// The publication callback refused this attempt; no publish syscall ran.
+    PublicationCheckpoint(io::Error),
+    /// A data-prefix checkpoint failed before final publication.
+    ProgressCheckpoint(io::Error),
     Io(io::Error),
 }
 
@@ -300,6 +366,12 @@ impl fmt::Display for CopyError {
             Self::StagingUnavailable(error) => {
                 write!(f, "private copy staging is unavailable: {error}")
             }
+            Self::PublicationCheckpoint(error) => {
+                write!(f, "copy publication checkpoint failed: {error}")
+            }
+            Self::ProgressCheckpoint(error) => {
+                write!(f, "copy progress checkpoint failed: {error}")
+            }
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -308,7 +380,10 @@ impl fmt::Display for CopyError {
 impl std::error::Error for CopyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::StagingUnavailable(error) | Self::Io(error) => Some(error),
+            Self::StagingUnavailable(error)
+            | Self::PublicationCheckpoint(error)
+            | Self::ProgressCheckpoint(error)
+            | Self::Io(error) => Some(error),
             _ => None,
         }
     }
@@ -534,6 +609,7 @@ impl DirectoryHandle {
             PublishName::Literal(destination.name),
             cancel,
             None,
+            None,
         )
         .map(|receipt| CopyReceipt {
             bytes: receipt.bytes,
@@ -557,6 +633,47 @@ impl DirectoryHandle {
             PublishName::Sibling,
             cancel,
             Some(progress),
+            None,
+        )
+    }
+
+    pub fn copy_symlink_no_replace_checkpointed_with_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+    ) -> Result<CopyReceipt, CopyError> {
+        self.copy_symlink_with_naming(
+            source,
+            destination.displayed_parent,
+            PublishName::Literal(destination.name),
+            cancel,
+            Some(progress),
+            Some(before_publish),
+        )
+        .map(|receipt| CopyReceipt {
+            bytes: receipt.bytes,
+            identity: receipt.identity,
+        })
+    }
+
+    pub fn copy_symlink_keep_both_checkpointed_with_progress(
+        &self,
+        source: CopySource<'_>,
+        displayed_parent: &Path,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+    ) -> Result<CopySiblingReceipt, CopyError> {
+        self.copy_symlink_with_naming(
+            source,
+            displayed_parent,
+            PublishName::Sibling,
+            cancel,
+            Some(progress),
+            Some(before_publish),
         )
     }
 
@@ -567,6 +684,7 @@ impl DirectoryHandle {
         naming: PublishName<'_>,
         cancel: &Cancellation,
         progress: Option<&dyn Fn(CopyProgress)>,
+        before_publish: Option<PublicationCheckpoint<'_>>,
     ) -> Result<CopySiblingReceipt, CopyError> {
         check(cancel)?;
         report(progress, CopyProgress::Preparing);
@@ -598,6 +716,9 @@ impl DirectoryHandle {
         report(progress, CopyProgress::Finalizing);
         let publish = |name: &OsStr| {
             check(cancel)?;
+            if let Some(before_publish) = before_publish {
+                before_publish(name, identity).map_err(CopyError::PublicationCheckpoint)?;
+            }
             verify_parent(source.parent, source.displayed_parent)?;
             verify_parent(self, displayed_parent)?;
             let observed = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
@@ -667,6 +788,110 @@ impl DirectoryHandle {
         self.copy_with_observation_progress(source, destination, cancel, None, Some(progress))
     }
 
+    pub fn copy_regular_no_replace_checkpointed_with_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+    ) -> Result<CopyReceipt, CopyError> {
+        self.copy_with_naming(
+            source,
+            destination.displayed_parent,
+            PublishName::Literal(destination.name),
+            cancel,
+            CopyOptions {
+                progress: Some(progress),
+                before_publish: Some(before_publish),
+                ..CopyOptions::default()
+            },
+        )
+        .map(|receipt| CopyReceipt {
+            bytes: receipt.bytes,
+            identity: receipt.identity,
+        })
+    }
+
+    /// Stage and sync one regular file, then ask the caller to persist its
+    /// publication intent using the exact staged inode identity. The callback
+    /// runs once before publication, and source/destination checks run again
+    /// afterwards. A callback error prevents publication. After publication,
+    /// sync and identity failures are returned as explicit receipt evidence.
+    /// Call on a worker. No operation log is created by this method itself.
+    pub fn copy_regular_durable_with_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(FileIdentity) -> io::Result<()>,
+    ) -> Result<DurableCopyReceipt, CopyError> {
+        self.copy_regular_durable_using(
+            source,
+            destination,
+            cancel,
+            progress,
+            CopyDurability {
+                before_publish,
+                sync_destination: sync_destination_directory,
+                evidence: None,
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn copy_regular_durable_with_observation(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+        expected: [i128; 5],
+    ) -> Result<DurableCopyReceipt, CopyError> {
+        self.copy_regular_durable_using(
+            source,
+            destination,
+            cancel,
+            &|_| {},
+            CopyDurability {
+                before_publish: &|_| Ok(()),
+                sync_destination: sync_destination_directory,
+                evidence: None,
+            },
+            Some(expected),
+        )
+    }
+
+    fn copy_regular_durable_using(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        mut durability: CopyDurability<'_>,
+        expected: Option<[i128; 5]>,
+    ) -> Result<DurableCopyReceipt, CopyError> {
+        let receipt = self.copy_with_naming(
+            source,
+            destination.displayed_parent,
+            PublishName::Literal(destination.name),
+            cancel,
+            CopyOptions {
+                progress: Some(progress),
+                durability: Some(&mut durability),
+                expected,
+                ..CopyOptions::default()
+            },
+        )?;
+        Ok(DurableCopyReceipt {
+            bytes: receipt.bytes,
+            identity: receipt.identity,
+            evidence: durability
+                .evidence
+                .expect("durable publication has evidence"),
+        })
+    }
+
     pub fn copy_symlink_no_replace_with_progress(
         &self,
         source: CopySource<'_>,
@@ -700,6 +925,27 @@ impl DirectoryHandle {
         )
     }
 
+    pub fn copy_regular_keep_both_checkpointed_with_progress(
+        &self,
+        source: CopySource<'_>,
+        displayed_parent: &Path,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+    ) -> Result<CopySiblingReceipt, CopyError> {
+        self.copy_with_naming(
+            source,
+            displayed_parent,
+            PublishName::Sibling,
+            cancel,
+            CopyOptions {
+                progress: Some(progress),
+                before_publish: Some(before_publish),
+                ..CopyOptions::default()
+            },
+        )
+    }
+
     pub fn copy_regular_managed_with_progress(
         &self,
         source: CopySource<'_>,
@@ -717,6 +963,32 @@ impl DirectoryHandle {
                 namespace: JournalNamespace::Managed,
                 sync_destination: sync_destination_directory,
                 progress: Some(progress),
+                before_publish: None,
+            },
+        )
+    }
+
+    /// Preserve the exact staged output identity alongside the legacy managed
+    /// journal receipt. The identity alone does not confirm publication; callers
+    /// must inspect the receipt's evidence before treating the copy as complete.
+    pub fn copy_regular_managed_with_identity_and_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        state_base: &DirectoryHandle,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+    ) -> Result<(TrackedCopyReceipt, FileIdentity), TrackedCopyError> {
+        self.copy_with_journal_identity_progress(
+            source,
+            destination,
+            state_base,
+            cancel,
+            JournalOptions {
+                namespace: JournalNamespace::Managed,
+                sync_destination: sync_destination_directory,
+                progress: Some(progress),
+                before_publish: None,
             },
         )
     }
@@ -738,6 +1010,32 @@ impl DirectoryHandle {
                 namespace: JournalNamespace::Prototype,
                 sync_destination: sync_destination_directory,
                 progress: Some(progress),
+                before_publish: None,
+            },
+        )
+    }
+
+    /// Keep the original managed journal and persist a caller checkpoint for
+    /// the exact staged output immediately before its publication attempt.
+    pub fn copy_regular_managed_checkpointed_with_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        state_base: &DirectoryHandle,
+        cancel: &Cancellation,
+        progress: &dyn Fn(CopyProgress),
+        before_publish: &dyn Fn(&OsStr, FileIdentity) -> io::Result<()>,
+    ) -> Result<(TrackedCopyReceipt, FileIdentity), TrackedCopyError> {
+        self.copy_with_journal_identity_progress(
+            source,
+            destination,
+            state_base,
+            cancel,
+            JournalOptions {
+                namespace: JournalNamespace::Managed,
+                sync_destination: sync_destination_directory,
+                progress: Some(progress),
+                before_publish: Some(before_publish),
             },
         )
     }
@@ -803,6 +1101,7 @@ impl DirectoryHandle {
                 namespace,
                 sync_destination,
                 progress: None,
+                before_publish: None,
             },
         )
     }
@@ -815,10 +1114,23 @@ impl DirectoryHandle {
         cancel: &Cancellation,
         options: JournalOptions<'_>,
     ) -> Result<TrackedCopyReceipt, TrackedCopyError> {
+        self.copy_with_journal_identity_progress(source, destination, state_base, cancel, options)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn copy_with_journal_identity_progress(
+        &self,
+        source: CopySource<'_>,
+        destination: CopyDestination<'_>,
+        state_base: &DirectoryHandle,
+        cancel: &Cancellation,
+        options: JournalOptions<'_>,
+    ) -> Result<(TrackedCopyReceipt, FileIdentity), TrackedCopyError> {
         let JournalOptions {
             namespace,
             sync_destination,
             progress,
+            before_publish,
         } = options;
         let mut tracking = CopyTracking {
             namespace,
@@ -837,17 +1149,22 @@ impl DirectoryHandle {
                 expected: None,
                 tracking: Some(&mut tracking),
                 progress,
+                durability: None,
+                before_publish,
             },
         );
         let intent_slot = tracking.intent.as_ref().map(CopyJournalReservation::slot);
         match result {
-            Ok(receipt) => Ok(TrackedCopyReceipt {
-                bytes: receipt.bytes,
-                // Only this literal operation accepts tracking; its link
-                // cannot execute until a reservation has supplied this slot.
-                slot: intent_slot.expect("tracked publication has a journal intent"),
-                evidence: tracking.evidence,
-            }),
+            Ok(receipt) => Ok((
+                TrackedCopyReceipt {
+                    bytes: receipt.bytes,
+                    // Only this literal operation accepts tracking; its link
+                    // cannot execute until a reservation has supplied this slot.
+                    slot: intent_slot.expect("tracked publication has a journal intent"),
+                    evidence: tracking.evidence,
+                },
+                receipt.identity,
+            )),
             Err(error) => match tracking.intent_error {
                 Some(error) => Err(TrackedCopyError::Intent(error)),
                 None => Err(TrackedCopyError::Copy { error, intent_slot }),
@@ -919,6 +1236,8 @@ impl DirectoryHandle {
             expected,
             tracking,
             progress,
+            durability,
+            before_publish,
         } = options;
         check(cancel)?;
         report(progress, CopyProgress::Preparing);
@@ -984,6 +1303,10 @@ impl DirectoryHandle {
             return Err(CopyError::SourceChanged);
         }
         let publish = |name: &OsStr| {
+            check(cancel)?;
+            if let Some(before_publish) = before_publish {
+                before_publish(name, identity).map_err(CopyError::PublicationCheckpoint)?;
+            }
             verify_parent(source.parent, source.displayed_parent)?;
             verify_parent(self, displayed_parent)?;
             let observed = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
@@ -1014,7 +1337,18 @@ impl DirectoryHandle {
         };
         let name = match naming {
             PublishName::Literal(name) => {
-                if let Some(tracking) = tracking {
+                if let Some(durability) = durability {
+                    check(cancel)?;
+                    (durability.before_publish)(identity).map_err(CopyError::Io)?;
+                    match publish(name) {
+                        Ok(()) => durability.after_link(self, displayed_parent, name, output),
+                        Err(CopyError::Io(reason)) => {
+                            durability.evidence =
+                                Some(DurableCopyEvidence::PublicationUnconfirmed(reason));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else if let Some(tracking) = tracking {
                     check(cancel)?;
                     tracking.prepare(self, displayed_parent, name)?;
                     publish(name)?;
@@ -1053,6 +1387,523 @@ impl DirectoryHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy)]
+    enum CheckpointCopyKind {
+        Regular,
+        Symlink,
+        Managed,
+        RegularSibling,
+        SymlinkSibling,
+    }
+
+    fn checkpoint_copy(
+        fixture: &TrackedFixture,
+        kind: CheckpointCopyKind,
+        checkpoint: PublicationCheckpoint<'_>,
+    ) -> Result<CopySiblingReceipt, CopyError> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let from_path = fixture.0.join("from");
+        let target_path = fixture.0.join("to");
+        let from = DirectoryHandle::open(&from_path).unwrap();
+        let target = DirectoryHandle::open(&target_path).unwrap();
+        let state = DirectoryHandle::open(&fixture.0.join("state")).unwrap();
+        let name = if matches!(
+            kind,
+            CheckpointCopyKind::Symlink | CheckpointCopyKind::SymlinkSibling
+        ) {
+            symlink("missing raw target", from_path.join("link")).unwrap();
+            OsStr::new("link")
+        } else {
+            OsStr::new("file")
+        };
+        let meta = std::fs::symlink_metadata(from_path.join(name)).unwrap();
+        let source = CopySource {
+            parent: &from,
+            displayed_parent: &from_path,
+            name,
+            expected_file: FileIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+        };
+        let destination = CopyDestination {
+            displayed_parent: &target_path,
+            name: OsStr::new("target"),
+        };
+        let cancel = Cancellation::default();
+        let fixed = |receipt: CopyReceipt| CopySiblingReceipt {
+            name: "target".into(),
+            bytes: receipt.bytes,
+            identity: receipt.identity,
+        };
+        match kind {
+            CheckpointCopyKind::Regular => target
+                .copy_regular_no_replace_checkpointed_with_progress(
+                    source,
+                    destination,
+                    &cancel,
+                    &|_| {},
+                    checkpoint,
+                )
+                .map(fixed),
+            CheckpointCopyKind::Symlink => target
+                .copy_symlink_no_replace_checkpointed_with_progress(
+                    source,
+                    destination,
+                    &cancel,
+                    &|_| {},
+                    checkpoint,
+                )
+                .map(fixed),
+            CheckpointCopyKind::Managed => target
+                .copy_regular_managed_checkpointed_with_progress(
+                    source,
+                    destination,
+                    &state,
+                    &cancel,
+                    &|_| {},
+                    checkpoint,
+                )
+                .map(|(receipt, identity)| CopySiblingReceipt {
+                    name: "target".into(),
+                    bytes: receipt.bytes,
+                    identity,
+                })
+                .map_err(|error| match error {
+                    TrackedCopyError::Copy { error, .. } => error,
+                    TrackedCopyError::Intent(error) => CopyError::Io(error),
+                }),
+            CheckpointCopyKind::RegularSibling => target
+                .copy_regular_keep_both_checkpointed_with_progress(
+                    source,
+                    &target_path,
+                    &cancel,
+                    &|_| {},
+                    checkpoint,
+                ),
+            CheckpointCopyKind::SymlinkSibling => target
+                .copy_symlink_keep_both_checkpointed_with_progress(
+                    source,
+                    &target_path,
+                    &cancel,
+                    &|_| {},
+                    checkpoint,
+                ),
+        }
+    }
+
+    #[test]
+    fn checkpoint_refusal_never_publishes_any_leaf_copy_or_advances_a_sibling() {
+        use std::cell::Cell;
+        for kind in [
+            CheckpointCopyKind::Regular,
+            CheckpointCopyKind::Symlink,
+            CheckpointCopyKind::Managed,
+            CheckpointCopyKind::RegularSibling,
+            CheckpointCopyKind::SymlinkSibling,
+        ] {
+            let fixture = TrackedFixture::new();
+            let calls = Cell::new(0);
+            let result = checkpoint_copy(&fixture, kind, &|name, identity| {
+                calls.set(calls.get() + 1);
+                assert!(!fixture.0.join("to").join(name).exists());
+                assert_ne!(identity.inode, 0);
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "checkpoint refused",
+                ))
+            });
+            assert!(
+                matches!(result,Err(CopyError::PublicationCheckpoint(error)) if error.kind()==io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(calls.get(), 1);
+            assert_eq!(std::fs::read_dir(fixture.0.join("to")).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read(fixture.0.join("from/file")).unwrap(),
+                b"original"
+            );
+            if matches!(kind, CheckpointCopyKind::Managed) {
+                let state = DirectoryHandle::open(&fixture.0.join("state")).unwrap();
+                let journal = crate::inspect_managed_copy_journal(&state).unwrap();
+                assert_eq!(journal.occupied().len(), 1);
+                assert!(
+                    matches!(&journal.occupied()[0].state,crate::CopyJournalSlotState::Readable(record) if matches!(record.state,CopyJournalState::Prepared))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_checkpoints_keep_one_staged_identity_and_retry_only_after_conflict() {
+        use std::cell::RefCell;
+        for kind in [
+            CheckpointCopyKind::RegularSibling,
+            CheckpointCopyKind::SymlinkSibling,
+        ] {
+            let fixture = TrackedFixture::new();
+            let candidates = RefCell::new(Vec::new());
+            let receipt = checkpoint_copy(&fixture, kind, &|name, identity| {
+                let mut candidates = candidates.borrow_mut();
+                if candidates.is_empty() {
+                    std::fs::write(fixture.0.join("to").join(name), b"conflict sentinel").unwrap();
+                }
+                candidates.push((name.to_owned(), identity));
+                Ok(())
+            })
+            .unwrap();
+            let candidates = candidates.into_inner();
+            assert_eq!(candidates.len(), 2);
+            assert_ne!(candidates[0].0, candidates[1].0);
+            assert_eq!(candidates[0].1, candidates[1].1);
+            assert_eq!(candidates[1], (receipt.name.clone(), receipt.identity));
+            assert_eq!(
+                std::fs::read(fixture.0.join("to").join(&candidates[0].0)).unwrap(),
+                b"conflict sentinel"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpointed_leaf_copy_revalidates_source_after_the_callback() {
+        for kind in [CheckpointCopyKind::Regular, CheckpointCopyKind::Symlink] {
+            let fixture = TrackedFixture::new();
+            let name = if matches!(kind, CheckpointCopyKind::Symlink) {
+                "link"
+            } else {
+                "file"
+            };
+            let result = checkpoint_copy(&fixture, kind, &|_, _| {
+                std::fs::rename(
+                    fixture.0.join("from").join(name),
+                    fixture.0.join("from/held"),
+                )
+                .unwrap();
+                std::fs::write(fixture.0.join("from").join(name), b"replacement").unwrap();
+                Ok(())
+            });
+            assert!(matches!(result, Err(CopyError::SourceChanged)));
+            assert_eq!(std::fs::read_dir(fixture.0.join("to")).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read(fixture.0.join("from").join(name)).unwrap(),
+                b"replacement"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_identity_receipt_keeps_the_exact_output_across_late_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        for replace in [false, true] {
+            let fixture = TrackedFixture::new();
+            let from_path = fixture.0.join("from");
+            let to_path = fixture.0.join("to");
+            let from = DirectoryHandle::open(&from_path).unwrap();
+            let target = DirectoryHandle::open(&to_path).unwrap();
+            let state = DirectoryHandle::open(&fixture.0.join("state")).unwrap();
+            let source = std::fs::metadata(from_path.join("file")).unwrap();
+            let changed = to_path.clone();
+            let (receipt, identity) = publication_probe::with_probe(
+                move |point, name| {
+                    if replace && point == publication_probe::Point::After {
+                        std::fs::rename(changed.join(name), changed.join("held-output")).unwrap();
+                        std::fs::write(changed.join(name), b"sentinel").unwrap();
+                    }
+                },
+                || {
+                    target.copy_regular_managed_with_identity_and_progress(
+                        CopySource {
+                            parent: &from,
+                            displayed_parent: &from_path,
+                            name: OsStr::new("file"),
+                            expected_file: FileIdentity {
+                                device: source.dev(),
+                                inode: source.ino(),
+                            },
+                        },
+                        CopyDestination {
+                            displayed_parent: &to_path,
+                            name: OsStr::new("target"),
+                        },
+                        &state,
+                        &Cancellation::default(),
+                        &|_| {},
+                    )
+                },
+            )
+            .unwrap();
+            let original =
+                std::fs::metadata(to_path.join(if replace { "held-output" } else { "target" }))
+                    .unwrap();
+            assert_eq!(
+                identity,
+                FileIdentity {
+                    device: original.dev(),
+                    inode: original.ino()
+                }
+            );
+            assert_eq!(receipt.bytes, 8);
+            if replace {
+                assert!(matches!(receipt.evidence, CopyEvidence::Unattributed));
+                assert_ne!(
+                    std::fs::metadata(to_path.join("target")).unwrap().ino(),
+                    identity.inode
+                );
+            } else {
+                assert!(matches!(receipt.evidence, CopyEvidence::Recorded));
+            }
+        }
+    }
+
+    fn durable_copy(
+        fixture: &TrackedFixture,
+        before_publish: &dyn Fn(FileIdentity) -> io::Result<()>,
+        sync_destination: fn(&DirectoryHandle) -> io::Result<()>,
+    ) -> Result<DurableCopyReceipt, CopyError> {
+        use std::os::unix::fs::MetadataExt;
+        let from_path = fixture.0.join("from");
+        let to_path = fixture.0.join("to");
+        let from = DirectoryHandle::open(&from_path).unwrap();
+        let to = DirectoryHandle::open(&to_path).unwrap();
+        let original = std::fs::metadata(from_path.join("file")).unwrap();
+        to.copy_regular_durable_using(
+            CopySource {
+                parent: &from,
+                displayed_parent: &from_path,
+                name: OsStr::new("file"),
+                expected_file: FileIdentity {
+                    device: original.dev(),
+                    inode: original.ino(),
+                },
+            },
+            CopyDestination {
+                displayed_parent: &to_path,
+                name: OsStr::new("target"),
+            },
+            &Cancellation::default(),
+            &|_| {},
+            CopyDurability {
+                before_publish,
+                sync_destination,
+                evidence: None,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn durable_copy_callback_rejection_never_publishes() {
+        let fixture = TrackedFixture::new();
+        let calls = std::cell::Cell::new(0);
+        let result = durable_copy(
+            &fixture,
+            &|_| {
+                calls.set(calls.get() + 1);
+                assert!(!fixture.0.join("to/target").exists());
+                Err(io::Error::other("operation record unavailable"))
+            },
+            sync_destination_directory,
+        );
+        assert!(
+            matches!(result, Err(CopyError::Io(error)) if error.to_string() == "operation record unavailable")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(std::fs::read_dir(fixture.0.join("to")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read(fixture.0.join("from/file")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn durable_copy_returns_the_callback_identity_and_synced_observation() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = TrackedFixture::new();
+        let staged = std::cell::Cell::new(None);
+        let receipt = durable_copy(
+            &fixture,
+            &|identity| {
+                assert!(!fixture.0.join("to/target").exists());
+                assert!(staged.replace(Some(identity)).is_none());
+                Ok(())
+            },
+            sync_destination_directory,
+        )
+        .unwrap();
+        let DurableCopyEvidence::Synced(observation) = receipt.evidence else {
+            panic!("stable output should be confirmed after directory sync");
+        };
+        assert_eq!(receipt.identity, staged.get().unwrap());
+        assert_eq!(observation.file, receipt.identity);
+        assert_eq!(observation.size, 8);
+        assert_eq!(receipt.bytes, 8);
+        let output = std::fs::metadata(fixture.0.join("to/target")).unwrap();
+        assert_eq!(output.ino(), observation.file.inode);
+        assert_eq!(output.dev(), observation.file.device);
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/target")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn durable_copy_revalidates_source_and_destination_after_callback() {
+        for replace_source in [true, false] {
+            let fixture = TrackedFixture::new();
+            let result = durable_copy(
+                &fixture,
+                &|_| {
+                    if replace_source {
+                        std::fs::rename(fixture.0.join("from/file"), fixture.0.join("from/held"))?;
+                        std::fs::write(fixture.0.join("from/file"), b"replacement")?;
+                    } else {
+                        std::fs::rename(fixture.0.join("to"), fixture.0.join("held-target"))?;
+                        std::fs::create_dir(fixture.0.join("to"))?;
+                    }
+                    Ok(())
+                },
+                sync_destination_directory,
+            );
+            if replace_source {
+                assert!(matches!(result, Err(CopyError::SourceChanged)));
+            } else {
+                assert!(matches!(result, Err(CopyError::ParentChanged)));
+                assert_eq!(
+                    std::fs::read_dir(fixture.0.join("held-target"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
+            assert_eq!(std::fs::read_dir(fixture.0.join("to")).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn durable_copy_linked_sync_failure_is_an_uncertain_receipt() {
+        let fixture = TrackedFixture::new();
+        let receipt = durable_copy(&fixture, &|_| Ok(()), |_| {
+            Err(io::Error::other("injected directory sync failure"))
+        })
+        .unwrap();
+        assert!(
+            matches!(receipt.evidence, DurableCopyEvidence::PublishedUnconfirmed(error) if error.to_string() == "injected directory sync failure")
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/target")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("from/file")).unwrap(),
+            b"original"
+        );
+        assert!(matches!(
+            durable_copy(&fixture, &|_| Ok(()), sync_destination_directory),
+            Err(CopyError::DestinationExists)
+        ));
+    }
+
+    #[test]
+    fn durable_copy_detects_replacement_during_directory_sync() {
+        let fixture = TrackedFixture::new();
+        let receipt = durable_copy(&fixture, &|_| Ok(()), |directory| {
+            fs::renameat(&directory.fd, "target", &directory.fd, "held-output")?;
+            let mut foreign = File::from(fs::openat(
+                &directory.fd,
+                "target",
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            foreign.write_all(b"sentinel")?;
+            sync_destination_directory(directory)
+        })
+        .unwrap();
+        assert!(matches!(
+            receipt.evidence,
+            DurableCopyEvidence::PublishedUnconfirmed(_)
+        ));
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/held-output")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/target")).unwrap(),
+            b"sentinel"
+        );
+    }
+
+    #[test]
+    fn durable_copy_detects_replacement_immediately_after_link() {
+        let fixture = TrackedFixture::new();
+        let directory = fixture.0.join("to");
+        let receipt = publication_probe::with_probe(
+            move |point, name| {
+                if point == publication_probe::Point::After {
+                    std::fs::rename(directory.join(name), directory.join("held-output")).unwrap();
+                    std::fs::write(directory.join(name), b"foreign").unwrap();
+                }
+            },
+            || durable_copy(&fixture, &|_| Ok(()), sync_destination_directory),
+        )
+        .unwrap();
+        assert!(matches!(
+            receipt.evidence,
+            DurableCopyEvidence::PublishedUnconfirmed(_)
+        ));
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/held-output")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("to/target")).unwrap(),
+            b"foreign"
+        );
+    }
+
+    #[test]
+    fn durable_copy_publication_io_failure_remains_uncertain() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = TrackedFixture::new();
+        let from_path = fixture.0.join("from");
+        let to_path = fixture.0.join("to");
+        let from = DirectoryHandle::open(&from_path).unwrap();
+        let to = DirectoryHandle::open(&to_path).unwrap();
+        let metadata = std::fs::metadata(from_path.join("file")).unwrap();
+        let staged_identity = std::cell::Cell::new(None);
+        // A single component beyond NAME_MAX deterministically exercises the
+        // publication syscall's I/O error classification on this local fixture.
+        let long_name = OsString::from("a".repeat(256));
+        let receipt = to
+            .copy_regular_durable_with_progress(
+                CopySource {
+                    parent: &from,
+                    displayed_parent: &from_path,
+                    name: OsStr::new("file"),
+                    expected_file: FileIdentity {
+                        device: metadata.dev(),
+                        inode: metadata.ino(),
+                    },
+                },
+                CopyDestination {
+                    displayed_parent: &to_path,
+                    name: &long_name,
+                },
+                &Cancellation::default(),
+                &|_| {},
+                &|identity| {
+                    staged_identity.set(Some(identity));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            receipt.evidence,
+            DurableCopyEvidence::PublicationUnconfirmed(_)
+        ));
+        assert_eq!(Some(receipt.identity), staged_identity.get());
+        assert_eq!(std::fs::read_dir(to_path).unwrap().count(), 0);
+        assert_eq!(std::fs::read(from_path.join("file")).unwrap(), b"original");
+    }
 
     #[test]
     fn literal_copy_receipts_propagate_staged_regular_and_symlink_identity() {
@@ -1952,5 +2803,35 @@ mod tests {
                 Err(CopyError::SourceChanged)
             ));
         }
+    }
+
+    #[test]
+    fn durable_observed_copy_refuses_source_version_edited_after_selection() {
+        let fixture = TrackedFixture::new();
+        let from_path = fixture.0.join("from");
+        let to_path = fixture.0.join("to");
+        let from = DirectoryHandle::open(&from_path).unwrap();
+        let to = DirectoryHandle::open(&to_path).unwrap();
+        let before = fs::statat(&from.fd, "file", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        std::fs::write(from_path.join("file"), b"new version with same inode").unwrap();
+        let result = to.copy_regular_durable_with_observation(
+            CopySource {
+                parent: &from,
+                displayed_parent: &from_path,
+                name: OsStr::new("file"),
+                expected_file: FileIdentity {
+                    device: before.st_dev,
+                    inode: before.st_ino,
+                },
+            },
+            CopyDestination {
+                displayed_parent: &to_path,
+                name: OsStr::new("output"),
+            },
+            &Cancellation::default(),
+            content_observation(&before),
+        );
+        assert!(matches!(result, Err(CopyError::SourceChanged)));
+        assert_eq!(std::fs::read_dir(to_path).unwrap().count(), 0);
     }
 }

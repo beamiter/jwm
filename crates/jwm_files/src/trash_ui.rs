@@ -3,12 +3,12 @@ use gtk::{gio, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{
     Cancellation, CopyError, FileKind, HomeTrashCursor, HomeTrashEntry, HomeTrashRestoreOutcome,
-    HomeTrashRestorePlan, HomeTrashSnapshot, RecoverCopyError, TrashLocation,
-    recover_trash_copy_at,
+    HomeTrashRestorePlan, HomeTrashSnapshot, RecoverCopyError, TrashLocation, TrashRestoredItem,
+    TrashUndoReceipt, recover_trash_copy_durable_at,
 };
 use std::{
     cell::{Cell, RefCell},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -88,6 +88,7 @@ struct View {
     running: RefCell<Option<Cancellation>>,
     busy: Rc<Cell<bool>>,
     source: TrashSource,
+    operations: Arc<crate::copy_operations::Client>,
     location: RefCell<Option<TrashLocation>>,
     storage: glib::WeakRef<gtk::DropDown>,
 }
@@ -292,11 +293,17 @@ impl View {
         };
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
+        let operations = self.operations.clone();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
             .name("jwm-files-trash-recover".into())
             .spawn(move || {
-                let _ = send.send(recover_trash_copy_at(&location, &entry, &worker_cancel));
+                let _ = send.send(recover_recorded(
+                    &operations,
+                    &location,
+                    &entry,
+                    &worker_cancel,
+                ));
             })
         {
             status.set_text(&format!("无法启动恢复副本：{error}"));
@@ -321,14 +328,32 @@ impl View {
             let Some(status) = view.status.upgrade() else {
                 return;
             };
-            match result {
-                Ok(Ok(_)) => status.set_text("已恢复副本，回收站原件保留。"),
-                Ok(Err(RecoverCopyError::Copy(CopyError::DestinationExists))) => {
-                    status.set_text("原位置已有同名项目，未覆盖。回收站原件保留。")
+            let (result, warning) = match result {
+                Ok(Ok((result, warning))) => (Ok(result), warning),
+                Ok(Err(error)) => {
+                    status.set_text(&format!("未能恢复副本：{error}"));
+                    return;
                 }
-                Ok(Err(error)) => status.set_text(&format!("未能恢复副本：{error}")),
-                Err(_) => status.set_text("恢复副本未返回结果；请检查目标位置。"),
-            }
+                Err(error) => (Err(error), None),
+            };
+            let text = match result {
+                Ok(Ok(receipt))
+                    if matches!(
+                        receipt.evidence,
+                        jwm_file_core::DurableCopyEvidence::Synced(_)
+                    ) =>
+                {
+                    "已恢复副本，回收站原件保留。".to_owned()
+                }
+                Ok(Ok(_)) => "恢复副本已执行，输出或目录持久化待核对，请查看操作记录，勿直接重试。"
+                    .to_owned(),
+                Ok(Err(RecoverCopyError::Copy(CopyError::DestinationExists))) => {
+                    "原位置已有同名项目，未覆盖。回收站原件保留。".to_owned()
+                }
+                Ok(Err(error)) => format!("未能恢复副本：{error}"),
+                Err(_) => "恢复副本未返回结果；请检查目标位置。".to_owned(),
+            };
+            status.set_text(&warning.map_or(text.clone(), |warning| format!("{text} {warning}")));
         });
     }
 
@@ -465,11 +490,14 @@ impl View {
         }
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
+        let operations = self.operations.clone();
         let (send, receive) = oneshot::channel();
         if let Err(error) = thread::Builder::new()
             .name("jwm-trash-restore-original".into())
             .spawn(move || {
-                let _ = send.send(plan.restore(&worker_cancel));
+                let _ = send.send(restore_recorded(&operations, plan, &worker_cancel, &|| {
+                    jwm_file_ops::CancellationOrigin::System
+                }));
             })
         {
             status.set_text(&format!("未能启动恢复原件：{error}"));
@@ -481,7 +509,11 @@ impl View {
         status.set_text("正在恢复原件…");
         let view = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = receive.await;
+            let (result, warning) = match receive.await {
+                Ok(Ok((result, warning))) => (Ok(result.map(|(outcome, _)| outcome)), warning),
+                Ok(Err(error)) => (Ok(Err(io::Error::other(error))), None),
+                Err(error) => (Err(error), None),
+            };
             let _ = view.running.take();
             view.busy.set(false);
             // The old listing cannot authorize a second action after a
@@ -499,7 +531,7 @@ impl View {
                     "已恢复原件到原位置。刷新可查看剩余项目。".into()
                 }
                 Ok(Ok(HomeTrashRestoreOutcome::RestoredWithMetadataRemnant)) => {
-                    "原件已回到原位置，但回收站记录可能保留。请检查，不要重复恢复。".into()
+                    "原件已回到原位置，回收站记录或目录持久化待核对。请检查，不要重复恢复。".into()
                 }
                 Ok(Ok(HomeTrashRestoreOutcome::RenamedUnverified)) => {
                     "文件已移出，但无法确认原位置中的文件。请检查，不要重复恢复。".into()
@@ -507,6 +539,7 @@ impl View {
                 Ok(Err(error)) => restore_refusal(&error),
                 Err(_) => "恢复结果不明，请检查原位置和回收站，不要重复恢复。".into(),
             };
+            let receipt = warning.map_or(receipt.clone(), |warning| format!("{receipt} {warning}"));
             status.set_text(&receipt);
         });
     }
@@ -616,6 +649,230 @@ impl View {
     }
 }
 
+fn recover_recorded(
+    operations: &crate::copy_operations::Client,
+    location: &TrashLocation,
+    entry: &HomeTrashEntry,
+    cancel: &Cancellation,
+) -> Result<
+    (
+        Result<jwm_file_core::DurableCopyReceipt, RecoverCopyError>,
+        Option<String>,
+    ),
+    String,
+> {
+    use jwm_file_ops::{
+        Destination, FileReference, MutationEffect, MutationExecution, OperationIntent,
+        OperationKind, canonical_journal_parent,
+    };
+    let original = &entry.info.as_ref().ok_or("原位置未知")?.original;
+    let source = jwm_file_core::DirectoryHandle::open(&location.root().join("files"))
+        .map_err(|error| error.to_string())?;
+    let target = jwm_file_core::DirectoryHandle::open(original.parent().ok_or("原位置缺少父目录")?)
+        .map_err(|error| error.to_string())?;
+    let intent = OperationIntent {
+        kind: OperationKind::Restore,
+        sources: vec![FileReference {
+            path: canonical_journal_parent(&source)
+                .map_err(|error| error.to_string())?
+                .join(&entry.name),
+            identity: entry.file,
+        }],
+        destination: Some(Destination {
+            directory: FileReference {
+                path: canonical_journal_parent(&target).map_err(|error| error.to_string())?,
+                identity: target.identity(),
+            },
+            name: original.file_name().map(ToOwned::to_owned),
+        }),
+    };
+    let recorded = operations.run_mutation_with_output(intent, || {
+        let value = recover_trash_copy_durable_at(
+            location,
+            entry,
+            cancel,
+            source.identity(),
+            target.identity(),
+        );
+        let effect = match &value {
+            Ok(receipt)
+                if matches!(
+                    receipt.evidence,
+                    jwm_file_core::DurableCopyEvidence::Synced(_)
+                ) =>
+            {
+                MutationEffect::Completed
+            }
+            Ok(_) => MutationEffect::NeedsReview,
+            Err(RecoverCopyError::Copy(CopyError::Cancelled)) => {
+                MutationEffect::Cancelled(jwm_file_ops::CancellationOrigin::System)
+            }
+            Err(RecoverCopyError::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                MutationEffect::Cancelled(jwm_file_ops::CancellationOrigin::System)
+            }
+            Err(RecoverCopyError::Io(_) | RecoverCopyError::Copy(CopyError::Io(_))) => {
+                MutationEffect::NeedsReview
+            }
+            Err(_) => MutationEffect::Unchanged,
+        };
+        let detail = match &value {
+            Ok(receipt)
+                if matches!(
+                    receipt.evidence,
+                    jwm_file_core::DurableCopyEvidence::Synced(_)
+                ) =>
+            {
+                "已恢复副本，回收站原件和元数据保留，输出和目录同步已确认。".into()
+            }
+            Ok(_) => "恢复副本已执行，输出或目录持久化待核对。".into(),
+            Err(error) => format!("恢复副本未完成：{error}"),
+        };
+        let output = match &value {
+            Ok(receipt)
+                if matches!(
+                    receipt.evidence,
+                    jwm_file_core::DurableCopyEvidence::Synced(_)
+                ) =>
+            {
+                Some(jwm_file_ops::NamespaceOutput {
+                    name: original
+                        .file_name()
+                        .expect("validated original basename")
+                        .to_owned(),
+                    identity: receipt.identity,
+                })
+            }
+            _ => None,
+        };
+        (
+            MutationExecution {
+                value,
+                effect,
+                detail,
+            },
+            output,
+        )
+    })?;
+    let warning = journal_warning(recorded.id, recorded.record_error.as_ref());
+    Ok((recorded.execution.value, warning))
+}
+
+pub(super) type RestoreResult = io::Result<(HomeTrashRestoreOutcome, Option<TrashRestoredItem>)>;
+
+pub(super) fn journal_warning(
+    id: jwm_file_ops::OperationId,
+    error: Option<&jwm_file_ops::Error>,
+) -> Option<String> {
+    error.map(|error| {
+        format!(
+            "操作记录 #{} 未确认写入：{error}。请核对操作结果，勿直接重试。",
+            id.0
+        )
+    })
+}
+
+pub(super) fn restore_recorded(
+    operations: &crate::copy_operations::Client,
+    plan: HomeTrashRestorePlan,
+    cancel: &Cancellation,
+    cancellation_origin: &dyn Fn() -> jwm_file_ops::CancellationOrigin,
+) -> Result<(RestoreResult, Option<String>), String> {
+    use jwm_file_ops::{
+        Destination, FileReference, OperationIntent, OperationKind, canonical_journal_parent,
+    };
+    let source_parent =
+        canonical_journal_parent(plan.source_parent()).map_err(|error| error.to_string())?;
+    let destination_parent =
+        canonical_journal_parent(plan.destination_parent()).map_err(|error| error.to_string())?;
+    let intent = OperationIntent {
+        kind: OperationKind::Restore,
+        sources: vec![FileReference {
+            path: source_parent.join(plan.storage_key()),
+            identity: plan.source_identity(),
+        }],
+        destination: Some(Destination {
+            directory: FileReference {
+                path: destination_parent,
+                identity: plan.destination_parent().identity(),
+            },
+            name: plan.original_path().file_name().map(ToOwned::to_owned),
+        }),
+    };
+    run_restore_recorded(
+        operations,
+        intent,
+        || plan.restore_observed(cancel),
+        cancellation_origin,
+    )
+}
+
+pub(super) fn undo_recorded(
+    operations: &crate::copy_operations::Client,
+    receipt: &TrashUndoReceipt,
+    cancel: &Cancellation,
+    cancellation_origin: &dyn Fn() -> jwm_file_ops::CancellationOrigin,
+) -> Result<(RestoreResult, Option<String>), String> {
+    use jwm_file_ops::{Destination, FileReference, OperationIntent, OperationKind};
+    let original = receipt.original_path();
+    let intent = OperationIntent {
+        kind: OperationKind::Restore,
+        sources: vec![FileReference {
+            path: receipt.storage_path(),
+            identity: receipt.source_identity(),
+        }],
+        destination: Some(Destination {
+            directory: FileReference {
+                path: original.parent().ok_or("原位置缺少父目录")?.to_owned(),
+                identity: receipt.original_parent_identity(),
+            },
+            name: original.file_name().map(ToOwned::to_owned),
+        }),
+    };
+    run_restore_recorded(
+        operations,
+        intent,
+        || receipt.restore_with_receipt(cancel),
+        cancellation_origin,
+    )
+}
+
+fn run_restore_recorded(
+    operations: &crate::copy_operations::Client,
+    intent: jwm_file_ops::OperationIntent,
+    run: impl FnOnce() -> RestoreResult,
+    cancellation_origin: &dyn Fn() -> jwm_file_ops::CancellationOrigin,
+) -> Result<(RestoreResult, Option<String>), String> {
+    use jwm_file_ops::{MutationEffect, MutationExecution};
+    let recorded = operations.run_mutation(intent, || {
+        let value = run();
+        let effect = match &value {
+            Ok((HomeTrashRestoreOutcome::Restored, _)) => MutationEffect::Completed,
+            Ok(_) => MutationEffect::NeedsReview,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                MutationEffect::Cancelled(cancellation_origin())
+            }
+            Err(_) => MutationEffect::Unchanged,
+        };
+        let detail = match &value {
+            Ok((HomeTrashRestoreOutcome::Restored, _)) => "原件已恢复，原回收站记录已移除。".into(),
+            Ok((HomeTrashRestoreOutcome::RestoredWithMetadataRemnant, _)) => {
+                "原件已恢复，回收站记录或目录持久化待核对。".into()
+            }
+            Ok((HomeTrashRestoreOutcome::RenamedUnverified, _)) => {
+                "恢复已执行，原位置身份待核对。".into()
+            }
+            Err(error) => restore_refusal(error),
+        };
+        MutationExecution {
+            value,
+            effect,
+            detail,
+        }
+    })?;
+    let warning = journal_warning(recorded.id, recorded.record_error.as_ref());
+    Ok((recorded.execution.value, warning))
+}
+
 pub(super) fn restore_refusal(error: &std::io::Error) -> String {
     match error.kind() {
         ErrorKind::AlreadyExists => "原位置已有同名项目，未覆盖。".into(),
@@ -633,6 +890,7 @@ fn show_panel(
     title: &str,
     busy: Rc<Cell<bool>>,
     locations: Vec<TrashLocation>,
+    operations: Arc<crate::copy_operations::Client>,
 ) -> gtk::Window {
     let window = gtk::Window::builder()
         .title(title)
@@ -752,6 +1010,7 @@ fn show_panel(
         running: RefCell::new(None),
         busy,
         source,
+        operations,
         location: RefCell::new(None),
         storage: storage.downgrade(),
     });
@@ -830,11 +1089,15 @@ fn show_panel(
     window
 }
 
-pub(super) fn install(parent: &gtk::ApplicationWindow) {
+pub(super) fn install(
+    parent: &gtk::ApplicationWindow,
+    operations: &Arc<crate::copy_operations::Client>,
+) {
     let action = gio::SimpleAction::new("home-trash", None);
     let weak = parent.downgrade();
     let popup = glib::WeakRef::<gtk::Window>::new();
     let busy = Rc::new(Cell::new(false));
+    let operations = operations.clone();
     action.connect_activate(move |_, _| {
         let Some(parent) = weak.upgrade() else {
             return;
@@ -849,6 +1112,7 @@ pub(super) fn install(parent: &gtk::ApplicationWindow) {
             TITLE,
             busy.clone(),
             Vec::new(),
+            operations.clone(),
         );
         popup.set(Some(&window));
     });
@@ -972,6 +1236,7 @@ pub(super) fn install_current_volume(
                         VOLUME_TITLE,
                         Rc::new(Cell::new(false)),
                         locations,
+                        state.borrow().copy_operations.clone(),
                     );
                     popup.set(Some(&window));
                     status.set_text("已打开当前卷的回收站。");

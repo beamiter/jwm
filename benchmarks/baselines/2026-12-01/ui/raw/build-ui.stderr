@@ -1,0 +1,7 @@
+   Compiling filetime v0.2.29
+   Compiling tar v0.4.46
+   Compiling jwm_file_core v0.1.0 ($REPO/crates/jwm_file_core)
+   Compiling jwm_file_index v0.1.0 ($REPO/crates/jwm_file_index)
+   Compiling jwm_files v0.1.0 ($REPO/crates/jwm_files)
+    Finished `release` profile [optimized] target(s) in 18.76s
+  Executable unittests src/main.rs (crates/jwm_files/target/release/deps/jwm_files-42b4c55846a2f6e4)

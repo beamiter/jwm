@@ -1,4 +1,4 @@
-use crate::{DirectoryHandle, FileIdentity, FileKind};
+use crate::{DirectoryHandle, FileIdentity, FileKind, NamespaceObservation};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Mode, OFlags, RenameFlags},
@@ -53,6 +53,10 @@ impl RenameReceipt {
         &self.previous
     }
 
+    pub fn current_name(&self) -> &OsStr {
+        &self.current
+    }
+
     pub fn item_identity(&self) -> FileIdentity {
         self.file
     }
@@ -63,6 +67,21 @@ impl RenameReceipt {
 
     pub fn directory_identity(&self) -> FileIdentity {
         self.directory
+    }
+
+    /// Observe the current named output through the original pre-rename pin.
+    /// The caller must separately confirm namespace sync before saving this as
+    /// durable reversal evidence. Missing or replaced output yields no witness.
+    pub fn observe_current(&self, parent: &DirectoryHandle) -> io::Result<NamespaceObservation> {
+        if parent.identity() != self.directory {
+            return Err(io::Error::other("rename parent changed before observation"));
+        }
+        let observed =
+            crate::namespace_reversal::observe_named_pin(parent, &self.current, &self.pin)?;
+        if observed.metadata.file != self.file {
+            return Err(io::Error::other("rename output identity changed"));
+        }
+        Ok(observed)
     }
 
     /// Reverse a rename if the bound directory and item still match and the
@@ -277,12 +296,84 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(receipt.previous_name(), old);
+            assert_eq!(receipt.current_name(), new);
             assert_eq!(receipt.item_identity(), identity);
             assert_eq!(receipt.item_kind(), kind);
+            directory.sync_entries().unwrap();
+            let observation = receipt.observe_current(&directory).unwrap();
+            assert_eq!(observation.metadata.file, identity);
+            assert_eq!(
+                Some(observation.metadata),
+                crate::CopyObservation::from_stat(
+                    &fs::statat(&directory.fd, &new, AtFlags::SYMLINK_NOFOLLOW).unwrap()
+                )
+            );
             assert!(receipt.undo_verified(&directory, &root).unwrap());
             let restored = std::fs::symlink_metadata(&path).unwrap();
             assert_eq!(restored.ino(), identity.inode);
             assert_eq!(restored.dev(), identity.device);
         }
+    }
+
+    #[test]
+    fn output_observation_refuses_a_different_parent_and_replaced_current_name() {
+        let root = std::env::temp_dir().join(format!(
+            "jwm-rename-observation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let parent = DirectoryHandle::open(&root).unwrap();
+        std::fs::write(root.join("before"), b"pinned original").unwrap();
+        let metadata = std::fs::symlink_metadata(root.join("before")).unwrap();
+        let expected = FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let receipt = parent
+            .rename_child_recorded(&root, OsStr::new("before"), expected, OsStr::new("after"))
+            .unwrap()
+            .unwrap();
+        parent.sync_entries().unwrap();
+        assert_eq!(
+            receipt.observe_current(&parent).unwrap().metadata.file,
+            expected
+        );
+        let other = root.join("other-parent");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::hard_link(root.join("after"), other.join("after")).unwrap();
+        let other = DirectoryHandle::open(&other).unwrap();
+        assert!(
+            receipt.observe_current(&other).is_err(),
+            "even a hard link to the same inode cannot substitute another parent"
+        );
+        std::fs::rename(root.join("after"), root.join("preserved-original")).unwrap();
+        std::fs::write(root.join("after"), b"foreign replacement").unwrap();
+        assert!(receipt.observe_current(&parent).is_err());
+        assert!(matches!(
+            receipt.undo_verified(&parent, &root),
+            Err(RenameError::SourceChanged)
+        ));
+        assert_eq!(
+            std::fs::read(root.join("after")).unwrap(),
+            b"foreign replacement"
+        );
+        assert_eq!(
+            std::fs::read(root.join("preserved-original")).unwrap(),
+            b"pinned original"
+        );
     }
 }
