@@ -711,6 +711,8 @@ impl Jwm {
 
         let terminal_completed = nested_terminal.is_some_and(|key| completed.contains(&key));
         for key in completed {
+            let trace_window = self.state.clients.get(key).map(|client| client.win);
+            self.trace_terminal_focus("animation-completing", trace_window, 0);
             if let Some(animation) = self.animations.active.remove(&key)
                 && !composited
                 && animation.kind == AnimationKind::Hide
@@ -727,6 +729,7 @@ impl Jwm {
                     client.geometry.border_w.max(0) as u32,
                 );
             }
+            self.trace_terminal_focus("animation-completed", trace_window, 0);
         }
         if terminal_completed {
             backend.set_terminal_exit_visual(None);

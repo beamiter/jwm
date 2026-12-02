@@ -41,9 +41,12 @@ impl Jwm {
         showing: bool,
         current_visual: Option<Rect>,
     ) {
+        let trace_window = self.state.clients.get(key).map(|client| client.win);
+        self.trace_terminal_focus("slide-before", trace_window, u64::from(showing));
         let cfg = CONFIG.load();
         if !cfg.motion_enabled() {
             self.animations.remove(key);
+            self.trace_terminal_focus("slide-disabled", trace_window, u64::from(showing));
             return;
         }
         let Some(client) = self.state.clients.get(key) else {
@@ -94,6 +97,7 @@ impl Jwm {
                 client.geometry.border_w.max(0) as u32,
             );
         }
+        self.trace_terminal_focus("slide-started", trace_window, u64::from(showing));
     }
 }
 

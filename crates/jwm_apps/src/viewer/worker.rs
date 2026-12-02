@@ -268,10 +268,14 @@ impl WorkerSlot {
         } else {
             MAX_WORKERS
         };
-        ACTIVE_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < limit).then_some(active + 1)
-            })
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update (1.95); preserve the bounded atomic update"
+        )]
+        let acquired = ACTIVE_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < limit).then_some(active + 1)
+        });
+        acquired
             .map(|_| Self)
             .map_err(|_| "图片解码器繁忙，请稍后重试。".into())
     }

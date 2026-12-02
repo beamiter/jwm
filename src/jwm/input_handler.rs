@@ -2645,6 +2645,16 @@ impl Jwm {
 
         let keysym = backend.key_ops_mut().keysym_from_keycode(keycode)?;
         let clean_state = self.clean_mask(backend, state_bits);
+        let trace_terminal_chord = self.terminal_focus_trace.enabled()
+            && matches!(keysym, 0x006e | 0x004e)
+            && clean_state.contains(Mods::ALT | Mods::SHIFT);
+        if trace_terminal_chord {
+            self.trace_terminal_focus(
+                "terminal-key-decoded",
+                None,
+                (u64::from(clean_state.bits()) << 32) | u64::from(keysym),
+            );
+        }
         let key_mods = Mods::SHIFT
             | Mods::CONTROL
             | Mods::ALT
@@ -3878,9 +3888,19 @@ impl Jwm {
             kc.func_opt.map(|func| (func, kc.arg.clone()))
         });
         if let Some((func, arg)) = call {
+            let trace_binding = self.terminal_focus_trace.enabled()
+                && std::ptr::fn_addr_eq(func, Self::togglescratchpad as WMFuncType);
+            if trace_binding {
+                self.trace_terminal_focus("scratchpad-binding", None, 0);
+            }
             if let Err(e) = func(self, backend, &arg) {
+                if trace_binding {
+                    self.trace_terminal_focus("scratchpad-binding-error", None, 0);
+                }
                 error!("Error executing keyboard shortcut: {:?}", e);
             }
+        } else if trace_terminal_chord {
+            self.trace_terminal_focus("terminal-key-not-dispatched", None, u64::from(repeat));
         }
 
         if debug_keys && !matched {

@@ -3110,6 +3110,9 @@ impl Jwm {
             "get_scratchpads" | "get_pads" | "get_scratch" => {
                 IpcResponse::ok(Some(self.query_scratchpads()))
             }
+            "get_terminal_focus_trace" => {
+                IpcResponse::ok(Some(self.terminal_focus_trace.snapshot()))
+            }
             "get_struts" | "get_strut" => IpcResponse::ok(Some(self.query_struts(backend))),
             "get_night_light" | "get_night_light_status" | "get_nl" => {
                 IpcResponse::ok(Some(self.query_night_light()))

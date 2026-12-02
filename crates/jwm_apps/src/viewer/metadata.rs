@@ -18,10 +18,14 @@ pub(super) struct ReadSlot;
 
 impl ReadSlot {
     pub(super) fn acquire() -> Result<Self, String> {
-        REQUESTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_REQUESTS).then_some(count + 1)
-            })
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update (1.95); preserve the bounded atomic update"
+        )]
+        let acquired = REQUESTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_REQUESTS).then_some(count + 1)
+        });
+        acquired
             .map(|_| Self)
             .map_err(|_| "图片信息读取繁忙，请稍后重试。".into())
     }

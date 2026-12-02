@@ -293,9 +293,9 @@ mod tests {
         }
         let image = read(&file, plan, 1024 * 1024, &AtomicBool::new(false)).unwrap();
         assert_eq!((image.width, image.height), (32, 32));
-        for row in image.pixels.chunks_exact(32 * 4) {
-            for (x, pixel) in row.chunks_exact(4).enumerate() {
-                assert_eq!(pixel, [x as u8, 77, 123, 255]);
+        for row in image.pixels.as_chunks::<{ 32 * 4 }>().0 {
+            for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(*pixel, [x as u8, 77, 123, 255]);
             }
         }
         assert!(read(&file, plan, 1024 * 1024, &AtomicBool::new(true)).is_err());

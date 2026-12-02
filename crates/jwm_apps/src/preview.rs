@@ -279,7 +279,9 @@ mod tests {
             let image_height = surface.height() as usize;
             let pixels = surface.data().unwrap();
             let accented = pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|pixel| {
                     let color = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
                     let r = (color >> 16) & 255;
