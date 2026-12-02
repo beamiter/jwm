@@ -31,7 +31,7 @@ on:
       - 'scripts/test-shared-image-disk-cache.py'
       - 'crates/jwm_markdown/**'
   push:
-    branches: [master, ci/rust-preflight]
+    branches: [master, ci/rust-preflight, ci/viewer-files-validation-e9c81b9]
     # Both integration refs require a receipt for every candidate SHA.
     # Keep path filtering on pull requests only, not these required push gates.
 
