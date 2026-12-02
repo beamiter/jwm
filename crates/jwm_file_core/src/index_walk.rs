@@ -599,8 +599,15 @@ mod tests {
             )
         };
         let preview = |observation: (FileIdentity, FileIdentity), cancel: &Cancellation| {
-            crate::open_indexed_preview(&root.0, root.id(), raw, observation.0, observation.1, cancel)
-                .and_then(|descriptor| descriptor.read_text(cancel))
+            crate::open_indexed_preview(
+                &root.0,
+                root.id(),
+                raw,
+                observation.0,
+                observation.1,
+                cancel,
+            )
+            .and_then(|descriptor| descriptor.read_text(cancel))
         };
         let cancel = Cancellation::default();
         let first = observe();

@@ -239,8 +239,18 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         relevance.set_active(ranked);
         for (term, expected, path, payload) in [
             (r"\x80", r"sub/hit-\x80.txt", &raw, "native raw payload"),
-            ("\u{fffd}", "sub/hit-\u{fffd}.txt", &unicode, "genuine Unicode payload"),
-            (r"\\x80", r"sub/hit-\\x80.txt", &literal, "literal backslash payload"),
+            (
+                "\u{fffd}",
+                "sub/hit-\u{fffd}.txt",
+                &unicode,
+                "genuine Unicode payload",
+            ),
+            (
+                r"\\x80",
+                r"sub/hit-\\x80.txt",
+                &literal,
+                "literal backslash payload",
+            ),
         ] {
             query.set_text(term);
             query.emit_activate();
@@ -253,9 +263,15 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             );
             assert!(read_preview().is_empty());
             results.select_row(results.row_at_index(0).as_ref());
-            until(|| preview.is_sensitive(), "the selected text can be previewed");
+            until(
+                || preview.is_sensitive(),
+                "the selected text can be previewed",
+            );
             preview.emit_clicked();
-            until(|| read_preview().as_str() == payload, "the exact native text was previewed");
+            until(
+                || read_preview().as_str() == payload,
+                "the exact native text was previewed",
+            );
             assert!(first.is_visible());
             assert_eq!(panel(&app).as_ref(), Some(&first));
             assert!(copy.is_sensitive());
@@ -272,12 +288,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     query.set_text("same-preview.txt");
     query.emit_activate();
     until(
-        || {
-            row_names(&results) == [
-                "sub/alpha/same-preview.txt",
-                "sub/beta/same-preview.txt",
-            ]
-        },
+        || row_names(&results) == ["sub/alpha/same-preview.txt", "sub/beta/same-preview.txt"],
         "both distinct paths for the same filename are visible",
     );
     let alpha = results.row_at_index(0).unwrap();
@@ -292,7 +303,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         || preview.is_sensitive(),
         "the previous preview finished or was cancelled",
     );
-    assert!(read_preview().is_empty(), "the cancelled alpha cannot paint");
+    assert!(
+        read_preview().is_empty(),
+        "the cancelled alpha cannot paint"
+    );
     preview.emit_clicked();
     until(
         || read_preview().as_str() == "beta preview",
