@@ -1635,7 +1635,7 @@ fn persist_copy_evidence(
 fn encode_observation(observation: CopyObservation) -> [u8; 56] {
     let mut bytes = [0; 56];
     bytes[..16].copy_from_slice(&encode_identity(observation.file));
-    for (slot, value) in bytes[16..].chunks_exact_mut(8).zip([
+    for (slot, value) in bytes[16..].as_chunks_mut::<8>().0.iter_mut().zip([
         observation.size,
         observation.mtime_seconds as u64,
         u64::from(observation.mtime_nanos),
@@ -1652,8 +1652,10 @@ fn decode_observation(bytes: &[u8]) -> rusqlite::Result<CopyObservation> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let values = bytes[16..]
-        .chunks_exact(8)
-        .map(|slot| u64::from_le_bytes(slot.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|slot| u64::from_le_bytes(*slot))
         .collect::<Vec<_>>();
     let observation = CopyObservation {
         file: decode_identity(&bytes[..16])?,

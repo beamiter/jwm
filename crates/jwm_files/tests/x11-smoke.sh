@@ -179,6 +179,13 @@ xdotool key --clearmodifiers ctrl+z Escape
 [[ ! -e "$root/rename-fixture/a-source.txt" ]]
 [[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
 xdotool key --clearmodifiers ctrl+z
+dialog=$(title_id '^JWM Files · 确认撤销或重做$')
+[[ ! -e "$root/rename-fixture/a-source.txt" ]]
+[[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
+[[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
+xdotool windowfocus --sync "$dialog"
+# Cancel initially has focus; explicitly select and activate the undo button.
+xdotool key --clearmodifiers Tab space
 for attempt in {1..40}; do
   [[ ! -f "$root/rename-fixture/a-source.txt" ]] || break
   sleep 0.1
@@ -186,7 +193,7 @@ done
 [[ $(cat "$root/rename-fixture/a-source.txt") == 'source' ]]
 [[ ! -e "$root/rename-fixture/renamed.txt" ]]
 [[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
-printf 'GTK4 X11 undo: Ctrl+Z restored the original name without capturing address edits\n'
+printf 'GTK4 X11 undo: confirmed Ctrl+Z restored the original name without capturing address edits\n'
 
 mkdir -p "$root/watch-fixture"
 printf 'first\n' > "$root/watch-fixture/a-first.txt"
