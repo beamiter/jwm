@@ -11,16 +11,18 @@ use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexEntry, IndexWatchSet, ListError, WalkOptions,
     WalkSummary, visit_local_index, visit_watched_local_index,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
+const INSERT_TRIGGER: &str = include_str!("entries_insert_trigger.sql");
 const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = jwm_file_core::NameQuery::MAX_BYTES;
 const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REGISTERED_ROOTS: i64 = 8;
+const REBUILD_FTS_BATCH: i64 = 4096;
 
 // Drive selective filename searches from FTS, not one FTS probe per candidate
 // path. The raw-key bound otherwise favors the entries covering index first.
@@ -105,6 +107,7 @@ impl NameIndex {
         let connection = Connection::open_in_memory()?;
         query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(INSERT_TRIGGER)?;
         Ok(Self {
             connection,
             characters: query::CharacterSet::default(),
@@ -199,6 +202,10 @@ impl NameIndex {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let fresh = advance_generation(&tx, id, scope)?;
         tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        // The delete trigger retires the previous names above. Batch new
+        // trigrams only during this full rebuild; incremental updates keep
+        // both triggers. SQLite rolls back schema and data together.
+        tx.execute_batch("DROP TRIGGER entries_insert")?;
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
@@ -234,6 +241,7 @@ impl NameIndex {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
+        write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",
@@ -369,6 +377,38 @@ fn encode_identity(identity: FileIdentity) -> [u8; 16] {
     bytes
 }
 
+fn write_rebuild_trigrams(
+    tx: &Transaction<'_>,
+    root: i64,
+    mut check: impl FnMut() -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    // Each write is bounded so cancellation can be observed between batches.
+    // All implicit entry row IDs are positive.
+    let mut previous = 0;
+    loop {
+        check()?;
+        let next: Option<i64> = tx.query_row(
+            "SELECT max(id) FROM (
+                SELECT id FROM entries NOT INDEXED WHERE id>?1 AND root_id=?2
+                ORDER BY id LIMIT ?3
+            )",
+            params![previous, root, REBUILD_FTS_BATCH],
+            |row| row.get(0),
+        )?;
+        let Some(next) = next else { break };
+        tx.execute(
+            "INSERT INTO names(rowid, folded)
+             SELECT id, folded FROM entries NOT INDEXED
+             WHERE id>?1 AND id<=?2 AND root_id=?3 ORDER BY id",
+            params![previous, next, root],
+        )?;
+        previous = next;
+    }
+    check()?;
+    tx.execute_batch(INSERT_TRIGGER)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +533,93 @@ mod tests {
             [b"first".as_slice()]
         );
         assert!(index.search(1, complete, "second").unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_trigram_batch_rolls_back_schema_and_leaves_other_root_unchanged() {
+        let first = Fixture::new();
+        let other = Fixture::new();
+        first.file(b"original.txt");
+        other.file(b"foreign.txt");
+        let mut index = NameIndex::memory().unwrap();
+        let a = index.register(1, &first.0, first.identity()).unwrap();
+        let b = index.register(2, &other.0, other.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (a, _) = index.rebuild(1, a, options(), &cancel).unwrap();
+        let (b, _) = index.rebuild(2, b, options(), &cancel).unwrap();
+        let saved = index
+            .observed_regular(1, a, b"original.txt")
+            .unwrap()
+            .unwrap();
+
+        {
+            let tx = index
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            advance_generation(&tx, 1, a).unwrap();
+            tx.execute("DELETE FROM entries WHERE root_id=1", [])
+                .unwrap();
+            tx.execute_batch("DROP TRIGGER entries_insert").unwrap();
+            {
+                let mut insert = tx.prepare(INSERT_ENTRY).unwrap();
+                for n in 0..=REBUILD_FTS_BATCH {
+                    let name = format!("bulk-{n}.txt");
+                    insert_entry(
+                        &mut insert,
+                        &mut index.characters,
+                        1,
+                        Path::new(&name),
+                        saved,
+                    )
+                    .unwrap();
+                }
+            }
+            let mut checks = 0;
+            let update = write_rebuild_trigrams(&tx, 1, || {
+                checks += 1;
+                if checks == 2 {
+                    cancel.cancel();
+                }
+                cancel.check().map_err(IndexError::Walk)
+            });
+            assert!(matches!(
+                update,
+                Err(IndexError::Walk(ListError::Cancelled))
+            ));
+            let count: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM names WHERE names MATCH 'bulk'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, REBUILD_FTS_BATCH);
+            // Deliberately drop the uncommitted transaction after the first chunk.
+        }
+
+        assert_eq!(
+            index.search(1, a, "original").unwrap(),
+            [b"original.txt".as_slice()]
+        );
+        assert!(index.search(1, a, "bulk").unwrap().is_empty());
+        assert_eq!(
+            index.search(2, b, "foreign").unwrap(),
+            [b"foreign.txt".as_slice()]
+        );
+        let trigger: bool = index
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='entries_insert')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(trigger);
+        index
+            .connection
+            .execute_batch("INSERT INTO names(names,rank) VALUES('integrity-check',1)")
+            .unwrap();
     }
 
     #[test]
