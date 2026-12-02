@@ -190,6 +190,11 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     fs::write(&literal, b"literal backslash payload").unwrap();
     fs::write(&hidden, b"hidden payload stays outside the search scope").unwrap();
     let original = fs::metadata(&raw).unwrap();
+    for (folder, payload) in [("alpha", "alpha preview"), ("beta", "beta preview")] {
+        let folder = sub.join(folder);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("same-preview.txt"), payload).unwrap();
+    }
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.IndexNativeNameAcceptance")
@@ -264,6 +269,44 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             }
         }
     }
+    query.set_text("same-preview.txt");
+    query.emit_activate();
+    until(
+        || {
+            row_names(&results) == [
+                "sub/alpha/same-preview.txt",
+                "sub/beta/same-preview.txt",
+            ]
+        },
+        "both distinct paths for the same filename are visible",
+    );
+    let alpha = results.row_at_index(0).unwrap();
+    let beta = results.row_at_index(1).unwrap();
+    results.select_row(Some(&alpha));
+    assert!(preview.is_sensitive());
+    preview.emit_clicked();
+    // Change the chosen row before pumping the context for the async read.
+    results.select_row(Some(&beta));
+    assert!(read_preview().is_empty());
+    until(
+        || preview.is_sensitive(),
+        "the previous preview finished or was cancelled",
+    );
+    assert!(read_preview().is_empty(), "the cancelled alpha cannot paint");
+    preview.emit_clicked();
+    until(
+        || read_preview().as_str() == "beta preview",
+        "the same search panel renders only the selected beta payload",
+    );
+    results.select_row(Some(&alpha));
+    assert!(read_preview().is_empty(), "selection clears the old text");
+    preview.emit_clicked();
+    until(
+        || read_preview().as_str() == "alpha preview",
+        "the same search panel renders the selected alpha payload",
+    );
+    assert_eq!(panel(&app).as_ref(), Some(&first));
+
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
     query.set_text(&overlong);
     query.emit_activate();
