@@ -1146,6 +1146,9 @@ pub fn ipc_catalog() -> Vec<CatalogEntry> {
         // the read-only companion query is not a model query_state adapter.
         ("task_workspace_view", "command"),
         ("get_task_workspace_state", "query"),
+        // Opt-in native diagnostics may contain raw key details and are not
+        // a model-callable query_state adapter.
+        ("get_terminal_focus_trace", "query"),
         ("get_execution_context", "query"),
         ("get_execution_status", "query"),
         ("get_command_schema", "query"),
@@ -1415,7 +1418,7 @@ mod tests {
         }
     }
     #[test]
-    fn task_workspace_protocol_is_internal_and_never_model_tools() {
+    fn native_workspace_and_diagnostic_protocols_are_not_model_tools() {
         let catalog = ipc_catalog();
         let registry = full_registry();
         let semantics = semantic_actions();
@@ -1423,6 +1426,7 @@ mod tests {
         for (name, kind) in [
             ("task_workspace_view", "command"),
             ("get_task_workspace_state", "query"),
+            ("get_terminal_focus_trace", "query"),
         ] {
             let entries: Vec<_> = catalog.iter().filter(|e| e.name == name).collect();
             assert_eq!(entries.len(), 1, "exactly one reviewed role for {name}");
