@@ -160,22 +160,10 @@ fn private_x11_search_key(key: &str) {
     // Never inject XTEST keys on a display not supplied by the private fixture.
     let display = std::env::var_os("DISPLAY").expect("private X11 display");
     assert_eq!(
-        std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY"),
-        Some(display)
+        std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY").as_deref(),
+        Some(display.as_os_str())
     );
-    let xdo = |args: &[&str]| {
-        let result = std::process::Command::new("timeout")
-            .args(["5s", "xdotool"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "private X11 key injection failed for {args:?}: {}",
-            String::from_utf8_lossy(&result.stderr),
-        );
-        String::from_utf8(result.stdout).unwrap().trim().to_owned()
-    };
+    let xdo = |args: &[&str]| private_xdotool(&display, args);
     let pid = std::process::id().to_string();
     let owned = xdo(&[
         "search",
@@ -189,6 +177,42 @@ fn private_x11_search_key(key: &str) {
     assert_eq!(xdo(&["getwindowpid", &owned]), pid);
     xdo(&["windowfocus", "--sync", &owned]);
     assert_eq!(xdo(&["getwindowfocus"]), owned);
+    xdo(&["key", "--clearmodifiers", key]);
+}
+
+fn private_xdotool(display: &OsStr, args: &[&str]) -> String {
+    let result = std::process::Command::new("timeout")
+        .args(["5s", "xdotool"])
+        .args(args)
+        .env("DISPLAY", display)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "private X11 key injection failed for {args:?}: {}",
+        String::from_utf8_lossy(&result.stderr),
+    );
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+fn private_weston_search_key(window: &gtk::Window, key: &str) {
+    // Only the private Weston process gets XTEST events. GTK has no DISPLAY
+    // and sees the compositor's real wl_keyboard events.
+    assert!(std::env::var_os("DISPLAY").is_none());
+    assert_eq!(
+        std::env::var_os("WAYLAND_DISPLAY"),
+        Some(std::ffi::OsString::from("jwm-files-test"))
+    );
+    let display = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY")
+        .expect("private nested Weston X11 display");
+    let expected = std::env::var("JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW")
+        .expect("Weston window captured at private compositor startup");
+    let xdo = |args: &[&str]| private_xdotool(&display, args);
+    let owned = xdo(&["search", "--onlyvisible", "--class", "^Weston Compositor$"]);
+    assert_eq!(owned, expected);
+    xdo(&["windowfocus", "--sync", &owned]);
+    assert_eq!(xdo(&["getwindowfocus"]), owned);
+    until(|| window.is_active(), "the Wayland search panel has focus");
     xdo(&["key", "--clearmodifiers", key]);
 }
 
@@ -356,11 +380,19 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         "the same search panel renders the selected alpha payload",
     );
     assert_eq!(panel(&app).as_ref(), Some(&first));
-    if backend == "x11" {
-        private_x11_search_key("Escape");
+    let weston_keys = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW").is_some();
+    if backend == "x11" || weston_keys {
+        let send_key = |key| {
+            if backend == "x11" {
+                private_x11_search_key(key);
+            } else {
+                private_weston_search_key(&first, key);
+            }
+        };
+        send_key("Escape");
         until(|| read_preview().is_empty(), "Escape closes the preview");
         assert!(alpha.grab_focus());
-        private_x11_search_key("space");
+        send_key("space");
         until(
             || read_preview().as_str() == "alpha preview",
             "Space on the result opens the same scoped preview",
@@ -371,13 +403,14 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             "the button also closes the preview",
         );
         assert!(query.grab_focus());
-        private_x11_search_key("space");
+        send_key("space");
         until(
             || query.text().contains(' '),
             "Space in the query remains literal input",
         );
         assert!(read_preview().is_empty());
         assert_eq!(panel(&app).as_ref(), Some(&first));
+        println!("GTK4 {backend} search preview: Space and Escape verified via native keyboard");
     }
 
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
