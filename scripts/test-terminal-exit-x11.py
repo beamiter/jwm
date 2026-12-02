@@ -265,6 +265,60 @@ def audited_input(inject, audit, label):
     return result
 
 
+def captured_input_command(argv, env, records, label):
+    """Retain warnings even when xdotool reports success; submit exactly once."""
+    record = {"label": label, "argv": list(argv), "display": env.get("DISPLAY"),
+              "monotonic_start_ns": time.monotonic_ns()}
+    records.append(record)
+    def retain(name, value):
+        value = value or b""
+        record[name + "_bytes"] = len(value)
+        record[name] = value[:4096].decode("utf-8", errors="replace")
+        record[name + "_omitted_bytes"] = max(0, len(value) - 4096)
+    try:
+        result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    except subprocess.SubprocessError as error:
+        record["error"] = type(error).__name__ + ": " + str(error)
+        retain("stdout", getattr(error, "stdout", b""))
+        retain("stderr", getattr(error, "stderr", b""))
+        raise
+    else:
+        record["returncode"] = result.returncode
+        retain("stdout", result.stdout)
+        retain("stderr", result.stderr)
+        result.check_returncode()
+        return result.stdout
+    finally:
+        record["monotonic_finish_ns"] = time.monotonic_ns()
+
+
+def drain_input_events(lib, display, records):
+    """Drain a bounded slice of the local Xlib queue without requesting input."""
+    count = 0
+    for _ in range(256):
+        if lib.XEventsQueued(display, 0) == 0:  # QueuedAlready: no server query.
+            break
+        event = XEvent()
+        lib.XNextEvent(display, C.byref(event))
+        item = input_event_record(event)
+        if item is not None:
+            count += 1
+            records.append(item)
+    return count
+
+
+def finish_input_receiver(lib, display, destination, pid, window, records, count):
+    # Cleanup only: collect input arriving during the final 30ms sleep before
+    # exporting. The parent keeps the private X server alive until this file.
+    lib.XSync(display, 0)
+    count += drain_input_events(lib, display, records)
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"pid": pid, "xid": window, "total_events": count,
+                                    "capacity": 256, "overwritten": max(0, count - 256),
+                                    "events": list(records)}) + "\n")
+    temporary.replace(destination)
+
+
 def producer(kind, record, alive):
     """Own the actual mapped X window and publish this exact process's PID."""
     lib = C.CDLL(C.util.find_library("X11"))
@@ -335,25 +389,12 @@ def producer(kind, record, alive):
             if input_audit:
                 # XSync above already consumed server traffic. QueuedAlready
                 # reads only Xlib's local queue: no extra per-event round trip.
-                for _ in range(256):
-                    if lib.XEventsQueued(display, 0) == 0:
-                        break
-                    event = XEvent()
-                    lib.XNextEvent(display, C.byref(event))
-                    item = input_event_record(event)
-                    if item is not None:
-                        input_count += 1
-                        input_events.append(item)
+                input_count += drain_input_events(lib, display, input_events)
             time.sleep(0.03)
     finally:
         if input_audit:
             destination = Path(record).with_name(Path(record).stem + "-input.json")
-            temporary = destination.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"pid": os.getpid(), "xid": window,
-                                            "total_events": input_count, "capacity": 256,
-                                            "overwritten": max(0, input_count - 256),
-                                            "events": list(input_events)}) + "\n")
-            temporary.replace(destination)
+            finish_input_receiver(lib, display, destination, os.getpid(), window, input_events, input_count)
         lib.XCloseDisplay(display)
 
 
@@ -764,7 +805,9 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
                 else:
                     # The original direct command stays unchanged in both
                     # arms. Audit observations surround it; no replay/focus fix.
-                    run("xdotool", "key", "--clearmodifiers", "alt+shift+n")
+                    captured_input_command(
+                        ["xdotool", "key", "--clearmodifiers", "alt+shift+n"], env,
+                        report.setdefault("input_commands", []), journal.case + "/" + journal.phase)
             if input_audit:
                 audited_input(dispatch, input_audit, journal.case + "/" + journal.phase)
             else:
@@ -1045,13 +1088,16 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             cleanup("close-capture", capture.close)
         cleanup("stop-producers", lambda: marker.unlink(missing_ok=True))
         time.sleep(0.08)
+        if input_audit:
+            paths = [record.with_name(record.stem + "-input.json") for record in producer_records]
+            deadline = time.monotonic() + 2
+            # The term producer belongs to JWM, not Children. Keep its X
+            # server alive until the audit export, with a bounded cleanup wait.
+            while any(not path.exists() for path in paths) and time.monotonic() < deadline:
+                time.sleep(0.02)
         cleanup("close-children", children.close)
         if input_audit:
             receivers = input_audit.report["receivers"] = []
-            paths = [record.with_name(record.stem + "-input.json") for record in producer_records]
-            deadline = time.monotonic() + 2
-            while any(not path.exists() for path in paths) and time.monotonic() < deadline:
-                time.sleep(0.02)
             for path in paths:
                 def retain_receiver(path=path):
                     receivers.append({"file": path.name, **json.loads(path.read_text())})

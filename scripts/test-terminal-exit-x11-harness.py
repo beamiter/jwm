@@ -378,6 +378,56 @@ class ExitHarnessTests(unittest.TestCase):
                 FIXTURE.main()
             spawn.assert_not_called()
 
+    def test_zero_return_input_command_retains_skipped_token_warning(self):
+        argv = ["xdotool", "key", "--clearmodifiers", "alt+shift+n"]
+        env, records = {"DISPLAY": ":121"}, []
+        warning = b"(symbol) No such key name 'bad'. Ignoring it.\n"
+        result = FIXTURE.subprocess.CompletedProcess(argv, 0, b"", warning)
+        with patch.object(FIXTURE.subprocess, "run", return_value=result) as run:
+            self.assertEqual(FIXTURE.captured_input_command(argv, env, records, "above/hide"), b"")
+        run.assert_called_once_with(argv, env=env, stdout=FIXTURE.subprocess.PIPE,
+                                    stderr=FIXTURE.subprocess.PIPE, timeout=15)
+        self.assertEqual(records[0]["returncode"], 0)
+        self.assertEqual(records[0]["stderr"], warning.decode())
+        self.assertEqual(records[0]["stderr_omitted_bytes"], 0)
+
+    def test_input_command_export_bounds_do_not_truncate_return_value(self):
+        records = []
+        result = FIXTURE.subprocess.CompletedProcess(["xdotool"], 0, b"x" * 5000, b"y" * 6000)
+        with patch.object(FIXTURE.subprocess, "run", return_value=result):
+            self.assertEqual(FIXTURE.captured_input_command(["xdotool"], {}, records, "hide"), b"x" * 5000)
+        self.assertEqual(len(records[0]["stdout"]), 4096)
+        self.assertEqual(len(records[0]["stderr"]), 4096)
+        self.assertEqual(records[0]["stdout_omitted_bytes"], 904)
+        self.assertEqual(records[0]["stderr_omitted_bytes"], 1904)
+
+    def test_receiver_finalization_reads_last_queued_event_before_atomic_export(self):
+        event = FIXTURE.XEvent()
+        event.key.type, event.key.keycode, event.key.state = 3, 57, 0
+        calls, queue = [], []
+        class Library:
+            @staticmethod
+            def XSync(display, discard):
+                calls.append("sync")
+                queue.append(event)
+            @staticmethod
+            def XEventsQueued(display, mode):
+                self.assertEqual(mode, 0)
+                return len(queue)
+            @staticmethod
+            def XNextEvent(display, destination):
+                calls.append("drain")
+                FIXTURE.C.memmove(destination, FIXTURE.C.byref(queue.pop(0)), FIXTURE.C.sizeof(FIXTURE.XEvent))
+        with FIXTURE.tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "term-input.json"
+            FIXTURE.finish_input_receiver(Library(), None, path, 123, 0x1000001, FIXTURE.deque(maxlen=256), 0)
+            data = FIXTURE.json.loads(path.read_text())
+            self.assertFalse(path.with_suffix(".tmp").exists())
+        self.assertEqual(calls, ["sync", "drain"])
+        self.assertEqual(data["total_events"], 1)
+        self.assertEqual(data["events"][0]["event"], "key-release")
+        self.assertEqual(data["events"][0]["keycode"], 57)
+
     def test_missing_display_tool_fails_before_any_process(self):
         with (patch.object(FIXTURE.shutil, "which", side_effect=lambda tool: None if tool == "Xephyr" else "/bin/tool"),
               patch.object(FIXTURE.C.util, "find_library", return_value="libX11.so.6"),
