@@ -565,8 +565,14 @@ mod tests {
                 let mut insert = tx.prepare(INSERT_ENTRY).unwrap();
                 for n in 0..=REBUILD_FTS_BATCH {
                     let name = format!("bulk-{n}.txt");
-                    insert_entry(&mut insert, &mut index.characters, 1, Path::new(&name), saved)
-                        .unwrap();
+                    insert_entry(
+                        &mut insert,
+                        &mut index.characters,
+                        1,
+                        Path::new(&name),
+                        saved,
+                    )
+                    .unwrap();
                 }
             }
             let mut checks = 0;
@@ -577,7 +583,10 @@ mod tests {
                 }
                 cancel.check().map_err(IndexError::Walk)
             });
-            assert!(matches!(update, Err(IndexError::Walk(ListError::Cancelled))));
+            assert!(matches!(
+                update,
+                Err(IndexError::Walk(ListError::Cancelled))
+            ));
             let count: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM names WHERE names MATCH 'bulk'",
