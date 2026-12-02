@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""Drive the three real file managers on an owned X11/D-Bus session.
+
+Only XTEST input changes application state. AT-SPI, X11 screenshots, the
+application clipboard and an independent text handler provide observations.
+This is software input-to-observation timing, including observer overhead;
+it is not monitor presentation latency or a human reaction-time experiment.
+"""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import unquote, urlparse
+
+
+TITLE = "JWM search benchmark viewer"
+SEARCH_TITLE = "JWM Files · 查找子目录文件名"
+POLL_SECONDS = 0.025
+TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v1"
+
+
+class Unsupported(RuntimeError):
+    pass
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write_json(path, value):
+    Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2,
+                                    allow_nan=False) + "\n", encoding="utf-8")
+
+
+def path_from_uri(value):
+    if value.startswith("file:"):
+        uri = urlparse(value)
+        if uri.netloc not in ("", "localhost"):
+            raise ValueError("a non-local URI appeared in the result clipboard")
+        return Path(unquote(uri.path))
+    return Path(value)
+
+
+def parse_config():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--app", choices=("jwm-files", "nemo", "nautilus"))
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--metadata", type=Path)
+    parser.add_argument("--surface", choices=("fresh", "reused"))
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--max-attempts", type=int, default=60)
+    parser.add_argument("--timeout-ms", type=int, default=60000)
+    args = parser.parse_args()
+    if args.config:
+        config = json.loads(args.config.read_text(encoding="utf-8"))
+    else:
+        config = {key: str(value) if isinstance(value, Path) else value
+                  for key, value in vars(args).items() if key != "config"}
+        config["metadata"] = json.loads(args.metadata.read_text(encoding="utf-8"))
+    for key in ("app", "binary", "manifest", "output_dir", "surface", "metadata"):
+        if not config.get(key):
+            parser.error("missing " + key)
+    config.setdefault("samples", 30)
+    config.setdefault("max_attempts", 60)
+    config.setdefault("timeout_ms", 60000)
+    if (config["app"] not in ("jwm-files", "nemo", "nautilus")
+            or config["surface"] not in ("fresh", "reused")
+            or not 1 <= config["samples"] <= config["max_attempts"] <= 300
+            or not 1000 <= config["timeout_ms"] <= 300000):
+        parser.error("invalid benchmark schedule")
+    return config
+
+
+def private_session(config):
+    display = os.environ.get("DISPLAY")
+    if (not display or display != os.environ.get("JWM_SEARCH_PRIVATE_DISPLAY")
+            or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
+        raise RuntimeError("refusing to use a display or D-Bus not owned by the benchmark")
+    profile = Path(os.environ["JWM_SEARCH_PROFILE_ROOT"]).resolve()
+    output = Path(os.environ["JWM_SEARCH_OUTPUT_ROOT"]).resolve()
+    for variable in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                     "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+        if not Path(os.environ[variable]).resolve().is_relative_to(profile):
+            raise RuntimeError(variable + " escapes the disposable profile")
+    if not Path(config["output_dir"]).resolve().is_relative_to(output):
+        raise RuntimeError("evidence directory escapes its owned output root")
+    if os.environ.get("GSETTINGS_BACKEND") != "keyfile":
+        raise RuntimeError("the isolated keyfile GSettings backend is required")
+    return profile
+
+
+class Native:
+    def __init__(self, config):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, Gio, Gtk
+        import pyatspi
+        self.Gdk, self.Gio, self.Gtk, self.atspi = Gdk, Gio, Gtk, pyatspi
+        initialized, _argv = Gtk.init_check(None)
+        if not initialized:
+            raise RuntimeError("GTK could not connect to the owned display")
+        self.config = config
+        self.app = config["app"]
+        self.output = Path(config["output_dir"]).resolve()
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = Path(config["manifest"]).resolve()
+        self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.scope = self.manifest_path.parent / self.manifest["root"]
+        if config.get("scope_root") and Path(config["scope_root"]).resolve() != self.scope:
+            raise ValueError("scope_root differs from the fixture scope")
+        self.query = self.manifest["query"]
+        self.targets = sorted(self.manifest["target_paths"], reverse=True)  # beta, alpha
+        self.process = None
+        self.process_log = None
+        self.window = None
+        self.panel = None
+        self.trace = {}
+        self.actions = 0
+        self.started_ns = None
+        self.deadline = time.monotonic() + 30
+        self.handles = {}
+        self.viewer_events = self.output / "viewer-events.jsonl"
+        self.viewer_events.touch()
+        os.environ["JWM_SEARCH_VIEWER_EVENTS"] = str(self.viewer_events)
+        os.environ["JWM_SEARCH_CORPUS_PARENT"] = str(self.manifest_path.parent)
+        self.settings_evidence = []
+        self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.setup_settings()
+        self.setup_viewer()
+
+    def run(self, *args, check=True, timeout=5):
+        result = subprocess.run([str(arg) for arg in args], capture_output=True,
+                                text=True, timeout=timeout, check=False)
+        if check and result.returncode:
+            raise RuntimeError(f"{args[0]} failed ({result.returncode}): {result.stderr.strip()}")
+        return result
+
+    def pump(self):
+        while self.Gtk.events_pending():
+            self.Gtk.main_iteration_do(False)
+
+    def wait(self, probe, reason):
+        while time.monotonic() < self.deadline:
+            self.pump()
+            result = probe()
+            if result:
+                return result
+            time.sleep(POLL_SECONDS)
+        raise TimeoutError(reason)
+
+    def event(self, kind, **detail):
+        self.trace.setdefault("events", []).append(
+            {"event": kind, "monotonic_ns": time.monotonic_ns(), **detail})
+
+    def action(self, description, *args):
+        self.actions += 1
+        self.event("xtest-action", action=description, argv=list(args), ordinal=self.actions)
+        self.run("xdotool", *args)
+        self.pump()
+
+    def key(self, chord, description=None):
+        self.action(description or chord, "key", "--clearmodifiers", chord)
+
+    def focus(self, window):
+        self.run("xdotool", "windowfocus", "--sync", window)
+        if self.run("xdotool", "getwindowfocus").stdout.strip() != str(window):
+            raise RuntimeError("X11 focus verification failed")
+
+    def windows(self, title=None):
+        result = self.run("xdotool", "search", "--onlyvisible", "--name", ".", check=False)
+        found = []
+        for window in result.stdout.splitlines():
+            name = self.run("xdotool", "getwindowname", window, check=False).stdout.rstrip("\n")
+            if title is None or name == title:
+                found.append((window, name))
+        return found
+
+    def app_window(self):
+        if self.process is None:
+            return None
+        result = self.run("xdotool", "search", "--onlyvisible", "--pid", self.process.pid, check=False)
+        for window in result.stdout.splitlines():
+            name = self.run("xdotool", "getwindowname", window, check=False).stdout.rstrip("\n")
+            if name != SEARCH_TITLE:
+                return window
+        return None
+
+    def settings(self, schema, key, value):
+        source = self.Gio.SettingsSchemaSource.get_default()
+        specification = source.lookup(schema, True)
+        if specification is None or not specification.has_key(key):
+            raise Unsupported(f"required mode setting is unavailable: {schema}.{key}")
+        self.run("gsettings", "set", schema, key, value)
+        observed = self.run("gsettings", "get", schema, key).stdout.strip()
+        self.settings_evidence.append({"schema": schema, "key": key,
+                                       "requested": value, "observed": observed})
+        if observed != value:
+            # GVariant normalizes arrays and quoted strings; parse both values.
+            from gi.repository import GLib
+            if GLib.Variant.parse(None, observed, None, None) != GLib.Variant.parse(None, value, None, None):
+                raise Unsupported(f"mode setting did not persist: {schema}.{key}")
+
+    def setup_settings(self):
+        # GTK3 (Nemo and the controlled viewer) uses the desktop accessibility
+        # preference in addition to the GTK4 GTK_A11Y setting. This write is
+        # confined to the runner's keyfile-backed disposable profile.
+        self.settings("org.gnome.desktop.interface", "toolkit-accessibility", "true")
+        if self.app == "nemo":
+            self.settings("org.nemo.preferences", "default-folder-viewer", "'list-view'")
+            self.settings("org.nemo.preferences", "show-reload-icon-toolbar", "true")
+            self.settings("org.nemo.search", "search-files-recursively", "true")
+            self.settings("org.nemo.search", "search-content-use-regex", "false")
+            self.settings("org.nemo.search", "search-visible-columns", "['name', 'where']")
+            self.settings("org.nemo.list-view", "default-visible-columns", "['name', 'where']")
+            self.settings("org.nemo.list-view", "default-column-order", "['name', 'where', 'size', 'type', 'date_modified']")
+        elif self.app == "nautilus":
+            self.settings("org.gnome.nautilus.preferences", "recursive-search", "'always'")
+            self.settings("org.gnome.nautilus.preferences", "fts-enabled", "false")
+            self.settings("org.gnome.nautilus.preferences", "default-folder-viewer", "'list-view'")
+            self.settings("org.gnome.nautilus.list-view", "default-visible-columns", "['name', 'where']")
+
+    def setup_viewer(self):
+        directory = Path(os.environ["XDG_DATA_HOME"]) / "applications"
+        directory.mkdir(parents=True, exist_ok=True)
+        viewer = Path(__file__).with_name("search_benchmark_viewer.py").resolve()
+        # Desktop Exec quoting is not shell quoting. These are fixed absolute
+        # paths, quoted per the desktop-entry specification.
+        def quote(value):
+            return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$') + '"'
+        identity = "org.jwm.SearchBenchmarkViewer.desktop"
+        (directory / identity).write_text(
+            "[Desktop Entry]\nType=Application\nName=JWM search benchmark viewer\n"
+            f"Exec={quote(sys.executable)} {quote(viewer)} %f\n"
+            "MimeType=text/plain;\nTerminal=false\nNoDisplay=true\n", encoding="utf-8")
+        (Path(os.environ["XDG_CONFIG_HOME"]) / "mimeapps.list").write_text(
+            "[Default Applications]\ntext/plain=" + identity + ";\n"
+            "[Added Associations]\ntext/plain=" + identity + ";\n", encoding="utf-8")
+        self.run("update-desktop-database", directory)
+
+    def start_app(self):
+        self.deadline = time.monotonic() + 25
+        args = [self.config["binary"]]
+        if self.app == "nemo":
+            args += ["--no-desktop"]
+        elif self.app == "nautilus":
+            args += ["--new-window"]
+        args.append(str(self.scope))
+        log = self.output / f"application-{time.monotonic_ns()}.log"
+        self.process_log = log.open("w", encoding="utf-8")
+        self.process = subprocess.Popen(args, stdout=self.process_log, stderr=subprocess.STDOUT)
+        self.window = self.wait(self.app_window, "file manager did not map a native window")
+        self.run("xdotool", "windowsize", self.window, "1280", "800")
+        self.run("xdotool", "windowmove", self.window, "0", "0")
+        self.focus(self.window)
+        self.panel = None
+        self.wait(lambda: any("projects" in n.get("name", "") for n in self.snapshot()["nodes"]),
+                  "initial scoped folder was not visible")
+        self.event("application-ready", pid=self.process.pid, window=self.window,
+                   log=log.name, scope=str(self.scope))
+
+    def stop_app(self):
+        self.close_viewers()
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=4)
+            self.process = None
+        if self.process_log:
+            self.process_log.close()
+            self.process_log = None
+        self.window = self.panel = None
+
+    def close_viewers(self):
+        for window, _ in self.windows(TITLE):
+            self.focus(window)
+            self.run("xdotool", "key", "--clearmodifiers", "ctrl+w", check=False)
+        self.pump()
+
+    def snapshot(self, window=None):
+        """Save the accessibility surface without reading application internals."""
+        self.pump()
+        window = window or self.panel or self.window
+        title = self.run("xdotool", "getwindowname", window, check=False).stdout.rstrip("\n")
+        desktop = self.atspi.Registry.getDesktop(0)
+        roots = []
+        fallback_roots = []
+        pid = self.run("xdotool", "getwindowpid", window, check=False).stdout.strip()
+        for app in desktop:
+            try:
+                try:
+                    app_pid = str(app.get_process_id())
+                except Exception:
+                    app_pid = ""
+                for child in app:
+                    if child.name == title:
+                        roots.append(child)
+                    elif app_pid == pid and child.getState().contains(self.atspi.STATE_SHOWING):
+                        fallback_roots.append(child)
+            except Exception:
+                continue
+        if not roots:
+            roots = fallback_roots
+        nodes, handles = [], {}
+        remaining = 2000
+
+        def visit(node, parent=None, depth=0):
+            nonlocal remaining
+            if remaining <= 0 or depth > 32:
+                raise Unsupported("accessibility result tree exceeds the evidence bound")
+            remaining -= 1
+            identity = len(nodes)
+            try:
+                states = node.getState()
+                showing = states.contains(self.atspi.STATE_SHOWING)
+                visible = states.contains(self.atspi.STATE_VISIBLE)
+                bounds = None
+                if showing:
+                    try:
+                        rect = node.queryComponent().getExtents(self.atspi.DESKTOP_COORDS)
+                        bounds = [rect.x, rect.y, rect.width, rect.height]
+                    except Exception:
+                        pass
+                text = ""
+                try:
+                    query = node.queryText()
+                    text = query.getText(0, min(query.characterCount, 4096))
+                except Exception:
+                    pass
+                value = {"id": identity, "parent": parent, "role": node.getRoleName(),
+                         "name": node.name or "", "description": node.description or "",
+                         "text": text, "showing": showing, "visible": visible, "bounds": bounds,
+                         "focused": states.contains(self.atspi.STATE_FOCUSED),
+                         "editable": states.contains(self.atspi.STATE_EDITABLE),
+                         "enabled": states.contains(self.atspi.STATE_ENABLED),
+                         "busy": states.contains(self.atspi.STATE_BUSY), "children": []}
+                nodes.append(value)
+                handles[identity] = node
+                for child in node:
+                    if child is not None:
+                        value["children"].append(visit(child, identity, depth + 1))
+                return identity
+            except Unsupported:
+                raise
+            except Exception as error:
+                if len(nodes) == identity:
+                    nodes.append({"id": identity, "parent": parent, "error": str(error), "children": []})
+                return identity
+
+        for root in roots:
+            visit(root)
+        self.handles = handles
+        return {"window": window, "title": title, "monotonic_ns": time.monotonic_ns(), "nodes": nodes}
+
+    def capture(self, stem, snapshot=None):
+        capture_started_ns = time.monotonic_ns()
+        tree = snapshot or self.snapshot()
+        tree_path = self.output / (stem + ".a11y.json")
+        display = self.Gdk.Display.get_default()
+        display.sync()
+        root = self.Gdk.get_default_root_window()
+        pixbuf = self.Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
+        if pixbuf is None:
+            raise RuntimeError("failed to capture the owned X11 framebuffer")
+        captured_ns = time.monotonic_ns()
+        write_json(tree_path, tree)
+        image = self.output / (stem + ".png")
+        pixbuf.savev(str(image), "png", [], [])
+        self.event("evidence-capture", tree=tree_path.name, tree_sha256=digest(tree_path),
+                   screenshot=image.name, screenshot_sha256=digest(image),
+                   width=pixbuf.get_width(), height=pixbuf.get_height(),
+                   captured_monotonic_ns=captured_ns,
+                   capture_ms=(captured_ns - capture_started_ns) / 1e6,
+                   artifact_write_ms=(time.monotonic_ns() - captured_ns) / 1e6)
+        return captured_ns
+
+    @staticmethod
+    def strings(node):
+        return [str(node.get(key, "")) for key in ("name", "text", "description") if node.get(key)]
+
+    def descendants(self, tree, node):
+        yield node
+        for index in node.get("children", []):
+            yield from self.descendants(tree, tree["nodes"][index])
+
+    def clickable(self, node):
+        bounds = node.get("bounds")
+        return (node.get("showing") and node.get("visible") and bounds
+                and bounds[2] > 0 and bounds[3] > 0 and bounds[0] >= 0 and bounds[1] >= 0)
+
+    def click(self, node, description):
+        if not self.clickable(node):
+            raise Unsupported("target has no visible on-screen accessible geometry")
+        x, y, width, height = node["bounds"]
+        self.action(description, "mousemove", str(x + min(width // 2, 120)),
+                    str(y + height // 2), "click", "1")
+
+    def focused_entry(self, tree):
+        fields = [n for n in tree["nodes"] if n.get("editable") and self.clickable(n)]
+        focused = [n for n in fields if n.get("focused")]
+        if len(focused) == 1:
+            return focused[0]
+        searched = [n for n in fields if any("Search" in s or "文件名" in s for s in self.strings(n))]
+        if len(searched) == 1:
+            return searched[0]
+        return None
+
+    def query_paste(self, value):
+        self.clipboard.set_text(value, -1)
+        self.pump()
+        self.key("ctrl+v", "paste filename query")
+
+    def result_rows(self, tree):
+        """Return every accessible result row, never only the expected names."""
+        rows = []
+        # GTK3's tree table exposes cells directly. Read its table interface to
+        # preserve row boundaries and include every result, including decoys.
+        for node in tree["nodes"]:
+            if node.get("role") not in ("table", "tree table") or not node.get("showing"):
+                continue
+            try:
+                table = self.handles[node["id"]].queryTable()
+                if table.nRows > 100:
+                    raise Unsupported("result table exceeds the 100-row evidence bound")
+                table_rows = []
+                for row_index in range(table.nRows):
+                    cells = []
+                    for column in range(table.nColumns):
+                        cell = table.getAccessibleAt(row_index, column)
+                        if cell is None:
+                            continue
+                        state = cell.getState()
+                        if not state.contains(self.atspi.STATE_SHOWING):
+                            continue
+                        rect = cell.queryComponent().getExtents(self.atspi.DESKTOP_COORDS)
+                        cells.append({"name": cell.name or "", "text": "", "description": cell.description or "",
+                                      "showing": True, "visible": True,
+                                      "bounds": [rect.x, rect.y, rect.width, rect.height]})
+                    if cells:
+                        strings = [s for cell in cells for s in self.strings(cell)]
+                        if any(".txt" in s for s in strings):
+                            table_rows.append({"strings": strings, "node": cells[0]})
+                if table_rows:
+                    rows.extend(table_rows)
+                    return rows
+            except Unsupported:
+                raise
+            except Exception:
+                pass
+        for node in tree["nodes"]:
+            if node.get("role") not in ("list item", "table row", "icon") or not node.get("showing"):
+                continue
+            children = list(self.descendants(tree, node))
+            # Do not also count a wrapper containing nested result rows.
+            if any(child is not node and child.get("role") in ("list item", "table row", "icon") for child in children):
+                continue
+            strings = [s for child in children if child.get("showing") for s in self.strings(child)]
+            if any(".txt" in s for s in strings):
+                selected = node if self.clickable(node) else next((n for n in children if self.clickable(n)), node)
+                rows.append({"strings": list(dict.fromkeys(strings)), "node": selected})
+        return rows
+
+    def relative(self, path):
+        path = Path(path)
+        if path.is_absolute():
+            try:
+                return path.relative_to(self.scope).as_posix()
+            except ValueError:
+                return "out-of-scope:" + str(path)
+        return path.as_posix()
+
+    def row_path(self, row):
+        strings = row["strings"]
+        files = []
+        for text in strings:
+            for line in text.splitlines():
+                line = line.strip()
+                if line.endswith(".txt") and ("/" in line or line.startswith("file:")):
+                    return self.relative(path_from_uri(line))
+                if line.endswith(".txt") and "/" not in line and len(line) < 255:
+                    files.append(line)
+        files = list(dict.fromkeys(files))
+        if len(files) != 1:
+            return None
+        for text in strings:
+            text = text.strip()
+            if text.startswith("file:"):
+                return self.relative(path_from_uri(text) / files[0])
+            if text.startswith(str(self.scope) + "/") or text.startswith("projects/") or text.startswith("dataset/"):
+                return self.relative(Path(text) / files[0])
+            # Nemo's location column uses a home-relative display path.
+            if text.startswith("~/"):
+                return self.relative(Path(os.environ["HOME"]) / text[2:] / files[0])
+        return None
+
+    def clipboard_paths(self):
+        for target in ("text/uri-list", "x-special/gnome-copied-files", "UTF8_STRING"):
+            result = self.run("xclip", "-selection", "clipboard", "-o", "-target", target, check=False)
+            if result.returncode:
+                continue
+            lines = [s.strip() for s in result.stdout.splitlines()
+                     if s.strip() and not s.startswith("#") and s.strip() not in ("copy", "cut")]
+            if lines and all(s.startswith("file:") or s.startswith("/") for s in lines):
+                return [self.relative(path_from_uri(s)) for s in lines]
+        raise RuntimeError("application clipboard did not expose selected file paths")
+
+    def prepare_reused(self):
+        self.close_viewers()
+        self.deadline = time.monotonic() + self.config["timeout_ms"] / 1000
+        self.focus(self.panel or self.window)
+        tree = self.snapshot()
+        entries = [n for n in tree["nodes"] if n.get("editable") and self.clickable(n)
+                   and n.get("text") == self.query]
+        if len(entries) != 1:
+            raise Unsupported("the previous search field cannot be uniquely identified")
+        self.click(entries[0], "prepare: focus previous query")
+        self.key("ctrl+a", "prepare: select previous query")
+        self.key("BackSpace", "prepare: clear previous query")
+        # A distinct completed miss prevents a previous result set from
+        # satisfying the new query's visibility check.
+        self.query_paste("jwm-benchmark-absent-reset")
+        if self.app != "nautilus":
+            self.key("Return", "prepare: submit distinct reset query")
+        cleared = self.wait(lambda: (lambda t: t if not self.result_rows(t) and self.empty_search_complete(t) else None)(self.snapshot()),
+                            "the distinct reset query did not finish with an explicit empty result state")
+        self.event("reset-query-cleared-results", native_empty_state=cleared)
+
+    def observe_rows(self, trial, initial_tree=None):
+        first_ns = None
+        both_ns = None
+        latest = initial_tree
+        while time.monotonic() < self.deadline:
+            tree = latest or self.snapshot()
+            latest = None
+            rows = self.result_rows(tree)
+            paths = [self.row_path(row) for row in rows]
+            correct = [path for path in paths if path in self.targets]
+            if len(correct) == 2 and first_ns is None:
+                # Both rows were already in the same observed frame. Serial
+                # screenshot encoding must not invent a delay between them.
+                first_ns = both_ns = self.capture(trial + "-first-and-both", tree)
+            elif correct and first_ns is None:
+                first_ns = self.capture(trial + "-first", tree)
+            if len(correct) == 2 and both_ns is None:
+                both_ns = self.capture(trial + "-both", tree)
+            busy = any(n.get("busy") for n in tree["nodes"])
+            complete, complete_evidence = self.search_complete(tree)
+            if rows and not busy and complete:
+                if self.app == "jwm-files" and (complete_evidence["first"] != 1 or
+                                                complete_evidence["last"] != len(rows)):
+                    raise RuntimeError("JWM's complete-page count exceeds the visible result evidence")
+                if any(path is None for path in paths):
+                    self.capture(trial + "-ambiguous", tree)
+                    raise Unsupported("visible result location fields do not expose distinguishable complete paths")
+                if len(paths) != len(set(paths)):
+                    raise RuntimeError("duplicate accessible result rows")
+                self.event("native-search-complete", evidence=complete_evidence)
+                return rows, paths, first_ns, both_ns
+            self.pump()
+            time.sleep(POLL_SECONDS)
+        raise TimeoutError("search did not expose a complete, distinguishable result set")
+
+    def search_complete(self, tree):
+        """Require a positive native completion state; quiet rows are not one."""
+        visible = [node for node in tree["nodes"] if node.get("showing")]
+        if self.app == "jwm-files":
+            labels = list(dict.fromkeys(s for node in visible for s in self.strings(node)
+                                        if "已到最后一页" in s))
+            matches = [re.fullmatch(r"第 ([0-9]+)–([0-9]+) 项 · 已到最后一页", label) for label in labels]
+            matches = [match for match in matches if match]
+            evidence = {"method": "last-page-status-label", "labels": labels}
+            if len(matches) == 1:
+                evidence.update(first=int(matches[0].group(1)), last=int(matches[0].group(2)))
+                return True, evidence
+            return False, evidence
+        if self.app == "nemo":
+            buttons = [node for node in visible if node.get("role") in ("push button", "button")]
+            reloads = [node for node in buttons if node.get("enabled") and
+                       any(s.replace("_", "") in ("Reload", "Reload the current location")
+                           for s in self.strings(node))]
+            stops = [node for node in buttons if
+                     any(s.replace("_", "") in ("Stop", "Stop loading the current location")
+                         for s in self.strings(node))]
+            return bool(reloads) and not stops, {"method": "nemo-allow-stop-reload-action",
+                                                 "reload_buttons": reloads, "stop_buttons": stops}
+        # Nautilus files-view.c only publishes this final short status while
+        # priv->loading == FALSE. A completed search selects its first result.
+        # The preceding distinct miss clears the previous selection/status.
+        labels = [s for node in visible if node.get("role") == "label"
+                  for s in self.strings(node)
+                  if re.fullmatch(r'(?:[“"].+\.txt[”"]|[1-9][0-9]* items?) selected', s)]
+        return bool(labels), {"method": "nautilus-final-selection-short-status", "labels": labels}
+
+    def empty_search_complete(self, tree):
+        labels = [s for node in tree["nodes"] if node.get("showing") for s in self.strings(node)]
+        if self.app == "jwm-files":
+            return "没有匹配的文件名。" in labels
+        if self.app == "nemo":
+            return any(s.rstrip(".") == "No files found" for s in labels)
+        return "No Results Found" in labels
+
+    def opened_receipt(self, offset):
+        with self.viewer_events.open(encoding="utf-8") as stream:
+            stream.seek(offset)
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("event") == "open-failed":
+                    raise RuntimeError("controlled viewer rejected the opened path: " + event.get("reason", ""))
+                if event.get("event") == "visible-open":
+                    return event
+        return None
+
+    def trial(self, number, target, warmup=False):
+        trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
+        self.trace = {"schema": "jwm-search-native-trace-1", "trial": trial,
+                      "settings": self.settings_evidence, "events": [],
+                      "poll_seconds": POLL_SECONDS,
+                      "timing_method": TIMING_METHOD,
+                      "result_completion": "positive-native-completion-plus-clipboard-post-validation",
+                      "physical_presentation_measured": False}
+        self.actions = 0
+        row = {**self.config["metadata"], "trial": trial, "outcome": "failed",
+               "evidence": "observed", "query": self.query, "scope": self.manifest["root"],
+               "mode": "recursive-filename-substring", "expected_target": target,
+               "corpus_file_count": self.manifest["file_count"], "manifest_sha256": digest(self.manifest_path),
+               "timing_method": TIMING_METHOD, "timeout_ms": self.config["timeout_ms"],
+               "index_prep_ms": None, "index_cost_status": "foreground-search-work-in-e2e"}
+        try:
+            if warmup or self.config["surface"] == "fresh":
+                self.stop_app()
+                self.start_app()
+            else:
+                if self.process is None or self.panel is None:
+                    raise RuntimeError("a reused trial requires a successful separate warmup")
+                self.prepare_reused()
+            # Setup/reset actions are retained in the trace but not charged as
+            # in-task actions. Start at the actual invocation of scoped search.
+            self.actions = 0
+            self.focus(self.panel or self.window)
+            self.started_ns = time.monotonic_ns()
+            self.deadline = time.monotonic() + self.config["timeout_ms"] / 1000
+            self.event("search-invoked", monotonic_start_ns=self.started_ns)
+            if self.panel is None:
+                self.key("ctrl+shift+f" if self.app == "jwm-files" else "ctrl+f", "invoke scoped filename search")
+                if self.app == "jwm-files":
+                    self.panel = self.wait(lambda: next((w for w, _ in self.windows(SEARCH_TITLE)), None),
+                                           "scoped filename search panel did not map")
+                    self.focus(self.panel)
+                else:
+                    self.panel = self.window
+            tree = self.wait(lambda: (lambda t: t if self.focused_entry(t) else None)(self.snapshot()),
+                             "filename search field is not visibly focused")
+            if self.app == "jwm-files" and (warmup or self.config["surface"] == "fresh"):
+                ready_tree = self.wait(lambda: (lambda t: t if any("目录已读取" in s for n in t["nodes"] for s in self.strings(n)) else None)(self.snapshot()),
+                                       "JWM filename index did not report readiness")
+                row["index_prep_ms"] = (time.monotonic_ns() - self.started_ns) / 1e6
+                row["index_cost_status"] = "observed-panel-invocation-to-index-ready-label"
+                self.event("index-ready-label", observed_tree=ready_tree,
+                           index_prep_ms=row["index_prep_ms"])
+            if self.config["surface"] == "reused" and not warmup:
+                self.key("ctrl+a", "select reset query")
+                self.key("BackSpace", "clear reset query")
+            self.query_paste(self.query)
+            if self.app != "nautilus":
+                self.key("Return", "submit filename query")
+            else:
+                self.event("query-auto-submission", reason="Nautilus searches on text changes; Return opens the selection")
+            rows, paths, first_ns, both_ns = self.observe_rows(trial)
+            row.update(result_paths=paths, paths_distinguishable=all(path is not None for path in paths))
+            self.event("visible-result-paths", result_paths=paths)
+            if Counter(row["result_paths"]) != Counter(self.targets):
+                raise RuntimeError("the filename search returned a missing, extra or out-of-scope row")
+            if first_ns is None or both_ns is None:
+                raise RuntimeError("both exact paths were never visibly observed")
+            selected = rows[paths.index(target)]
+            self.click(selected["node"], "select the instructed duplicate by its visible path")
+            offset = self.viewer_events.stat().st_size
+            if self.app == "jwm-files":
+                tree = self.snapshot()
+                button = next((n for n in tree["nodes"] if n.get("name") == "复制完整路径" and self.clickable(n)), None)
+                if button is None:
+                    raise Unsupported("JWM copy-result-path button is not accessible")
+                self.click(button, "copy selected result path")
+                selected_paths = self.clipboard_paths()
+                self.event("selected-result-clipboard", result_paths=selected_paths)
+                if selected_paths != [target]:
+                    raise RuntimeError("selected duplicate clipboard is not the instructed target")
+                self.actions += 1
+                self.event("launch-controlled-viewer", ordinal=self.actions)
+                subprocess.Popen([sys.executable, str(Path(__file__).with_name("search_benchmark_viewer.py"))],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None), "controlled viewer did not map")
+                self.focus(viewer)
+                self.key("ctrl+v", "paste the application's selected path into the viewer")
+                self.key("Return", "open the pasted result path")
+            else:
+                self.key("Return", "open the selected result through its text/plain handler")
+            opened = self.wait(lambda: self.opened_receipt(offset), "text handler did not confirm reading and drawing the selected file")
+            viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None), "opened text viewer is not visible")
+            viewed = self.wait(lambda: (lambda t: t if any(opened["opened_content"].strip() == s.strip()
+                                                          for n in t["nodes"] if n.get("showing")
+                                                          for s in self.strings(n)) else None)(self.snapshot(viewer)),
+                               "opened content is not visibly accessible")
+            finished_ns = self.capture(trial + "-opened", viewed)
+            row.update(opened_path=self.relative(Path(opened["opened_path"])),
+                       opened_sha256=opened["opened_sha256"],
+                       first_correct_ms=(first_ns - self.started_ns) / 1e6,
+                       both_correct_ms=(both_ns - self.started_ns) / 1e6,
+                       verified_open_ms=(finished_ns - self.started_ns) / 1e6,
+                       actions=self.actions)
+            self.event("viewer-observation", receipt=opened)
+            expected = self.manifest["target_paths"][target]
+            if row["opened_path"] != target or row["opened_sha256"] != expected["sha256"]:
+                raise RuntimeError("opened path or actual opened payload hash is wrong")
+            if row["verified_open_ms"] > self.config["timeout_ms"]:
+                raise TimeoutError("verified content arrived after the deadline")
+            # Set validation is deliberately after the task clock stops. Its
+            # audit-only clicks do not inflate Nemo/Nautilus user-task latency
+            # or operation count compared with JWM's exact visible paths.
+            if self.app != "jwm-files":
+                post_started = time.monotonic_ns()
+                task_actions = self.actions
+                self.close_viewers()
+                self.focus(self.panel or self.window)
+                current_rows = self.result_rows(self.snapshot())
+                if not current_rows:
+                    raise RuntimeError("the completed native result set disappeared before post-validation")
+                self.click(current_rows[0]["node"], "audit only: focus native result list")
+                self.key("ctrl+a", "audit only: select all returned results")
+                self.key("ctrl+c", "audit only: copy all returned result URIs")
+                actual_paths = self.clipboard_paths()
+                row["result_paths"] = actual_paths
+                row["post_validation_actions"] = self.actions - task_actions
+                row["post_validation_ms"] = (time.monotonic_ns() - post_started) / 1e6
+                self.event("application-result-clipboard", result_paths=actual_paths,
+                           outside_task_clock=True)
+                if Counter(actual_paths) != Counter(paths):
+                    raise RuntimeError("visible rows and the application's complete selection disagree")
+            row["outcome"] = "observed"
+        except Unsupported as error:
+            row.update(outcome="unsupported", reason=str(error))
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            row.update(outcome="timeout", reason=str(error))
+        except Exception as error:
+            row.update(outcome="failed", reason=f"{type(error).__name__}: {error}")
+        finally:
+            if row["outcome"] != "observed":
+                try:
+                    self.capture(trial + "-failure")
+                except Exception as error:
+                    self.event("failure-capture-unavailable", reason=str(error))
+            row.setdefault("actions", self.actions)
+            if warmup:
+                row["surface"] = "warmup-excluded"
+                row["warmup"] = True
+            self.trace["receipt_fields"] = row.copy()
+            trace_path = self.output / (trial + ".trace.json")
+            write_json(trace_path, self.trace)
+            row.update(receipt=trace_path.name, receipt_sha256=digest(trace_path))
+            with (self.output / ("warmups.jsonl" if warmup else "trials.jsonl")).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            print(json.dumps({"trial": trial, "outcome": row["outcome"],
+                              "reason": row.get("reason"), "verified_open_ms": row.get("verified_open_ms")}, ensure_ascii=False), flush=True)
+        return row
+
+
+def main():
+    config = parse_config()
+    private_session(config)
+    output = Path(config["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / "trials.jsonl").exists():
+        raise SystemExit("refusing to overwrite or append to an old trial run")
+    native = None
+    try:
+        native = Native(config)
+        counts = Counter()
+        failures = 0
+        consecutive_failures = 0
+        for number in range(1, config["max_attempts"] + 1):
+            target = native.targets[(number - 1) % 2]
+            if config["surface"] == "reused" and native.process is None:
+                warmup = native.trial(number, target, warmup=True)
+                if warmup["outcome"] != "observed":
+                    raise Unsupported("separate reused-surface warmup failed; see " + warmup["receipt"])
+            row = native.trial(number, target)
+            if row["outcome"] == "observed":
+                counts[target] += 1
+                consecutive_failures = 0
+            else:
+                failures += 1
+                consecutive_failures += 1
+            enough = sum(counts.values()) >= config["samples"]
+            if config["samples"] >= 30:
+                enough = enough and all(counts[target] >= 15 for target in native.targets)
+            if enough or row["outcome"] == "unsupported" or consecutive_failures >= 3:
+                if consecutive_failures >= 3:
+                    write_json(output / "stopped.json", {
+                        "reason": "three consecutive native failures; the state is incomplete",
+                        "completed_valid_observations": sum(counts.values()),
+                        "requested_valid_observations": config["samples"]})
+                break
+            if row["outcome"] != "observed":
+                native.stop_app()
+        return int(failures > 0 or not enough)
+    except Exception as error:
+        reason = f"{type(error).__name__}: {error}"
+        trace = output / "native-preflight.json"
+        write_json(trace, {"schema": "jwm-search-native-preflight-1", "reason": reason,
+                           "monotonic_ns": time.monotonic_ns(), "application": config["app"]})
+        manifest_path = Path(config["manifest"])
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        row = {**config["metadata"], "trial": f"{config['app']}-{config['surface']}-preflight",
+               "evidence": "observed", "outcome": "unsupported" if isinstance(error, Unsupported) else "not_run",
+               "reason": reason, "receipt": trace.name, "receipt_sha256": digest(trace),
+               "corpus_file_count": manifest["file_count"], "manifest_sha256": digest(manifest_path),
+               "timing_method": TIMING_METHOD, "timeout_ms": config["timeout_ms"]}
+        with (output / "trials.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(reason, file=sys.stderr)
+        return 1
+    finally:
+        if native is not None:
+            native.stop_app()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

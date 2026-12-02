@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the receipt CLI using the real deterministic search corpus."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -23,6 +24,7 @@ class TrialSummary(unittest.TestCase):
                        check=True, capture_output=True)
         cls.manifest = corpus / "manifest.json"
         fixture = json.loads(cls.manifest.read_text(encoding="utf-8"))
+        cls.targets = fixture["target_paths"]
         cls.decoy = fixture["content_only_decoy"]
         paths = list(fixture["target_paths"])
         cls.second = paths[1]
@@ -39,11 +41,31 @@ class TrialSummary(unittest.TestCase):
                        first_correct_ms=10, both_correct_ms=20, verified_open_ms=30,
                        actions=3, index_prep_ms=50)
 
-    def run_cli(self, rows):
+    def run_cli(self, rows, *options):
         trials = self.root / "trials.jsonl"
         trials.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return subprocess.run([sys.executable, HERE / "summarize-search-trials.py",
-                               self.manifest, trials], capture_output=True, text=True)
+                               self.manifest, trials, *options], capture_output=True, text=True)
+
+    def bound_rows(self, count=30):
+        """Synthetic regression inputs, never claimed as measured performance."""
+        rows = []
+        for i in range(count):
+            target = self.row["result_paths"][i % 2]
+            receipt = self.root / f"regression-trace-{i}.json"
+            receipt.write_text(json.dumps({"fixture": "synthetic validator regression", "trial": str(i)}),
+                               encoding="utf-8")
+            rows.append(dict(self.row, trial=str(i), evidence="observed",
+                             expected_target=target, opened_path=target,
+                             opened_sha256=self.targets[target]["sha256"],
+                             corpus_file_count=10_000,
+                             manifest_sha256=hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+                             timing_method="synthetic-regression-only", run_id="regression-1",
+                             receipt=receipt.name, receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest()))
+        return rows
+
+    def strict_cli(self, rows):
+        return self.run_cli(rows, "--evidence-root", str(self.root), "--require-comparative")
 
     def test_failures_never_enter_latency_statistics(self):
         rows = [self.row, dict(self.row, trial="b", opened_path=self.second),
@@ -83,6 +105,126 @@ class TrialSummary(unittest.TestCase):
                 result = self.run_cli(rows)
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse(result.stdout)
+
+    def test_error_rate_keeps_timeouts_and_excludes_unavailable_states(self):
+        rows = [self.row, dict(self.row, trial="bad", outcome="failed", reason="viewer crashed"),
+                dict(self.row, trial="slow", outcome="timeout"),
+                dict(self.row, trial="mode", outcome="unsupported", reason="no scoped name mode"),
+                dict(self.row, trial="missing", outcome="not_run", reason="binary unavailable")]
+        result = self.run_cli(rows)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual((group["recorded"], group["attempted"], group["passed"], group["failed_attempts"]),
+                         (5, 3, 1, 2))
+        self.assertAlmostEqual(group["error_rate"], 2 / 3)
+        self.assertEqual((group["timeouts"], group["unsupported"], group["not_run"]), (1, 1, 1))
+        self.assertEqual(group["verified_open_ms"]["count"], 1)
+        self.assertEqual(group["index_prep_ms_all_attempts"]["count"], 3)
+
+    def test_unavailable_only_has_no_latency_or_zero_error_claim(self):
+        result = self.run_cli([dict(self.row, outcome="not_run", reason="missing isolated display")])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual(group["attempted"], 0)
+        self.assertIsNone(group["error_rate"])
+        self.assertIsNone(group["verified_open_ms"])
+        self.assertFalse(group["comparative_ready"])
+
+    def test_unavailable_states_require_a_reason(self):
+        for outcome in ("not_run", "unsupported", "failed"):
+            with self.subTest(outcome=outcome):
+                result = self.run_cli([dict(self.row, outcome=outcome)])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                group, = json.loads(result.stdout)["cohorts"]
+                self.assertEqual(group["failures"][0]["reason"], "missing-outcome-reason")
+
+    def test_strict_accepts_bound_balanced_sample_with_intact_receipts(self):
+        result = self.strict_cli(self.bound_rows())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertTrue(group["comparative_ready"])
+        self.assertTrue(group["receipt_integrity_checked"])
+        self.assertEqual(sorted(group["successful_targets"].values()), [15, 15])
+        self.assertEqual(group["error_rate"], 0)
+
+    def test_strict_rejects_short_unbalanced_and_synthetic_samples(self):
+        cases = [self.bound_rows(29),
+                 [dict(row, expected_target=self.row["expected_target"],
+                       opened_path=self.row["opened_path"], opened_sha256=self.row["opened_sha256"])
+                  for row in self.bound_rows()],
+                 [dict(row, evidence="synthetic") for row in self.bound_rows()]]
+        for rows in cases:
+            with self.subTest(count=len(rows), evidence=rows[0]["evidence"]):
+                result = self.strict_cli(rows)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                group, = json.loads(result.stdout)["cohorts"]
+                self.assertFalse(group["comparative_ready"])
+                # The original CLI still allows a successful pilot summary.
+                self.assertEqual(self.run_cli(rows).returncode, 0)
+
+    def test_thirty_successes_never_hide_an_additional_failed_attempt(self):
+        rows = self.bound_rows(31)
+        rows[-1]["outcome"] = "timeout"
+        result = self.strict_cli(rows)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertTrue(group["has_30_verified_observations"])
+        self.assertTrue(group["comparative_ready"])
+        self.assertFalse(group["all_trials_passed"])
+        self.assertEqual((group["passed"], group["attempted"], group["timeouts"]), (30, 31, 1))
+        self.assertAlmostEqual(group["error_rate"], 1 / 31)
+
+    def test_state_run_and_timing_cohorts_cannot_pool_samples(self):
+        for key, value in (("surface", "reused"), ("run_id", "regression-2"),
+                           ("timing_method", "different-clock")):
+            rows = self.bound_rows()
+            for row in rows[15:]:
+                row[key] = value
+            result = self.strict_cli(rows)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            cohorts = json.loads(result.stdout)["cohorts"]
+            self.assertEqual([group["passed"] for group in cohorts], [15, 15])
+            self.assertTrue(all(not group["comparative_ready"] for group in cohorts))
+
+    def test_cross_corpus_rows_are_invalid_even_with_identical_target_proofs(self):
+        row, = self.bound_rows(1)
+        for change in ({"corpus_file_count": 100_000}, {"manifest_sha256": "0" * 64}):
+            result = self.run_cli([dict(row, **change)])
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+
+    def test_receipt_tampering_and_missing_files_are_invalid(self):
+        row, = self.bound_rows(1)
+        for change in ({"receipt_sha256": "0" * 64}, {"receipt": "does-not-exist.json"},
+                       {"receipt_sha256": "invalid"}):
+            result = self.run_cli([dict(row, **change)], "--evidence-root", str(self.root))
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+
+    def test_receipt_paths_cannot_escape_through_absolute_parent_or_symlink_paths(self):
+        row, = self.bound_rows(1)
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "trace.json"
+            target.write_text("external evidence", encoding="utf-8")
+            link = self.root / "external-trace.json"
+            link.symlink_to(target)
+            self.addCleanup(link.unlink, missing_ok=True)
+            for name in (str(target), "../trace.json", link.name):
+                result = self.run_cli([dict(row, receipt=name)], "--evidence-root", str(self.root))
+                self.assertEqual(result.returncode, 2, name)
+
+    def test_strict_requires_evidence_root_and_bound_metadata(self):
+        rows = self.bound_rows()
+        self.assertEqual(self.run_cli(rows, "--require-comparative").returncode, 2)
+        del rows[0]["manifest_sha256"]
+        self.assertEqual(self.strict_cli(rows).returncode, 2)
+
+    def test_legacy_and_bound_metadata_are_separate_without_sort_errors(self):
+        row, = self.bound_rows(1)
+        legacy = dict(self.row, trial="legacy")
+        result = self.run_cli([legacy, dict(row, evidence="synthetic")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["cohorts"]), 2)
 
 
 if __name__ == "__main__":

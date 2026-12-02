@@ -15,6 +15,7 @@ GROUP = (
     "app", "app_version", "os", "machine", "filesystem", "display", "locale",
     "build", "recording", "surface", "index_state", "os_cache", "timeout_ms",
 )
+BOUND_GROUP = ("corpus_file_count", "manifest_sha256", "timing_method", "run_id")
 TIMES = ("first_correct_ms", "both_correct_ms", "verified_open_ms")
 
 
@@ -29,6 +30,26 @@ def duration(value):
 
 def label(value):
     return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
+def digest(value):
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def check_receipt(row, evidence_root):
+    """Check the referenced bytes, not whether a recording proves its claims."""
+    name = row.get("receipt")
+    require(label(name), f"{row['trial']}: missing receipt reference")
+    relative = Path(name)
+    require(not relative.is_absolute() and all(p not in ("", ".", "..") for p in name.split("/")),
+            f"{row['trial']}: receipt must be a contained relative path")
+    path = (evidence_root / relative).resolve(strict=True)
+    require(path.is_relative_to(evidence_root) and path.is_file(),
+            f"{row['trial']}: receipt escapes evidence root or is not a file")
+    expected = row.get("receipt_sha256")
+    require(digest(expected), f"{row['trial']}: missing or invalid receipt_sha256")
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == expected,
+            f"{row['trial']}: receipt SHA256 mismatch")
 
 
 def reference(manifest):
@@ -57,7 +78,9 @@ def reference(manifest):
 
 
 def evaluate(row, manifest, targets):
-    if row.get("outcome") in ("unsupported", "timeout"):
+    if row.get("outcome") in ("not_run", "failed", "unsupported"):
+        return row["outcome"] if label(row.get("reason")) else "missing-outcome-reason"
+    if row.get("outcome") == "timeout":
         return row["outcome"]
     if row.get("outcome") != "observed":
         return "unverified-outcome"
@@ -99,10 +122,17 @@ def stats(values):
     }
 
 
-def summarize(manifest, rows):
+def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
+              require_comparative=False):
     targets = reference(manifest)
+    if evidence_root is not None:
+        evidence_root = Path(evidence_root).resolve(strict=True)
+        require(evidence_root.is_dir(), "evidence root must be a directory")
+    require(not require_comparative or evidence_root is not None,
+            "--require-comparative needs --evidence-root")
     groups = defaultdict(list)
     ids = set()
+    checked_receipts = set()
     for row in rows:
         require(isinstance(row, dict), "expected a trial object")
         trial = row.get("trial")
@@ -113,40 +143,106 @@ def summarize(manifest, rows):
         require(row.get("evidence") in ("observed", "synthetic"), f"{trial}: invalid evidence class")
         require(row.get("evidence") == "synthetic" or label(row.get("receipt")),
                 f"{trial}: observed trial needs a receipt reference")
-        group = tuple(row[k] for k in GROUP) + (row["evidence"],)
+        if require_comparative:
+            require(all(key in row for key in BOUND_GROUP), f"{trial}: missing bound cohort metadata")
+        if "corpus_file_count" in row:
+            require(type(row["corpus_file_count"]) is int
+                    and row["corpus_file_count"] == manifest["file_count"],
+                    f"{trial}: corpus file count mismatch")
+        if "manifest_sha256" in row:
+            require(digest(row["manifest_sha256"]) and digest(manifest_sha256)
+                    and row["manifest_sha256"] == manifest_sha256,
+                    f"{trial}: corpus manifest SHA256 mismatch")
+        for key in ("timing_method", "run_id"):
+            if key in row:
+                require(label(row[key]), f"{trial}: invalid {key}")
+        if evidence_root is not None and row["evidence"] == "observed":
+            check_receipt(row, evidence_root)
+            checked_receipts.add(trial)
+        group = tuple(row[k] for k in GROUP) + (row["evidence"],) + tuple(row.get(k) for k in BOUND_GROUP)
         groups[group].append((row, evaluate(row, manifest, targets)))
     require(groups, "no recorded trials")
     out = []
-    for group, outcomes in sorted(groups.items()):
+    # Legacy and bound cohorts can coexist; their optional numeric/string fields
+    # need an explicit, stable sort key rather than comparisons against None.
+    for group, outcomes in sorted(groups.items(), key=lambda item: tuple(str(v) for v in item[0])):
+        cohort = dict(zip(GROUP + ("evidence",) + BOUND_GROUP, group))
         passed = [row for row, result in outcomes if result == "passed"]
-        failures = [{"trial": row["trial"], "reason": result} for row, result in outcomes if result != "passed"]
+        failures = [{"trial": row["trial"], "reason": result,
+                     **({"detail": row["reason"]} if label(row.get("reason")) else {})}
+                    for row, result in outcomes if result != "passed"]
+        counts = Counter(result for _, result in outcomes)
+        # An unavailable state is not an executed query and is never a zero-error
+        # result. Incorrect results, bad opens, crashes and timeouts are attempts.
+        attempted = [(row, result) for row, result in outcomes if result not in ("unsupported", "not_run")]
+        errors = len(attempted) - len(passed)
+        target_counts = {name: sum(row["expected_target"] == name for row in passed) for name in targets}
+        balanced = all(count >= 15 for count in target_counts.values())
+        sample_ready = len(passed) >= 30 and cohort["evidence"] == "observed"
+        integrity_checked = all(row["trial"] in checked_receipts for row, _ in outcomes)
+        comparative_issues = []
+        if not sample_ready:
+            comparative_issues.append("fewer-than-30-successful-observed-trials")
+        if not balanced:
+            comparative_issues.append("fewer-than-15-successes-for-each-duplicate")
+        if any(cohort[key] is None for key in BOUND_GROUP):
+            comparative_issues.append("missing-bound-cohort-metadata")
+        if not integrity_checked:
+            comparative_issues.append("receipt-integrity-not-checked")
         out.append({
-            "cohort": dict(zip(GROUP + ("evidence",), group)),
+            "cohort": cohort,
             "recorded": len(outcomes),
+            "attempted": len(attempted),
             "passed": len(passed),
+            "failed_attempts": errors,
+            "error_rate": errors / len(attempted) if attempted else None,
+            "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+            "timeouts": counts["timeout"],
+            "unsupported": counts["unsupported"],
+            "not_run": counts["not_run"],
+            "outcome_counts": dict(sorted(counts.items())),
             "failures": failures,
-            "has_30_verified_observations": len(passed) >= 30 and group[-1] == "observed",
+            "all_trials_passed": not failures,
+            "successful_targets": target_counts,
+            "has_30_verified_observations": sample_ready,
+            "has_15_observations_per_target": balanced and cohort["evidence"] == "observed",
+            "receipt_integrity_checked": integrity_checked,
+            "comparative_ready": not comparative_issues,
+            "comparative_issues": comparative_issues,
             **{k: stats([row[k] for row in passed]) for k in TIMES + ("actions",)},
             "index_prep_ms": stats([row["index_prep_ms"] for row in passed
                                     if row.get("index_prep_ms") is not None]),
+            "index_prep_ms_all_attempts": stats([row["index_prep_ms"] for row, _ in attempted
+                                                 if duration(row.get("index_prep_ms"))]),
         })
-    return {"schema": "jwm-search-trial-summary-1", "file_count": manifest["file_count"], "cohorts": out}
+    return {"schema": "jwm-search-trial-summary-1", "file_count": manifest["file_count"],
+            "manifest_sha256": manifest_sha256, "require_comparative": require_comparative,
+            "evidence_check_scope": "Receipt file containment and SHA256 only; recording semantics require review.",
+            "cohorts": out}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("trials", type=Path, help="JSON Lines, one trial per line")
+    parser.add_argument("--evidence-root", type=Path,
+                        help="verify contained receipt paths and their receipt_sha256 values")
+    parser.add_argument("--require-comparative", action="store_true",
+                        help="require bound observed evidence, 30 successes and 15 per duplicate in every cohort")
     args = parser.parse_args()
     try:
-        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        manifest_bytes = args.manifest.read_bytes()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         with args.trials.open(encoding="utf-8") as stream:
-            result = summarize(manifest, (json.loads(line) for line in stream if line.strip()))
+            result = summarize(manifest, (json.loads(line) for line in stream if line.strip()),
+                               manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                               evidence_root=args.evidence_root, require_comparative=args.require_comparative)
     except (ValueError, OSError) as error:
         print(f"Invalid search evidence: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-    return int(any(group["failures"] for group in result["cohorts"]))
+    return int(any(group["failures"] or (args.require_comparative and not group["comparative_ready"])
+                   for group in result["cohorts"]))
 
 
 if __name__ == "__main__":

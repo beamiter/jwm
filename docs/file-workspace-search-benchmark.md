@@ -146,3 +146,188 @@ Run the receipt CLI regression tests with:
 ```sh
 python3 crates/jwm_files/tests/test-summarize-search-trials.py -v
 ```
+
+## Private native comparison runner
+
+`crates/jwm_files/tests/run-search-benchmark.py` orchestrates the same task for
+JWM Files, Nemo and Nautilus. It reuses the generator and receipt validator
+above. The runner creates a **new absolute output directory** and refuses to
+overwrite an existing one. It does not launch a desktop session, change the
+current desktop's associations, or modify Image Viewer, Music, Notes or Video.
+Each application/corpus/surface state gets a separate HOME, XDG configuration,
+cache, data, state and runtime directory. A new D-Bus session and a private
+1600×1000 Xvfb display are created for that state. Inherited display, Wayland,
+session-bus and credential environment variables are not forwarded.
+
+For a full run on an otherwise idle Linux reference machine:
+
+```sh
+cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+/usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+  --output /tmp/jwm-search-comparison-NEW \
+  --jwm-binary "$PWD/crates/jwm_files/target/release/jwm-files" \
+  --build-label release \
+  --apps jwm-files nemo nautilus \
+  --files 10000 100000 --surfaces fresh reused \
+  --samples 30 --max-attempts 60 --timeout-ms 60000
+```
+
+Choose a short output path because D-Bus and AT-SPI use Unix socket addresses.
+The runner checks each state's runtime path against the 107-byte Linux address
+budget, reserving 32 bytes for service socket suffixes. An overlong path is
+recorded as `not_run` with a request to choose a shorter output path; it is not
+misreported as an unsupported application.
+The default system Python is `/usr/bin/python3`; override it with `--python`
+when the required modules are installed in another interpreter. The environment
+needs GTK 3 introspection, Gdk, AT-SPI introspection, `pyatspi`, `Xvfb`,
+`xvfb-run`, `dbus-run-session`, `dbus-daemon`, `xdotool`, `xclip`,
+`update-desktop-database`, `gsettings`, and the accessibility bus service.
+JWM itself needs its normal GTK 4 runtime. The preflight checks real Unix
+socket creation and binding as well as installed commands and Python imports:
+exposed executables do not prove that a sandbox can create a private desktop.
+
+Use `--preflight-only` to collect capabilities and the complete planned matrix
+without running graphical trials. A blocked state produces one `not_run`
+environment receipt with an explicit reason, rather than fabricated per-trial
+latencies. A smaller `--samples` value is useful for a pilot; it does not lower
+the formal 30-observation threshold. `--max-attempts` bounds retries and failures
+remain in the record. Targets alternate between beta and alpha according to the
+native driver schedule; each formal cohort must contain at least 15 successful
+opens for each duplicate.
+
+### Common task and timing
+
+The driver invokes each file manager's scoped filename search using XTEST,
+enters the manifest query, obtains the actual result-set paths through the
+file manager's own selection/copy flow, and chooses the requested duplicate
+using the visible relative path. Extra copy, reveal, selection, and open
+actions are counted. A dedicated text viewer is registered only in that state's
+private profile; it hashes the bytes it actually opens, presents that content,
+and supplies the independent open receipt. The manifest provides the expected
+answer, not observed result paths or the opened payload hash. A content-only
+hit, out-of-scope hit, indistinguishable duplicate, wrong open, timeout, or
+unverified content cannot become a successful timing sample.
+
+The clock starts at scoped-search input dispatch. AT-SPI inspection and X11
+screenshots provide the observation boundary. The resulting intervals include
+automation, accessibility polling and screenshot overhead. They are neither
+human task completion measurements nor physical input-to-monitor presentation
+measurements. Keep this timing method separate from the existing GTK
+after-paint pilot and from hand/video timings. Application startup, initial
+focus and corpus generation remain outside the task interval and are retained
+as setup evidence. The declared timing method is
+`xtest-to-atspi-visible-and-x11-capture-v1`.
+
+Only the accessibility bus and registry service files may activate on the
+private session bus. Tracker/miner services are not exposed there. This allows
+comparison of the scoped on-demand task without accidentally indexing the real
+home directory. It does **not** make the engines identical: JWM may build its
+own process-local filename index while another app walks the tree. Record
+these differences. The runner uses `on-demand-no-background-index` and
+`reused-search-no-background-index` as state labels; these are not cold-cache
+claims. OS cache stays `unknown`, and the runner never drops system caches.
+
+An independent index preparation cost is `null` with a reason unless a separate
+readiness boundary was actually measured. On-demand work remains included in
+the query interval. Never infer zero index cost from a missing preparation
+measurement, and never subtract overlapping worker microbenchmarks from this
+end-to-end latency.
+
+### Evidence, statistics and qualification
+
+The output includes `schedule.json`, `hardware.json`, `applications.json`,
+`preflight.json`, the generated corpora, a machine-readable `index.json`, and a
+readable `REPORT.md`. Each state retains metadata, the worker configuration,
+process logs, `trials.jsonl`, the validator summary, and referenced traces and
+screenshots. The schedule rotates application order by corpus and surface.
+The hardware identifier hashes CPU, RAM, kernel, architecture, filesystem and
+the controlled display setup; it does not collect a hostname or personal
+machine identifier. JWM metadata records the checkout commit and binary hash;
+keep the build provenance separately because those two identifiers alone do
+not prove how a binary was built. Distribution app versions come from package
+metadata, with a binary-hash fallback; GUI executables are not started just to
+probe their version outside the private display.
+
+New rows bind to the exact corpus with `corpus_file_count` and
+`manifest_sha256`, the SHA256 of the manifest's **original bytes**. This prevents
+mixing 10K and 100K runs, whose two target names and payloads intentionally
+match. `timing_method` and `run_id` also participate in cohort grouping.
+`receipt` is relative to the state's output directory; `receipt_sha256` hashes
+that file's original bytes. Absolute paths, parent escapes, symlink escapes,
+missing files and hash mismatches are rejected when evidence checking is on.
+The integrity check does not itself establish that an image or trace proves
+the claimed visible state; retain and review those artifacts.
+
+To revalidate one state:
+
+```sh
+python3 crates/jwm_files/tests/summarize-search-trials.py \
+  /tmp/jwm-search-comparison-NEW/corpora/10000/manifest.json \
+  /tmp/jwm-search-comparison-NEW/00-jwm-files-10000-fresh/trials.jsonl \
+  --evidence-root /tmp/jwm-search-comparison-NEW/00-jwm-files-10000-fresh \
+  --require-comparative
+```
+
+The original two-positional-argument validator invocation remains supported.
+`--evidence-root` may be used without `--require-comparative` to check a pilot's
+artifact integrity. Formal qualification requires at least 30 successful
+`observed` receipts, at least 15 successes per target, corpus binding, consistent
+cohort metadata, and checked receipt files. Synthetic rows never qualify.
+
+`comparative_ready` reports that sample and evidence qualification; it is not
+a claim that all attempts passed or one application is faster. A cohort with
+30 successes and one timeout can qualify and must still report its 1/31 error
+rate. `all_trials_passed` remains false and the CLI exits nonzero. P50/P95 and
+action statistics use successful trials only; every failed attempted query,
+including timeout and wrong-open cases, stays in the error-rate denominator.
+`unsupported` and `not_run` require reasons, are counted separately, and are
+excluded from that denominator. With zero attempted queries, error rate and
+latencies are `null`/N/A, not zero. The summary includes index preparation
+statistics from successful trials and, separately, from all attempts where
+that interval was measured.
+
+The orchestration exit status is 0 only when all requested states satisfy the
+strict validator and all attempts pass; 1 means a report was preserved with
+failures, unavailable states or insufficient formal samples; 2 means invalid
+input or a setup error. If a driver crashes or its watchdog expires, completed
+trial rows are retained and a failure receipt is added. A truncated JSONL tail
+is preserved in `trials.interrupted.raw.jsonl` with its hash; complete rows are
+recovered and the interruption is explicitly counted. No previous failure is
+deleted to obtain 30 successes.
+
+Run the orchestration regressions with:
+
+```sh
+python3 crates/jwm_files/tests/test-run-search-benchmark.py -v
+```
+
+The dedicated `.github/workflows/file-search-benchmark.yml` workflow provides
+an isolated native runner and preserves raw artifacts even when the comparison
+step fails. A completed unit test, preflight, worker benchmark or artifact
+upload must not be described as a completed native comparison. Only actual
+state receipts establish how many valid observations were collected.
+
+### Repeated index preparation diagnostic
+
+`profile-search-index.py` also wraps the existing
+`index_worker::tests::search_build_breakdown` test executable. It starts a new
+process for each observation, keeps the native output and its SHA256, validates
+the corpus count and mode, and reports P50/P95 separately for each mode. For
+example, after `cargo test --locked --release --no-run` in `crates/jwm_files`,
+use the emitted release test executable path:
+
+```sh
+python3 crates/jwm_files/tests/profile-search-index.py \
+  --test-binary /absolute/path/to/release/deps/jwm_files-TEST_HASH \
+  --manifest /tmp/jwm-search-comparison-NEW/corpora/100000/manifest.json \
+  --output /tmp/jwm-search-index-100k-NEW \
+  --samples 30 --modes attach
+```
+
+Repeat for the 10K corpus, or pass `--modes walk watch build attach` to rotate
+all diagnostic modes. The `attach` interval reaches the actual UI worker's
+index readiness; it excludes user input, painting, selection and content open.
+It therefore remains a component diagnostic, never an extra successful GUI
+observation and never a substitute for Nemo/Nautilus index costs. Keep its
+machine/build provenance and raw evidence with the end-to-end report, and do
+not combine measurements from different hosts.

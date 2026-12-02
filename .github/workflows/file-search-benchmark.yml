@@ -1,0 +1,113 @@
+name: Files search comparison
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/file-search-benchmark.yml'
+      - 'crates/jwm_files/tests/*search*'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/file-search-benchmark.yml'
+      - 'crates/jwm_files/tests/*search*'
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Valid observations per application, corpus and surface (at least 30 for comparison)'
+        required: true
+        default: '30'
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate receipt and isolation regressions
+        run: |
+          python3 crates/jwm_files/tests/test-summarize-search-trials.py -v
+          python3 crates/jwm_files/tests/test-run-search-benchmark.py -v
+
+  native-comparison:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      BENCHMARK_SAMPLES: ${{ inputs.samples || '30' }}
+      SEARCH_BENCHMARK_OUTPUT: /tmp/jwm-sb-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated runner dependencies
+        run: >-
+          bash scripts/ci-install-deps.sh
+          libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
+          dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
+          gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
+          desktop-file-utils nemo nautilus
+      - name: Build the release Files binary
+        id: build
+        run: |
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+          cargo test --locked --release --no-run --message-format=json \
+            --manifest-path crates/jwm_files/Cargo.toml > "$RUNNER_TEMP/search-test-build.jsonl"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          events = [json.loads(line) for line in (Path(os.environ['RUNNER_TEMP']) / 'search-test-build.jsonl').read_text().splitlines()]
+          binaries = [event['executable'] for event in events if event.get('reason') == 'compiler-artifact'
+                      and event.get('profile', {}).get('test') and event.get('executable')]
+          assert len(binaries) == 1, binaries
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write('test_binary=' + binaries[0] + '\n')
+          PY
+      - name: Run the full private X11 task matrix
+        timeout-minutes: 55
+        run: |
+          /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$SEARCH_BENCHMARK_OUTPUT" \
+            --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
+            --build-label release --samples "$BENCHMARK_SAMPLES"
+      - name: Measure the existing index attachment probe separately
+        if: always() && steps.build.outcome == 'success'
+        env:
+          INDEX_TEST_BINARY: ${{ steps.build.outputs.test_binary }}
+        run: |
+          for files in 10000 100000; do
+            /usr/bin/python3 crates/jwm_files/tests/profile-search-index.py \
+              --manifest "$SEARCH_BENCHMARK_OUTPUT/corpora/$files/manifest.json" \
+              --test-binary "$INDEX_TEST_BINARY" \
+              --output "$SEARCH_BENCHMARK_OUTPUT/index-profile-$files" --samples 30
+          done
+      - name: Preserve raw evidence including failures
+        if: always()
+        run: |
+          mkdir -p "$SEARCH_BENCHMARK_OUTPUT/build"
+          if test -f "$RUNNER_TEMP/search-test-build.jsonl"; then
+            cp "$RUNNER_TEMP/search-test-build.jsonl" "$SEARCH_BENCHMARK_OUTPUT/build/"
+          fi
+          git rev-parse HEAD > "$SEARCH_BENCHMARK_OUTPUT/build/source-commit.txt"
+          rustc -Vv > "$SEARCH_BENCHMARK_OUTPUT/build/rustc.txt"
+          cargo -V > "$SEARCH_BENCHMARK_OUTPUT/build/cargo.txt"
+          sha256sum crates/jwm_files/Cargo.lock > "$SEARCH_BENCHMARK_OUTPUT/build/cargo-lock.sha256"
+          cp .github/workflows/file-search-benchmark.yml "$SEARCH_BENCHMARK_OUTPUT/build/workflow.yml"
+      - name: Upload the complete evidence package
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-search-comparison-${{ github.run_id }}
+          path: ${{ env.SEARCH_BENCHMARK_OUTPUT }}
+          if-no-files-found: warn
+          retention-days: 30
