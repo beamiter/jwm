@@ -366,7 +366,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             "Space on the result opens the same scoped preview",
         );
         preview.emit_clicked();
-        until(|| read_preview().is_empty(), "the button also closes the preview");
+        until(
+            || read_preview().is_empty(),
+            "the button also closes the preview",
+        );
         assert!(query.grab_focus());
         private_x11_search_key("space");
         until(

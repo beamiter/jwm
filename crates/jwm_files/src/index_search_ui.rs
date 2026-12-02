@@ -274,8 +274,11 @@ impl SearchPanel {
             .and_then(|item| item.reveal_kind());
         self.reveal.set_sensitive(selected && kind.is_some());
         let preview_visible = self.preview_area.is_visible();
-        self.preview
-            .set_label(if preview_visible { "关闭预览" } else { "预览文本" });
+        self.preview.set_label(if preview_visible {
+            "关闭预览"
+        } else {
+            "预览文本"
+        });
         self.preview.set_sensitive(
             preview_visible
                 || selected
