@@ -164,6 +164,16 @@ if ! kill -0 "$weston_pid" 2>/dev/null; then
   echo "Weston exited after the main native Wayland test" >&2
   exit 1
 fi
+# Drive the Wayland seat through the Weston window on the private Xvfb.
+search_test=index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
+WAYLAND_DEBUG=client JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY="$parent_display" \
+  JWM_FILE_SEARCH_PRIVATE_WESTON_PID="$weston_pid" \
+  timeout 45s cargo test --locked "$search_test" -- --exact --ignored --nocapture >"$client_log" 2>&1
+grep -Fx 'GTK4 wayland search preview: Space and Escape verified via native keyboard' "$client_log"
+grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 1, 1\)' "$client_log"
+grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 57, 1\)' "$client_log"
+kill -0 "$weston_pid"
+
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   thumbnail_acceptance::grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels \
