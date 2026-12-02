@@ -55,3 +55,8 @@ pyramids. It specifies capability-based interfaces, worker protocol changes,
 dependency choices, proposed resource budgets and a real-pixel acceptance
 protocol. Its new TIFF/JPEG capabilities and performance targets are design
 work, not results of the BMP/PNM probe above.
+
+The proposed planner distinguishes independently decoded TIFF tiles/strips from
+JPEG's sequential entropy prefix. Reduced IDCT bounds output dimensions, while
+progressive coefficient storage still requires separate memory admission. A
+cache hit or generated pyramid does not change the source format's access model.
