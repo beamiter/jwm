@@ -29,31 +29,8 @@ on:
       - 'docs/native-wayland-terminal-exit.md'
   push:
     branches: [master, ci/rust-preflight]
-    paths:
-      - '.github/workflows/wayland-terminal-acceptance.yml'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/file-workspace.yml'
-      - 'scripts/rust-preflight.sh'
-      - 'scripts/files-rust-preflight.sh'
-      - 'scripts/check-rust-preflight-runs.py'
-      - 'scripts/test-terminal-exit-wayland.py'
-      - 'scripts/test-files-terminal-wayland.py'
-      - 'scripts/test-terminal-exit-wayland-harness.py'
-      - 'scripts/test-terminal-exit-x11.py'
-      - 'scripts/ci-install-deps.sh'
-      - 'src/**'
-      - 'tools/**'
-      - 'crates/**'
-      - 'eva/**'
-      - 'portal/**'
-      - 'bridge/**'
-      - 'vendor/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - 'docs/native-wayland-terminal-exit.md'
+    # Both integration refs require a receipt for every candidate SHA.
+    # Keep path filtering on pull requests only, not these required push gates.
 permissions:
   contents: read
 # Native winit regression on relevant PRs, master pushes, and manual runs.

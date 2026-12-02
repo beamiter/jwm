@@ -77,3 +77,14 @@ The proposed planner distinguishes independently decoded TIFF tiles/strips from
 JPEG's sequential entropy prefix. Reduced IDCT bounds output dimensions, while
 progressive coefficient storage still requires separate memory admission. A
 cache hit or generated pyramid does not change the source format's access model.
+
+The publication candidate
+[`6d062f512ba4d359f48ba518e1dae7f4100797f6`](https://github.com/beamiter/jwm/commit/6d062f512ba4d359f48ba518e1dae7f4100797f6)
+passed all five required `ci/rust-preflight` push workflows on their first
+attempts: [CI](https://github.com/beamiter/jwm/actions/runs/46807118493),
+[File Workspace](https://github.com/beamiter/jwm/actions/runs/46807118519),
+[Native Wayland terminal exit acceptance](https://github.com/beamiter/jwm/actions/runs/46807118476),
+[Remote window safety](https://github.com/beamiter/jwm/actions/runs/46807118498), and
+[Remote Wayland source safety](https://github.com/beamiter/jwm/actions/runs/46807118489).
+These receipts establish the existing implementation's integration baseline;
+they are not TIFF/JPEG decoder acceptance results.
