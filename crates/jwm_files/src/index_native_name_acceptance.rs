@@ -314,11 +314,26 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     // The name is visible before the transfer retires its private staging wrapper.
     // Test the entire destination only after the worker reports completion.
-    let copied_names: Vec<_> = fs::read_dir(&destination)
+    let mut copied_names: Vec<_> = fs::read_dir(&destination)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(copied_names, [renamed_name.to_os_string()]);
+    copied_names.sort_unstable();
+    let vault_name = jwm_file_core::COPY_UNDO_VAULT;
+    assert_eq!(
+        copied_names,
+        [
+            OsStr::new(vault_name).to_os_string(),
+            renamed_name.to_os_string(),
+        ]
+    );
+    // Copy establishes an empty same-mount Undo vault; only a later approved
+    // Undo may put the copied payload inside it.
+    let vault = destination.join(vault_name);
+    let metadata = fs::symlink_metadata(&vault).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    assert!(fs::read_dir(&vault).unwrap().next().is_none());
     assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
     assert_eq!(fs::read(&literal).unwrap(), b"literal backslash payload");
     assert_eq!(
