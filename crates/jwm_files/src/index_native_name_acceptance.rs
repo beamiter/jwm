@@ -380,7 +380,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     results.select_row(Some(&alpha));
     assert!(read_preview().is_empty(), "selection clears the old text");
-    assert!(preview_path.text().is_empty(), "selection clears the old path");
+    assert!(
+        preview_path.text().is_empty(),
+        "selection clears the old path"
+    );
     preview.emit_clicked();
     until(
         || read_preview().as_str() == "alpha preview",
@@ -441,7 +444,9 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 send_key("Escape");
                 until(
                     || {
-                        read_preview().is_empty() && preview_path.text().is_empty() && row.has_focus()
+                        read_preview().is_empty()
+                            && preview_path.text().is_empty()
+                            && row.has_focus()
                     },
                     "Escape clears preview and returns focus to the selected result",
                 );
