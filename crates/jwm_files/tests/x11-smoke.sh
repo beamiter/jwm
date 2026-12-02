@@ -178,15 +178,26 @@ xdotool type --clearmodifiers 'unsubmitted-text'
 xdotool key --clearmodifiers ctrl+z Escape
 [[ ! -e "$root/rename-fixture/a-source.txt" ]]
 [[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
+# The confirmation defaults to Cancel; a plain Return must not mutate files.
+# The operation-shortcuts acceptance also verifies explicit approval and redo.
 xdotool key --clearmodifiers ctrl+z
+dialog=$(title_id '^JWM Files · 确认撤销或重做$')
+xdotool windowfocus --sync "$dialog"
+xdotool key --clearmodifiers Return
 for attempt in {1..40}; do
-  [[ ! -f "$root/rename-fixture/a-source.txt" ]] || break
+  if ! xdotool getwindowname "$dialog" >/dev/null 2>&1; then
+    break
+  fi
   sleep 0.1
 done
-[[ $(cat "$root/rename-fixture/a-source.txt") == 'source' ]]
-[[ ! -e "$root/rename-fixture/renamed.txt" ]]
+if xdotool getwindowname "$dialog" >/dev/null 2>&1; then
+  printf 'GTK4 X11 undo: confirmation did not close after default Cancel\n' >&2
+  exit 1
+fi
+[[ ! -e "$root/rename-fixture/a-source.txt" ]]
+[[ $(cat "$root/rename-fixture/renamed.txt") == 'source' ]]
 [[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
-printf 'GTK4 X11 undo: Ctrl+Z restored the original name without capturing address edits\n'
+printf 'GTK4 X11 undo: the confirmation defaulted to Cancel and preserved both files\n'
 
 mkdir -p "$root/watch-fixture"
 printf 'first\n' > "$root/watch-fixture/a-first.txt"
