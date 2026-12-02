@@ -214,6 +214,12 @@ a panel or copying a path to a helper would be different workflows, not
 subsequent queries on that same surface. The default matrix therefore plans
 ten supported cohorts (300 successes) and two explicitly unavailable states.
 
+For JWM Files, the main list or grid handles Return for its current
+selection. Focus on another row in that same view does not require a click;
+focus outside the selected view still does. Record the exact driver revision
+when comparing action counts or timing across runs. Earlier runs using the
+fallback click are retained as recorded, not relabeled or adjusted.
+
 A dedicated text viewer is registered only in that state's
 private profile; it hashes the bytes it actually opens, presents that content,
 and supplies the independent open receipt. The manifest provides the expected
