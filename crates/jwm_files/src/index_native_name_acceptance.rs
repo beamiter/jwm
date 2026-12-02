@@ -288,6 +288,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     let results: gtk::ListBox = named(&first, "jwm-files-index-results");
     let copy: gtk::Button = named(&first, "jwm-files-index-copy-path");
     let preview: gtk::Button = named(&first, "jwm-files-index-preview");
+    let preview_path: gtk::Label = named(&first, "jwm-files-index-preview-path");
     let preview_text: gtk::TextView = named(&first, "jwm-files-index-preview-text");
     let read_preview = || {
         let text = preview_text.buffer();
@@ -333,6 +334,9 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 "the exact native text was previewed",
             );
             assert!(first.is_visible());
+            assert!(preview_path.is_mapped());
+            assert_eq!(preview_path.text().as_str(), expected);
+            assert_eq!(preview_path.tooltip_text().as_deref(), Some(expected));
             assert_eq!(panel(&app).as_ref(), Some(&first));
             assert!(copy.is_sensitive());
             copy.emit_clicked();
@@ -359,6 +363,8 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     // Change the chosen row before pumping the context for the async read.
     results.select_row(Some(&beta));
     assert!(read_preview().is_empty());
+    assert!(preview_path.text().is_empty());
+    assert!(preview_path.tooltip_text().is_none());
     until(
         || preview.is_sensitive(),
         "the previous preview finished or was cancelled",
@@ -374,6 +380,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     results.select_row(Some(&alpha));
     assert!(read_preview().is_empty(), "selection clears the old text");
+    assert!(preview_path.text().is_empty(), "selection clears the old path");
     preview.emit_clicked();
     until(
         || read_preview().as_str() == "alpha preview",
@@ -421,6 +428,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 );
                 let elapsed_us = started.elapsed().as_micros();
                 assert!(preview_text.is_visible());
+                assert_eq!(
+                    preview_path.text().as_str(),
+                    format!("sub/{label}/same-preview.txt")
+                );
                 assert_eq!(panel(&app).as_ref(), Some(&first));
                 samples_us.push(elapsed_us);
                 println!(
@@ -429,7 +440,9 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 );
                 send_key("Escape");
                 until(
-                    || read_preview().is_empty() && row.has_focus(),
+                    || {
+                        read_preview().is_empty() && preview_path.text().is_empty() && row.has_focus()
+                    },
                     "Escape clears preview and returns focus to the selected result",
                 );
             }
