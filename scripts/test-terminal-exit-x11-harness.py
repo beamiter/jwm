@@ -111,6 +111,195 @@ class ExitHarnessTests(unittest.TestCase):
         pip = {"x": 200, "y": 350, "w": 600, "h": 200}
         self.assertLess(FIXTURE.overlap_horizon(terminal, pip), FIXTURE.overlap_horizon(terminal, full))
 
+    def test_focus_journal_disabled_never_reads_clock(self):
+        with patch.object(FIXTURE.time, "monotonic_ns", side_effect=AssertionError("clock read")) as clock:
+            journal = FIXTURE.FocusJournal(False, clock=clock)
+            journal.enter("above", "reveal")
+            journal.record("submit")
+            self.assertEqual(journal.snapshot()["records"], [])
+            clock.assert_not_called()
+
+    def test_focus_journal_retains_bounded_tail_and_reports_overwrite(self):
+        ticks = iter([101, 102, 103, 104])
+        journal = FIXTURE.FocusJournal(True, capacity=2, clock=lambda: next(ticks))
+        journal.enter("above", "reveal")
+        for attempt in range(3):
+            journal.record("submit", attempt=attempt)
+        data = journal.snapshot()
+        self.assertEqual(data["total_records"], 4)
+        self.assertEqual(data["overwritten_records"], 2)
+        self.assertEqual([r["seq"] for r in data["records"]], [3, 4])
+        self.assertEqual([r["monotonic_ns"] for r in data["records"]], [103, 104])
+        self.assertEqual(data["records"][-1]["case"], "above")
+        self.assertEqual(data["records"][-1]["phase"], "reveal")
+        with self.assertRaises(ValueError):
+            FIXTURE.FocusJournal(True, capacity=0)
+
+    def test_window_journal_does_not_capture_client_content(self):
+        self.assertEqual(FIXTURE.compact_window({"id": 6, "tags": 1, "is_focused": False,
+                                                "title": "private", "content": "private"}),
+                         {"id": 6, "tags": 1, "is_focused": False})
+        self.assertIsNone(FIXTURE.compact_window(None))
+
+    def test_failure_probes_preserve_primary_error_and_collect_later_probes(self):
+        original = RuntimeError("terminal reveal focus: timed out")
+        report = {}
+        def unavailable():
+            raise OSError("display closed")
+        with self.assertRaises(RuntimeError) as caught:
+            try:
+                raise original
+            except RuntimeError as error:
+                FIXTURE.collect_failure(report, error, [("native", unavailable), ("managed", lambda: {"tags": 0})])
+                raise
+        self.assertIs(caught.exception, original)
+        self.assertEqual(report["failure"]["message"], str(original))
+        self.assertIn("display closed", report["failure_probes"]["native"]["error"])
+        self.assertEqual(report["failure_probes"]["managed"]["value"], {"tags": 0})
+
+    @staticmethod
+    def wm_trace():
+        return {"schema": 1, "enabled": True, "clock": "CLOCK_MONOTONIC", "capacity": 2048,
+                "total_events": 5, "overwritten": 2, "export_omitted": 1,
+                "records": [{"sequence": 4, "event": "toggle-hide"}, {"sequence": 5, "event": "toggle-complete"}]}
+
+    def test_wm_trace_accepts_a_byte_bounded_tail_with_explicit_omission(self):
+        trace = self.wm_trace()
+        FIXTURE.validate_wm_trace(trace)
+        report = {"status": "passed"}
+        self.assertIsNone(FIXTURE.collect_wm_trace(report, lambda: trace))
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["wm_focus_trace"], trace)
+
+    def test_wm_trace_rejects_disabled_empty_malformed_or_incomplete_exports(self):
+        trace = self.wm_trace()
+        invalid = [None, {}, trace | {"enabled": False}, trace | {"schema": True}, trace | {"schema": 2},
+                   trace | {"clock": "unknown"}, trace | {"records": []}, trace | {"records": None},
+                   trace | {"total_events": 4}, trace | {"export_omitted": -1}, trace | {"capacity": 1},
+                   trace | {"records": [{"sequence": 3, "event": "hide"}, {"sequence": 5, "event": "done"}]},
+                   trace | {"records": [{"sequence": 5, "event": "hide"}, {"sequence": 4, "event": "done"}]}]
+        for value in invalid:
+            with self.subTest(value=value):
+                report = {"status": "passed"}
+                self.assertIsNotNone(FIXTURE.collect_wm_trace(report, lambda: value))
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["failure"]["type"], "FocusTraceError")
+                self.assertIn("wm_focus_trace_error", report)
+
+    def test_unavailable_trace_fails_a_successful_arm_without_replacing_primary_failure(self):
+        def unavailable():
+            raise RuntimeError("IPC response exceeds frame bound")
+        passed = {"status": "passed"}
+        self.assertIn("frame bound", FIXTURE.collect_wm_trace(passed, unavailable))
+        self.assertEqual(passed["status"], "failed")
+        original = {"type": "RuntimeError", "message": "terminal reveal focus: timed out"}
+        failed = {"status": "failed", "failure": original}
+        self.assertIsNotNone(FIXTURE.collect_wm_trace(failed, unavailable))
+        self.assertIs(failed["failure"], original)
+        self.assertIn("frame bound", failed["wm_focus_trace_error"])
+
+    def test_reveal_prelude_keeps_original_delivery_count_and_cadence(self):
+        events = []
+        def row(_):
+            events.append("row")
+            return {"tags": 1}
+        FIXTURE.prepare_overlap_reveal({}, row, lambda: events.append("key"), lambda seconds: events.append(seconds))
+        self.assertEqual(events, ["row", "key", 1.2, "key"])
+        events.clear()
+        FIXTURE.prepare_overlap_reveal({}, lambda _: {"tags": 0}, lambda: events.append("key"),
+                                       lambda _: self.fail("hidden term must not add a sleep"))
+        self.assertEqual(events, ["key"])
+
+    def test_lost_first_chord_reproduces_hidden_terminal_at_reveal_wait(self):
+        # Negative control: XTEST submission success is not delivery. With a
+        # visible term and one dropped host chord, the second chord is a Hide.
+        state, delivered, submissions = {"tags": 1, "is_focused": False}, [], []
+        def hotkey():
+            submissions.append(True)
+            if len(submissions) == 1:
+                return
+            state.update(tags=0, is_focused=False)
+            delivered.append("hide")
+        FIXTURE.prepare_overlap_reveal({}, lambda _: state.copy(), hotkey, lambda _: None)
+        self.assertEqual(len(submissions), 2)
+        self.assertEqual(delivered, ["hide"])
+        self.assertEqual(state, {"tags": 0, "is_focused": False})
+        # This does not assert that historical CI dropped input; it fixes the
+        # interpretation of the same state for the new diagnostic journals.
+
+    def test_native_focus_divergence_fails_even_with_managed_success(self):
+        term = {"id": 6, "pid": 123, "xid": 0x100001}
+        observed = {"id": 6, "pid": 123, "tags": 1, "is_focused": True}
+        FIXTURE.assert_terminal_focus(term, observed, term["xid"], True, True)
+        with self.assertRaisesRegex(AssertionError, "native focus disagrees"):
+            FIXTURE.assert_terminal_focus(term, observed, 0x200001, True, True)
+        with self.assertRaisesRegex(AssertionError, "identity"):
+            FIXTURE.assert_terminal_focus(term, observed | {"id": 7}, term["xid"], True, True)
+
+    def focus_model(self, kind, drop_toggle=None):
+        term = {"id": 6, "pid": 123, "xid": 0x100001}
+        background = {"id": 7, "pid": 124, "xid": 0x200001, "kind": kind}
+        state = {"id": 6, "pid": 123, "tags": 1, "is_focused": False}
+        native = [background["xid"]]
+        calls, pauses = [], []
+        def row(producer):
+            if producer["id"] == term["id"]:
+                return state.copy()
+            return {"is_focused": native[0] == background["xid"]}
+        def command(name, args):
+            self.assertEqual(name, "focus_window")
+            focused = args["id"] == term["id"]
+            state["is_focused"] = focused
+            if focused:
+                state["tags"] = 1
+            native[0] = term["xid"] if focused else background["xid"]
+        def toggle():
+            calls.append(True)
+            if len(calls) == drop_toggle:
+                return
+            visible = not bool(state["tags"])
+            state.update(tags=int(visible), is_focused=visible)
+            native[0] = term["xid"] if visible else background["xid"]
+        def wait(predicate, label):
+            value = predicate()
+            if not value:
+                raise RuntimeError(label + ": timed out")
+            return value
+        return (term, background, row, command, toggle, wait, lambda: native[0],
+                FIXTURE.FocusJournal(True)), calls, pauses
+
+    def test_controlled_focus_sequence_covers_focused_unfocused_and_reversal(self):
+        expected = ["visible-focused", "focused-hide", "hidden-reveal", "visible-unfocused",
+                    "unfocused-hide", "unfocused-hidden-reveal", "reverse-hide", "reverse-reveal", "reverse-settled"]
+        for kind in ("above", "pip", "fullscreen"):
+            with self.subTest(kind=kind):
+                arguments, calls, pauses = self.focus_model(kind)
+                observed = FIXTURE.exercise_focus_transitions(*arguments, settle=pauses.append)
+                self.assertEqual([item["phase"] for item in observed], expected)
+                self.assertEqual(len(calls), 6)
+                self.assertEqual(pauses, [1.2] * 6)
+                self.assertTrue(observed[-1]["terminal"]["is_focused"])
+
+    def test_controlled_sequence_does_not_retry_a_lost_toggle(self):
+        arguments, calls, pauses = self.focus_model("above", drop_toggle=1)
+        with self.assertRaisesRegex(RuntimeError, "focused-hide: timed out"):
+            FIXTURE.exercise_focus_transitions(*arguments, settle=pauses.append)
+        self.assertEqual(len(calls), 1)
+
+    def test_controlled_sequence_keeps_partial_observations_when_later_input_is_lost(self):
+        arguments, calls, pauses = self.focus_model("pip", drop_toggle=2)
+        observations = []
+        report = {"focus_cases": [{"case": "pip", "observations": observations}]}
+        with self.assertRaisesRegex(RuntimeError, "hidden-reveal: timed out"):
+            FIXTURE.exercise_focus_transitions(*arguments, settle=pauses.append, observations=observations)
+        retained = report["focus_cases"][0]["observations"]
+        self.assertIs(retained, observations)
+        self.assertEqual([item["phase"] for item in retained], ["visible-focused", "focused-hide"])
+        self.assertEqual(retained[-1]["native_focus"], arguments[1]["xid"])
+        self.assertEqual(arguments[-1].case, "pip")
+        self.assertEqual(arguments[-1].phase, "hidden-reveal")
+        self.assertEqual(len(calls), 2)
+
     def test_missing_display_tool_fails_before_any_process(self):
         with (patch.object(FIXTURE.shutil, "which", side_effect=lambda tool: None if tool == "Xephyr" else "/bin/tool"),
               patch.object(FIXTURE.C.util, "find_library", return_value="libX11.so.6"),

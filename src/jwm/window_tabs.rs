@@ -443,6 +443,7 @@ mod tests {
             window_preferences: crate::jwm::window_preferences::WindowPreferences::default(),
             jwm_launches: crate::jwm::closed_placement::JwmLaunchRegistry::default(),
             animations: AnimationManager::new(),
+            terminal_focus_trace: Default::default(),
             hidden_client_park_retries: crate::jwm::monitor::HiddenClientParkRetries::default(),
             key_bindings: Vec::new(),
             shortcut_passthrough_owner: None,

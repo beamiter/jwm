@@ -470,6 +470,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         win: WindowId,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.trace_terminal_focus("reveal-begin", Some(win), 0);
         let Some(client_key) = self.wintoclient(win) else {
             log::debug!("[reveal_and_focus] window {win:?} is gone");
             return Ok(false);
@@ -595,6 +596,7 @@ impl Jwm {
             self.suppress_mouse_focus_until
                 .map_or(deadline, |current| current.max(deadline)),
         );
+        self.trace_terminal_focus("reveal-focused", Some(win), 0);
         Ok(true)
     }
 
@@ -1331,6 +1333,7 @@ mod scratchpad_reveal_tests {
             window_preferences: crate::jwm::window_preferences::WindowPreferences::default(),
             jwm_launches: crate::jwm::closed_placement::JwmLaunchRegistry::default(),
             animations: AnimationManager::new(),
+            terminal_focus_trace: Default::default(),
             hidden_client_park_retries: crate::jwm::monitor::HiddenClientParkRetries::default(),
             key_bindings: Vec::new(),
             shortcut_passthrough_owner: None,
@@ -2149,6 +2152,100 @@ mod scratchpad_reveal_tests {
         assert_eq!(hide.kind, AnimationKind::Hide);
         assert!((hide.from.y - midway.y).abs() <= 1);
         assert!(hide.duration < CONFIG.load().animation_duration());
+    }
+
+    #[test]
+    fn terminal_reveal_focus_survives_layer_and_animation_event_orderings() {
+        // Exercise the production transition with the same covering layers as
+        // the private-X11 fixture. A failed native reveal must distinguish an
+        // undelivered toggle from a delivered reveal whose focus was displaced.
+        // No sleeps: force the animation deadlines before consuming each event.
+        for layer in ["above", "pip", "fullscreen"] {
+            for composited in [false, true] {
+                for exit_phase in ["active", "expired", "completed"] {
+                    let (mut jwm, key, window, monitor) = jwm_with_cross_monitor_scratchpad(false);
+                    let mut backend = ScratchpadBackend::new();
+                    backend.composited = composited;
+                    jwm.last_battery_poll = Some(Instant::now());
+                    jwm.last_idle_poll = Some(Instant::now());
+                    jwm.last_night_light_update = Some(Instant::now());
+                    jwm.reveal_and_focus(&mut backend, window).unwrap();
+                    jwm.animations.remove(key);
+
+                    let peer_window = WindowId::from_raw(0x701);
+                    let peer_key = jwm.wintoclient(peer_window).unwrap();
+                    let peer = &mut jwm.state.clients[peer_key];
+                    peer.state.is_floating = true;
+                    peer.state.is_above = layer == "above";
+                    peer.state.is_pip = layer == "pip";
+                    peer.state.is_fullscreen = layer == "fullscreen";
+                    jwm.focus(&mut backend, Some(peer_key)).unwrap();
+                    assert!(jwm.is_client_visible_by_key(key));
+                    assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+
+                    // A visible but unfocused terminal still hides. Its tags,
+                    // not keyboard focus, decide which toggle branch executes.
+                    let arg = WMArgEnum::StringVec(vec!["term".into()]);
+                    jwm.togglescratchpad(&mut backend, &arg).unwrap();
+                    assert_eq!(jwm.state.clients[key].state.tags, 0);
+                    assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+                    assert_eq!(jwm.animations.active[&key].kind, AnimationKind::Hide);
+                    assert!(!jwm.last_stacking[monitor].contains(&window));
+
+                    // A delayed FocusIn for the old terminal cannot make its
+                    // still-visible exit animation eligible for keyboard input.
+                    jwm.focusin(&mut backend, window).unwrap();
+                    assert_eq!(backend.focused.last(), Some(&Some(peer_window)));
+                    assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+                    let hide = jwm.animations.active.get_mut(&key).unwrap();
+                    if exit_phase == "active" {
+                        hide.duration = Duration::from_secs(600);
+                        hide.started_at = Instant::now() - Duration::from_secs(300);
+                    } else {
+                        hide.duration = Duration::ZERO;
+                    }
+                    if exit_phase == "completed" {
+                        jwm.tick_animations(&mut backend);
+                        assert!(!jwm.animations.active.contains_key(&key));
+                        assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+                    }
+
+                    jwm.togglescratchpad(&mut backend, &arg).unwrap();
+                    assert_eq!(jwm.scratchpads.get("term"), Some(&key));
+                    assert_eq!(jwm.state.clients[key].win, window);
+                    assert!(jwm.is_client_visible_by_key(key));
+                    assert_eq!(jwm.get_selected_client_key(), Some(key));
+                    assert_eq!(backend.focused.last(), Some(&Some(window)));
+                    assert_eq!(jwm.animations.active[&key].kind, AnimationKind::Appear);
+
+                    // Reordered native FocusIn is reasserted at the selected
+                    // terminal. The queued peer EnterNotify is guarded by the
+                    // explicit reveal, then fresh pointer input is allowed.
+                    jwm.focusin(&mut backend, peer_window).unwrap();
+                    assert_eq!(backend.focused.last(), Some(&Some(window)));
+                    assert!(jwm.suppress_mouse_focus_until.is_some());
+                    jwm.suppress_mouse_focus_until = Some(Instant::now() + Duration::from_secs(60));
+                    jwm.handle_regular_enter_generic(&mut backend, peer_window)
+                        .unwrap();
+                    assert_eq!(jwm.get_selected_client_key(), Some(key));
+                    jwm.suppress_mouse_focus_until = Some(Instant::now() - Duration::from_secs(1));
+                    jwm.handle_regular_enter_generic(&mut backend, peer_window)
+                        .unwrap();
+                    assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+                    assert_eq!(backend.focused.last(), Some(&Some(peer_window)));
+
+                    // A late completion belongs to the current Appear, never
+                    // the replaced Hide, and cannot reclaim that newer focus.
+                    jwm.animations.active.get_mut(&key).unwrap().duration = Duration::ZERO;
+                    jwm.tick_animations(&mut backend);
+                    assert!(!jwm.animations.active.contains_key(&key));
+                    assert!(jwm.is_client_visible_by_key(key));
+                    assert_eq!(jwm.get_selected_client_key(), Some(peer_key));
+                    assert_eq!(backend.focused.last(), Some(&Some(peer_window)));
+                    assert_eq!(jwm.state.clients[key].win, window);
+                }
+            }
+        }
     }
 
     #[test]
