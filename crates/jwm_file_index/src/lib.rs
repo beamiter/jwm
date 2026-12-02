@@ -242,15 +242,31 @@ impl NameIndex {
         }
         cancel.check().map_err(IndexError::Walk)?;
         if batch_fts {
-            let token = cancel.clone();
-            tx.progress_handler(1000, Some(move || token.check().is_err()))?;
-            let write = tx.execute(
-                "INSERT INTO names(rowid, folded) SELECT id, folded FROM entries WHERE root_id=?1",
-                [id],
-            );
-            tx.progress_handler(0, None::<fn() -> bool>)?;
+            // Bound each FTS write so cancellation never waits for the full root.
+            // The transaction retains the old generation until all chunks and
+            // the insertion trigger have been restored.
+            // SQLite assigns positive row IDs to our implicit-ID inserts.
+            let mut previous = 0;
+            loop {
+                cancel.check().map_err(IndexError::Walk)?;
+                let next: Option<i64> = tx.query_row(
+                    "SELECT max(id) FROM (
+                        SELECT id FROM entries NOT INDEXED WHERE id>?1 AND root_id=?2
+                        ORDER BY id LIMIT 4096
+                    )",
+                    params![previous, id],
+                    |row| row.get(0),
+                )?;
+                let Some(next) = next else { break };
+                tx.execute(
+                    "INSERT INTO names(rowid, folded)
+                     SELECT id, folded FROM entries NOT INDEXED
+                     WHERE id>?1 AND id<=?2 AND root_id=?3 ORDER BY id",
+                    params![previous, next, id],
+                )?;
+                previous = next;
+            }
             cancel.check().map_err(IndexError::Walk)?;
-            write?;
             tx.execute_batch(INSERT_TRIGGER)?;
         }
         tx.execute(
