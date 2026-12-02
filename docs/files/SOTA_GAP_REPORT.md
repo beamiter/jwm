@@ -18,7 +18,7 @@
 | 文件身份和权限 | `DirectoryHandle`、设备/inode 观察、nofollow、基于持有 FD 的权限修改、GTK 权限矩阵 | [权限安全验收](../files-permissions-security-acceptance-2026-12-01.md)记录普通 UID 的 10 项通过及基线 3 项错误目标变更复现 | 原生 GTK 执行在该报告中待运行，跨内核/procfs 能力、ACL 编辑、锁信息、特殊权限位编辑及统一安全矩阵 |
 | 预览 | 有界文本、位图、缩放 JPEG、缓存/预取、EXIF、波形与归档条目预览，查找和图片导航 | core preview 测试、`preview_race.py`、像素回归工具、GTK held-completion 测试 | 统一 handler 协议和解码进程隔离、超时/内存硬限，PDF/视频/Office/Hex、SVG/HEIC/RAW 等格式覆盖 |
 | 文件管理工作流 | 多窗口、标签、书签、会话、路径补全、目录对照、哈希比较、批量改名、大小统计、ZIP/TAR 操作 | GTK 原生 acceptance 模块和 core rename/archive 测试 | 两个可写独立导航栏，正则/日期改名，持久标签/颜色，完整空间可视化和统一任务中心 |
-| 索引与搜索 | `NameIndex::memory()`、SQLite FTS5 trigram 文件名索引、native byte key、增量目录更新和有界查询 | `jwm_file_index` 单元测试、`index_native_name_acceptance.rs`、搜索基准工具 | 持久内容索引、结构化 type/time/size/content/tag 查询、排除/隐私/CPU/空间策略、语义索引 |
+| 索引与搜索 | 内存 SQLite FTS5 文件名索引保留原始名称字节；另有显式启用、可撤销、按文档类型筛选的持久正文索引 | [隔离 X11 的 10K/100K 文件名搜索对比](../../docs/benchmarks/files-search/2026-12-02/ci-46915381526/README.md)；正文索引入口与源码边界见 [验收矩阵](SOTA_ACCEPTANCE_MATRIX.json) | 扩展日期/大小/标签结构化查询、自定义排除与资源策略、正文持续更新、语义检索；正文索引和真实桌面未纳入上述性能排名 |
 | Provider/VFS | `Location::Local(PathBuf)` 与本地 provider，GIO 原生挂载/弹出入口 | 本地 provider 测试、device release 和 ext4 工具 | SFTP/SMB/WebDAV/GVfs/Archive 统一 location，capabilities、认证、断线/取消、跨 provider 操作和缓存一致性 |
 | 桌面集成 | FileManager1、GIO 打开、desktop entry、URI 拖放、默认关联事务及持久关闭/恢复 | [默认管理器设计与回执](../jwm-files-default-manager-design.md)、两份 session defaults JSON、X11/Wayland/portal smoke | GNOME/Plasma/Xfce/JWM 的真实会话矩阵，GTK/Qt/Electron/浏览器及登录/升级/卸载/掉电生命周期 |
 | 交互与可访问性 | GTK 键盘快捷键、选区/焦点控制、网格缩放、可读标签和书签无障碍信息 | 原生 GTK 导航、选区、预览及标签交互测试 | Ctrl+K 命令面板、可定制侧边栏、统一任务中心、屏幕阅读器、高对比度、RTL、多显示器真实验收 |
@@ -30,9 +30,9 @@
 
 初始本地 `31b8b6a7` 的权限 ACCESS 分支在 `statat(parent, leaf)` 后按路径 `chmodat`，并发替换可将修改导向其他 inode。更新后的审计基线已包含 `fe1b2847` 修复，通过存活的 O_PATH FD 的 procfs magic link 修改原 inode，失败时返回 I/O 错误。已有报告记录普通 UID、无 capabilities 的受控替换测试通过。[实现与复现证据](../files-permissions-security-acceptance-2026-12-01.md)
 
-当前远端权限工作流的 lint 与普通 UID core 检查成功，原生私有 X11 检查在查找折叠 Expander 内的 `jwm-files-perm-u-r` 子控件时失败。原生 Properties 交互验收仍待修复和完整重跑。PR #464 的后续修复运行在核查时排队，须按最终 commit 与实际 job 状态更新结论。[master 运行与原生 job](https://github.com/beamiter/jwm/actions/runs/46596435342/job/142466605407) · [修复 PR](https://github.com/beamiter/jwm/pull/464) · [后续运行](https://github.com/beamiter/jwm/actions/runs/46603252587)
+早期远端权限工作流的 lint 与普通 UID core 检查成功，原生私有 X11 检查在查找折叠 Expander 内的 `jwm-files-perm-u-r` 子控件时失败。原生 Properties 交互验收仍待修复和完整重跑。PR #464 的后续修复运行在核查时排队，须按最终 commit 与实际 job 状态更新结论。[master 运行与原生 job](https://github.com/beamiter/jwm/actions/runs/46596435342/job/142466605407) · [修复 PR](https://github.com/beamiter/jwm/pull/464) · [后续运行](https://github.com/beamiter/jwm/actions/runs/46603252587)
 
-本地复验已采用 PR #464 的控件查找修复，并隔离 D-Bus 服务自动启动。私有 X11 Properties 检查通过。当前 master 和真实桌面各自需要独立回执。[本地验证基线](SOTA_BASELINE.md)
+本地复验已采用 PR #464 的控件查找修复，并隔离 D-Bus 服务自动启动。随后，`d5374c92` 的 [主线权限验收](https://github.com/beamiter/jwm/actions/runs/46992191537/job/143861873621) 通过 10 项无特权核心检查及私有 X11 Properties 测试，覆盖 `0000` 恢复、过期选择和符号链接；这不是目标桌面的原机验收。[本地验证基线](SOTA_BASELINE.md)
 
 Phase 1 已实现跨挂载源删除前后的目录同步及不确定结果反馈，覆盖普通文件、目录和符号链接。GTK 的普通复制、剪切粘贴、重命名、移入回收站和恢复使用同一 SQLite WAL 操作服务。批量操作按实际执行的项目记录。已签发请求不会重放，未完成记录保留。重启后可只读核查记录的目标，现有重命名撤销和回收站撤销也会记录反向尝试。[跨挂载 PR #467](https://github.com/beamiter/jwm/pull/467) · [操作服务说明](../../crates/jwm_file_ops/README.md)
 
@@ -125,4 +125,4 @@ Phase 1 已实现跨挂载源删除前后的目录同步及不确定结果反馈
 
 ## 发布状态
 
-完整 SOTA 发布仍待统一事务/恢复、VFS、预览格式/隔离、内容/语义索引、AI 客户端和完整真实桌面矩阵。发布前须同时证明数据丢失问题为零、全部可恢复状态有路径、P0/P1 安全缺陷清零、性能目标达标、预览资源/异常门禁通过、目标桌面兼容、24/72 小时压力、键盘/屏幕阅读器/多显示器和 AI 权限审计。各阶段依赖和独立交付见[路线图](SOTA_ROADMAP.md)。
+完整 SOTA 发布仍待统一事务/恢复、VFS、预览格式/隔离、正文索引策略与语义检索、AI 客户端和完整真实桌面矩阵。发布前须同时证明数据丢失问题为零、全部可恢复状态有路径、P0/P1 安全缺陷清零、性能目标达标、预览资源/异常门禁通过、目标桌面兼容、24/72 小时压力、键盘/屏幕阅读器/多显示器和 AI 权限审计。各阶段依赖和独立交付见[路线图](SOTA_ROADMAP.md)。
