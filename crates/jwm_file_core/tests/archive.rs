@@ -13,6 +13,7 @@ use std::{
 use std::{
     fs::{self as disk, DirBuilder},
     os::unix::fs::{DirBuilderExt, MetadataExt},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -20,13 +21,16 @@ struct Case(PathBuf);
 
 impl Case {
     fn new() -> Self {
+        // The clock can return the same value to parallel tests in this process.
+        static NEXT_CASE: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "jwm-extract-{}-{}",
+            "jwm-extract-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
+            NEXT_CASE.fetch_add(1, Ordering::Relaxed),
         ));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         Self(root)
