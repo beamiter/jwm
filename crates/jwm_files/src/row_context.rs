@@ -404,6 +404,9 @@ mod tests {
 
     #[track_caller]
     fn click(window: &gtk::Window, id: &str, name: &str) {
+        // GTK map flags can change before the server consumes hide/destroy.
+        // Finish that connection's requests before xdotool sends new input.
+        gtk::prelude::WidgetExt::display(window).sync();
         run(&["windowfocus", "--sync", id]);
         eprintln!("native row context: locating primary row {name:?}");
         let mut pointer = None;
