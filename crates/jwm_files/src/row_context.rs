@@ -391,6 +391,19 @@ impl GridAnchorWatch {
 type GridMenu = Rc<RefCell<Option<gtk::PopoverMenu>>>;
 type GridWatch = Rc<RefCell<Option<GridAnchorWatch>>>;
 
+fn grid_menu_host(view: &gtk::GridView) -> Option<gtk::Widget> {
+    let mut ancestor = view.parent();
+    while let Some(parent) = ancestor {
+        // Layout managers present native popover children during allocation.
+        // Use an ancestor that outlives the grid's recycled tile widgets.
+        if parent.layout_manager().is_some() {
+            return Some(parent);
+        }
+        ancestor = parent.parent();
+    }
+    None
+}
+
 fn retire_grid_menu(current: &GridMenu, watch: &GridWatch, popdown: bool) {
     let previous = watch.take();
     if let Some(previous) = previous {
@@ -406,13 +419,12 @@ fn retire_grid_menu(current: &GridMenu, watch: &GridWatch, popdown: bool) {
             return;
         }
         clear(&popup);
-        if popup.parent().is_some() {
-            popup.unparent();
-        }
+        // Keep the native surface realized between anchors. GTK 4.14 can still
+        // inspect the closed popup's pointer-focus surface during window layout.
     }
 }
 
-/// One pointer controller and one lazily allocated menu for the primary grid.
+/// One pointer controller and one lazy menu on a stable layout host for the grid.
 /// The registry maps only exact, currently bound tile children to list items.
 pub(crate) fn install_grid(
     view: &gtk::GridView,
@@ -442,7 +454,12 @@ pub(crate) fn install_grid(
         let (current, watch) = (current.clone(), watch.clone());
         move |_| {
             retire_grid_menu(&current, &watch, true);
-            current.take();
+            let popup = current.take();
+            if let Some(popup) = popup
+                && popup.parent().is_some()
+            {
+                popup.unparent();
+            }
         }
     });
     let gesture = gtk::GestureClick::new();
@@ -537,16 +554,24 @@ pub(crate) fn install_grid(
             if !(authority.check)() {
                 return;
             }
+            let existing = current.borrow().clone();
+            let host = match &existing {
+                Some(popup) => popup.parent(),
+                None => grid_menu_host(&view),
+            };
+            let Some(host) = host else {
+                return;
+            };
             let Some(point) =
-                view.compute_point(&child, &gtk::graphene::Point::new(x as f32, y as f32))
+                view.compute_point(&host, &gtk::graphene::Point::new(x as f32, y as f32))
             else {
                 return;
             };
-            let existing = current.borrow().clone();
             let popup = if let Some(popup) = existing {
                 popup
             } else {
                 let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+                popup.set_parent(&host);
                 popup.set_widget_name("jwm-files-row-menu");
                 popup.connect_closed({
                     let (current, watch) = (Rc::downgrade(&current), Rc::downgrade(&watch));
@@ -586,7 +611,6 @@ pub(crate) fn install_grid(
                 current.replace(Some(popup.clone()));
                 popup
             };
-            popup.set_parent(&child);
             if !(authority.check)() {
                 retire_grid_menu(&current, &watch, true);
                 return;
