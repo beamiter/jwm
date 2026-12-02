@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -358,6 +359,21 @@ def inside(binary, root):
             assert browsers() == {window, paste_window}
 
             expected_names = set()
+            undo_vault = destination / ".jwm-files-copy-undo-v1"
+
+            def assert_copy_outputs():
+                # The durable copy path precreates this private Undo directory.
+                # Everything else must be one of the exact requested payloads.
+                expected = expected_names | {undo_vault.name}
+                actual = lambda: {path.name for path in destination.iterdir()}
+                wait(lambda: actual() == expected,
+                     f"Copy/Paste retired staging and left only {expected!r}; saw {actual()!r}")
+                metadata = undo_vault.lstat()
+                assert stat.S_ISDIR(metadata.st_mode)
+                assert stat.S_IMODE(metadata.st_mode) == 0o700
+                assert metadata.st_uid == os.geteuid()
+                assert not any(undo_vault.iterdir()), "Undo vault contains an unexpected payload"
+
             def prove_selection(source_window, *items):
                 assert_pid(source_window)
                 run("xdotool", "windowfocus", "--sync", source_window)
@@ -369,7 +385,7 @@ def inside(binary, root):
                     wait(lambda: copied.exists() and copied.read_bytes() == item.read_bytes(),
                          "Copy/Paste proved the exact revealed selection " + repr(item.name))
                 expected_names.update(item.name for item in items)
-                assert {path.name for path in destination.iterdir()} == expected_names
+                assert_copy_outputs()
                 # Give the ordinary completion receipt and directory refresh
                 # time to commit before asking whether this window is idle.
                 time.sleep(0.15)
@@ -437,7 +453,8 @@ def inside(binary, root):
             assert browsers() == {window, paste_window}, "repeated reveal changed the browser XID set"
             prove_selection(window, selected)
             assert expected_copy.read_bytes() == selected.read_bytes()
-            assert {path.name for path in destination.iterdir()} == {regular.name, selected.name}
+            assert expected_names == {regular.name, selected.name}
+            assert_copy_outputs()
             absent = request("ShowItems", [target / "missing-item.txt"], check=False)
             assert absent.returncode and "not found" in absent.stderr
             assert matching(target) == {window}, "a missing item opened another browser"
