@@ -58,8 +58,8 @@
       "implementation": "implemented",
       "isolated": "passed",
       "product_desktop": "unverified",
-      "evidence": ["docs/files/SOTA_BASELINE.md", "docs/files-permissions-security-acceptance-2026-12-01.md", "https://github.com/beamiter/jwm/actions/runs/46596435342/job/142466605407", "https://github.com/beamiter/jwm/pull/464"],
-      "gap": "Master CI passed ten unprivileged core checks and failed at a collapsed GTK Expander. The fixture fix passed local private X11 acceptance. Product desktop and latest CI verification are outstanding."
+      "evidence": ["docs/files/SOTA_BASELINE.md", "docs/files-permissions-security-acceptance-2026-12-01.md", "https://github.com/beamiter/jwm/actions/runs/46596435342/job/142466605407", "https://github.com/beamiter/jwm/pull/464", "https://github.com/beamiter/jwm/actions/runs/46992191537/job/143861873621"],
+      "gap": "The collapsed GTK Expander fixture issue was historical. Exact master d5374c92 passed ten unprivileged core checks and the private native GTK Properties test. Target desktop and broader kernel/filesystem coverage remain open."
     },
     {
       "id": "FILES-006",
@@ -91,8 +91,8 @@
       "implementation": "partial",
       "isolated": "partial",
       "product_desktop": "unverified",
-      "evidence": ["crates/jwm_file_core/src/preview.rs", "crates/jwm_files/src/preview_ui.rs", "crates/jwm_files/tests/preview_race.py"],
-      "gap": "Existing bounded image/text/Markdown/WAV paths need lazy pages/tiles, decoder isolation, deadlines, more formats, and identity-safe save conflict handling."
+      "evidence": ["crates/jwm_file_core/src/preview.rs", "crates/jwm_files/src/preview_ui.rs", "crates/jwm_files/tests/preview_race.py", "crates/jwm_files/src/index_native_name_acceptance.rs", "https://github.com/beamiter/jwm/actions/runs/46989103498/job/143850854289"],
+      "gap": "Filename search can preview an identity-bound bounded text result without leaving the panel. Private X11 and Wayland exercised duplicate names, cancellation, exact source, and Space/Tab/Esc. Other preview paths still need broader format, isolation, deadlines, resource, and identity-safe save evidence."
     },
     {
       "id": "FILES-009",
@@ -113,8 +113,8 @@
       "implementation": "partial",
       "isolated": "partial",
       "product_desktop": "unverified",
-      "evidence": ["crates/jwm_file_index/src/lib.rs", "crates/jwm_file_index/src/schema.sql", "crates/jwm_files/src/index_worker.rs"],
-      "gap": "Existing FTS5 handles names in memory. Implement document content, exclusions, quotas, pause/remove and semantic retrieval under the same policy."
+      "evidence": ["crates/jwm_file_index/src/lib.rs", "crates/jwm_file_index/src/schema.sql", "crates/jwm_files/src/index_worker.rs", "crates/jwm_content_index/src/schema.sql", "crates/jwm_files/src/content_search_ui.rs", "docs/benchmarks/files-search/2026-12-02/ci-46915381526/README.md"],
+      "gap": "Recursive filename search uses a memory FTS5 index. Separate persistent opt-in FTS5 content search is bounded, supports document kind filtering, manual rebuild and root revocation, and searches enabled roots. Expand structured date/size/tag queries, user-configurable policy, incremental content indexing and semantic retrieval. The isolated 10K/100K comparison covers filename search only."
     },
     {
       "id": "FILES-011",
