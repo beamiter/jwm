@@ -177,6 +177,7 @@ struct SearchPanel {
     preview: gtk::Button,
     preview_pending: RefCell<Option<Cancellation>>,
     preview_area: gtk::Box,
+    preview_path: gtk::Label,
     preview_info: gtk::Label,
     preview_text: gtk::TextView,
     info: gtk::Label,
@@ -786,6 +787,9 @@ impl SearchPanel {
             cancel.cancel();
         }
         self.preview_area.set_visible(false);
+        self.preview_path.set_text("");
+        self.preview_path.set_tooltip_text(None);
+        crate::browser_chrome::accessible_text(&self.preview_text, "只读文本预览", None);
         self.preview_text.buffer().set_text("");
     }
 
@@ -840,6 +844,14 @@ impl SearchPanel {
         self.clear_preview();
         let cancel = Cancellation::default();
         self.preview_pending.replace(Some(cancel.clone()));
+        let display_path = trash_ui::display_path(OsStr::from_bytes(&raw));
+        self.preview_path.set_text(&display_path);
+        self.preview_path.set_tooltip_text(Some(&display_path));
+        crate::browser_chrome::accessible_text(
+            &self.preview_text,
+            &format!("只读文本预览：{display_path}"),
+            None,
+        );
         self.preview_info.set_text("正在读取文本预览…");
         self.preview_area.set_visible(true);
         self.controls();
@@ -1131,6 +1143,12 @@ fn show(
     column.append(&scroll);
     let preview_area = gtk::Box::new(gtk::Orientation::Vertical, 4);
     preview_area.set_visible(false);
+    let preview_path = gtk::Label::new(None);
+    preview_path.set_widget_name("jwm-files-index-preview-path");
+    preview_path.set_xalign(0.0);
+    preview_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    preview_path.add_css_class("heading");
+    preview_area.append(&preview_path);
     let preview_info = gtk::Label::new(None);
     preview_info.set_xalign(0.0);
     preview_info.set_wrap(true);
@@ -1141,6 +1159,11 @@ fn show(
         .wrap_mode(gtk::WrapMode::WordChar)
         .build();
     preview_text.set_widget_name("jwm-files-index-preview-text");
+    crate::browser_chrome::accessible_text(
+        &preview_text,
+        "只读文本预览",
+        Some("按 Esc 关闭预览并返回选中的搜索结果。"),
+    );
     let preview_scroll = gtk::ScrolledWindow::builder()
         .min_content_height(104)
         .child(&preview_text)
@@ -1199,6 +1222,7 @@ fn show(
         preview,
         preview_pending: RefCell::new(None),
         preview_area,
+        preview_path,
         preview_info,
         preview_text,
         info,
