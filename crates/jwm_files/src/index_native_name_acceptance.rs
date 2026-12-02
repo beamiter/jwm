@@ -222,14 +222,20 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     let query: gtk::Entry = named(&first, "jwm-files-index-query");
     let results: gtk::ListBox = named(&first, "jwm-files-index-results");
     let copy: gtk::Button = named(&first, "jwm-files-index-copy-path");
+    let preview: gtk::Button = named(&first, "jwm-files-index-preview");
+    let preview_text: gtk::TextView = named(&first, "jwm-files-index-preview-text");
+    let read_preview = || {
+        let text = preview_text.buffer();
+        text.text(&text.start_iter(), &text.end_iter(), true)
+    };
     let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
     let relevance: gtk::CheckButton = named(&first, "jwm-files-index-relevance");
     for ranked in [false, true] {
         relevance.set_active(ranked);
-        for (term, expected, path) in [
-            (r"\x80", r"sub/hit-\x80.txt", &raw),
-            ("\u{fffd}", "sub/hit-\u{fffd}.txt", &unicode),
-            (r"\\x80", r"sub/hit-\\x80.txt", &literal),
+        for (term, expected, path, payload) in [
+            (r"\x80", r"sub/hit-\x80.txt", &raw, "native raw payload"),
+            ("\u{fffd}", "sub/hit-\u{fffd}.txt", &unicode, "genuine Unicode payload"),
+            (r"\\x80", r"sub/hit-\\x80.txt", &literal, "literal backslash payload"),
         ] {
             query.set_text(term);
             query.emit_activate();
@@ -240,7 +246,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 },
                 "one exact native name matched its distinct displayed query",
             );
+            assert!(read_preview().is_empty());
             results.select_row(results.row_at_index(0).as_ref());
+            until(|| preview.is_sensitive(), "the selected text can be previewed");
+            preview.emit_clicked();
+            until(|| read_preview().as_str() == payload, "the exact native text was previewed");
+            assert!(first.is_visible());
+            assert_eq!(panel(&app).as_ref(), Some(&first));
             assert!(copy.is_sensitive());
             copy.emit_clicked();
             let text = clipboard_text(&clipboard);
