@@ -407,6 +407,21 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             || read_preview().as_str() == "alpha preview",
             "Space on the result opens the same scoped preview",
         );
+        send_key("Tab");
+        until(
+            || preview_text.has_focus(),
+            "Tab brings keyboard focus into the read-only preview",
+        );
+        send_key("Escape");
+        until(
+            || read_preview().is_empty() && alpha.has_focus(),
+            "Escape from the preview text returns focus to the selected result",
+        );
+        preview.emit_clicked();
+        until(
+            || read_preview().as_str() == "alpha preview",
+            "the explicit button also opens the selected text",
+        );
         preview.emit_clicked();
         until(
             || read_preview().is_empty(),

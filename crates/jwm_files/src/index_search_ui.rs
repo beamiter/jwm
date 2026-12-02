@@ -907,9 +907,9 @@ impl SearchPanel {
             match result {
                 Ok(Ok(text)) => {
                     ui.preview_info.set_text(if text.truncated {
-                        "只读文本预览（已截断）"
+                        "只读文本预览（已截断） · Tab 阅读 · Esc 返回结果"
                     } else {
-                        "只读文本预览"
+                        "只读文本预览 · Tab 阅读 · Esc 返回结果"
                     });
                     ui.preview_text.buffer().set_text(&text.text);
                 }
@@ -1155,6 +1155,7 @@ fn show(
     preview_area.append(&preview_info);
     let preview_text = gtk::TextView::builder()
         .editable(false)
+        .accepts_tab(false)
         .monospace(true)
         .wrap_mode(gtk::WrapMode::WordChar)
         .build();
@@ -1177,7 +1178,9 @@ fn show(
     let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
     let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
     let preview = page_button("预览文本", "jwm-files-index-preview");
-    preview.set_tooltip_text(Some("结果列表中按空格预览，按 Esc 关闭预览"));
+    preview.set_tooltip_text(Some(
+        "结果列表中按空格预览，Tab 阅读正文，Esc 返回选中的结果",
+    ));
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     reveal.set_tooltip_text(Some("结果列表中按 Ctrl+Enter 在所在目录中显示"));
     let close = gtk::Button::with_label("关闭");
@@ -1329,6 +1332,13 @@ fn show(
             ui.dismiss_preview();
             if let Some(row) = ui.list.selected_row() {
                 row.grab_focus();
+            }
+        } else if key == gtk::gdk::Key::Tab
+            && ui.preview_area.is_visible()
+            && ui.selected_row_has_focus()
+        {
+            if !ui.preview_text.grab_focus() {
+                return glib::Propagation::Proceed;
             }
         } else if key == gtk::gdk::Key::space
             && ui.selected_row_has_focus()
