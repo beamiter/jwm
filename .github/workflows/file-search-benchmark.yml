@@ -37,6 +37,7 @@ jobs:
         run: |
           python3 crates/jwm_files/tests/test-summarize-search-trials.py -v
           python3 crates/jwm_files/tests/test-run-search-benchmark.py -v
+          python3 crates/jwm_files/tests/test-search-benchmark-native.py -v
 
   native-comparison:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'

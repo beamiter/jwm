@@ -286,6 +286,141 @@ def visible_strings(tree):
             for key in ('name', 'text', 'description') if isinstance(node.get(key), str)]
 
 
+def audit_jwm_result_geometry(report, row, events, trees):
+    """Rebuild result geometry and the actual selection point from raw evidence.
+
+    A readable later PNG does not make a pre-layout 4x4 accessibility row a
+    valid input target. Do not trust a driver's geometry-ready declaration.
+    """
+    targets = set(row.get('result_paths', []))
+    captures = [event for event in events if event.get('event') == 'evidence-capture'
+                and frame_kind(event.get('screenshot'), str(row.get('trial', '')))
+                in ('first', 'both', 'first-and-both')]
+    both_rows, both_capture, both_tree_ns, both_size = {}, None, None, (None, None)
+    observations = []
+
+    def bounds(node, width, height):
+        box = node.get('bounds')
+        if not isinstance(box, list) or len(box) != 4 or not all(integer(v) for v in box):
+            return None
+        x, y, w, h = box
+        return box if w > 4 and h > 4 and x + w <= width and y + h <= height else None
+
+    def contains(outer, inner):
+        return (outer[0] <= inner[0] and outer[1] <= inner[1]
+                and inner[0] + inner[2] <= outer[0] + outer[2]
+                and inner[1] + inner[3] <= outer[1] + outer[3])
+
+    def inspect_tree(tree, name, kind, width, height):
+        nodes = tree.get('nodes', [])
+        by_id = {node.get('id'): node for node in nodes if isinstance(node, dict)}
+        if not integer(width) or not integer(height):
+            problem(report, 'jwm-result-frame-size-invalid', name)
+            return {}
+        rows = {}
+        for target in targets:
+            labels = [node for node in nodes if isinstance(node, dict)
+                      and node.get('role') == 'label' and node.get('showing')
+                      and target in (node.get('name'), node.get('text'))]
+            if not labels and kind == 'first':
+                continue
+            if len(labels) != 1:
+                if kind != 'first':
+                    problem(report, 'jwm-result-path-label-missing-or-ambiguous',
+                            {'screenshot': name, 'target': target, 'count': len(labels)})
+                continue
+            label = labels[0]
+            ancestor, visited = label, set()
+            while ancestor.get('role') != 'list item':
+                identity = ancestor.get('parent')
+                if identity in visited or identity not in by_id:
+                    ancestor = {}
+                    break
+                visited.add(identity)
+                ancestor = by_id[identity]
+            label_box, row_box = bounds(label, width, height), bounds(ancestor, width, height)
+            rows[target] = {'row_id': ancestor.get('id'), 'row_bounds': row_box,
+                            'path_label_id': label.get('id'), 'path_label_bounds': label_box,
+                            'raw_row_bounds': ancestor.get('bounds'), 'raw_path_label_bounds': label.get('bounds')}
+            valid = bool(label.get('visible') and ancestor.get('showing') and ancestor.get('visible')
+                         and row_box is not None and label_box is not None and contains(row_box, label_box))
+            rows[target]['allocated_and_visible'] = valid
+            if not valid and kind != 'first':
+                problem(report, 'jwm-result-geometry-unallocated-or-invalid',
+                        {'screenshot': name, 'target': target, **rows[target]})
+        boxes = [(target, item['row_bounds']) for target, item in rows.items() if item['allocated_and_visible']]
+        for index, (target, a) in enumerate(boxes):
+            for other, b in boxes[index + 1:]:
+                if max(a[0], b[0]) < min(a[0] + a[2], b[0] + b[2]) \
+                        and max(a[1], b[1]) < min(a[1] + a[3], b[1] + b[3]):
+                    problem(report, 'jwm-result-rows-overlap',
+                            {'screenshot': name, 'targets': [target, other]})
+        if not boxes:
+            problem(report, 'jwm-result-frame-has-no-valid-target-label', name)
+        return rows
+
+    for capture in captures:
+        name = capture.get('screenshot')
+        tree = trees.get(name, {})
+        kind = frame_kind(name, str(row.get('trial', '')))
+        width, height = capture.get('width'), capture.get('height')
+        rows = inspect_tree(tree, name, kind, width, height)
+        observations.append({'screenshot': name, 'kind': kind, 'rows': rows})
+        if kind in ('both', 'first-and-both'):
+            both_rows, both_capture = rows, capture.get('captured_monotonic_ns')
+            both_tree_ns, both_size = tree.get('monotonic_ns'), (width, height)
+    # A later completion observation can change geometry before selection.
+    # Its complete tree is covered by the original receipt/trace SHA256. Check
+    # that tree independently; a ready flag or an asserted hit-test is not proof.
+    bases = [event for event in events if event.get('event') == 'result-selection-basis']
+    selection_rows, selection_ns = both_rows, both_capture
+    selection_basis = {'source': 'saved-both-frame (legacy trace without selection basis)',
+                       'rows': both_rows}
+    if bases:
+        basis = bases[0]
+        tree = basis.get('observed_tree')
+        tree_ns = tree.get('monotonic_ns') if isinstance(tree, dict) else None
+        basis_ns = basis.get('monotonic_ns')
+        if len(bases) != 1 or not isinstance(tree, dict) \
+                or not all(integer(value) for value in (both_capture, both_tree_ns, tree_ns, basis_ns)) \
+                or not both_tree_ns <= tree_ns <= basis_ns or both_capture > basis_ns \
+                or not isinstance(basis.get('result_paths'), list) \
+                or Counter(basis.get('result_paths', [])) != Counter(row.get('result_paths', [])):
+            problem(report, 'jwm-result-selection-basis-invalid',
+                    {'count': len(bases), 'both_capture_ns': both_capture,
+                     'both_tree_ns': both_tree_ns, 'basis_tree_ns': tree_ns, 'basis_event_ns': basis_ns})
+        selection_rows = inspect_tree(tree if isinstance(tree, dict) else {},
+                                      'result-selection-basis.observed_tree', 'selection-basis', *both_size)
+        selection_ns = basis_ns
+        selection_basis = {'source': 'SHA-verified trace result-selection-basis.observed_tree',
+                           'tree_monotonic_ns': tree_ns, 'event_monotonic_ns': basis_ns,
+                           'rows': selection_rows}
+    clicks = [event for event in events if event.get('event') == 'xtest-action'
+              and event.get('action') == 'select the instructed duplicate by its visible path']
+    point, hit = None, []
+    if len(clicks) == 1:
+        argv = clicks[0].get('argv', [])
+        if isinstance(argv, list) and len(argv) == 5 and argv[0] == 'mousemove' and argv[3:] == ['click', '1']:
+            try:
+                point = [int(argv[1]), int(argv[2])]
+            except (TypeError, ValueError):
+                pass
+        if point is not None:
+            for target, item in selection_rows.items():
+                b = item['row_bounds']
+                if b and b[0] <= point[0] < b[0] + b[2] and b[1] <= point[1] < b[1] + b[3]:
+                    hit.append(target)
+    if len(clicks) != 1 or point is None or hit != [row.get('expected_target')] \
+            or not integer(selection_ns) or not integer(clicks[0].get('monotonic_ns')) \
+            or clicks[0]['monotonic_ns'] < selection_ns:
+        problem(report, 'jwm-result-click-not-bound-to-unique-target',
+                {'click_count': len(clicks), 'point': point, 'hit_targets': hit,
+                 'expected_target': row.get('expected_target')})
+    report['jwm_result_geometry'] = {'frames': observations, 'selection_basis': selection_basis,
+                                      'selection_point': point, 'hit_targets': hit,
+                                      'basis': 'SHA-verified saved UI trees and original XTEST argv; no ready flag trusted'}
+
+
 def audit_post_validation(report, row, events, completed, trees):
     """Reconstruct v3 streaming-result validation on its independent clock."""
     stop = report['monotonic_stop_ns']
@@ -381,6 +516,8 @@ def audit_native_flow(report, row, events, observation, trees):
     if not task_actions or task_actions[-1].get('argv', [])[-1:] != ['Return']:
         problem(report, 'native-open-return-missing', 'last in-task input must open the selected native item')
     if row.get('app') == 'JWM Files':
+        if row.get('timing_method') == TIMING_V3:
+            audit_jwm_result_geometry(report, row, events, trees)
         if row.get('surface') == 'reused':
             problem(report, 'unsupported-reused-reveal-success',
                     'native reveal closes JWM search, so this flow cannot reuse the same search surface')

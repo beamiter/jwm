@@ -94,10 +94,61 @@ class SearchRunner(unittest.TestCase):
             self.assertEqual(recovery["complete_rows"], 1)
             self.assertEqual(len(recovery["invalid_lines"]), 1)
             self.assertEqual((cohort / recovery["original"]).read_bytes(), raw)
-            runner.record_status(cohort, {"run_id": "test"}, "failed", "driver killed", recovery, "watchdog")
+            runner.record_driver_interruption(cohort, {"run_id": "test"},
+                                              {"started": True, "returncode": -9})
             rows = [json.loads(line) for line in (cohort / "trials.jsonl").read_text().splitlines()]
-            self.assertEqual([row["outcome"] for row in rows], ["timeout", "failed"])
-            self.assertEqual(rows[1]["reason"], "driver killed")
+            self.assertEqual([row["outcome"] for row in rows], ["timeout", "driver_interrupted"])
+            self.assertEqual(rows[1]["query_started"], "unknown")
+            self.assertNotIn("verified_open_ms", rows[1])
+
+    def test_first_truncated_query_is_unknown_without_any_complete_row(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cohort = Path(temporary)
+            raw = b'{"trial":"first"'
+            (cohort / "trials.jsonl").write_bytes(raw)
+            runner.record_driver_interruption(cohort, {"run_id": "test"},
+                                              {"started": True, "returncode": -9})
+            row, = [json.loads(line) for line in (cohort / "trials.jsonl").read_text().splitlines()]
+            trace = json.loads((cohort / row["receipt"]).read_text())
+            self.assertEqual((row["outcome"], row["query_started"]), ("driver_interrupted", "unknown"))
+            self.assertEqual(trace["evidence"]["recovered_trials"]["complete_rows"], 0)
+            self.assertEqual((cohort / "trials.interrupted.raw.jsonl").read_bytes(), raw)
+            self.assertEqual(row["receipt_sha256"], runner.sha256(cohort / row["receipt"]))
+
+    def test_cleanup_error_preserves_completed_records_without_an_extra_failed_query(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cohort = Path(temporary)
+            raw = b'{"trial":"done","outcome":"observed"}\n'
+            (cohort / "trials.jsonl").write_bytes(raw)
+            runner.record_driver_interruption(cohort, {"run_id": "test"},
+                                              {"started": True, "returncode": 2})
+            updated = (cohort / "trials.jsonl").read_bytes()
+            self.assertTrue(updated.startswith(raw))
+            rows = [json.loads(line) for line in updated.splitlines()]
+            self.assertEqual([row["outcome"] for row in rows], ["observed", "driver_interrupted"])
+
+    def test_failed_spawn_is_a_known_not_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cohort = Path(temporary)
+            result = runner.run_child([str(cohort / "missing-driver")],
+                                      cohort, runner.clean_environment(), 1)
+            self.assertIs(result["started"], False)
+            runner.record_driver_interruption(cohort, {"run_id": "test"}, result)
+            row, = [json.loads(line) for line in (cohort / "trials.jsonl").read_text().splitlines()]
+            self.assertEqual(row["outcome"], "not_run")
+            self.assertNotIn("query_started", row)
+
+    def test_report_marks_unknown_attempt_total_and_error_rate(self):
+        index = json.loads((self.output / "index.json").read_text())
+        group = index["states"][0]["summary"]["cohorts"][0]
+        group.update(attempt_count_complete=False, total_attempted=None, attempted=30,
+                     error_rate=None, driver_interruptions=1,
+                     outcome_counts={"passed": 30, "driver_interrupted": 1})
+        with tempfile.TemporaryDirectory() as temporary:
+            runner.write_report(Path(temporary), index)
+            text = (Path(temporary) / "REPORT.md").read_text()
+        self.assertIn("30 known; total unknown", text)
+        self.assertIn("unknown (driver interrupted)", text)
 
     def test_watchdog_keeps_child_output(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -106,8 +157,61 @@ class SearchRunner(unittest.TestCase):
                                        "import time; print('started'); time.sleep(10)"],
                                       cohort, runner.clean_environment(), 0.2)
             self.assertTrue(result["watchdog_timeout"])
+            self.assertIs(result["started"], True)
             self.assertNotEqual(result["returncode"], 0)
             self.assertIn("started", (cohort / "driver.stdout.log").read_text())
+
+    def test_exit_one_without_completion_marker_is_an_unknown_interruption(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cohort = Path(temporary)
+            config = {"app": "jwm-files", "surface": "fresh", "metadata": {"run_id": "test"}}
+            original = b'{"trial":"completed","outcome":"observed"}\n'
+            (cohort / "trials.jsonl").write_bytes(original)
+            result = runner.run_child([sys.executable, "-c", "raise RuntimeError('simulated cleanup exception')"],
+                                      cohort, runner.clean_environment(), 2)
+            self.assertEqual(result["returncode"], 1)
+            self.assertFalse(runner.finalize_child(cohort, config, result))
+            rows = [json.loads(line) for line in (cohort / "trials.jsonl").read_bytes().splitlines()]
+            self.assertEqual([row["outcome"] for row in rows], ["observed", "driver_interrupted"])
+            self.assertEqual(rows[-1]["query_started"], "unknown")
+            self.assertFalse(result["native_completion"]["valid"])
+
+    def test_normal_completion_preserves_known_failures_and_successes(self):
+        for returncode, outcome in ((1, "timeout"), (0, "observed")):
+            with self.subTest(returncode=returncode), tempfile.TemporaryDirectory() as temporary:
+                cohort = Path(temporary)
+                config = {"app": "nemo", "surface": "fresh", "metadata": {"run_id": "test"}}
+                original = (json.dumps({"trial": "known-query", "outcome": outcome}) + "\n").encode()
+                (cohort / "trials.jsonl").write_bytes(original)
+                marker = {"schema": "jwm-search-native-completion-1", "run_id": "test",
+                          "app": "nemo", "surface": "fresh", "returncode": returncode,
+                          "outside_task_clock": True}
+                code = ("import sys; from pathlib import Path; "
+                        "Path(sys.argv[1]).write_text(sys.argv[2]); sys.exit(int(sys.argv[3]))")
+                result = runner.run_child([sys.executable, "-c", code, str(cohort / "native-completion.json"),
+                                           json.dumps(marker), str(returncode)],
+                                          cohort, runner.clean_environment(), 2)
+                self.assertTrue(runner.finalize_child(cohort, config, result))
+                self.assertEqual((cohort / "trials.jsonl").read_bytes(), original)
+                self.assertTrue(result["native_completion"]["valid"])
+                self.assertEqual(result["native_completion"]["receipt_sha256"],
+                                 runner.sha256(cohort / "native-completion.json"))
+
+    def test_completion_marker_cannot_authorize_a_different_run_or_returncode(self):
+        for change in ({"run_id": "another-run"}, {"app": "nautilus"}, {"surface": "reused"},
+                       {"returncode": 0}, {"returncode": True}, {"outside_task_clock": False}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                cohort = Path(temporary)
+                config = {"app": "nemo", "surface": "fresh", "metadata": {"run_id": "test"}}
+                (cohort / "trials.jsonl").write_text('{"trial":"known","outcome":"timeout"}\n')
+                marker = {"schema": "jwm-search-native-completion-1", "run_id": "test",
+                          "app": "nemo", "surface": "fresh", "returncode": 1,
+                          "outside_task_clock": True, **change}
+                runner.write_json(cohort / "native-completion.json", marker)
+                result = {"started": True, "returncode": 1, "watchdog_timeout": False}
+                self.assertFalse(runner.finalize_child(cohort, config, result))
+                rows = [json.loads(line) for line in (cohort / "trials.jsonl").read_text().splitlines()]
+                self.assertEqual([row["outcome"] for row in rows], ["timeout", "driver_interrupted"])
 
     def test_invalid_plan_is_rejected_before_creating_output(self):
         output = self.root / "invalid-output"

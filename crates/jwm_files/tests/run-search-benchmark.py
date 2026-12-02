@@ -195,10 +195,11 @@ def runtime_socket_budget(profile):
 
 def record_status(cohort_dir, metadata, outcome, reason, evidence, suffix):
     trace = cohort_dir / f"{suffix}.json"
+    unknown_query = {"query_started": "unknown"} if outcome == "driver_interrupted" else {}
     write_json(trace, {"schema": "jwm-search-environment-receipt-1", "outcome": outcome,
-                       "reason": reason, "evidence": evidence})
+                       "reason": reason, "evidence": evidence, **unknown_query})
     row = dict(metadata, trial=f"{metadata['run_id']}-{suffix}", evidence="observed", outcome=outcome,
-               reason=reason, receipt=trace.name, receipt_sha256=sha256(trace))
+               reason=reason, receipt=trace.name, receipt_sha256=sha256(trace), **unknown_query)
     with (cohort_dir / "trials.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
 
@@ -230,6 +231,17 @@ def preserve_interrupted_trials(cohort_dir):
     return {"complete_rows": len(complete), "invalid_lines": []}
 
 
+def record_driver_interruption(cohort_dir, metadata, launched):
+    recovered = preserve_interrupted_trials(cohort_dir)
+    # Completed rows prove only their own queries. An interrupted process may
+    # have stopped before another invocation, during it, or during cleanup.
+    # Do not manufacture an extra failed query or assume that none was started.
+    outcome = "not_run" if launched.get("started") is False else "driver_interrupted"
+    record_status(cohort_dir, metadata, outcome,
+                  "native driver did not complete: " + json.dumps(launched),
+                  {"process": launched, "recovered_trials": recovered}, "watchdog")
+
+
 def child_command(args, config, dbus_config):
     # Start X11 first so accessibility services activated by the private bus
     # inherit its DISPLAY and XAUTHORITY rather than an empty desktop context.
@@ -241,10 +253,12 @@ def child_command(args, config, dbus_config):
 
 def run_child(argv, cohort_dir, env, timeout_seconds):
     started = time.monotonic()
+    process_started = False
     try:
         with (cohort_dir / "driver.stdout.log").open("w", encoding="utf-8") as stdout, \
              (cohort_dir / "driver.stderr.log").open("w", encoding="utf-8") as stderr:
             process = subprocess.Popen(argv, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+            process_started = True
             try:
                 returncode = process.wait(timeout=timeout_seconds)
                 # Own process group only: never kill a desktop-wide app name.
@@ -252,7 +266,8 @@ def run_child(argv, cohort_dir, env, timeout_seconds):
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                return {"returncode": returncode, "elapsed_s": time.monotonic() - started, "watchdog_timeout": False}
+                return {"returncode": returncode, "elapsed_s": time.monotonic() - started,
+                        "watchdog_timeout": False, "started": True}
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -261,9 +276,44 @@ def run_child(argv, cohort_dir, env, timeout_seconds):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 return {"returncode": process.returncode, "elapsed_s": time.monotonic() - started,
-                        "watchdog_timeout": True}
+                        "watchdog_timeout": True, "started": True}
     except OSError as error:
-        return {"returncode": None, "elapsed_s": time.monotonic() - started, "error": str(error)}
+        return {"returncode": None, "elapsed_s": time.monotonic() - started,
+                "error": str(error), "started": process_started}
+
+
+def finalize_child(cohort_dir, config, launched):
+    """Require proof of normal CLI return, not merely a Python exit status."""
+    marker = cohort_dir / "native-completion.json"
+    expected = {"schema": "jwm-search-native-completion-1",
+                "run_id": config["metadata"]["run_id"], "app": config["app"],
+                "surface": config["surface"], "returncode": launched.get("returncode"),
+                "outside_task_clock": True}
+    completion = {"receipt": marker.name, "valid": False, "expected": expected}
+    try:
+        if not marker.resolve(strict=True).is_relative_to(cohort_dir.resolve()):
+            raise ValueError("native completion marker escapes its cohort")
+        content = marker.read_bytes()
+        observed = json.loads(content)
+        completion.update(receipt_sha256=hashlib.sha256(content).hexdigest(), observed=observed)
+        completion["valid"] = (isinstance(observed, dict)
+                               and type(observed.get("returncode")) is int
+                               and observed["returncode"] in (0, 1)
+                               and observed.get("outside_task_clock") is True
+                               and all(observed.get(key) == value for key, value in expected.items()))
+        if not completion["valid"]:
+            completion["reason"] = "native completion marker does not match this process and cohort"
+    except (OSError, ValueError) as error:
+        completion["reason"] = str(error)
+    launched["native_completion"] = completion
+    write_json(cohort_dir / "process.json", launched)
+    trials = cohort_dir / "trials.jsonl"
+    normal = (not launched.get("watchdog_timeout") and not launched.get("error")
+              and launched.get("returncode") in (0, 1) and completion["valid"]
+              and trials.is_file() and trials.stat().st_size > 0)
+    if not normal:
+        record_driver_interruption(cohort_dir, config["metadata"], launched)
+    return normal
 
 
 def summarize_cohort(args, manifest, cohort_dir):
@@ -311,11 +361,15 @@ def write_report(output, index):
             lines.append(f"| {item['app']} | {item['file_count']} | {item['surface']} | N/A | N/A | N/A | N/A | N/A | N/A | N/A | no | invalid evidence |")
             continue
         for group in groups:
-            error = f"{group['error_rate']:.2%}" if group["error_rate"] is not None else "N/A"
+            count_complete = group.get("attempt_count_complete", True)
+            error = ((f"{group['error_rate']:.2%}" if group["error_rate"] is not None else "N/A")
+                     if count_complete else "unknown (driver interrupted)")
+            attempts = (str(group["attempted"]) if count_complete else
+                        f"{group['attempted']} known; total unknown")
             status = "passed" if group["all_trials_passed"] else ", ".join(f"{k}={v}" for k, v in group["outcome_counts"].items() if k != "passed")
             flow = group.get("cohort", {}).get("open_flow", item.get("open_flow", "unknown"))
             lines.append(f"| {item['app']} | {item['file_count']} | {item['surface']} / {flow} | "
-                         f"{group['recorded']} / {group['attempted']} / {group['passed']} | {error} | "
+                         f"{group['recorded']} / {attempts} / {group['passed']} | {error} | "
                          f"{formatted(group.get('first_correct_ms'))} | {formatted(group.get('both_correct_ms'))} | "
                          f"{formatted(group.get('verified_open_ms'))} | {formatted(group.get('actions'))} | "
                          f"{formatted(group.get('index_prep_ms_all_attempts'))} | "
@@ -323,6 +377,7 @@ def write_report(output, index):
     lines += ["", "## Interpretation", "",
               "- P50 is the median; P95 uses nearest rank. Latencies and action counts include successful trials only. All failures remain in JSONL and the attempted-query error-rate denominator.",
               "- Unsupported and not-run states are excluded from the error-rate denominator. No attempted query means N/A, never 0%.",
+              "- Driver interruptions retain all confirmed queries but do not invent another attempt. When another query's start cannot be established, total attempts and the overall error rate are unknown, and the cohort cannot qualify. JSON retains the error rate among confirmed recorded attempts separately.",
               "- A formal sample requires 30 successful observed trials and at least 15 successes for each duplicate. This sample qualification does not erase failures; the complete-run exit status still reports them.",
               "- Timing starts at scoped-search input dispatch and includes automation, AT-SPI polling and X11 capture overhead. It does not measure physical monitor presentation or human deliberation.",
               "- Native selection/open proceeds as soon as both paths are distinguishable. Complete-result-set verification for streaming searches happens after the content-open endpoint under the separately recorded validation timeout; a failed audit invalidates the sample.",
@@ -465,13 +520,7 @@ def main(argv=None):
                        "environment_policy": "explicit allowlist; no inherited display/session bus"})
             launched = run_child(argv, cohort_dir, env,
                                  args.max_attempts * (args.timeout_ms + args.post_validation_timeout_ms) / 1000 + 180)
-            write_json(cohort_dir / "process.json", launched)
-            trials = cohort_dir / "trials.jsonl"
-            if launched.get("watchdog_timeout") or launched.get("error") or launched["returncode"] not in (0, 1) or not trials.exists() or not trials.stat().st_size:
-                recovered = preserve_interrupted_trials(cohort_dir)
-                outcome = "failed" if recovered["complete_rows"] or recovered["invalid_lines"] else "not_run"
-                record_status(cohort_dir, metadata, outcome, "native driver did not complete: " + json.dumps(launched),
-                              {"process": launched, "recovered_trials": recovered}, "watchdog")
+            finalize_child(cohort_dir, config, launched)
         exitcode, summary = summarize_cohort(args, manifest, cohort_dir)
         index["states"].append({"app": APPS[app], "file_count": count, "surface": surface,
                                 "open_flow": OPEN_FLOWS[app],

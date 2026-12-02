@@ -79,7 +79,7 @@ def reference(manifest):
 
 
 def evaluate(row, manifest, targets):
-    if row.get("outcome") in ("not_run", "failed", "unsupported"):
+    if row.get("outcome") in ("not_run", "failed", "unsupported", "driver_interrupted"):
         return row["outcome"] if label(row.get("reason")) else "missing-outcome-reason"
     if row.get("outcome") == "timeout":
         return row["outcome"]
@@ -160,6 +160,11 @@ def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
         if "post_validation_timeout_ms" in row:
             require(duration(row["post_validation_timeout_ms"]) and row["post_validation_timeout_ms"] > 0,
                     f"{trial}: invalid post_validation_timeout_ms")
+        if row.get("outcome") == "driver_interrupted":
+            require(label(row.get("reason")) and row.get("query_started") == "unknown",
+                    f"{trial}: driver_interrupted needs a reason and query_started=unknown")
+            require(not any(key in row for key in TIMES + ("actions",)),
+                    f"{trial}: driver_interrupted cannot claim task timings or actions")
         if evidence_root is not None and row["evidence"] == "observed":
             check_receipt(row, evidence_root)
             checked_receipts.add(trial)
@@ -178,8 +183,12 @@ def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
         counts = Counter(result for _, result in outcomes)
         # An unavailable state is not an executed query and is never a zero-error
         # result. Incorrect results, bad opens, crashes and timeouts are attempts.
-        attempted = [(row, result) for row, result in outcomes if result not in ("unsupported", "not_run")]
+        attempted = [(row, result) for row, result in outcomes
+                     if result not in ("unsupported", "not_run", "driver_interrupted")]
         errors = len(attempted) - len(passed)
+        interruptions = counts["driver_interrupted"]
+        count_complete = not interruptions
+        known_error_rate = errors / len(attempted) if attempted else None
         target_counts = {name: sum(row["expected_target"] == name for row in passed) for name in targets}
         balanced = all(count >= 15 for count in target_counts.values())
         sample_ready = len(passed) >= 30 and cohort["evidence"] == "observed"
@@ -193,14 +202,21 @@ def summarize(manifest, rows, *, manifest_sha256=None, evidence_root=None,
             comparative_issues.append("missing-bound-cohort-metadata")
         if not integrity_checked:
             comparative_issues.append("receipt-integrity-not-checked")
+        if interruptions:
+            comparative_issues.append("driver-interruption-unclassified-query")
         out.append({
             "cohort": cohort,
             "recorded": len(outcomes),
             "attempted": len(attempted),
+            "attempt_count_complete": count_complete,
+            "total_attempted": len(attempted) if count_complete else None,
             "passed": len(passed),
             "failed_attempts": errors,
-            "error_rate": errors / len(attempted) if attempted else None,
-            "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+            "error_rate": known_error_rate if count_complete else None,
+            "error_rate_denominator": ("attempted queries; excludes unsupported and not_run" if count_complete else
+                                       "unknown total; attempted counts only confirmed recorded queries"),
+            "known_attempt_error_rate": known_error_rate,
+            "driver_interruptions": interruptions,
             "timeouts": counts["timeout"],
             "unsupported": counts["unsupported"],
             "not_run": counts["not_run"],

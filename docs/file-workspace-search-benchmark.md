@@ -2,6 +2,9 @@
 
 This is a reproducible task protocol, not a performance result. It tests name matching under a selected directory and correct file choice, not full-text search, recursive traversal throughput, or a claim about any file manager being faster overall.
 
+The [2026-12-02 execution report](benchmarks/files-search/2026-12-02/README.md)
+preserves the actual runs and their evidence from that date.
+
 ## Fixture
 
 In a disposable workspace run:
@@ -244,6 +247,18 @@ and the aggregate observation cost are retained, without subtracting any
 overlapping work from the measured latency. A shared frame can prove both the
 first and both-results boundaries at the same timestamp.
 
+Accessible names and a `showing` flag do not establish that layout has finished.
+The native driver requires allocated result-row and path-text rectangles,
+path text contained in its own row, and distinct non-overlapping rows before
+counting a result as visibly distinguishable. GTK's transient 4×4 row and 0×0
+label rectangles do not qualify. It saves the actual selection-basis tree and
+checks that the XTEST point uniquely hits the instructed result. The independent
+auditor additionally reconstructs JWM's path-label/row geometry from the saved
+timing frames and selection evidence; it does not trust a driver's ready flag
+or a lucky correct payload. A later correct open cannot repair an unsupported
+earlier first/both timestamp. Pixel review remains necessary to detect clipped
+or ellipsized text even when the rectangles have been allocated.
+
 As soon as both paths are visibly distinguishable, selection and native open
 proceed. Nemo and Nautilus may continue streaming the scoped search in the
 background. Their positive completion state and entire selected result set are
@@ -337,19 +352,48 @@ latencies are `null`/N/A, not zero. The summary includes index preparation
 statistics from successful trials and, separately, from all attempts where
 that interval was measured.
 
+A driver interruption has its own `outcome: "driver_interrupted"` environment
+receipt, a reason, and `query_started: "unknown"`; it carries no task timings
+or action count. Complete trial records prove their own queries, but their
+existence does not prove that another query began before the driver stopped.
+Such an interruption therefore adds neither a confirmed attempt nor a failed
+query. `attempted` and `failed_attempts` retain the confirmed recorded counts,
+`driver_interruptions` counts these diagnostic records, and
+`attempt_count_complete` becomes false. `total_attempted` and the overall
+`error_rate` remain null/unknown. `known_attempt_error_rate` describes only the
+confirmed records and is not an estimate of the missing total. Even 30 balanced
+successful observations cannot grant `comparative_ready` when the attempt
+count is incomplete; their raw timings and descriptive statistics remain
+available. A failure to spawn the child process is positively known to precede
+any query and remains `not_run`.
+
 The orchestration exit status is 0 only when all requested states satisfy the
 strict validator and all attempts pass; 1 means a report was preserved with
 failures, unavailable states or insufficient formal samples; 2 means invalid
-input or a setup error. If a driver crashes or its watchdog expires, completed
-trial rows are retained and a failure receipt is added. A truncated JSONL tail
+input or a setup error. If a started driver crashes or its watchdog expires,
+completed trial rows are retained and a separate `driver_interrupted` receipt
+records the uncertainty; no extra query is inferred from the number of saved
+rows. A truncated JSONL tail
 is preserved in `trials.interrupted.raw.jsonl` with its hash; complete rows are
-recovered and the interruption is explicitly counted. No previous failure is
-deleted to obtain 30 successes.
+recovered and the interruption is explicitly reported. This classification
+adds no logging within the task clock and does not change v3 timing. No
+previous failure is deleted to obtain 30 successes, and legacy receipts are
+not rewritten.
+
+After the native CLI returns normally and finishes cleanup, it writes
+`native-completion.json` outside the task clock, binding the run, application,
+surface and return code. The parent accepts exit status 0 or 1 only with this
+matching marker and retained trial records. Python also uses status 1 for an
+unhandled exception, so that status alone cannot establish normal completion.
+A missing, malformed or mismatched marker produces `driver_interrupted` for
+a process that started. This marker is required for new executions; it is not
+retroactively added to historical artifacts.
 
 Run the orchestration regressions with:
 
 ```sh
 python3 crates/jwm_files/tests/test-run-search-benchmark.py -v
+python3 crates/jwm_files/tests/test-search-benchmark-native.py -v
 ```
 
 The dedicated `.github/workflows/file-search-benchmark.yml` workflow provides

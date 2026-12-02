@@ -171,8 +171,10 @@ class Native:
         if os.environ.get("GDK_SCALE", "1") != "1":
             raise Unsupported("the coordinate adapter currently requires GDK_SCALE=1")
         offset = [origin[0] + frame[0], origin[1] + frame[2]] if gtk4_surface else [0, 0]
+        screen = self.Gdk.get_default_root_window()
         return {"window_xid": str(window), "x11_client_origin": origin,
                 "x11_geometry": {key: int(values[key]) for key in ("WIDTH", "HEIGHT")},
+                "screen_bounds": [0, 0, screen.get_width(), screen.get_height()],
                 "gtk_frame_extents": frame, "gtk_frame_extents_property": frame_text,
                 "scale": 1, "chosen_offset": offset,
                 "method": "gtk4-window-plus-x11-origin-and-csd" if gtk4_surface else "gtk3-screen"}
@@ -655,29 +657,109 @@ class Native:
                 return "out-of-scope:" + str(path)
         return path.as_posix()
 
-    def row_path(self, row):
+    def row_path_source(self, row):
         strings = row["strings"]
         files = []
         for text in strings:
             for line in text.splitlines():
                 line = line.strip()
                 if line.endswith(".txt") and ("/" in line or line.startswith("file:")):
-                    return self.relative(path_from_uri(line))
+                    return self.relative(path_from_uri(line)), line
                 if line.endswith(".txt") and "/" not in line and len(line) < 255:
                     files.append(line)
         files = list(dict.fromkeys(files))
         if len(files) != 1:
-            return None
+            return None, None
         for text in strings:
             text = text.strip()
             if text.startswith("file:"):
-                return self.relative(path_from_uri(text) / files[0])
+                return self.relative(path_from_uri(text) / files[0]), text
             if text.startswith(str(self.scope) + "/") or text.startswith("projects/") or text.startswith("dataset/"):
-                return self.relative(Path(text) / files[0])
+                return self.relative(Path(text) / files[0]), text
             # Nemo's location column uses a home-relative display path.
             if text.startswith("~/"):
-                return self.relative(Path(os.environ["HOME"]) / text[2:] / files[0])
-        return None
+                return self.relative(Path(os.environ["HOME"]) / text[2:] / files[0]), text
+        return None, None
+
+    def row_path(self, row):
+        return self.row_path_source(row)[0]
+
+    @staticmethod
+    def rect_contains(outer, inner):
+        return (outer[0] <= inner[0] and outer[1] <= inner[1]
+                and outer[0] + outer[2] >= inner[0] + inner[2]
+                and outer[1] + outer[3] >= inner[1] + inner[3])
+
+    @staticmethod
+    def rects_overlap(left, right):
+        return (max(left[0], right[0]) < min(left[0] + left[2], right[0] + right[2])
+                and max(left[1], right[1]) < min(left[1] + left[3], right[1] + right[3]))
+
+    @staticmethod
+    def point_in_rect(point, rectangle):
+        return (rectangle[0] <= point[0] < rectangle[0] + rectangle[2]
+                and rectangle[1] <= point[1] < rectangle[1] + rectangle[3])
+
+    def result_geometry(self, tree, rows):
+        """Reject accessible names published before their text is allocated."""
+        observed = []
+        screen_bounds = tree.get("coordinate_context", {}).get("screen_bounds")
+        for row in rows:
+            path, source = self.row_path_source(row)
+            click_node = row["node"]
+            source_ids = row.get("cell_ids", [click_node["id"]])
+            cells = [tree["nodes"][identity] for identity in source_ids]
+            text_nodes = []
+            for cell in cells:
+                for node in self.descendants(tree, cell):
+                    lines = [line.strip() for value in self.strings(node) for line in value.splitlines()]
+                    if source is not None and source in lines and node.get("role") in ("label", "text", "table cell"):
+                        text_nodes.append(node)
+            boxes = [cell["bounds"] for cell in cells if self.clickable(cell)]
+            click_box = click_node.get("bounds")
+            geometry = {"path": path, "click_node_id": click_node.get("id"),
+                        "click_bounds": click_box, "path_source": source,
+                        "path_nodes": [{"id": node["id"], "bounds": node.get("bounds")}
+                                       for node in text_nodes], "ready": False}
+            if not boxes or not self.clickable(click_node) or click_box[2] <= 4 or click_box[3] <= 4:
+                geometry["reason"] = "result row has no allocated text-sized geometry"
+            else:
+                x = min(box[0] for box in boxes)
+                y = min(box[1] for box in boxes)
+                row_box = [x, y, max(box[0] + box[2] for box in boxes) - x,
+                           max(box[1] + box[3] for box in boxes) - y]
+                geometry["row_bounds"] = row_box
+                allocated = [node for node in text_nodes if self.clickable(node)
+                             and node["bounds"][2] > 4 and node["bounds"][3] > 4
+                             and self.rect_contains(row_box, node["bounds"])
+                             and screen_bounds is not None
+                             and self.rect_contains(screen_bounds, row_box)
+                             and self.rect_contains(screen_bounds, node["bounds"])
+                             and click_box[1] <= node["bounds"][1]
+                             and click_box[1] + click_box[3] >= node["bounds"][1] + node["bounds"][3]]
+                geometry["ready"] = path is not None and bool(allocated)
+                if not geometry["ready"]:
+                    geometry["reason"] = "path text is unallocated, outside its row, or outside the observed framebuffer"
+            observed.append(geometry)
+        for index, left in enumerate(observed):
+            for right in observed[index + 1:]:
+                if (left.get("row_bounds") and right.get("row_bounds")
+                        and self.rects_overlap(left["row_bounds"], right["row_bounds"])):
+                    left.update(ready=False, reason="result rows overlap")
+                    right.update(ready=False, reason="result rows overlap")
+        return observed
+
+    def click_result(self, selected, rows):
+        node, geometry = selected["node"], selected["geometry"]
+        x, y, width, height = node["bounds"]
+        point = [x + min(width // 2, 120), y + height // 2]
+        if (not geometry["ready"] or not self.point_in_rect(point, geometry["row_bounds"])
+                or any(other is not selected and self.point_in_rect(point, other["geometry"]["row_bounds"])
+                       for other in rows if other["geometry"].get("row_bounds"))):
+            raise RuntimeError("the XTEST selection point does not uniquely hit the intended allocated row")
+        self.event("result-selection-hit-tested", result_path=geometry["path"], point=point,
+                   row_bounds=geometry["row_bounds"])
+        self.click(node, "select the instructed duplicate by its visible path")
 
     def clipboard_paths(self):
         for target in ("text/uri-list", "x-special/gnome-copied-files", "UTF8_STRING"):
@@ -732,6 +814,7 @@ class Native:
         first_ns = None
         both_ns = None
         latest = initial_tree
+        last_unready_geometry = None
         while time.monotonic() < self.deadline:
             tree = latest or self.snapshot()
             latest = None
@@ -751,7 +834,15 @@ class Native:
                     self.configure_nemo_columns()
                     continue
             paths = [self.row_path(row) for row in rows]
-            correct = [path for path in paths if path in self.targets]
+            geometry = self.result_geometry(tree, rows)
+            for result, dimensions in zip(rows, geometry):
+                result["geometry"] = dimensions
+            if any(not dimensions["ready"] for dimensions in geometry) and geometry != last_unready_geometry:
+                self.event("result-layout-not-ready", observation_monotonic_ns=tree["monotonic_ns"],
+                           result_geometry=geometry)
+                last_unready_geometry = geometry
+            correct = [path for path, dimensions in zip(paths, geometry)
+                       if path in self.targets and dimensions["ready"]]
             if len(correct) == 2 and first_ns is None:
                 # Both rows were already in the same observed frame. Serial
                 # screenshot encoding must not invent a delay between them.
@@ -762,7 +853,9 @@ class Native:
                 both_ns = self.capture(trial + "-both", tree)
             busy = any(n.get("busy") for n in tree["nodes"])
             complete, complete_evidence = self.search_complete(tree)
-            ready = (bool(rows) and not busy and complete) if self.app == "jwm-files" else both_ns is not None
+            all_allocated = all(dimensions["ready"] for dimensions in geometry)
+            ready = ((bool(rows) and not busy and complete) if self.app == "jwm-files"
+                     else both_ns is not None) and all_allocated
             # A Reload/empty state may still belong to the previous location
             # during query dispatch. Streaming adapters only advance once both
             # new target rows are visible; completion is audited after open.
@@ -782,6 +875,8 @@ class Native:
                     self.event("visible-results-ready-for-open", result_paths=paths,
                                native_completion_already_observed=complete,
                                completion_was_not_required_to_open=True)
+                self.event("result-selection-basis", observed_tree=tree,
+                           result_geometry=geometry, result_paths=paths)
                 return rows, paths, first_ns, both_ns
             self.pump()
             time.sleep(POLL_SECONDS)
@@ -861,7 +956,9 @@ class Native:
                 complete, evidence = self.search_complete(tree)
                 empty = self.empty_search_complete(tree)
                 if not any(node.get("busy") for node in tree["nodes"]) and (complete or empty):
-                    return tree, {**evidence, "explicit_empty_state": empty}, self.result_rows(tree)
+                    rows = self.result_rows(tree)
+                    if all(value["ready"] for value in self.result_geometry(tree, rows)):
+                        return tree, {**evidence, "explicit_empty_state": empty}, rows
                 return None
 
             tree, evidence, complete_rows = self.wait(completed, "native search did not expose a positive final completion state")
@@ -1020,7 +1117,7 @@ class Native:
             if first_ns is None or both_ns is None:
                 raise RuntimeError("both exact paths were never visibly observed")
             selected = rows[paths.index(target)]
-            self.click(selected["node"], "select the instructed duplicate by its visible path")
+            self.click_result(selected, rows)
             offset = self.viewer_events.stat().st_size
             if self.app == "jwm-files":
                 self.reveal_to_main(paths[paths.index(target)])
@@ -1181,4 +1278,15 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    returncode = main()
+    # main() returns only after its finally cleanup completed. An unhandled
+    # exception also exits Python with status 1, but must not produce this
+    # marker. This write is outside every trial's measurement interval.
+    completed_config = parse_config()
+    write_json(Path(completed_config["output_dir"]) / "native-completion.json", {
+        "schema": "jwm-search-native-completion-1",
+        "run_id": completed_config["metadata"]["run_id"],
+        "app": completed_config["app"], "surface": completed_config["surface"],
+        "returncode": returncode, "outside_task_clock": True,
+    })
+    sys.exit(returncode)

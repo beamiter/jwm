@@ -174,6 +174,61 @@ class TrialSummary(unittest.TestCase):
         self.assertFalse(group["all_trials_passed"])
         self.assertEqual((group["passed"], group["attempted"], group["timeouts"]), (30, 31, 1))
         self.assertAlmostEqual(group["error_rate"], 1 / 31)
+        self.assertTrue(group["attempt_count_complete"])
+        self.assertEqual(group["total_attempted"], 31)
+        self.assertEqual(group["driver_interruptions"], 0)
+
+    def test_driver_interruption_does_not_invent_a_query_after_thirty_successes(self):
+        rows = self.bound_rows(31)
+        interrupted = rows[-1]
+        interrupted.update(outcome="driver_interrupted", query_started="unknown",
+                           reason="driver exited during an unclassified query or cleanup")
+        for key in ("first_correct_ms", "both_correct_ms", "verified_open_ms", "actions"):
+            interrupted.pop(key)
+        result = self.strict_cli(rows)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual((group["recorded"], group["attempted"], group["passed"], group["failed_attempts"]),
+                         (31, 30, 30, 0))
+        self.assertEqual(group["driver_interruptions"], 1)
+        self.assertFalse(group["attempt_count_complete"])
+        self.assertIsNone(group["total_attempted"])
+        self.assertIsNone(group["error_rate"])
+        self.assertEqual(group["known_attempt_error_rate"], 0)
+        self.assertTrue(group["has_30_verified_observations"])
+        self.assertEqual(sorted(group["successful_targets"].values()), [15, 15])
+        self.assertEqual(group["verified_open_ms"]["count"], 30)
+        self.assertFalse(group["comparative_ready"])
+        self.assertFalse(group["all_trials_passed"])
+        self.assertIn("driver-interruption-unclassified-query", group["comparative_issues"])
+
+    def test_first_driver_interruption_does_not_claim_zero_attempts_or_zero_error(self):
+        row, = self.bound_rows(1)
+        row.update(outcome="driver_interrupted", query_started="unknown",
+                   reason="first trial record was truncated")
+        for key in ("first_correct_ms", "both_correct_ms", "verified_open_ms", "actions"):
+            row.pop(key)
+        result = self.strict_cli([row])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        group, = json.loads(result.stdout)["cohorts"]
+        self.assertEqual((group["attempted"], group["failed_attempts"], group["driver_interruptions"]), (0, 0, 1))
+        self.assertIsNone(group["total_attempted"])
+        self.assertIsNone(group["error_rate"])
+        self.assertIsNone(group["known_attempt_error_rate"])
+        self.assertFalse(group["comparative_ready"])
+        self.assertIsNone(group["verified_open_ms"])
+
+    def test_driver_interruption_requires_explicit_uncertainty_without_task_metrics(self):
+        row, = self.bound_rows(1)
+        row.update(outcome="driver_interrupted", query_started="unknown", reason="driver killed")
+        for key in ("first_correct_ms", "both_correct_ms", "verified_open_ms", "actions"):
+            row.pop(key)
+        for change in ({"query_started": True}, {"query_started": False}, {"query_started": None},
+                       {"reason": ""}, {"verified_open_ms": 10}, {"actions": 0}):
+            with self.subTest(change=change):
+                result = self.strict_cli([dict(row, **change)])
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("driver_interrupted", result.stderr)
 
     def test_state_run_and_timing_cohorts_cannot_pool_samples(self):
         for key, value in (("surface", "reused"), ("run_id", "regression-2"),
