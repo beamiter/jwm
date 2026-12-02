@@ -6783,6 +6783,55 @@ mod tests {
     }
 
     #[test]
+    fn mapping_refresh_key_grabs_replace_without_clearing_existing_shortcuts() {
+        use crate::backend::api::KeyOps;
+        use crate::core::controller::WMController;
+
+        struct ReplacementOnlyKeys(RepeatDispatchKeys);
+
+        impl KeyOps for ReplacementOnlyKeys {
+            fn grab_keys(
+                &self,
+                _root: WindowId,
+                _bindings: &[(Mods, u32)],
+            ) -> Result<(), BackendError> {
+                Err(BackendError::Message("policy must call replacement".into()))
+            }
+            fn clear_key_grabs(&self, _root: WindowId) -> Result<(), BackendError> {
+                Err(BackendError::Message(
+                    "refresh must retain unchanged native grabs".into(),
+                ))
+            }
+            fn replace_key_grabs(
+                &self,
+                root: WindowId,
+                bindings: &[(Mods, u32)],
+            ) -> Result<(), BackendError> {
+                self.0.grab_keys(root, bindings)
+            }
+            fn clean_mods(&self, raw: u16) -> Mods {
+                self.0.clean_mods(raw)
+            }
+            fn keysym_from_keycode(&mut self, keycode: u8) -> Result<u32, BackendError> {
+                self.0.keysym_from_keycode(keycode)
+            }
+            fn clear_cache(&mut self) {
+                self.0.clear_cache();
+            }
+        }
+
+        let (mut jwm, mut backend, input, _) = shortcut_passthrough_fixture();
+        backend.key_ops = Box::new(ReplacementOnlyKeys(input.clone()));
+        let expected = jwm.effective_key_grabs();
+        jwm.grabkeys(&mut backend).unwrap();
+        jwm.on_mapping_notify(&mut backend);
+        assert_eq!(
+            *input.key_grabs.lock().unwrap(),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
     fn shortcut_passthrough_first_match_and_leader_use_lock_free_control_identity() {
         let (mut jwm, mut backend, _, _) = shortcut_passthrough_fixture();
         let control = jwm.key_bindings[0].clone();

@@ -22,6 +22,7 @@ const EXPORT_RECORD_BYTES: usize = 512 * 1024;
 #[derive(Default)]
 pub(crate) struct TerminalFocusTrace {
     buffer: Option<Buffer>,
+    raw_keys: bool,
 }
 
 struct Buffer {
@@ -71,21 +72,65 @@ struct Record {
 
 impl TerminalFocusTrace {
     pub(crate) fn from_env() -> Self {
-        Self::new(std::env::var("JWM_TERMINAL_FOCUS_TRACE").as_deref() == Ok("1"))
+        Self::new(
+            std::env::var("JWM_TERMINAL_FOCUS_TRACE").as_deref() == Ok("1"),
+            std::env::var("JWM_TERMINAL_FOCUS_TRACE_RAW_KEYS").as_deref() == Ok("1"),
+        )
     }
 
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, raw_keys: bool) -> Self {
         Self {
             buffer: enabled.then(|| Buffer {
                 records: VecDeque::with_capacity(CAPACITY),
                 total: 0,
                 overwritten: 0,
             }),
+            raw_keys: enabled && raw_keys,
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.buffer.is_some()
+    }
+
+    fn key_event(&self, event: &BackendEvent) -> Option<(&'static str, u64)> {
+        if !self.enabled() {
+            return None;
+        }
+        match event {
+            // Normal diagnostics retain only Alt chords. The private fixture
+            // may explicitly request all keys to diagnose a missing modifier;
+            // otherwise that very failure would be filtered out of the trace.
+            // detail = repeat:bit63 | keycode:bits48..55 | state:bits32..47
+            //          | server_time_ms:bits0..31.
+            BackendEvent::KeyPress {
+                keycode,
+                state,
+                time,
+                repeat,
+            } if self.raw_keys || state & (1 << 3) != 0 => Some((
+                "key-press",
+                (u64::from(*repeat) << 63)
+                    | (u64::from(*keycode) << 48)
+                    | (u64::from(*state) << 32)
+                    | u64::from(*time),
+            )),
+            // X11 adapters do not expose their pre-release modifier mask as
+            // state_after. Bit62 explicitly marks whether that field exists;
+            // zero with bit62 clear means unknown, not "no modifiers".
+            BackendEvent::KeyRelease {
+                keycode,
+                state_after,
+                time,
+            } if self.raw_keys => Some((
+                "key-release",
+                (u64::from(state_after.is_some()) << 62)
+                    | (u64::from(*keycode) << 48)
+                    | (u64::from(state_after.unwrap_or(0)) << 32)
+                    | u64::from(*time),
+            )),
+            _ => None,
+        }
     }
 
     fn push(&mut self, mut record: Record) {
@@ -121,6 +166,7 @@ impl TerminalFocusTrace {
                 records.reverse();
                 serde_json::json!({
                     "schema": 1, "enabled": true, "clock": "CLOCK_MONOTONIC",
+                    "raw_keys": self.raw_keys,
                     "capacity": CAPACITY, "total_events": buffer.total,
                     "overwritten": buffer.overwritten,
                     "export_omitted": buffer.records.len() - records.len(),
@@ -129,6 +175,7 @@ impl TerminalFocusTrace {
             }
             None => serde_json::json!({
                 "schema": 1, "enabled": false, "clock": "CLOCK_MONOTONIC",
+                "raw_keys": false,
                 "capacity": CAPACITY, "total_events": 0, "overwritten": 0,
                 "export_omitted": 0, "records": [],
             }),
@@ -235,20 +282,13 @@ impl Jwm {
         if !self.terminal_focus_trace.enabled() {
             return;
         }
+        if let Some((name, detail)) = self.terminal_focus_trace.key_event(event) {
+            self.trace_terminal_focus(name, None, detail);
+            return;
+        }
         match event {
-            // X11's Mod1/Alt bit: retain modifier chords, not ordinary typing.
-            // detail = repeat:1 | keycode:8 | state:16 | server_time_ms:32.
-            BackendEvent::KeyPress {
-                keycode,
-                state,
-                time,
-                repeat,
-            } if state & (1 << 3) != 0 => {
-                let detail = (u64::from(*repeat) << 63)
-                    | (u64::from(*keycode) << 48)
-                    | (u64::from(*state) << 32)
-                    | u64::from(*time);
-                self.trace_terminal_focus("key-press", None, detail);
+            BackendEvent::MappingNotify => {
+                self.trace_terminal_focus("mapping-notify", None, 0);
             }
             BackendEvent::FocusIn { window } => {
                 self.trace_terminal_focus("focus-in", Some(*window), 0)
@@ -301,8 +341,51 @@ mod tests {
     }
 
     #[test]
+    fn raw_key_opt_in_exposes_missing_modifiers_without_widening_default_scope() {
+        let ordinary = TerminalFocusTrace::new(true, false);
+        let raw = TerminalFocusTrace::new(true, true);
+        let disabled = TerminalFocusTrace::new(false, true);
+        assert_eq!(ordinary.snapshot()["raw_keys"], false);
+        assert_eq!(raw.snapshot()["raw_keys"], true);
+        assert_eq!(disabled.snapshot()["raw_keys"], false);
+        for state in [0, 1, 8, 9] {
+            let event = BackendEvent::KeyPress {
+                keycode: 57,
+                state,
+                time: 1234,
+                repeat: false,
+            };
+            let expected = Some((
+                "key-press",
+                (57_u64 << 48) | (u64::from(state) << 32) | 1234,
+            ));
+            assert_eq!(raw.key_event(&event), expected);
+            assert_eq!(
+                ordinary.key_event(&event),
+                if state & 8 != 0 { expected } else { None }
+            );
+            assert_eq!(disabled.key_event(&event), None);
+        }
+        for state_after in [None, Some(0), Some(9)] {
+            let event = BackendEvent::KeyRelease {
+                keycode: 57,
+                state_after,
+                time: 1235,
+            };
+            let (name, detail) = raw.key_event(&event).unwrap();
+            assert_eq!(name, "key-release");
+            assert_eq!((detail >> 62) & 1, u64::from(state_after.is_some()));
+            assert_eq!((detail >> 48) & 0xff, 57);
+            assert_eq!((detail >> 32) & 0xffff, u64::from(state_after.unwrap_or(0)));
+            assert_eq!(detail & 0xffff_ffff, 1235);
+            assert_eq!(ordinary.key_event(&event), None);
+            assert_eq!(disabled.key_event(&event), None);
+        }
+    }
+
+    #[test]
     fn bounded_trace_retains_order_and_reports_overwrite_without_draining() {
-        let mut trace = TerminalFocusTrace::new(true);
+        let mut trace = TerminalFocusTrace::new(true, false);
         let capacity = trace.buffer.as_ref().unwrap().records.capacity();
         for _ in 0..CAPACITY + 3 {
             trace.push(record());
@@ -347,7 +430,7 @@ mod tests {
             animation_elapsed_us: Some(u64::MAX),
             animation_duration_us: Some(u64::MAX),
         };
-        let mut trace = TerminalFocusTrace::new(true);
+        let mut trace = TerminalFocusTrace::new(true, false);
         for _ in 0..CAPACITY {
             trace.push(Record {
                 terminal: Some(state),

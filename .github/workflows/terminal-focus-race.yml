@@ -74,6 +74,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           shared-key: terminal-focus-${{ matrix.os }}
+          cache-on-failure: true
 
       # The fixture requires tomllib and hashlib.file_digest on both runners.
       - name: Install Python 3.12
@@ -96,7 +97,28 @@ jobs:
             --features backend-x11rb,backend-xcb --lib scratchpad_reveal_tests
           cargo test --locked -p jwm --no-default-features \
             --features backend-x11rb,backend-xcb --lib terminal_focus_trace
+          cargo test --locked -p jwm --no-default-features \
+            --features backend-x11rb,backend-xcb --lib key_grabs
           python3 scripts/test-terminal-exit-x11-harness.py -v
+
+      - name: Materialize the unchanged pre-fix direct input fixture
+        shell: bash
+        run: |
+          reference_commit=3f1ba97411e822eec5bac296a9bf168808c42305
+          reference_blob=6377dc1b9acfe90489ac252454d73350f99e74fc
+          reference_sha256=44d7f52d5ff0e7088c3f34580575f651dc54ed407a60335d85309b1a6da8c963
+          git fetch --no-tags --depth=1 origin "$reference_commit"
+          test "$(git rev-parse "$reference_commit:scripts/test-terminal-exit-x11.py")" = "$reference_blob"
+          reference_fixture=$(mktemp scripts/terminal-focus-reference.XXXXXXXX.py)
+          git show "$reference_commit:scripts/test-terminal-exit-x11.py" > "$reference_fixture"
+          test "$(git hash-object "$reference_fixture")" = "$reference_blob"
+          printf '%s  %s\n' "$reference_sha256" "$reference_fixture" | sha256sum --check
+          {
+            printf 'JWM_FOCUS_REFERENCE_FIXTURE=%s\n' "$reference_fixture"
+            printf 'JWM_FOCUS_REFERENCE_COMMIT=%s\n' "$reference_commit"
+            printf 'JWM_FOCUS_REFERENCE_BLOB=%s\n' "$reference_blob"
+            printf 'JWM_FOCUS_REFERENCE_SHA256=%s\n' "$reference_sha256"
+          } >> "$GITHUB_ENV"
 
       - name: Build one binary for all native arms
         run: |
@@ -115,7 +137,8 @@ jobs:
           def output(*command):
               return subprocess.check_output(command, text=True).strip()
 
-          files = ('target/debug/jwm', 'target/debug/jwm-tool', 'scripts/test-terminal-exit-x11.py')
+          reference_fixture = os.environ['JWM_FOCUS_REFERENCE_FIXTURE']
+          files = ('target/debug/jwm', 'target/debug/jwm-tool', 'scripts/test-terminal-exit-x11.py', reference_fixture)
           report = {
               'source_sha': output('git', 'rev-parse', 'HEAD'),
               'run_id': os.environ['GITHUB_RUN_ID'],
@@ -127,6 +150,12 @@ jobs:
               'pillow': PIL.__version__,
               'features': ['backend-x11rb', 'backend-xcb'],
               'sha256': {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in files},
+              'reference_fixture': {
+                  'path': reference_fixture,
+                  'source_commit': os.environ['JWM_FOCUS_REFERENCE_COMMIT'],
+                  'git_blob': os.environ['JWM_FOCUS_REFERENCE_BLOB'],
+                  'sha256': os.environ['JWM_FOCUS_REFERENCE_SHA256'],
+              },
               'native_packages': output('dpkg-query', '-W', 'xvfb', 'xserver-xephyr', 'libgl1-mesa-dri', 'xdotool'),
           }
           Path('artifacts/terminal-focus/provenance.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -140,14 +169,43 @@ jobs:
           run_arm() {
             local backend=$1 arm=$2
             shift 2
+            local fixture=scripts/test-terminal-exit-x11.py
+            if [[ "$arm" == repro-x11-reference ]]; then
+              fixture=${JWM_FOCUS_REFERENCE_FIXTURE:?reference fixture was not prepared}
+            fi
             local output="artifacts/terminal-focus/$backend-$arm"
             mkdir -p "$output"
             echo "::group::$backend / $arm"
-            if python3 scripts/test-terminal-exit-x11.py --jwm target/debug/jwm \
+            local status=0
+            if python3 "$fixture" --jwm target/debug/jwm \
                 --backend "$backend" --output "$output" "$@" 2>&1 | tee "$output/runner.log"; then
+              :
+            else
+              status=$?
+            fi
+            if [[ "$arm" == repro-x11-reference ]]; then
+              if python3 - "$output/report.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          report = json.loads(Path(sys.argv[1]).read_text())
+          actual = report['fixture_sha256']
+          expected = os.environ['JWM_FOCUS_REFERENCE_SHA256']
+          if actual != expected:
+              raise SystemExit(f'reference fixture mismatch: expected {expected}, got {actual}')
+          print(f'Verified pre-fix reference fixture SHA-256: {actual}')
+          PY
+              then
+                :
+              else
+                status=1
+              fi
+            fi
+            if [[ "$status" == 0 ]]; then
               printf '%s\t%s\tpassed\n' "$backend" "$arm" >> artifacts/terminal-focus/arms.tsv
             else
-              local status=$?
               printf '%s\t%s\tfailed:%s\n' "$backend" "$arm" "$status" >> artifacts/terminal-focus/arms.tsv
               echo "::error::$backend / $arm failed ($status); retaining evidence and attempting remaining arms"
               failed=1
@@ -159,6 +217,8 @@ jobs:
             run_arm "$backend" trace --focus-trace
             run_arm "$backend" repro-ipc --focus-repro --focus-repro-transport ipc
             run_arm "$backend" repro-x11 --focus-repro --focus-repro-transport x11
+            run_arm "$backend" repro-x11-audit --focus-repro --focus-repro-transport x11 --focus-input-audit
+            run_arm "$backend" repro-x11-reference --focus-repro --focus-repro-transport x11
           done
           exit "$failed"
 

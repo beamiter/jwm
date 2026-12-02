@@ -37,6 +37,16 @@ impl KeyOps for BindingAwareKeyOps {
         self.inner.clear_key_grabs(root)
     }
 
+    fn replace_key_grabs(
+        &self,
+        root: WindowId,
+        bindings: &[(Mods, KeySym)],
+    ) -> Result<(), BackendError> {
+        self.inner.replace_key_grabs(root, bindings)?;
+        (self.bindings_changed)(bindings);
+        Ok(())
+    }
+
     fn grab_keyboard(&self, root: WindowId) -> Result<(), BackendError> {
         self.inner.grab_keyboard(root)
     }
@@ -234,5 +244,67 @@ mod binding_observer_tests {
         keys.clear_cache();
         assert_eq!(keys.keysym_from_keycode(42).unwrap(), 42);
         assert_eq!(*snapshot.lock().unwrap(), old);
+    }
+
+    struct ReplacementOnlyKeyOps(TestKeyOps);
+
+    impl KeyOps for ReplacementOnlyKeyOps {
+        fn grab_keys(
+            &self,
+            _root: WindowId,
+            _bindings: &[(Mods, KeySym)],
+        ) -> Result<(), BackendError> {
+            Err(BackendError::Message(
+                "replacement must not use additive fallback".into(),
+            ))
+        }
+
+        fn clear_key_grabs(&self, _root: WindowId) -> Result<(), BackendError> {
+            Err(BackendError::Message(
+                "replacement must retain existing native grabs".into(),
+            ))
+        }
+
+        fn replace_key_grabs(
+            &self,
+            root: WindowId,
+            bindings: &[(Mods, KeySym)],
+        ) -> Result<(), BackendError> {
+            self.0.grab_keys(root, bindings)
+        }
+
+        fn clean_mods(&self, raw: u16) -> Mods {
+            self.0.clean_mods(raw)
+        }
+        fn keysym_from_keycode(&mut self, keycode: u8) -> Result<KeySym, BackendError> {
+            self.0.keysym_from_keycode(keycode)
+        }
+        fn clear_cache(&mut self) {
+            self.0.clear_cache();
+        }
+    }
+
+    #[test]
+    fn replacement_forwards_without_clear_and_publishes_only_successful_updates() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(Mutex::new(Vec::new()));
+        let observed = snapshot.clone();
+        let keys = BindingAwareKeyOps::new(
+            Box::new(ReplacementOnlyKeyOps(TestKeyOps(fail.clone()))),
+            move |bindings| *observed.lock().unwrap() = bindings.to_vec(),
+        );
+        let root = WindowId::from_raw(0);
+        let old = [(Mods::ALT, 1)];
+        let new = [(Mods::ALT | Mods::SHIFT, 2)];
+        keys.replace_key_grabs(root, &old).unwrap();
+        assert_eq!(*snapshot.lock().unwrap(), old);
+        fail.store(true, Ordering::Relaxed);
+        assert!(keys.replace_key_grabs(root, &new).is_err());
+        assert_eq!(*snapshot.lock().unwrap(), old);
+        fail.store(false, Ordering::Relaxed);
+        keys.replace_key_grabs(root, &new).unwrap();
+        assert_eq!(*snapshot.lock().unwrap(), new);
+        keys.replace_key_grabs(root, &[]).unwrap();
+        assert!(snapshot.lock().unwrap().is_empty());
     }
 }

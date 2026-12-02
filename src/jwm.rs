@@ -2148,7 +2148,7 @@ impl Jwm {
 
     fn grabkeys(&mut self, backend: &mut dyn Backend) -> Result<(), Box<dyn std::error::Error>> {
         let root_window = backend.root_window().expect("no root window");
-        backend.key_ops().clear_key_grabs(root_window)?;
+        self.trace_terminal_focus("key-grabs-rebuild-begin", Some(root_window), 0);
         let bindings = self.effective_key_grabs();
         if std::env::var_os("JWM_DEBUG_KEYS").is_some() {
             info!(
@@ -2157,7 +2157,19 @@ impl Jwm {
                 self.shortcut_passthrough_owner.is_some()
             );
         }
-        backend.key_ops().grab_keys(root_window, &bindings)?;
+        if let Err(error) = backend.key_ops().replace_key_grabs(root_window, &bindings) {
+            self.trace_terminal_focus(
+                "key-grabs-rebuild-error",
+                Some(root_window),
+                bindings.len() as u64,
+            );
+            return Err(error.into());
+        }
+        self.trace_terminal_focus(
+            "key-grabs-rebuild-returned",
+            Some(root_window),
+            bindings.len() as u64,
+        );
         Ok(())
     }
 

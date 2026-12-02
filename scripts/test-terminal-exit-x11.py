@@ -131,6 +131,194 @@ class RootCapture:
             self.display = None
 
 
+class XKeyEvent(C.Structure):
+    # Xlib.h ABI; this is a client-side event, not the 32-byte wire layout.
+    _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("send_event", C.c_int),
+                ("display", C.c_void_p), ("window", C.c_ulong), ("root", C.c_ulong),
+                ("subwindow", C.c_ulong), ("time", C.c_ulong), ("x", C.c_int), ("y", C.c_int),
+                ("x_root", C.c_int), ("y_root", C.c_int), ("state", C.c_uint),
+                ("keycode", C.c_uint), ("same_screen", C.c_int)]
+
+
+class XEvent(C.Union):
+    _fields_ = [("type", C.c_int), ("key", XKeyEvent), ("pad", C.c_long * 24)]
+
+
+class XkbState(C.Structure):
+    # Public X11/extensions/XKBstr.h, not xserver's internal XkbStateRec.
+    _fields_ = [("group", C.c_ubyte), ("locked_group", C.c_ubyte),
+                ("base_group", C.c_ushort), ("latched_group", C.c_ushort),
+                ("mods", C.c_ubyte), ("base_mods", C.c_ubyte), ("latched_mods", C.c_ubyte),
+                ("locked_mods", C.c_ubyte), ("compat_state", C.c_ubyte),
+                ("grab_mods", C.c_ubyte), ("compat_grab_mods", C.c_ubyte),
+                ("lookup_mods", C.c_ubyte), ("compat_lookup_mods", C.c_ubyte),
+                ("ptr_buttons", C.c_ushort)]
+
+
+class XModifierKeymap(C.Structure):
+    _fields_ = [("max_keypermod", C.c_int), ("modifiermap", C.POINTER(C.c_ubyte))]
+
+
+def input_event_record(event):
+    if event.type not in (2, 3):
+        return None
+    key = event.key
+    return {"event": "key-press" if event.type == 2 else "key-release",
+            "received_monotonic_ns": time.monotonic_ns(), "server_time_ms": key.time,
+            "window": key.window, "keycode": key.keycode, "state": key.state,
+            "send_event": bool(key.send_event)}
+
+
+class NativeInputAudit:
+    """Explicit controlled-arm observer; never changes focus, maps or grabs.
+
+    These X round trips intentionally belong to a separate audit arm. The
+    original direct-xdotool arm performs no inspection or synchronization.
+    """
+    def __init__(self, display_name):
+        self.lib = C.CDLL(C.util.find_library("X11"))
+        ptr, win = C.c_void_p, C.c_ulong
+        signatures = {
+            "XOpenDisplay": ([C.c_char_p], ptr),
+            "XCloseDisplay": ([ptr], C.c_int),
+            "XDisplayKeycodes": ([ptr, C.POINTER(C.c_int), C.POINTER(C.c_int)], C.c_int),
+            "XGetKeyboardMapping": ([ptr, C.c_ubyte, C.c_int, C.POINTER(C.c_int)], C.POINTER(win)),
+            "XGetModifierMapping": ([ptr], C.POINTER(XModifierKeymap)),
+            "XFreeModifiermap": ([C.POINTER(XModifierKeymap)], C.c_int),
+            "XFree": ([ptr], C.c_int),
+            "XQueryKeymap": ([ptr, C.c_void_p], C.c_int),
+            "XkbGetState": ([ptr, C.c_uint, C.POINTER(XkbState)], C.c_int),
+            "XGetInputFocus": ([ptr, C.POINTER(win), C.POINTER(C.c_int)], C.c_int),
+        }
+        for name, (args, result) in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes, function.restype = args, result
+        self.display = self.lib.XOpenDisplay(display_name.encode())
+        if not self.display:
+            raise RuntimeError("cannot open owned display for input audit")
+        self.report = {"display": display_name, "snapshots": [], "errors": []}
+
+    def observe(self, label):
+        observed = {"label": label, "monotonic_start_ns": time.monotonic_ns()}
+        self.report["snapshots"].append(observed)
+        first, last, width = C.c_int(), C.c_int(), C.c_int()
+        self.lib.XDisplayKeycodes(self.display, C.byref(first), C.byref(last))
+        if not 0 < first.value <= last.value <= 255:
+            raise RuntimeError("invalid server keycode bounds")
+        mapping = self.lib.XGetKeyboardMapping(self.display, first.value, last.value - first.value + 1, C.byref(width))
+        if not mapping:
+            raise RuntimeError("cannot read owned server keyboard map")
+        try:
+            if not 0 < width.value <= 256:
+                raise RuntimeError("invalid server keysyms-per-keycode")
+            keys = []
+            for code in range(first.value, last.value + 1):
+                syms = [mapping[(code - first.value) * width.value + slot] for slot in range(width.value)]
+                if any(sym in (0xffe1, 0xffe9, ord("n"), ord("N")) for sym in syms):
+                    keys.append({"keycode": code, "keysyms": syms})
+            observed["terminal_chord_keymap"] = keys
+        finally:
+            self.lib.XFree(C.cast(mapping, C.c_void_p))
+        modifiers = self.lib.XGetModifierMapping(self.display)
+        if not modifiers:
+            raise RuntimeError("cannot read owned server modifier map")
+        try:
+            count = modifiers.contents.max_keypermod
+            if not 0 < count <= 256:
+                raise RuntimeError("invalid server modifier map width")
+            observed["modifier_keycodes"] = [[modifiers.contents.modifiermap[index * count + column]
+                                               for column in range(count)] for index in range(8)]
+        finally:
+            self.lib.XFreeModifiermap(modifiers)
+        down = (C.c_ubyte * 32)()
+        self.lib.XQueryKeymap(self.display, down)
+        observed["down_keycodes"] = [code for code in range(256) if down[code // 8] & (1 << (code % 8))]
+        state = XkbState()
+        status = self.lib.XkbGetState(self.display, 0x100, C.byref(state))  # XkbUseCoreKbd
+        observed["xkb_status"] = status
+        if status != 0:
+            raise RuntimeError("cannot query owned core XKB state: " + str(status))
+        observed["xkb_state"] = {name: getattr(state, name) for name, _ in XkbState._fields_}
+        focused, revert = C.c_ulong(), C.c_int()
+        self.lib.XGetInputFocus(self.display, C.byref(focused), C.byref(revert))
+        observed["native_focus"] = focused.value
+        observed["monotonic_finish_ns"] = time.monotonic_ns()
+
+    def close(self):
+        if self.display:
+            self.lib.XCloseDisplay(self.display)
+            self.display = None
+
+
+def audited_input(inject, audit, label):
+    """Observe one unchanged dispatch; never replay it or replace its error."""
+    audit.observe(label + ":before")
+    try:
+        result = inject()
+    except BaseException:
+        try:
+            audit.observe(label + ":after-error")
+        except Exception as error:
+            audit.report["errors"].append(type(error).__name__ + ": " + str(error))
+        raise
+    audit.observe(label + ":after")
+    return result
+
+
+def captured_input_command(argv, env, records, label):
+    """Retain warnings even when xdotool reports success; submit exactly once."""
+    record = {"label": label, "argv": list(argv), "display": env.get("DISPLAY"),
+              "monotonic_start_ns": time.monotonic_ns()}
+    records.append(record)
+    def retain(name, value):
+        value = value or b""
+        record[name + "_bytes"] = len(value)
+        record[name] = value[:4096].decode("utf-8", errors="replace")
+        record[name + "_omitted_bytes"] = max(0, len(value) - 4096)
+    try:
+        result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    except subprocess.SubprocessError as error:
+        record["error"] = type(error).__name__ + ": " + str(error)
+        retain("stdout", getattr(error, "stdout", b""))
+        retain("stderr", getattr(error, "stderr", b""))
+        raise
+    else:
+        record["returncode"] = result.returncode
+        retain("stdout", result.stdout)
+        retain("stderr", result.stderr)
+        result.check_returncode()
+        return result.stdout
+    finally:
+        record["monotonic_finish_ns"] = time.monotonic_ns()
+
+
+def drain_input_events(lib, display, records):
+    """Drain a bounded slice of the local Xlib queue without requesting input."""
+    count = 0
+    for _ in range(256):
+        if lib.XEventsQueued(display, 0) == 0:  # QueuedAlready: no server query.
+            break
+        event = XEvent()
+        lib.XNextEvent(display, C.byref(event))
+        item = input_event_record(event)
+        if item is not None:
+            count += 1
+            records.append(item)
+    return count
+
+
+def finish_input_receiver(lib, display, destination, pid, window, records, count):
+    # Cleanup only: collect input arriving during the final 30ms sleep before
+    # exporting. The parent keeps the private X server alive until this file.
+    lib.XSync(display, 0)
+    count += drain_input_events(lib, display, records)
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"pid": pid, "xid": window, "total_events": count,
+                                    "capacity": 256, "overwritten": max(0, count - 256),
+                                    "events": list(records)}) + "\n")
+    temporary.replace(destination)
+
+
 def producer(kind, record, alive):
     """Own the actual mapped X window and publish this exact process's PID."""
     lib = C.CDLL(C.util.find_library("X11"))
@@ -153,8 +341,25 @@ def producer(kind, record, alive):
     display = lib.XOpenDisplay(os.environ["DISPLAY"].encode())
     if not display:
         raise RuntimeError("producer cannot open owned display")
+    input_audit = os.environ.get("JWM_TERMINAL_FOCUS_INPUT_AUDIT") == "1"
+    input_events = deque(maxlen=256)
+    input_count = 0
+    running = True
+    if input_audit:
+        lib.XSelectInput.argtypes = [ptr, win, C.c_long]
+        lib.XEventsQueued.argtypes, lib.XEventsQueued.restype = [ptr, C.c_int], C.c_int
+        lib.XNextEvent.argtypes = [ptr, C.POINTER(XEvent)]
+        def stop(_signum, _frame):
+            nonlocal running
+            running = False
+        signal.signal(signal.SIGTERM, stop)
     color = 0xE02020 if kind == "term" else 0x20D040 if kind == "or" else 0x2040E0
     window = lib.XCreateSimpleWindow(display, lib.XDefaultRootWindow(display), 0, 0, 1280, 800, 0, color, color)
+    if input_audit:
+        # Selection only on this owned producer, with no keyboard/pointer grab.
+        # Use the separate audit arm: selecting key events changes propagation
+        # of ungrabbed keys, so it must not be enabled in the original arm.
+        lib.XSelectInput(display, window, (1 << 0) | (1 << 1))
     atom = lambda value: lib.XInternAtom(display, value.encode(), 0)
     def prop(name, type_name, values):
         data = (C.c_ulong * len(values))(*values)
@@ -178,11 +383,18 @@ def producer(kind, record, alive):
     lib.XSync(display, 0)
     Path(record).write_text(json.dumps({"pid": os.getpid(), "xid": window}))
     try:
-        while Path(alive).exists():
+        while running and Path(alive).exists():
             lib.XClearWindow(display, window)
             lib.XSync(display, 0)
+            if input_audit:
+                # XSync above already consumed server traffic. QueuedAlready
+                # reads only Xlib's local queue: no extra per-event round trip.
+                input_count += drain_input_events(lib, display, input_events)
             time.sleep(0.03)
     finally:
+        if input_audit:
+            destination = Path(record).with_name(Path(record).stem + "-input.json")
+            finish_input_receiver(lib, display, destination, os.getpid(), window, input_events, input_count)
         lib.XCloseDisplay(display)
 
 
@@ -418,11 +630,37 @@ def exercise_focus_transitions(term, background, row, command, toggle, wait, nat
     return observations
 
 
-def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_repro=None):
+def console_report(report):
+    """Keep large trace arrays in the artifact without mutating full evidence."""
+    summary = dict(report)
+    for field, sequence_key in (("focus_journal", "seq"), ("wm_focus_trace", "sequence")):
+        trace = report.get(field)
+        if isinstance(trace, dict) and isinstance(trace.get("records"), list):
+            records = trace["records"]
+            summary[field] = {key: value for key, value in trace.items() if key != "records"}
+            summary[field]["record_summary"] = {
+                "retained": len(records),
+                "first_sequence": records[0].get(sequence_key) if records else None,
+                "last_sequence": records[-1].get(sequence_key) if records else None,
+                "artifact": "report.json#/" + field + "/records",
+            }
+    if isinstance(report.get("input_audit"), dict):
+        audit = report["input_audit"]
+        summary["input_audit"] = {
+            "snapshot_count": len(audit.get("snapshots", [])),
+            "receiver_count": len(audit.get("receivers", [])),
+            "errors": audit.get("errors", []), "artifact": "report.json#/input_audit",
+        }
+    return summary
+
+
+def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_repro=None, focus_input_audit=False):
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="jwm-terminal-exit-"))
     children = FIXTURE.Children()
     capture = None
+    input_audit = None
+    producer_records = []
     env = host_env = None
     socket = host_window = term = None
     primary_error = None
@@ -442,7 +680,7 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
               "fixture_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "limits": ["private software-GL X11 only", "OR included in fixture; consult executed case records; password/session-lock not exercised"],
               "mode": "focus-repro" if focus_repro else "exit-pixels",
-              "focus_trace_enabled": focus_trace}
+              "focus_trace_enabled": focus_trace, "focus_input_audit_enabled": focus_input_audit}
     if focus_repro:
         report["focus_repro_transport"] = focus_repro
         report["limits"] = ["private software-GL X11 focus state sequence only; no pixel coverage claim",
@@ -460,6 +698,11 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
                    DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
         if focus_trace:
             env["JWM_TERMINAL_FOCUS_TRACE"] = "1"
+        if focus_repro == "x11":
+            # Explicit private-fixture diagnostics, never ordinary typing.
+            env["JWM_TERMINAL_FOCUS_TRACE_RAW_KEYS"] = "1"
+        if focus_input_audit:
+            env["JWM_TERMINAL_FOCUS_INPUT_AUDIT"] = "1"
         (work / "config/jwm").mkdir()
         def run(*args, run_env=None):
             return subprocess.check_output(list(map(str, args)), env=run_env or env, stderr=subprocess.PIPE, timeout=15)
@@ -533,6 +776,9 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
                 journal.record("window-observation", window=compact_window(item), producer_pid=producer["pid"])
             return item
         capture = RootCapture(env["DISPLAY"])
+        if focus_input_audit:
+            input_audit = NativeInputAudit(env["DISPLAY"])
+            report["input_audit"] = input_audit.report
         def shot(label, defer=False):
             image = capture.grab()
             report["capture_format"] = capture.metadata
@@ -553,12 +799,19 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             return start, finish
         def repro_toggle():
             journal.record("repro-toggle", transport=focus_repro)
-            if focus_repro == "ipc":
-                command("togglescratchpad", {"cmd": ["term"]})
+            def dispatch():
+                if focus_repro == "ipc":
+                    command("togglescratchpad", {"cmd": ["term"]})
+                else:
+                    # The original direct command stays unchanged in both
+                    # arms. Audit observations surround it; no replay/focus fix.
+                    captured_input_command(
+                        ["xdotool", "key", "--clearmodifiers", "alt+shift+n"], env,
+                        report.setdefault("input_commands", []), journal.case + "/" + journal.phase)
+            if input_audit:
+                audited_input(dispatch, input_audit, journal.case + "/" + journal.phase)
             else:
-                # Direct nested XTEST isolates JWM from the host's Xephyr
-                # focus routing. The original gate above still uses host XTEST.
-                run("xdotool", "key", "--clearmodifiers", "alt+shift+n")
+                dispatch()
         if stacked:
             monitors = query("get_monitors")
             report["monitors"] = monitors
@@ -577,6 +830,7 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
                                              "--producer", "term", "--record", str(term_record), "--alive", str(marker)]})
         term = wait(lambda: json.loads(term_record.read_text()) if term_record.exists() else None, "spawned terminal PID")
         report["producer"] = term
+        producer_records.append(term_record)
         term["id"] = wait(lambda: row(term), "mapped terminal")["id"]
         assert row(term)["pid"] == term["pid"], "scratchpad did not match actual producer PID"
         assert row(term)["is_scratchpad"], "producer not registered as scratchpad"
@@ -652,6 +906,7 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             background = children.spawn([sys.executable, str(Path(__file__).resolve()), "--producer", kind,
                                          "--record", str(record), "--alive", str(marker)], env, work / (kind + ".log"))
             data = wait(lambda: json.loads(record.read_text()) if record.exists() else None, "background producer")
+            producer_records.append(record)
             data["id"] = wait(lambda: row(data), "managed background")["id"]
             command("focus_window", {"id": data["id"]})
             if kind == "pip":
@@ -826,11 +1081,28 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
                     raise RuntimeError("private compositor IPC was not initialized")
                 return FIXTURE.query(socket, "get_terminal_focus_trace")
             trace_error = collect_wm_trace(report, read_wm_trace)
+        if input_audit:
+            cleanup("final-input-audit", lambda: input_audit.observe("final"))
+            cleanup("close-input-audit", input_audit.close)
         if capture:
             cleanup("close-capture", capture.close)
         cleanup("stop-producers", lambda: marker.unlink(missing_ok=True))
         time.sleep(0.08)
+        if input_audit:
+            paths = [record.with_name(record.stem + "-input.json") for record in producer_records]
+            deadline = time.monotonic() + 2
+            # The term producer belongs to JWM, not Children. Keep its X
+            # server alive until the audit export, with a bounded cleanup wait.
+            while any(not path.exists() for path in paths) and time.monotonic() < deadline:
+                time.sleep(0.02)
         cleanup("close-children", children.close)
+        if input_audit:
+            receivers = input_audit.report["receivers"] = []
+            for path in paths:
+                def retain_receiver(path=path):
+                    receivers.append({"file": path.name, **json.loads(path.read_text())})
+                    shutil.copyfile(path, output / path.name)
+                cleanup("retain-" + path.name, retain_receiver)
         cleanup("flush-images", flush_images)
         for log in work.glob("*.log"):
             cleanup("copy-" + log.name, lambda log=log: shutil.copyfile(log, output / log.name))
@@ -839,7 +1111,7 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
         if report["status"] == "passed":
             cleanup("remove-work", lambda: shutil.rmtree(work))
         cleanup("write-report", lambda: (output / "report.json").write_text(json.dumps(report, indent=2) + "\n"))
-        cleanup("print-report", lambda: print(json.dumps(report, indent=2), flush=True))
+        cleanup("print-report", lambda: print(json.dumps(console_report(report), indent=2), flush=True))
         if primary_error is None:
             if trace_error:
                 raise RuntimeError("terminal focus trace validation failed: " + trace_error)
@@ -857,6 +1129,8 @@ def main():
     parser.add_argument("--stacked", action="store_true")
     parser.add_argument("--focus-trace", action="store_true", help="record bounded in-memory focus diagnostics; no additional input synchronization")
     parser.add_argument("--focus-repro", action="store_true", help="run controlled focus transitions instead of the exit pixel gate; implies --focus-trace")
+    parser.add_argument("--focus-input-audit", action="store_true",
+                        help="separate controlled arm: inspect native maps/state and record owned receiver key events")
     parser.add_argument("--focus-repro-transport", choices=("ipc", "x11"), default="ipc",
                         help="production input boundary for --focus-repro (x11 injects directly into the private nested display)")
     parser.add_argument("--producer", choices=("term", "above", "pip", "fullscreen", "or"), help=argparse.SUPPRESS)
@@ -866,6 +1140,8 @@ def main():
     if args.producer:
         producer(args.producer, args.record, args.alive)
         return
+    if args.focus_input_audit and not args.focus_repro:
+        parser.error("--focus-input-audit requires --focus-repro; baseline input is not inspected")
     if args.stacked and args.focus_repro:
         parser.error("--focus-repro uses the single-output fixture; run --stacked separately")
     required = ("Xvfb", "xrandr", "dbus-run-session", "xdotool") if args.stacked else REQUIRED
@@ -888,7 +1164,7 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupted)
     run_case(args.jwm.resolve(), args.backend, args.output.resolve(), args.stacked,
-             args.focus_trace, args.focus_repro_transport if args.focus_repro else None)
+             args.focus_trace, args.focus_repro_transport if args.focus_repro else None, args.focus_input_audit)
 
 
 if __name__ == "__main__":
