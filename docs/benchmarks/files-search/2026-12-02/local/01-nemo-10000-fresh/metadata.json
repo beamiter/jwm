@@ -1,0 +1,44 @@
+{
+  "app": "Nemo",
+  "app_version": "unidentified-package:sha256:c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841",
+  "os": "Debian GNU/Linux 13 (trixie)",
+  "machine": "setup-49c90c4d6866dbd04820",
+  "filesystem": "ext2/ext3",
+  "display": "private-Xvfb-X11-1600x1000x24",
+  "locale": "C.UTF-8",
+  "build": "distribution-release",
+  "recording": "XTEST+AT-SPI+X11 screenshots",
+  "surface": "fresh",
+  "index_state": "on-demand-no-background-index",
+  "os_cache": "unknown",
+  "timeout_ms": 60000,
+  "corpus_file_count": 10000,
+  "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+  "timing_method": "xtest-to-atspi-visible-and-x11-capture-v1",
+  "run_id": "search-20261202T010409Z-b5c141f8",
+  "planned_successes": 30,
+  "max_attempts": 60,
+  "scope": "search-root",
+  "isolation_profile": "/workspace/scratch/8973b78a6cf0/search-local-20261202/01-nemo-10000-fresh/profile",
+  "index_prep_ms": null,
+  "index_prep_reason": "No independently verified index readiness interval; do not infer zero cost.",
+  "application": {
+    "app": "Nemo",
+    "binary": "/usr/bin/nemo",
+    "available": true,
+    "build": "distribution-release",
+    "binary_sha256": "c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841",
+    "package_probe": {
+      "argv": [
+        "dpkg-query",
+        "--show",
+        "--showformat=${Package} ${Version}\\n",
+        "nemo"
+      ],
+      "returncode": 1,
+      "stdout": "",
+      "stderr": "dpkg-query: no packages found matching nemo\n"
+    },
+    "app_version": "unidentified-package:sha256:c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841"
+  }
+}

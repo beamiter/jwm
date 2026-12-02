@@ -1,0 +1,30 @@
+{
+  "app": "jwm-files",
+  "binary": "/workspace/scratch/8973b78a6cf0/jwm/crates/jwm_files/target/release/jwm-files",
+  "manifest": "/workspace/scratch/8973b78a6cf0/search-local-20261202/corpora/10000/manifest.json",
+  "scope_root": "/workspace/scratch/8973b78a6cf0/search-local-20261202/corpora/10000/search-root",
+  "output_dir": "/workspace/scratch/8973b78a6cf0/search-local-20261202/00-jwm-files-10000-fresh",
+  "surface": "fresh",
+  "samples": 30,
+  "max_attempts": 60,
+  "timeout_ms": 60000,
+  "metadata": {
+    "app": "JWM Files",
+    "app_version": "unknown-commit:sha256:257ce8ada7190505d49e6fa02afa4cc7a037e2d9f90c0d7ce28e96725aa983fb",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "machine": "setup-49c90c4d6866dbd04820",
+    "filesystem": "ext2/ext3",
+    "display": "private-Xvfb-X11-1600x1000x24",
+    "locale": "C.UTF-8",
+    "build": "release",
+    "recording": "XTEST+AT-SPI+X11 screenshots",
+    "surface": "fresh",
+    "index_state": "on-demand-no-background-index",
+    "os_cache": "unknown",
+    "timeout_ms": 60000,
+    "corpus_file_count": 10000,
+    "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+    "timing_method": "xtest-to-atspi-visible-and-x11-capture-v1",
+    "run_id": "search-20261202T010409Z-b5c141f8"
+  }
+}

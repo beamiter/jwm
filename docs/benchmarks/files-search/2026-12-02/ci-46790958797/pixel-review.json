@@ -1,0 +1,360 @@
+{
+  "schema": "jwm-search-independent-pixel-review-1",
+  "created_at": "2026-12-02T02:15:17.677482+00:00",
+  "run_id": 46790958797,
+  "source_commit": "26e13eeb5b65f5d56351f7efc0ca89620dd93b53",
+  "reviewed_unique_pngs": 7,
+  "capture_references_covered": 9,
+  "successful_native_observations": 0,
+  "original_outcomes_modified": false,
+  "method": "Direct original-PNG visual review, original RGB pixel decoding and supplementary offline Tesseract 5.5.0 English OCR (--psm 11). Raw OCR output and original PNG hashes are retained. Each unique PNG was reviewed; byte-identical frame references share the same visual review.",
+  "limits": [
+    "Post-hoc saved framebuffer inspection is not physical monitor presentation measurement.",
+    "No OCR or manual finding converts a failed task into a successful observation. OCR misses require manual review and never alter application error counts.",
+    "No verified content-open screenshot or viewer observation exists in this run; no end-to-end percentiles or action comparison are inferred.",
+    "The six pilot outcomes remain five timeouts and one failure. The twelve formal states remain not_run. The old v2 timing method remains diagnostic only."
+  ],
+  "images": [
+    {
+      "sha256": "a0e7a93d4ef38d6871deee9a0b703f6f0e875721ddbf635228689472509a60ec",
+      "representative": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "references": [
+        "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "jtmpjjwm-sp-46790958797/corpora/10000/search-root\n\n(a\n\nQn ¢c\n\nwey\n\na2 | samy | Cexete Oagnam\n\nB12 Clee\n\nprojects/alpha/records/HLESUE-txt\n\nprojects/beta/records /HLBIGE.txt\n\n+-h\n\net\n\nRRER\n\nShlseei\n\n4\n\nET BRT ST\n\nRa\n\n2H\n\ni 82.7 GiB\n\n{SERS 9 BIDAR\n",
+      "ocr_stderr": "Estimating resolution as 165\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete alpha and beta relative paths are readable in the native search results. The current query is visible. No content-viewer observation is present.",
+      "assessment": "visible duplicate results; diagnostic only",
+      "review_region": [
+        0,
+        0,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "f7a8b89525462ddc1380808346ab8f2aec8d2cf20c253019f79b660956a35755",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "f23eeaa1b91f488695c617c34aa770b5451ac580a6e8012c37f007fe587e2045",
+      "representative": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png",
+      "references": [
+        "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "> beta > records\n\nBikPlels.\n\n[w]/Q) cele} my || ate |\n\nes\n\n© content-only.txt\n\n@ =8R\n\n6\n\n0 8a\n\n(Quer\n\nO Bes\n\n> ike\n\n> Gtk BE\n\nBR\n\n°\n\n> © search-root\n\nBaa\n\nR027 10 BYE AACE Ie bytes MARIE SERBS BIRMAIOR\n",
+      "ocr_stderr": "Estimating resolution as 234\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The search dialog has closed. The breadcrumb shows beta / records and the target file is selected. The status says the file was handed to the system application. This framebuffer does not display the synthetic file payload.",
+      "assessment": "native reveal and target selection visible; verified content open absent",
+      "review_region": [
+        180,
+        0,
+        1000,
+        140
+      ],
+      "decoded_region_rgb_sha256": "d8681d89b2edaf0ba359984da1e980d897b09633266b375a7abd37bca7fe0b6a",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "9990ce9e2ab90272f104e0b225371377180ac86606d2924009cfe93f3d3ca97d",
+      "representative": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png",
+      "references": [
+        "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "jtmpjjwm-sp-46790958797/corpora/10000/search-root\n\n(a\n\nQn ¢c\n\nwey\n\nXE\n\nasRan\n\nB12 Clee\n\nprojects/alpha/records/HLESUE-txt\n\nprojects/beta/records /HLBIGE.txt\n\n+-h\n\net\n\nRRER\n\nShlseei\n\n4\n\nET BRT ST\n\nRa\n\n2H\n\ni 82.7 GiB\n\n{SERS 9 BIDAR\n",
+      "ocr_stderr": "Estimating resolution as 165\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "Both complete alpha and beta relative paths are readable in the native search results. The current query is visible. No content-viewer observation is present.",
+      "assessment": "visible duplicate results; diagnostic only",
+      "review_region": [
+        0,
+        0,
+        690,
+        390
+      ],
+      "decoded_region_rgb_sha256": "f7a8b89525462ddc1380808346ab8f2aec8d2cf20c253019f79b660956a35755",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "18fa382ac7835b68c164a83f8db28551c0779517adcd190aa67bc1860c4e4d3b",
+      "representative": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002-failure.png",
+      "references": [
+        "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002-failure.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "> alpha > records\n\nBikPlels.\n\n[w]/Q) cele} my || ate |\n\nce\n\n@ =8R\n\n0 8a\n\n(Quer\n\nO Bes\n\n> ike\n\n> Gtk BE\n\nBR\n\n°\n\n> © search-root\n\nBaa\n\n02.718 BYE ARASKEI7 bytes | MERI HERES BINA\n",
+      "ocr_stderr": "Estimating resolution as 235\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The search dialog has closed. The breadcrumb shows alpha / records and the target file is selected. The status says the file was handed to the system application. This framebuffer does not display the synthetic file payload.",
+      "assessment": "native reveal and target selection visible; verified content open absent",
+      "review_region": [
+        180,
+        0,
+        1000,
+        140
+      ],
+      "decoded_region_rgb_sha256": "1b6659b2ba869ec1739152e83ef983adb82b63bac4969130d1114d372499c8f4",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "b8a2743b6ad053021104ae3f2e3b5984d8dce1fd9fcbdee599022784e124d553",
+      "representative": "pilot/01-nemo-10000-fresh/nemo-fresh-001-failure.png",
+      "references": [
+        "pilot/01-nemo-10000-fresh/nemo-fresh-001-failure.png",
+        "pilot/01-nemo-10000-fresh/nemo-fresh-002-first-and-both.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "File\n\nEdit View Go\n\nBookmarks\n\nHelp\n\n<€\n\n@\n\n4\n\n\\B Search\n\n“/tmp/jwm-sp-46790958797/corpora/10000/search-root\"\n\n»\n\nB\\Q 8B |e B\n\nv\n\nMy Computer\n\nSearch for files: | #382]\n\nS\\|e #\n\nfl Home\n\n[Bi Desktop\n\nSearch content:\n\nSB eB 8B\n\nUU File system\n\nNetwork\n\nName\n\n¥ | Location\n\nRp Network\n\nHES Ot\n\n[tmp/jwm-sp-46790958797 /corpora/10000/search-root/projects/alpha/records\n\nESE. txt\n\n[tmp/jwm-sp-46790958797 /corpora/10000/search-root/projects/beta/records\n\n= 2\n\nB\n\n2 items\n",
+      "ocr_stderr": "Estimating resolution as 129\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The visible filename query and two matching filenames are present. Both Location cells show complete alpha/records and beta/records paths without hiding their distinguishing component. Neither row is selected in this frame.",
+      "assessment": "visible duplicate results; live-table/saved-snapshot adapter failure remains recorded",
+      "review_region": [
+        170,
+        70,
+        1500,
+        250
+      ],
+      "decoded_region_rgb_sha256": "b95a37a548faacef20e49f4ded22081edc50c44e48153f4e3a71fcabc8433ba3",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "7faa1fb88ebd9c458f76096448e1c7d4fa4e37f0a6375bf1dbd750ca9e9e0adc",
+      "representative": "pilot/01-nemo-10000-fresh/nemo-fresh-002-failure.png",
+      "references": [
+        "pilot/01-nemo-10000-fresh/nemo-fresh-002-failure.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "File Edit View Go Bookmarks\n\nHelp\n\nMy Computer\n\nfH Home\n\nSearch for files: | HUBS\n\n=| 5)\n\n[Bi Desktop\n\nSearch content:\n\n5s Bs)\n\nBi File system\n\ny Network\n\nName\n\ny | Location\n\nRp Network\n\nHt\n\nmj\n\nm:\n\norpo!\n\no00¢\n\n‘ch.\n\n‘001\n\nproject:\n\nph\n\ncord\n\nBi\n\n[tmp/jwm-sp-46790958797 /corpora/10000/search-root/projects/beta/records\n\nHES Ot\n\n“HUESGE.txt\" selected (17 bytes)\n",
+      "ocr_stderr": "Estimating resolution as 137\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The visible filename query and complete alpha/records and beta/records Location values are present. The alpha row is selected. This framebuffer does not display the synthetic file payload.",
+      "assessment": "correct native result selected; verified content open absent",
+      "review_region": [
+        170,
+        70,
+        1500,
+        250
+      ],
+      "decoded_region_rgb_sha256": "849f49327fa12c00104603e4df330020f51e89de5fb0717155ea24901e686f96",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    },
+    {
+      "sha256": "d98ccc12863d645c02b642c71a1eb44343063d70af84e4771de4285a2ffa4471",
+      "representative": "pilot/02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+      "references": [
+        "pilot/02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+        "pilot/02-nautilus-10000-fresh/nautilus-fresh-002-failure.png"
+      ],
+      "dimensions": [
+        1600,
+        1000
+      ],
+      "ocr_returncode": 0,
+      "ocr_raw_text": "<\n\n>\n\nHeros oo x\n\n(eae ee\n\nName\n\nMBSE et\n\nE\n\nprojects/beta/records/\n\n“HUBSEE.txt” selected (17 bytes)\n",
+      "ocr_stderr": "Estimating resolution as 202\n",
+      "decoded_rgb_samples": {
+        "(500, 400)": [
+          255,
+          255,
+          255
+        ],
+        "(1000, 700)": [
+          255,
+          255,
+          255
+        ]
+      },
+      "observed_pixels": "The search field visibly contains the requested Chinese query. Both matching filenames and the distinct projects/alpha/records/ and projects/beta/records/ labels are readable. The alpha row is selected. Thus the old adapter reason about query readback does not establish that the query was absent.",
+      "assessment": "query and duplicate results visible; exact Text-interface readback was not confirmed",
+      "review_region": [
+        245,
+        0,
+        1500,
+        220
+      ],
+      "decoded_region_rgb_sha256": "c5f00bb6e7573b4826db5eada65f2194a5adfada558fc15532afefaf7709f3ba",
+      "manual_review_class": "diagnostic only; original outcome unchanged"
+    }
+  ],
+  "common_viewer_failure_logs": [
+    {
+      "path": "pilot/00-jwm-files-10000-fresh/application-240008602378.log",
+      "sha256": "3606bd2f8d015a7c7e63caf3c8a6deebdfb25f2b37925c027faa7a83ad8731ef",
+      "exact_diagnostic": "ImportError: Requiring namespace 'Gdk' version '3.0', but '4.0' is already loaded"
+    },
+    {
+      "path": "pilot/00-jwm-files-10000-fresh/application-260732489250.log",
+      "sha256": "3606bd2f8d015a7c7e63caf3c8a6deebdfb25f2b37925c027faa7a83ad8731ef",
+      "exact_diagnostic": "ImportError: Requiring namespace 'Gdk' version '3.0', but '4.0' is already loaded"
+    },
+    {
+      "path": "pilot/01-nemo-10000-fresh/application-284083558465.log",
+      "sha256": "6a593c395674d338f41f3ae85c7d7843d02f1ab13a480d102c500d9ae745a41c",
+      "exact_diagnostic": "ImportError: Requiring namespace 'Gdk' version '3.0', but '4.0' is already loaded"
+    }
+  ],
+  "jwm_observed_native_reveals": [
+    {
+      "trial": "jwm-files-fresh-001",
+      "trace": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001.trace.json",
+      "trace_sha256": "6e311d760338322e44607b47e9281dfc56e37501a44fe1ebca9574d696e864ce",
+      "observed_relative_path": "projects/beta/records/机房交接.txt",
+      "observed_parent_title": "JWM Files · /tmp/jwm-sp-46790958797/corpora/10000/search-root/projects/beta/records",
+      "selected_row_strings": [
+        "机房交接.txt"
+      ],
+      "search_surface_closed": true
+    },
+    {
+      "trial": "jwm-files-fresh-002",
+      "trace": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002.trace.json",
+      "trace_sha256": "7bbad0072950c81842ca85eba164bf2c5eebed5cffed9cf1e38293de6a80335f",
+      "observed_relative_path": "projects/alpha/records/机房交接.txt",
+      "observed_parent_title": "JWM Files · /tmp/jwm-sp-46790958797/corpora/10000/search-root/projects/alpha/records",
+      "selected_row_strings": [
+        "机房交接.txt"
+      ],
+      "search_surface_closed": true
+    }
+  ],
+  "nautilus_raw_accessibility_trees": [
+    {
+      "path": "pilot/02-nautilus-10000-fresh/nautilus-fresh-001-failure.a11y.json",
+      "sha256": "24c1165c65736243e9146b4085d20cb1ee2a6a8d7011f4e9033d3e18968cfe6d",
+      "observed_title": "Search for “机房交接”",
+      "entry_observation": {
+        "id": 87,
+        "role": "entry",
+        "name": "",
+        "text": "",
+        "editable": true,
+        "children": [
+          88
+        ]
+      }
+    },
+    {
+      "path": "pilot/02-nautilus-10000-fresh/nautilus-fresh-002-failure.a11y.json",
+      "sha256": "185009ac68bbd1f29cd9867f9332995e1317676d4a8c6c5f5a443cc4fdcccf83",
+      "observed_title": "Search for “机房交接”",
+      "entry_observation": {
+        "id": 87,
+        "role": "entry",
+        "name": "",
+        "text": "",
+        "editable": true,
+        "children": [
+          88
+        ]
+      }
+    }
+  ],
+  "nautilus_source_compatibility": {
+    "query_source": "https://github.com/GNOME/nautilus/blob/46.4/src/nautilus-query.c",
+    "query_symbols": [
+      "nautilus_query_set_text: strips and saves the input text, then emits text notify (lines 433-446)",
+      "nautilus_query_to_readable_string: formats the stored query text into the search title (lines 538-545)"
+    ],
+    "editor_source": "https://github.com/GNOME/nautilus/blob/46.4/src/nautilus-query-editor.c",
+    "editor_symbols": [
+      "G_DEFINE_TYPE uses GTK_TYPE_WIDGET (line 83)",
+      "class role is GTK_ACCESSIBLE_ROLE_SEARCH_BOX (line 325)",
+      "editor owns an internal gtk_text_new widget (line 608)"
+    ],
+    "interpretation": "The source explains why the editor container and its text implementation are distinct. Together with the original saved tree and visible query, this supports an adapter readback limitation; it does not establish an application search failure."
+  }
+}

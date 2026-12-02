@@ -1,0 +1,180 @@
+{
+  "schema": "jwm-search-independent-pixel-review-1",
+  "created_at": "2026-12-02T01:48:50.800474+00:00",
+  "artifact_root": "/workspace/scratch/8973b78a6cf0/ci-46786130615/evidence",
+  "reviewed_unique_pngs": 10,
+  "capture_references_covered": 32,
+  "successful_native_observations": 0,
+  "original_outcomes_modified": false,
+  "method": "Direct visual review of all unique original PNGs; identical SHA256 references share the same review. No image editing or OCR inference was used.",
+  "limits": [
+    "Post-hoc framebuffer inspection is not physical monitor presentation measurement.",
+    "The original 18 timeout and 6 unsupported records are preserved; the observations diagnose the adapter/renderer and do not rank application performance.",
+    "GTK4 component SCREEN coordinates in paired trees are all (0,0), despite differing visible widget positions; independent GTK4 source review identified unsupported SCREEN coordinates.",
+    "A black area shown by the conversation image display was withdrawn after direct original-PNG pixel decoding and independent result-region inspection; the benchmark PNGs themselves contain the results."
+  ],
+  "images": [
+    {
+      "sha256": "91db89e7aa9ec3727708f318a7ac389a6bfc8f92084ce8fcea8136c514db4e97",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.png",
+        "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-first-and-both.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable. No result has a selection highlight. Copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established"
+    },
+    {
+      "sha256": "c06e45478ded00e2a2895e09712b347e5abd02afb76d7c6c96278471c0fbb7d5",
+      "representative": "00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png",
+      "references": [
+        "00-jwm-files-10000-fresh/jwm-files-fresh-001-failure.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-002-failure.png",
+        "00-jwm-files-10000-fresh/jwm-files-fresh-003-failure.png",
+        "05-jwm-files-10000-reused/jwm-files-reused-warmup-001-failure.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable. No result has a selection highlight. Copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established"
+    },
+    {
+      "sha256": "30807745c73a57087c747f3312f4a53eeb36368915ecc874693acc4b87226881",
+      "representative": "01-nemo-10000-fresh/nemo-fresh-001-failure.png",
+      "references": [
+        "01-nemo-10000-fresh/nemo-fresh-001-failure.png"
+      ],
+      "observed_pixels": "Two matching filenames are shown, but both Location values end in an ellipsis before alpha/beta. The duplicates are not visually distinguishable from this screenshot. Search content is empty.",
+      "assessment": "needs_manual_review; full AT-SPI text must not substitute for visibly distinguishable paths"
+    },
+    {
+      "sha256": "49e8946bcf036041a34a11f5decfd7171dedad0a84c52cff94c9b9f0e307ff7b",
+      "representative": "01-nemo-10000-fresh/nemo-fresh-002-failure.png",
+      "references": [
+        "01-nemo-10000-fresh/nemo-fresh-002-failure.png",
+        "01-nemo-10000-fresh/nemo-fresh-003-failure.png",
+        "03-nemo-10000-reused/nemo-reused-warmup-001-failure.png"
+      ],
+      "observed_pixels": "Two matching filenames are shown, but both Location values end in an ellipsis before alpha/beta. The duplicates are not visually distinguishable from this screenshot. Search content is empty.",
+      "assessment": "needs_manual_review; full AT-SPI text must not substitute for visibly distinguishable paths"
+    },
+    {
+      "sha256": "3bcd75dc55a73fa087f79a743c722e6080b09abfa337cbae60b7a25ad3aa5edb",
+      "representative": "02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+      "references": [
+        "02-nautilus-10000-fresh/nautilus-fresh-001-failure.png",
+        "02-nautilus-10000-fresh/nautilus-fresh-002-failure.png",
+        "02-nautilus-10000-fresh/nautilus-fresh-003-failure.png",
+        "04-nautilus-10000-reused/nautilus-reused-warmup-001-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-001-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-002-failure.png",
+        "06-nautilus-100000-fresh/nautilus-fresh-003-failure.png",
+        "11-nautilus-100000-reused/nautilus-reused-warmup-001-failure.png"
+      ],
+      "observed_pixels": "The search field is empty and visibly shows a caret. The corpus root still displays dataset and projects folders; the task query was not entered.",
+      "assessment": "search-field adapter did not advance to query submission"
+    },
+    {
+      "sha256": "0599b52144070a5aa22033a8573a0acda3b20e137669b5f4f57fef42e5903975",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable. No result has a selection highlight. Copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established"
+    },
+    {
+      "sha256": "5c79e18340db24b875a279c1eda67b538ff8da60bd1de2d8cdbf835e9a443ae9",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-001-failure.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-001-failure.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable. No result has a selection highlight. Copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established"
+    },
+    {
+      "sha256": "a17ddc9f387ea4cf403d7f2b9800676552ae119bf4b02e24697563dfc3792746",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-003-first-and-both.png",
+        "09-jwm-files-100000-reused/jwm-files-reused-warmup-001-first-and-both.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable in the decoded original PNG. No result has a selection highlight; copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established",
+      "display_chain_correction": {
+        "initial_review_withdrawn": "The conversation image display initially showed a black area; direct decoding of the original PNG and cross-review of its original result region contradict that display. This is not evidence of an application rendering failure.",
+        "original_rgb_samples": {
+          "(200, 200)": [
+            255,
+            255,
+            255
+          ],
+          "(500, 120)": [
+            255,
+            255,
+            255
+          ],
+          "(1000, 700)": [
+            255,
+            255,
+            255
+          ],
+          "(1200, 400)": [
+            255,
+            255,
+            255
+          ]
+        }
+      }
+    },
+    {
+      "sha256": "11644043a4475bc5faa946136106e114d396fd0032a132d9c6186377e54ef6c5",
+      "representative": "07-jwm-files-100000-fresh/jwm-files-fresh-002-failure.png",
+      "references": [
+        "07-jwm-files-100000-fresh/jwm-files-fresh-002-failure.png",
+        "07-jwm-files-100000-fresh/jwm-files-fresh-003-failure.png",
+        "09-jwm-files-100000-reused/jwm-files-reused-warmup-001-failure.png"
+      ],
+      "observed_pixels": "Both complete projects/alpha/records and projects/beta/records result paths are readable in the decoded original PNG. No result has a selection highlight; copy path and reveal-in-folder buttons are disabled.",
+      "assessment": "query results are visible; successful selection/open is not established",
+      "display_chain_correction": {
+        "initial_review_withdrawn": "The conversation image display initially showed a black area; direct decoding of the original PNG and cross-review of its original result region contradict that display. This is not evidence of an application rendering failure.",
+        "original_rgb_samples": {
+          "(200, 200)": [
+            255,
+            255,
+            255
+          ],
+          "(500, 120)": [
+            255,
+            255,
+            255
+          ],
+          "(1000, 700)": [
+            255,
+            255,
+            255
+          ],
+          "(1200, 400)": [
+            255,
+            255,
+            255
+          ]
+        }
+      }
+    },
+    {
+      "sha256": "5dab0b19e28be3e0026611e7ee3c708b5df47d8092afcbe6f708de7d84038156",
+      "representative": "08-nemo-100000-fresh/nemo-fresh-001-failure.png",
+      "references": [
+        "08-nemo-100000-fresh/nemo-fresh-001-failure.png",
+        "08-nemo-100000-fresh/nemo-fresh-002-failure.png",
+        "08-nemo-100000-fresh/nemo-fresh-003-failure.png",
+        "10-nemo-100000-reused/nemo-reused-warmup-001-failure.png"
+      ],
+      "observed_pixels": "Two matching filenames are shown, but both Location values end in an ellipsis before alpha/beta. The duplicates are not visually distinguishable from this screenshot. Search content is empty.",
+      "assessment": "needs_manual_review; full AT-SPI text must not substitute for visibly distinguishable paths"
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "schema": "jwm-search-implementation-scope-1",
+  "reviewed_source": "cb251428cd2c97a6883687f5845ec524307cc91c",
+  "baseline": "edd2bd22b06edad26eb9e7de4a41c1356c818507",
+  "benchmark_commits": [
+    {
+      "commit": "9c628712d310fb4d8bb44fcc531d749207e74612",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml",
+        "crates/jwm_files/tests/profile-search-index.py",
+        "crates/jwm_files/tests/run-search-benchmark.py",
+        "crates/jwm_files/tests/search_benchmark_native.py",
+        "crates/jwm_files/tests/search_benchmark_viewer.py",
+        "crates/jwm_files/tests/summarize-search-trials.py",
+        "crates/jwm_files/tests/test-run-search-benchmark.py",
+        "crates/jwm_files/tests/test-summarize-search-trials.py",
+        "docs/file-workspace-search-benchmark.md"
+      ]
+    },
+    {
+      "commit": "01472baf5e9ef468c494a97d853f101aff8e63a7",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml"
+      ]
+    },
+    {
+      "commit": "26e13eeb5b65f5d56351f7efc0ca89620dd93b53",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml",
+        "crates/jwm_files/tests/audit-search-benchmark.py",
+        "crates/jwm_files/tests/profile-search-index.py",
+        "crates/jwm_files/tests/run-search-benchmark.py",
+        "crates/jwm_files/tests/search_benchmark_native.py",
+        "crates/jwm_files/tests/summarize-search-trials.py",
+        "crates/jwm_files/tests/test-summarize-search-trials.py",
+        "docs/file-workspace-search-benchmark.md"
+      ]
+    },
+    {
+      "commit": "c44aeb086573a57fbd50ec3af1ae03e84256f9c2",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml",
+        "crates/jwm_files/tests/audit-search-benchmark.py",
+        "crates/jwm_files/tests/run-search-benchmark.py",
+        "crates/jwm_files/tests/search_benchmark_native.py",
+        "crates/jwm_files/tests/search_benchmark_viewer.py",
+        "crates/jwm_files/tests/summarize-search-trials.py",
+        "crates/jwm_files/tests/test-summarize-search-trials.py",
+        "docs/file-workspace-search-benchmark.md"
+      ]
+    },
+    {
+      "commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml",
+        "crates/jwm_files/tests/audit-search-benchmark.py",
+        "crates/jwm_files/tests/search_benchmark_native.py",
+        "crates/jwm_files/tests/search_benchmark_viewer.py",
+        "docs/file-workspace-search-benchmark.md"
+      ]
+    },
+    {
+      "commit": "cb251428cd2c97a6883687f5845ec524307cc91c",
+      "changed_paths": [
+        ".github/workflows/file-search-benchmark.yml",
+        "crates/jwm_files/tests/audit-search-benchmark.py",
+        "crates/jwm_files/tests/run-search-benchmark.py",
+        "crates/jwm_files/tests/search_benchmark_native.py",
+        "crates/jwm_files/tests/summarize-search-trials.py",
+        "crates/jwm_files/tests/test-run-search-benchmark.py",
+        "crates/jwm_files/tests/test-search-benchmark-native.py",
+        "crates/jwm_files/tests/test-summarize-search-trials.py",
+        "docs/benchmarks/files-search/2026-12-02/README.md",
+        "docs/file-workspace-search-benchmark.md"
+      ]
+    }
+  ],
+  "all_implementation_changes_within_benchmark_paths": true,
+  "existing_corpus_generator_unchanged": true,
+  "application_runtime_files_changed_by_these_commits": [],
+  "concurrent_unrelated_commits": "Retained in master ancestry; not attributed to this benchmark task.",
+  "scope": "Read-only Git path verification of the six benchmark implementation commits; evidence/report delivery is a subsequent docs-only commit."
+}

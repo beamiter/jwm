@@ -1,0 +1,4327 @@
+{
+  "schema": "jwm-search-selection-geometry-audit-1",
+  "source_run_id": "search-20261202T022423Z-3cb46cd3",
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "scope": "All formal JWM fresh trials; independent check of retained result trees and actual XTEST selection coordinates. Geometry findings qualify evidence, not original outcomes. No PNG/OCR judgement is made.",
+  "criteria": [
+    "Each exact target path must have a showing label with positive on-screen geometry inside its own positive result-row geometry.",
+    "The actual selection click must lie inside exactly the instructed target row and no other result row.",
+    "Use the last retained both-results frame preceding the first result-selection input; record its clock and raw evidence hashes."
+  ],
+  "limitations": [
+    "Passing this geometry check alone does not grant full visual or protocol qualification.",
+    "A copied accessibility label with zero geometry is not a proof that the driver selected by a visibly distinguishable path.",
+    "The original claimed-success statistics remain diagnostic if this check fails.",
+    "An invalid early retained both-results frame does not by itself prove a later click was wrong: later snapshots may exist without their trees being retained. Those cases are categorized separately.",
+    "Positive text/row rectangles and click containment are necessary evidence checks only; passing does not prove text was painted or legible."
+  ],
+  "cohorts": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "file_count": 10000,
+      "original_trials": 33,
+      "counts": {
+        "claimed-success-geometry-ok": 23,
+        "claimed-success-geometry-invalid": 8,
+        "original-non-success-geometry-invalid": 2
+      },
+      "geometry_invalid_claimed_success_trials": [
+        "jwm-files-fresh-004",
+        "jwm-files-fresh-014",
+        "jwm-files-fresh-019",
+        "jwm-files-fresh-022",
+        "jwm-files-fresh-023",
+        "jwm-files-fresh-024",
+        "jwm-files-fresh-028",
+        "jwm-files-fresh-029"
+      ],
+      "trials": [
+        {
+          "trial": "jwm-files-fresh-001",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-001.trace.json",
+          "receipt_sha256": "6cceffc5790f14ad0f28e3561a31a6dafa9ac215edeb60dd45f62296503270de",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.a11y.json",
+          "tree_sha256": "bbb3a8b40c4df58e16399e53e2d18b31d3f987b8a9549b791476bce23b241534",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+          "screenshot_sha256": "9e266e1a758095d6b8bca9530c821313bc578ce2b056682087a8de000325c548",
+          "tree_monotonic_ns": 212486017691,
+          "capture_monotonic_ns": 212499851810,
+          "selection_monotonic_ns": 212500281069,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-002",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-002.trace.json",
+          "receipt_sha256": "e2b0729a0bc7a742714b62a2174b7e086614e21120c19ee0b29543f27855f98b",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.a11y.json",
+          "tree_sha256": "430261f920090cce99b694c53e9d2e114707dd450ced17d36ee66055dbf06107",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png",
+          "screenshot_sha256": "982d00a2943b89eaba135dc99a0663ff45d95f5fb0481fcb0c3032e8106ffab4",
+          "tree_monotonic_ns": 213955278616,
+          "capture_monotonic_ns": 213957191016,
+          "selection_monotonic_ns": 213957350577,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-003",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-003.trace.json",
+          "receipt_sha256": "01cbdd1ce259735abced3aac20a4f06a82ab1690b4138281e91cee7033286fe2",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.a11y.json",
+          "tree_sha256": "5fdbb6dab591d1f46f9ddfb8ba24bd3c6699311d612efc3ba089b225f004e3ca",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 215401161702,
+          "capture_monotonic_ns": 215406959555,
+          "selection_monotonic_ns": 215407120348,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-004",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-004.trace.json",
+          "receipt_sha256": "965a10d4db4da0838f1b3ae0dd8b40fada0fe6b95cc12452518629f8db9752f7",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-004-first-and-both.a11y.json",
+          "tree_sha256": "659e7d0f60524164317054c9c63e26102eb3a89b847f47cb793bf63061a17668",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-004-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 216815629510,
+          "capture_monotonic_ns": 216821507184,
+          "selection_monotonic_ns": 216821681577,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-005",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-005.trace.json",
+          "receipt_sha256": "e1b6e440641acdeb609dbd2e514f6611d7cc2b4565be22378edcaab0a643f58a",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-005-first-and-both.a11y.json",
+          "tree_sha256": "5adef06ecb4bd9a9cc3b90fc6dbd5f5686f69319756657e3c5677830415d2ca1",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-005-first-and-both.png",
+          "screenshot_sha256": "faa62918da285749727e0e21020994de53699f055a52566c541a560689e6e560",
+          "tree_monotonic_ns": 218244924940,
+          "capture_monotonic_ns": 218250916065,
+          "selection_monotonic_ns": 218251106353,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-006",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-006.trace.json",
+          "receipt_sha256": "b5d64770ca4418a561ed0cac393c4754973ad90c7e0763b67e9bd8d85d3e251d",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-006-first-and-both.a11y.json",
+          "tree_sha256": "f72e31f8e9bc817f1eb7685548f052c4f2abda74e17baf3d1f7316d3bb7fd73a",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-006-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 219665329243,
+          "capture_monotonic_ns": 219671324611,
+          "selection_monotonic_ns": 219671520227,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-007",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-007.trace.json",
+          "receipt_sha256": "c803bc9dc0c6db9f4839b2dd37f17a8a1783f92e7d742ca14f25efc837402357",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-007-first-and-both.a11y.json",
+          "tree_sha256": "fb2296fe1d28ee8a22ade43fd430d8484aed4134dd28ad1fc01ea13ab9312ffa",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-007-first-and-both.png",
+          "screenshot_sha256": "faa62918da285749727e0e21020994de53699f055a52566c541a560689e6e560",
+          "tree_monotonic_ns": 221241618747,
+          "capture_monotonic_ns": 221247737061,
+          "selection_monotonic_ns": 221247888580,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-008",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-008.trace.json",
+          "receipt_sha256": "f3f5da2d0fe4e22fd07a255f1fe6a99edeac64e314b0bc49fda7742dd4dcee6b",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-008-first-and-both.a11y.json",
+          "tree_sha256": "12e43dbd143bf6754fe55b5dcefe651337ced68e728900851712f1dd0d6db79a",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-008-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 222703644467,
+          "capture_monotonic_ns": 222709306321,
+          "selection_monotonic_ns": 222709451981,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-009",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-009.trace.json",
+          "receipt_sha256": "b047477d61872db7b0ed2e3d1c02a92340811bf27304cd57a238f47da3dde791",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-009-first-and-both.a11y.json",
+          "tree_sha256": "a670a977deef50b8b2072c4da66a87e94ac5016d9bab7f35d8d5f7adac3a1463",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-009-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 224118468071,
+          "capture_monotonic_ns": 224124597852,
+          "selection_monotonic_ns": 224124776432,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-010",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-010.trace.json",
+          "receipt_sha256": "b87085d75330a9f3ae60c2decfba27e74edf962b9575e9b90f59b4796da98429",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-010-first-and-both.a11y.json",
+          "tree_sha256": "40b12add15c8a5be78af265f8aed852afec7bd2b210598cdc6c8a4fab83a986e",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-010-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 225539493810,
+          "capture_monotonic_ns": 225545131807,
+          "selection_monotonic_ns": 225545283567,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-011",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-011.trace.json",
+          "receipt_sha256": "009f06f7425f019fea0e05b4d7eee719e41ff27d5aecc29d56ebdf7c2aa79258",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-011-first-and-both.a11y.json",
+          "tree_sha256": "23c88fe72f51b504d869d37d0e42e1916093aae40b388f4e1ef7d0290e3e3e0c",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-011-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 226957696720,
+          "capture_monotonic_ns": 226963592848,
+          "selection_monotonic_ns": 226963759330,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-012",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-012.trace.json",
+          "receipt_sha256": "f9b44fd4fe13ebb6a6ddfa46c85ca47e59d8f5c03bdff502582b635a5706e8a6",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-012-first-and-both.a11y.json",
+          "tree_sha256": "f0b8722f887188f9276dee79398d5587793732b2f6842aa8d639117955118e48",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-012-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 228400770337,
+          "capture_monotonic_ns": 228406973096,
+          "selection_monotonic_ns": 228407196731,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-013",
+          "original_outcome": "failed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-013.trace.json",
+          "receipt_sha256": "70f55f02e36a4cef1eb45fc6d6e5b99a2a8281fd7ef47c943bb8489690659974",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-013-first-and-both.a11y.json",
+          "tree_sha256": "13493ec198a7606e66fef92186e7c6348587303d7490de50ee8a904bd5b71543",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-013-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 229819461700,
+          "capture_monotonic_ns": 229825666012,
+          "selection_monotonic_ns": 229825860624,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-014",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-014.trace.json",
+          "receipt_sha256": "a6ffaf7fa43dba6948884143d16d72c16d062ff9be8ef8dd4a855e4b171bba77",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-014-first-and-both.a11y.json",
+          "tree_sha256": "edac0840597320f53fbbfba834ffa12515cb5c42d0533581fa8def63b01ed4b2",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-014-first-and-both.png",
+          "screenshot_sha256": "ceb4eaf25a5dacc404bb3d0d8101359961e2c85967bb94536dd33d6f2694082a",
+          "tree_monotonic_ns": 231083779293,
+          "capture_monotonic_ns": 231089767180,
+          "selection_monotonic_ns": 231089927954,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-015",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-015.trace.json",
+          "receipt_sha256": "c7987058472ba4a8751ac31acdb010b6bd217f92bc9834d06ce261b0a0f24151",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-015-first-and-both.a11y.json",
+          "tree_sha256": "dc2618181f55e4f2523fe26454cceed58dfe37a0499cc594aa46042850f71e33",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-015-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 232500802600,
+          "capture_monotonic_ns": 232506812951,
+          "selection_monotonic_ns": 232506976288,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-016",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-016.trace.json",
+          "receipt_sha256": "d2f0765be0ddc27ed0c7d2bc487eabf077025f511e0c6932a9159570169416e7",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-016-first-and-both.a11y.json",
+          "tree_sha256": "71e7bb04b02b57d6badb3805e5b64f270ce733226cfd117f75259d2ece64f2d5",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-016-first-and-both.png",
+          "screenshot_sha256": "982d00a2943b89eaba135dc99a0663ff45d95f5fb0481fcb0c3032e8106ffab4",
+          "tree_monotonic_ns": 233920582848,
+          "capture_monotonic_ns": 233926538767,
+          "selection_monotonic_ns": 233926723356,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-017",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-017.trace.json",
+          "receipt_sha256": "425d01d496a1b0a511bbb2ff1e87d79567297ffc14cb8082d253c7b37c6a8030",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-017-first-and-both.a11y.json",
+          "tree_sha256": "5d6231e61d7b9e8525876b58104b1416d4229c5e8e252648e616f78e7ae739a3",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-017-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 235358753020,
+          "capture_monotonic_ns": 235364709830,
+          "selection_monotonic_ns": 235364898696,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-018",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-018.trace.json",
+          "receipt_sha256": "2d2166b416e911aae156d3377d87262e3c4f6045cab30644e3f5cc43c73bb8ef",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-018-first-and-both.a11y.json",
+          "tree_sha256": "69dfc0d3a7e4b496241ffe74aae5d3ceba44cd6c25d97d8607ef6392b7ea7eda",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-018-first-and-both.png",
+          "screenshot_sha256": "fc8c1fd846e4c84c2ba801186e1b1a4fa58ebfc36784149a4a9dbe097d821d3e",
+          "tree_monotonic_ns": 236754585258,
+          "capture_monotonic_ns": 236760497280,
+          "selection_monotonic_ns": 236760648849,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-019",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-019.trace.json",
+          "receipt_sha256": "fe4e0d69c5b47de604b0ca72c3762ad79bb3415b7f97347d6e562dc9c6186155",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-019-first-and-both.a11y.json",
+          "tree_sha256": "ca6749515898f5f112c9fa74f3fb9457de7a82b95c9d8e78cd9406773dc6249e",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-019-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 238147579307,
+          "capture_monotonic_ns": 238153348263,
+          "selection_monotonic_ns": 238153520894,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selected-target-allocated-other-duplicate-geometry-invalid"
+        },
+        {
+          "trial": "jwm-files-fresh-020",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-020.trace.json",
+          "receipt_sha256": "01fc616bbe5f90708cc9c5a1f131cce9248e5afece333dae4c5ffb6b0e108a4e",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-020-first-and-both.a11y.json",
+          "tree_sha256": "06a9347e079694caa32b6114aa2eabd4abc5f51e09fe182c14f28f28ce69c3a4",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-020-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 239556893242,
+          "capture_monotonic_ns": 239562858815,
+          "selection_monotonic_ns": 239563072228,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-021",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-021.trace.json",
+          "receipt_sha256": "99f7e9d8a17fb1b8df972ef8caa9c7226c5f4369f5121b5c5fffe6c0b1c95bd6",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-021-first-and-both.a11y.json",
+          "tree_sha256": "14288176345f4dc72278450bcdc89df51bb9eaca5098abebee73a00af524bff0",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-021-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 240960741553,
+          "capture_monotonic_ns": 240966515947,
+          "selection_monotonic_ns": 240966687516,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-022",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-022.trace.json",
+          "receipt_sha256": "c493d228a910348072ca732bf378118ea2725857f625e008947c8a2b13ad6feb",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-022-first-and-both.a11y.json",
+          "tree_sha256": "43f4b8d8744931703a7c2cf0a7472c04cf0068e3d7f815b98e76260b05de8608",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-022-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 242375865190,
+          "capture_monotonic_ns": 242381690070,
+          "selection_monotonic_ns": 242381868580,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-023",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-023.trace.json",
+          "receipt_sha256": "f54cfd9b430ccf4ac0f3c32101e138f98b8adcd378fa519561abbc1d19704e59",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-023-first-and-both.a11y.json",
+          "tree_sha256": "b82b0454cdb9b5e47bf080f27610027d31bc0312bab46f1214f523e65b9955d7",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-023-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 243792674218,
+          "capture_monotonic_ns": 243798323800,
+          "selection_monotonic_ns": 243884345414,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [
+            {
+              "monotonic_ns": 243884144160,
+              "duration_ms": 60.593968,
+              "node_count": 43,
+              "during_task_clock": true
+            }
+          ],
+          "evidence_classification": "early-both-frame-invalid-later-selection-tree-not-retained"
+        },
+        {
+          "trial": "jwm-files-fresh-024",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-024.trace.json",
+          "receipt_sha256": "4f3d56107f2e77a46cb09739cfb2844561d4be8090716c3e78d70c02dc7f36f5",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-024-first-and-both.a11y.json",
+          "tree_sha256": "9e9402ebead83d9e0187d730b366cd64bcccc23f9e25ddf8e1bce025a3e25add",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-024-first-and-both.png",
+          "screenshot_sha256": "fc8c1fd846e4c84c2ba801186e1b1a4fa58ebfc36784149a4a9dbe097d821d3e",
+          "tree_monotonic_ns": 245264677897,
+          "capture_monotonic_ns": 245270709167,
+          "selection_monotonic_ns": 245356112655,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [
+            {
+              "monotonic_ns": 245355893284,
+              "duration_ms": 59.932087,
+              "node_count": 43,
+              "during_task_clock": true
+            }
+          ],
+          "evidence_classification": "early-both-frame-invalid-later-selection-tree-not-retained"
+        },
+        {
+          "trial": "jwm-files-fresh-025",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-025.trace.json",
+          "receipt_sha256": "a3fe1340ffc5dce53eb05b3e314cbbd173a0f5e9f1bec8e2aaafb94b2ed186e2",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-025-first-and-both.a11y.json",
+          "tree_sha256": "3a6a9a983ed56798c066ce730d7f592dd56d1d361ccdae47fb8f99505324393f",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-025-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 246746515365,
+          "capture_monotonic_ns": 246752136394,
+          "selection_monotonic_ns": 246752303516,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-026",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-026.trace.json",
+          "receipt_sha256": "7f6c8890ecba03bb5901032a64ed7eec7ade46a567e36eb3843fbf4a017e9e9d",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-026-first-and-both.a11y.json",
+          "tree_sha256": "9ac8c248bd8508967895c9d80edf43d81f8e3f1d96e5a6eaca4b53702989475f",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-026-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 248178629717,
+          "capture_monotonic_ns": 248184471920,
+          "selection_monotonic_ns": 248184612443,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-027",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-027.trace.json",
+          "receipt_sha256": "a1ee2017f87e8e9c03d54d60e06d39aa2c2cda5bb43a4d7dac474bfb34e75bcc",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-027-first-and-both.a11y.json",
+          "tree_sha256": "e0146fceac1eb3c52ca2e3ef323283b10b3f471815618b92fdfac787e574dd00",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-027-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 249581575186,
+          "capture_monotonic_ns": 249587547867,
+          "selection_monotonic_ns": 249587722591,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-028",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-028.trace.json",
+          "receipt_sha256": "0f435511dcba03335f1ce84f7af66e6aa61d1bfca8ba6b72afa02f96dded54fc",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-028-first-and-both.a11y.json",
+          "tree_sha256": "2eb0f85fa3cbeef846d342cab26e58d97d43cf3906dd050fe6e43afdec742eed",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-028-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 250983065344,
+          "capture_monotonic_ns": 250988630028,
+          "selection_monotonic_ns": 250988795087,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-029",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-029.trace.json",
+          "receipt_sha256": "9d55047efb7da338c7cf1251a06ed84b0ca438ef34e927d24a2ad874b4b72991",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-029-first-and-both.a11y.json",
+          "tree_sha256": "8f65eccd70f321233e0a9a33f6978d7cfb7602179e6b491dbb3af4e671ed0fae",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-029-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 252397640429,
+          "capture_monotonic_ns": 252403618917,
+          "selection_monotonic_ns": 252403791137,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selected-target-allocated-other-duplicate-geometry-invalid"
+        },
+        {
+          "trial": "jwm-files-fresh-030",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-030.trace.json",
+          "receipt_sha256": "0f6b31731f15cc261b2b992cee4d2f31282dd4f845df6b74e7a6a7defc5efa82",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-030-first-and-both.a11y.json",
+          "tree_sha256": "6aab558a4b2d04e788a982dc4752765694cc1a41cdaac777e43a8c637aa286cf",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-030-first-and-both.png",
+          "screenshot_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+          "tree_monotonic_ns": 253802242412,
+          "capture_monotonic_ns": 253807986365,
+          "selection_monotonic_ns": 253808146627,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-031",
+          "original_outcome": "failed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-031.trace.json",
+          "receipt_sha256": "68563f793ae0391e0ea43079fadb4169a29ab232f3732c25a033d71e5d75d9f0",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-031-first-and-both.a11y.json",
+          "tree_sha256": "5110dc061664d6220719c06b71bfc8f07f14183e441b6b2d8803d96121bd8485",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-031-first-and-both.png",
+          "screenshot_sha256": "faa62918da285749727e0e21020994de53699f055a52566c541a560689e6e560",
+          "tree_monotonic_ns": 255215844650,
+          "capture_monotonic_ns": 255222028178,
+          "selection_monotonic_ns": 255222206237,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-032",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-032.trace.json",
+          "receipt_sha256": "f5f8036081fd2946f2de806cb1e0cf030c62a4c0c784c6010005d712770c9650",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-032-first-and-both.a11y.json",
+          "tree_sha256": "64ac7a16673ec899e517a8b277e9c30d59d9b422c5cec9e06e279aee9da19bf5",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-032-first-and-both.png",
+          "screenshot_sha256": "ceb4eaf25a5dacc404bb3d0d8101359961e2c85967bb94536dd33d6f2694082a",
+          "tree_monotonic_ns": 256470852515,
+          "capture_monotonic_ns": 256477280933,
+          "selection_monotonic_ns": 256477459362,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-033",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-033.trace.json",
+          "receipt_sha256": "d6d646dc9b224db02566e2a6c5fe4b3ad0e418721d8d2b38a2a0760925a01940",
+          "tree": "00-jwm-files-10000-fresh/jwm-files-fresh-033-first-and-both.a11y.json",
+          "tree_sha256": "a8817a921ba5ca70e83d5fe5dd9892338d708dd45365cbae10741f0f7b10ce22",
+          "screenshot": "00-jwm-files-10000-fresh/jwm-files-fresh-033-first-and-both.png",
+          "screenshot_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+          "tree_monotonic_ns": 257861878054,
+          "capture_monotonic_ns": 257867691142,
+          "selection_monotonic_ns": 257867847268,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        }
+      ],
+      "evidence_classification_counts": {
+        "retained-both-frame-and-selection-supported": 23,
+        "selection-used-unallocated-four-pixel-row": 6,
+        "selected-target-allocated-other-duplicate-geometry-invalid": 2,
+        "early-both-frame-invalid-later-selection-tree-not-retained": 2
+      },
+      "geometry_supported_claimed_success_targets": {
+        "projects/beta/records/机房交接.txt": 12,
+        "projects/alpha/records/机房交接.txt": 11
+      },
+      "geometry_supported_sample_count_at_least_30": false,
+      "geometry_supported_each_target_count_at_least_15": false,
+      "later_unsaved_snapshot_caveat_trials": [
+        "jwm-files-fresh-023",
+        "jwm-files-fresh-024"
+      ]
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "file_count": 100000,
+      "original_trials": 31,
+      "counts": {
+        "claimed-success-geometry-ok": 27,
+        "claimed-success-geometry-invalid": 3,
+        "original-non-success-geometry-invalid": 1
+      },
+      "geometry_invalid_claimed_success_trials": [
+        "jwm-files-fresh-005",
+        "jwm-files-fresh-011",
+        "jwm-files-fresh-024"
+      ],
+      "trials": [
+        {
+          "trial": "jwm-files-fresh-001",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-001.trace.json",
+          "receipt_sha256": "24cc324c5e51bc885cf4a1ef4f4b5a3dcb002e3b0bf8f7a954759c8f3e870b40",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.a11y.json",
+          "tree_sha256": "87831f6731384d4b19878e51b71c25602d187fa1cabddbab69949c34cf135c04",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png",
+          "screenshot_sha256": "050fb3965fbb13243acdeaa7fe95370da9c11705779a17b14354d1b847ca5be0",
+          "tree_monotonic_ns": 726953525148,
+          "capture_monotonic_ns": 726967480810,
+          "selection_monotonic_ns": 726967888637,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-002",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-002.trace.json",
+          "receipt_sha256": "0ca205a5b3e1f6a2f57b0005e58b6918f2518401d597765d895f4168994fa81a",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.a11y.json",
+          "tree_sha256": "3f309d8ae84577e463c39f38704e3c446fbf9a89c2ffac64cb47089571be0042",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.png",
+          "screenshot_sha256": "e98e9935ce53b7663d604fbfa898c94532fe3cd4d51cbdecbb58b884f494f5d6",
+          "tree_monotonic_ns": 730941283562,
+          "capture_monotonic_ns": 730943210136,
+          "selection_monotonic_ns": 730943356016,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-003",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-003.trace.json",
+          "receipt_sha256": "3af0dba818e575a95265f424462ce14aab2281fcb0f1c7ebbb0b89099ae066a6",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-003-first-and-both.a11y.json",
+          "tree_sha256": "0df6581dfb2bd614306b07fbbfd109e4cb3dab5728dff9ed119fd462d2a6ddd9",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-003-first-and-both.png",
+          "screenshot_sha256": "86903d94460714d95c475f722374805cc23ac44b2a567e2970b0d0e201892488",
+          "tree_monotonic_ns": 735033897239,
+          "capture_monotonic_ns": 735039737670,
+          "selection_monotonic_ns": 735039895950,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-004",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-004.trace.json",
+          "receipt_sha256": "5657faedbbb0440d185b7cf88884fea82519503cc838772a62a3a64ce6d2dbd4",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-004-first-and-both.a11y.json",
+          "tree_sha256": "47bc57c18aea97f46d9762e6e60d42356aa25f67dc2aea256164fb4226c1d727",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-004-first-and-both.png",
+          "screenshot_sha256": "e98e9935ce53b7663d604fbfa898c94532fe3cd4d51cbdecbb58b884f494f5d6",
+          "tree_monotonic_ns": 739080537797,
+          "capture_monotonic_ns": 739086584580,
+          "selection_monotonic_ns": 739086722188,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-005",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-005.trace.json",
+          "receipt_sha256": "971b31f6f95b124da60e019214ae036a5da5a5ba55e423d1bf0fe8b44c9351be",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-005-first-and-both.a11y.json",
+          "tree_sha256": "51c05439b9646cb8150ef3224329772704253e79127a9beab26d87898582df35",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-005-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 743046782721,
+          "capture_monotonic_ns": 743052678737,
+          "selection_monotonic_ns": 743052816265,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selected-target-allocated-other-duplicate-geometry-invalid"
+        },
+        {
+          "trial": "jwm-files-fresh-006",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-006.trace.json",
+          "receipt_sha256": "9329a649c38f564ee988558cff7b8d7511a531d35c5297e823bea2dc54b98e7d",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-006-first-and-both.a11y.json",
+          "tree_sha256": "91492b792614773d48f62bb61fa51cfc7832e2a0ab5685c37ca5160f1e987074",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-006-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 747035441447,
+          "capture_monotonic_ns": 747041017219,
+          "selection_monotonic_ns": 747041141938,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-007",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-007.trace.json",
+          "receipt_sha256": "aa312a11e5f6ab674afec036a99e5fb0eb28863ffb2e1d0caef965b76f40bd11",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-007-first-and-both.a11y.json",
+          "tree_sha256": "bb6b937c7c6c7bf4246601cad29e4710ebf408b92b67d9f2b53b0c5a28d870a8",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-007-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 750968422714,
+          "capture_monotonic_ns": 750974368334,
+          "selection_monotonic_ns": 750974512212,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-008",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-008.trace.json",
+          "receipt_sha256": "ad9b2dfc99f8e088ad6cc92975ad5d18160acac84d56583f6b9af3f5cdc37d54",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-008-first-and-both.a11y.json",
+          "tree_sha256": "93034dc920dd43f579432e3616ae601f130e89832d00e5789375bf212d3b460d",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-008-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 754876695074,
+          "capture_monotonic_ns": 754882736279,
+          "selection_monotonic_ns": 754882885514,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-009",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-009.trace.json",
+          "receipt_sha256": "7c606a2b46c7672d434f7e67bacc8ab147252cd7c3c123119205019be29cf616",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-009-first-and-both.a11y.json",
+          "tree_sha256": "6d82bb08e7243af060ce1c2f151b1e37c10d5ef143e578d94ec82bff8e567cb3",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-009-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 758870813619,
+          "capture_monotonic_ns": 758876830089,
+          "selection_monotonic_ns": 758876985284,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-010",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-010.trace.json",
+          "receipt_sha256": "63d8aef0ae7f61738f4b3fc02db9446a6e6ecf1823bc085b441c5d1feb8c16ca",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-010-first-and-both.a11y.json",
+          "tree_sha256": "c0c10179a6609b2ac63f5151fe64e10f87617100af975905147733e1be238ea8",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-010-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 762731858071,
+          "capture_monotonic_ns": 762737666236,
+          "selection_monotonic_ns": 762737807820,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-011",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-011.trace.json",
+          "receipt_sha256": "324eed086c54893c6cb499ae8f4132e98ad705a77c4cb7b4bddf6716c87f5c2d",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-011-first-and-both.a11y.json",
+          "tree_sha256": "338e85d31364a7b6d4c09e86096d1fa9c50022c4bc206f2d4de2381f6038cd32",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-011-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 766609529343,
+          "capture_monotonic_ns": 766615191735,
+          "selection_monotonic_ns": 766700839396,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [
+            {
+              "monotonic_ns": 766700678683,
+              "duration_ms": 60.319892,
+              "node_count": 43,
+              "during_task_clock": true
+            }
+          ],
+          "evidence_classification": "early-both-frame-invalid-later-selection-tree-not-retained"
+        },
+        {
+          "trial": "jwm-files-fresh-012",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-012.trace.json",
+          "receipt_sha256": "1e0be0d90aebc6b96bb07a7f7e60b704deba44cd4ca484dfe651998b766451ce",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-012-first-and-both.a11y.json",
+          "tree_sha256": "4a2c8fc4702a1eaea7a8e4d8f39dc103e2492f6f4311bcaf78fec72dc8195bab",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-012-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 770681217663,
+          "capture_monotonic_ns": 770686743569,
+          "selection_monotonic_ns": 770686852313,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-013",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-013.trace.json",
+          "receipt_sha256": "04ef5b51c5fad0fdb72e466089a21f4c08d00553b6cb4217905ed428a09d4dcd",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-013-first-and-both.a11y.json",
+          "tree_sha256": "5f5a03fd18049cbe59acbf06f320805038f05d5bfffbcb363af0bee93bd9b923",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-013-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 774623361735,
+          "capture_monotonic_ns": 774628903587,
+          "selection_monotonic_ns": 774629025371,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-014",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-014.trace.json",
+          "receipt_sha256": "92d14a509b1fb32d8c304be0ff7afa35a854950eb520278d2836cd5b8a00993a",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-014-first-and-both.a11y.json",
+          "tree_sha256": "8af9d291529890ba482f51fadc860a4a5d6cb775d748d655da90ced5999a0271",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-014-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 778572696426,
+          "capture_monotonic_ns": 778578355144,
+          "selection_monotonic_ns": 778578490069,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-015",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-015.trace.json",
+          "receipt_sha256": "80650fc3f22712dbce0cd1467c79d003ce5fe9436d5d9070ad64718182c608e3",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-015-first-and-both.a11y.json",
+          "tree_sha256": "64e0c66fa4758960fb6d6e2d00afad09744780b64ad22b1110675fa479026062",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-015-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 782425232639,
+          "capture_monotonic_ns": 782430798064,
+          "selection_monotonic_ns": 782430916804,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-016",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-016.trace.json",
+          "receipt_sha256": "6d4f14c713d663d769c2adb76467c3b035103f105fcdc1a09229d2773c1b89c5",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-016-first-and-both.a11y.json",
+          "tree_sha256": "163643420b01d8037abc3edbedf90a3e29514a4bd1f3934dcb033689abb42dac",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-016-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 786325042763,
+          "capture_monotonic_ns": 786330995644,
+          "selection_monotonic_ns": 786331166643,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-017",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-017.trace.json",
+          "receipt_sha256": "ed6c7b617c56a3c3bd8464177069c57c52dcb1f0644b68d1fab684cb0ee569a4",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-017-first-and-both.a11y.json",
+          "tree_sha256": "baa00d96232fcaad464d97c9e198363101ad9e7a15a2968bb6af83849642e286",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-017-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 790292158933,
+          "capture_monotonic_ns": 790297820964,
+          "selection_monotonic_ns": 790297950370,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-018",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-018.trace.json",
+          "receipt_sha256": "8d55e6b2fae858f3febf97267739d289325641141a34d80ae0c870420321718d",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-018-first-and-both.a11y.json",
+          "tree_sha256": "35f7f4101cec7beea5cbe866d2646dffa80117b95504c0aee67555b2d3244934",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-018-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 794261252926,
+          "capture_monotonic_ns": 794267070382,
+          "selection_monotonic_ns": 794267214310,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-019",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-019.trace.json",
+          "receipt_sha256": "b0c3b2f4ce34abce897a628d52285601e7be8b0c5bef88d893c17fa4b635bbf2",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-019-first-and-both.a11y.json",
+          "tree_sha256": "3bdaa9d07365414703f391ff359b5593d62d84eb1d758d7393e647774d456899",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-019-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 798211164741,
+          "capture_monotonic_ns": 798216816011,
+          "selection_monotonic_ns": 798216941079,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-020",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-020.trace.json",
+          "receipt_sha256": "a292a122508c898f70d8fac38a0fb87c8babbf542835667a94c7930edd6acbf0",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-020-first-and-both.a11y.json",
+          "tree_sha256": "dab3d08ce0702aaa814a1b115b81757778bf83c306c00904bc15f39c98ee2890",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-020-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 802164369013,
+          "capture_monotonic_ns": 802169909472,
+          "selection_monotonic_ns": 802170035243,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-021",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-021.trace.json",
+          "receipt_sha256": "19bf9ae482f35761f60b202b95bbdf8a0944dd14ffc4e25e72d2da4e68d77f26",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-021-first-and-both.a11y.json",
+          "tree_sha256": "21a87149334aa6ce083112e1afdb756a134289a956c22659d44b9d7685505651",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-021-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 806143438571,
+          "capture_monotonic_ns": 806149286465,
+          "selection_monotonic_ns": 806149420425,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-022",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-022.trace.json",
+          "receipt_sha256": "3b4dbac6c0e9e6b73be835f157046904ad9c0d91cf149115c2c095bde4e89f0a",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-022-first-and-both.a11y.json",
+          "tree_sha256": "8616f60ca7c7c916e0b4d53a1892bf44624c250df8fd7e53f24cc56dfcc35822",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-022-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 810145785907,
+          "capture_monotonic_ns": 810151567659,
+          "selection_monotonic_ns": 810151684196,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-023",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-023.trace.json",
+          "receipt_sha256": "77083cf17ec7ee13117cbeb6933210910d91bb5b682cb4273f31d923ff4cf2f9",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-023-first-and-both.a11y.json",
+          "tree_sha256": "1e729f91b417c4479d765b06892b59e920eee5c2d7a0a4261c90e270f76b2617",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-023-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 814120976495,
+          "capture_monotonic_ns": 814126529322,
+          "selection_monotonic_ns": 814126634091,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-024",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-024.trace.json",
+          "receipt_sha256": "23aca2ca5feddba45e6a1a7e8da32d0d2b801e646532cc7c0d4f65b0153aebef",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-024-first-and-both.a11y.json",
+          "tree_sha256": "f0ec73143acf415b46761d98e2a585cc70581990a8593df3610f0497947d3459",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-024-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 818044684648,
+          "capture_monotonic_ns": 818050857141,
+          "selection_monotonic_ns": 818134715902,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [
+            {
+              "monotonic_ns": 818134557213,
+              "duration_ms": 58.534073,
+              "node_count": 43,
+              "during_task_clock": true
+            }
+          ],
+          "evidence_classification": "early-both-frame-invalid-later-selection-tree-not-retained"
+        },
+        {
+          "trial": "jwm-files-fresh-025",
+          "original_outcome": "failed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-025.trace.json",
+          "receipt_sha256": "5ec93af82a90649c12a5fbed8984b6d9ce64c7ced13f0538f984920f2cdfea6a",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-025-first-and-both.a11y.json",
+          "tree_sha256": "38243682b327d3ad59ad9040a32201248c30fa38353fbb55f9710777431523e8",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-025-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 822067634983,
+          "capture_monotonic_ns": 822073528574,
+          "selection_monotonic_ns": 822073675155,
+          "selection_point": [
+            18,
+            109
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                16,
+                107,
+                0,
+                0
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                16,
+                107,
+                4,
+                4
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": false
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt",
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": false,
+          "issues": [
+            "target-path-label-geometry-not-allocated-or-not-contained",
+            "selection-point-not-unique-to-instructed-row"
+          ],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "selection-used-unallocated-four-pixel-row"
+        },
+        {
+          "trial": "jwm-files-fresh-026",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-026.trace.json",
+          "receipt_sha256": "1e7672f24f74a0a2d252fd7508bc33352e96069bf13fb02b15f620bd2ba5bd33",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-026-first-and-both.a11y.json",
+          "tree_sha256": "3b5389481d038489590cc3cca66efef724b00739ad1bfafdf9f237bb2c66bd47",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-026-first-and-both.png",
+          "screenshot_sha256": "050fb3965fbb13243acdeaa7fe95370da9c11705779a17b14354d1b847ca5be0",
+          "tree_monotonic_ns": 825805244347,
+          "capture_monotonic_ns": 825810989683,
+          "selection_monotonic_ns": 825811114652,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-027",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-027.trace.json",
+          "receipt_sha256": "7fbc40b4cd04fbc07349ad913b0dfa64e3273e324b1ddf12bc2608c1c4118b70",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-027-first-and-both.a11y.json",
+          "tree_sha256": "d7a7b95e589b70c8fb3cf47e3747d044b1f2189ddcc3073ce5deb93f0e1e5009",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-027-first-and-both.png",
+          "screenshot_sha256": "d5185fbe79ac3c94392b5dc21faccb8d2d564db64e120e257725c6858334f4ca",
+          "tree_monotonic_ns": 829858684655,
+          "capture_monotonic_ns": 829864628066,
+          "selection_monotonic_ns": 829864774477,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-028",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-028.trace.json",
+          "receipt_sha256": "2b127b56cacac6291b9bd4360c5ef1816373dd2b1e81ad0fb3c656195be170e7",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-028-first-and-both.a11y.json",
+          "tree_sha256": "5ce5aea47785d1bc2b72ff97ad3b9cf93f68973e3c7de4c4bd808c9bd9b9d833",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-028-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 833843769439,
+          "capture_monotonic_ns": 833849487319,
+          "selection_monotonic_ns": 833849592047,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-029",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-029.trace.json",
+          "receipt_sha256": "cf4a26d9d4c32daf44f6bf774a6e2b5452b298fe13dfab549e5bd2ea4cca3cfb",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-029-first-and-both.a11y.json",
+          "tree_sha256": "833dcee1b026b9e0350b1c24c539981f53706f55f1fb270543ea2870f625d724",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-029-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 837829979137,
+          "capture_monotonic_ns": 837835771914,
+          "selection_monotonic_ns": 837835900047,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-030",
+          "original_outcome": "observed",
+          "expected_target": "projects/alpha/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-030.trace.json",
+          "receipt_sha256": "5322b8d728ba4cbcbe2d5f08a79a1a9909cf4ac6012c468f4205facf6bc53e33",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-030-first-and-both.a11y.json",
+          "tree_sha256": "8296e4e519972e5513104e551d54ba53e857cb188aea6f5bc30c56941f1cb8e2",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-030-first-and-both.png",
+          "screenshot_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+          "tree_monotonic_ns": 841800079024,
+          "capture_monotonic_ns": 841805833643,
+          "selection_monotonic_ns": 841805973344,
+          "selection_point": [
+            138,
+            125
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/alpha/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        },
+        {
+          "trial": "jwm-files-fresh-031",
+          "original_outcome": "observed",
+          "expected_target": "projects/beta/records/机房交接.txt",
+          "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-031.trace.json",
+          "receipt_sha256": "63596d39cf440f1e191fb9b210d46bf4f9e66da0f95060ead5a1efe3788b84a3",
+          "tree": "07-jwm-files-100000-fresh/jwm-files-fresh-031-first-and-both.a11y.json",
+          "tree_sha256": "8ad330d57172f980f168c1737842080e35b4f71b57f4cd5cdf6fcb682a9660a1",
+          "screenshot": "07-jwm-files-100000-fresh/jwm-files-fresh-031-first-and-both.png",
+          "screenshot_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+          "tree_monotonic_ns": 845714835073,
+          "capture_monotonic_ns": 845720677444,
+          "selection_monotonic_ns": 845720822864,
+          "selection_point": [
+            138,
+            157
+          ],
+          "target_geometry": {
+            "projects/alpha/records/机房交接.txt": {
+              "label_id": 27,
+              "label_bounds": [
+                18,
+                113,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 26,
+              "row_bounds": [
+                18,
+                109,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            },
+            "projects/beta/records/机房交接.txt": {
+              "label_id": 29,
+              "label_bounds": [
+                18,
+                145,
+                654,
+                20
+              ],
+              "label_showing": true,
+              "row_id": 28,
+              "row_bounds": [
+                18,
+                141,
+                658,
+                32
+              ],
+              "row_showing": true,
+              "path_has_allocated_geometry": true
+            }
+          },
+          "rows_containing_click": [
+            "projects/beta/records/机房交接.txt"
+          ],
+          "geometry_supported": true,
+          "issues": [],
+          "later_snapshot_observations_before_selection": [],
+          "evidence_classification": "retained-both-frame-and-selection-supported"
+        }
+      ],
+      "evidence_classification_counts": {
+        "retained-both-frame-and-selection-supported": 27,
+        "selected-target-allocated-other-duplicate-geometry-invalid": 1,
+        "early-both-frame-invalid-later-selection-tree-not-retained": 2,
+        "selection-used-unallocated-four-pixel-row": 1
+      },
+      "geometry_supported_claimed_success_targets": {
+        "projects/beta/records/机房交接.txt": 13,
+        "projects/alpha/records/机房交接.txt": 14
+      },
+      "geometry_supported_sample_count_at_least_30": false,
+      "geometry_supported_each_target_count_at_least_15": false,
+      "later_unsaved_snapshot_caveat_trials": [
+        "jwm-files-fresh-011",
+        "jwm-files-fresh-024"
+      ]
+    }
+  ],
+  "overall_counts": {
+    "claimed-success-geometry-ok": 50,
+    "claimed-success-geometry-invalid": 11,
+    "original-non-success-geometry-invalid": 3
+  },
+  "all_original_jwm_successes_geometry_supported": false,
+  "independent_full_cohort_qualification": false,
+  "qualification_reason": "Both JWM fresh cohorts have fewer than 30 originally claimed successes supported by the retained both-results geometry; the original comparative_ready claims are not independent protocol qualification.",
+  "evidence_classification_counts": {
+    "retained-both-frame-and-selection-supported": 50,
+    "selection-used-unallocated-four-pixel-row": 7,
+    "selected-target-allocated-other-duplicate-geometry-invalid": 3,
+    "early-both-frame-invalid-later-selection-tree-not-retained": 4
+  }
+}

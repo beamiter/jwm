@@ -1,0 +1,7 @@
+{
+  "schema": "jwm-search-native-smoke-gate-1",
+  "passed": true,
+  "purpose": "two real target opens per app; diagnostic only, excluded from formal samples",
+  "formal_matrix_policy": "run only when every native adapter passed both targets",
+  "runner_exitcode": 1
+}

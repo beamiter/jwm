@@ -1,0 +1,939 @@
+{
+  "schema": "jwm-search-posthoc-visual-and-geometry-review-1",
+  "run_id": 46794398902,
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "original_artifact_modified": false,
+  "source_audit": "independent-audit-reviewed/audit.json",
+  "source_audit_sha256": "cba1eb57c526793ceaa913a7eb8ca19a670367c918a5c447d764903b0fa3d057",
+  "capture_references": 876,
+  "unique_original_pngs": 137,
+  "unique_endpoint_pngs_ocr": 111,
+  "whole_page_ocr_misses": 182,
+  "whole_page_misses_resolved_by_original_pixel_region_ocr": 182,
+  "opened_payload_ocr_supported_references": 307,
+  "manual_full_original_png_representatives": [
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "sha256": "9e266e1a758095d6b8bca9530c821313bc578ce2b056682087a8de000325c548",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png",
+      "sha256": "982d00a2943b89eaba135dc99a0663ff45d95f5fb0481fcb0c3032e8106ffab4",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-003-first-and-both.png",
+      "sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-004-first-and-both.png",
+      "sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-005-first-and-both.png",
+      "sha256": "faa62918da285749727e0e21020994de53699f055a52566c541a560689e6e560",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-014-first-and-both.png",
+      "sha256": "ceb4eaf25a5dacc404bb3d0d8101359961e2c85967bb94536dd33d6f2694082a",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-018-first-and-both.png",
+      "sha256": "fc8c1fd846e4c84c2ba801186e1b1a4fa58ebfc36784149a4a9dbe097d821d3e",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "sha256": "050fb3965fbb13243acdeaa7fe95370da9c11705779a17b14354d1b847ca5be0",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-002-first-and-both.png",
+      "sha256": "e98e9935ce53b7663d604fbfa898c94532fe3cd4d51cbdecbb58b884f494f5d6",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-003-first-and-both.png",
+      "sha256": "86903d94460714d95c475f722374805cc23ac44b2a567e2970b0d0e201892488",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-005-first-and-both.png",
+      "sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-006-first-and-both.png",
+      "sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "07-jwm-files-100000-fresh/jwm-files-fresh-027-first-and-both.png",
+      "sha256": "d5185fbe79ac3c94392b5dc21faccb8d2d564db64e120e257725c6858334f4ca",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-001-first-and-both.png",
+      "sha256": "47e0f08e2ffbd912464f71db7ef734889e2eb3dccab464bceb8c1dbf20dd73c7",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": true
+    },
+    {
+      "source": "pilot/00-jwm-files-10000-fresh/jwm-files-fresh-002-first-and-both.png",
+      "sha256": "f709c85d1c250c61d72df2a74332fabc74bfe6cd0c7c756df471a75c280ebb20",
+      "kind": "first-and-both",
+      "review": "Both full alpha and beta relative paths and the identical Chinese basename are visibly readable without ellipsis in the original PNG. This does not repair an unallocated or ambiguous earlier accessibility/input rectangle.",
+      "prior_pilot_review": true
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-first-and-both.png",
+      "sha256": "1df430677cad17adc38fb2881298c30d8ef9f083e86b401039bc19868ddf6a05",
+      "review": "Both identical filenames and full absolute Location values are visible; no ellipsis.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-001-first-and-both.png",
+      "sha256": "b117e6f5372feecdf4dd5ffe9f3c26fafdec751b627063c5f1c139f7475eee01",
+      "review": "Both identical filenames and full absolute Location values are visible; no ellipsis.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-first-and-both.png",
+      "sha256": "853610f4ffbd7100e8a224d60f84b11ea44b3667b20f554b2f116ef2ed24a39f",
+      "review": "Both identical filenames and complete alpha/beta relative-parent labels are readable. The pale selected row explains the whole-page alpha OCR miss.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-complete-results.png",
+      "sha256": "e3378cfa83207818e167edfd83825d549bebadf6280c8b7e59148c5b7bd7a302",
+      "review": "Both relative-parent labels remain visible; beta is selected.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-002-complete-results.png",
+      "sha256": "3020d4c27e39bca982b63c2bdf05296e880b8eecc0f3d74531afead8291fce86",
+      "review": "Both relative-parent labels remain visible; alpha is selected.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "sha256": "fb8dc466de471e59f4a91c4fa6d9cef0d7daac2b1f6579e701751daff2920437",
+      "review": "Both full Location values are readable; the selected blue row uses white text that region OCR omitted. No clipped alpha/beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "sha256": "6b883df338cf53da828f7ba83cf997b382131a4f41f8897e9fc595ea7fc8dfbd",
+      "review": "Both full Location values are readable; the selected blue row uses white text that region OCR omitted. No clipped alpha/beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-001-complete-results.png",
+      "sha256": "abf5858d37916b88b0cff62072c2cd02d4feee763ec704996b489be8a8f57f11",
+      "review": "Both full Location values are readable; the selected blue row uses white text that region OCR omitted. No clipped alpha/beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "08-nemo-100000-fresh/nemo-fresh-002-complete-results.png",
+      "sha256": "0d76e6fa70a917e270a1cfbd1376f8f87d1933cc801fa1efd575ad68e7598a41",
+      "review": "Both full Location values are readable; the selected blue row uses white text that region OCR omitted. No clipped alpha/beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "00-jwm-files-10000-fresh/jwm-files-fresh-001-opened.png",
+      "sha256": "50f67ab356e35073cfb632f74c233444fe98219344fc73362ef68a14de6d6055",
+      "review": "Actual text handler shows the complete beta-proof-7193 payload and the corresponding absolute beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "01-nemo-10000-fresh/nemo-fresh-001-opened.png",
+      "sha256": "175394b0f2a98bd8d14d30ff8f72ae2a0b20b63594412a4662afa6e329b4cf19",
+      "review": "Actual text handler shows the complete beta-proof-7193 payload and the corresponding absolute beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-001-opened.png",
+      "sha256": "0eb759b85d811e6ea21bcbdea8838d2218d1b5bedcc37517d60510db4d31d11f",
+      "review": "Actual text handler shows the complete beta-proof-7193 payload and the corresponding absolute beta path.",
+      "prior_pilot_review": false
+    },
+    {
+      "source": "02-nautilus-10000-fresh/nautilus-fresh-002-opened.png",
+      "sha256": "56c9ed2ab1404dd3179cb00a588bb457d5f1f6ee6b643716f9fd21fb0812ac48",
+      "review": "Actual text handler shows the complete alpha-proof-4701 payload and the corresponding absolute alpha path.",
+      "prior_pilot_review": false
+    }
+  ],
+  "jwm_all_unique_first_both_pngs_directly_reviewed": 15,
+  "jwm_formal_unique_first_both_pngs_directly_reviewed": 13,
+  "region_ocr_source": "region-ocr/region-ocr-check.json",
+  "region_ocr_source_sha256": "5fb1f24201c75e43d4ecc090df06780d707ea2f4a226269dd3c2e7a924e997cc",
+  "manual_region_resolutions": [
+    {
+      "region_rgb_sha256": "266bdd64bd300cdd8c7a49d505e66eee0824910b238cd32558ae7f2a06a4032b",
+      "representative_original_png": "01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "fb8dc466de471e59f4a91c4fa6d9cef0d7daac2b1f6579e701751daff2920437",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "64b991f4c8daa5ca4a19149566395016ddb3dd0d950651960d8a54b3ab60061c",
+      "representative_original_png": "01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "6b883df338cf53da828f7ba83cf997b382131a4f41f8897e9fc595ea7fc8dfbd",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "685e8e42f4c627c6a20210bc3127fd53106774f2543796ca9a0096d680349af4",
+      "representative_original_png": "08-nemo-100000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "abf5858d37916b88b0cff62072c2cd02d4feee763ec704996b489be8a8f57f11",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "f39a61699754523c257b37b237e46d1ad1b23d8bc8db484f650609337529967c",
+      "representative_original_png": "08-nemo-100000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "0d76e6fa70a917e270a1cfbd1376f8f87d1933cc801fa1efd575ad68e7598a41",
+      "matching_frame_references": 30,
+      "source_phase_counts": {
+        "formal": 30
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": false
+    },
+    {
+      "region_rgb_sha256": "46bdb698c8155719dc57be507c22f2e019263e84da875cdc311dbc2c21fed473",
+      "representative_original_png": "pilot/01-nemo-10000-fresh/nemo-fresh-001-complete-results.png",
+      "representative_sha256": "db0dff18ff5c34df72cf3dd9b17c11a6901e915ce532b7fc4b86300a0cb5fb09",
+      "matching_frame_references": 1,
+      "source_phase_counts": {
+        "pilot": 1
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": true
+    },
+    {
+      "region_rgb_sha256": "184f06912430d49843dffd81741685b45bc53484512c937ca1e11050707fbf84",
+      "representative_original_png": "pilot/01-nemo-10000-fresh/nemo-fresh-002-complete-results.png",
+      "representative_sha256": "f5ef471f6b0410a95ceef533c7021c2f59b4b34d76532765a53b05b010c7c8a3",
+      "matching_frame_references": 1,
+      "source_phase_counts": {
+        "pilot": 1
+      },
+      "resolution": "Both complete alpha/beta parent paths are legible in the original screenshot. The selected blue row has white text omitted by OCR; original pixels and original outcomes are unchanged.",
+      "coverage": "All listed references share the exact decoded region size and RGB pixel hash; the representative original full PNG was manually inspected.",
+      "prior_pilot_review": true
+    }
+  ],
+  "original_claimed_formal_successes": 301,
+  "claimed_formal_successes_with_geometry_evidence_errors": 11,
+  "original_successes_without_current_structural_evidence_errors": 290,
+  "jwm_geometry_supported_counts": {
+    "10000": {
+      "count": 23,
+      "alpha": 11,
+      "beta": 12
+    },
+    "100000": {
+      "count": 27,
+      "alpha": 14,
+      "beta": 13
+    }
+  },
+  "entire_comparison_qualified": false,
+  "qualification_reason": "Two JWM cohorts remain below 30 supported samples and below 15 per target after the 11 independent evidence rejections. No raw outcome is rewritten and this run is not used as the final application comparison.",
+  "rejected_claimed_successes": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-004",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "965a10d4db4da0838f1b3ae0dd8b40fada0fe6b95cc12452518629f8db9752f7",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-004-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-004-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-004-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              18,
+              109
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-014",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "a6ffaf7fa43dba6948884143d16d72c16d062ff9be8ef8dd4a855e4b171bba77",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-014-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              18,
+              109
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-019",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "fe4e0d69c5b47de604b0ca72c3762ad79bb3415b7f97347d6e562dc9c6186155",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-019-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": [
+              18,
+              113,
+              654,
+              20
+            ],
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              18,
+              113,
+              654,
+              20
+            ],
+            "allocated_and_visible": false
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-022",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "c493d228a910348072ca732bf378118ea2725857f625e008947c8a2b13ad6feb",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-022-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": [
+              18,
+              113,
+              654,
+              20
+            ],
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              18,
+              113,
+              654,
+              20
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              18,
+              109
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-023",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "f54cfd9b430ccf4ac0f3c32101e138f98b8adcd378fa519561abbc1d19704e59",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-023-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-023-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-023-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              138,
+              157
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/beta/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-024",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "4f3d56107f2e77a46cb09739cfb2844561d4be8090716c3e78d70c02dc7f36f5",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-024-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-024-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-024-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              138,
+              125
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-028",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "0f435511dcba03335f1ce84f7af66e6aa61d1bfca8ba6b72afa02f96dded54fc",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-028-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": [
+              18,
+              145,
+              654,
+              20
+            ],
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              18,
+              145,
+              654,
+              20
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-028-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-028-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              18,
+              109
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-029",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "9d55047efb7da338c7cf1251a06ed84b0ca438ef34e927d24a2ad874b4b72991",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-029-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        }
+      ]
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-005",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "971b31f6f95b124da60e019214ae036a5da5a5ba55e423d1bf0fe8b44c9351be",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-005-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        }
+      ]
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-011",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "receipt_sha256": "324eed086c54893c6cb499ae8f4132e98ad705a77c4cb7b4bddf6716c87f5c2d",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-011-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": [
+              18,
+              145,
+              654,
+              20
+            ],
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              18,
+              145,
+              654,
+              20
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-011-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-011-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              138,
+              157
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/beta/records/机房交接.txt"
+          }
+        }
+      ]
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-024",
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "receipt_sha256": "23aca2ca5feddba45e6a1a7e8da32d0d2b801e646532cc7c0d4f65b0153aebef",
+      "errors": [
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-024-first-and-both.png",
+            "target": "projects/beta/records/机房交接.txt",
+            "row_id": 28,
+            "row_bounds": null,
+            "path_label_id": 29,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-geometry-unallocated-or-invalid",
+          "detail": {
+            "screenshot": "jwm-files-fresh-024-first-and-both.png",
+            "target": "projects/alpha/records/机房交接.txt",
+            "row_id": 26,
+            "row_bounds": null,
+            "path_label_id": 27,
+            "path_label_bounds": null,
+            "raw_row_bounds": [
+              16,
+              107,
+              4,
+              4
+            ],
+            "raw_path_label_bounds": [
+              16,
+              107,
+              0,
+              0
+            ],
+            "allocated_and_visible": false
+          }
+        },
+        {
+          "code": "jwm-result-frame-has-no-valid-target-label",
+          "detail": "jwm-files-fresh-024-first-and-both.png"
+        },
+        {
+          "code": "jwm-result-click-not-bound-to-unique-target",
+          "detail": {
+            "click_count": 1,
+            "point": [
+              138,
+              125
+            ],
+            "hit_targets": [],
+            "expected_target": "projects/alpha/records/机房交接.txt"
+          }
+        }
+      ]
+    }
+  ],
+  "limits": [
+    "Offline OCR and manual image inspection are post-hoc evidence checks, not physical display timing.",
+    "Every original opened payload was OCR-supported and independently bound to actual byte hashes, but that does not repair the 11 invalid selection/first-both geometry chains.",
+    "Pixel-region equality is stated explicitly; no claim is made that every whole PNG was manually inspected.",
+    "Pilot six and component sixty are separate phases and do not fill formal sample deficits.",
+    "Three original recorded failures were automation selection races stopped before content open; eleven geometry-rejected successes are not eleven wrong-content opens."
+  ]
+}

@@ -1,0 +1,37 @@
+# JWM Files / Nemo / Nautilus search benchmark
+
+These results describe the saved environment and task only. No SOTA or physical monitor presentation claim is made.
+
+Run: `search-20261202T012213Z-0a6ae888`. Planned successful observations per state: **30**.
+
+Unfinished scheduled states (no completed state report yet): none.
+
+| App | Files | Surface | Recorded / attempted / passed | Error rate | First P50 / P95 (ms) | Both P50 / P95 (ms) | Open P50 / P95 (ms) | Actions P50 / P95 | Index prep P50 / P95 (ms) | Formal sample | Status |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| JWM Files | 10000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | 269.525 / 275.183 | no | timeout=3 |
+| Nemo | 10000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | N/A | no | timeout=3 |
+| Nautilus | 10000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | N/A | no | timeout=3 |
+| Nemo | 10000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+| Nautilus | 10000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+| JWM Files | 10000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+| Nautilus | 100000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | N/A | no | timeout=3 |
+| JWM Files | 100000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | 2413.938 / 2423.914 | no | timeout=3 |
+| Nemo | 100000 | fresh | 3 / 3 / 0 | 100.00% | N/A | N/A | N/A | N/A | N/A | no | timeout=3 |
+| JWM Files | 100000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+| Nemo | 100000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+| Nautilus | 100000 | reused | 1 / 0 / 0 | N/A | N/A | N/A | N/A | N/A | N/A | no | unsupported=1 |
+
+## Interpretation
+
+- P50 is the median; P95 uses nearest rank. Latencies and action counts include successful trials only. All failures remain in JSONL and the attempted-query error-rate denominator.
+- Unsupported and not-run states are excluded from the error-rate denominator. No attempted query means N/A, never 0%.
+- A formal sample requires 30 successful observed trials and at least 15 successes for each duplicate. This sample qualification does not erase failures; the complete-run exit status still reports them.
+- Timing starts at scoped-search input dispatch and includes automation, AT-SPI polling and X11 capture overhead. It does not measure physical monitor presentation or human deliberation.
+- Fresh/reused describe the search surface, not OS cache. OS cache is unknown; no global cache dropping is performed.
+- The private session bus exposes only accessibility activation services. External Tracker/miner services are excluded. Apps may still build their own in-process filename index; implementations are not assumed equivalent.
+- Index preparation is null unless independently measured. On-demand work remains in query latency; an unobservable component is not reported as zero.
+- Corpus generation, application startup/focus, and initial surface preparation are outside the search interval and retained as setup evidence.
+
+## Evidence
+
+See `index.json`, `schedule.json`, `hardware.json`, `preflight.json`, `applications.json`, each state's metadata/trials/summary, and each referenced trace and screenshot. Receipt hash checking establishes file integrity, not visual interpretation.

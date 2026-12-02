@@ -1,0 +1,26 @@
+{
+  "schema": "jwm-search-index-profile-1",
+  "file_count": 100000,
+  "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+  "test_binary_sha256": "79f5039704c1729a058017d30f6d922bf177250e8e9807b9256f5115444d042f",
+  "planned_per_mode": 30,
+  "modes": [
+    "attach"
+  ],
+  "os_cache": "unknown",
+  "index_state": "fresh-process-no-reusable-index",
+  "clock": "Rust Instant inside existing index_worker::tests::search_build_breakdown",
+  "scope": "component diagnostic; excludes input, paint, result selection and content open",
+  "mode_order": "rotate starting mode each repetition; no system cache dropping",
+  "cohorts": [
+    {
+      "mode": "attach",
+      "attempted": 30,
+      "passed": 30,
+      "failed": 0,
+      "p50_ms": 2296.0095,
+      "p95_ms": 2493.171,
+      "has_30_valid_observations": true
+    }
+  ]
+}

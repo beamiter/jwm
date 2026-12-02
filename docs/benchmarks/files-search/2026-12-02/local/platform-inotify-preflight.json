@@ -1,0 +1,14 @@
+{
+  "available": true,
+  "watch_id": 1,
+  "epoll_ready": true,
+  "event_bytes": 32,
+  "received_create_event": true,
+  "max_user_watches": 80485,
+  "max_user_instances": 128,
+  "max_queued_events": 16384,
+  "rlimit_nofile": [
+    16384,
+    16384
+  ]
+}

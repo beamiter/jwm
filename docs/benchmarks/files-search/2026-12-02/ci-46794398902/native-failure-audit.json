@@ -1,0 +1,2108 @@
+{
+  "schema": "jwm-native-failure-audit-1",
+  "run_id": 46794398902,
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "raw_evidence_modified": false,
+  "geometry_replay": "screen bounds supplied in memory from the corresponding original PNG header; original JSON unchanged",
+  "retained_failed_trials": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-013",
+      "original_outcome": "failed",
+      "original_reason": "RuntimeError: native reveal closed in a different visible parent folder",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": null,
+      "actual_opened_sha256": null,
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-013.trace.json",
+      "receipt_sha256": "70f55f02e36a4cef1eb45fc6d6e5b99a2a8281fd7ef47c943bb8489690659974",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-013-first-and-both.a11y.json",
+      "both_tree_sha256": "13493ec198a7606e66fef92186e7c6348587303d7490de50ee8a904bd5b71543",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-013-first-and-both.png",
+      "both_png_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 229825860624,
+      "observed_parent_after_reveal": "JWM Files · /tmp/jwm-sb-46794398902/corpora/10000/search-root/projects/alpha/records",
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-031",
+      "original_outcome": "failed",
+      "original_reason": "RuntimeError: native reveal closed in a different visible parent folder",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": null,
+      "actual_opened_sha256": null,
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-031.trace.json",
+      "receipt_sha256": "68563f793ae0391e0ea43079fadb4169a29ab232f3732c25a033d71e5d75d9f0",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-031-first-and-both.a11y.json",
+      "both_tree_sha256": "5110dc061664d6220719c06b71bfc8f07f14183e441b6b2d8803d96121bd8485",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-031-first-and-both.png",
+      "both_png_sha256": "faa62918da285749727e0e21020994de53699f055a52566c541a560689e6e560",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 255222206237,
+      "observed_parent_after_reveal": "JWM Files · /tmp/jwm-sb-46794398902/corpora/10000/search-root/projects/alpha/records",
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-025",
+      "original_outcome": "failed",
+      "original_reason": "RuntimeError: native reveal closed in a different visible parent folder",
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": null,
+      "actual_opened_sha256": null,
+      "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-025.trace.json",
+      "receipt_sha256": "5ec93af82a90649c12a5fbed8984b6d9ce64c7ced13f0538f984920f2cdfea6a",
+      "both_tree": "07-jwm-files-100000-fresh/jwm-files-fresh-025-first-and-both.a11y.json",
+      "both_tree_sha256": "38243682b327d3ad59ad9040a32201248c30fa38353fbb55f9710777431523e8",
+      "both_png": "07-jwm-files-100000-fresh/jwm-files-fresh-025-first-and-both.png",
+      "both_png_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 822073675155,
+      "observed_parent_after_reveal": "JWM Files · /tmp/jwm-sb-46794398902/corpora/100000/search-root/projects/alpha/records",
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    }
+  ],
+  "observed_trials_with_insufficient_saved_geometry": [
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-004",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-004.trace.json",
+      "receipt_sha256": "965a10d4db4da0838f1b3ae0dd8b40fada0fe6b95cc12452518629f8db9752f7",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-004-first-and-both.a11y.json",
+      "both_tree_sha256": "659e7d0f60524164317054c9c63e26102eb3a89b847f47cb793bf63061a17668",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-004-first-and-both.png",
+      "both_png_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 216821681577,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-014",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-014.trace.json",
+      "receipt_sha256": "a6ffaf7fa43dba6948884143d16d72c16d062ff9be8ef8dd4a855e4b171bba77",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-014-first-and-both.a11y.json",
+      "both_tree_sha256": "edac0840597320f53fbbfba834ffa12515cb5c42d0533581fa8def63b01ed4b2",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-014-first-and-both.png",
+      "both_png_sha256": "ceb4eaf25a5dacc404bb3d0d8101359961e2c85967bb94536dd33d6f2694082a",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            18,
+            141,
+            658,
+            32
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": true,
+          "row_bounds": [
+            18,
+            141,
+            658,
+            32
+          ]
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 231089927954,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-019",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": "projects/beta/records/机房交接.txt",
+      "actual_opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-019.trace.json",
+      "receipt_sha256": "fe4e0d69c5b47de604b0ca72c3762ad79bb3415b7f97347d6e562dc9c6186155",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-019-first-and-both.a11y.json",
+      "both_tree_sha256": "ca6749515898f5f112c9fa74f3fb9457de7a82b95c9d8e78cd9406773dc6249e",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-019-first-and-both.png",
+      "both_png_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                18,
+                113,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            18,
+            141,
+            658,
+            32
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": true,
+          "row_bounds": [
+            18,
+            141,
+            658,
+            32
+          ]
+        }
+      ],
+      "selection_point": [
+        138,
+        157
+      ],
+      "selection_monotonic_ns": 238153520894,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-022",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-022.trace.json",
+      "receipt_sha256": "c493d228a910348072ca732bf378118ea2725857f625e008947c8a2b13ad6feb",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-022-first-and-both.a11y.json",
+      "both_tree_sha256": "43f4b8d8744931703a7c2cf0a7472c04cf0068e3d7f815b98e76260b05de8608",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-022-first-and-both.png",
+      "both_png_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                18,
+                113,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            18,
+            141,
+            658,
+            32
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": true,
+          "row_bounds": [
+            18,
+            141,
+            658,
+            32
+          ]
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 242381868580,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-023",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": "projects/beta/records/机房交接.txt",
+      "actual_opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-023.trace.json",
+      "receipt_sha256": "f54cfd9b430ccf4ac0f3c32101e138f98b8adcd378fa519561abbc1d19704e59",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-023-first-and-both.a11y.json",
+      "both_tree_sha256": "b82b0454cdb9b5e47bf080f27610027d31bc0312bab46f1214f523e65b9955d7",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-023-first-and-both.png",
+      "both_png_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        138,
+        157
+      ],
+      "selection_monotonic_ns": 243884345414,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-024",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-024.trace.json",
+      "receipt_sha256": "4f3d56107f2e77a46cb09739cfb2844561d4be8090716c3e78d70c02dc7f36f5",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-024-first-and-both.a11y.json",
+      "both_tree_sha256": "9e9402ebead83d9e0187d730b366cd64bcccc23f9e25ddf8e1bce025a3e25add",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-024-first-and-both.png",
+      "both_png_sha256": "fc8c1fd846e4c84c2ba801186e1b1a4fa58ebfc36784149a4a9dbe097d821d3e",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        138,
+        125
+      ],
+      "selection_monotonic_ns": 245356112655,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-028",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-028.trace.json",
+      "receipt_sha256": "0f435511dcba03335f1ce84f7af66e6aa61d1bfca8ba6b72afa02f96dded54fc",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-028-first-and-both.a11y.json",
+      "both_tree_sha256": "2eb0f85fa3cbeef846d342cab26e58d97d43cf3906dd050fe6e43afdec742eed",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-028-first-and-both.png",
+      "both_png_sha256": "d25aec61c6949dc076826a124e0122ce4ded93fd862a0fec8d601bc67441423c",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        18,
+        109
+      ],
+      "selection_monotonic_ns": 250988795087,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "00-jwm-files-10000-fresh",
+      "trial": "jwm-files-fresh-029",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": "projects/beta/records/机房交接.txt",
+      "actual_opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+      "receipt": "00-jwm-files-10000-fresh/jwm-files-fresh-029.trace.json",
+      "receipt_sha256": "9d55047efb7da338c7cf1251a06ed84b0ca438ef34e927d24a2ad874b4b72991",
+      "both_tree": "00-jwm-files-10000-fresh/jwm-files-fresh-029-first-and-both.a11y.json",
+      "both_tree_sha256": "8f65eccd70f321233e0a9a33f6978d7cfb7602179e6b491dbb3af4e671ed0fae",
+      "both_png": "00-jwm-files-10000-fresh/jwm-files-fresh-029-first-and-both.png",
+      "both_png_sha256": "17faf3a4b3d9271f2289331397c02bd9e7f8d09c99a7621c1ebd3e0d6f02b9ea",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            18,
+            141,
+            658,
+            32
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": true,
+          "row_bounds": [
+            18,
+            141,
+            658,
+            32
+          ]
+        }
+      ],
+      "selection_point": [
+        138,
+        157
+      ],
+      "selection_monotonic_ns": 252403791137,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-005",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": "projects/beta/records/机房交接.txt",
+      "actual_opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+      "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-005.trace.json",
+      "receipt_sha256": "971b31f6f95b124da60e019214ae036a5da5a5ba55e423d1bf0fe8b44c9351be",
+      "both_tree": "07-jwm-files-100000-fresh/jwm-files-fresh-005-first-and-both.a11y.json",
+      "both_tree_sha256": "51c05439b9646cb8150ef3224329772704253e79127a9beab26d87898582df35",
+      "both_png": "07-jwm-files-100000-fresh/jwm-files-fresh-005-first-and-both.png",
+      "both_png_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            18,
+            141,
+            658,
+            32
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": true,
+          "row_bounds": [
+            18,
+            141,
+            658,
+            32
+          ]
+        }
+      ],
+      "selection_point": [
+        138,
+        157
+      ],
+      "selection_monotonic_ns": 743052816265,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-011",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/beta/records/机房交接.txt",
+      "actual_opened_path": "projects/beta/records/机房交接.txt",
+      "actual_opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+      "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-011.trace.json",
+      "receipt_sha256": "324eed086c54893c6cb499ae8f4132e98ad705a77c4cb7b4bddf6716c87f5c2d",
+      "both_tree": "07-jwm-files-100000-fresh/jwm-files-fresh-011-first-and-both.a11y.json",
+      "both_tree_sha256": "338e85d31364a7b6d4c09e86096d1fa9c50022c4bc206f2d4de2381f6038cd32",
+      "both_png": "07-jwm-files-100000-fresh/jwm-files-fresh-011-first-and-both.png",
+      "both_png_sha256": "5825cec1ca67c2f3c101420313ec372925dcea225eef179dea789d23ce764125",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                18,
+                145,
+                654,
+                20
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        138,
+        157
+      ],
+      "selection_monotonic_ns": 766700839396,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    },
+    {
+      "state": "07-jwm-files-100000-fresh",
+      "trial": "jwm-files-fresh-024",
+      "original_outcome": "observed",
+      "original_reason": null,
+      "expected_target": "projects/alpha/records/机房交接.txt",
+      "actual_opened_path": "projects/alpha/records/机房交接.txt",
+      "actual_opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+      "receipt": "07-jwm-files-100000-fresh/jwm-files-fresh-024.trace.json",
+      "receipt_sha256": "23aca2ca5feddba45e6a1a7e8da32d0d2b801e646532cc7c0d4f65b0153aebef",
+      "both_tree": "07-jwm-files-100000-fresh/jwm-files-fresh-024-first-and-both.a11y.json",
+      "both_tree_sha256": "f0ec73143acf415b46761d98e2a585cc70581990a8593df3610f0497947d3459",
+      "both_png": "07-jwm-files-100000-fresh/jwm-files-fresh-024-first-and-both.png",
+      "both_png_sha256": "43e003c2be27afabcf3e63bddfdd2d3fea8031929c76f5d279693a182431ee0a",
+      "geometry": [
+        {
+          "path": "projects/alpha/records/机房交接.txt",
+          "click_node_id": 26,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/alpha/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 27,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        },
+        {
+          "path": "projects/beta/records/机房交接.txt",
+          "click_node_id": 28,
+          "click_bounds": [
+            16,
+            107,
+            4,
+            4
+          ],
+          "path_source": "projects/beta/records/机房交接.txt",
+          "path_nodes": [
+            {
+              "id": 29,
+              "bounds": [
+                16,
+                107,
+                0,
+                0
+              ]
+            }
+          ],
+          "ready": false,
+          "reason": "result row has no allocated text-sized geometry"
+        }
+      ],
+      "selection_point": [
+        138,
+        125
+      ],
+      "selection_monotonic_ns": 818134715902,
+      "observed_parent_after_reveal": null,
+      "pixel_review": {
+        "method": "original result-list rectangle [16,107,674,336], nearest-neighbor 3x, tesseract eng psm6; original files unchanged",
+        "ocr_text": "projects/alpha/records/#, Ee 3e#8. txt\nprojects/beta/records/HL Re 3ete-txt\n",
+        "alpha_and_beta_visible_in_pixels": true
+      }
+    }
+  ],
+  "failure_attribution": "All three retained failures clicked (18,109) using overlapping 4x4 placeholder rows and 0x0 path labels; native reveal then showed alpha while the instruction requested beta. The driver stopped before opening content. This proves an automation selection/layout race; it does not establish a native search or reveal defect.",
+  "reused_surface_audit": [
+    {
+      "state": "03-nemo-10000-reused",
+      "independent_warmups": 1,
+      "warmup_outcome": "observed",
+      "application_pid": 15297,
+      "native_window": "6291499",
+      "formal_trials": 30,
+      "verified_distinct_completed_resets": 30,
+      "checks": [
+        {
+          "trial": "nemo-reused-001",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5189515
+        },
+        {
+          "trial": "nemo-reused-002",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5081290
+        },
+        {
+          "trial": "nemo-reused-003",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5644307
+        },
+        {
+          "trial": "nemo-reused-004",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5071713
+        },
+        {
+          "trial": "nemo-reused-005",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5023600
+        },
+        {
+          "trial": "nemo-reused-006",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5382833
+        },
+        {
+          "trial": "nemo-reused-007",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5242170
+        },
+        {
+          "trial": "nemo-reused-008",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5337694
+        },
+        {
+          "trial": "nemo-reused-009",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5309173
+        },
+        {
+          "trial": "nemo-reused-010",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5138426
+        },
+        {
+          "trial": "nemo-reused-011",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5092423
+        },
+        {
+          "trial": "nemo-reused-012",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5307299
+        },
+        {
+          "trial": "nemo-reused-013",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5356583
+        },
+        {
+          "trial": "nemo-reused-014",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5097191
+        },
+        {
+          "trial": "nemo-reused-015",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4834650
+        },
+        {
+          "trial": "nemo-reused-016",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4875792
+        },
+        {
+          "trial": "nemo-reused-017",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5158761
+        },
+        {
+          "trial": "nemo-reused-018",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4910678
+        },
+        {
+          "trial": "nemo-reused-019",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4900152
+        },
+        {
+          "trial": "nemo-reused-020",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4928043
+        },
+        {
+          "trial": "nemo-reused-021",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5252826
+        },
+        {
+          "trial": "nemo-reused-022",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5197422
+        },
+        {
+          "trial": "nemo-reused-023",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5113850
+        },
+        {
+          "trial": "nemo-reused-024",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5144051
+        },
+        {
+          "trial": "nemo-reused-025",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5153516
+        },
+        {
+          "trial": "nemo-reused-026",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4997263
+        },
+        {
+          "trial": "nemo-reused-027",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5068541
+        },
+        {
+          "trial": "nemo-reused-028",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4982931
+        },
+        {
+          "trial": "nemo-reused-029",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4822642
+        },
+        {
+          "trial": "nemo-reused-030",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/10000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4882638
+        }
+      ]
+    },
+    {
+      "state": "04-nautilus-10000-reused",
+      "independent_warmups": 1,
+      "warmup_outcome": "observed",
+      "application_pid": 18014,
+      "native_window": "6291460",
+      "formal_trials": 30,
+      "verified_distinct_completed_resets": 30,
+      "checks": [
+        {
+          "trial": "nautilus-reused-001",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4992151
+        },
+        {
+          "trial": "nautilus-reused-002",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4950708
+        },
+        {
+          "trial": "nautilus-reused-003",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5264051
+        },
+        {
+          "trial": "nautilus-reused-004",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5273186
+        },
+        {
+          "trial": "nautilus-reused-005",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5116768
+        },
+        {
+          "trial": "nautilus-reused-006",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4972741
+        },
+        {
+          "trial": "nautilus-reused-007",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5078861
+        },
+        {
+          "trial": "nautilus-reused-008",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5007302
+        },
+        {
+          "trial": "nautilus-reused-009",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4997818
+        },
+        {
+          "trial": "nautilus-reused-010",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4809483
+        },
+        {
+          "trial": "nautilus-reused-011",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4834773
+        },
+        {
+          "trial": "nautilus-reused-012",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 6130872
+        },
+        {
+          "trial": "nautilus-reused-013",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4880110
+        },
+        {
+          "trial": "nautilus-reused-014",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5122747
+        },
+        {
+          "trial": "nautilus-reused-015",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4733988
+        },
+        {
+          "trial": "nautilus-reused-016",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4951246
+        },
+        {
+          "trial": "nautilus-reused-017",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4803803
+        },
+        {
+          "trial": "nautilus-reused-018",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4847780
+        },
+        {
+          "trial": "nautilus-reused-019",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4812450
+        },
+        {
+          "trial": "nautilus-reused-020",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5180916
+        },
+        {
+          "trial": "nautilus-reused-021",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4922425
+        },
+        {
+          "trial": "nautilus-reused-022",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4730536
+        },
+        {
+          "trial": "nautilus-reused-023",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4967922
+        },
+        {
+          "trial": "nautilus-reused-024",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4917897
+        },
+        {
+          "trial": "nautilus-reused-025",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5001031
+        },
+        {
+          "trial": "nautilus-reused-026",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5030667
+        },
+        {
+          "trial": "nautilus-reused-027",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5109105
+        },
+        {
+          "trial": "nautilus-reused-028",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4984496
+        },
+        {
+          "trial": "nautilus-reused-029",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5273514
+        },
+        {
+          "trial": "nautilus-reused-030",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4918716
+        }
+      ]
+    },
+    {
+      "state": "10-nemo-100000-reused",
+      "independent_warmups": 1,
+      "warmup_outcome": "observed",
+      "application_pid": 34986,
+      "native_window": "6291499",
+      "formal_trials": 30,
+      "verified_distinct_completed_resets": 30,
+      "checks": [
+        {
+          "trial": "nemo-reused-001",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4871934
+        },
+        {
+          "trial": "nemo-reused-002",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4697810
+        },
+        {
+          "trial": "nemo-reused-003",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5073959
+        },
+        {
+          "trial": "nemo-reused-004",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5558612
+        },
+        {
+          "trial": "nemo-reused-005",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5368900
+        },
+        {
+          "trial": "nemo-reused-006",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5378830
+        },
+        {
+          "trial": "nemo-reused-007",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4981856
+        },
+        {
+          "trial": "nemo-reused-008",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5011199
+        },
+        {
+          "trial": "nemo-reused-009",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5041235
+        },
+        {
+          "trial": "nemo-reused-010",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5262699
+        },
+        {
+          "trial": "nemo-reused-011",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5356861
+        },
+        {
+          "trial": "nemo-reused-012",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5020803
+        },
+        {
+          "trial": "nemo-reused-013",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4684615
+        },
+        {
+          "trial": "nemo-reused-014",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 4875514
+        },
+        {
+          "trial": "nemo-reused-015",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5340918
+        },
+        {
+          "trial": "nemo-reused-016",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5482142
+        },
+        {
+          "trial": "nemo-reused-017",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5087525
+        },
+        {
+          "trial": "nemo-reused-018",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5201336
+        },
+        {
+          "trial": "nemo-reused-019",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5223680
+        },
+        {
+          "trial": "nemo-reused-020",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5239785
+        },
+        {
+          "trial": "nemo-reused-021",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5219894
+        },
+        {
+          "trial": "nemo-reused-022",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5725344
+        },
+        {
+          "trial": "nemo-reused-023",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5290371
+        },
+        {
+          "trial": "nemo-reused-024",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5324933
+        },
+        {
+          "trial": "nemo-reused-025",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5476082
+        },
+        {
+          "trial": "nemo-reused-026",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5309490
+        },
+        {
+          "trial": "nemo-reused-027",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5592318
+        },
+        {
+          "trial": "nemo-reused-028",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5281587
+        },
+        {
+          "trial": "nemo-reused-029",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5177970
+        },
+        {
+          "trial": "nemo-reused-030",
+          "valid": true,
+          "reset_input_method": "atspi-editable-text",
+          "reset_title": "Search in \"/tmp/jwm-sb-46794398902/corpora/100000/search-root\"",
+          "reset_window": "6291499",
+          "reset_before_task_ns": 5335750
+        }
+      ]
+    },
+    {
+      "state": "11-nautilus-100000-reused",
+      "independent_warmups": 1,
+      "warmup_outcome": "observed",
+      "application_pid": 39797,
+      "native_window": "6291460",
+      "formal_trials": 30,
+      "verified_distinct_completed_resets": 30,
+      "checks": [
+        {
+          "trial": "nautilus-reused-001",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5061613
+        },
+        {
+          "trial": "nautilus-reused-002",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5561370
+        },
+        {
+          "trial": "nautilus-reused-003",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5216149
+        },
+        {
+          "trial": "nautilus-reused-004",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5377572
+        },
+        {
+          "trial": "nautilus-reused-005",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5097198
+        },
+        {
+          "trial": "nautilus-reused-006",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5311292
+        },
+        {
+          "trial": "nautilus-reused-007",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5459521
+        },
+        {
+          "trial": "nautilus-reused-008",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5040058
+        },
+        {
+          "trial": "nautilus-reused-009",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5006464
+        },
+        {
+          "trial": "nautilus-reused-010",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4792576
+        },
+        {
+          "trial": "nautilus-reused-011",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4920351
+        },
+        {
+          "trial": "nautilus-reused-012",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5001899
+        },
+        {
+          "trial": "nautilus-reused-013",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5154184
+        },
+        {
+          "trial": "nautilus-reused-014",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4982429
+        },
+        {
+          "trial": "nautilus-reused-015",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5578807
+        },
+        {
+          "trial": "nautilus-reused-016",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5066101
+        },
+        {
+          "trial": "nautilus-reused-017",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5362069
+        },
+        {
+          "trial": "nautilus-reused-018",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5548210
+        },
+        {
+          "trial": "nautilus-reused-019",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5279483
+        },
+        {
+          "trial": "nautilus-reused-020",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5401588
+        },
+        {
+          "trial": "nautilus-reused-021",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 4978077
+        },
+        {
+          "trial": "nautilus-reused-022",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5120193
+        },
+        {
+          "trial": "nautilus-reused-023",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5099059
+        },
+        {
+          "trial": "nautilus-reused-024",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5313456
+        },
+        {
+          "trial": "nautilus-reused-025",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5364517
+        },
+        {
+          "trial": "nautilus-reused-026",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5240494
+        },
+        {
+          "trial": "nautilus-reused-027",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5418814
+        },
+        {
+          "trial": "nautilus-reused-028",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5216851
+        },
+        {
+          "trial": "nautilus-reused-029",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5630377
+        },
+        {
+          "trial": "nautilus-reused-030",
+          "valid": true,
+          "reset_input_method": "native-search-window-title",
+          "reset_title": "Search for “jwm-benchmark-absent-reset”",
+          "reset_window": "6291460",
+          "reset_before_task_ns": 5228129
+        }
+      ]
+    }
+  ],
+  "new_measurements_claimed": false
+}

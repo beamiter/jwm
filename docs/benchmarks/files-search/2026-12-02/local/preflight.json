@@ -1,0 +1,75 @@
+{
+  "schema": "jwm-search-preflight-1",
+  "checks": [
+    {
+      "name": "Xvfb",
+      "available": true,
+      "path": "/usr/bin/Xvfb"
+    },
+    {
+      "name": "xvfb-run",
+      "available": true,
+      "path": "/usr/bin/xvfb-run"
+    },
+    {
+      "name": "dbus-run-session",
+      "available": true,
+      "path": "/usr/bin/dbus-run-session"
+    },
+    {
+      "name": "dbus-daemon",
+      "available": true,
+      "path": "/usr/bin/dbus-daemon"
+    },
+    {
+      "name": "xdotool",
+      "available": true,
+      "path": "/usr/bin/xdotool"
+    },
+    {
+      "name": "xclip",
+      "available": true,
+      "path": "/usr/bin/xclip"
+    },
+    {
+      "name": "update-desktop-database",
+      "available": true,
+      "path": "/usr/bin/update-desktop-database"
+    },
+    {
+      "name": "gsettings",
+      "available": true,
+      "path": "/usr/bin/gsettings"
+    },
+    {
+      "name": "system-python-gi-atspi",
+      "available": false,
+      "probe": {
+        "argv": [
+          "/usr/bin/python3",
+          "-c",
+          "import json,gi\ngi.require_version('Gtk','3.0')\ngi.require_version('Gdk','3.0')\ngi.require_version('Atspi','2.0')\nfrom gi.repository import Gtk,Gdk,Atspi\nimport pyatspi\nprint(json.dumps({'Gtk':'.'.join(str(v) for v in (Gtk.MAJOR_VERSION,Gtk.MINOR_VERSION,Gtk.MICRO_VERSION)),\n 'Atspi':'2.0','pyatspi':getattr(pyatspi,'__version__','imported')}))\n"
+        ],
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\n    gi.require_version('Gtk','3.0')\n    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^\n  File \"/usr/lib/python3/dist-packages/gi/__init__.py\", line 125, in require_version\n    raise ValueError('Namespace %s not available for version %s' %\n                     (namespace, version))\nValueError: Namespace Gtk not available for version 3.0\n"
+      }
+    },
+    {
+      "name": "a11y-bus-service",
+      "available": true,
+      "path": "/usr/share/dbus-1/services/org.a11y.Bus.service"
+    },
+    {
+      "name": "private-unix-socket",
+      "available": false,
+      "errno": 1,
+      "reason": "[Errno 1] Operation not permitted"
+    }
+  ],
+  "ready": false,
+  "missing": [
+    "system-python-gi-atspi",
+    "private-unix-socket"
+  ]
+}

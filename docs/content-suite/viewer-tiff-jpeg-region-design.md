@@ -2,7 +2,7 @@
 
 日期：2026-12-02（北京时间）。状态：**设计与验收协议，尚未实现的新能力不得视为已通过验收**。
 
-区域代码核查基线：[`edd2bd22b06edad26eb9e7de4a41c1356c818507`](https://github.com/beamiter/jwm/commit/edd2bd22b06edad26eb9e7de4a41c1356c818507)。提交前同步并复核 `master` [`26e13eeb5b65f5d56351f7efc0ca89620dd93b53`](https://github.com/beamiter/jwm/commit/26e13eeb5b65f5d56351f7efc0ca89620dd93b53)；新增内容为 Files 搜索验收与 X11 终端聚焦诊断，未改变本专项的 Viewer/图像解码基线。本专项定义后续设计，不引入 TIFF/JPEG 新解码实现，也不更改现有依赖或资源限制。本方案延续 [Visible source regions](../../crates/jwm_apps/src/viewer/REGION_RENDERING.md)，并为后续独立实现提供决策、接口、预算和放行条件。
+区域代码核查基线：[`edd2bd22b06edad26eb9e7de4a41c1356c818507`](https://github.com/beamiter/jwm/commit/edd2bd22b06edad26eb9e7de4a41c1356c818507)。发布整合基线为 `master` [`98a51a0aeebb3133d4599108bd3d991aa8171701`](https://github.com/beamiter/jwm/commit/98a51a0aeebb3133d4599108bd3d991aa8171701)，包含并发的 Files 搜索验收、原始证据及 X11 焦点修复；这些变更未改变本专项的 Viewer/图像解码基线。本专项定义后续设计，不引入 TIFF/JPEG 新解码实现，也不更改现有依赖或资源限制。本方案延续 [Visible source regions](../../crates/jwm_apps/src/viewer/REGION_RENDERING.md)，并为后续独立实现提供决策、接口、预算和放行条件。
 
 ## 1. 技术决策
 
@@ -43,11 +43,24 @@ SOTA 在本专项中的含义是：**能力如实报告、首次代价可解释�
 
 必须保留以下证据限定：
 
-- 这是 BMP/PNM 的历史结果；本次没有运行新 TIFF/JPEG 解码基准，也没有独立复现该 RSS 数字。
+- 这是 BMP/PNM 的历史结果；第 2.3 节另列本次同场景的新运行。TIFF/JPEG 解码基准尚未运行，54.4 MiB 仅代表原报告场景。
 - Viewer `VmHWM` 与抽样 worker 峰值不能相加后称为同时进程树峰值；抽样也可能遗漏短暂峰值。
 - `workflow_seconds` 包含交互及检查，不是首次打开延迟；tmpfs 热源不能代表冷 SSD。
 - 原始 `artifacts/content-suite/twelfth` 不在本次检出的跟踪文件内。当前脚本的 Viewer RSS 断言是 `<240 MiB`，不是每次必须达到 54.4 MiB。
 - 当前 CI 的 native artifacts 只在失败时上传；新专项必须同时保留成功的机器可读记录。[R9]
+
+### 2.3 本次发布前的 BMP/PNM 复验
+
+提交 `a93d30f34edd72ea4a0921ad82508ceb50dc41a4` 的 [Native applications 作业](https://github.com/beamiter/jwm/actions/runs/46805171190/job/143201249630) 首次运行通过全部原生验收，原始日志包含 `region_native.py` 的完整 JSON：
+
+| 格式 | Viewer 内核 VmHWM | 换算 MiB | worker 抽样峰值 | 换算 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| PPM | 52,144 KiB | 50.92 | 16,388 KiB | 16.00 |
+| BMP | 54,988 KiB | 53.70 | 16,016 KiB | 15.64 |
+
+两幅图像均为 16,000×12,000；使用 debug Viewer 和即时生成的自有 tmpfs 热源。原尺寸、平移、旋转、镜像每阶段比较 2,304 个精确像素，过期 worker 取消及回收通过。日志记录二进制、probe 和两幅源文件的 SHA-256。worker 每 5 ms 抽样，表中两列峰值仍不能相加作为同时进程树峰值；流程总耗时也不是首帧延迟。
+
+这次新运行用于确认既有 BMP/PNM 路径及验收流程，运行间 RSS 波动不作为解码优化收益。它沿用现有 patch 采样；第 11 节对新格式另要求完整输出 core 的逐像素对照。所有 TIFF/JPEG 性能数值继续保持设计目标状态。
 
 ## 3. 四种技术解决的是不同问题
 

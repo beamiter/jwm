@@ -1,0 +1,30 @@
+{
+  "app": "nemo",
+  "binary": "/usr/bin/nemo",
+  "manifest": "/workspace/scratch/8973b78a6cf0/search-local-20261202/corpora/100000/manifest.json",
+  "scope_root": "/workspace/scratch/8973b78a6cf0/search-local-20261202/corpora/100000/search-root",
+  "output_dir": "/workspace/scratch/8973b78a6cf0/search-local-20261202/08-nemo-100000-fresh",
+  "surface": "fresh",
+  "samples": 30,
+  "max_attempts": 60,
+  "timeout_ms": 60000,
+  "metadata": {
+    "app": "Nemo",
+    "app_version": "unidentified-package:sha256:c4a44fdfd1741de1e5589b2eb62b137b632424cf62e940af501d88d2b63d3841",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "machine": "setup-49c90c4d6866dbd04820",
+    "filesystem": "ext2/ext3",
+    "display": "private-Xvfb-X11-1600x1000x24",
+    "locale": "C.UTF-8",
+    "build": "distribution-release",
+    "recording": "XTEST+AT-SPI+X11 screenshots",
+    "surface": "fresh",
+    "index_state": "on-demand-no-background-index",
+    "os_cache": "unknown",
+    "timeout_ms": 60000,
+    "corpus_file_count": 100000,
+    "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+    "timing_method": "xtest-to-atspi-visible-and-x11-capture-v1",
+    "run_id": "search-20261202T010409Z-b5c141f8"
+  }
+}

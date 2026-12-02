@@ -1,0 +1,50 @@
+{
+  "jwm-files": {
+    "app": "JWM Files",
+    "binary": "/home/runner/work/jwm/jwm/crates/jwm_files/target/release/jwm-files",
+    "available": true,
+    "build": "release",
+    "binary_sha256": "3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+    "source_commit": "9c628712d310fb4d8bb44fcc531d749207e74612",
+    "app_version": "9c628712d310fb4d8bb44fcc531d749207e74612:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+    "source_binding": "Checkout commit plus binary hash; build provenance must be retained separately."
+  },
+  "nemo": {
+    "app": "Nemo",
+    "binary": "/usr/bin/nemo",
+    "available": true,
+    "build": "distribution-release",
+    "binary_sha256": "384eb85cf45b33c4cc1087499088bcdd7e6beba39d81ce3ccb937fa046cad943",
+    "package_probe": {
+      "argv": [
+        "dpkg-query",
+        "--show",
+        "--showformat=${Package} ${Version}\\n",
+        "nemo"
+      ],
+      "returncode": 0,
+      "stdout": "nemo 6.0.2-1ubuntu2\n",
+      "stderr": ""
+    },
+    "app_version": "nemo 6.0.2-1ubuntu2"
+  },
+  "nautilus": {
+    "app": "Nautilus",
+    "binary": "/usr/bin/nautilus",
+    "available": true,
+    "build": "distribution-release",
+    "binary_sha256": "76bd46906e2d29ec3b3c0f9139db07a39fbeaf00437845bd61533923803871d7",
+    "package_probe": {
+      "argv": [
+        "dpkg-query",
+        "--show",
+        "--showformat=${Package} ${Version}\\n",
+        "nautilus"
+      ],
+      "returncode": 0,
+      "stdout": "nautilus 1:46.4-0ubuntu0.2\n",
+      "stderr": ""
+    },
+    "app_version": "nautilus 1:46.4-0ubuntu0.2"
+  }
+}

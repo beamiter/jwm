@@ -1,0 +1,278 @@
+{
+  "schema": "jwm-search-comparison-1",
+  "run_id": "search-20261202T022355Z-e3023b8c",
+  "planned_samples_per_state": 2,
+  "planned_states": 3,
+  "preflight_only": false,
+  "states": [
+    {
+      "app": "JWM Files",
+      "file_count": 10000,
+      "surface": "fresh",
+      "open_flow": "native-reveal-then-open",
+      "directory": "00-jwm-files-10000-fresh",
+      "validator_exitcode": 1,
+      "summary": {
+        "schema": "jwm-search-trial-summary-1",
+        "file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "require_comparative": true,
+        "evidence_check_scope": "Receipt file containment and SHA256 only; recording semantics require review.",
+        "cohorts": [
+          {
+            "cohort": {
+              "app": "JWM Files",
+              "app_version": "62f548afa77dd8d4500de736a4b78b128a737965:sha256:3b855b7d00fedd2e666f29f640740e8f51168b49ba4405bf32bd2779f1fa8cff",
+              "os": "Ubuntu 24.04.5 LTS",
+              "machine": "setup-6896395cc6c4ba0cbbfa",
+              "filesystem": "ext2/ext3",
+              "display": "private-Xvfb-X11-1600x1000x24",
+              "locale": "C.UTF-8",
+              "build": "release",
+              "recording": "XTEST+AT-SPI+X11 screenshots",
+              "surface": "fresh",
+              "index_state": "on-demand-no-background-index",
+              "os_cache": "unknown",
+              "timeout_ms": 20000,
+              "evidence": "observed",
+              "corpus_file_count": 10000,
+              "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+              "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+              "run_id": "search-20261202T022355Z-e3023b8c",
+              "open_flow": "native-reveal-then-open",
+              "post_validation_timeout_ms": 20000
+            },
+            "recorded": 2,
+            "attempted": 2,
+            "passed": 2,
+            "failed_attempts": 0,
+            "error_rate": 0.0,
+            "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+            "timeouts": 0,
+            "unsupported": 0,
+            "not_run": 0,
+            "outcome_counts": {
+              "passed": 2
+            },
+            "failures": [],
+            "all_trials_passed": true,
+            "successful_targets": {
+              "projects/alpha/records/机房交接.txt": 1,
+              "projects/beta/records/机房交接.txt": 1
+            },
+            "has_30_verified_observations": false,
+            "has_15_observations_per_target": false,
+            "receipt_integrity_checked": true,
+            "comparative_ready": false,
+            "comparative_issues": [
+              "fewer-than-30-successful-observed-trials",
+              "fewer-than-15-successes-for-each-duplicate"
+            ],
+            "first_correct_ms": {
+              "count": 2,
+              "median": 400.067054,
+              "p95_nearest_rank": 482.222608
+            },
+            "both_correct_ms": {
+              "count": 2,
+              "median": 400.067054,
+              "p95_nearest_rank": 482.222608
+            },
+            "verified_open_ms": {
+              "count": 2,
+              "median": 1152.1414235,
+              "p95_nearest_rank": 1321.717612
+            },
+            "actions": {
+              "count": 2,
+              "median": 7.0,
+              "p95_nearest_rank": 7
+            },
+            "index_prep_ms": null,
+            "index_prep_ms_all_attempts": null
+          }
+        ]
+      }
+    },
+    {
+      "app": "Nemo",
+      "file_count": 10000,
+      "surface": "fresh",
+      "open_flow": "native-result-open",
+      "directory": "01-nemo-10000-fresh",
+      "validator_exitcode": 1,
+      "summary": {
+        "schema": "jwm-search-trial-summary-1",
+        "file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "require_comparative": true,
+        "evidence_check_scope": "Receipt file containment and SHA256 only; recording semantics require review.",
+        "cohorts": [
+          {
+            "cohort": {
+              "app": "Nemo",
+              "app_version": "nemo 6.0.2-1ubuntu2",
+              "os": "Ubuntu 24.04.5 LTS",
+              "machine": "setup-6896395cc6c4ba0cbbfa",
+              "filesystem": "ext2/ext3",
+              "display": "private-Xvfb-X11-1600x1000x24",
+              "locale": "C.UTF-8",
+              "build": "distribution-release",
+              "recording": "XTEST+AT-SPI+X11 screenshots",
+              "surface": "fresh",
+              "index_state": "on-demand-no-background-index",
+              "os_cache": "unknown",
+              "timeout_ms": 20000,
+              "evidence": "observed",
+              "corpus_file_count": 10000,
+              "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+              "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+              "run_id": "search-20261202T022355Z-e3023b8c",
+              "open_flow": "native-result-open",
+              "post_validation_timeout_ms": 20000
+            },
+            "recorded": 2,
+            "attempted": 2,
+            "passed": 2,
+            "failed_attempts": 0,
+            "error_rate": 0.0,
+            "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+            "timeouts": 0,
+            "unsupported": 0,
+            "not_run": 0,
+            "outcome_counts": {
+              "passed": 2
+            },
+            "failures": [],
+            "all_trials_passed": true,
+            "successful_targets": {
+              "projects/alpha/records/机房交接.txt": 1,
+              "projects/beta/records/机房交接.txt": 1
+            },
+            "has_30_verified_observations": false,
+            "has_15_observations_per_target": false,
+            "receipt_integrity_checked": true,
+            "comparative_ready": false,
+            "comparative_issues": [
+              "fewer-than-30-successful-observed-trials",
+              "fewer-than-15-successes-for-each-duplicate"
+            ],
+            "first_correct_ms": {
+              "count": 2,
+              "median": 1011.2774615,
+              "p95_nearest_rank": 1022.175401
+            },
+            "both_correct_ms": {
+              "count": 2,
+              "median": 1011.2774615,
+              "p95_nearest_rank": 1022.175401
+            },
+            "verified_open_ms": {
+              "count": 2,
+              "median": 1260.1188350000002,
+              "p95_nearest_rank": 1272.696689
+            },
+            "actions": {
+              "count": 2,
+              "median": 5.0,
+              "p95_nearest_rank": 5
+            },
+            "index_prep_ms": null,
+            "index_prep_ms_all_attempts": null
+          }
+        ]
+      }
+    },
+    {
+      "app": "Nautilus",
+      "file_count": 10000,
+      "surface": "fresh",
+      "open_flow": "native-result-open",
+      "directory": "02-nautilus-10000-fresh",
+      "validator_exitcode": 1,
+      "summary": {
+        "schema": "jwm-search-trial-summary-1",
+        "file_count": 10000,
+        "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+        "require_comparative": true,
+        "evidence_check_scope": "Receipt file containment and SHA256 only; recording semantics require review.",
+        "cohorts": [
+          {
+            "cohort": {
+              "app": "Nautilus",
+              "app_version": "nautilus 1:46.4-0ubuntu0.2",
+              "os": "Ubuntu 24.04.5 LTS",
+              "machine": "setup-6896395cc6c4ba0cbbfa",
+              "filesystem": "ext2/ext3",
+              "display": "private-Xvfb-X11-1600x1000x24",
+              "locale": "C.UTF-8",
+              "build": "distribution-release",
+              "recording": "XTEST+AT-SPI+X11 screenshots",
+              "surface": "fresh",
+              "index_state": "on-demand-no-background-index",
+              "os_cache": "unknown",
+              "timeout_ms": 20000,
+              "evidence": "observed",
+              "corpus_file_count": 10000,
+              "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+              "timing_method": "xtest-to-atspi-visible-and-x11-capture-v3",
+              "run_id": "search-20261202T022355Z-e3023b8c",
+              "open_flow": "native-result-open",
+              "post_validation_timeout_ms": 20000
+            },
+            "recorded": 2,
+            "attempted": 2,
+            "passed": 2,
+            "failed_attempts": 0,
+            "error_rate": 0.0,
+            "error_rate_denominator": "attempted queries; excludes unsupported and not_run",
+            "timeouts": 0,
+            "unsupported": 0,
+            "not_run": 0,
+            "outcome_counts": {
+              "passed": 2
+            },
+            "failures": [],
+            "all_trials_passed": true,
+            "successful_targets": {
+              "projects/alpha/records/机房交接.txt": 1,
+              "projects/beta/records/机房交接.txt": 1
+            },
+            "has_30_verified_observations": false,
+            "has_15_observations_per_target": false,
+            "receipt_integrity_checked": true,
+            "comparative_ready": false,
+            "comparative_issues": [
+              "fewer-than-30-successful-observed-trials",
+              "fewer-than-15-successes-for-each-duplicate"
+            ],
+            "first_correct_ms": {
+              "count": 2,
+              "median": 1370.105658,
+              "p95_nearest_rank": 1371.993398
+            },
+            "both_correct_ms": {
+              "count": 2,
+              "median": 1370.105658,
+              "p95_nearest_rank": 1371.993398
+            },
+            "verified_open_ms": {
+              "count": 2,
+              "median": 1617.577304,
+              "p95_nearest_rank": 1620.621507
+            },
+            "actions": {
+              "count": 2,
+              "median": 4.0,
+              "p95_nearest_rank": 4
+            },
+            "index_prep_ms": null,
+            "index_prep_ms_all_attempts": null
+          }
+        ]
+      }
+    }
+  ],
+  "unfinished_states": [],
+  "all_states_passed": false
+}

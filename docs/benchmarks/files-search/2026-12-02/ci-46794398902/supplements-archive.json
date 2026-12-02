@@ -1,0 +1,12 @@
+{
+  "schema": "jwm-search-independent-supplements-1",
+  "source_run": 46794398902,
+  "source_commit": "62f548afa77dd8d4500de736a4b78b128a737965",
+  "archive": "independent-supplements.tar.gz",
+  "sha256": "7c7417ab5f7e32229333c5151bbc28cebf4e172bc6d9eb5c406ad87cce7630bc",
+  "bytes": 711460,
+  "files": 782,
+  "role": "Post-hoc audits and derived offline pixel/OCR evidence; original CI evidence remains separate and unchanged.",
+  "deterministic_second_encoding_identical": true,
+  "contains_new_gui_observations": false
+}

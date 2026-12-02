@@ -47,6 +47,23 @@ The report records parent VmHWM, sampled worker VmHWM and whole-workflow time.
 reads, source bounds/cancellation, storage orientation, literal delimiter pixels,
 large-source crop export, center-first admission and sharp fractional tile seams.
 
+## Recorded BMP/PNM revalidation
+
+[Native acceptance at a93d30f](https://github.com/beamiter/jwm/actions/runs/46805171190/job/143201249630)
+passed on 2026-12-02 and retained the probe's full JSON in its job log.
+
+| Source | Viewer VmHWM | Sampled worker VmHWM |
+| --- | ---: | ---: |
+| 16,000×12,000 PPM | 52,144 KiB (50.92 MiB) | 16,388 KiB (16.00 MiB) |
+| 16,000×12,000 BMP | 54,988 KiB (53.70 MiB) | 16,016 KiB (15.64 MiB) |
+
+These measurements use the debug Viewer and freshly generated warm tmpfs
+fixtures. Actual-size, pan, rotation and mirror patches each compare 2,304
+exact pixels; obsolete worker cancellation and reaping passed. The worker is
+sampled every 5 ms, so these peaks are not a simultaneous process-tree peak.
+The receipt records binary, probe and fixture hashes. These results exercise
+the existing BMP/PNM path; the TIFF/JPEG plan below defines future acceptance.
+
 ## Large TIFF and JPEG design
 
 The [large TIFF/JPEG technical plan](../../../../docs/content-suite/viewer-tiff-jpeg-region-design.md)
