@@ -1,5 +1,7 @@
 # JWM Files / Nemo / Nautilus：真实端到端搜索比较（2026-12-02）
 
+**后续独立复测（新源码、不同主机）**：[Actions run 46915381526：批量索引与键盘基准修正后的原生同主机对比](ci-46915381526/README.md)。两批证据独立保存，不跨主机拼样本或计算因果加速比。
+
 基于 [PR #468](https://github.com/beamiter/jwm/pull/468) 的 JSONL receipt validator 和[统一任务协议](../../../file-workspace-search-benchmark.md)，本次新增隔离执行器、三个原生 GUI 适配器、真实内容查看器、逐进程索引成本采样和独立证据审计。10K / 100K 语料生成器继续复用，没有用合成时间或内部查询计时替代 GUI 任务。
 
 **本次完整批次已经过独立回执、原生流程、几何、内容与像素审核：10 个支持状态各 30 次有效查询，共 300 / 300；每个状态 alpha、beta 各 15 次，记录失败为 0。** [最终资格记录](ci-46799208311/final-qualification.json) 绑定各份原始与补充审计的 SHA256。两个 JWM 同一搜索面板复用状态明确为 unsupported，不产生延迟或零错误率。6 次 pilot 和 4 次 warmup 不计入正式样本。
