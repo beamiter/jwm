@@ -1,4 +1,4 @@
-name: Files search bulk FTS A-B
+name: Batched Files index native acceptance
 
 on:
   pull_request:
@@ -16,63 +16,79 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      PROFILE_OUT: /tmp/jwm-fc-${{ github.run_id }}
+      PILOT_OUT: /tmp/jwm-fp-${{ github.run_id }}
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: '2cd848f6d67dd8f5f044505d666a9f82acb81aa4'
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
-      - name: Install build dependencies
+          components: rustfmt
+      - name: Install isolated runner dependencies
         timeout-minutes: 15
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev
+        env:
+          JWM_CI_PREFETCH_CJK: '1'
+        run: >-
+          bash scripts/ci-install-deps.sh
+          libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
+          dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
+          gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
+          desktop-file-utils
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: crates/jwm_files -> target
           cache-on-failure: true
-      - name: Build exact combined release probe
+      - name: Build exact combined release candidate
         run: |
           git rev-parse HEAD
-          cargo test --locked --release --no-run --message-format=json \
-            --manifest-path crates/jwm_files/Cargo.toml > "$RUNNER_TEMP/search-test-build.jsonl"
+          test "$(git rev-parse HEAD)" = 2cd848f6d67dd8f5f044505d666a9f82acb81aa4
+          cargo fmt --manifest-path crates/jwm_files/Cargo.toml --all -- --check
+          cargo build --release --locked --manifest-path crates/jwm_files/Cargo.toml
+      - name: Run paired native 10K and 100K pilot
+        timeout-minutes: 10
+        run: |
+          code=0
+          /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$PILOT_OUT" --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
+            --apps jwm-files --files 10000 100000 --surfaces fresh --samples 2 --max-attempts 2 \
+            --build-label release --timeout-ms 25000 --post-validation-timeout-ms 15000 || code=$?
+          test "$code" -le 1
           python3 - <<'PY'
           import json, os
           from pathlib import Path
-          events = [json.loads(line) for line in (Path(os.environ["RUNNER_TEMP"]) / "search-test-build.jsonl").read_text().splitlines()]
-          binaries = [event["executable"] for event in events if event.get("reason") == "compiler-artifact"
-                      and event.get("profile", {}).get("test") and event.get("executable")]
-          assert len(binaries) == 1, binaries
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
-              print("FILES_SEARCH_TEST_BINARY=" + binaries[0], file=stream)
+          root = Path(os.environ["PILOT_OUT"])
+          index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+          assert not index["unfinished_states"] and len(index["states"]) == 2
+          receipts = []
+          for state in index["states"]:
+              groups = state["summary"]["cohorts"]
+              assert len(groups) == 1 and groups[0]["passed"] == 2 and groups[0]["all_trials_passed"]
+              cohort = root / state["directory"]
+              rows = [json.loads(x) for x in (cohort / "trials.jsonl").read_text(encoding="utf-8").splitlines()]
+              assert len(rows) == 2 and len({row["opened_path"] for row in rows}) == 2
+              for row in rows:
+                  assert row["outcome"] == "observed" and row["opened_path"] == row["expected_target"]
+                  receipts.append({"files": state["file_count"], "opened_sha256": row["opened_sha256"],
+                                   "receipt_sha256": row["receipt_sha256"], "status": "verified-open"})
+          report = json.dumps({"intent": "exact product native smoke; not comparative", "samples": receipts}, indent=2)
+          (root / "native-acceptance.json").write_text(report + "\n", encoding="utf-8")
+          print(report)
           PY
-      - name: Test index correctness under both strategies
-        run: |
-          for strategy in 0 1; do
-            JWM_INDEX_EXPERIMENT_BATCH_FTS="$strategy" cargo test --release --locked \
-              --manifest-path crates/jwm_file_index/Cargo.toml
-          done
-      - name: Interleave row-trigger and bulk FTS in one release binary
-        timeout-minutes: 15
-        run: |
-          mkdir -m 700 "$PROFILE_OUT"
-          code=0
-          for size in 10000 100000; do
-            python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$PROFILE_OUT/corpus-$size" --files "$size"
-            python3 crates/jwm_files/tests/profile-search-index.py \
-              --manifest "$PROFILE_OUT/corpus-$size/manifest.json" \
-              --test-binary "$FILES_SEARCH_TEST_BINARY" --output "$PROFILE_OUT/components-$size" \
-              --samples 30 --timeout-seconds 30 --modes row-build batch-build row-attach batch-attach || code=1
-          done
-          exit "$code"
-      - name: Preserve component receipts without the corpus
+      - name: Retain pilot evidence only
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: isolated-files-search-bulk-fts-ab
+          name: batched-files-index-native-acceptance
           retention-days: 7
           path: |
-            ${{ env.PROFILE_OUT }}/components-*/**
-            ${{ env.PROFILE_OUT }}/corpus-*/manifest.json
+            ${{ env.PILOT_OUT }}/index.json
+            ${{ env.PILOT_OUT }}/preflight.json
+            ${{ env.PILOT_OUT }}/native-acceptance.json
+            ${{ env.PILOT_OUT }}/*-fresh/*.json
+            ${{ env.PILOT_OUT }}/*-fresh/*.jsonl
+            ${{ env.PILOT_OUT }}/*-fresh/*.log
+            ${{ env.PILOT_OUT }}/*-fresh/*.png
