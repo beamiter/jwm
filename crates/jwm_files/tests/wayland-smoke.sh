@@ -195,7 +195,13 @@ for test_name in \
   tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
   tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
   cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
-  timeout 30s cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  test_timeout=30s
+  if [[ "$test_name" == operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit ]]; then
+    # Three sequential durable-recovery scenarios exceed 30s on CI; their
+    # internal 20s waits and all native assertions remain independently bounded.
+    test_timeout=60s
+  fi
+  timeout "$test_timeout" cargo test --locked "$test_name" -- --exact --ignored --nocapture
   if ! kill -0 "$weston_pid" 2>/dev/null; then
     echo "Weston exited after $test_name" >&2
     exit 1
