@@ -442,13 +442,7 @@ mod tests {
             pointer.is_some()
         });
         let (x, y) = pointer.unwrap();
-        run(&[
-            "mousemove",
-            "--window",
-            id,
-            &x.to_string(),
-            &y.to_string(),
-        ]);
+        run(&["mousemove", "--window", id, &x.to_string(), &y.to_string()]);
         run(&["click", "3"]);
         until(|| mapped_menu(window).is_some());
     }
