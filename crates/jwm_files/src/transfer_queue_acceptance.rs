@@ -728,6 +728,13 @@ fn native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal()
         || status.text().contains("已复制并保存记录"),
         "explicit managed copy kept its old journal",
     );
+    // The completion label arrives before the automatic directory refresh
+    // finishes. Wait for the newly copied raw name to appear in the model
+    // before issuing the next action against the committed directory.
+    until(
+        || (0..rows.n_items()).any(|row| rows.native_name_at(row).as_deref() == Some(regular)),
+        "managed copy target refreshed with the exact first copy",
+    );
     let keep_both = OsStr::from_bytes(b"b-file-%\x80 (copy).txt");
     let mut last_observation = None;
     action("win.paste-as-copy");
