@@ -302,15 +302,23 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "the exact indexed selection's paste destination committed",
     );
+    let copy_status: gtk::Label = named(&target, "jwm-files-operation-status");
     action(&target, "win.paste-file");
     until(
         || {
-            fs::read(destination.join(renamed_name))
-                .is_ok_and(|bytes| bytes == b"native raw payload")
+            copy_status.text().starts_with("已复制：")
+                && fs::read(destination.join(renamed_name))
+                    .is_ok_and(|bytes| bytes == b"native raw payload")
         },
-        "native Copy/Paste copied only the revealed renamed payload",
+        "native Copy/Paste completed for the exact revealed renamed payload",
     );
-    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    // The name is visible before the transfer retires its private staging wrapper.
+    // Test the entire destination only after the worker reports completion.
+    let copied_names: Vec<_> = fs::read_dir(&destination)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(copied_names, [renamed_name.to_os_string()]);
     assert_eq!(fs::read(&unicode).unwrap(), b"genuine Unicode payload");
     assert_eq!(fs::read(&literal).unwrap(), b"literal backslash payload");
     assert_eq!(
