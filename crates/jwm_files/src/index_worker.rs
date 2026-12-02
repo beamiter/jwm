@@ -24,7 +24,7 @@ pub(crate) fn search_phase(phase: &'static str) {
     let Some(started) = ORIGIN.get_or_init(|| {
         (std::env::var_os("JWM_FILES_BENCHMARK_PHASES").as_deref()
             == Some(std::ffi::OsStr::new("1")))
-            .then(Instant::now)
+        .then(Instant::now)
     }) else {
         return;
     };
