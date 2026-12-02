@@ -273,11 +273,18 @@ impl SearchPanel {
             .and_then(|row| pages.items.get(row.index() as usize))
             .and_then(|item| item.reveal_kind());
         self.reveal.set_sensitive(selected && kind.is_some());
+        let preview_visible = self.preview_area.is_visible();
+        self.preview.set_label(if preview_visible {
+            "关闭预览"
+        } else {
+            "预览文本"
+        });
         self.preview.set_sensitive(
-            selected
-                && root_current
-                && kind == Some(FileKind::Regular)
-                && self.preview_pending.borrow().is_none(),
+            preview_visible
+                || selected
+                    && root_current
+                    && kind == Some(FileKind::Regular)
+                    && self.preview_pending.borrow().is_none(),
         );
     }
 
@@ -782,6 +789,29 @@ impl SearchPanel {
         self.preview_text.buffer().set_text("");
     }
 
+    fn selected_row_has_focus(&self) -> bool {
+        self.window
+            .upgrade()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+            .zip(self.list.selected_row())
+            .is_some_and(|(focus, row)| {
+                focus == *row.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&row)
+            })
+    }
+
+    fn dismiss_preview(&self) {
+        self.clear_preview();
+        self.controls();
+    }
+
+    fn toggle_preview(self: &Rc<Self>) {
+        if self.preview_area.is_visible() {
+            self.dismiss_preview();
+        } else {
+            self.preview_selected();
+        }
+    }
+
     fn preview_selected(self: &Rc<Self>) {
         if self.closed.get() || !self.preview.is_sensitive() || !current(&self.browser) {
             return;
@@ -1124,6 +1154,7 @@ fn show(
     let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
     let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
     let preview = page_button("预览文本", "jwm-files-index-preview");
+    preview.set_tooltip_text(Some("结果列表中按空格预览，按 Esc 关闭预览"));
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     reveal.set_tooltip_text(Some("结果列表中按 Ctrl+Enter 在所在目录中显示"));
     let close = gtk::Button::with_label("关闭");
@@ -1180,7 +1211,7 @@ fn show(
     on_click(&ui.refresh, &ui, SearchPanel::refresh);
     on_click(&ui.copy, &ui, |ui| ui.copy_path());
     on_click(&ui.reveal, &ui, SearchPanel::reveal_selected);
-    on_click(&ui.preview, &ui, SearchPanel::preview_selected);
+    on_click(&ui.preview, &ui, SearchPanel::toggle_preview);
     on_click(&close, &ui, |ui| {
         if let Some(panel) = ui.window.upgrade() {
             panel.close();
@@ -1238,14 +1269,7 @@ fn show(
         if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
             && keyboard_modifiers == gtk::gdk::ModifierType::CONTROL_MASK
             && ui.reveal.is_sensitive()
-            && ui
-                .window
-                .upgrade()
-                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
-                .zip(ui.list.selected_row())
-                .is_some_and(|(focus, row)| {
-                    focus == *row.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&row)
-                })
+            && ui.selected_row_has_focus()
         {
             ui.reveal_selected();
         } else if alt && key == gtk::gdk::Key::Left && ui.previous.is_sensitive() {
@@ -1266,6 +1290,36 @@ fn show(
         glib::Propagation::Stop
     });
     panel.add_controller(keys);
+
+    let preview_keys = gtk::EventControllerKey::new();
+    preview_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(&ui);
+    preview_keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(ui) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        if !(modifiers & gtk::accelerator_get_default_mod_mask()).is_empty() {
+            return glib::Propagation::Proceed;
+        }
+        if key == gtk::gdk::Key::Escape && ui.preview_area.is_visible() && !ui.querying.get() {
+            ui.dismiss_preview();
+            if let Some(row) = ui.list.selected_row() {
+                row.grab_focus();
+            }
+        } else if key == gtk::gdk::Key::space
+            && ui.selected_row_has_focus()
+            && ui.preview.is_sensitive()
+        {
+            // Repeated keypresses keep the preview open rather than toggling.
+            if !ui.preview_area.is_visible() {
+                ui.preview_selected();
+            }
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
+    });
+    panel.add_controller(preview_keys);
 
     let weak = Rc::downgrade(&ui);
     glib::timeout_add_local(std::time::Duration::from_millis(500), move || {

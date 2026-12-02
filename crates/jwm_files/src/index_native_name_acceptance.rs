@@ -156,6 +156,42 @@ fn clipboard_text(clipboard: &gtk::gdk::Clipboard) -> String {
     answer.take().unwrap().unwrap().unwrap().to_string()
 }
 
+fn private_x11_search_key(key: &str) {
+    // Never inject XTEST keys on a display not supplied by the private fixture.
+    let display = std::env::var_os("DISPLAY").expect("private X11 display");
+    assert_eq!(
+        std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY"),
+        Some(display)
+    );
+    let xdo = |args: &[&str]| {
+        let result = std::process::Command::new("timeout")
+            .args(["5s", "xdotool"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "private X11 key injection failed for {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr),
+        );
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let pid = std::process::id().to_string();
+    let owned = xdo(&[
+        "search",
+        "--all",
+        "--onlyvisible",
+        "--pid",
+        &pid,
+        "--name",
+        "^JWM Files · 查找子目录文件名$",
+    ]);
+    assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+    xdo(&["windowfocus", "--sync", &owned]);
+    assert_eq!(xdo(&["getwindowfocus"]), owned);
+    xdo(&["key", "--clearmodifiers", key]);
+}
+
 #[test]
 #[ignore = "requires private X11 (JWM_FILE_SEARCH_PRIVATE_DISPLAY, XTEST) or Wayland and a session bus"]
 fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode() {
@@ -320,6 +356,29 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         "the same search panel renders the selected alpha payload",
     );
     assert_eq!(panel(&app).as_ref(), Some(&first));
+    if backend == "x11" {
+        private_x11_search_key("Escape");
+        until(|| read_preview().is_empty(), "Escape closes the preview");
+        assert!(alpha.grab_focus());
+        private_x11_search_key("space");
+        until(
+            || read_preview().as_str() == "alpha preview",
+            "Space on the result opens the same scoped preview",
+        );
+        preview.emit_clicked();
+        until(
+            || read_preview().is_empty(),
+            "the button also closes the preview",
+        );
+        assert!(query.grab_focus());
+        private_x11_search_key("space");
+        until(
+            || query.text().contains(' '),
+            "Space in the query remains literal input",
+        );
+        assert!(read_preview().is_empty());
+        assert_eq!(panel(&app).as_ref(), Some(&first));
+    }
 
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
     query.set_text(&overlong);
@@ -366,40 +425,8 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     let reveal: gtk::Button = named(&second, "jwm-files-index-reveal");
     assert!(reveal.is_sensitive());
     if backend == "x11" {
-        // Never inject XTEST keys on a display not supplied by the private fixture.
-        let display = std::env::var_os("DISPLAY").expect("private X11 display");
-        assert_eq!(
-            std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY"),
-            Some(display)
-        );
-        let xdo = |args: &[&str]| {
-            let result = std::process::Command::new("timeout")
-                .args(["5s", "xdotool"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "private X11 key injection failed for {args:?}: {}",
-                String::from_utf8_lossy(&result.stderr),
-            );
-            String::from_utf8(result.stdout).unwrap().trim().to_owned()
-        };
-        let pid = std::process::id().to_string();
-        let owned = xdo(&[
-            "search",
-            "--all",
-            "--onlyvisible",
-            "--pid",
-            &pid,
-            "--name",
-            "^JWM Files · 查找子目录文件名$",
-        ]);
-        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
-        xdo(&["windowfocus", "--sync", &owned]);
-        assert_eq!(xdo(&["getwindowfocus"]), owned);
         assert!(results.row_at_index(0).unwrap().grab_focus());
-        xdo(&["key", "--clearmodifiers", "ctrl+Return"]);
+        private_x11_search_key("ctrl+Return");
     } else {
         reveal.emit_clicked();
     }
