@@ -103,13 +103,22 @@ def main():
             body_label.set_text("Open failed: " + str(error))
             record({"event": "open-failed", "reason": str(error), "requested": value})
 
-    def after_draw(_window, _context):
+    def after_paint(_clock):
         if pending:
             event = pending.pop(0)
-            # Written after Gtk's draw handler; the driver independently waits
-            # for visible AT-SPI text and captures the X11 framebuffer.
+            event.update(paint_boundary="gdk-frame-clock-after-paint",
+                         after_paint_monotonic_ns=time.monotonic_ns())
+            # This native frame-clock signal runs after painting and has no
+            # cairo.Context argument or optional Python foreign converter.
+            # The driver still independently verifies AT-SPI text and pixels.
             GLib.idle_add(lambda: (record(event), False)[1])
-        return False
+
+    def connect_frame_clock(widget):
+        clock = widget.get_frame_clock()
+        if clock is None:
+            record({"event": "open-failed", "reason": "realized viewer has no native frame clock"})
+            return
+        clock.connect_after("after-paint", after_paint)
 
     def key(_window, event):
         if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_w, Gdk.KEY_q):
@@ -118,7 +127,7 @@ def main():
         return False
 
     entry.connect("activate", lambda field: load(field.get_text()))
-    window.connect_after("draw", after_draw)
+    window.connect_after("realize", connect_frame_clock)
     window.connect("key-press-event", key)
     window.connect("destroy", lambda *_: Gtk.main_quit())
     window.show_all()

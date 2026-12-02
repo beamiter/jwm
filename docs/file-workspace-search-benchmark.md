@@ -218,6 +218,14 @@ answer, not observed result paths or the opened payload hash. A content-only
 hit, out-of-scope hit, indistinguishable duplicate, wrong open, timeout, or
 unverified content cannot become a successful timing sample.
 
+The viewer pins both Gtk and Gdk to version 3 and emits its receipt after the
+native `GdkFrameClock::after-paint` signal. This avoids an optional Python Cairo
+foreign-structure dependency in a `draw` callback. The receipt records file-read,
+after-paint and log timestamps; the independent auditor requires that order
+before the driver's actual opened-content screenshot. This toolkit frame
+boundary is defined in the [GTK 3 frame-clock source](https://github.com/GNOME/gtk/blob/3.24.41/gdk/gdkframeclock.c),
+and does not claim physical monitor presentation.
+
 The clock starts at scoped-search input dispatch. AT-SPI inspection and X11
 screenshots provide the observation boundary. The resulting intervals include
 automation, accessibility polling and screenshot overhead. They are neither
@@ -355,7 +363,9 @@ Those six diagnostic observations live under `pilot/` and never count toward
 the formal matrix. The full matrix runs only if all six opens pass; otherwise
 the complete matrix is saved as `not_run`, with `pilot/gate.json` explaining
 the blocking adapter check. This prevents repeatedly timing a broken UI
-adapter. Independent index diagnostics still run and remain separate.
+adapter. CI publishes the short adapter evidence early. Independent index
+diagnostics run on the same host once the adapter check passes and remain
+separate; a failed adapter check does not repeatedly benchmark that component.
 
 `audit-search-benchmark.py` independently checks original receipts, manifest
 bindings, timing arithmetic, task actions, actual opened content, and referenced

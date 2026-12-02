@@ -625,6 +625,22 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
         problem(report, 'viewer-observation-missing-or-ambiguous', {'count': len(viewed)})
     else:
         observation = viewed[0]
+        if row.get('timing_method') == TIMING_V3:
+            read_started = observation.get('read_started_ns')
+            after_paint = observation.get('after_paint_monotonic_ns')
+            recorded = observation.get('monotonic_ns')
+            captured = selected.get('verified_open_ms', {}).get('captured_monotonic_ns')
+            report['viewer_paint_boundary'] = {
+                'paint_boundary': observation.get('paint_boundary'),
+                'read_started_ns': read_started,
+                'after_paint_monotonic_ns': after_paint,
+                'event_recorded_monotonic_ns': recorded,
+                'opened_capture_monotonic_ns': captured,
+            }
+            if observation.get('paint_boundary') != 'gdk-frame-clock-after-paint' \
+                    or not all(integer(value) for value in (read_started, after_paint, recorded, captured)) \
+                    or not read_started <= after_paint <= recorded <= captured:
+                problem(report, 'v3-viewer-paint-boundary-invalid', report['viewer_paint_boundary'])
         payload = observation.get('opened_content')
         if not isinstance(payload, str):
             problem(report, 'viewer-content-missing', 'opened_content must be actual observed UTF-8 text')

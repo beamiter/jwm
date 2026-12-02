@@ -763,11 +763,9 @@ class Native:
             busy = any(n.get("busy") for n in tree["nodes"])
             complete, complete_evidence = self.search_complete(tree)
             ready = (bool(rows) and not busy and complete) if self.app == "jwm-files" else both_ns is not None
-            # Streaming native searches need not finish traversing the tree
-            # before a user can select and open the two visible duplicates.
-            # An explicit completed miss/partial result can still fail early.
-            if self.app != "jwm-files" and not busy and (complete or self.empty_search_complete(tree)):
-                ready = True
+            # A Reload/empty state may still belong to the previous location
+            # during query dispatch. Streaming adapters only advance once both
+            # new target rows are visible; completion is audited after open.
             if ready:
                 if self.app == "jwm-files" and (complete_evidence["first"] != 1 or
                                                 complete_evidence["last"] != len(rows)):

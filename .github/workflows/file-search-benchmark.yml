@@ -116,6 +116,14 @@ jobs:
           print(json.dumps(gate))
           sys.exit(0 if passed else 1)
           PY
+      - name: Publish native adapter evidence before the formal run
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-search-pilot-${{ github.run_id }}
+          path: ${{ env.SEARCH_BENCHMARK_PILOT }}
+          if-no-files-found: warn
+          retention-days: 30
       - name: Run the full private X11 task matrix
         if: always() && steps.build.outcome == 'success'
         timeout-minutes: 55
@@ -131,7 +139,7 @@ jobs:
             --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
             --build-label release --samples "$BENCHMARK_SAMPLES" "${extra[@]}"
       - name: Measure the existing index attachment probe separately
-        if: always() && steps.build.outcome == 'success'
+        if: always() && steps.build.outcome == 'success' && steps.native_smoke.outcome == 'success'
         env:
           INDEX_TEST_BINARY: ${{ steps.build.outputs.test_binary }}
         run: |
