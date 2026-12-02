@@ -5551,7 +5551,56 @@ mod key_ops {
     use crate::backend::common_define::WindowId;
     use crate::backend::common_define::{KeySym, Mods};
     use crate::backend::error::BackendError;
+    use crate::backend::x11::wm::key_grabs::{
+        GrabBinding, GrabRequests, InstalledGrabs, NativeGrab, ResolvedGrabs,
+    };
     use crate::backend::x11::wm::lock_modifier_combinations;
+
+    struct X11GrabRequests<'a, C: Connection>(&'a C);
+
+    impl<C: Connection> GrabRequests for X11GrabRequests<'_, C> {
+        type Error = BackendError;
+
+        fn grab(&mut self, key: NativeGrab, binding: GrabBinding) -> Result<bool, BackendError> {
+            let result = self
+                .0
+                .grab_key(
+                    false,
+                    key.root,
+                    ModMask::from(key.modifiers),
+                    key.keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .check();
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) if binding.critical => Err(BackendError::Message(format!(
+                    "Eva key grab failed: {error}"
+                ))),
+                Err(x11rb::errors::ReplyError::X11Error(error)) => {
+                    warn!(
+                        "X11 grab_key failed (keysym=0x{:x}, keycode={}, mods=0x{:x}): {:?}",
+                        binding.keysym, key.keycode, key.modifiers, error
+                    );
+                    Ok(false)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        fn ungrab(&mut self, key: NativeGrab) -> Result<(), BackendError> {
+            self.0
+                .ungrab_key(key.keycode, key.root, ModMask::from(key.modifiers))?
+                .check()?;
+            Ok(())
+        }
+
+        fn clear_root(&mut self, root: u32) -> Result<(), BackendError> {
+            self.0.ungrab_key(Grab::ANY, root, ModMask::ANY)?.check()?;
+            Ok(())
+        }
+    }
 
     pub(super) struct X11KeyOps<C: Connection> {
         conn: Arc<C>,
@@ -5561,6 +5610,7 @@ mod key_ops {
         /// Cached full keyboard mapping (keysyms array + keysyms_per_keycode)
         /// Populated on first use, invalidated by clear_cache().
         full_keymap: Option<(Vec<u32>, u8, u8)>, // (keysyms, per_keycode, min_keycode)
+        passive_grabs: Mutex<InstalledGrabs>,
     }
 
     impl<C: Connection> X11KeyOps<C> {
@@ -5571,6 +5621,7 @@ mod key_ops {
                 numlock_mask,
                 ids,
                 full_keymap: None,
+                passive_grabs: Mutex::new(InstalledGrabs::default()),
             };
             let _ = ops.detect_and_store_numlock();
             ops
@@ -5659,6 +5710,57 @@ mod key_ops {
             }
             Ok(0)
         }
+
+        fn resolve_key_grabs(
+            &self,
+            root: WindowId,
+            bindings: &[(Mods, KeySym)],
+        ) -> Result<ResolvedGrabs, BackendError> {
+            let r = self.ids.x11(root)?;
+            let numlock = KeyButMask::from(*self.numlock_mask.lock_safe());
+            let setup = self.conn.setup();
+            let min = setup.min_keycode;
+            let max = setup.max_keycode;
+            let mapping = self
+                .conn
+                .get_keyboard_mapping(min, (max - min) + 1)?
+                .reply()?;
+            let per = usize::from(mapping.keysyms_per_keycode).max(1);
+            let mut desired = ResolvedGrabs::new(r);
+            for &(mods, keysym) in bindings {
+                let critical = (keysym == crate::backend::common_define::keys::KEY_Escape
+                    && mods.is_empty())
+                    || (keysym == crate::backend::common_define::keys::KEY_Return
+                        && mods == (Mods::ALT | Mods::CONTROL));
+                let base = mods_to_x11(mods, numlock);
+                let combos = lock_modifier_combinations(base, KeyButMask::LOCK, numlock);
+                for (offset, keysyms) in mapping.keysyms.chunks(per).enumerate() {
+                    if keysyms.first() == Some(&keysym) {
+                        for modifiers in combos {
+                            desired.add(min + offset as u8, modifiers.bits(), keysym, critical);
+                        }
+                    }
+                }
+            }
+            Ok(desired)
+        }
+
+        fn update_key_grabs(
+            &self,
+            root: WindowId,
+            bindings: &[(Mods, KeySym)],
+            replace: bool,
+        ) -> Result<(), BackendError> {
+            let mut requests = X11GrabRequests(&*self.conn);
+            let mut installed = self.passive_grabs.lock_safe();
+            if replace {
+                installed.replace(&mut requests, |_| self.resolve_key_grabs(root, bindings))?;
+            } else {
+                installed.add(&mut requests, |_| self.resolve_key_grabs(root, bindings))?;
+            }
+            self.conn.flush()?;
+            Ok(())
+        }
     }
 
     impl<C: Connection + Send + Sync + 'static> KeyOps for X11KeyOps<C> {
@@ -5671,8 +5773,9 @@ mod key_ops {
 
         fn clear_key_grabs(&self, root: WindowId) -> Result<(), BackendError> {
             let r = self.ids.x11(root)?;
-            self.conn.ungrab_key(Grab::ANY, r, ModMask::ANY.into())?;
-            Ok(())
+            self.passive_grabs
+                .lock_safe()
+                .clear_root(&mut X11GrabRequests(&*self.conn), r)
         }
 
         fn grab_keys(
@@ -5680,67 +5783,15 @@ mod key_ops {
             root: WindowId,
             bindings: &[(Mods, KeySym)],
         ) -> Result<(), BackendError> {
-            let numlock_local = *self.numlock_mask.lock_safe();
-            let r = self.ids.x11(root)?;
+            self.update_key_grabs(root, bindings, false)
+        }
 
-            // Query keyboard mapping once for all bindings
-            let setup = self.conn.setup();
-            let min = setup.min_keycode;
-            let max = setup.max_keycode;
-            let mapping = self
-                .conn
-                .get_keyboard_mapping(min, (max - min) + 1)?
-                .reply()?;
-            // A server can report zero keysyms per keycode (an empty
-            // keymap); `chunks(0)` would panic.
-            let per = usize::from(mapping.keysyms_per_keycode).max(1);
-
-            use x11rb::protocol::xproto::{KeyButMask as KBM, ModMask};
-            let numlock_mask_obj = KBM::from(numlock_local);
-
-            for (mods, keysym) in bindings {
-                for (offset, keysyms_for_keycode) in mapping.keysyms.chunks(per).enumerate() {
-                    let keycode = min + offset as u8;
-                    let matched = keysyms_for_keycode.first() == Some(keysym);
-                    if matched {
-                        let base = mods_to_x11(*mods, numlock_mask_obj);
-                        let combos = lock_modifier_combinations(base, KBM::LOCK, numlock_mask_obj);
-                        for mm in combos {
-                            let cookie = self.conn.grab_key(
-                                false,
-                                r,
-                                ModMask::from(mm.bits()),
-                                keycode,
-                                GrabMode::ASYNC,
-                                GrabMode::ASYNC,
-                            )?;
-                            if let Err(e) = cookie.check() {
-                                if (*keysym == crate::backend::common_define::keys::KEY_Escape
-                                    && mods.is_empty())
-                                    || (*keysym == crate::backend::common_define::keys::KEY_Return
-                                        && *mods == (Mods::ALT | Mods::CONTROL))
-                                {
-                                    return Err(BackendError::Message(format!(
-                                        "Eva key grab failed: {e}"
-                                    )));
-                                }
-                                // If another client grabbed the same key, X11 will typically
-                                // report BadAccess asynchronously. Surface it for debugging.
-                                warn!(
-                                    "X11 grab_key failed (keysym=0x{:x}, keycode={}, mods=0x{:x}): {:?}",
-                                    *keysym,
-                                    keycode,
-                                    mm.bits(),
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            self.conn.flush()?;
-            Ok(())
+        fn replace_key_grabs(
+            &self,
+            root: WindowId,
+            bindings: &[(Mods, KeySym)],
+        ) -> Result<(), BackendError> {
+            self.update_key_grabs(root, bindings, true)
         }
 
         fn keysym_from_keycode(&mut self, keycode: u8) -> Result<KeySym, BackendError> {
