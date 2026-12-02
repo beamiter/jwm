@@ -402,6 +402,45 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             || read_preview().is_empty(),
             "the button also closes the preview",
         );
+        if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_WARM_RECEIPTS").is_some() {
+            let mut samples_us = Vec::new();
+            for trial in 0..30 {
+                let (row, label, payload) = if trial % 2 == 0 {
+                    (&alpha, "alpha", "alpha preview")
+                } else {
+                    (&beta, "beta", "beta preview")
+                };
+                results.select_row(Some(row));
+                assert!(row.grab_focus());
+                assert!(read_preview().is_empty());
+                let started = Instant::now();
+                send_key("space");
+                until(
+                    || read_preview().as_str() == payload,
+                    "keyboard preview displays the exact selected text",
+                );
+                let elapsed_us = started.elapsed().as_micros();
+                assert!(preview_text.is_visible());
+                assert_eq!(panel(&app).as_ref(), Some(&first));
+                samples_us.push(elapsed_us);
+                println!(
+                    "files-search-preview-warm-v1 backend={backend} trial={} row={label} driver_to_text_us={elapsed_us}",
+                    trial + 1,
+                );
+                send_key("Escape");
+                until(
+                    || read_preview().is_empty() && row.has_focus(),
+                    "Escape clears preview and returns focus to the selected result",
+                );
+            }
+            samples_us.sort_unstable();
+            // Nearest-rank percentiles for exactly 30 samples. Timing includes
+            // the key driver's target/focus checks, not compositor paint.
+            println!(
+                "files-search-preview-warm-summary-v1 backend={backend} n=30 p50_us={} p95_us={}",
+                samples_us[14], samples_us[28],
+            );
+        }
         assert!(query.grab_focus());
         send_key("space");
         until(
