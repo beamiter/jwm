@@ -1,11 +1,11 @@
 use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind},
     remote_row_model::{Projection, RemoteRowModel, Snapshot, is_hidden},
+    selection::positions,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
     rc::Rc,
     sync::Arc,
 };
@@ -22,8 +22,8 @@ impl ViewState {
         let selected = self
             .position
             .selected
-            .as_ref()
-            .map_or(0, |(name, _)| name.capacity());
+            .len()
+            .saturating_mul(size_of::<u32>());
         let search = self.search.as_ref().map_or(0, |search| {
             search.text.capacity().saturating_add(
                 search
@@ -39,9 +39,10 @@ impl ViewState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Position {
-    selected: Option<(OsString, RemoteEntryKind)>,
+    // Source indices belong to the matching immutable snapshot.
+    selected: Arc<[u32]>,
     scroll: f64,
 }
 
@@ -62,7 +63,7 @@ pub(super) struct RemoteView {
     pub(super) widget: gtk::Box,
     list: gtk::ListView,
     entries: RemoteRowModel,
-    selection: gtk::SingleSelection,
+    selection: gtk::MultiSelection,
     listing: Cell<Listing>,
     scroll: gtk::Adjustment,
     scroll_target: Cell<Option<f64>>,
@@ -88,10 +89,7 @@ impl Drop for RemoteView {
 impl RemoteView {
     pub(super) fn new() -> Rc<Self> {
         let entries = RemoteRowModel::new();
-        let selection = gtk::SingleSelection::new(Some(entries.clone()));
-        selection.set_autoselect(false);
-        selection.set_can_unselect(true);
-        selection.set_selected(gtk::INVALID_LIST_POSITION);
+        let selection = gtk::MultiSelection::new(Some(entries.clone()));
         let list = gtk::ListView::new(Some(selection.clone()), Some(row_factory()));
         list.set_widget_name("jwm-files-remote-list");
         crate::browser_chrome::accessible_text(&list, "远程目录", None);
@@ -180,17 +178,15 @@ impl RemoteView {
     pub(super) fn set_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
         self.reset_requests();
         self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
-        self.restore_position(&Position {
-            selected: None,
-            scroll: 0.0,
-        });
+        self.restore_position(&Position::default(), None);
     }
 
     pub(super) fn refresh_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
+        let previous = self.entries.snapshot();
         let position = self.position();
         self.reset_requests();
         self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
-        self.restore_position(&position);
+        self.restore_position(&position, Some(&previous));
     }
 
     pub(super) fn capture(&self) -> Option<ViewState> {
@@ -227,7 +223,7 @@ impl RemoteView {
             Listing::Cached,
             projection,
         );
-        self.restore_position(&view.position);
+        self.restore_position(&view.position, None);
     }
 
     fn replace_entries(
@@ -238,7 +234,7 @@ impl RemoteView {
         projection: Option<Arc<Projection>>,
     ) {
         self.listing.set(listing);
-        self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        self.selection.unselect_all();
         self.entries.replace(snapshot, show_hidden, projection);
         self.update_empty();
     }
@@ -302,7 +298,15 @@ impl RemoteView {
         if !self.can_activate() {
             return None;
         }
-        self.entries.entry(self.selection.selected())
+        self.entries.entry(self.selection.selection().minimum())
+    }
+
+    pub(super) fn selected_entries(&self) -> Vec<RemoteEntry> {
+        if !self.can_activate() {
+            return Vec::new();
+        }
+        self.entries
+            .entries_at(positions(&self.selection.selection()))
     }
 
     fn can_activate(&self) -> bool {
@@ -354,22 +358,35 @@ impl RemoteView {
     }
 
     fn change_projection(&self, change: impl FnOnce()) {
-        let selected = self.entries.source_position(self.selection.selected());
-        // GtkSingleSelection can search replaced positions for its old object.
-        // Remap the selected source index without constructing those rows.
-        self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        let selected = self.selected_sources();
+        self.selection.unselect_all();
         change();
-        if let Some(position) = selected.and_then(|index| self.entries.display_position(index)) {
-            self.selection.set_selected(position);
+        self.select_projected(
+            selected
+                .into_iter()
+                .filter_map(|index| self.entries.display_position(index)),
+        );
+    }
+
+    fn selected_sources(&self) -> Vec<u32> {
+        positions(&self.selection.selection())
+            .filter_map(|position| self.entries.source_position(position))
+            .collect()
+    }
+
+    fn select_projected(&self, positions: impl Iterator<Item = u32>) {
+        let selected = gtk::Bitset::new_empty();
+        for position in positions {
+            selected.add(position);
+        }
+        if !selected.is_empty() {
+            self.selection.set_selection(&selected, &selected);
         }
     }
 
     fn position(&self) -> Position {
         Position {
-            selected: self
-                .entries
-                .entry(self.selection.selected())
-                .map(|entry| (entry.name, entry.kind)),
+            selected: self.selected_sources().into(),
             scroll: self
                 .scroll_target
                 .get()
@@ -377,12 +394,15 @@ impl RemoteView {
         }
     }
 
-    fn restore_position(self: &Rc<Self>, position: &Position) {
-        if let Some((name, kind)) = &position.selected
-            && let Some(row) = self.entries.matching_position(name, *kind)
-        {
-            self.selection.set_selected(row);
-        }
+    fn restore_position(self: &Rc<Self>, position: &Position, previous: Option<&Snapshot>) {
+        self.select_projected(position.selected.iter().filter_map(|&source| {
+            if let Some(previous) = previous {
+                let entry = previous.entry(source)?;
+                self.entries.matching_position(&entry.name, entry.kind)
+            } else {
+                self.entries.display_position(source)
+            }
+        }));
         self.scroll_target.set(Some(position.scroll));
         if !self.search() {
             self.schedule_scroll();
@@ -589,6 +609,7 @@ fn bind_row(row: &gtk::Widget, entry: &RemoteEntry) {
 mod tests {
     use super::*;
     use std::{
+        ffi::OsString,
         os::unix::ffi::OsStringExt,
         time::{Duration, Instant},
     };
@@ -603,18 +624,26 @@ mod tests {
     }
 
     fn listing(selected: &OsString, insert: bool) -> Snapshot {
-        let entry = |name| RemoteEntry {
+        let entry = |name, kind| RemoteEntry {
             name,
-            kind: RemoteEntryKind::File,
+            kind,
             size: None,
         };
         let mut entries: Vec<_> = (0..120)
-            .map(|index| entry(format!("target-row-{index:03}").into()))
+            .map(|index| {
+                let kind = if insert && index == 73 {
+                    RemoteEntryKind::Symlink
+                } else {
+                    RemoteEntryKind::File
+                };
+                entry(format!("target-row-{index:03}").into(), kind)
+            })
             .collect();
-        entries.push(entry(selected.clone()));
-        entries.push(entry("other-name".into()));
+        entries.push(entry(selected.clone(), RemoteEntryKind::File));
+        entries.push(entry("other-name".into(), RemoteEntryKind::File));
+        entries.push(entry(".target-hidden".into(), RemoteEntryKind::File));
         if insert {
-            entries.push(entry("earlier-target-row".into()));
+            entries.push(entry("earlier-target-row".into(), RemoteEntryKind::File));
         }
         Snapshot::new(entries)
     }
@@ -639,11 +668,32 @@ mod tests {
                 && view.scroll_target.get().is_none()
                 && view.scroll.upper() > 1000.0
         });
-        let row = view
-            .entries
-            .matching_position(&wanted, RemoteEntryKind::File)
-            .unwrap();
-        view.selection.set_selected(row);
+        let find_row = |name: &OsString| {
+            view.entries
+                .matching_position(name, RemoteEntryKind::File)
+                .unwrap()
+        };
+        let retained = OsString::from("target-row-051");
+        let changed_kind = OsString::from("target-row-073");
+        let hidden = OsString::from(".target-hidden");
+        let selected_names = || {
+            view.selected_entries()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        let row = find_row(&wanted);
+        view.selection.select_item(row, true);
+        view.selection.select_item(find_row(&retained), false);
+        view.selection.select_item(find_row(&changed_kind), false);
+        view.set_show_hidden(true);
+        view.selection.select_item(find_row(&hidden), false);
+        assert_eq!(view.selected_entries().len(), 4);
+        view.set_show_hidden(false);
+        assert_eq!(
+            selected_names(),
+            [wanted.clone(), retained.clone(), changed_kind.clone()]
+        );
         view.scroll.set_value(600.0);
         let offset = view.scroll.value();
         assert!(offset > 0.0);
@@ -656,10 +706,12 @@ mod tests {
         assert_eq!(view.entries.n_items(), 121);
         assert!(view.search_bar.is_visible());
         assert_eq!(view.search_entry.text(), "target");
-        assert_eq!(view.selection.selected(), row);
+        assert_eq!(view.selection.selection().size(), 3);
+        assert!(view.selection.is_selected(row));
         assert!(!view.has_listing());
         assert!(view.capture().is_none());
         assert!(view.selected().is_none());
+        assert!(view.selected_entries().is_empty());
         let activated = Rc::new(Cell::new(false));
         view.connect_activate({
             let activated = activated.clone();
@@ -677,10 +729,18 @@ mod tests {
         });
         assert!(view.has_listing());
         assert_eq!(view.selected().unwrap().name, wanted);
-        assert_eq!(view.selection.selected(), row + 1);
-        view.list
-            .emit_by_name::<()>("activate", &[&view.selection.selected()]);
+        assert_eq!(selected_names(), [wanted.clone(), retained.clone()]);
+        assert!(view.selection.is_selected(row + 1));
+        view.list.emit_by_name::<()>("activate", &[&(row + 1)]);
         assert!(activated.get());
+
+        // Filtering retained rows does not redirect selection to a different row.
+        view.search_entry.set_text("target-row-051");
+        until(|| view.entries.n_items() == 1);
+        assert_eq!(selected_names(), [retained]);
+        view.search_entry.set_text("target");
+        until(|| view.entries.n_items() == 122);
+        assert_eq!(view.selected_entries().len(), 1);
 
         // An old tab's pending scroll restore must not affect a later listing.
         view.show_cached(&cached, false);

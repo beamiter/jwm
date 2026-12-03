@@ -3,6 +3,7 @@
 use crate::{
     remote_download,
     remote_location::{RemoteEntry, RemoteEntryKind},
+    remote_transfer::Progress,
     remote_upload::Source,
 };
 use futures_channel::oneshot;
@@ -150,11 +151,12 @@ fn download_on_worker(
     uri: &str,
     destination: &Path,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let source = gio::File::for_uri(uri);
     let info = source
         .query_info(
-            "standard::type",
+            "standard::type,standard::size",
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             Some(cancel),
         )
@@ -162,24 +164,33 @@ fn download_on_worker(
     if info.file_type() != gio::FileType::Regular {
         return Err("只能下载普通文件。".into());
     }
+    if info.has_attribute("standard::size")
+        && let Ok(size) = u64::try_from(info.size())
+    {
+        progress.set_total(size);
+    }
     let (stage, mut file) = remote_download::staged_file(destination)?;
     let stream = source.read(Some(cancel)).map_err(error_message)?;
     let transfer = (|| {
         let mut buffer = [0; 64 * 1024];
+        let mut transferred = 0u64;
         loop {
             let count = stream
                 .read(&mut buffer, Some(cancel))
                 .map_err(error_message)?;
             if count == 0 {
-                return Ok::<(), String>(());
+                return Ok::<u64, String>(transferred);
             }
             file.write_all(&buffer[..count])
                 .map_err(|error| error.to_string())?;
+            transferred += count as u64;
+            progress.advance(count as u64);
         }
     })();
     let closed = stream.close(Some(cancel));
-    transfer?;
+    let transferred = transfer?;
     closed.map_err(error_message)?;
+    progress.set_total(transferred);
     stage.publish(&file, cancel)
 }
 
@@ -187,10 +198,12 @@ pub(super) async fn download(
     uri: &str,
     destination: &Path,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let (uri, destination) = (uri.to_owned(), destination.to_owned());
+    let progress = progress.clone();
     worker(cancel, move |cancel| {
-        download_on_worker(&uri, &destination, cancel)
+        download_on_worker(&uri, &destination, cancel, &progress)
     })
     .await
 }
@@ -220,6 +233,7 @@ fn write_upload(
     source: &mut Source,
     stream: &gio::FileOutputStream,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let mut buffer = [0; 64 * 1024];
     let mut remaining = source.length();
@@ -235,6 +249,7 @@ fn write_upload(
         let (written, error) = stream
             .write_all(&buffer[..count], Some(cancel))
             .map_err(|error| error.to_string())?;
+        progress.advance(written as u64);
         if let Some(error) = error {
             return Err(error.to_string());
         }
@@ -281,9 +296,11 @@ fn upload_on_worker(
     source: &Path,
     destination_uri: &str,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     let mut source = Source::open(source)?;
+    progress.set_total(source.length());
     let destination = gio::File::for_uri(destination_uri);
     let parent = destination.parent().ok_or("上传目标必须是远程文件。")?;
     let stage = parent.child(format!(".jwm-upload-{}", glib::uuid_string_random()));
@@ -293,7 +310,7 @@ fn upload_on_worker(
     let stream = stage
         .create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE)
         .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
-    let transfer = write_upload(&mut source, &stream, cancel);
+    let transfer = write_upload(&mut source, &stream, cancel, progress);
     let closed = stream.close(gio::Cancellable::NONE);
     let ready = transfer
         .and_then(|()| closed.map_err(|error| error.to_string()))
@@ -323,10 +340,12 @@ pub(super) async fn upload(
     source: &Path,
     destination_uri: &str,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let (source, destination) = (source.to_owned(), destination_uri.to_owned());
+    let progress = progress.clone();
     worker(cancel, move |cancel| {
-        upload_on_worker(&source, &destination, cancel)
+        upload_on_worker(&source, &destination, cancel, &progress)
     })
     .await
 }
@@ -350,7 +369,12 @@ pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::ffi::OsStrExt,
+        path::{Path, PathBuf},
+    };
 
     #[test]
     fn entry_preserves_names_and_classifies_sizes() {
@@ -374,5 +398,44 @@ mod tests {
             assert!(entry(info.clone()).is_err(), "accepted {bad:?}");
         }
         assert!(entry(gio::FileInfo::new()).is_err());
+    }
+
+    #[test]
+    fn transfer_progress_counts_payload_and_refines_its_total() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "jwm-files-sftp-test-{}",
+            glib::uuid_string_random()
+        )));
+        fs::create_dir(&fixture.0).unwrap();
+        let upload_path = fixture.0.join("local % source");
+        let remote_path = fixture.0.join("remote % destination");
+        let download_path = fixture.0.join("downloaded bytes");
+        let uri = gio::File::for_path(&remote_path).uri();
+        let bytes = (0..=255).collect::<Vec<u8>>().repeat(753);
+        fs::write(&upload_path, &bytes).unwrap();
+        let amount = bytes.len() as u64;
+        let cancel = gio::Cancellable::new();
+
+        let upload = Progress::new(None);
+        upload_on_worker(&upload_path, uri.as_str(), &cancel, &upload).unwrap();
+        assert_eq!(upload.snapshot(), (amount, Some(amount)));
+        assert_eq!(fs::read(&remote_path).unwrap(), bytes);
+
+        let download = Progress::new(Some(15));
+        download_on_worker(uri.as_str(), &download_path, &cancel, &download).unwrap();
+        assert_eq!(download.snapshot(), (amount, Some(amount)));
+        assert_eq!(fs::read(&download_path).unwrap(), bytes);
+
+        let collision = Progress::new(None);
+        assert!(download_on_worker(uri.as_str(), &download_path, &cancel, &collision).is_err());
+        assert_eq!(collision.snapshot(), (0, Some(amount)));
+        assert_eq!(fs::read(&download_path).unwrap(), bytes);
     }
 }

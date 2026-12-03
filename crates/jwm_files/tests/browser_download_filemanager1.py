@@ -2,8 +2,8 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import json
-import re
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -20,7 +20,7 @@ NAME = "jwm-browser-download.txt"
 class FixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
-            content = b'<html><a id="download" href="/payload">Download fixture</a></html>'
+            content = b"<html><title>Private download fixture</title></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
         elif self.path == "/payload":
@@ -34,6 +34,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
+        if self.path == "/payload":
+            self.server.payload_sent.set()
 
     def log_message(self, *_):
         pass
@@ -128,6 +130,7 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
         "download": {"default_directory": str(item.parent), "prompt_for_download": False},
     }))
     server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    server.payload_sent = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monitor = process = browser = None
@@ -170,9 +173,15 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
                     raise
                 return next((tab["webSocketDebuggerUrl"] for tab in tabs if tab.get("url") == url), None)
             browser = Browser(wait_for(target, "fixture tab did not load", seconds=18))
-            browser.click("document.querySelector('#download')", "download fixture")
+            # Stage the real attachment independently of an initial content
+            # hit test while Chrome is opening its first native window. The
+            # feature under test is the native click on Chrome's download row.
+            navigation = browser.call("Page.navigate", url=url + "payload")
+            if navigation.get("errorText") not in (None, "net::ERR_ABORTED"):
+                raise AssertionError(f"attachment navigation failed: {navigation}")
+            assert server.payload_sent.wait(10), "Chrome did not request the loopback attachment"
             wait_for(lambda: item.is_file() and item.read_bytes() == PAYLOAD,
-                     "the browser did not save the requested fixture bytes")
+                     "the browser did not save the requested fixture bytes", seconds=15)
             browser.call("Page.navigate", url="chrome://downloads/")
             row = """(() => {
               const manager = document.querySelector('downloads-manager')?.shadowRoot;

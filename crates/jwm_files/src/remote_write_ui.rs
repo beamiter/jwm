@@ -1,7 +1,11 @@
 //! Explicit remote writes run independently of directory navigation.
 
 use crate::{
-    device_release, remote_docker, remote_location::RemoteLocation, remote_ssh, remote_workspace,
+    device_release, remote_docker,
+    remote_location::RemoteLocation,
+    remote_ssh,
+    remote_transfer::{Details, Progress, Report},
+    remote_workspace,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -11,35 +15,20 @@ use std::{
     rc::{Rc, Weak},
 };
 
-enum Write {
-    Upload(PathBuf),
-    CreateDirectory,
+struct Upload {
+    source: PathBuf,
+    target: RemoteLocation,
 }
 
-impl Write {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Upload(_) => "上传文件",
-            Self::CreateDirectory => "新建文件夹",
-        }
-    }
+enum Write {
+    Upload(Vec<Upload>),
+    CreateDirectory(RemoteLocation),
+}
 
-    async fn apply(self, target: &RemoteLocation, cancel: &gio::Cancellable) -> Result<(), String> {
-        match (self, target) {
-            (Self::Upload(source), RemoteLocation::Sftp { .. }) => {
-                remote_ssh::upload(&source, &target.uri(), cancel).await
-            }
-            (Self::Upload(source), RemoteLocation::Docker(location)) => {
-                remote_docker::upload(&source, location, cancel).await
-            }
-            (Self::CreateDirectory, RemoteLocation::Sftp { .. }) => {
-                remote_ssh::make_directory(&target.uri(), cancel).await
-            }
-            (Self::CreateDirectory, RemoteLocation::Docker(location)) => {
-                remote_docker::make_directory(location, cancel).await
-            }
-        }
-    }
+struct Outcome {
+    message: String,
+    report: Option<Report>,
+    changed: bool,
 }
 
 pub(super) struct Writer {
@@ -47,6 +36,8 @@ pub(super) struct Writer {
     remote: Weak<remote_workspace::Workspace>,
     banner: gtk::Box,
     status: gtk::Label,
+    meter: gtk::ProgressBar,
+    details: Details,
     cancel: gtk::Button,
     dismiss: gtk::Button,
     pending: RefCell<Option<gio::Cancellable>>,
@@ -68,6 +59,12 @@ impl Writer {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         status.set_widget_name("jwm-files-remote-write-status");
+        let meter = gtk::ProgressBar::builder()
+            .show_text(true)
+            .visible(false)
+            .build();
+        meter.set_widget_name("jwm-files-remote-upload-progress");
+        let details = Details::new();
         let cancel = gtk::Button::with_label("取消");
         cancel.set_widget_name("jwm-files-remote-write-cancel");
         let dismiss = gtk::Button::from_icon_name("window-close-symbolic");
@@ -75,7 +72,9 @@ impl Writer {
         dismiss.set_tooltip_text(Some("关闭远程操作提示"));
         crate::browser_chrome::accessible_text(&dismiss, "关闭远程操作提示", None);
         banner.append(&status);
+        banner.append(&meter);
         banner.append(&cancel);
+        banner.append(&details.button);
         banner.append(&dismiss);
         footer.append(&banner);
         let writer = Rc::new(Self {
@@ -83,6 +82,8 @@ impl Writer {
             remote: Rc::downgrade(remote),
             banner,
             status,
+            meter,
+            details,
             cancel,
             dismiss,
             pending: RefCell::new(None),
@@ -96,7 +97,7 @@ impl Writer {
                     && let Some(cancel) = writer.pending.borrow().as_ref()
                 {
                     button.set_sensitive(false);
-                    writer.status.set_text("正在取消远程写入…");
+                    writer.notice("正在取消远程写入…");
                     cancel.cancel();
                 }
             }
@@ -142,7 +143,7 @@ impl Writer {
 
     fn ready(&self) -> Option<(gtk::ApplicationWindow, RemoteLocation)> {
         if self.pending.borrow().is_some() {
-            self.notice("此窗口正在执行远程写入。");
+            self.banner.set_visible(true);
             return None;
         }
         let window = self.window.upgrade()?;
@@ -167,6 +168,7 @@ impl Writer {
             .action(gtk::FileChooserAction::Open)
             .accept_label("上传")
             .build();
+        chooser.set_select_multiple(true);
         let folder = self
             .upload_folder
             .borrow()
@@ -179,17 +181,7 @@ impl Writer {
                 if let Some(writer) = weak.upgrade() {
                     writer.chooser.take();
                     if response == gtk::ResponseType::Accept {
-                        if let Some(path) = chooser.file().and_then(|file| file.path())
-                            && let Some(target) =
-                                path.file_name().and_then(|name| parent.child(name))
-                        {
-                            writer
-                                .upload_folder
-                                .replace(path.parent().map(PathBuf::from));
-                            writer.submit(parent.clone(), target, Write::Upload(path));
-                        } else {
-                            writer.notice("请选择一个名称有效的本地文件。");
-                        }
+                        writer.submit_selection(parent.clone(), &chooser.files());
                     }
                 }
                 chooser.destroy();
@@ -197,6 +189,23 @@ impl Writer {
         });
         self.chooser.replace(Some(chooser.clone()));
         chooser.show();
+    }
+
+    fn submit_selection(self: &Rc<Self>, parent: RemoteLocation, files: &gio::ListModel) {
+        let uploads = (0..files.n_items())
+            .map(|index| {
+                let source = files.item(index)?.downcast::<gio::File>().ok()?.path()?;
+                let target = parent.child(source.file_name()?)?;
+                Some(Upload { source, target })
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(uploads) = uploads.filter(|files| !files.is_empty()) else {
+            self.notice("请选择名称有效的本地文件。");
+            return;
+        };
+        self.upload_folder
+            .replace(uploads[0].source.parent().map(PathBuf::from));
+        self.submit(parent, Write::Upload(uploads));
     }
 
     pub(super) fn create_directory(self: &Rc<Self>) {
@@ -248,7 +257,7 @@ impl Writer {
                         feedback.set_visible(true);
                         return;
                     };
-                    writer.submit(parent.clone(), target, Write::CreateDirectory);
+                    writer.submit(parent.clone(), Write::CreateDirectory(target));
                 }
                 dialog.destroy();
             }
@@ -257,7 +266,7 @@ impl Writer {
         entry.grab_focus();
     }
 
-    fn submit(self: &Rc<Self>, parent: RemoteLocation, target: RemoteLocation, operation: Write) {
+    fn submit(self: &Rc<Self>, parent: RemoteLocation, operation: Write) {
         let Some((window, current)) = self.ready() else {
             return;
         };
@@ -266,36 +275,113 @@ impl Writer {
             return;
         }
         let lease = match &operation {
-            Write::Upload(path) => match device_release::hold_transfer(&[path]) {
-                Ok(lease) => Some(lease),
-                Err(error) => {
-                    self.notice(error);
-                    return;
+            Write::Upload(uploads) => {
+                let paths: Vec<_> = uploads
+                    .iter()
+                    .map(|upload| upload.source.as_path())
+                    .collect();
+                match device_release::hold_transfer(&paths) {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        self.notice(error);
+                        return;
+                    }
                 }
-            },
-            Write::CreateDirectory => None,
+            }
+            Write::CreateDirectory(_) => None,
         };
         let hold = window.application().map(|app| app.hold());
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
         self.cancel.set_sensitive(true);
-        let label = operation.label();
-        self.notice(&format!("正在{label}… {}", target.uri()));
+        self.details.clear();
         let writer = self.clone();
         glib::spawn_future_local(async move {
-            let result = operation.apply(&target, &cancel).await;
+            let outcome = match operation {
+                Write::Upload(uploads) => writer.upload(uploads, &cancel).await,
+                Write::CreateDirectory(target) => writer.mkdir(&target, &cancel).await,
+            };
             drop(lease);
             writer.pending.take();
-            match result {
-                Ok(()) => {
-                    writer.notice(&format!("{label}完成。{}", target.uri()));
-                    if let Some(remote) = writer.remote.upgrade() {
-                        remote.refresh_after_write(parent);
-                    }
-                }
-                Err(error) => writer.notice(&format!("{label}：{error}")),
+            writer.notice(&outcome.message);
+            if let Some(report) = outcome.report {
+                writer.details.set_report(&report, "上传");
+            }
+            if outcome.changed
+                && let Some(remote) = writer.remote.upgrade()
+            {
+                remote.refresh_after_write(parent);
             }
             drop(hold);
         });
+    }
+
+    async fn upload(&self, uploads: Vec<Upload>, cancel: &gio::Cancellable) -> Outcome {
+        let total = uploads.len();
+        let mut report = Report::new(total);
+        for (index, Upload { source, target }) in uploads.into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let name = source.file_name().expect("validated upload source");
+            let address = target.uri();
+            if total == 1 {
+                self.notice(&format!("正在上传文件… {address}"));
+            } else {
+                self.notice(&format!(
+                    "正在上传 {}/{} · {}",
+                    index + 1,
+                    total,
+                    jwm_file_core::display_native_name(name)
+                ));
+            }
+            let progress = Progress::new(None);
+            let result = {
+                let _monitor = progress.monitor(&self.meter);
+                match &target {
+                    RemoteLocation::Sftp { .. } => {
+                        remote_ssh::upload(&source, &address, cancel, &progress).await
+                    }
+                    RemoteLocation::Docker(location) => {
+                        remote_docker::upload(&source, location, cancel, &progress).await
+                    }
+                }
+            };
+            if total == 1 {
+                return Outcome {
+                    changed: result.is_ok(),
+                    message: match result {
+                        Ok(()) => format!("上传文件完成。{address}"),
+                        Err(error) => format!("上传文件：{error}"),
+                    },
+                    report: None,
+                };
+            }
+            report.record(name, result);
+        }
+        Outcome {
+            message: report.summary("上传"),
+            changed: report.succeeded() != 0,
+            report: Some(report),
+        }
+    }
+
+    async fn mkdir(&self, target: &RemoteLocation, cancel: &gio::Cancellable) -> Outcome {
+        let address = target.uri();
+        self.notice(&format!("正在新建文件夹… {address}"));
+        let result = match target {
+            RemoteLocation::Sftp { .. } => remote_ssh::make_directory(&address, cancel).await,
+            RemoteLocation::Docker(location) => {
+                remote_docker::make_directory(location, cancel).await
+            }
+        };
+        Outcome {
+            changed: result.is_ok(),
+            message: match result {
+                Ok(()) => format!("新建文件夹完成。{address}"),
+                Err(error) => format!("新建文件夹：{error}"),
+            },
+            report: None,
+        }
     }
 }

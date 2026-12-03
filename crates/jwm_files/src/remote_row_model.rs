@@ -39,6 +39,10 @@ impl Snapshot {
     pub(super) fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
+
+    pub(super) fn entry(&self, source: u32) -> Option<&RemoteEntry> {
+        self.entries.get(source as usize)
+    }
 }
 
 fn compare_name(left: &RemoteEntry, name: &OsStr, kind: RemoteEntryKind) -> std::cmp::Ordering {
@@ -294,7 +298,17 @@ impl RemoteRowModel {
 
     pub(super) fn entry(&self, position: u32) -> Option<RemoteEntry> {
         let rows = self.imp().rows.borrow();
-        Some(rows.snapshot.entries[rows.source_position(position)? as usize].clone())
+        rows.snapshot
+            .entry(rows.source_position(position)?)
+            .cloned()
+    }
+
+    pub(super) fn entries_at(&self, positions: impl Iterator<Item = u32>) -> Vec<RemoteEntry> {
+        let rows = self.imp().rows.borrow();
+        positions
+            .filter_map(|position| rows.snapshot.entry(rows.source_position(position)?))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn source_position(&self, position: u32) -> Option<u32> {
@@ -371,6 +385,10 @@ mod tests {
         assert!(model.imp().rows.borrow().live.is_empty());
         assert!(model.item(100_000).is_none());
         assert_eq!(model.entry(0).unwrap().name, "entry-00000");
+        let all = model.entries_at(0..100_000);
+        assert_eq!(all.len(), 100_000);
+        assert_eq!(all.last().unwrap().name, raw);
+        assert!(model.imp().rows.borrow().live.is_empty());
         let last = model
             .item(99_999)
             .and_downcast::<glib::BoxedAnyObject>()

@@ -42,6 +42,7 @@ jobs:
       - name: Install private X11 GTK dependencies and DevTools transport
         run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 desktop-file-utils python3-websocket
       - name: Build Files
+        id: build
         working-directory: crates/jwm_files
         run: cargo build --locked
       - name: Verify real browser reveal on a private bus
@@ -51,8 +52,11 @@ jobs:
           test -n "$JWM_FILES_SERVICE_CHROME"
           /usr/bin/python3 tests/default-service-smoke.py "$PWD/target/debug/jwm-files"
       - name: Install the private OpenDirectory portal test dependencies
+        id: portal_deps
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/ci-install-deps.sh xdg-desktop-portal xdg-desktop-portal-gtk
       - name: Verify real browser reveal through the real desktop portal
+        if: ${{ !cancelled() && steps.portal_deps.outcome == 'success' }}
         working-directory: crates/jwm_files
         run: |
           chrome=$(command -v google-chrome)
