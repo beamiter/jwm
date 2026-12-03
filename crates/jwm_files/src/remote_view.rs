@@ -17,6 +17,7 @@ pub(super) struct ViewState {
     snapshot: Snapshot,
     position: Position,
     search: Option<SearchState>,
+    listing: Listing,
 }
 
 impl ViewState {
@@ -252,6 +253,8 @@ impl RemoteView {
     pub(super) fn set_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
         self.update_actions_after(|| {
             self.reset_requests();
+            self.search_bar.set_visible(false);
+            self.search_entry.set_text("");
             self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
             self.restore_position(&Position::default(), None);
         });
@@ -268,23 +271,42 @@ impl RemoteView {
     }
 
     pub(super) fn capture(&self) -> Option<ViewState> {
-        self.has_listing().then(|| {
-            let search = self.search_bar.is_visible().then(|| {
-                let text = self.search_entry.text().to_string();
-                let projection = (self.applied_search.borrow().as_ref() == Some(&text))
-                    .then(|| self.entries.projection())
-                    .flatten();
-                SearchState { text, projection }
-            });
-            ViewState {
-                snapshot: self.entries.snapshot(),
-                position: self.position(),
-                search,
-            }
+        if self.has_listing() {
+            self.capture_displayed()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn capture_displayed(&self) -> Option<ViewState> {
+        let listing = self.listing.get();
+        if listing == Listing::Unavailable {
+            return None;
+        }
+        let search = self.search_bar.is_visible().then(|| {
+            let text = self.search_entry.text().to_string();
+            let projection = (self.applied_search.borrow().as_ref() == Some(&text))
+                .then(|| self.entries.projection())
+                .flatten();
+            SearchState { text, projection }
+        });
+        Some(ViewState {
+            snapshot: self.entries.snapshot(),
+            position: self.position(),
+            search,
+            listing,
         })
     }
 
     pub(super) fn show_cached(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
+        self.restore_state(view, show_hidden, Listing::Cached);
+    }
+
+    pub(super) fn restore_displayed(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
+        self.restore_state(view, show_hidden, view.listing);
+    }
+
+    fn restore_state(self: &Rc<Self>, view: &ViewState, show_hidden: bool, listing: Listing) {
         self.update_actions_after(|| {
             self.reset_requests();
             self.listing.set(Listing::Unavailable);
@@ -296,12 +318,7 @@ impl RemoteView {
                 self.applied_search.replace(Some(search.text.clone()));
                 Some(projection)
             });
-            self.replace_entries(
-                view.snapshot.clone(),
-                show_hidden,
-                Listing::Cached,
-                projection,
-            );
+            self.replace_entries(view.snapshot.clone(), show_hidden, listing, projection);
             self.restore_position(&view.position, None);
         });
     }
@@ -553,23 +570,26 @@ impl RemoteView {
         self.pane.add_controller(click);
 
         let keys = gtk::EventControllerKey::new();
+        #[cfg(test)]
+        keys.set_property("name", "jwm-files-remote-keys");
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let Some(view) = weak.upgrade().filter(|view| view.can_activate()) else {
+            let Some(view) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
             let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-            if (key == gdk::Key::Menu && modifiers.is_empty())
-                || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK)
-            {
-                view.keyboard_context();
+            if key == gdk::Key::space && modifiers.is_empty() {
+                if view.can_activate() {
+                    let _ = view.list.activate_action("win.quick-preview", None);
+                }
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::space
-                && modifiers.is_empty()
-                && view.list.activate_action("win.quick-preview", None).is_ok()
+            if view.can_activate()
+                && ((key == gdk::Key::Menu && modifiers.is_empty())
+                    || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK))
             {
+                view.keyboard_context();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -867,13 +887,15 @@ impl RemoteView {
             return;
         }
         let weak = Rc::downgrade(self);
-        let first_tick = Cell::new(true);
+        let layouts = Cell::new(2);
         let tick = self.list.add_tick_callback(move |_, _| {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            // Wait through an allocation so the adjustment uses the new model range.
-            if first_tick.replace(false) {
+            // Tick callbacks precede allocation. Let GTK allocate the new model
+            // and settle the old list anchor before applying the saved position.
+            if layouts.get() > 0 {
+                layouts.set(layouts.get() - 1);
                 return glib::ControlFlow::Continue;
             }
             this.scroll_tick.take();
@@ -1147,6 +1169,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    #[track_caller]
     fn until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready() {
@@ -1273,6 +1296,7 @@ mod tests {
             })
         };
         assert_eq!(pull(), [ActionState::Unavailable]);
+        assert!(view.capture_displayed().is_none());
         view.set_loading(true);
         view.set_loading(true);
         view.set_entries(snapshot.clone(), false);
@@ -1296,12 +1320,31 @@ mod tests {
         assert_eq!(pull(), [ready(0, None, false)]);
         view.selection.select_item(0, true);
         assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::Directory), false)]);
-        let cached = view.capture().unwrap();
+        let verified = view.capture_displayed().unwrap();
         view.mark_stale();
-        view.show_cached(&cached, false);
+        view.show_cached(&verified, false);
         assert_eq!(pull(), [ActionState::Cached]);
         assert_eq!(view.selected_count(), 1);
         assert!(view.selected().is_none());
+        assert!(view.capture().is_none());
+        let cached = view.capture_displayed().unwrap();
+
+        view.set_loading(true);
+        view.restore_displayed(&verified, false);
+        assert!(view.has_listing());
+        assert!(view.selected().is_none());
+        assert_eq!(pull(), [ActionState::Loading]);
+        view.set_loading(false);
+        assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::Directory), false)]);
+        assert_eq!(view.selected().unwrap().name, "folder");
+
+        view.set_loading(true);
+        view.restore_displayed(&cached, false);
+        view.set_loading(false);
+        assert_eq!(pull(), [ActionState::Loading, ActionState::Cached]);
+        assert_eq!(view.selected_count(), 1);
+        assert!(view.selected().is_none());
+        assert!(view.capture().is_none());
         view.clear();
         assert_eq!(pull(), [ActionState::Unavailable]);
     }
@@ -1309,6 +1352,8 @@ mod tests {
     #[test]
     #[ignore = "requires a private GTK display"]
     fn context_menu_dispatches_only_for_the_current_realized_row() {
+        use glib::translate::IntoGlib;
+
         gtk::init().unwrap();
         let view = RemoteView::new();
         let window = gtk::Window::builder()
@@ -1328,9 +1373,16 @@ mod tests {
             let renamed = renamed.clone();
             move |_, _| renamed.set(renamed.get() + 1)
         });
+        let previewed = Rc::new(Cell::new(0_u32));
+        let preview = gio::SimpleAction::new("quick-preview", None);
+        preview.connect_activate({
+            let previewed = previewed.clone();
+            move |_, _| previewed.set(previewed.get() + 1)
+        });
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&copy);
         actions.add_action(&rename);
+        actions.add_action(&preview);
         window.insert_action_group("win", Some(&actions));
         let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
         view.set_entries(listing(&wanted, false), false);
@@ -1343,6 +1395,27 @@ mod tests {
                 && item().and_then(|item| view.context_row(&item)).is_some()
         });
         view.selection.select_item(0, true);
+        let controllers = view.list.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                let keys = controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()?;
+                (keys.name().as_deref() == Some("jwm-files-remote-keys")).then_some(keys)
+            })
+            .unwrap();
+        let space = || {
+            keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[
+                    &gdk::Key::space.into_glib(),
+                    &0_u32,
+                    &gdk::ModifierType::empty(),
+                ],
+            )
+        };
+        assert!(space());
+        assert_eq!(previewed.get(), 1);
         let show = || {
             let row = view.context_row(&item().unwrap()).unwrap();
             view.show_context(true, Some(row), gdk::Rectangle::new(40, 40, 1, 1));
@@ -1380,6 +1453,12 @@ mod tests {
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
         assert_eq!(copied.get(), 1);
+        assert!(space());
+        view.mark_stale();
+        view.set_loading(false);
+        assert!(space());
+        assert_eq!(previewed.get(), 1);
+        assert!(view.selection.is_selected(0));
         window.close();
     }
 
@@ -1431,7 +1510,8 @@ mod tests {
         view.select_named(&renamed, RemoteEntryKind::File);
         assert!(view.scroll_tick.borrow().is_some());
         view.set_entries(listing(&old_name, false), false);
-        until(|| view.entries.n_items() == 121 && view.scroll_target.get().is_none());
+        until(|| view.entries.n_items() == 122 && view.scroll_target.get().is_none());
+        assert!(!view.entries.is_filtered());
         assert!(view.selected().is_none());
         assert_eq!(view.scroll.value(), 0.0);
         window.close();
@@ -1490,6 +1570,19 @@ mod tests {
         assert!(cached.weight_bytes() > 100 * size_of::<RemoteEntry>());
         assert!(cached.search.as_ref().unwrap().projection.is_some());
 
+        view.set_loading(true);
+        view.clear();
+        view.restore_displayed(&cached, false);
+        assert!(view.selected().is_none());
+        view.set_loading(false);
+        until(|| view.scroll_target.get().is_none() && (view.scroll.value() - offset).abs() <= 1.0);
+        assert_eq!(view.search_entry.text(), "target");
+        assert_eq!(view.entries.n_items(), 121);
+        assert_eq!(
+            selected_names(),
+            [wanted.clone(), retained.clone(), changed_kind.clone()]
+        );
+
         view.clear();
         view.show_cached(&cached, false);
         assert_eq!(view.entries.n_items(), 121);
@@ -1530,6 +1623,11 @@ mod tests {
         view.search_entry.set_text("target");
         until(|| view.entries.n_items() == 122);
         assert_eq!(view.selected_entries().len(), 1);
+
+        view.set_entries(listing(&wanted, true), true);
+        assert!(!view.search_bar.is_visible());
+        assert!(view.search_entry.text().is_empty());
+        assert!(!view.entries.is_filtered());
 
         // An old tab's pending scroll restore must not affect a later listing.
         view.show_cached(&cached, false);

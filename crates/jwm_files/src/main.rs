@@ -91,6 +91,7 @@ mod remote_ssh;
 mod remote_transfer;
 mod remote_upload;
 mod remote_view;
+mod remote_view_cache;
 mod remote_workspace;
 mod remote_write_ui;
 #[cfg(all(test, target_os = "linux"))]
@@ -2389,7 +2390,7 @@ fn open_window_for_tabs(
         let action = gio::SimpleAction::new("up", None);
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
-            if let Some(location) = remote.location() {
+            if let Some(location) = remote.displayed_location() {
                 if let Some(parent) = location.parent() {
                     remote.visit(parent, None);
                 }
@@ -2408,8 +2409,7 @@ fn open_window_for_tabs(
         let action = gio::SimpleAction::new("refresh", None);
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
-            if let Some(location) = remote.location() {
-                remote.visit(location, None);
+            if remote.refresh() {
                 return;
             }
             let target = state.borrow().requested_destination();
@@ -2459,7 +2459,7 @@ fn open_window_for_tabs(
                 }
                 return;
             }
-            if let Some(location) = remote.location() {
+            if let Some(location) = remote.displayed_location() {
                 if input.starts_with("file://") {
                     match native_path::local_file_uri(&input, native_path::ADDRESS_URI_LIMIT) {
                         Ok(path) => start_scan(&state, path, entry, &status),

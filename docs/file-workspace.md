@@ -46,9 +46,12 @@ closed tabs, and explicit session save/restore work with remote tabs. GTK bookma
 already contain supported remote addresses can open those locations. Within a
 remote tab, enter a relative path or an absolute path on the same server or
 container. To open a local folder there, use the sidebar or `file:///path`.
-Returning to a recently viewed remote tab can show its previous listing while
-the remote directory refreshes. File actions become available after the refresh
-succeeds. The tab restores its name filter, selection, and scroll position.
+Returning to a recently viewed remote directory can show its previous listing,
+name filter, selection, and scroll position immediately, both within a tab
+and when switching tabs. The address bar shows the directory being checked.
+History and file actions update after the server confirms the listing.
+If that check fails or is cancelled, Files restores the previous directory and
+view. The recent-view cache holds up to six views and 24 MiB per window.
 
 Select a regular file and press **Space** or choose **预览** for a quick
 preview of UTF‑8 text, static PNG, or JPEG. Text previews show the first

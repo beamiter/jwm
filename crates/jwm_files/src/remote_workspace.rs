@@ -6,19 +6,16 @@ use crate::{
     remote_row_model::Snapshot,
     remote_ssh,
     remote_view::{ActionState, RemoteView, ViewState},
+    remote_view_cache::ViewCache,
     selection::PrimarySelectionExt,
     tab_strip::TabStrip,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     ffi::OsString,
     rc::{Rc, Weak},
 };
-
-const CACHED_TABS: usize = 6;
-const CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 struct ViewKey {
@@ -56,47 +53,20 @@ struct LoadTarget {
     history: Option<usize>,
 }
 
+// While a different directory's cached rows are visible, the tab still
+// owns its last committed address and view until enumeration succeeds.
+struct PreviousDirectory {
+    key: ViewKey,
+    view: Option<ViewState>,
+    invalidated: bool,
+}
+
 impl ViewKey {
     fn active(browser: &crate::Browser) -> Option<Self> {
         Some(Self {
             tab: browser.tabs.active_id(),
             location: browser.tabs.active().remote.as_ref()?.location().clone(),
         })
-    }
-}
-
-#[derive(Default)]
-struct ViewCache(VecDeque<(ViewKey, ViewState)>);
-
-impl ViewCache {
-    fn remember(&mut self, key: ViewKey, view: ViewState) {
-        self.forget(&key);
-        if view.weight_bytes() > CACHE_BYTES {
-            return;
-        }
-        self.0.push_front((key, view));
-        let mut total: usize = 0;
-        let keep = self
-            .0
-            .iter()
-            .take(CACHED_TABS)
-            .take_while(|(_, view)| {
-                total = total.saturating_add(view.weight_bytes());
-                total <= CACHE_BYTES
-            })
-            .count();
-        self.0.truncate(keep);
-    }
-
-    fn cached(&mut self, key: &ViewKey) -> Option<ViewState> {
-        let index = self.0.iter().position(|(candidate, _)| candidate == key)?;
-        let (key, view) = self.0.remove(index)?;
-        self.0.push_front((key, view.clone()));
-        Some(view)
-    }
-
-    fn forget(&mut self, key: &ViewKey) {
-        self.0.retain(|(candidate, _)| candidate != key);
     }
 }
 
@@ -119,8 +89,9 @@ pub(super) struct Workspace {
     preview: RefCell<Option<Preview>>,
     displayed: RefCell<Option<ViewKey>>,
     requested: RefCell<Option<LoadTarget>>,
+    previous_directory: RefCell<Option<PreviousDirectory>>,
     showing_cache: Cell<bool>,
-    cache: RefCell<ViewCache>,
+    cache: RefCell<ViewCache<ViewKey, ViewState>>,
 }
 
 pub(super) struct Widgets<'a> {
@@ -257,6 +228,7 @@ impl Workspace {
             preview: RefCell::new(None),
             displayed: RefCell::new(None),
             requested: RefCell::new(None),
+            previous_directory: RefCell::new(None),
             showing_cache: Cell::new(false),
             cache: RefCell::new(ViewCache::default()),
         });
@@ -314,6 +286,15 @@ impl Workspace {
         ViewKey::active(&state.borrow())
     }
 
+    pub(super) fn displayed_location(&self) -> Option<RemoteLocation> {
+        let active = self.active_key()?;
+        let displayed = self.displayed.borrow();
+        Some(match displayed.as_ref() {
+            Some(key) if key.tab == active.tab => key.location.clone(),
+            _ => active.location,
+        })
+    }
+
     fn verified_key(&self) -> Option<ViewKey> {
         let state = self.state.upgrade()?;
         let browser = state.borrow();
@@ -358,10 +339,13 @@ impl Workspace {
     }
 
     pub(super) fn copy_address(&self, clipboard: &gtk::gdk::Clipboard) {
-        let Some(location) = self.location() else {
+        let Some(location) = self.displayed_location() else {
             return;
         };
-        let selected = self.view.selected_entries();
+        let selected = self
+            .verified_key()
+            .map(|_| self.view.selected_entries())
+            .unwrap_or_default();
         let addresses = selected
             .iter()
             .map(|entry| location.child(&entry.name).map(|child| child.uri()))
@@ -435,13 +419,16 @@ impl Workspace {
         parent: RemoteLocation,
         reveal: Option<(OsString, RemoteEntryKind)>,
     ) {
-        let requested = self.state.upgrade().and_then(|state| {
-            state.borrow().remote_pending.as_ref()?;
-            self.requested.borrow().clone()
-        });
-        if let Some(requested) = requested {
+        if let Some(requested) = self.pending_request() {
             if requested.location == parent {
                 self.visit_and_select(parent, requested.history, None);
+            } else if self.location().as_ref() == Some(&parent) {
+                if let Some(previous) = self.previous_directory.borrow_mut().as_mut() {
+                    previous.invalidated = true;
+                } else if self.view.has_listing() {
+                    self.view.mark_stale();
+                    self.showing_cache.set(true);
+                }
             }
         } else if self.location().as_ref() == Some(&parent) {
             self.visit_and_select(parent, None, reveal);
@@ -483,7 +470,8 @@ impl Workspace {
 
     pub(super) fn show_active(self: &Rc<Self>) {
         if let Some(key) = self.active_key() {
-            self.remember_displayed();
+            self.requested.take();
+            self.remember_displayed(None);
             if let Some(selection) = self.local_selection.upgrade() {
                 selection.set_selected(gtk::INVALID_LIST_POSITION);
             }
@@ -518,24 +506,34 @@ impl Workspace {
         }
     }
 
-    fn remember_displayed(&self) {
-        let Some(key) = self.displayed.take() else {
+    fn remember_displayed(&self, except: Option<&ViewKey>) {
+        let Some(state) = self.state.upgrade() else {
             return;
         };
-        let still_open = self.state.upgrade().is_some_and(|state| {
-            state
-                .borrow()
+        let browser = state.borrow();
+        let is_open = |key: &ViewKey| {
+            browser
                 .tabs
                 .tab(key.tab)
-                .and_then(|tab| tab.remote.as_ref())
-                .is_some_and(|remote| remote.location() == &key.location)
-        });
-        if still_open {
-            if let Some(view) = self.view.capture() {
-                self.cache.borrow_mut().remember(key, view);
+                .is_some_and(|tab| tab.remote.is_some())
+        };
+        let mut cache = self.cache.borrow_mut();
+        cache.retain(is_open);
+        if let Some(previous) = self.previous_directory.take() {
+            if except != Some(&previous.key)
+                && is_open(&previous.key)
+                && let Some(view) = previous.view
+            {
+                let weight = view.weight_bytes();
+                cache.remember(previous.key, view, weight);
             }
-        } else {
-            self.cache.borrow_mut().forget(&key);
+        } else if let Some(key) = self.displayed.borrow().as_ref()
+            && except != Some(key)
+            && is_open(key)
+            && let Some(view) = self.view.capture_displayed()
+        {
+            let weight = view.weight_bytes();
+            cache.remember(key.clone(), view, weight);
         }
     }
 
@@ -549,7 +547,8 @@ impl Workspace {
         }
         self.preview.take();
         self.requested.take();
-        self.remember_displayed();
+        self.remember_displayed(None);
+        self.displayed.take();
         self.showing_cache.set(false);
         self.view.clear();
         self.commands.set_visible(false);
@@ -591,11 +590,15 @@ impl Workspace {
     }
 
     pub(super) fn restore_address(&self) -> bool {
-        let Some(location) = self.location() else {
+        if self.pending_request().is_none() {
+            self.requested.take();
+            self.restore_previous();
+        }
+        let Some(location) = self.displayed_location() else {
             return false;
         };
         self.show_address();
-        self.sync(&location);
+        self.sync_address(&location);
         self.view.focus();
         true
     }
@@ -620,7 +623,7 @@ impl Workspace {
         }
     }
 
-    fn sync(&self, location: &RemoteLocation) {
+    fn sync_address(&self, location: &RemoteLocation) {
         let uri = location.uri();
         let editing = self
             .location_bar
@@ -633,6 +636,13 @@ impl Workspace {
             self.show_address();
         }
         self.details.set_text(&uri);
+        if let Some(window) = self.window.upgrade() {
+            set_enabled(&window, "up", location.parent().is_some());
+        }
+    }
+
+    fn sync(&self, location: &RemoteLocation) {
+        self.sync_address(location);
         if let Some(state) = self.state.upgrade() {
             let browser = state.borrow();
             if let Some(tabs) = self.tabs.upgrade() {
@@ -644,7 +654,6 @@ impl Workspace {
                 window.set_title(Some(&format!("JWM Files · {}", location.label())));
                 set_enabled(&window, "back", remote.history(true).is_some());
                 set_enabled(&window, "forward", remote.history(false).is_some());
-                set_enabled(&window, "up", location.parent().is_some());
             }
         }
     }
@@ -667,9 +676,96 @@ impl Workspace {
     }
 
     pub(super) fn visit(self: &Rc<Self>, location: RemoteLocation, history: Option<usize>) {
+        if self
+            .pending_request()
+            .is_some_and(|target| target.location == location && target.history == history)
+        {
+            self.show_address();
+            return;
+        }
         if self.visit_and_select(location, history, None) {
             self.show_address();
         }
+    }
+
+    pub(super) fn refresh(self: &Rc<Self>) -> bool {
+        if let Some(requested) = self.pending_request() {
+            self.visit_and_select(requested.location, requested.history, None);
+        } else if let Some(location) = self.location() {
+            self.visit(location, None);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn pending_request(&self) -> Option<LoadTarget> {
+        let state = self.state.upgrade()?;
+        state.borrow().remote_pending.as_ref()?;
+        self.requested.borrow().clone()
+    }
+
+    fn show_recent(&self, origin: &ViewKey, location: &RemoteLocation) {
+        let key = ViewKey {
+            tab: origin.tab,
+            location: location.clone(),
+        };
+        if self.displayed.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        if &key == origin {
+            self.restore_previous();
+            return;
+        }
+        let cached = self.cache.borrow_mut().cached(&key);
+        let (Some(view), Some(state)) = (cached, self.state.upgrade()) else {
+            self.restore_previous();
+            return;
+        };
+        if self.previous_directory.borrow().is_none() {
+            let view = (self.displayed.borrow().as_ref() == Some(origin))
+                .then(|| self.view.capture_displayed())
+                .flatten();
+            self.previous_directory.replace(Some(PreviousDirectory {
+                key: origin.clone(),
+                view,
+                invalidated: false,
+            }));
+        }
+        let show_hidden = state.borrow().show_hidden;
+        self.displayed.replace(Some(key));
+        self.showing_cache.set(true);
+        self.view.show_cached(&view, show_hidden);
+        self.sync_address(location);
+    }
+
+    fn restore_previous(&self) -> bool {
+        let Some(previous) = self.previous_directory.take() else {
+            return false;
+        };
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        let show_hidden = {
+            let browser = state.borrow();
+            if ViewKey::active(&browser).as_ref() != Some(&previous.key) {
+                return false;
+            }
+            browser.show_hidden
+        };
+        self.sync_address(&previous.key.location);
+        self.displayed.replace(Some(previous.key));
+        if let Some(view) = previous.view {
+            self.view.restore_displayed(&view, show_hidden);
+            if previous.invalidated {
+                self.view.mark_stale();
+            }
+            self.showing_cache.set(!self.view.has_listing());
+        } else {
+            self.view.clear();
+            self.showing_cache.set(false);
+        }
+        true
     }
 
     fn visit_and_select(
@@ -681,18 +777,22 @@ impl Workspace {
         let Some(window) = self.window.upgrade() else {
             return false;
         };
-        let message = if self.showing_cache.get() {
-            "正在核对远程目录，暂时显示缓存…"
-        } else {
-            "正在读取远程目录…"
-        };
-        let Some((tab, cancel)) = self.begin(message) else {
+        let Some((key, cancel)) = self.begin() else {
             return false;
         };
+        let tab = key.tab;
         self.requested.replace(Some(LoadTarget {
             location: location.clone(),
             history,
         }));
+        self.show_recent(&key, &location);
+        let message =
+            if self.showing_cache.get() && self.displayed_location().as_ref() == Some(&location) {
+                "正在核对远程目录，暂时显示缓存…"
+            } else {
+                "正在读取远程目录…"
+            };
+        self.view.set_loading_message(message);
         self.notice(&format!("{} {}", message, location.uri()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -719,6 +819,11 @@ impl Workspace {
             };
             match result {
                 Ok(listing) => {
+                    let key = ViewKey {
+                        tab,
+                        location: location.clone(),
+                    };
+                    this.remember_displayed(Some(&key));
                     let show_hidden = {
                         let mut browser = state.borrow_mut();
                         if let Some(remote) = &mut browser.tabs.active_mut().remote {
@@ -727,10 +832,6 @@ impl Workspace {
                         browser.show_hidden
                     };
                     let count = listing.len();
-                    let key = ViewKey {
-                        tab,
-                        location: location.clone(),
-                    };
                     if this.displayed.borrow().as_ref() == Some(&key) {
                         this.view.refresh_entries(listing, show_hidden);
                     } else {
@@ -748,10 +849,13 @@ impl Workspace {
                 }
                 Err(error) => {
                     let requested = ViewKey { tab, location };
-                    if this.displayed.borrow().as_ref() == Some(&requested)
+                    let restored = this.restore_previous();
+                    if !restored
+                        && this.displayed.borrow().as_ref() == Some(&requested)
                         && let Some(view) = this.view.capture()
                     {
-                        this.cache.borrow_mut().remember(requested, view);
+                        let weight = view.weight_bytes();
+                        this.cache.borrow_mut().remember(requested, view, weight);
                         this.view.mark_stale();
                         this.showing_cache.set(true);
                     }
@@ -770,13 +874,17 @@ impl Workspace {
         true
     }
 
-    fn begin(&self, message: &str) -> Option<(TabId, gio::Cancellable)> {
+    fn begin(&self) -> Option<(ViewKey, gio::Cancellable)> {
         let state = self.state.upgrade()?;
         let mut browser = state.borrow_mut();
-        if browser.dialog_open || browser.tabs.active().remote.is_none() {
+        if browser.dialog_open {
             return None;
         }
-        browser.cancel_remote();
+        let key = ViewKey::active(&browser)?;
+        // A replacement request keeps the loading gate closed throughout.
+        if let Some(cancel) = browser.remote_pending.take() {
+            cancel.cancel();
+        }
         if browser.pending.take().is_some() || browser.active_scan.is_some() {
             drop(browser.worker.release_directory());
         }
@@ -787,12 +895,10 @@ impl Workspace {
         browser.automatic_scan = None;
         let cancel = gio::Cancellable::new();
         browser.remote_pending = Some(cancel.clone());
-        let tab = browser.tabs.active_id();
         drop(browser);
         self.preview.take();
-        self.view.set_loading_message(message);
         self.view.set_loading(true);
-        Some((tab, cancel))
+        Some((key, cancel))
     }
 
     fn finish(&self, tab: TabId, cancel: &gio::Cancellable) -> Option<Shared> {
@@ -810,8 +916,13 @@ impl Workspace {
 
     fn cancel(&self) {
         if let Some(state) = self.state.upgrade() {
-            state.borrow_mut().cancel_remote();
+            let pending = state.borrow_mut().remote_pending.take();
+            if let Some(cancel) = pending {
+                cancel.cancel();
+            }
             self.requested.take();
+            self.restore_previous();
+            self.view.set_loading(false);
             if let Some(location) = self.location() {
                 self.sync(&location);
             }
