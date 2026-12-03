@@ -236,7 +236,10 @@ mod tests {
         let (stage, mut file) =
             crate::remote_download::staged_file(&snapshot.target(1024)).unwrap();
         file.write_all(b"document").unwrap();
-        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        let progress = crate::remote_transfer::Progress::new(None);
+        stage
+            .publish(&file, &gio::Cancellable::new(), &progress)
+            .unwrap();
         drop(file);
         snapshot.seal().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o400);

@@ -95,17 +95,18 @@ back. Remote-to-remote copies stream through a bounded memory buffer and
 stage data at the destination. You can also paste files copied by another
 file manager into a remote tab, or drag local files onto its file pane.
 These transfers keep the originals. Use **复制地址** to copy addresses as text.
-The footer shows each file's byte progress and indicates when the write is
-being confirmed. The progress tooltip shows the current transfer rate.
-A batch continues past individual failures and shows their names and reasons
-under **详情**. Cancel stops the remaining transfers and keeps files whose
-transfers have completed.
+The footer shows the source, destination, transfer phase and available byte
+progress. The progress tooltip shows the current transfer rate. A batch
+continues past individual failures. Use **详情** to see the failed stage, the
+items stopped during cancellation, the items still unstarted and any writes
+that need checking. Cancel stops the remaining transfers and keeps completed
+files.
 
 Uploads and downloads protect existing destinations. Uploads stage each file
 privately before publication. Docker publishes using a hard link in the same
 directory. SFTP uses the server's native no-overwrite move. If the connection
-breaks during publication and the result is uncertain, refresh the remote
-directory to check the final name.
+breaks during publication and the result is uncertain, use **打开目标目录**
+to check the final name before deciding whether to retry.
 
 Remote directory sorting and hidden-name indexing run off the GTK thread.
 The list creates row objects as needed, so opening a large folder avoids

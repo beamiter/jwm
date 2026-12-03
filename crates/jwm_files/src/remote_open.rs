@@ -121,7 +121,7 @@ impl Opener {
         self.active.replace(Some(Active {
             source: source.clone(),
             cancel: cancel.clone(),
-            monitor: Some(progress.monitor(&self.progress)),
+            monitor: Some(progress.monitor(&self.progress, &cancel)),
         }));
         self.banner.set_visible(true);
         let weak = Rc::downgrade(self);

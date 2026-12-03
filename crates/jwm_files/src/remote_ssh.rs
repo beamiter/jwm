@@ -270,6 +270,7 @@ fn download_on_worker(
             progress.set_total(size);
         }
         let (stage, mut file) = remote_download::staged_file(destination)?;
+        progress.transferring();
         let mut written = 0;
         let transferred = reader.transfer(None, |chunk| {
             written += chunk.len() as u64;
@@ -281,8 +282,7 @@ fn download_on_worker(
         Ok((stage, file, transferred))
     })?;
     progress.set_total(transferred);
-    progress.confirming();
-    stage.publish(&file, cancel)
+    stage.publish(&file, cancel, progress)
 }
 
 pub(super) async fn download(
@@ -593,6 +593,7 @@ fn upload_input_on_worker(
     let stream =
         upload_control(|deadline| stage.create(gio::FileCreateFlags::PRIVATE, Some(deadline)))
             .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
+    progress.transferring();
     let transfer = write_upload(input, length, &stream, cancel, progress);
     let closed = upload_control(|deadline| stream.close(Some(deadline)));
     if !stream.is_closed() {
@@ -611,6 +612,7 @@ fn upload_input_on_worker(
     // Once the native no-overwrite request is in flight, caller cancellation
     // must not discard the stage until the server returns a definite refusal.
     progress.confirming();
+    progress.publication_possible(true);
     match upload_control(|deadline| {
         stage.move_(
             &destination,
@@ -620,7 +622,10 @@ fn upload_input_on_worker(
         )
     }) {
         Ok(()) => Ok(()),
-        Err(error) if rejected_mutation(&error) => Err(discard_upload(&stage, error.to_string())),
+        Err(error) if rejected_mutation(&error) => {
+            progress.publication_possible(false);
+            Err(discard_upload(&stage, error.to_string()))
+        }
         Err(error) => Err(format!(
             "无法确认远程文件是否已发布，请刷新目录后核对。暂存地址为 {}。{error}",
             stage.uri()

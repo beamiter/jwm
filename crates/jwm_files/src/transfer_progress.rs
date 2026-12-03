@@ -9,6 +9,64 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    Preparing,
+    Transferring,
+    Confirming,
+    Verifying,
+    Retiring,
+    Cancelling,
+}
+
+impl Phase {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "正在准备…",
+            Self::Transferring => "正在传输",
+            Self::Confirming => "正在确认目标…",
+            Self::Verifying => "正在校验内容…",
+            Self::Retiring => "正在移除已校验的源…",
+            Self::Cancelling => "正在取消…",
+        }
+    }
+
+    pub(super) fn failure_stage(self) -> &'static str {
+        match self {
+            Self::Preparing => "准备",
+            Self::Transferring => "传输",
+            Self::Confirming => "确认目标",
+            Self::Verifying => "校验",
+            Self::Retiring => "移除源",
+            Self::Cancelling => "取消",
+        }
+    }
+}
+
+pub(super) fn format_bytes(bytes: u64) -> glib::GString {
+    glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS)
+}
+
+pub(super) fn byte_count(bytes: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) => format!("{} / {}", format_bytes(bytes), format_bytes(total)),
+        None => format_bytes(bytes).to_string(),
+    }
+}
+
+pub(super) fn pending_fraction(completed: u64, total: u64) -> f64 {
+    // Staged bytes do not mean the output has been published.
+    if total == 0 {
+        0.0
+    } else {
+        (completed as f64 / total as f64).min(0.99)
+    }
+}
+
+pub(super) fn route(source: &str, target: &str) -> String {
+    format!("{source} → {target}")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Snapshot {
     item: Option<(usize, usize)>,
@@ -158,6 +216,8 @@ impl Panel {
         if current == previous {
             return;
         }
+        self.bar
+            .set_tooltip_text(transfer.map(|(transfer, _)| transfer.detail.as_str()));
         let Some((snapshot, cancelling, operation)) = current else {
             self.container.set_visible(false);
             self.bar.set_fraction(0.0);
@@ -171,13 +231,7 @@ impl Panel {
             self.bar.set_fraction(0.0);
         }
         if let CopyProgress::Staging { completed, total } = snapshot.phase {
-            // Staged bytes do not mean the output has been published.
-            let fraction = if total == 0 {
-                0.0
-            } else {
-                (completed as f64 / total as f64).min(0.99)
-            };
-            self.bar.set_fraction(fraction);
+            self.bar.set_fraction(pending_fraction(completed, total));
         }
         let text = match operation {
             crate::archive_ui::EXTRACT | crate::archive_ui::COMPRESS
@@ -195,22 +249,24 @@ fn status_text(snapshot: Snapshot, cancelling: bool) -> String {
     let prefix = snapshot
         .item
         .map_or_else(String::new, |(item, count)| format!("{item}/{count} · "));
-    let phase = if cancelling {
-        "正在取消…".into()
+    let (phase, bytes) = if cancelling {
+        (Phase::Cancelling, None)
     } else {
         match snapshot.phase {
-            CopyProgress::Preparing => "正在准备…".into(),
-            CopyProgress::Staging { completed, total } => format!(
-                "正在写入 {} / {}",
-                glib::format_size_full(completed, glib::FormatSizeFlags::IEC_UNITS),
-                glib::format_size_full(total, glib::FormatSizeFlags::IEC_UNITS),
+            CopyProgress::Preparing => (Phase::Preparing, None),
+            CopyProgress::Staging { completed, total } => (
+                Phase::Transferring,
+                Some(byte_count(completed, Some(total))),
             ),
-            CopyProgress::Finalizing => "正在确认目标…".into(),
-            CopyProgress::Verifying => "正在校验内容…".into(),
-            CopyProgress::Retiring => "正在移除已校验的源…".into(),
+            CopyProgress::Finalizing => (Phase::Confirming, None),
+            CopyProgress::Verifying => (Phase::Verifying, None),
+            CopyProgress::Retiring => (Phase::Retiring, None),
         }
     };
-    format!("{prefix}{phase}")
+    match bytes {
+        Some(bytes) => format!("{prefix}{} {bytes}", phase.label()),
+        None => format!("{prefix}{}", phase.label()),
+    }
 }
 
 #[cfg(test)]

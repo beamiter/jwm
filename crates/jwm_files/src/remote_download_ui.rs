@@ -5,6 +5,7 @@ use crate::{
     remote_download::{self, Target},
     remote_location::RemoteLocation,
     remote_transfer::{Details, Progress, Report},
+    transfer_progress,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::FileIdentity;
@@ -33,7 +34,7 @@ impl Downloader {
         let status = gtk::Label::builder()
             .hexpand(true)
             .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         status.set_widget_name("jwm-files-remote-download-status");
         let progress = gtk::ProgressBar::builder()
@@ -43,9 +44,9 @@ impl Downloader {
             .visible(false)
             .build();
         progress.set_widget_name("jwm-files-remote-download-progress");
-        let cancel = gtk::Button::with_label("取消下载");
+        let cancel = gtk::Button::with_label("取消");
         cancel.set_widget_name("jwm-files-remote-download-cancel");
-        let reveal = gtk::Button::with_label("打开所在目录");
+        let reveal = gtk::Button::with_label("打开目标目录");
         let details = Details::new();
         let dismiss = gtk::Button::from_icon_name("window-close-symbolic");
         dismiss.add_css_class("flat");
@@ -78,7 +79,6 @@ impl Downloader {
                     && let Some(cancel) = this.pending.borrow().as_ref()
                 {
                     button.set_sensitive(false);
-                    this.set_status("正在取消远程下载…");
                     cancel.cancel();
                 }
             }
@@ -161,7 +161,11 @@ impl Downloader {
         directory: PathBuf,
         identity: FileIdentity,
     ) -> bool {
-        if self.pending.borrow().is_some() || self.chooser.borrow().is_some() {
+        if self.pending.borrow().is_some() {
+            self.banner.set_visible(true);
+            return false;
+        }
+        if self.chooser.borrow().is_some() {
             self.notice("请等待此窗口的当前下载操作结束。");
             return false;
         }
@@ -191,53 +195,37 @@ impl Downloader {
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
         self.cancel.set_sensitive(true);
-        self.notice("正在准备远程下载…");
+        let destination = jwm_file_core::display_native_name(directory.as_os_str());
+        self.notice(&format!("正在准备远程下载… {destination}"));
         let this = self.clone();
         glib::spawn_future_local(async move {
             let total = sources.len();
             let mut report = Report::new(total);
-            let mut single_status = None;
             for (index, (source, name, size)) in sources.into_iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let uri = source.uri();
                 let path = directory.join(&name);
                 let target = match identity {
                     Some(identity) => Target::observed(path, identity),
                     None => Target::new(path),
                 };
-                if total == 1 {
-                    this.set_status(&format!("正在下载 {uri}…"));
-                } else {
-                    this.set_status(&format!("正在下载 {}/{total} · {uri}", index + 1));
-                }
+                let route = transfer_progress::route(
+                    &source.uri(),
+                    &jwm_file_core::display_native_name(target.path().as_os_str()),
+                );
+                this.set_status(&format!("下载 {}/{total} · {route}", index + 1));
                 let progress = Progress::new(size);
-                let monitor = progress.monitor(&this.progress);
+                let monitor = progress.monitor(&this.progress, &cancel);
                 let result = remote_download::download(&source, &target, &cancel, &progress).await;
                 drop(monitor);
-                if total == 1 {
-                    single_status = Some(match &result {
-                        Ok(()) => format!(
-                            "已下载到 {}",
-                            jwm_file_core::display_native_name(target.path().as_os_str())
-                        ),
-                        Err(error) => format!("无法下载远程文件：{error}"),
-                    });
-                }
-                report.record(&name, result);
+                report.record(&name, route, progress.finish(result, &cancel));
             }
             drop(lease);
             this.pending.take();
-            if let Some(status) = single_status {
-                this.notice(&status);
-            } else {
-                this.notice(&report.summary("下载"));
-            }
-            if total > 1 && report.succeeded() != total {
-                this.details.set_report(&report, "下载");
-            }
-            if report.succeeded() != 0 {
+            this.notice(&report.summary("下载", &destination));
+            this.details.set_report(&report, "下载");
+            if report.destination_may_have_changed() {
                 let target = directory
                     .as_os_str()
                     .as_encoded_bytes()
