@@ -351,7 +351,7 @@ impl Workspace {
         let count = sources.len();
         match crate::remote_clipboard::publish(clipboard, sources) {
             Ok(()) => {
-                self.notice(&format!("已复制 {count} 个远程文件，可粘贴到本地目录。"));
+                self.notice(&format!("已复制 {count} 个远程文件，可粘贴到其他目录。"));
                 true
             }
             Err(message) => {
@@ -437,6 +437,7 @@ impl Workspace {
                 model.replace(Default::default());
             }
             self.view.clear();
+            self.show_address();
             self.sync(&key.location);
             if let Some(content) = self.content.upgrade() {
                 content.set_visible_child_name("remote");
@@ -539,6 +540,7 @@ impl Workspace {
         let Some(location) = self.location() else {
             return false;
         };
+        self.show_address();
         self.sync(&location);
         self.view.focus();
         true
@@ -566,11 +568,17 @@ impl Workspace {
 
     fn sync(&self, location: &RemoteLocation) {
         let uri = location.uri();
-        if let Some(address) = self.address.upgrade() {
-            address.set_text(&uri);
+        let editing = self
+            .location_bar
+            .upgrade()
+            .is_some_and(|bar| bar.visible_child_name().as_deref() == Some("entry"));
+        if !editing {
+            if let Some(address) = self.address.upgrade() {
+                address.set_text(&uri);
+            }
+            self.show_address();
         }
         self.details.set_text(&uri);
-        self.show_address();
         if let Some(state) = self.state.upgrade() {
             let browser = state.borrow();
             if let Some(tabs) = self.tabs.upgrade() {
@@ -605,7 +613,9 @@ impl Workspace {
     }
 
     pub(super) fn visit(self: &Rc<Self>, location: RemoteLocation, history: Option<usize>) {
-        self.visit_and_select(location, history, None);
+        if self.visit_and_select(location, history, None) {
+            self.show_address();
+        }
     }
 
     fn visit_and_select(
@@ -613,9 +623,9 @@ impl Workspace {
         location: RemoteLocation,
         history: Option<usize>,
         reveal: Option<(OsString, RemoteEntryKind)>,
-    ) {
+    ) -> bool {
         let Some(window) = self.window.upgrade() else {
-            return;
+            return false;
         };
         let message = if self.showing_cache.get() {
             "正在核对远程目录，暂时显示缓存…"
@@ -623,13 +633,12 @@ impl Workspace {
             "正在读取远程目录…"
         };
         let Some((tab, cancel)) = self.begin(message) else {
-            return;
+            return false;
         };
         self.requested.replace(Some(LoadTarget {
             location: location.clone(),
             history,
         }));
-        self.show_address();
         self.notice(&format!("{} {}", message, location.uri()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -702,6 +711,7 @@ impl Workspace {
                 }
             }
         });
+        true
     }
 
     fn begin(&self, message: &str) -> Option<(TabId, gio::Cancellable)> {

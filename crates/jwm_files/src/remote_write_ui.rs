@@ -1,7 +1,8 @@
 //! Explicit remote writes run independently of directory navigation.
 
 use crate::{
-    device_release, remote_docker,
+    device_release, remote_copy, remote_docker,
+    remote_download_ui::DownloadSource,
     remote_location::{RemoteEntryKind, RemoteLocation},
     remote_rename, remote_ssh,
     remote_transfer::{Details, Progress, Report},
@@ -20,12 +21,26 @@ use std::{
 pub(super) const COPY_BEFORE_UPLOAD: &str = "请先复制要上传的本地文件（Ctrl+C）。";
 
 struct Upload {
-    source: SelectedSource,
+    source: TransferSource,
     target: RemoteLocation,
 }
 
+enum TransferSource {
+    Local(SelectedSource),
+    Remote(DownloadSource),
+}
+
+impl TransferSource {
+    fn name(&self) -> &OsStr {
+        match self {
+            Self::Local(source) => source.path().file_name().expect("validated upload source"),
+            Self::Remote((_, name, _)) => name,
+        }
+    }
+}
+
 enum Write {
-    Upload(Vec<Upload>),
+    Transfer(Vec<Upload>, &'static str),
     CreateDirectory(RemoteLocation),
     Rename(Rename),
 }
@@ -37,7 +52,7 @@ struct Rename {
 
 struct Outcome {
     message: String,
-    report: Option<Report>,
+    report: Option<(Report, &'static str)>,
     changed: bool,
 }
 
@@ -342,14 +357,48 @@ impl Writer {
             .into_iter()
             .map(|source| {
                 let target = parent.child(source.path().file_name()?)?;
-                Some(Upload { source, target })
+                Some(Upload {
+                    source: TransferSource::Local(source),
+                    target,
+                })
             })
             .collect::<Option<Vec<_>>>();
         let Some(uploads) = uploads.filter(|files| !files.is_empty()) else {
             self.notice("请选择名称有效的本地文件。");
             return false;
         };
-        self.submit(parent, Write::Upload(uploads))
+        self.submit(parent, Write::Transfer(uploads, "上传"))
+    }
+
+    pub(super) fn paste_remote(self: &Rc<Self>, sources: &[DownloadSource]) {
+        if self.upload_busy() {
+            self.notice("请等待当前远程操作完成。");
+            return;
+        }
+        let Some((_, parent)) = self.ready() else {
+            return;
+        };
+        let transfers = sources
+            .iter()
+            .map(|source| {
+                let target = parent.child(&source.1)?;
+                Some(Upload {
+                    source: TransferSource::Remote(source.clone()),
+                    target,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(transfers) = transfers.filter(|items| !items.is_empty()) else {
+            self.notice("目标目录无法表示剪贴板中选中的远程文件名。");
+            return;
+        };
+        if transfers.iter().all(|transfer| {
+            matches!(&transfer.source, TransferSource::Remote((location, _, _)) if location == &transfer.target)
+        }) {
+            self.notice("所选文件已在当前远程目录。请选择其他目录。");
+            return;
+        }
+        self.submit(parent, Write::Transfer(transfers, "远程复制"));
     }
 
     pub(super) fn create_directory(self: &Rc<Self>) {
@@ -475,13 +524,23 @@ impl Writer {
             return false;
         }
         let lease = match &operation {
-            Write::Upload(uploads) => {
-                let paths: Vec<_> = uploads.iter().map(|upload| upload.source.path()).collect();
-                match device_release::hold_transfer(&paths) {
-                    Ok(lease) => Some(lease),
-                    Err(error) => {
-                        self.notice(error);
-                        return false;
+            Write::Transfer(uploads, _) => {
+                let paths = uploads
+                    .iter()
+                    .filter_map(|upload| match &upload.source {
+                        TransferSource::Local(source) => Some(source.path()),
+                        TransferSource::Remote(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                if paths.is_empty() {
+                    None
+                } else {
+                    match device_release::hold_transfer(&paths) {
+                        Ok(lease) => Some(lease),
+                        Err(error) => {
+                            self.notice(error);
+                            return false;
+                        }
                     }
                 }
             }
@@ -495,15 +554,17 @@ impl Writer {
         let writer = self.clone();
         glib::spawn_future_local(async move {
             let (outcome, renamed) = match operation {
-                Write::Upload(uploads) => (writer.upload(uploads, &cancel).await, None),
+                Write::Transfer(uploads, verb) => {
+                    (writer.transfer(uploads, verb, &cancel).await, None)
+                }
                 Write::CreateDirectory(target) => (writer.mkdir(&target, &cancel).await, None),
                 Write::Rename(rename) => writer.rename(rename, &cancel).await,
             };
             drop(lease);
             writer.pending.take();
             writer.notice(&outcome.message);
-            if let Some(report) = outcome.report {
-                writer.details.set_report(&report, "上传");
+            if let Some((report, verb)) = outcome.report {
+                writer.details.set_report(&report, verb);
             }
             if outcome.changed
                 && let Some(remote) = writer.remote.upgrade()
@@ -519,34 +580,46 @@ impl Writer {
         true
     }
 
-    async fn upload(&self, uploads: Vec<Upload>, cancel: &gio::Cancellable) -> Outcome {
+    async fn transfer(
+        &self,
+        uploads: Vec<Upload>,
+        verb: &'static str,
+        cancel: &gio::Cancellable,
+    ) -> Outcome {
         let total = uploads.len();
         let mut report = Report::new(total);
         for (index, Upload { source, target }) in uploads.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
-            let name = source.path().file_name().expect("validated upload source");
+            let name = source.name();
             let address = target.uri();
             if total == 1 {
-                self.notice(&format!("正在上传文件… {address}"));
+                self.notice(&format!("正在{verb}文件… {address}"));
             } else {
                 self.notice(&format!(
-                    "正在上传 {}/{} · {}",
+                    "正在{verb} {}/{} · {}",
                     index + 1,
                     total,
                     jwm_file_core::display_native_name(name)
                 ));
             }
-            let progress = Progress::new(None);
+            let expected = match &source {
+                TransferSource::Local(_) => None,
+                TransferSource::Remote((_, _, size)) => *size,
+            };
+            let progress = Progress::new(expected);
             let result = {
                 let _monitor = progress.monitor(&self.meter);
-                match &target {
-                    RemoteLocation::Sftp { .. } => {
-                        remote_ssh::upload(&source, &address, cancel, &progress).await
+                match (&source, &target) {
+                    (TransferSource::Local(source), RemoteLocation::Sftp { .. }) => {
+                        remote_ssh::upload(source, &address, cancel, &progress).await
                     }
-                    RemoteLocation::Docker(location) => {
-                        remote_docker::upload(&source, location, cancel, &progress).await
+                    (TransferSource::Local(source), RemoteLocation::Docker(location)) => {
+                        remote_docker::upload(source, location, cancel, &progress).await
+                    }
+                    (TransferSource::Remote((location, _, size)), target) => {
+                        remote_copy::copy(location, target, *size, cancel, &progress).await
                     }
                 }
             };
@@ -554,8 +627,8 @@ impl Writer {
                 return Outcome {
                     changed: result.is_ok(),
                     message: match result {
-                        Ok(()) => format!("上传文件完成。{address}"),
-                        Err(error) => format!("上传文件：{error}"),
+                        Ok(()) => format!("{verb}文件完成。{address}"),
+                        Err(error) => format!("{verb}文件：{error}"),
                     },
                     report: None,
                 };
@@ -563,9 +636,9 @@ impl Writer {
             report.record(name, result);
         }
         Outcome {
-            message: report.summary("上传"),
+            message: report.summary(verb),
             changed: report.succeeded() != 0,
-            report: Some(report),
+            report: Some((report, verb)),
         }
     }
 

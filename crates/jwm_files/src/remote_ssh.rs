@@ -1,6 +1,7 @@
 //! SFTP access through the desktop's GIO backend.
 
 use crate::{
+    remote_copy::{Input, RelayWriter},
     remote_download::{self, Target},
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_rename::{self, Outcome},
@@ -25,8 +26,22 @@ const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
+const UPLOAD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const DIAGNOSTIC_LIMIT: usize = 4096;
 const WITNESS_ATTRIBUTES: &str = "standard::type,standard::size";
+const COPY_FILE_CHANGED: &str = "复制期间 SFTP 源文件已变化。";
+const COPY_VERSION_ATTRIBUTES: [&str; 10] = [
+    "time::modified",
+    "time::modified-usec",
+    "time::modified-nsec",
+    "time::changed",
+    "time::changed-usec",
+    "time::changed-nsec",
+    "id::file",
+    "unix::device",
+    "unix::inode",
+    "etag::value",
+];
 
 async fn wait_for<T>(
     start: impl FnOnce(oneshot::Sender<Result<T, glib::Error>>),
@@ -304,6 +319,106 @@ pub(super) async fn download(
     .await
 }
 
+#[derive(PartialEq, Eq)]
+struct CopyWitness {
+    size: u64,
+    version: [Option<glib::GString>; COPY_VERSION_ATTRIBUTES.len()],
+}
+
+impl CopyWitness {
+    fn new(info: gio::FileInfo) -> Result<Self, String> {
+        if info.file_type() != gio::FileType::Regular || info.is_symlink() {
+            return Err("只能复制 SFTP 普通文件。".into());
+        }
+        let size = info
+            .has_attribute("standard::size")
+            .then(|| u64::try_from(info.size()).ok())
+            .flatten()
+            .ok_or("SFTP 未提供有效的源文件大小。")?;
+        let version = COPY_VERSION_ATTRIBUTES.map(|attribute| info.attribute_as_string(attribute));
+        Ok(Self { size, version })
+    }
+
+    fn agrees(&self, opened: &Self) -> bool {
+        self.size == opened.size
+            && self.version.iter().zip(&opened.version).all(|(path, handle)| {
+                !matches!((path, handle), (Some(path), Some(handle)) if path != handle)
+            })
+    }
+}
+
+pub(super) fn copy_source(
+    uri: &str,
+    writer: &mut RelayWriter,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(uri);
+    let attributes = format!(
+        "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
+        COPY_VERSION_ATTRIBUTES.join(",")
+    );
+    let path_witness = || {
+        CopyWitness::new(
+            source
+                .query_info(
+                    &attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(cancel),
+                )
+                .map_err(error_message)?,
+        )
+    };
+    let before = path_witness()?;
+    let stream = source.read(Some(cancel)).map_err(error_message)?;
+    let handle_witness = || {
+        CopyWitness::new(
+            stream
+                .query_info(&attributes, Some(cancel))
+                .map_err(error_message)?,
+        )
+    };
+    let transfer = (|| {
+        // GVfs SFTP uses LSTAT for path queries and FSTAT for the open handle.
+        // Compare both before relaying any data and again around close.
+        let opened = handle_witness()?;
+        if !before.agrees(&opened) || path_witness()? != before {
+            return Err(COPY_FILE_CHANGED.into());
+        }
+        writer.begin(opened.size)?;
+        let mut buffer = [0; 64 * 1024];
+        let mut remaining = opened.size;
+        while remaining != 0 {
+            check_cancel(cancel)?;
+            let limit = remaining.min(buffer.len() as u64) as usize;
+            let read = stream
+                .read(&mut buffer[..limit], Some(cancel))
+                .map_err(error_message)?;
+            if read == 0 {
+                return Err(COPY_FILE_CHANGED.into());
+            }
+            writer.write(&buffer[..read])?;
+            remaining -= read as u64;
+        }
+        if stream
+            .read(&mut buffer[..1], Some(cancel))
+            .map_err(error_message)?
+            != 0
+            || handle_witness()? != opened
+        {
+            return Err(COPY_FILE_CHANGED.into());
+        }
+        Ok::<_, String>(())
+    })();
+    let closed = stream.close(Some(cancel));
+    transfer?;
+    closed.map_err(error_message)?;
+    if path_witness()? != before {
+        return Err(COPY_FILE_CHANGED.into());
+    }
+    check_cancel(cancel)
+}
+
 async fn worker<T: Send + 'static>(
     cancel: &gio::Cancellable,
     work: impl FnOnce(&gio::Cancellable) -> Result<T, String> + Send + 'static,
@@ -326,22 +441,21 @@ fn check_cancel(cancel: &gio::Cancellable) -> Result<(), String> {
 }
 
 fn write_upload(
-    source: &mut Source,
+    input: &mut dyn Input,
+    length: u64,
     stream: &gio::FileOutputStream,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
     let mut buffer = [0; 64 * 1024];
-    let mut remaining = source.length();
+    let mut remaining = length;
     while remaining != 0 {
         check_cancel(cancel)?;
         let limit = remaining.min(buffer.len() as u64) as usize;
-        let count = match source.input.read(&mut buffer[..limit]) {
-            Ok(0) => return Err("上传期间本地文件已变化。".into()),
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.to_string()),
-        };
+        let count = input.read(&mut buffer[..limit], cancel)?;
+        if count == 0 || count > limit {
+            return Err("源文件的实际字节数与预期不符。".into());
+        }
         let (written, error) = stream
             .write_all(&buffer[..count], Some(cancel))
             .map_err(|error| error.to_string())?;
@@ -354,7 +468,10 @@ fn write_upload(
         }
         remaining -= count as u64;
     }
-    source.verify()
+    if input.read(&mut buffer[..1], cancel)? != 0 {
+        return Err("源文件的实际字节数与预期不符。".into());
+    }
+    input.verify(cancel)
 }
 
 fn rejected_mutation(error: &glib::Error) -> bool {
@@ -380,12 +497,26 @@ fn rejected_mutation(error: &glib::Error) -> bool {
 }
 
 fn discard_upload(stage: &gio::File, error: String) -> String {
-    match stage.delete(gio::Cancellable::NONE) {
+    match upload_control(|deadline| stage.delete(Some(deadline))) {
         Err(cleanup) if !cleanup.matches(gio::IOErrorEnum::NotFound) => {
             format!("{error} 无法清理远程暂存文件 {}。{cleanup}", stage.uri())
         }
         _ => error,
     }
+}
+
+fn upload_control<T>(
+    request: impl FnOnce(&gio::Cancellable) -> Result<T, glib::Error>,
+) -> Result<T, glib::Error> {
+    let deadline = IoDeadline::new(UPLOAD_CONTROL_TIMEOUT)
+        .map_err(|error| glib::Error::new(gio::IOErrorEnum::Failed, &error.to_string()))?;
+    request(&deadline.cancel).map_err(|error| {
+        if deadline.cancel.is_cancelled() && error.matches(gio::IOErrorEnum::Cancelled) {
+            glib::Error::new(gio::IOErrorEnum::TimedOut, "等待 SFTP 服务器确认超时。")
+        } else {
+            error
+        }
+    })
 }
 
 fn upload_on_worker(
@@ -396,18 +527,43 @@ fn upload_on_worker(
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     let mut source = Source::open(source)?;
-    progress.set_total(source.length());
+    upload_input_on_worker(&mut source, destination_uri, cancel, progress)
+}
+
+fn upload_input_on_worker(
+    input: &mut dyn Input,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let length = input.length();
+    progress.set_total(length);
     let destination = gio::File::for_uri(destination_uri);
     let parent = destination.parent().ok_or("上传目标必须是远程文件。")?;
+    match destination.query_info(
+        "standard::type",
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        Some(cancel),
+    ) {
+        Ok(_) => return Err("目标名称已被占用，现有项目已保留。".into()),
+        Err(error) if error.matches(gio::IOErrorEnum::NotFound) => {}
+        Err(error) => return Err(error_message(error)),
+    }
     let stage = parent.child(format!(".jwm-upload-{}", glib::uuid_string_random()));
     check_cancel(cancel)?;
-    // Once the server confirms exclusive creation, we can clean up on failure.
-    // Keep the operation uncancellable until the creation outcome is known.
-    let stream = stage
-        .create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE)
-        .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
-    let transfer = write_upload(&mut source, &stream, cancel, progress);
-    let closed = stream.close(gio::Cancellable::NONE);
+    // Do not clean up until the server has confirmed exclusive creation.
+    let stream =
+        upload_control(|deadline| stage.create(gio::FileCreateFlags::PRIVATE, Some(deadline)))
+            .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
+    let transfer = write_upload(input, length, &stream, cancel, progress);
+    let closed = upload_control(|deadline| stream.close(Some(deadline)));
+    if !stream.is_closed() {
+        // Avoid an implicit uncancellable close if starting the deadline failed.
+        let abort = gio::Cancellable::new();
+        abort.cancel();
+        let _ = stream.close(Some(&abort));
+    }
     let ready = transfer
         .and_then(|()| closed.map_err(|error| error.to_string()))
         .and_then(|()| check_cancel(cancel));
@@ -415,14 +571,16 @@ fn upload_on_worker(
         return Err(discard_upload(&stage, error));
     }
 
-    // Only the backend's native no-overwrite move may publish the completed
-    // file. After that request is in flight we wait for the server's verdict.
-    match stage.move_(
-        &destination,
-        gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-        gio::Cancellable::NONE,
-        None,
-    ) {
+    // Once the native no-overwrite request is in flight, caller cancellation
+    // must not discard the stage until the server returns a definite refusal.
+    match upload_control(|deadline| {
+        stage.move_(
+            &destination,
+            gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            Some(deadline),
+            None,
+        )
+    }) {
         Ok(()) => Ok(()),
         Err(error) if rejected_mutation(&error) => Err(discard_upload(&stage, error.to_string())),
         Err(error) => Err(format!(
@@ -442,6 +600,20 @@ pub(super) async fn upload(
     let progress = progress.clone();
     worker(cancel, move |cancel| {
         upload_on_worker(&source, &destination, cancel, &progress)
+    })
+    .await
+}
+
+pub(super) async fn upload_stream(
+    mut input: Box<dyn Input>,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    let destination = destination_uri.to_owned();
+    let progress = progress.clone();
+    worker(cancel, move |cancel| {
+        upload_input_on_worker(input.as_mut(), &destination, cancel, &progress)
     })
     .await
 }
@@ -468,20 +640,20 @@ struct RenameWitness {
     token: [u8; 32],
 }
 
-struct WitnessDeadline {
+struct IoDeadline {
     cancel: gio::Cancellable,
     _stop: mpsc::Sender<()>,
 }
 
-impl WitnessDeadline {
-    fn new() -> io::Result<Self> {
+impl IoDeadline {
+    fn new(timeout: Duration) -> io::Result<Self> {
         let cancel = gio::Cancellable::new();
         let (stop, stopped) = mpsc::channel();
         let deadline = cancel.clone();
         std::thread::Builder::new()
-            .name("jwm-files-sftp-witness".into())
+            .name("jwm-files-sftp-deadline".into())
             .spawn(move || {
-                if stopped.recv_timeout(WITNESS_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if stopped.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
                     deadline.cancel();
                 }
             })?;
@@ -506,7 +678,7 @@ impl RenameWitness {
         };
         // Wait for exclusive creation to finish before taking responsibility
         // for this name. An uncertain create is never followed by an unlink.
-        let deadline = WitnessDeadline::new().map_err(|error| error.to_string())?;
+        let deadline = IoDeadline::new(WITNESS_TIMEOUT).map_err(|error| error.to_string())?;
         let cancel = Some(&deadline.cancel);
         let stream = witness
             .file
@@ -568,7 +740,7 @@ impl RenameWitness {
     }
 
     fn cleanup_error(&self) -> Option<String> {
-        let error = match WitnessDeadline::new() {
+        let error = match IoDeadline::new(WITNESS_TIMEOUT) {
             Ok(deadline) => match self.remove(&deadline.cancel) {
                 Ok(()) => return None,
                 Err(error) if error.matches(gio::IOErrorEnum::NotFound) => return None,
@@ -1037,6 +1209,70 @@ mod tests {
         assert!(download_on_worker(uri.as_str(), &target, &cancel, &collision).is_err());
         assert_eq!(collision.snapshot(), (0, Some(amount)));
         assert_eq!(fs::read(&download_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn streaming_upload_publishes_only_exact_verified_bytes() {
+        struct TestInput {
+            bytes: io::Cursor<&'static [u8]>,
+            announced: u64,
+            trusted: bool,
+        }
+
+        impl Input for TestInput {
+            fn length(&self) -> u64 {
+                self.announced
+            }
+
+            fn read(
+                &mut self,
+                output: &mut [u8],
+                _cancel: &gio::Cancellable,
+            ) -> Result<usize, String> {
+                self.bytes.read(output).map_err(|error| error.to_string())
+            }
+
+            fn verify(&mut self, _cancel: &gio::Cancellable) -> Result<(), String> {
+                self.trusted
+                    .then_some(())
+                    .ok_or_else(|| "source failed to verify".into())
+            }
+        }
+
+        let fixture = Fixture::new();
+        let target = fixture.0.join("remote target");
+        let uri = gio::File::for_path(&target).uri();
+        let cancel = gio::Cancellable::new();
+        let upload = |announced, trusted| {
+            let mut input = TestInput {
+                bytes: io::Cursor::new(b"abc"),
+                announced,
+                trusted,
+            };
+            upload_input_on_worker(&mut input, &uri, &cancel, &Progress::new(None))
+        };
+        for (announced, trusted) in [(2, true), (4, true), (3, false)] {
+            assert!(upload(announced, trusted).is_err());
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+        }
+
+        let mut unconsumed = TestInput {
+            bytes: io::Cursor::new(b"abc"),
+            announced: 3,
+            trusted: true,
+        };
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        assert!(
+            upload_input_on_worker(&mut unconsumed, &uri, &cancel, &Progress::new(None)).is_err()
+        );
+        assert_eq!(unconsumed.bytes.position(), 0);
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        fs::remove_file(&target).unwrap();
+
+        upload(3, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }
 
     #[test]

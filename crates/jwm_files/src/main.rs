@@ -79,6 +79,7 @@ mod recent_tabs_acceptance;
 mod recently_closed_menu;
 mod remote_clipboard;
 mod remote_connect_ui;
+mod remote_copy;
 mod remote_docker;
 mod remote_download;
 mod remote_download_ui;

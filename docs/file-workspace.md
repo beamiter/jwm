@@ -76,10 +76,14 @@ filesystem before publishing the completed file.
 Use **上传文件…** to select one or more regular local files for upload to the
 current remote directory, or **新建文件夹…** to create a remote directory there.
 In Files, press **Ctrl+C** on selected regular files and **Ctrl+V** in the
-destination tab or window to transfer them between a local and a remote
-directory. You can also paste files copied by another file manager into a
-remote tab, or drag local files onto its file pane. These transfers copy the
-files and keep the originals. Use **复制地址** to copy addresses as text.
+destination tab or window to copy them between local and remote directories
+or between two remote directories, including from SSH/SFTP to Docker and
+back. Remote-to-remote copies stream through a bounded memory buffer and
+stage data at the destination. Copying from a Docker container uses `stat`
+and its Linux `/proc` filesystem to check the source. You can also paste
+files copied by another file manager into a remote tab, or drag local files
+onto its file pane. These transfers keep the originals. Use **复制地址** to
+copy addresses as text.
 The footer shows each file's byte progress. A batch continues past individual
 failures and shows their names and reasons under **详情**. Cancel stops the
 remaining transfers and keeps files whose transfers have completed.
