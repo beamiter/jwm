@@ -697,7 +697,10 @@ impl SearchPanel {
             label.set_wrap(true);
             label.set_margin_top(4);
             label.set_margin_bottom(4);
-            self.list.append(&label);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&label));
+            crate::browser_chrome::accessible_text(&row, &full, None);
+            self.list.append(&row);
         }
         let selected = target
             .selection

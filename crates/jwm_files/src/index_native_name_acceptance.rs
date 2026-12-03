@@ -467,6 +467,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             ] {
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
+                external_preview_accessibility("row_before", path, "");
                 send_key("space");
                 until(
                     || read_preview().as_str() == first_line,
@@ -483,7 +484,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     || read_preview().is_empty() && row.has_focus(),
                     "Escape restores GTK focus to the exact row",
                 );
-                external_preview_accessibility("row", path, "");
+                external_preview_accessibility("row_after", path, "");
             }
         }
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_WARM_RECEIPTS").is_some() {
