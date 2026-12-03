@@ -1,5 +1,10 @@
 //! Start the configured desktop terminal from a verified Files location.
-use crate::{Shared, native_path::ADDRESS_URI_LIMIT, remote_location::RemoteLocation};
+use crate::{
+    Shared,
+    native_path::ADDRESS_URI_LIMIT,
+    remote_docker::FileWitness,
+    remote_location::{DockerLocation, RemoteLocation},
+};
 use gtk4::{gio, glib, prelude::*};
 use jwm_file_core::{FileIdentity, TerminalChildSetup, TerminalHandoff, TerminalLocator};
 use std::{
@@ -15,6 +20,12 @@ use std::{
 
 const CHILD_FLAG: &str = "--internal-files-terminal-child";
 const REMOTE_CHILD_FLAG: &str = "--internal-files-remote-terminal-child";
+const VIM_CHILD_FLAG: &str = "--internal-files-docker-vim-child";
+
+pub(super) enum RemoteTerminal {
+    Directory(RemoteLocation),
+    DockerVim(DockerLocation, FileWitness),
+}
 
 struct Launcher {
     program: PathBuf,
@@ -83,13 +94,26 @@ fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> 
         .spawn()
 }
 
-pub(super) fn spawn_remote(location: &RemoteLocation) -> io::Result<Child> {
+pub(super) fn spawn_remote(terminal: RemoteTerminal) -> io::Result<Child> {
+    let (flag, location, witness) = match terminal {
+        RemoteTerminal::Directory(location) => (REMOTE_CHILD_FLAG, location, None),
+        RemoteTerminal::DockerVim(location, witness) => (
+            VIM_CHILD_FLAG,
+            RemoteLocation::Docker(location),
+            Some(witness.encoded()),
+        ),
+    };
+    let uri = location.uri();
+    if uri.len() > ADDRESS_URI_LIMIT {
+        return Err(bad_request());
+    }
     let launcher = pick_launcher(&std::env::var_os("PATH").unwrap_or_default())?;
     launcher_command(&launcher)
         .arg(std::env::current_exe()?)
-        .arg(REMOTE_CHILD_FLAG)
+        .arg(flag)
         // Terminal emulators receive an opaque token without shell metacharacters.
-        .arg(glib::base64_encode(location.uri().as_bytes()).as_str())
+        .arg(glib::base64_encode(uri.as_bytes()).as_str())
+        .args(witness)
         .spawn()
 }
 
@@ -161,6 +185,23 @@ fn run_remote_child(args: &[OsString]) -> glib::ExitCode {
             }
             RemoteLocation::Docker(location) => crate::remote_docker::terminal_command(&location),
         });
+    exec_remote(command)
+}
+
+fn vim_child_command(args: &[OsString]) -> Result<Command, String> {
+    let [token, witness] = args else {
+        return Err(bad_request().to_string());
+    };
+    let location = parse_remote(std::slice::from_ref(token)).map_err(|error| error.to_string())?;
+    let (RemoteLocation::Docker(location), Some(witness)) =
+        (location, FileWitness::parse(witness.as_encoded_bytes()))
+    else {
+        return Err(bad_request().to_string());
+    };
+    crate::remote_docker::vim_command(&location, witness)
+}
+
+fn exec_remote(command: Result<Command, String>) -> glib::ExitCode {
     let error = command.map_or_else(|error| error, |mut client| client.exec().to_string());
     eprintln!("JWM Files could not start the remote terminal: {error}");
     glib::ExitCode::FAILURE
@@ -172,6 +213,11 @@ pub(super) fn run_if_child() -> Option<glib::ExitCode> {
     let flag = arguments.next()?;
     if flag == REMOTE_CHILD_FLAG {
         return Some(run_remote_child(&arguments.take(2).collect::<Vec<_>>()));
+    }
+    if flag == VIM_CHILD_FLAG {
+        return Some(exec_remote(vim_child_command(
+            &arguments.take(3).collect::<Vec<_>>(),
+        )));
     }
     if flag != CHILD_FLAG {
         return None;

@@ -15,6 +15,7 @@ use gtk4::{gio, prelude::*};
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
+    num::NonZeroU64,
     os::{fd::AsRawFd, unix::ffi::OsStringExt},
     process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,8 +24,10 @@ use std::{
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
 const LIST_TOO_LARGE: &str = "Docker 目录列表过大";
 const MTIME_LIMIT: usize = 32;
+const WITNESS_LIMIT: usize = 76;
+const METADATA_LIMIT: usize = MTIME_LIMIT + 1 + WITNESS_LIMIT;
 // Each original row has at least a kind, a name byte, and three delimiters.
-const LIST_WIRE_LIMIT: usize = LIST_LIMIT + LIST_LIMIT / 5 * (MTIME_LIMIT + 1);
+const LIST_WIRE_LIMIT: usize = LIST_LIMIT + LIST_LIMIT / 5 * (METADATA_LIMIT + 1);
 const INVALID_LIST: &str = "Docker 目录返回了无效的列表";
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,6 +51,11 @@ if [ ! -r . ] || [ ! -x . ]; then
     exit 1
 fi
 if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
+    if [ "$2" = witnessed ]; then
+        exec find . -maxdepth 1 -mindepth 1 \
+            \( -type f -printf '%y\0%s\0%T@;%D:%i:%C@\0%f\0' \) -o \
+            -printf '%y\0%s\0%T@\0%f\0'
+    fi
     exec find . -maxdepth 1 -mindepth 1 -printf '%y\0%s\0%T@\0%f\0'
 fi
 for entry in ./.[!.]* ./..?* ./*; do
@@ -90,6 +98,27 @@ exit "$?"
 "#;
 
 const READER_SCRIPT: &str = include_str!("remote_docker_reader.sh");
+
+const VIM_SCRIPT: &str = r#"
+if ! command -v vim >/dev/null 2>&1; then
+    printf '%s\n' 'Vim is unavailable in this container.' >&2
+    exit 1
+fi
+name=${path##*/}
+parent=${path%/*}
+if [ -z "$name" ] || ! cd -P "${parent:-/}"; then
+    printf '%s\n' 'The remote directory changed. Refresh Files before opening Vim.' >&2
+    exit 1
+fi
+# One no-follow lookup obtains type and file metadata together. The same
+# GNU find format is used for the witnessed listing and for this comparison.
+observed=$(LC_ALL=C find "./$name" -maxdepth 0 -type f -printf '%D:%i:%C@') || exit 1
+if [ "$observed" != "$2" ]; then
+    printf '%s\n' 'The selected file changed. Refresh Files before opening Vim.' >&2
+    exit 1
+fi
+exec vim -- "./$name"
+"#;
 
 const UPLOAD_SCRIPT: &str = r#"
 reject() {
@@ -161,6 +190,22 @@ pub(super) fn terminal_command(location: &DockerLocation) -> Result<Command, Str
         .arg(format!("{DECODE_PATH}{ENTER_DIRECTORY}"))
         .arg("jwm-files")
         .arg(encoded_path(&location.path)?);
+    Ok(command)
+}
+
+pub(super) fn vim_command(
+    location: &DockerLocation,
+    witness: FileWitness,
+) -> Result<Command, String> {
+    if !full_container_id(&location.container) || location.path.file_name().is_none() {
+        return Err("无法确认要在 Vim 中打开的容器文件。".into());
+    }
+    let mut command = container_shell(location, &["--interactive", "--tty"])?;
+    command
+        .arg(format!("{DECODE_PATH}{VIM_SCRIPT}"))
+        .arg("jwm-files")
+        .arg(encoded_path(&location.path)?)
+        .arg(witness.encoded());
     Ok(command)
 }
 
@@ -557,6 +602,64 @@ fn preview_from(
     Ok(preview)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileWitness {
+    device: u64,
+    inode: NonZeroU64,
+    changed_seconds: i64,
+    changed_nanos: u32,
+}
+
+impl FileWitness {
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+        fn digits(text: &str) -> bool {
+            !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+        }
+
+        fn decimal(text: &str) -> bool {
+            digits(text) && (text.len() == 1 || !text.starts_with('0'))
+        }
+
+        if bytes.len() > WITNESS_LIMIT {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (device, rest) = text.split_once(':')?;
+        let (inode, changed) = rest.split_once(':')?;
+        let (seconds, fraction) = changed.split_once('.')?;
+        // GNU find renders nine nanosecond digits followed by a zero.
+        let nanos = fraction.strip_suffix('0')?;
+        if !decimal(device)
+            || !decimal(inode)
+            || !decimal(seconds.strip_prefix('-').unwrap_or(seconds))
+            || seconds == "-0"
+            || nanos.len() != 9
+            || !digits(nanos)
+        {
+            return None;
+        }
+        Some(Self {
+            device: device.parse().ok()?,
+            inode: inode.parse().ok()?,
+            changed_seconds: seconds.parse().ok()?,
+            changed_nanos: nanos.parse().ok()?,
+        })
+    }
+
+    pub(super) fn encoded(self) -> String {
+        format!(
+            "{}:{}:{}.{:09}0",
+            self.device, self.inode, self.changed_seconds, self.changed_nanos
+        )
+    }
+}
+
+pub(super) struct DockerListing {
+    pub(super) entries: Vec<RemoteEntry>,
+    pub(super) container: Option<String>,
+    pub(super) witnesses: Vec<Option<FileWitness>>,
+}
+
 #[derive(Default)]
 struct Listing {
     fields: [Vec<u8>; 4],
@@ -564,6 +667,7 @@ struct Listing {
     original_bytes: usize,
     wire_bytes: usize,
     entries: Vec<RemoteEntry>,
+    witnesses: Vec<Option<FileWitness>>,
 }
 
 impl Listing {
@@ -579,9 +683,9 @@ impl Listing {
             };
             let field = &mut self.fields[self.field];
             if self.field == 2 {
-                // Retain one extra byte to distinguish an invalid oversized
-                // timestamp from a complete timestamp at the limit.
-                let available = MTIME_LIMIT + 1 - field.len();
+                // Keep raw names and the existing original-row budget separate
+                // from the optional bounded metadata. One extra byte detects overflow.
+                let available = METADATA_LIMIT + 1 - field.len();
                 field.extend_from_slice(&data[..data.len().min(available)]);
             } else {
                 self.original_bytes += fragment.len();
@@ -594,12 +698,23 @@ impl Listing {
                 self.field += 1;
                 if self.field == self.fields.len() {
                     let name = std::mem::take(&mut self.fields[3]);
-                    self.entries.push(listing_entry(
-                        &self.fields[0],
-                        &self.fields[1],
-                        &self.fields[2],
-                        name,
-                    )?);
+                    let metadata = self.fields[2].as_slice();
+                    let (mtime, witness) = match metadata.iter().position(|&byte| byte == b';') {
+                        Some(split) if metadata.len() <= METADATA_LIMIT => (
+                            &metadata[..split],
+                            FileWitness::parse(&metadata[split + 1..]),
+                        ),
+                        _ => (metadata, None),
+                    };
+                    let entry = listing_entry(&self.fields[0], &self.fields[1], mtime, name)?;
+                    let witness = witness.filter(|_| entry.kind == RemoteEntryKind::File);
+                    if witness.is_some() && self.witnesses.is_empty() {
+                        self.witnesses.resize(self.entries.len(), None);
+                    }
+                    if witness.is_some() || !self.witnesses.is_empty() {
+                        self.witnesses.push(witness);
+                    }
+                    self.entries.push(entry);
                     self.fields[..3].iter_mut().for_each(Vec::clear);
                     self.field = 0;
                 }
@@ -608,11 +723,20 @@ impl Listing {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<RemoteEntry>, String> {
+    fn finish(self, container: Option<String>) -> Result<DockerListing, String> {
         if self.field != 0 || !self.fields[0].is_empty() {
             return Err(INVALID_LIST.into());
         }
-        Ok(self.entries)
+        let witnesses = if container.is_some() {
+            self.witnesses
+        } else {
+            Vec::new()
+        };
+        Ok(DockerListing {
+            entries: self.entries,
+            container,
+            witnesses,
+        })
     }
 }
 
@@ -680,16 +804,60 @@ fn parse_modified(bytes: &[u8]) -> Option<SystemTime> {
 pub(super) async fn list(
     location: &DockerLocation,
     cancel: &gio::Cancellable,
-) -> Result<Vec<RemoteEntry>, String> {
-    let command = exec(location, LIST_SCRIPT, false)?;
+) -> Result<DockerListing, String> {
+    let location = location.clone();
     worker(cancel, move |cancel| {
+        let container = resolve_container(&location, cancel);
+        let mut pinned = location;
+        if let Some(id) = &container {
+            pinned.container.clone_from(id);
+        }
+        let mut command = exec(&pinned, LIST_SCRIPT, false)?;
+        command.arg(if container.is_some() {
+            "witnessed"
+        } else {
+            "ordinary"
+        });
         let mut listing = Listing::default();
         run(command, cancel, COMMAND_TIMEOUT, |bytes| {
             listing.append(bytes)
         })?;
-        listing.finish()
+        listing.finish(container)
     })
     .await
+}
+
+fn full_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn resolve_container(location: &DockerLocation, cancel: &gio::Cancellable) -> Option<String> {
+    if full_container_id(&location.container) {
+        return Some(location.container.clone());
+    }
+    let mut command = docker_command(location.context.as_deref()).ok()?;
+    command.args([
+        "container",
+        "inspect",
+        "--format",
+        "{{.Id}}",
+        "--",
+        &location.container,
+    ]);
+    let mut output = Vec::new();
+    run(command, cancel, Duration::from_secs(5), |bytes| {
+        if output.len() + bytes.len() > 65 {
+            return Err("Docker returned an invalid container ID".into());
+        }
+        output.extend_from_slice(bytes);
+        Ok(())
+    })
+    .ok()?;
+    let id = std::str::from_utf8(&output).ok()?.strip_suffix('\n')?;
+    full_container_id(id).then(|| id.to_owned())
 }
 
 fn names(bytes: &[u8], valid: impl Fn(&str) -> bool, invalid: &str) -> Result<Vec<String>, String> {
@@ -1171,6 +1339,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vim_handoff_refuses_same_name_replacement_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("work tree");
+        fs::create_dir(&parent).unwrap();
+        let file = parent.join(OsString::from_vec(b"-literal '$(false)\xff\n".to_vec()));
+        fs::write(&file, b"old").unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let mut listing = shell_script(LIST_SCRIPT, &parent);
+        listing.arg("witnessed");
+        let output = listing.output().unwrap();
+        assert!(output.status.success());
+        let mut listed = Listing::default();
+        listed.append(&output.stdout).unwrap();
+        let container = "a".repeat(64);
+        let listed = listed.finish(Some(container.clone())).unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(Some(listed.entries[0].name.as_os_str()), file.file_name());
+        let witness = listed.witnesses[0].unwrap();
+
+        let vim = fixture.0.join("vim");
+        fs::write(&vim, b"#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$@\"\n").unwrap();
+        fs::set_permissions(vim, fs::Permissions::from_mode(0o755)).unwrap();
+        let location = DockerLocation {
+            context: Some("stage+east".into()),
+            container,
+            path: file.clone(),
+        };
+        let command = vim_command(&location, witness).unwrap();
+        let start = || {
+            Command::new("/bin/sh")
+                .args(
+                    command
+                        .get_args()
+                        .skip_while(|argument| *argument != "sh")
+                        .skip(1),
+                )
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        fixture.0.as_path(),
+                        Path::new("/usr/bin"),
+                        Path::new("/bin"),
+                    ])
+                    .unwrap(),
+                )
+                .output()
+                .unwrap()
+        };
+        let opened = start();
+        assert!(opened.status.success(), "{:?}", opened.stderr);
+        assert_eq!(
+            opened.stdout,
+            [
+                parent.as_os_str().as_encoded_bytes(),
+                b"\0--\0./",
+                file.file_name().unwrap().as_encoded_bytes(),
+                b"\0"
+            ]
+            .concat()
+        );
+
+        let replacement = parent.join("replacement");
+        fs::write(&replacement, b"new").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), stamp);
+        let refused = start();
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("selected file changed"));
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+
+        let alias = parent.join("alias");
+        fs::rename(&file, &alias).unwrap();
+        symlink(alias, file).unwrap();
+        let refused_link = start();
+        assert!(!refused_link.status.success() && refused_link.stdout.is_empty());
+    }
+
     fn listed(path: &Path, kind: RemoteEntryKind, size: Option<u64>) -> RemoteEntry {
         RemoteEntry {
             name: path.file_name().unwrap().to_owned(),
@@ -1372,7 +1626,7 @@ mod tests {
         for chunk in bytes.chunks(3) {
             listing.append(chunk)?;
         }
-        listing.finish()
+        Ok(listing.finish(None)?.entries)
     }
 
     #[test]
@@ -1467,9 +1721,9 @@ mod tests {
         let mut listing = Listing::default();
         listing.append(b"d\0\0").unwrap();
         listing.append(&[b'1'; MTIME_LIMIT + 100]).unwrap();
-        assert_eq!(listing.fields[2].len(), MTIME_LIMIT + 1);
+        assert_eq!(listing.fields[2].len(), METADATA_LIMIT + 1);
         listing.append(b"\0x\0").unwrap();
-        assert_eq!(listing.finish().unwrap()[0].modified, None);
+        assert_eq!(listing.finish(None).unwrap().entries[0].modified, None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Directory snapshots prepared off the GTK thread and projected on demand.
 use crate::{
     path_query::PathQuery,
+    remote_docker::{DockerListing, FileWitness},
     remote_location::{RemoteEntry, RemoteEntryKind},
 };
 use gtk4::{gio, glib, glib::subclass::prelude::ObjectSubclassIsExt, prelude::*};
@@ -11,12 +12,38 @@ use std::{cell::RefCell, collections::HashMap, ffi::OsStr, ops::Range, sync::Arc
 pub(super) struct Snapshot {
     entries: Arc<Vec<RemoteEntry>>,
     indices: Arc<Projection>,
+    docker: Option<Arc<DockerWitnesses>>,
     weight_bytes: usize,
+}
+
+struct DockerWitnesses {
+    container: Arc<str>,
+    rows: Vec<Option<FileWitness>>,
 }
 
 impl Snapshot {
     pub(super) fn new(mut entries: Vec<RemoteEntry>) -> Self {
         entries.sort_unstable_by(|left, right| compare_name(left, &right.name, right.kind));
+        Self::from_sorted(entries, None)
+    }
+
+    pub(super) fn from_docker(listing: DockerListing) -> Self {
+        let Some(container) = listing.container.filter(|_| !listing.witnesses.is_empty()) else {
+            return Self::new(listing.entries);
+        };
+        let mut rows: Vec<_> = listing.entries.into_iter().zip(listing.witnesses).collect();
+        rows.sort_unstable_by(|(left, _), (right, _)| compare_name(left, &right.name, right.kind));
+        let (entries, rows) = rows.into_iter().unzip();
+        Self::from_sorted(
+            entries,
+            Some(DockerWitnesses {
+                container: Arc::from(container),
+                rows,
+            }),
+        )
+    }
+
+    fn from_sorted(entries: Vec<RemoteEntry>, docker: Option<DockerWitnesses>) -> Self {
         let indices = Projection::new(&entries, None);
         // Estimate owned row and index allocations once on the scan worker.
         let weight_bytes = entries.iter().fold(
@@ -26,10 +53,14 @@ impl Snapshot {
                 .saturating_add(indices.weight_bytes()),
             |weight, entry| weight.saturating_add(entry.name.capacity()),
         );
+        let witness_bytes = docker.as_ref().map_or(0, |data| {
+            data.container.len() + data.rows.capacity() * size_of::<Option<FileWitness>>()
+        });
         Self {
             entries: Arc::new(entries),
             indices: Arc::new(indices),
-            weight_bytes,
+            docker: docker.map(Arc::new),
+            weight_bytes: weight_bytes.saturating_add(witness_bytes),
         }
     }
 
@@ -43,6 +74,14 @@ impl Snapshot {
 
     pub(super) fn entry(&self, source: u32) -> Option<&RemoteEntry> {
         self.entries.get(source as usize)
+    }
+
+    pub(super) fn docker_witness(&self, source: u32) -> Option<(Arc<str>, FileWitness)> {
+        let docker = self.docker.as_ref()?;
+        Some((
+            docker.container.clone(),
+            docker.rows.get(source as usize).copied().flatten()?,
+        ))
     }
 
     pub(super) fn prepare_order(
@@ -405,6 +444,12 @@ impl RemoteRowModel {
         rows.snapshot
             .entry(rows.source_position(position)?)
             .cloned()
+    }
+
+    pub(super) fn docker_witness(&self, position: u32) -> Option<(Arc<str>, FileWitness)> {
+        let rows = self.imp().rows.borrow();
+        rows.snapshot
+            .docker_witness(rows.source_position(position)?)
     }
 
     pub(super) fn entries_at(&self, positions: impl Iterator<Item = u32>) -> Vec<RemoteEntry> {

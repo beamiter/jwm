@@ -1,6 +1,7 @@
 use crate::{
     drop_copy_ui::FolderRowTargets,
     primary_list,
+    remote_docker::FileWitness,
     remote_location::{RemoteEntry, RemoteEntryKind},
     remote_row_model::{OrderProjection, Projection, RemoteRowModel, Snapshot, is_hidden},
     selection::positions,
@@ -79,6 +80,7 @@ pub(super) struct SelectionActions {
     pub(super) count: u64,
     pub(super) single: Option<RemoteEntryKind>,
     pub(super) download: bool,
+    pub(super) vim: bool,
 }
 
 struct ActionObserver {
@@ -470,6 +472,17 @@ impl RemoteView {
             .entries_at(positions(&self.selection.selection()))
     }
 
+    pub(super) fn vim_selection(&self) -> Option<(RemoteEntry, Arc<str>, FileWitness)> {
+        let selected = self.selection.selection();
+        if !self.can_activate() || selected.size() != 1 {
+            return None;
+        }
+        let position = selected.minimum();
+        let entry = self.entries.entry(position)?;
+        let (container, witness) = self.entries.docker_witness(position)?;
+        Some((entry, container, witness))
+    }
+
     pub(super) fn selected_count(&self) -> u64 {
         self.selection.selection().size()
     }
@@ -547,6 +560,8 @@ impl RemoteView {
             count,
             single,
             download,
+            vim: single == Some(RemoteEntryKind::File)
+                && self.entries.docker_witness(selected.minimum()).is_some(),
         }
     }
 
@@ -726,6 +741,7 @@ impl RemoteView {
                 count,
                 single,
                 download,
+                ..
             } = self.selection_actions(&selected);
             row_commands(
                 single,
@@ -923,7 +939,11 @@ impl RemoteView {
         self.select_projected(position.selected.iter().filter_map(|&source| {
             if let Some(previous) = previous {
                 let entry = previous.entry(source)?;
-                self.entries.matching_position(&entry.name, entry.kind)
+                let position = self.entries.matching_position(&entry.name, entry.kind)?;
+                // Require a new selection if refresh replaced a witnessed file
+                // or changed which container supplied that row.
+                (previous.docker_witness(source) == self.entries.docker_witness(position))
+                    .then_some(position)
             } else {
                 self.entries.display_position(source)
             }
@@ -1472,6 +1492,7 @@ mod tests {
                 count,
                 single,
                 download,
+                vim: false,
             })
         };
         assert_eq!(pull(), [ActionState::Unavailable]);
@@ -1526,6 +1547,34 @@ mod tests {
         assert!(view.capture().is_none());
         view.clear();
         assert_eq!(pull(), [ActionState::Unavailable]);
+
+        let docker_list = |inode| {
+            Snapshot::from_docker(crate::remote_docker::DockerListing {
+                entries: vec![RemoteEntry {
+                    name: "same.txt".into(),
+                    kind: RemoteEntryKind::File,
+                    size: Some(3),
+                    modified: None,
+                }],
+                container: Some("a".repeat(64)),
+                witnesses: vec![FileWitness::parse(
+                    format!("1:{inode}:10.0000000000").as_bytes(),
+                )],
+            })
+        };
+        view.set_entries(docker_list(1), OrderProjection::default(), false);
+        view.selection.select_item(0, true);
+        assert!(view.vim_selection().is_some());
+        view.refresh_entries(docker_list(1), OrderProjection::default(), false);
+        assert!(view.vim_selection().is_some());
+        view.refresh_entries(docker_list(2), OrderProjection::default(), false);
+        assert_eq!(view.selected_count(), 0);
+        assert!(view.vim_selection().is_none());
+        view.selection.select_item(0, true);
+        assert_eq!(
+            view.vim_selection().unwrap().2.encoded(),
+            "1:2:10.0000000000"
+        );
     }
 
     #[test]

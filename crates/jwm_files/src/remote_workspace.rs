@@ -1,5 +1,7 @@
 use crate::{
-    Shared, TabId, folder_terminal_handoff, remote_docker,
+    Shared, TabId,
+    folder_terminal_handoff::{self, RemoteTerminal},
+    remote_docker,
     remote_download_ui::DownloadSource,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_open::Opener,
@@ -54,6 +56,11 @@ struct LoadTarget {
     history: Option<usize>,
 }
 
+enum ListedRows {
+    Sftp(Vec<RemoteEntry>),
+    Docker(remote_docker::DockerListing),
+}
+
 // While a different directory's cached rows are visible, the tab still
 // owns its last committed address and view until enumeration succeeds.
 struct PreviousDirectory {
@@ -86,6 +93,7 @@ pub(super) struct Workspace {
     drop_strip: glib::WeakRef<gtk::Box>,
     view: Rc<RemoteView>,
     commands: gtk::Box,
+    vim_button: gtk::Button,
     downloader: Rc<crate::remote_download_ui::Downloader>,
     opener: Rc<Opener>,
     preview: RefCell<Option<Preview>>,
@@ -158,13 +166,19 @@ impl Workspace {
         let terminal = gtk::Button::with_label("打开终端");
         terminal.set_widget_name("jwm-files-remote-terminal-action");
         connect_toolbar_action(&terminal, "win.remote-folder-terminal");
+        let vim = gtk::Button::with_label("用 Vim 打开");
+        vim.set_visible(false);
+        vim.set_widget_name("jwm-files-remote-vim-action");
+        connect_toolbar_action(&vim, "win.remote-docker-vim");
         commands.append(&copy);
         commands.append(&preview);
         commands.append(&download);
         commands.append(&upload);
         commands.append(&create);
         commands.append(&terminal);
+        commands.append(&vim);
         let view = state.borrow().remote_view.clone();
+        let vim_button = vim.clone();
         view.connect_action_state(move |state| {
             let directory = match state {
                 ActionState::Unavailable => Some("请先打开远程目录。"),
@@ -172,13 +186,14 @@ impl Workspace {
                 ActionState::Cached => Some("正在显示上次的列表。刷新后可操作。"),
                 ActionState::Ready(_) => None,
             };
-            let (previewable, downloadable, count) = match state {
+            let (previewable, downloadable, count, can_vim) = match state {
                 ActionState::Ready(selection) => (
                     selection.single == Some(RemoteEntryKind::File),
                     selection.download,
                     selection.count,
+                    selection.vim,
                 ),
-                _ => (false, false, 0),
+                _ => (false, false, 0, false),
             };
             configure_action(
                 &preview,
@@ -220,6 +235,16 @@ impl Workspace {
                 directory.is_none(),
                 directory.unwrap_or("在当前远程目录打开 SSH 或 Docker 终端。"),
             );
+            configure_action(
+                &vim,
+                "用 Vim 打开",
+                can_vim,
+                directory.unwrap_or(if can_vim {
+                    "在容器终端中用 Vim 编辑所选文件。"
+                } else {
+                    "请选择一个具有身份记录的普通文件。"
+                }),
+            );
         });
         view.widget.prepend(&commands);
         let this = Rc::new(Self {
@@ -237,6 +262,7 @@ impl Workspace {
             drop_strip: drop_strip.downgrade(),
             view,
             commands,
+            vim_button,
             downloader: downloader.clone(),
             opener: state.borrow().remote_opener.clone(),
             preview: RefCell::new(None),
@@ -291,6 +317,16 @@ impl Workspace {
             }
         });
         window.add_action(&terminal_action);
+        let vim_action = gio::SimpleAction::new("remote-docker-vim", None);
+        vim_action.connect_activate({
+            let weak = Rc::downgrade(&this);
+            move |_, _| {
+                if let Some(this) = weak.upgrade() {
+                    this.open_vim();
+                }
+            }
+        });
+        window.add_action(&vim_action);
         window.connect_destroy({
             let weak = Rc::downgrade(&this);
             move |_| {
@@ -342,16 +378,35 @@ impl Workspace {
         let Some(directory) = self.capture_directory() else {
             return;
         };
+        let terminal = RemoteTerminal::Directory(directory.location().clone());
+        self.launch_terminal(directory, terminal);
+    }
+
+    fn open_vim(self: &Rc<Self>) {
+        let Some(directory) = self.capture_directory() else {
+            return;
+        };
+        let Some((entry, container, witness)) = self.view.vim_selection() else {
+            return;
+        };
+        let Some(RemoteLocation::Docker(mut file)) = directory.location().child(&entry.name) else {
+            return;
+        };
+        file.container = container.to_string();
+        self.launch_terminal(directory, RemoteTerminal::DockerVim(file, witness));
+    }
+
+    fn launch_terminal(self: &Rc<Self>, directory: VerifiedDirectory, terminal: RemoteTerminal) {
         if self.terminal_launching.replace(true) {
             return;
         }
         self.notice("正在请求打开远程终端…");
-        let location = directory.location().clone();
+        let vim = matches!(terminal, RemoteTerminal::DockerVim(..));
         let (send, receive) = futures_channel::oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("jwm-files-remote-terminal".into())
             .spawn(
-                move || match folder_terminal_handoff::spawn_remote(&location) {
+                move || match folder_terminal_handoff::spawn_remote(terminal) {
                     Ok(mut child) => {
                         let _ = send.send(Ok(()));
                         let _ = child.wait();
@@ -377,6 +432,7 @@ impl Workspace {
                 return;
             }
             match result {
+                Ok(Ok(())) if vim => this.notice("已请求用 Vim 打开，请在容器终端确认。"),
                 Ok(Ok(())) => this.notice("已请求打开远程终端，请在终端查看连接状态。"),
                 Ok(Err(error)) => this.notice(&format!("无法打开远程终端：{error}")),
                 Err(_) => this.notice("远程终端启动程序未返回结果。"),
@@ -716,6 +772,8 @@ impl Workspace {
     }
 
     fn sync(&self, location: &RemoteLocation) {
+        self.vim_button
+            .set_visible(matches!(location, RemoteLocation::Docker(_)));
         self.sync_address(location);
         if let Some(state) = self.state.upgrade() {
             let browser = state.borrow();
@@ -871,10 +929,12 @@ impl Workspace {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = match &location {
-                RemoteLocation::Sftp { .. } => {
-                    remote_ssh::list(&location.uri(), &window, &cancel).await
-                }
-                RemoteLocation::Docker(location) => remote_docker::list(location, &cancel).await,
+                RemoteLocation::Sftp { .. } => remote_ssh::list(&location.uri(), &window, &cancel)
+                    .await
+                    .map(ListedRows::Sftp),
+                RemoteLocation::Docker(location) => remote_docker::list(location, &cancel)
+                    .await
+                    .map(ListedRows::Docker),
             };
             let result = match result {
                 Ok(entries) if !cancel.is_cancelled() => {
@@ -883,7 +943,10 @@ impl Workspace {
                     };
                     let worker_cancel = cancel.clone();
                     match gio::spawn_blocking(move || {
-                        let snapshot = Snapshot::new(entries);
+                        let snapshot = match entries {
+                            ListedRows::Sftp(entries) => Snapshot::new(entries),
+                            ListedRows::Docker(entries) => Snapshot::from_docker(entries),
+                        };
                         let order = snapshot.prepare_order(order, &worker_cancel)?;
                         Some((snapshot, order))
                     })

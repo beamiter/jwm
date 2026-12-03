@@ -60,6 +60,16 @@ Use **取消打开** in the footer to stop preparing the copy. The session runti
 directory retains up to 128 opened copies, each at most 64 MiB, for the
 desktop login. Use **下载选中文件…** to keep a file in a local folder.
 
+**打开终端** starts an SSH or Docker terminal in the active remote directory.
+In a Docker tab, **用 Vim 打开** edits a single regular file in the container's
+own Vim. This action needs Vim and GNU `find` in the container and appears
+enabled when Files can record the file's identity in the listing. Files pins
+the container ID and checks the file at its original name immediately before
+starting Vim. Refresh and reselect if the terminal reports a change. Vim opens
+and saves through the normal container pathname. Changes to that name after
+the check are subject to Vim's usual handling. Enter and **打开** continue to
+use the desktop's private read-only copy.
+
 Select a regular file and press **Space** or choose **预览** for a quick
 preview of UTF‑8 text, static PNG, or JPEG. Text previews show the first
 128 KiB and indicate when more content is available. Long lines scroll
