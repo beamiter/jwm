@@ -23,13 +23,18 @@ You can open the same address from a terminal:
 ```sh
 jwm-files 'ssh://alice@dev.example:2222/home/alice'
 jwm-files 'docker://workbench/workspace'
+jwm-files 'docker://staging@workbench/workspace'
 ```
 
 `ssh://` and `sftp://` both use the desktop's GIO/GVfs SFTP backend,
 which handles authentication and host-key prompts on the user session bus.
-Install the GVfs SFTP backend if the desktop lacks it. For Docker, the
-connection dialog can list running containers from the active Docker context.
-The user needs access to that Docker daemon. Linux containers need `sh` for
+Install the GVfs SFTP backend if the desktop lacks it. The connection dialog
+can list running containers for a selected Docker context. An address with a
+context name uses that context for browsing and file operations. An address
+without a context name follows the current Docker CLI settings. The user
+needs access to the selected Docker daemon. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)
+
+Linux containers need `sh` for
 browsing, `cat` for transfers, and `mktemp`, `wc`, `tail`, `truncate`, and
 `ln -T` for uploads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
 
@@ -39,11 +44,19 @@ closed tabs, and explicit session save/restore work with remote tabs. GTK bookma
 already contain supported remote addresses can open those locations. Within a
 remote tab, enter a relative path or an absolute path on the same server or
 container. To open a local folder there, use the sidebar or `file:///path`.
+Returning to a recently viewed remote tab can show its previous listing while
+the remote directory refreshes. File actions become available after the refresh
+succeeds. The tab restores its name filter, selection, and scroll position.
 
 Select a regular file and choose **下载选中文件…** to copy it to a local
-directory. Use **上传文件…** to copy a regular local file into the current
-remote directory, or **新建文件夹…** to create a remote directory there.
-Uploads and downloads protect existing destinations. Uploads stage the file
+directory. Downloads run across tab changes, with a cancel control in the
+window footer. Once the download finishes, **打开所在目录** opens its local
+directory in a tab. The download streams to a private stage on the destination
+filesystem before publishing the completed file.
+
+Use **上传文件…** to copy a regular local file into the current remote directory,
+or **新建文件夹…** to create a remote directory there. Uploads and downloads
+protect existing destinations. Uploads stage the file
 privately before publication. Docker publishes using a hard link in the same
 directory. SFTP uses the server's native no-overwrite move. If the connection
 breaks during publication and the result is uncertain, refresh the remote

@@ -5,18 +5,72 @@ use crate::{
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsString,
     rc::Rc,
+    sync::Arc,
 };
+
+#[derive(Clone)]
+pub(super) struct ViewState {
+    snapshot: Snapshot,
+    position: Position,
+    search: Option<SearchState>,
+}
+
+impl ViewState {
+    pub(super) fn weight_bytes(&self) -> usize {
+        let selected = self
+            .position
+            .selected
+            .as_ref()
+            .map_or(0, |(name, _)| name.capacity());
+        let search = self.search.as_ref().map_or(0, |search| {
+            search.text.capacity().saturating_add(
+                search
+                    .projection
+                    .as_ref()
+                    .map_or(0, |rows| rows.weight_bytes()),
+            )
+        });
+        size_of::<Self>()
+            .saturating_add(self.snapshot.weight_bytes())
+            .saturating_add(selected)
+            .saturating_add(search)
+    }
+}
+
+#[derive(Clone)]
+struct Position {
+    selected: Option<(OsString, RemoteEntryKind)>,
+    scroll: f64,
+}
+
+#[derive(Clone)]
+struct SearchState {
+    text: String,
+    projection: Option<Arc<Projection>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Listing {
+    Unavailable,
+    Cached,
+    Verified,
+}
 
 pub(super) struct RemoteView {
     pub(super) widget: gtk::Box,
     list: gtk::ListView,
     entries: RemoteRowModel,
     selection: gtk::SingleSelection,
-    has_listing: Cell<bool>,
+    listing: Cell<Listing>,
+    scroll: gtk::Adjustment,
+    scroll_target: Cell<Option<f64>>,
+    scroll_tick: RefCell<Option<gtk::TickCallbackId>>,
     search_bar: gtk::Box,
     search_entry: gtk::SearchEntry,
     search_pending: RefCell<Option<gio::Cancellable>>,
+    applied_search: RefCell<Option<String>>,
     empty: gtk::Label,
     loading: gtk::Box,
     loading_message: gtk::Label,
@@ -27,6 +81,7 @@ pub(super) struct RemoteView {
 impl Drop for RemoteView {
     fn drop(&mut self) {
         self.cancel_search();
+        self.cancel_scroll();
     }
 }
 
@@ -104,10 +159,14 @@ impl RemoteView {
             list,
             entries,
             selection,
-            has_listing: Cell::new(false),
+            listing: Cell::new(Listing::Unavailable),
+            scroll: scroller.vadjustment(),
+            scroll_target: Cell::new(None),
+            scroll_tick: RefCell::new(None),
             search_bar,
             search_entry,
             search_pending: RefCell::new(None),
+            applied_search: RefCell::new(None),
             empty,
             loading,
             loading_message: notice,
@@ -119,14 +178,69 @@ impl RemoteView {
     }
 
     pub(super) fn set_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
-        self.cancel_search();
-        self.has_listing.set(true);
+        self.reset_requests();
+        self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+        self.restore_position(&Position {
+            selected: None,
+            scroll: 0.0,
+        });
+    }
+
+    pub(super) fn refresh_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
+        let position = self.position();
+        self.reset_requests();
+        self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+        self.restore_position(&position);
+    }
+
+    pub(super) fn capture(&self) -> Option<ViewState> {
+        self.has_listing().then(|| {
+            let search = self.search_bar.is_visible().then(|| {
+                let text = self.search_entry.text().to_string();
+                let projection = (self.applied_search.borrow().as_ref() == Some(&text))
+                    .then(|| self.entries.projection())
+                    .flatten();
+                SearchState { text, projection }
+            });
+            ViewState {
+                snapshot: self.entries.snapshot(),
+                position: self.position(),
+                search,
+            }
+        })
+    }
+
+    pub(super) fn show_cached(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
+        self.reset_requests();
+        self.listing.set(Listing::Unavailable);
+        self.search_bar.set_visible(view.search.is_some());
+        self.search_entry
+            .set_text(view.search.as_ref().map_or("", |search| &search.text));
+        let projection = view.search.as_ref().and_then(|search| {
+            let projection = search.projection.clone()?;
+            self.applied_search.replace(Some(search.text.clone()));
+            Some(projection)
+        });
+        self.replace_entries(
+            view.snapshot.clone(),
+            show_hidden,
+            Listing::Cached,
+            projection,
+        );
+        self.restore_position(&view.position);
+    }
+
+    fn replace_entries(
+        &self,
+        snapshot: Snapshot,
+        show_hidden: bool,
+        listing: Listing,
+        projection: Option<Arc<Projection>>,
+    ) {
+        self.listing.set(listing);
         self.selection.set_selected(gtk::INVALID_LIST_POSITION);
-        self.entries.replace(snapshot, show_hidden);
+        self.entries.replace(snapshot, show_hidden, projection);
         self.update_empty();
-        if self.search_bar.is_visible() {
-            self.search();
-        }
     }
 
     pub(super) fn set_show_hidden(&self, show_hidden: bool) {
@@ -137,18 +251,25 @@ impl RemoteView {
     }
 
     pub(super) fn clear(&self) {
-        self.cancel_search();
+        self.reset_requests();
         self.search_bar.set_visible(false);
         self.search_entry.set_text("");
-        self.has_listing.set(false);
-        self.selection.set_selected(gtk::INVALID_LIST_POSITION);
-        self.entries
-            .replace(Snapshot::default(), self.entries.show_hidden());
-        self.update_empty();
+        self.replace_entries(
+            Snapshot::default(),
+            self.entries.show_hidden(),
+            Listing::Unavailable,
+            None,
+        );
     }
 
     pub(super) fn has_listing(&self) -> bool {
-        self.has_listing.get()
+        self.listing.get() == Listing::Verified
+    }
+
+    pub(super) fn mark_stale(&self) {
+        if self.has_listing() {
+            self.listing.set(Listing::Cached);
+        }
     }
 
     pub(super) fn set_loading(&self, loading: bool) {
@@ -165,13 +286,12 @@ impl RemoteView {
         self.cancel.connect_clicked(move |_| cancel());
     }
 
-    pub(super) fn connect_activate(&self, on_activate: impl Fn(RemoteEntry) + 'static) {
-        let (entries, loading) = (self.entries.clone(), self.loading.downgrade());
+    pub(super) fn connect_activate(self: &Rc<Self>, on_activate: impl Fn(RemoteEntry) + 'static) {
+        let weak = Rc::downgrade(self);
         self.list.connect_activate(move |_, position| {
-            if loading
-                .upgrade()
-                .is_some_and(|loading| !loading.is_visible())
-                && let Some(entry) = entries.entry(position)
+            if let Some(this) = weak.upgrade()
+                && this.can_activate()
+                && let Some(entry) = this.entries.entry(position)
             {
                 on_activate(entry);
             }
@@ -179,10 +299,14 @@ impl RemoteView {
     }
 
     pub(super) fn selected(&self) -> Option<RemoteEntry> {
-        if self.loading.is_visible() {
+        if !self.can_activate() {
             return None;
         }
         self.entries.entry(self.selection.selected())
+    }
+
+    fn can_activate(&self) -> bool {
+        self.has_listing() && !self.loading.is_visible()
     }
 
     pub(super) fn focus(&self) {
@@ -199,6 +323,7 @@ impl RemoteView {
         self.search_entry.connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.cancel_search();
+                this.cancel_scroll();
             }
         });
         let weak = Rc::downgrade(self);
@@ -239,7 +364,68 @@ impl RemoteView {
         }
     }
 
-    fn apply_filter(&self, filter: Option<Projection>) {
+    fn position(&self) -> Position {
+        Position {
+            selected: self
+                .entries
+                .entry(self.selection.selected())
+                .map(|entry| (entry.name, entry.kind)),
+            scroll: self
+                .scroll_target
+                .get()
+                .unwrap_or_else(|| self.scroll.value()),
+        }
+    }
+
+    fn restore_position(self: &Rc<Self>, position: &Position) {
+        if let Some((name, kind)) = &position.selected
+            && let Some(row) = self.entries.matching_position(name, *kind)
+        {
+            self.selection.set_selected(row);
+        }
+        self.scroll_target.set(Some(position.scroll));
+        if !self.search() {
+            self.schedule_scroll();
+        }
+    }
+
+    fn schedule_scroll(self: &Rc<Self>) {
+        if self.scroll_target.get().is_none() || self.scroll_tick.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let first_tick = Cell::new(true);
+        let tick = self.list.add_tick_callback(move |_, _| {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            // Wait through an allocation so the adjustment uses the new model range.
+            if first_tick.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            this.scroll_tick.take();
+            if let Some(target) = this.scroll_target.take() {
+                this.scroll.set_value(target);
+            }
+            glib::ControlFlow::Break
+        });
+        self.scroll_tick.replace(Some(tick));
+    }
+
+    fn cancel_scroll(&self) {
+        self.scroll_target.set(None);
+        if let Some(tick) = self.scroll_tick.take() {
+            tick.remove();
+        }
+    }
+
+    fn reset_requests(&self) {
+        self.cancel_scroll();
+        self.cancel_search();
+        self.applied_search.take();
+    }
+
+    fn apply_filter(&self, filter: Option<Arc<Projection>>) {
         if filter.is_some() || self.entries.is_filtered() {
             self.change_projection(|| self.entries.set_filter(filter));
             self.update_empty();
@@ -249,7 +435,7 @@ impl RemoteView {
     fn close_search(&self) {
         self.search_bar.set_visible(false);
         self.search_entry.set_text("");
-        self.cancel_search();
+        self.reset_requests();
         self.apply_filter(None);
         self.focus();
     }
@@ -260,15 +446,21 @@ impl RemoteView {
         }
     }
 
-    fn search(self: &Rc<Self>) {
-        if !self.search_bar.is_visible() || !self.has_listing() {
-            return;
+    fn search(self: &Rc<Self>) -> bool {
+        if !self.search_bar.is_visible() || self.listing.get() == Listing::Unavailable {
+            return false;
         }
-        self.cancel_search();
-        let text = self.search_entry.text();
+        let text = self.search_entry.text().to_string();
         if text.trim().is_empty() {
+            self.applied_search.take();
             self.apply_filter(None);
-            return;
+            return false;
+        }
+        if self.applied_search.borrow().as_ref() == Some(&text) {
+            return false;
+        }
+        if self.search_pending.borrow().is_some() {
+            return true;
         }
         let source = self.entries.search_source();
         let cancel = gio::Cancellable::new();
@@ -276,9 +468,11 @@ impl RemoteView {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let worker_cancel = cancel.clone();
-            let result =
-                gio::spawn_blocking(move || Projection::matching(&source, &text, &worker_cancel))
-                    .await;
+            let result = gio::spawn_blocking(move || {
+                let matching = Projection::matching(&source, &text, &worker_cancel);
+                (text, matching)
+            })
+            .await;
             let Some(this) = weak.upgrade() else {
                 return;
             };
@@ -286,10 +480,13 @@ impl RemoteView {
                 return;
             }
             this.search_pending.take();
-            if let Ok(Some(filter)) = result {
-                this.apply_filter(Some(filter));
+            if let Ok((text, Some(filter))) = result {
+                this.applied_search.replace(Some(text));
+                this.apply_filter(Some(Arc::new(filter)));
             }
+            this.schedule_scroll();
         });
+        true
     }
 
     fn update_empty(&self) {
@@ -301,7 +498,9 @@ impl RemoteView {
             "没有可见项目"
         });
         self.empty.set_visible(
-            self.has_listing.get() && !self.loading.is_visible() && self.entries.n_items() == 0,
+            self.listing.get() != Listing::Unavailable
+                && !self.loading.is_visible()
+                && self.entries.n_items() == 0,
         );
     }
 }
@@ -383,5 +582,115 @@ fn bind_row(row: &gtk::Widget, entry: &RemoteEntry) {
         } else {
             row.remove_css_class(class);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::ffi::OsStringExt,
+        time::{Duration, Instant},
+    };
+
+    fn until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "remote view did not settle");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn listing(selected: &OsString, insert: bool) -> Snapshot {
+        let entry = |name| RemoteEntry {
+            name,
+            kind: RemoteEntryKind::File,
+            size: None,
+        };
+        let mut entries: Vec<_> = (0..120)
+            .map(|index| entry(format!("target-row-{index:03}").into()))
+            .collect();
+        entries.push(entry(selected.clone()));
+        entries.push(entry("other-name".into()));
+        if insert {
+            entries.push(entry("earlier-target-row".into()));
+        }
+        Snapshot::new(entries)
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn cached_view_restores_filter_selection_and_scroll_after_verification() {
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let window = gtk::Window::builder()
+            .default_width(500)
+            .default_height(280)
+            .child(&view.widget)
+            .build();
+        let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
+        view.set_entries(listing(&wanted, false), false);
+        window.present();
+        view.open_search();
+        view.search_entry.set_text("target");
+        until(|| {
+            view.entries.n_items() == 121
+                && view.scroll_target.get().is_none()
+                && view.scroll.upper() > 1000.0
+        });
+        let row = view
+            .entries
+            .matching_position(&wanted, RemoteEntryKind::File)
+            .unwrap();
+        view.selection.set_selected(row);
+        view.scroll.set_value(600.0);
+        let offset = view.scroll.value();
+        assert!(offset > 0.0);
+        let cached = view.capture().unwrap();
+        assert!(cached.weight_bytes() > 100 * size_of::<RemoteEntry>());
+        assert!(cached.search.as_ref().unwrap().projection.is_some());
+
+        view.clear();
+        view.show_cached(&cached, false);
+        assert_eq!(view.entries.n_items(), 121);
+        assert!(view.search_bar.is_visible());
+        assert_eq!(view.search_entry.text(), "target");
+        assert_eq!(view.selection.selected(), row);
+        assert!(!view.has_listing());
+        assert!(view.capture().is_none());
+        assert!(view.selected().is_none());
+        let activated = Rc::new(Cell::new(false));
+        view.connect_activate({
+            let activated = activated.clone();
+            move |_| activated.set(true)
+        });
+        view.list.emit_by_name::<()>("activate", &[&row]);
+        assert!(!activated.get());
+
+        // Verification may complete before the cached list allocates.
+        view.refresh_entries(listing(&wanted, true), false);
+        until(|| {
+            view.entries.n_items() == 122
+                && view.scroll_target.get().is_none()
+                && (view.scroll.value() - offset).abs() <= 1.0
+        });
+        assert!(view.has_listing());
+        assert_eq!(view.selected().unwrap().name, wanted);
+        assert_eq!(view.selection.selected(), row + 1);
+        view.list
+            .emit_by_name::<()>("activate", &[&view.selection.selected()]);
+        assert!(activated.get());
+
+        // An old tab's pending scroll restore must not affect a later listing.
+        view.show_cached(&cached, false);
+        assert!(view.scroll_tick.borrow().is_some());
+        view.clear();
+        assert!(view.scroll_tick.borrow().is_none());
+        view.set_entries(listing(&wanted, true), true);
+        until(|| view.scroll_target.get().is_none() && view.scroll.value() == 0.0);
+        assert!(view.selected().is_none());
+        assert!(!view.search_bar.is_visible());
+        window.close();
     }
 }

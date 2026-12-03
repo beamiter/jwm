@@ -146,7 +146,7 @@ impl Writer {
             return None;
         }
         let window = self.window.upgrade()?;
-        let Some(parent) = self.remote.upgrade()?.write_target() else {
+        let Some(parent) = self.remote.upgrade()?.verified_location() else {
             self.notice("请先打开远程目标文件夹。");
             return None;
         };

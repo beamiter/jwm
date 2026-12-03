@@ -3,16 +3,69 @@ use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_row_model::Snapshot,
     remote_ssh,
-    remote_view::RemoteView,
+    remote_view::{RemoteView, ViewState},
     selection::PrimarySelectionExt,
     tab_strip::TabStrip,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
-    cell::RefCell,
-    path::PathBuf,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
+
+const CACHED_TABS: usize = 6;
+const CACHE_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ViewKey {
+    tab: TabId,
+    location: RemoteLocation,
+}
+
+impl ViewKey {
+    fn active(browser: &crate::Browser) -> Option<Self> {
+        Some(Self {
+            tab: browser.tabs.active_id(),
+            location: browser.tabs.active().remote.as_ref()?.location().clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct ViewCache(VecDeque<(ViewKey, ViewState)>);
+
+impl ViewCache {
+    fn remember(&mut self, key: ViewKey, view: ViewState) {
+        self.forget(&key);
+        if view.weight_bytes() > CACHE_BYTES {
+            return;
+        }
+        self.0.push_front((key, view));
+        let mut total: usize = 0;
+        let keep = self
+            .0
+            .iter()
+            .take(CACHED_TABS)
+            .take_while(|(_, view)| {
+                total = total.saturating_add(view.weight_bytes());
+                total <= CACHE_BYTES
+            })
+            .count();
+        self.0.truncate(keep);
+    }
+
+    fn cached(&mut self, key: &ViewKey) -> Option<ViewState> {
+        let index = self.0.iter().position(|(candidate, _)| candidate == key)?;
+        let (key, view) = self.0.remove(index)?;
+        self.0.push_front((key, view.clone()));
+        Some(view)
+    }
+
+    fn forget(&mut self, key: &ViewKey) {
+        self.0.retain(|(candidate, _)| candidate != key);
+    }
+}
 
 pub(super) struct Workspace {
     state: Weak<RefCell<crate::Browser>>,
@@ -29,7 +82,10 @@ pub(super) struct Workspace {
     drop_strip: glib::WeakRef<gtk::Box>,
     view: Rc<RemoteView>,
     commands: gtk::Box,
-    download_chooser: RefCell<Option<gtk::FileChooserNative>>,
+    downloader: Rc<crate::remote_download_ui::Downloader>,
+    displayed: RefCell<Option<ViewKey>>,
+    showing_cache: Cell<bool>,
+    cache: RefCell<ViewCache>,
 }
 
 pub(super) struct Widgets<'a> {
@@ -42,6 +98,7 @@ pub(super) struct Widgets<'a> {
     pub(super) local_model: &'a crate::row_model::FileRowModel,
     pub(super) finder: &'a gtk::Revealer,
     pub(super) drop_strip: &'a gtk::Box,
+    pub(super) downloader: &'a Rc<crate::remote_download_ui::Downloader>,
 }
 
 impl Workspace {
@@ -58,6 +115,7 @@ impl Workspace {
             local_model,
             finder,
             drop_strip,
+            downloader,
         }: Widgets<'_>,
     ) -> Rc<Self> {
         let details = gtk::Label::builder()
@@ -103,18 +161,10 @@ impl Workspace {
             drop_strip: drop_strip.downgrade(),
             view,
             commands,
-            download_chooser: RefCell::new(None),
-        });
-        window.connect_destroy({
-            let weak = Rc::downgrade(&this);
-            move |_| {
-                if let Some(this) = weak.upgrade() {
-                    let chooser = this.download_chooser.take();
-                    if let Some(chooser) = chooser {
-                        chooser.destroy();
-                    }
-                }
-            }
+            downloader: downloader.clone(),
+            displayed: RefCell::new(None),
+            showing_cache: Cell::new(false),
+            cache: RefCell::new(ViewCache::default()),
         });
         this.view.connect_activate({
             let weak = Rc::downgrade(&this);
@@ -168,20 +218,15 @@ impl Workspace {
     }
 
     pub(super) fn location(&self) -> Option<RemoteLocation> {
-        Some(
-            self.state
-                .upgrade()?
-                .borrow()
-                .tabs
-                .active()
-                .remote
-                .as_ref()?
-                .location()
-                .clone(),
-        )
+        Some(self.active_key()?.location)
     }
 
-    pub(super) fn write_target(&self) -> Option<RemoteLocation> {
+    fn active_key(&self) -> Option<ViewKey> {
+        let state = self.state.upgrade()?;
+        ViewKey::active(&state.borrow())
+    }
+
+    fn verified_key(&self) -> Option<ViewKey> {
         let state = self.state.upgrade()?;
         let browser = state.borrow();
         if browser.dialog_open
@@ -191,11 +236,16 @@ impl Workspace {
         {
             return None;
         }
-        Some(browser.tabs.active().remote.as_ref()?.location().clone())
+        let key = ViewKey::active(&browser)?;
+        (self.displayed.borrow().as_ref() == Some(&key)).then_some(key)
+    }
+
+    pub(super) fn verified_location(&self) -> Option<RemoteLocation> {
+        Some(self.verified_key()?.location)
     }
 
     pub(super) fn refresh_after_write(self: &Rc<Self>, parent: RemoteLocation) {
-        if self.write_target().as_ref() == Some(&parent) {
+        if self.verified_location().as_ref() == Some(&parent) {
             self.visit(parent, None);
         }
     }
@@ -234,7 +284,8 @@ impl Workspace {
     }
 
     pub(super) fn show_active(self: &Rc<Self>) {
-        if let Some(location) = self.location() {
+        if let Some(key) = self.active_key() {
+            self.remember_displayed();
             if let Some(selection) = self.local_selection.upgrade() {
                 selection.set_selected(gtk::INVALID_LIST_POSITION);
             }
@@ -242,7 +293,7 @@ impl Workspace {
                 model.replace(Default::default());
             }
             self.view.clear();
-            self.sync(&location);
+            self.sync(&key.location);
             if let Some(content) = self.content.upgrade() {
                 content.set_visible_child_name("remote");
             }
@@ -254,8 +305,38 @@ impl Workspace {
             }
             self.set_local_actions(false);
             self.commands.set_visible(true);
+            self.displayed.replace(Some(key.clone()));
+            let cached = self.cache.borrow_mut().cached(&key);
+            self.showing_cache.set(cached.is_some());
+            if let Some(cached) = cached
+                && let Some(state) = self.state.upgrade()
+            {
+                let show_hidden = state.borrow().show_hidden;
+                self.view.show_cached(&cached, show_hidden);
+            }
             self.view.focus();
-            self.visit(location, None);
+            self.visit(key.location, None);
+        }
+    }
+
+    fn remember_displayed(&self) {
+        let Some(key) = self.displayed.take() else {
+            return;
+        };
+        let still_open = self.state.upgrade().is_some_and(|state| {
+            state
+                .borrow()
+                .tabs
+                .tab(key.tab)
+                .and_then(|tab| tab.remote.as_ref())
+                .is_some_and(|remote| remote.location() == &key.location)
+        });
+        if still_open {
+            if let Some(view) = self.view.capture() {
+                self.cache.borrow_mut().remember(key, view);
+            }
+        } else {
+            self.cache.borrow_mut().forget(&key);
         }
     }
 
@@ -267,6 +348,8 @@ impl Workspace {
         {
             return;
         }
+        self.remember_displayed();
+        self.showing_cache.set(false);
         self.view.clear();
         self.commands.set_visible(false);
         if let Some(content) = self.content.upgrade() {
@@ -381,11 +464,16 @@ impl Workspace {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let Some((tab, cancel)) = self.begin("正在读取远程目录…") else {
+        let message = if self.showing_cache.get() {
+            "正在核对远程目录，暂时显示缓存…"
+        } else {
+            "正在读取远程目录…"
+        };
+        let Some((tab, cancel)) = self.begin(message) else {
             return;
         };
         self.show_address();
-        self.notice(&format!("正在读取 {}…", location.uri()));
+        self.notice(&format!("{} {}", message, location.uri()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = match &location {
@@ -419,15 +507,38 @@ impl Workspace {
                         browser.show_hidden
                     };
                     let count = listing.len();
-                    this.view.set_entries(listing, show_hidden);
+                    let key = ViewKey {
+                        tab,
+                        location: location.clone(),
+                    };
+                    if this.displayed.borrow().as_ref() == Some(&key) {
+                        this.view.refresh_entries(listing, show_hidden);
+                    } else {
+                        this.view.set_entries(listing, show_hidden);
+                    }
+                    this.cache.borrow_mut().forget(&key);
+                    this.displayed.replace(Some(key));
+                    this.showing_cache.set(false);
                     this.sync(&location);
                     this.notice(&format!("共 {count} 项"));
                 }
                 Err(error) => {
+                    let requested = ViewKey { tab, location };
+                    if this.displayed.borrow().as_ref() == Some(&requested)
+                        && let Some(view) = this.view.capture()
+                    {
+                        this.cache.borrow_mut().remember(requested, view);
+                        this.view.mark_stale();
+                        this.showing_cache.set(true);
+                    }
                     if let Some(current) = this.location() {
                         this.sync(&current);
                     }
-                    this.notice(&format!("无法读取远程目录：{error}"));
+                    if this.showing_cache.get() {
+                        this.notice(&format!("显示上次的列表。无法读取远程目录：{error}"));
+                    } else {
+                        this.notice(&format!("无法读取远程目录：{error}"));
+                    }
                 }
             }
         });
@@ -474,7 +585,11 @@ impl Workspace {
             if let Some(location) = self.location() {
                 self.sync(&location);
             }
-            self.notice("已取消远程操作。");
+            self.notice(if self.showing_cache.get() {
+                "已取消刷新，当前显示上次的远程目录列表。"
+            } else {
+                "已取消远程操作。"
+            });
         }
     }
 
@@ -494,82 +609,16 @@ impl Workspace {
     }
 
     fn choose_download(self: &Rc<Self>, entry: RemoteEntry) {
-        let (Some(window), Some(state), Some(location)) =
-            (self.window.upgrade(), self.state.upgrade(), self.location())
-        else {
+        let Some(key) = self.verified_key() else {
             return;
         };
-        let Some(source) = location.child(&entry.name) else {
+        let Some(source) = key.location.child(&entry.name) else {
             return;
         };
-        let tab = state.borrow().tabs.active_id();
-        let chooser = gtk::FileChooserNative::builder()
-            .transient_for(&window)
-            .modal(true)
-            .title("下载远程文件")
-            .action(gtk::FileChooserAction::SelectFolder)
-            .accept_label("下载到此文件夹")
-            .build();
-        chooser.connect_response({
-            let weak = Rc::downgrade(self);
-            move |chooser, response| {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                this.download_chooser.take();
-                if response == gtk::ResponseType::Accept
-                    && this
-                        .state
-                        .upgrade()
-                        .is_some_and(|state| state.borrow().tabs.active_id() == tab)
-                {
-                    if let Some(dir) = chooser.file().and_then(|file| file.path()) {
-                        this.download(source.clone(), dir.join(&entry.name));
-                    } else {
-                        this.notice("请选择一个本地下载目录。");
-                    }
-                }
-                chooser.destroy();
-            }
-        });
-        self.download_chooser.replace(Some(chooser.clone()));
-        chooser.show();
-    }
-
-    fn download(self: &Rc<Self>, source: RemoteLocation, path: PathBuf) {
-        let lease = match crate::device_release::hold_transfer(&[&path]) {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.notice(error);
-                return;
-            }
-        };
-        let Some((tab, cancel)) = self.begin("正在下载远程文件…") else {
-            return;
-        };
-        self.notice("正在下载远程文件…");
         let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let _lease = lease;
-            let result = match &source {
-                RemoteLocation::Sftp { .. } => {
-                    remote_ssh::download(&source.uri(), &path, &cancel).await
-                }
-                RemoteLocation::Docker(location) => {
-                    remote_docker::download(location, &path, &cancel).await
-                }
-            };
-            if let Some(this) = weak.upgrade()
-                && this.finish(tab, &cancel).is_some()
-            {
-                match result {
-                    Ok(()) => this.notice(&format!(
-                        "已下载到 {}",
-                        jwm_file_core::display_native_name(path.as_os_str())
-                    )),
-                    Err(error) => this.notice(&format!("无法下载远程文件：{error}")),
-                }
-            }
+        self.downloader.choose(source, entry.name, move || {
+            weak.upgrade()
+                .is_some_and(|this| this.verified_key().as_ref() == Some(&key))
         });
     }
 
@@ -598,101 +647,8 @@ impl Workspace {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let dialog = gtk::Dialog::builder()
-            .title("连接远程目录")
-            .transient_for(&window)
-            .modal(true)
-            .destroy_with_parent(true)
-            .default_width(480)
-            .build();
-        dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button("连接", gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Accept);
-        let panel = dialog.content_area();
-        panel.set_spacing(8);
-        panel.set_margin_start(12);
-        panel.set_margin_end(12);
-        panel.set_margin_top(12);
-        panel.set_margin_bottom(12);
-        let entry = gtk::Entry::builder()
-            .placeholder_text("ssh://user@host/path 或 docker://container/path")
-            .activates_default(true)
-            .build();
-        entry.set_widget_name("jwm-files-remote-address");
-        panel.append(&entry);
-        let list_button = gtk::Button::with_label("查找运行中的 Docker 容器");
-        list_button.set_halign(gtk::Align::Start);
-        panel.append(&list_button);
-        let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
-        panel.append(&feedback);
-        let results = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let scroller = gtk::ScrolledWindow::builder()
-            .visible(false)
-            .min_content_height(130)
-            .child(&results)
-            .build();
-        panel.append(&scroller);
-        let discovery = gio::Cancellable::new();
-        list_button.connect_clicked({
-            let (results, entry, feedback, scroller, discovery) = (results.downgrade(), entry.downgrade(), feedback.downgrade(), scroller.downgrade(), discovery.clone());
-            move |button| {
-                let (Some(feedback), Some(results)) = (feedback.upgrade(), results.upgrade()) else { return; };
-                button.set_sensitive(false);
-                feedback.set_text("正在查找 Docker 容器…");
-                while let Some(row) = results.first_child() {
-                    results.remove(&row);
-                }
-                let (discovery, button, entry, feedback, results, scroller) = (discovery.clone(), button.downgrade(), entry.clone(), feedback.downgrade(), results.downgrade(), scroller.clone());
-                glib::spawn_future_local(async move {
-                    let found = remote_docker::containers(&discovery).await;
-                    if discovery.is_cancelled() { return; }
-                    let (Some(button), Some(entry), Some(feedback), Some(results), Some(scroller)) = (button.upgrade(), entry.upgrade(), feedback.upgrade(), results.upgrade(), scroller.upgrade()) else { return; };
-                    button.set_sensitive(true);
-                    match found {
-                        Ok(names) => {
-                            feedback.set_text(if names.is_empty() { "当前 Docker 环境没有运行中的容器。" } else { "选择要浏览的容器" });
-                            scroller.set_visible(!names.is_empty());
-                            for name in names {
-                                let row = gtk::Button::with_label(&name);
-                                row.set_has_frame(false);
-                                row.connect_clicked({
-                                    let entry = entry.downgrade();
-                                    move |_| {
-                                        if let Some(entry) = entry.upgrade() {
-                                            entry.set_text(&format!("docker://{name}/"));
-                                            entry.grab_focus();
-                                        }
-                                    }
-                                });
-                                results.append(&row);
-                            }
-                        }
-                        Err(error) => feedback.set_text(&format!("无法查找 Docker 容器：{error}")),
-                    }
-                });
-            }
-        });
-        dialog.connect_destroy(move |_| discovery.cancel());
-        dialog.connect_response({
-            let this = self.clone();
-            move |dialog, response| {
-                if response == gtk::ResponseType::Accept {
-                    match RemoteLocation::parse(entry.text().trim()) {
-                        Some(Ok(location)) => this.open(location),
-                        Some(Err(error)) => {
-                            feedback.set_text(error);
-                            return;
-                        }
-                        None => {
-                            feedback.set_text("请输入 ssh://、sftp:// 或 docker:// 地址。");
-                            return;
-                        }
-                    }
-                }
-                dialog.destroy();
-            }
-        });
-        dialog.present();
+        let workspace = self.clone();
+        crate::remote_connect_ui::show(&window, move |location| workspace.open(location));
     }
 }
 

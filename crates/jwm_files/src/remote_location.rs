@@ -1,4 +1,5 @@
 use gtk4::glib;
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::net::Ipv6Addr;
 use std::os::unix::ffi::OsStrExt;
@@ -15,8 +16,18 @@ pub(super) enum RemoteLocation {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct DockerLocation {
+    pub(super) context: Option<String>,
     pub(super) container: String,
     pub(super) path: PathBuf,
+}
+
+impl DockerLocation {
+    fn authority(&self) -> Cow<'_, str> {
+        match &self.context {
+            Some(context) => Cow::Owned(format!("{context}@{}", self.container)),
+            None => Cow::Borrowed(&self.container),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,11 +131,19 @@ impl RemoteLocation {
             native.push(name);
         }
         let location = if scheme.eq_ignore_ascii_case("docker") {
-            if !valid_container(authority) {
+            let (context, container) = match authority.split_once('@') {
+                Some((context, container)) if valid_docker_context(context) => {
+                    (Some(context.into()), container)
+                }
+                Some(_) => return Err(INVALID),
+                None => (None, authority),
+            };
+            if !valid_container(container) {
                 return Err(INVALID);
             }
             Self::Docker(DockerLocation {
-                container: authority.into(),
+                context,
+                container: container.into(),
                 path: native,
             })
         } else {
@@ -139,11 +158,10 @@ impl RemoteLocation {
     }
 
     pub(super) fn uri(&self) -> String {
-        let (scheme, authority) = match self {
-            Self::Sftp { server, .. } => ("sftp", server),
-            Self::Docker(location) => ("docker", &location.container),
+        let mut uri = match self {
+            Self::Sftp { server, .. } => format!("sftp://{server}"),
+            Self::Docker(location) => format!("docker://{}", location.authority()),
         };
-        let mut uri = format!("{scheme}://{authority}");
         for &byte in self.path().as_os_str().as_bytes() {
             if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
                 uri.push(char::from(byte));
@@ -157,13 +175,13 @@ impl RemoteLocation {
 
     pub(super) fn label(&self) -> String {
         let endpoint = match self {
-            Self::Sftp { server, .. } => server,
-            Self::Docker(location) => &location.container,
+            Self::Sftp { server, .. } => Cow::Borrowed(server.as_str()),
+            Self::Docker(location) => location.authority(),
         };
-        self.path().file_name().map_or_else(
-            || endpoint.clone(),
-            |name| format!("{} · {endpoint}", jwm_file_core::display_native_name(name)),
-        )
+        match self.path().file_name() {
+            Some(name) => format!("{} · {endpoint}", jwm_file_core::display_native_name(name)),
+            None => endpoint.into_owned(),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -180,6 +198,7 @@ impl RemoteLocation {
                 path,
             },
             Self::Docker(location) => Self::Docker(DockerLocation {
+                context: location.context.clone(),
                 container: location.container.clone(),
                 path,
             }),
@@ -223,6 +242,15 @@ pub(super) fn valid_container(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+pub(super) fn valid_docker_context(name: &str) -> bool {
+    // Docker context names allow '+' in addition to the container-name grammar.
+    name.len() >= 2
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte))
 }
 
 fn valid_component(name: &OsStr) -> bool {
@@ -303,11 +331,44 @@ mod tests {
     }
 
     #[test]
+    fn docker_context_stays_with_the_container_through_navigation() {
+        let root = location("docker://Stage+east@build-agent");
+        assert_eq!(root.uri(), "docker://Stage+east@build-agent/");
+        assert_eq!(root.label(), "Stage+east@build-agent");
+        assert_ne!(root, location("docker://build-agent/"));
+        assert_ne!(root, location("docker://stage+east@build-agent/"));
+        let child = root.child(OsStr::from_bytes(b"output %\xff")).unwrap();
+        assert_eq!(
+            child.uri(),
+            "docker://Stage+east@build-agent/output%20%25%FF"
+        );
+        assert_eq!(location(&child.uri()), child);
+        assert_eq!(child.parent(), Some(root));
+        assert_eq!(
+            child.resolve_path("../other").unwrap().uri(),
+            "docker://Stage+east@build-agent/other"
+        );
+        assert_eq!(
+            location("docker://default@build-agent/").uri(),
+            "docker://default@build-agent/"
+        );
+    }
+
+    #[test]
     fn only_supported_remote_authorities_and_components_are_accepted() {
         for bad in [
             "docker://-invalid/",
             "docker://name:1/",
             "docker://name/a%2fb",
+            "docker://@dev/",
+            "docker://-H@dev/",
+            "docker://x@dev/",
+            "docker://stage%2Beast@dev/",
+            "docker://stage:secret@dev/",
+            "docker://stage east@dev/",
+            "docker://stage@east@dev/",
+            "docker://stage@/",
+            "docker://stage@dev+invalid/",
             "sftp:///",
             "sftp://alice:password@host/",
             "ssh://alice%3apass@host/",

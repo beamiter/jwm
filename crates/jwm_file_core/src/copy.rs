@@ -20,8 +20,10 @@ use std::{
 
 mod portable;
 mod resumable;
+mod streamed;
 pub(crate) use portable::{Namespace, Staging, preserve_metadata};
 pub use resumable::{REGULAR_COPY_SYNC_BYTES, RegularCopyCallbacks, RegularCopyCheckpoint};
+pub use streamed::StagedRegularFile;
 pub(crate) type PublicationCheckpoint<'a> = &'a dyn Fn(&OsStr, FileIdentity) -> io::Result<()>;
 
 #[cfg(test)]
@@ -156,21 +158,13 @@ impl CopyDurability<'_> {
         name: &OsStr,
         output: &File,
     ) {
-        let confirmation = (|| {
-            let before = observe_linked_copy(destination, displayed_parent, name, output)
-                .ok_or_else(|| io::Error::other("published output could not be confirmed"))?;
-            (self.sync_destination)(destination)?;
-            if observe_linked_copy(destination, displayed_parent, name, output) != Some(before) {
-                return Err(io::Error::other(
-                    "published output changed during directory sync",
-                ));
-            }
-            Ok(before)
-        })();
-        self.evidence = Some(match confirmation {
-            Ok(observation) => DurableCopyEvidence::Synced(observation),
-            Err(reason) => DurableCopyEvidence::PublishedUnconfirmed(reason),
-        });
+        self.evidence = Some(confirm_publication(
+            destination,
+            displayed_parent,
+            name,
+            output,
+            self.sync_destination,
+        ));
     }
 }
 
@@ -328,6 +322,30 @@ fn observe_linked_copy(
     }
     let output = CopyObservation::from_stat(&pinned)?;
     (output == CopyObservation::from_stat(&named)?).then_some(output)
+}
+
+fn confirm_publication(
+    destination: &DirectoryHandle,
+    displayed_parent: &Path,
+    name: &OsStr,
+    output: &File,
+    sync_directory: impl FnOnce(&DirectoryHandle) -> io::Result<()>,
+) -> DurableCopyEvidence {
+    let confirmation = (|| {
+        let before = observe_linked_copy(destination, displayed_parent, name, output)
+            .ok_or_else(|| io::Error::other("published output could not be confirmed"))?;
+        sync_directory(destination)?;
+        if observe_linked_copy(destination, displayed_parent, name, output) != Some(before) {
+            return Err(io::Error::other(
+                "published output changed during directory sync",
+            ));
+        }
+        Ok(before)
+    })();
+    match confirmation {
+        Ok(observation) => DurableCopyEvidence::Synced(observation),
+        Err(reason) => DurableCopyEvidence::PublishedUnconfirmed(reason),
+    }
 }
 
 #[derive(Clone, Copy)]
