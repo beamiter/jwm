@@ -15,6 +15,21 @@ use std::{
 
 struct Fixture(PathBuf);
 
+struct HeldPreview(&'static str);
+
+impl HeldPreview {
+    fn new(path: &'static str) -> Self {
+        crate::index_search_ui::hold_test_preview_path(path, true);
+        Self(path)
+    }
+}
+
+impl Drop for HeldPreview {
+    fn drop(&mut self) {
+        crate::index_search_ui::hold_test_preview_path(self.0, false);
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let nonce = SystemTime::now()
@@ -282,7 +297,11 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     fs::write(&literal, b"literal backslash payload").unwrap();
     fs::write(&hidden, b"hidden payload stays outside the search scope").unwrap();
     let original = fs::metadata(&raw).unwrap();
-    for (folder, payload) in [("alpha", "alpha preview"), ("beta", "beta preview")] {
+    for (folder, payload) in [
+        ("alpha", "alpha preview"),
+        ("beta", "beta preview"),
+        ("error", "\0binary preview"),
+    ] {
         let folder = sub.join(folder);
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("same-preview.txt"), payload).unwrap();
@@ -383,43 +402,127 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     }
     query.set_text("same-preview.txt");
     query.emit_activate();
+    let preview_rows = [
+        "sub/alpha/same-preview.txt",
+        "sub/beta/same-preview.txt",
+        "sub/error/same-preview.txt",
+    ];
     until(
-        || row_names(&results) == ["sub/alpha/same-preview.txt", "sub/beta/same-preview.txt"],
-        "both distinct paths for the same filename are visible",
+        || row_names(&results) == preview_rows,
+        "distinct text and binary paths for the same filename are visible",
     );
     let alpha = results.row_at_index(0).unwrap();
     let beta = results.row_at_index(1).unwrap();
+    let error = results.row_at_index(2).unwrap();
+    let previews_idle =
+        || crate::index_search_ui::device_preflight(&|path| path == root.as_path()).is_ok();
     results.select_row(Some(&alpha));
-    assert!(preview.is_sensitive());
     preview.emit_clicked();
-    // Change the chosen row before pumping the context for the async read.
+    // Preserve cancellation before dispatch as well as the held-completion races below.
     results.select_row(Some(&beta));
+    assert!(read_preview().is_empty() && preview_path.text().is_empty());
+    until(
+        previews_idle,
+        "selection before worker dispatch cancels the old preview",
+    );
     assert!(read_preview().is_empty());
-    assert!(preview_path.text().is_empty());
-    assert!(preview_path.tooltip_text().is_none());
-    until(
-        || preview.is_sensitive(),
-        "the previous preview finished or was cancelled",
-    );
-    assert!(
-        read_preview().is_empty(),
-        "the cancelled alpha cannot paint"
-    );
-    preview.emit_clicked();
-    until(
-        || read_preview().as_str() == "beta preview",
-        "the same search panel renders only the selected beta payload",
-    );
-    results.select_row(Some(&alpha));
-    assert!(read_preview().is_empty(), "selection clears the old text");
-    assert!(
-        preview_path.text().is_empty(),
-        "selection clears the old path"
-    );
-    preview.emit_clicked();
+    for (held_row, held_path, outcome) in [
+        (&alpha, "sub/alpha/same-preview.txt", "success"),
+        (&error, "sub/error/same-preview.txt", "error"),
+    ] {
+        until(previews_idle, "earlier preview callbacks drained");
+        let held = HeldPreview::new(held_path);
+        results.select_row(Some(held_row));
+        assert!(preview.is_sensitive());
+        preview.emit_clicked();
+        until(
+            || crate::index_search_ui::test_preview_completion_waiting_for(held_path),
+            "the old success or error completion is paused",
+        );
+        let started = Instant::now();
+        results.select_row(Some(&beta));
+        assert!(read_preview().is_empty());
+        assert!(preview_path.text().is_empty());
+        assert!(preview_path.tooltip_text().is_none());
+        assert!(
+            preview.is_sensitive(),
+            "a cancelled callback cannot gate the next preview"
+        );
+        preview.emit_clicked();
+        until(
+            || read_preview().as_str() == "beta preview",
+            "beta publishes while the cancelled completion is still held",
+        );
+        let elapsed_us = started.elapsed().as_micros();
+        assert!(crate::index_search_ui::test_preview_completion_waiting_for(
+            held_path
+        ));
+        assert!(
+            !previews_idle(),
+            "device release must still see the old request"
+        );
+        assert!(preview_text.grab_focus());
+        drop(held);
+        until(
+            previews_idle,
+            "the old completion released only its own slot",
+        );
+        assert_eq!(read_preview().as_str(), "beta preview");
+        assert_eq!(preview_path.text().as_str(), "sub/beta/same-preview.txt");
+        assert!(
+            preview_text.has_focus(),
+            "a stale completion cannot move focus"
+        );
+        println!(
+            "files-search-preview-latest-v1 backend={backend} stale={outcome} new_text_before_old_release=true request_to_text_us={elapsed_us}"
+        );
+    }
+
+    let before = crate::index_search_ui::test_preview_started_count();
+    let held_alpha = HeldPreview::new("sub/alpha/same-preview.txt");
+    let held_beta = HeldPreview::new("sub/beta/same-preview.txt");
+    for (row, path) in [(&alpha, held_alpha.0), (&beta, held_beta.0)] {
+        results.select_row(Some(row));
+        preview.emit_clicked();
+        until(
+            || crate::index_search_ui::test_preview_completion_waiting_for(path),
+            "both bounded read slots have held completions",
+        );
+    }
+    for step in 0..33 {
+        results.select_row(Some(if step % 2 == 0 { &alpha } else { &beta }));
+        assert!(preview.is_sensitive());
+        preview.emit_clicked();
+        assert_eq!(
+            crate::index_search_ui::test_preview_started_count(),
+            before + 2
+        );
+        assert!(read_preview().is_empty());
+    }
+    drop(held_alpha);
     until(
         || read_preview().as_str() == "alpha preview",
-        "the same search panel renders the selected alpha payload",
+        "only the last queued alpha starts when a slot becomes available",
+    );
+    assert_eq!(
+        crate::index_search_ui::test_preview_started_count(),
+        before + 3
+    );
+    assert!(crate::index_search_ui::test_preview_completion_waiting_for(
+        held_beta.0
+    ));
+    drop(held_beta);
+    until(
+        previews_idle,
+        "the second stale read releases the final old slot",
+    );
+    assert_eq!(read_preview().as_str(), "alpha preview");
+    assert_eq!(
+        crate::index_search_ui::test_preview_started_count(),
+        before + 3
+    );
+    println!(
+        "files-search-preview-bound-v1 backend={backend} requests=35 started=3 held_slots=2 latest=alpha"
     );
     assert_eq!(panel(&app).as_ref(), Some(&first));
     let weston_keys = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW").is_some();
@@ -503,6 +606,46 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 );
                 external_preview_accessibility("row_after", path, "");
             }
+            let held = HeldPreview::new("sub/alpha/same-preview.txt");
+            results.select_row(Some(&alpha));
+            assert!(alpha.grab_focus());
+            send_key("space");
+            until(
+                || crate::index_search_ui::test_preview_completion_waiting_for(held.0),
+                "AT-SPI rapid switching holds the old alpha completion",
+            );
+            results.select_row(Some(&beta));
+            assert!(beta.grab_focus());
+            send_key("space");
+            until(
+                || read_preview().as_str() == "beta preview",
+                "keyboard beta preview bypasses the held alpha completion",
+            );
+            send_key("Tab");
+            until(
+                || preview_text.has_focus(),
+                "the latest beta text has focus",
+            );
+            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta preview");
+            assert!(crate::index_search_ui::test_preview_completion_waiting_for(
+                held.0
+            ));
+            drop(held);
+            until(
+                previews_idle,
+                "the held alpha completion drained after the AT-SPI check",
+            );
+            assert!(preview_text.has_focus());
+            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta preview");
+            send_key("Escape");
+            until(
+                || read_preview().is_empty() && beta.has_focus(),
+                "Escape after the late completion restores the exact beta row",
+            );
+            external_preview_accessibility("row_after", "sub/beta/same-preview.txt", "");
+            println!(
+                "files-search-preview-atspi-latest-v1 backend={backend} text_and_focus_preserved=true"
+            );
         }
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_WARM_RECEIPTS").is_some() {
             let mut samples_us = Vec::new();
@@ -562,6 +705,62 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         println!("GTK4 {backend} search preview: Space and Escape verified via native keyboard");
     }
 
+    let queue_while_held = || {
+        until(
+            previews_idle,
+            "prior preview callbacks finished before cancellation coverage",
+        );
+        query.set_text("");
+        query.set_text("same-preview.txt");
+        query.emit_activate();
+        until(
+            || row_names(&results) == preview_rows,
+            "the duplicate-name results are ready for cancellation coverage",
+        );
+        let before = crate::index_search_ui::test_preview_started_count();
+        let held_alpha = HeldPreview::new("sub/alpha/same-preview.txt");
+        let held_beta = HeldPreview::new("sub/beta/same-preview.txt");
+        for (index, path) in [(0, held_alpha.0), (1, held_beta.0)] {
+            results.select_row(results.row_at_index(index).as_ref());
+            assert!(preview.is_sensitive());
+            preview.emit_clicked();
+            until(
+                || crate::index_search_ui::test_preview_completion_waiting_for(path),
+                "the cancellation fixture occupies both read slots",
+            );
+        }
+        results.select_row(results.row_at_index(0).as_ref());
+        preview.emit_clicked();
+        assert_eq!(
+            crate::index_search_ui::test_preview_started_count(),
+            before + 2
+        );
+        (held_alpha, held_beta, before)
+    };
+    for mode in ["dismiss", "query"] {
+        let (held_alpha, held_beta, before) = queue_while_held();
+        if mode == "dismiss" {
+            preview.emit_clicked();
+        } else {
+            query.set_text("changed query cancels the queued preview");
+        }
+        assert!(read_preview().is_empty() && preview_path.text().is_empty());
+        assert!(!previews_idle());
+        drop((held_alpha, held_beta));
+        until(
+            previews_idle,
+            "cancelled requests drained without starting queued work",
+        );
+        assert_eq!(
+            crate::index_search_ui::test_preview_started_count(),
+            before + 2
+        );
+        assert!(read_preview().is_empty() && preview_path.text().is_empty());
+        println!(
+            "files-search-preview-cancel-v1 backend={backend} mode={mode} queued_started=false"
+        );
+    }
+
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
     query.set_text(&overlong);
     query.emit_activate();
@@ -570,10 +769,61 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     assert!(status.text().contains("UTF-8 字节"));
     assert!(!copy.is_sensitive());
     assert!(results.row_at_index(0).is_none());
+    let (held_alpha, held_beta, before) = queue_while_held();
     first.close();
     until(
         || !first.is_visible(),
         "the first indexed view closed while its watched root remained cached",
+    );
+    assert!(
+        !previews_idle(),
+        "closed panels must not hide live reads from device preflight"
+    );
+    let reopened = open();
+    let reopened_query: gtk::Entry = named(&reopened, "jwm-files-index-query");
+    let reopened_results: gtk::ListBox = named(&reopened, "jwm-files-index-results");
+    let reopened_preview: gtk::Button = named(&reopened, "jwm-files-index-preview");
+    let reopened_text: gtk::TextView = named(&reopened, "jwm-files-index-preview-text");
+    let reopened_content = || {
+        let buffer = reopened_text.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+    };
+    reopened_query.set_text("same-preview.txt");
+    reopened_query.emit_activate();
+    until(
+        || row_names(&reopened_results) == preview_rows,
+        "the reopened panel has its own result scope while old callbacks remain held",
+    );
+    reopened_results.select_row(reopened_results.row_at_index(0).as_ref());
+    reopened_preview.emit_clicked();
+    assert_eq!(
+        crate::index_search_ui::test_preview_started_count(),
+        before + 2
+    );
+    assert!(
+        reopened_content().is_empty(),
+        "reopening must not bypass the process read limit"
+    );
+    drop(held_alpha);
+    until(
+        || reopened_content().as_str() == "alpha preview",
+        "the reopened panel starts its latest request in the released slot",
+    );
+    assert!(!previews_idle());
+    drop(held_beta);
+    until(
+        previews_idle,
+        "closed-panel reads drained without resurrecting their queued preview",
+    );
+    assert_eq!(
+        crate::index_search_ui::test_preview_started_count(),
+        before + 3
+    );
+    assert!(read_preview().is_empty() && preview_path.text().is_empty());
+    assert_eq!(reopened_content().as_str(), "alpha preview");
+    reopened.close();
+    println!(
+        "files-search-preview-cancel-v1 backend={backend} mode=close queued_started=false preflight_waited=true reopened_started=1"
     );
     assert_eq!(
         browser.title().as_deref(),

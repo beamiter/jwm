@@ -105,6 +105,7 @@ if [[ "$atspi" == true ]]; then
   WAYLAND_DEBUG=client JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW="$weston_window" \
     bash tests/search-preview-atspi.sh --private-weston >"$client_log" 2>&1
   grep -E '^\{"mode": "(control|row_before|preview|preview_loading|row_after)"' "$client_log"
+  grep -E '^files-search-preview-(latest|bound|cancel|atspi-latest)-v1 ' "$client_log"
   for key in 1 15 57; do
     grep -Eq "wl_keyboard[@#][0-9]+\\.key\\([0-9]+, [0-9]+, $key, 1\\)" "$client_log"
   done
