@@ -35,11 +35,18 @@ SPEC = importlib.util.spec_from_file_location("docker_native_open", SCRIPT.with_
 shared = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(shared)
 NAME = "JWM SFTP 文档 % cafe\u0301.txt"
-shared.NAME = NAME
+# JWM deliberately renders this combining character with Rust's character
+# debug escape. Keep the independent display oracle separate from the exact
+# raw basename that must be delivered to the default app.
+DISPLAY_NAME = r"JWM SFTP 文档 % cafe\u{301}.txt"
+LITERAL_ESCAPE_NAME = DISPLAY_NAME
+LITERAL_ESCAPE_DISPLAY = r"JWM SFTP 文档 % cafe\\u{301}.txt"
+shared.NAME = DISPLAY_NAME
 SMALL = b"JWM real SFTP complete document, including the final byte.\n" * 4096
 LARGE = (SMALL * (8 * 1024 * 1024 // len(SMALL) + 1))[:8 * 1024 * 1024]
 DECOYS = {"000-wrong-document.txt": b"wrong first row\n",
           NAME + ".bak": b"wrong nearly-identical name\n",
+          LITERAL_ESCAPE_NAME: b"wrong literal-backslash spelling\n",
           "zz-wrong-document.txt": b"wrong last row\n"}
 SLOT = re.compile(r"jwm-files-remote-open-[0-9]{3}\Z")
 ACCEPTED = "已将本地只读副本交给默认应用。"
@@ -204,7 +211,7 @@ def select_exact(atspi, pid):
     for steps in range(len(DECOYS) + 2):
         try:
             wait_for(lambda: shared.exact_focused(atspi, pid), "next row", seconds=0.3)
-            return {"name": NAME, "exact_focused": True, "down_keys": steps,
+            return {"name": NAME, "display_name": DISPLAY_NAME, "exact_focused": True, "down_keys": steps,
                     "input": "Ctrl+F → Escape → Home → Down as needed"}
         except AssertionError:
             run("xdotool", "key", "--clearmodifiers", "Down")
@@ -262,6 +269,8 @@ def inside(binary, root, case, location):
 
             wait_for(lambda: observed(lambda: shared.document_row(Atspi, proc.pid)),
                      "real SFTP tab did not expose the exact Unicode document", seconds=20)
+            wait_for(lambda: observed(lambda: LITERAL_ESCAPE_DISPLAY in shared.report_visible(Atspi, proc.pid)),
+                     "literal-backslash decoy was not distinguishable from the combining-character row")
             windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
                           "^JWM Files · ").splitlines()
             assert len(windows) == 1, windows
@@ -387,7 +396,8 @@ def environment(root):
                GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
                GIO_USE_VFS="gvfs", GIO_USE_VOLUME_MONITOR="unix", XDG_CURRENT_DESKTOP="jwm",
                LC_ALL="C.UTF-8", PATH=str(root / "fixture-bin") + os.pathsep + os.environ["PATH"],
-               JWM_FIXTURE_SSH_CONFIG=str(root / "ssh_config"))
+               JWM_FIXTURE_SSH_CONFIG=str(root / "ssh_config"),
+               JWM_FIXTURE_SSH_LOG=str(root / "ssh.log"))
     return env
 
 
@@ -491,16 +501,27 @@ def stop_process(proc):
             proc.wait(timeout=3)
 
 
+def control_socket_budget(root):
+    size = len(os.fsencode(Path(root) / "run" / "gvfsd-sftp" / ("f" * 40))) + 17
+    assert size < 108, "fixture GVfs/OpenSSH control socket would exceed Linux sun_path"
+    return size
+
+
 def execute_case(binary, case, output):
     user = pwd.getpwuid(os.getuid()).pw_name
     assert os.getuid() != 0 and re.fullmatch(r"[a-zA-Z0-9_-]+", user)
     result = {"case": case, "result": "failed"}
-    temporary = tempfile.TemporaryDirectory(prefix=f"jwm-sftp-native-{case}-")
+    # GVfs adds its own OpenSSH ControlPath below XDG_RUNTIME_DIR; OpenSSH
+    # appends a random suffix when creating that Unix socket. Keep every case
+    # root uniformly short so the socket fits Linux's 108-byte sun_path.
+    temporary = tempfile.TemporaryDirectory(prefix="jwmsftp-", dir="/tmp")
     root = Path(temporary.name)
     daemon = proxy = native = None
     identities, native_identities, proxy_identities = {}, {}, {}
     server_port = proxy_port = None
+    control_socket_bytes = None
     try:
+        control_socket_bytes = control_socket_budget(root)
         setup(root, SMALL if case == "open" else LARGE)
         for key in ("host", "client"):
             run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / key))
@@ -546,7 +567,8 @@ def execute_case(binary, case, output):
             "  BatchMode yes\n  IdentitiesOnly yes\n  IdentityAgent none\n  ConnectTimeout 3\n"
             "  Compression no\n  ControlMaster no\n  ControlPath none\n", encoding="utf-8")
         shim = root / "fixture-bin" / "ssh"
-        shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$JWM_FIXTURE_SSH_CONFIG" "$@"\n', encoding="utf-8")
+        shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$JWM_FIXTURE_SSH_CONFIG" '
+                        '-E "$JWM_FIXTURE_SSH_LOG" "$@"\n', encoding="utf-8")
         shim.chmod(0o700)
         listing = run("/usr/bin/sftp", "-F", str(client), "-P", str(server_port), "-b", "-",
                       f"{user}@127.0.0.1", input=f"ls {root / 'source'}\n", timeout=8)
@@ -572,13 +594,19 @@ def execute_case(binary, case, output):
             time.sleep(0.05)
         if (root / "case.json").is_file():
             result = json.loads((root / "case.json").read_text(encoding="utf-8"))
+        result["native_exit_code"] = native.returncode
         assert native.returncode == 0, f"native case exited {native.returncode}; see {case}-native.log"
         assert result["result"] == "passed", result
     except Exception as error:
         result["result"] = "failed"
-        result["error"] = f"{type(error).__name__}: {error}"
+        diagnostic = f"{type(error).__name__}: {error}"
+        if "error" in result:
+            result["runner_error"] = diagnostic
+        else:
+            result["error"] = diagnostic
     finally:
         cleanup, errors = {}, []
+        result["control_socket_path_bytes_with_suffix"] = control_socket_bytes
         # Attempt every owned resource even when one teardown fails.
         for label, process, tracked, privileged in (
                 ("native", native, native_identities, False),
@@ -611,7 +639,7 @@ def execute_case(binary, case, output):
                     errors.append(f"{label} loopback port remains open")
         # Explicit allowlist: private keys and SSH configuration are never artifacts.
         try:
-            for name in ("files.log", "sshd.log", "proxy.log", "native.log", "control-receipt.json",
+            for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "native.log", "control-receipt.json",
                          "control-launch.json", "case.json"):
                 source = root / name
                 if source.is_file():

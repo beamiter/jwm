@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -244,6 +245,59 @@ class ProcessOwnershipTests(unittest.TestCase):
             native.observe_children(100, identities)
         self.assertEqual(identities, {100: 20},
                          "old root identity and its cleanup boundary must remain unchanged")
+
+
+class NativeFixtureContractTests(unittest.TestCase):
+    def test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy(self):
+        self.assertNotEqual(native.NAME, native.DISPLAY_NAME)
+        self.assertEqual(native.LITERAL_ESCAPE_NAME, native.DISPLAY_NAME)
+        self.assertNotEqual(native.DISPLAY_NAME, native.LITERAL_ESCAPE_DISPLAY)
+        self.assertIn(native.LITERAL_ESCAPE_NAME, native.DECOYS)
+        self.assertNotEqual(native.DECOYS[native.LITERAL_ESCAPE_NAME], native.SMALL)
+
+        class Label:
+            def __init__(self, name, focused=False):
+                self.name, self.focused = name, focused
+
+            def get_name(self):
+                return self.name
+
+            def get_role(self):
+                return "label"
+
+            def get_state_set(self):
+                return SimpleNamespace(contains=lambda state: state == "showing" or
+                                       (state == "focused" and self.focused))
+
+            def get_parent(self):
+                return None
+
+        atspi = SimpleNamespace(Role=SimpleNamespace(LABEL="label", LIST="list", FRAME="frame"),
+                                StateType=SimpleNamespace(SHOWING="showing", FOCUSED="focused"))
+        decoy = Label(native.LITERAL_ESCAPE_DISPLAY, focused=True)
+        unescaped = Label(native.NAME)
+        target = Label(native.DISPLAY_NAME)
+        nodes = [decoy, unescaped, target]
+        with patch.object(native.shared, "application", return_value=object()), \
+                patch.object(native.shared, "descendants", side_effect=lambda _: iter(nodes)):
+            self.assertIs(native.shared.document_row(atspi, 123), target)
+            self.assertFalse(native.shared.exact_focused(atspi, 123),
+                             "focus on the literal-backslash decoy cannot select the Unicode file")
+            target.focused = True
+            self.assertTrue(native.shared.exact_focused(atspi, 123))
+            nodes.remove(target)
+            self.assertIsNone(native.shared.document_row(atspi, 123))
+
+    def test_control_socket_budget_accepts_107_bytes_and_rejects_108(self):
+        self.assertEqual(native.control_socket_budget(Path("/tmp/" + "x" * 29)), 107)
+        with self.assertRaises(AssertionError):
+            native.control_socket_budget(Path("/tmp/" + "x" * 30))
+
+    def test_control_socket_budget_counts_native_bytes_instead_of_characters(self):
+        root = Path("/tmp/" + "é" * 14 + "x")
+        self.assertEqual(native.control_socket_budget(root), 107)
+        with self.assertRaises(AssertionError):
+            native.control_socket_budget(Path(str(root) + "é"))
 
 
 if __name__ == "__main__":

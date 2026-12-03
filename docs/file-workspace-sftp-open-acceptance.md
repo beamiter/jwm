@@ -11,6 +11,8 @@ passed. This work adds a stricter document-open lifecycle gate; it retains those
 existing cases. Before the candidate run, the patch was rebased onto
 master `7d9adb0adada14e5b74d746a203ad050653b6429` (the unrelated #502 search-focus
 fix), so that work is preserved.
+The corrected candidate also incorporates the subsequent search-preview commit
+`a007d17d80bd59048ea73c38eed19c09ce5ad22e`.
 
 The executable is `crates/jwm_files/tests/sftp-native-open.py`. It launches the
 ordinary `jwm-files` binary against an ephemeral real OpenSSH SFTP server. Native
@@ -51,6 +53,12 @@ host and client keys, pins its known-host entry, disables interactive credential
 and forwarding, and binds only loopback. It never uses account SSH identities or
 an installed desktop's MIME settings. The existing SFTP upload fixture remains a
 separate test with its own writable chroot.
+
+The fixture roots are deliberately short and fixed under `/tmp`. GVfs supplies
+an SSH multiplex control-socket path under the runtime directory, and OpenSSH
+adds a temporary suffix before binding it. The tool checks the full pathname
+byte budget against Linux's Unix-socket limit before starting a case. Long
+case names belong in the evidence filenames, not in the temporary runtime path.
 
 Native dependencies match `.github/workflows/files-sftp-native.yml`: GTK4 build
 dependencies, OpenSSH client/server, GVfs SFTP support, Xvfb, xauth, xdotool, D-Bus,

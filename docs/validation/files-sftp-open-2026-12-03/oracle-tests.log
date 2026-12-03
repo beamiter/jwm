@@ -1,3 +1,6 @@
+test_control_socket_budget_accepts_107_bytes_and_rejects_108 (__main__.NativeFixtureContractTests.test_control_socket_budget_accepts_107_bytes_and_rejects_108) ... ok
+test_control_socket_budget_counts_native_bytes_instead_of_characters (__main__.NativeFixtureContractTests.test_control_socket_budget_counts_native_bytes_instead_of_characters) ... ok
+test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy (__main__.NativeFixtureContractTests.test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy) ... ok
 test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel (__main__.ProcessOwnershipTests.test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel) ... ok
 test_reused_parent_pid_does_not_adopt_unrelated_children (__main__.ProcessOwnershipTests.test_reused_parent_pid_does_not_adopt_unrelated_children) ... ok
 test_stale_process_identity_does_not_signal_live_pid (__main__.ProcessOwnershipTests.test_stale_process_identity_does_not_signal_live_pid) ... ok
@@ -19,6 +22,6 @@ test_symlink_leaf_is_rejected (__main__.ReceiptTests.test_symlink_leaf_is_reject
 test_unrelated_runtime_is_rejected (__main__.ReceiptTests.test_unrelated_runtime_is_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 19 tests in 0.052s
+Ran 22 tests in 0.053s
 
 OK

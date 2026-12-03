@@ -29,6 +29,48 @@ from the disposable hosted runner; local syntax/validator tests must not be
 reported as native end-to-end success. An official SHA-256-verified Rust 1.92.0
 rustfmt component was used for the changed Rust test file.
 
-Candidate CI receipts and the final observed outcome are recorded below after
-execution. Until those receipts exist, the new native lifecycle cases are
-**not yet verified**.
+## First candidate: real failure preserved
+
+Candidate `1e44b5b903ebebc215f5150b5566a238e74862b3` ran in
+[run 47100868452](https://github.com/beamiter/jwm/actions/runs/47100868452), job
+`144233957406`. Rustfmt/Clippy, 19 Python oracle tests, 8 TCP proxy tests, all
+7 `remote_open_storage` Rust tests, and the pre-existing native SFTP open/upload
+checks passed. The three new cases failed before document activation. Their
+original JSON and diagnostic logs are retained under `attempt-1/`; these are
+failures, not cancellation/disconnect passes.
+
+The ordinary open case listed the target correctly. The test expected a literal
+combining U+0301 character in its AT-SPI label, but JWM intentionally displays
+that character as `\\u{301}`. The corrected oracle keeps the displayed label
+separate from the raw filename required in the default-app receipt. A literal
+backslash filename is now also present as a decoy, and must remain distinct.
+
+The other two cases authenticated successfully, then failed to mount. The
+artifact paths and upstream implementation identify an overlong SSH multiplex
+socket as the leading diagnosis:
+
+| First-attempt case | Expanded control path | With OpenSSH's temporary suffix | Observed result |
+| --- | ---: | ---: | --- |
+| open | 90 bytes | 107 bytes | Listing succeeded |
+| cancel | 92 bytes | 109 bytes | Connection failed after authentication |
+| disconnect | 96 bytes | 113 bytes | Connection failed after authentication |
+
+[GVfs 1.54](https://github.com/GNOME/gvfs/blob/1.54.0/daemon/gvfsbackendsftp.c)
+passes `ControlMaster auto` and a runtime-relative `ControlPath` on the SSH
+command line, overriding the fixture's SSH configuration file.
+[OpenSSH 9.6 mux.c](https://github.com/openssh/openssh-portable/blob/V_9_6_P1/mux.c)
+adds a dot and 16 random characters before binding;
+[misc.c](https://github.com/openssh/openssh-portable/blob/V_9_6_P1/misc.c)
+rejects paths that do not fit the Unix socket field including the terminating
+NUL. Linux's 108-byte field permits at most 107 pathname bytes.
+
+The fixture now uses short `/tmp/jwmsftp-XXXXXXXX` roots for every case and checks
+the byte budget including that suffix. It records private SSH diagnostics and
+preserves the inner native error instead of replacing it with a generic runner
+exit message. The original 512 KiB/s TCP rate limit remains unchanged, isolating
+the path/display corrections from an unproven transport-policy change.
+
+The next candidate incorporates master
+`a007d17d80bd59048ea73c38eed19c09ce5ad22e`, including the concurrently completed
+search-preview update. The new lifecycle cases remain **not yet verified** until
+the corrected candidate earns its own native receipt.
