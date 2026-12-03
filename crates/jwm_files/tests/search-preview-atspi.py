@@ -51,8 +51,10 @@ def inspect(atspi, pid, mode, path, line):
             if not item.get_state_set().contains(atspi.StateType.FOCUSED):
                 continue
             name = item.get_name()
-            if mode == "row":
-                if any(node.get_name() == path for node in descendants(item, 10)):
+            if mode in ("row_before", "row_after"):
+                if name == path and any(
+                    node.get_name() == path for node in descendants(item, 10) if node != item
+                ):
                     return {"name": name, "focused_row_path": path}
                 continue
             text = item.get_text_iface()
@@ -72,7 +74,7 @@ def inspect(atspi, pid, mode, path, line):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["target", "control", "preview", "row"])
+    parser.add_argument("mode", choices=["target", "control", "preview", "row_before", "row_after"])
     parser.add_argument("pid", type=int, nargs="?")
     parser.add_argument("path", nargs="?", default="")
     parser.add_argument("line", nargs="?", default="")
