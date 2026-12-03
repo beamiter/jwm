@@ -8,7 +8,10 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::glib;
 use jwm_file_core::FileEntry;
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct ScrollOffsets {
@@ -20,7 +23,7 @@ pub(crate) struct ListingPreview {
     list: glib::WeakRef<gtk::ListView>,
     grid: glib::WeakRef<gtk::GridView>,
     committed: glib::WeakRef<gtk::MultiSelection>,
-    active: Cell<bool>,
+    prefix: RefCell<Option<FileRowModel>>,
     committed_offsets: Cell<ScrollOffsets>,
 }
 
@@ -34,7 +37,7 @@ impl ListingPreview {
             list: list.downgrade(),
             grid: grid.downgrade(),
             committed: committed.downgrade(),
-            active: Cell::new(false),
+            prefix: RefCell::new(None),
             committed_offsets: Cell::new(ScrollOffsets::default()),
         }
     }
@@ -42,7 +45,7 @@ impl ListingPreview {
     pub(crate) fn show(&self, entries: Vec<FileEntry>) {
         let rows = FileRowModel::new();
         rows.replace(Arc::new(entries));
-        if !self.active.replace(true) {
+        if self.prefix.replace(Some(rows.clone())).is_none() {
             self.committed_offsets.set(self.current_offsets());
         }
         self.set_model(&gtk::NoSelection::new(Some(rows)));
@@ -63,7 +66,7 @@ impl ListingPreview {
     }
 
     pub(crate) fn offsets(&self) -> ScrollOffsets {
-        if self.active.get() {
+        if self.prefix.borrow().is_some() {
             self.committed_offsets.get()
         } else {
             self.current_offsets()
@@ -97,11 +100,21 @@ impl ListingPreview {
     }
 
     pub(crate) fn restore(&self) {
-        if self.active.replace(false)
+        if self.prefix.take().is_some()
             && let Some(committed) = self.committed.upgrade()
         {
             self.set_model(&committed);
         }
+    }
+
+    pub(crate) fn finish(&self, model: &FileRowModel, entries: Arc<Vec<FileEntry>>) {
+        let prefix = self.prefix.borrow().clone();
+        if let Some(prefix) = prefix {
+            model.replace_reusing_prefix(entries, &prefix);
+        } else {
+            model.replace(entries);
+        }
+        self.restore();
     }
 
     fn set_model(&self, model: &impl IsA<gtk::SelectionModel>) {
@@ -146,7 +159,7 @@ impl ListingPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jwm_file_core::{FileKind, Location};
+    use jwm_file_core::{FileIdentity, FileKind, Location};
 
     fn entry(name: &str) -> FileEntry {
         FileEntry {
@@ -207,15 +220,43 @@ mod tests {
         assert_eq!(grid.model(), list.model());
         list.disconnect(handler);
 
-        // On success, install the complete snapshot before reattaching it.
-        preview.show(vec![entry("final-a")]);
-        rows.replace(Arc::new(vec![entry("final-a"), entry("final-b")]));
-        preview.restore();
-        assert_eq!(list.model().unwrap().n_items(), 2);
+        let mut first = entry("final-a");
+        first.identity = Some(FileIdentity {
+            device: 1,
+            inode: 1,
+        });
+        let mut changed = entry("final-b");
+        changed.identity = Some(FileIdentity {
+            device: 1,
+            inode: 2,
+        });
+        let missing_identity = entry("final-c");
+        preview.show(vec![
+            first.clone(),
+            changed.clone(),
+            missing_identity.clone(),
+        ]);
+        let prefix = list.model().unwrap();
+        let unchanged = prefix.item(0).unwrap();
+        let replaced = prefix.item(1).unwrap();
+        let unobserved = prefix.item(2).unwrap();
+        changed.identity = Some(FileIdentity {
+            device: 1,
+            inode: 3,
+        });
+        preview.finish(
+            &rows,
+            Arc::new(vec![first, changed, missing_identity, entry("final-d")]),
+        );
+        assert_eq!(list.model().as_ref(), Some(committed.upcast_ref()));
+        assert_eq!(list.model().unwrap().n_items(), 4);
         assert_eq!(grid.model(), list.model());
+        assert_eq!(rows.item(0), Some(unchanged));
+        assert_ne!(rows.item(1), Some(replaced));
+        assert_ne!(rows.item(2), Some(unobserved));
         assert_eq!(
-            rows.native_name_at(1).as_deref(),
-            Some(std::ffi::OsStr::new("final-b"))
+            rows.native_name_at(3).as_deref(),
+            Some(std::ffi::OsStr::new("final-d"))
         );
     }
 }

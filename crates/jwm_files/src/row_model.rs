@@ -141,6 +141,9 @@ impl RowPresentation {
 struct Rows {
     entries: Arc<Vec<FileEntry>>,
     live: HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>,
+    // Keep realized prefix rows alive across the views' model swap. Their
+    // first request returns them to the regular weak cache.
+    prefix_handoff: HashMap<u32, glib::BoxedAnyObject>,
     sweep_at: usize,
 }
 
@@ -181,17 +184,21 @@ mod imp {
             if let Some(item) = state.live.get(&position).and_then(glib::WeakRef::upgrade) {
                 return Some(item.upcast());
             }
-            let entry = state.entries.get(position as usize)?;
-            let Location::Local(path) = &entry.location;
-            let item = glib::BoxedAnyObject::new(RowPresentation {
-                name: display_native_name(&entry.name),
-                path: path.clone(),
-                hidden: entry.name.as_encoded_bytes().starts_with(b"."),
-                kind: entry.kind,
-                bytes: entry.bytes,
-                modified: entry.modified,
-                icon: FileIcon::for_entry(entry.kind, &entry.name),
-            });
+            let item = if let Some(item) = state.prefix_handoff.remove(&position) {
+                item
+            } else {
+                let entry = state.entries.get(position as usize)?;
+                let Location::Local(path) = &entry.location;
+                glib::BoxedAnyObject::new(RowPresentation {
+                    name: display_native_name(&entry.name),
+                    path: path.clone(),
+                    hidden: entry.name.as_encoded_bytes().starts_with(b"."),
+                    kind: entry.kind,
+                    bytes: entry.bytes,
+                    modified: entry.modified,
+                    icon: FileIcon::for_entry(entry.kind, &entry.name),
+                })
+            };
             // GListModel requires stable objects while anyone still owns
             // them. Dead weak slots are pruned; we never own unused rows.
             if state.live.len() >= state.sweep_at {
@@ -235,15 +242,47 @@ impl FileRowModel {
     }
 
     pub(crate) fn replace(&self, entries: Arc<Vec<FileEntry>>) {
+        self.replace_with_handoff(entries, HashMap::new());
+    }
+
+    pub(crate) fn replace_reusing_prefix(&self, entries: Arc<Vec<FileEntry>>, prefix: &Self) {
+        use glib::subclass::prelude::ObjectSubclassIsExt;
+
+        let handoff = {
+            let preview = prefix.imp().state.borrow();
+            preview
+                .live
+                .iter()
+                .filter_map(|(&position, row)| {
+                    let index = position as usize;
+                    let entry = entries.get(index)?;
+                    if entry.identity.is_none() || entry != preview.entries.get(index)? {
+                        return None;
+                    }
+                    Some((position, row.upgrade()?))
+                })
+                .collect()
+        };
+        self.replace_with_handoff(entries, handoff);
+    }
+
+    fn replace_with_handoff(
+        &self,
+        entries: Arc<Vec<FileEntry>>,
+        prefix_handoff: HashMap<u32, glib::BoxedAnyObject>,
+    ) {
         use glib::subclass::prelude::ObjectSubclassIsExt;
 
         #[cfg(all(test, target_os = "linux"))]
         let started = crate::bench_ui::listing_trace_start();
+        #[cfg(all(test, target_os = "linux"))]
+        let reused = prefix_handoff.len();
         let old_count = self.n_items();
         {
             let mut state = self.imp().state.borrow_mut();
             state.entries = entries;
             state.live.clear();
+            state.prefix_handoff = prefix_handoff;
             state.sweep_at = 512;
         }
         let new_count = self.n_items();
@@ -253,7 +292,7 @@ impl FileRowModel {
         #[cfg(all(test, target_os = "linux"))]
         if let Some(start) = started {
             eprintln!(
-                "files-list-model old_rows={old_count} new_rows={new_count} replace_notify_ms={:.3}",
+                "files-list-model old_rows={old_count} new_rows={new_count} replace_notify_ms={:.3} reused_prefix_rows={reused}",
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -264,7 +303,7 @@ impl FileRowModel {
 mod tests {
     use super::*;
     use glib::subclass::prelude::ObjectSubclassIsExt;
-    use jwm_file_core::Location;
+    use jwm_file_core::{FileIdentity, Location};
     use std::{cell::Cell, path::PathBuf, rc::Rc};
 
     fn entry(name: String, kind: FileKind) -> FileEntry {
@@ -329,6 +368,37 @@ mod tests {
             .unwrap();
         assert_ne!(old, next);
         assert_eq!(next.borrow::<RowPresentation>().kind, FileKind::Directory);
+    }
+
+    #[test]
+    fn prefix_handoff_protects_rows_until_first_request_or_next_snapshot() {
+        let prefix = FileRowModel::new();
+        let rows = FileRowModel::new();
+        let mut first = entry("first".into(), FileKind::Regular);
+        first.identity = Some(FileIdentity {
+            device: 1,
+            inode: 1,
+        });
+        let mut second = entry("second".into(), FileKind::Regular);
+        second.identity = Some(FileIdentity {
+            device: 1,
+            inode: 2,
+        });
+        let entries = Arc::new(vec![first, second]);
+        prefix.replace(entries.clone());
+        let first = prefix.item(0).unwrap();
+        let second = prefix.item(1).unwrap();
+        let first_weak = first.downgrade();
+        let second_weak = second.downgrade();
+
+        rows.replace_reusing_prefix(entries.clone(), &prefix);
+        drop((first, second, prefix));
+        assert!(first_weak.upgrade().is_some());
+        assert!(second_weak.upgrade().is_some());
+        assert_eq!(rows.item(0), first_weak.upgrade());
+        assert!(first_weak.upgrade().is_none());
+        rows.replace(entries);
+        assert!(second_weak.upgrade().is_none());
     }
 
     #[test]

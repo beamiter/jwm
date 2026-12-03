@@ -3833,8 +3833,7 @@ fn open_window_for_tabs(
             reveal_widget.position.set(position);
             reveal_widget.item.set(None);
             reveal_widget.grid_item.set(None);
-            model.replace(entries);
-            listing_preview.restore();
+            listing_preview.finish(&model, entries);
             finder.snapshot_changed();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
