@@ -84,6 +84,8 @@ mod remote_docker;
 mod remote_download;
 mod remote_download_ui;
 mod remote_location;
+mod remote_open;
+mod remote_open_storage;
 mod remote_preview_ui;
 mod remote_rename;
 mod remote_row_model;
@@ -91,6 +93,7 @@ mod remote_ssh;
 mod remote_transfer;
 mod remote_upload;
 mod remote_view;
+mod remote_view_cache;
 mod remote_workspace;
 mod remote_write_ui;
 #[cfg(all(test, target_os = "linux"))]
@@ -190,6 +193,7 @@ struct Browser {
     pending: Option<(ScanId, Destination)>,
     remote_pending: Option<gio::Cancellable>,
     remote_view: Rc<remote_view::RemoteView>,
+    remote_opener: Rc<remote_open::Opener>,
     show_hidden: bool,
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
@@ -214,6 +218,7 @@ struct Browser {
 
 impl Browser {
     fn cancel_remote(&mut self) {
+        self.remote_opener.cancel();
         if let Some(cancel) = self.remote_pending.take() {
             cancel.cancel();
             self.remote_view.set_loading(false);
@@ -1781,7 +1786,7 @@ fn open_window_for_tabs(
             .build(),
         Some("grid"),
     );
-    primary_list::install_details(
+    let details_action = primary_list::install_details(
         &window,
         &list,
         &headings.widget,
@@ -1869,6 +1874,17 @@ fn open_window_for_tabs(
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
     let remote_view = remote_view::RemoteView::new();
+    remote_view.set_details(initial_view.details);
+    details_action.connect_state_notify({
+        let view = Rc::downgrade(&remote_view);
+        move |action| {
+            if let Some(view) = view.upgrade()
+                && let Some(details) = action.state().and_then(|value| value.get::<bool>())
+            {
+                view.set_details(details);
+            }
+        }
+    });
     let workspace_stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
@@ -1986,6 +2002,7 @@ fn open_window_for_tabs(
         tabs: initial_tabs,
         pending: initial_scan.map(|id| (id, initial_destination)),
         remote_pending: None,
+        remote_opener: remote_open::Opener::install(&window, &footer, &status),
         remote_view,
         show_hidden: initial_show_hidden,
         order: initial_view.order,
@@ -2064,18 +2081,30 @@ fn open_window_for_tabs(
                 let mut browser = state.borrow_mut();
                 if browser.order == order
                     || browser.dialog_open
-                    || device_release::is_preparing(browser.path())
                     || (browser.pending.is_some() && browser.automatic_scan.is_none())
                 {
                     return false;
                 }
-                let Some(target) = browser.refresh_destination() else {
-                    return false;
-                };
-                browser.order = order;
-                target
+                if browser.tabs.active().remote.is_some() {
+                    let view = browser.remote_view.clone();
+                    browser.order = order;
+                    drop(browser);
+                    view.set_order(order);
+                    None
+                } else {
+                    if device_release::is_preparing(browser.path()) {
+                        return false;
+                    }
+                    let Some(target) = browser.refresh_destination() else {
+                        return false;
+                    };
+                    browser.order = order;
+                    Some(target)
+                }
             };
-            let submitted = request_directory_scan(&state, target, &address, &status, None, true);
+            let submitted = target.is_none_or(|target| {
+                request_directory_scan(&state, target, &address, &status, None, true)
+            });
             if submitted && let Some(app) = app.upgrade() {
                 view_preferences::remember(
                     &app,
@@ -2090,6 +2119,7 @@ fn open_window_for_tabs(
     });
     primary_list::sync_order(&order_action, initial_view.order);
     headings.bind_order(&order_action);
+    state.borrow().remote_view.bind_order(&order_action);
     let finder = find_in_folder::install(
         app,
         &window,
@@ -2389,7 +2419,7 @@ fn open_window_for_tabs(
         let action = gio::SimpleAction::new("up", None);
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
-            if let Some(location) = remote.location() {
+            if let Some(location) = remote.displayed_location() {
                 if let Some(parent) = location.parent() {
                     remote.visit(parent, None);
                 }
@@ -2408,8 +2438,7 @@ fn open_window_for_tabs(
         let action = gio::SimpleAction::new("refresh", None);
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
-            if let Some(location) = remote.location() {
-                remote.visit(location, None);
+            if remote.refresh() {
                 return;
             }
             let target = state.borrow().requested_destination();
@@ -2459,7 +2488,7 @@ fn open_window_for_tabs(
                 }
                 return;
             }
-            if let Some(location) = remote.location() {
+            if let Some(location) = remote.displayed_location() {
                 if input.starts_with("file://") {
                     match native_path::local_file_uri(&input, native_path::ADDRESS_URI_LIMIT) {
                         Ok(path) => start_scan(&state, path, entry, &status),
@@ -3669,9 +3698,11 @@ fn open_window_for_tabs(
                         }
                         _ => status.set_text(&format!("无法读取目录：{error}")),
                     }
-                    let order = browser.committed_order;
-                    browser.order = order;
                     let restore_remote = browser.tabs.active().remote.is_some();
+                    if !restore_remote {
+                        browser.order = browser.committed_order;
+                    }
+                    let order = browser.order;
                     if !restore_remote {
                         window.set_title(Some(&crate::browser_title(browser.path().as_os_str())));
                     }

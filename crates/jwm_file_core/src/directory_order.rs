@@ -1,5 +1,5 @@
 use crate::{Cancellation, FileEntry, FileKind, ListError};
-use std::{cmp::Ordering, collections::BinaryHeap, vec::IntoIter};
+use std::{cmp::Ordering, collections::BinaryHeap, ffi::OsStr, time::SystemTime, vec::IntoIter};
 
 /// Presentation order for a completed directory snapshot. Every order retains
 /// directories before other entries and uses native filename bytes for ties.
@@ -14,10 +14,32 @@ pub enum DirectoryOrder {
     ModifiedDescending,
 }
 
+/// The metadata used to order a directory row, independent of its provider.
+pub struct DirectorySortKey<'a> {
+    pub is_directory: bool,
+    pub name: &'a OsStr,
+    pub bytes: Option<u64>,
+    pub modified: Option<SystemTime>,
+}
+
+impl<'a> From<&'a FileEntry> for DirectorySortKey<'a> {
+    fn from(entry: &'a FileEntry) -> Self {
+        Self {
+            is_directory: entry.kind == FileKind::Directory,
+            name: &entry.name,
+            bytes: entry.bytes,
+            modified: entry.modified,
+        }
+    }
+}
+
 impl DirectoryOrder {
     fn compare(self, left: &FileEntry, right: &FileEntry) -> Ordering {
-        let directories =
-            (left.kind != FileKind::Directory).cmp(&(right.kind != FileKind::Directory));
+        self.compare_keys(left.into(), right.into())
+    }
+
+    pub fn compare_keys(self, left: DirectorySortKey<'_>, right: DirectorySortKey<'_>) -> Ordering {
+        let directories = right.is_directory.cmp(&left.is_directory);
         if directories != Ordering::Equal {
             return directories;
         }

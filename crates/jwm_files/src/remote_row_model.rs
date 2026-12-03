@@ -4,6 +4,7 @@ use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind},
 };
 use gtk4::{gio, glib, glib::subclass::prelude::ObjectSubclassIsExt, prelude::*};
+use jwm_file_core::{DirectoryOrder, DirectorySortKey};
 use std::{cell::RefCell, collections::HashMap, ffi::OsStr, ops::Range, sync::Arc};
 
 #[derive(Clone, Default)]
@@ -43,6 +44,62 @@ impl Snapshot {
     pub(super) fn entry(&self, source: u32) -> Option<&RemoteEntry> {
         self.entries.get(source as usize)
     }
+
+    pub(super) fn prepare_order(
+        &self,
+        order: DirectoryOrder,
+        cancel: &gio::Cancellable,
+    ) -> Option<OrderProjection> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if order == DirectoryOrder::NameAscending {
+            return Some(OrderProjection::default());
+        }
+
+        let mut indices: Vec<_> = (0..row_count(self.len())).collect();
+        if order == DirectoryOrder::NameDescending {
+            let directories = self
+                .entries
+                .partition_point(is_directory)
+                .min(indices.len());
+            indices[..directories].reverse();
+            indices[directories..].reverse();
+        } else {
+            indices.sort_unstable_by(|&left, &right| {
+                order.compare_keys(
+                    sort_key(&self.entries[left as usize]),
+                    sort_key(&self.entries[right as usize]),
+                )
+            });
+        }
+        if cancel.is_cancelled() {
+            return None;
+        }
+
+        let mut ranks = vec![0; indices.len()];
+        for (rank, &source) in (0..).zip(&indices) {
+            ranks[source as usize] = rank;
+        }
+        let projection = Projection::new(&self.entries, Some(indices));
+        (!cancel.is_cancelled()).then(|| OrderProjection {
+            order,
+            ordered: Some(Arc::new(OrderedRows { projection, ranks })),
+        })
+    }
+}
+
+fn is_directory(entry: &RemoteEntry) -> bool {
+    entry.kind == RemoteEntryKind::Directory
+}
+
+fn sort_key(entry: &RemoteEntry) -> DirectorySortKey<'_> {
+    DirectorySortKey {
+        is_directory: is_directory(entry),
+        name: &entry.name,
+        bytes: entry.size,
+        modified: entry.modified,
+    }
 }
 
 fn compare_name(left: &RemoteEntry, name: &OsStr, kind: RemoteEntryKind) -> std::cmp::Ordering {
@@ -51,20 +108,56 @@ fn compare_name(left: &RemoteEntry, name: &OsStr, kind: RemoteEntryKind) -> std:
         .then_with(|| left.name.as_encoded_bytes().cmp(name.as_encoded_bytes()))
 }
 
+#[derive(Clone, Default)]
+pub(super) struct OrderProjection {
+    order: DirectoryOrder,
+    // Name ascending already uses the canonical snapshot and needs neither index.
+    ordered: Option<Arc<OrderedRows>>,
+}
+
+struct OrderedRows {
+    projection: Projection,
+    ranks: Vec<u32>,
+}
+
+impl OrderProjection {
+    pub(super) fn order(&self) -> DirectoryOrder {
+        self.order
+    }
+
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.ordered.as_ref().map_or(0, |rows| {
+            rows.projection
+                .weight_bytes()
+                .saturating_add(rows.ranks.capacity().saturating_mul(size_of::<u32>()))
+        })
+    }
+
+    fn projection(&self) -> Option<&Projection> {
+        self.ordered.as_ref().map(|rows| &rows.projection)
+    }
+
+    fn rank(&self, source: u32) -> u32 {
+        self.ordered
+            .as_ref()
+            .map_or(source, |rows| rows.ranks[source as usize])
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
-    matching: Option<Vec<u32>>,
+    indices: Option<Vec<u32>>,
     visible: Vec<u32>,
     hidden_span: Option<Range<u32>>,
 }
 
 impl Projection {
-    fn new(entries: &[RemoteEntry], matching: Option<Vec<u32>>) -> Self {
-        let count = matching.as_ref().map_or(entries.len(), Vec::len);
+    fn new(entries: &[RemoteEntry], indices: Option<Vec<u32>>) -> Self {
+        let count = indices.as_ref().map_or(entries.len(), Vec::len);
         let mut visible = Vec::with_capacity(count);
         let mut hidden_span = None;
         for position in 0..row_count(count) {
-            let index = matching
+            let index = indices
                 .as_ref()
                 .map_or(position, |indices| indices[position as usize]);
             if is_hidden(&entries[index as usize]) {
@@ -74,34 +167,38 @@ impl Projection {
             }
         }
         Self {
-            matching,
+            indices,
             visible,
             hidden_span,
         }
     }
 
     pub(super) fn matching(
-        entries: &[RemoteEntry],
+        snapshot: &Snapshot,
+        order: &OrderProjection,
         text: &str,
         cancel: &gio::Cancellable,
     ) -> Option<Self> {
         let query = PathQuery::new(text);
         let mut matching = Vec::new();
-        for (index, entry) in (0..u32::MAX).zip(entries) {
-            if index % 128 == 0 && cancel.is_cancelled() {
+        let ordered = order.projection().and_then(|p| p.indices.as_deref());
+        for rank in 0..row_count(snapshot.len()) {
+            if rank % 128 == 0 && cancel.is_cancelled() {
                 return None;
             }
+            let index = ordered.map_or(rank, |rows| rows[rank as usize]);
+            let entry = &snapshot.entries[index as usize];
             if query.matches(&[&jwm_file_core::display_native_name(&entry.name)]) {
                 matching.push(index);
             }
         }
-        (!cancel.is_cancelled()).then(|| Self::new(entries, Some(matching)))
+        (!cancel.is_cancelled()).then(|| Self::new(&snapshot.entries, Some(matching)))
     }
 
     pub(super) fn weight_bytes(&self) -> usize {
         self.visible
             .capacity()
-            .saturating_add(self.matching.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.indices.as_ref().map_or(0, Vec::capacity))
             .saturating_mul(size_of::<u32>())
             .saturating_add(size_of::<Self>())
     }
@@ -118,6 +215,7 @@ pub(super) fn is_hidden(entry: &RemoteEntry) -> bool {
 #[derive(Default)]
 struct Rows {
     snapshot: Snapshot,
+    order: OrderProjection,
     filter: Option<Arc<Projection>>,
     show_hidden: bool,
     live: HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>,
@@ -126,14 +224,17 @@ struct Rows {
 
 impl Rows {
     fn projection(&self) -> &Projection {
-        self.filter.as_deref().unwrap_or(&self.snapshot.indices)
+        self.filter
+            .as_deref()
+            .or_else(|| self.order.projection())
+            .unwrap_or(&self.snapshot.indices)
     }
 
     fn display_count(&self) -> u32 {
         if self.show_hidden {
             row_count(
                 self.projection()
-                    .matching
+                    .indices
                     .as_ref()
                     .map_or(self.snapshot.len(), Vec::len),
             )
@@ -145,7 +246,7 @@ impl Rows {
     fn source_position(&self, position: u32) -> Option<u32> {
         let projection = self.projection();
         if self.show_hidden {
-            if let Some(indices) = &projection.matching {
+            if let Some(indices) = &projection.indices {
                 indices.get(position as usize).copied()
             } else {
                 (position < self.display_count()).then_some(position)
@@ -214,12 +315,14 @@ impl RemoteRowModel {
         &self,
         snapshot: Snapshot,
         show_hidden: bool,
+        order: OrderProjection,
         filter: Option<Arc<Projection>>,
     ) {
         let before = self.n_items();
         let after = {
             let mut rows = self.imp().rows.borrow_mut();
             rows.snapshot = snapshot;
+            rows.order = order;
             rows.filter = filter;
             rows.show_hidden = show_hidden;
             rows.live.clear();
@@ -265,8 +368,8 @@ impl RemoteRowModel {
         self.imp().rows.borrow().snapshot.entries.is_empty()
     }
 
-    pub(super) fn search_source(&self) -> Arc<Vec<RemoteEntry>> {
-        self.imp().rows.borrow().snapshot.entries.clone()
+    pub(super) fn ordering(&self) -> OrderProjection {
+        self.imp().rows.borrow().order.clone()
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
@@ -281,13 +384,14 @@ impl RemoteRowModel {
         self.imp().rows.borrow().filter.is_some()
     }
 
-    pub(super) fn set_filter(&self, filter: Option<Arc<Projection>>) {
+    pub(super) fn set_projection(&self, order: OrderProjection, filter: Option<Arc<Projection>>) {
         let before = self.n_items();
         let after = {
             let mut rows = self.imp().rows.borrow_mut();
-            if rows.filter.is_none() && filter.is_none() {
+            if rows.order.order() == order.order() && rows.filter.is_none() && filter.is_none() {
                 return;
             }
+            rows.order = order;
             rows.filter = filter;
             rows.display_count()
         };
@@ -336,17 +440,24 @@ impl RemoteRowModel {
 
     pub(super) fn display_position(&self, source: u32) -> Option<u32> {
         let rows = self.imp().rows.borrow();
+        if source as usize >= rows.snapshot.len() {
+            return None;
+        }
+        let rank = rows.order.rank(source);
         let indices = if rows.show_hidden {
-            if let Some(indices) = &rows.projection().matching {
-                indices
-            } else {
-                return (source < rows.display_count()).then_some(source);
-            }
+            let Some(indices) = rows
+                .filter
+                .as_ref()
+                .and_then(|projection| projection.indices.as_ref())
+            else {
+                return Some(rank);
+            };
+            indices
         } else {
             &rows.projection().visible
         };
         indices
-            .binary_search(&source)
+            .binary_search_by_key(&rank, |&index| rows.order.rank(index))
             .ok()
             .map(|position| position as u32)
     }
@@ -362,6 +473,7 @@ mod tests {
             name: name.into(),
             kind,
             size: None,
+            modified: None,
         }
     }
 
@@ -380,7 +492,7 @@ mod tests {
         assert!(Arc::ptr_eq(&retained.entries, &snapshot.entries));
         assert!(Arc::ptr_eq(&retained.indices, &snapshot.indices));
         assert!(snapshot.weight_bytes() > snapshot.len() * size_of::<RemoteEntry>());
-        model.replace(snapshot, false, None);
+        model.replace(snapshot, false, OrderProjection::default(), None);
         assert_eq!(model.n_items(), 100_000);
         assert!(model.imp().rows.borrow().live.is_empty());
         assert!(model.item(100_000).is_none());
@@ -398,7 +510,17 @@ mod tests {
             assert!(model.item(index).is_some());
         }
         assert!(model.imp().rows.borrow().live.len() <= 512);
-        assert_eq!(Some(last.upcast::<glib::Object>()), model.item(99_999));
+        assert_eq!(
+            Some(last.clone().upcast::<glib::Object>()),
+            model.item(99_999)
+        );
+        let order = retained
+            .prepare_order(DirectoryOrder::NameDescending, &gio::Cancellable::new())
+            .unwrap();
+        model.set_projection(order, None);
+        assert_eq!(model.n_items(), 100_000);
+        assert_eq!(model.entry(99_999).unwrap().name, "entry-00000");
+        assert_eq!(Some(last.upcast::<glib::Object>()), model.item(0));
     }
 
     #[test]
@@ -413,6 +535,7 @@ mod tests {
                 entry("-a-dir", RemoteEntryKind::Directory),
             ]),
             false,
+            OrderProjection::default(),
             None,
         );
         let changed = Rc::new(Cell::new(None));
@@ -450,16 +573,18 @@ mod tests {
                 entry("different", RemoteEntryKind::File),
             ]),
             false,
+            OrderProjection::default(),
             None,
         );
-        let source = model.search_source();
+        let source = model.snapshot();
+        let order = model.ordering();
         let cancel = gio::Cancellable::new();
-        let filter = Projection::matching(&source, r"rAw \xff REPORT", &cancel).unwrap();
+        let filter = Projection::matching(&source, &order, r"rAw \xff REPORT", &cancel).unwrap();
         let expected_entry = (0..model.n_items())
             .find(|&position| model.entry(position).unwrap().name == raw)
             .unwrap();
         let original = model.item(expected_entry).unwrap();
-        model.set_filter(Some(Arc::new(filter)));
+        model.set_projection(order.clone(), Some(Arc::new(filter)));
         assert_eq!(model.n_items(), 1);
         assert_eq!(model.entry(0).unwrap().name, raw);
         assert_eq!(model.item(0), Some(original.clone()));
@@ -467,11 +592,11 @@ mod tests {
         assert_eq!(model.n_items(), 2);
         assert_eq!(model.entry(0).unwrap().name, raw_hidden);
         assert_eq!(model.item(1), Some(original));
-        model.set_filter(None);
+        model.set_projection(order.clone(), None);
         assert_eq!(model.n_items(), 5);
         assert!(!model.is_filtered());
         cancel.cancel();
-        assert!(Projection::matching(&source, "raw", &cancel).is_none());
+        assert!(Projection::matching(&source, &order, "raw", &cancel).is_none());
     }
 
     #[test]
@@ -485,6 +610,7 @@ mod tests {
                 entry(raw.clone(), RemoteEntryKind::File),
             ]),
             false,
+            OrderProjection::default(),
             None,
         );
         assert_eq!(
@@ -505,8 +631,72 @@ mod tests {
                 entry(raw.clone(), RemoteEntryKind::File),
             ]),
             true,
+            OrderProjection::default(),
             None,
         );
         assert_eq!(model.matching_position(&raw, RemoteEntryKind::File), None);
+    }
+
+    #[test]
+    fn ordered_matches_preserve_raw_name_ties_and_missing_metadata() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let native = OsString::from_vec(b"report-\xff".to_vec());
+        let measured = |name, bytes, seconds| RemoteEntry {
+            size: Some(bytes),
+            modified: Some(UNIX_EPOCH + Duration::from_secs(seconds)),
+            ..entry(name, RemoteEntryKind::File)
+        };
+        let snapshot = Snapshot::new(vec![
+            entry("report-folder", RemoteEntryKind::Directory),
+            entry("report-link", RemoteEntryKind::Symlink),
+            measured("report-a".into(), 16, 4),
+            measured(native.clone(), 16, 4),
+            measured("report-z".into(), 1, 2),
+            measured(".report-hidden".into(), 25, 7),
+            measured("unrelated".into(), 50, 1),
+        ]);
+        let model = RemoteRowModel::new();
+        model.replace(snapshot.clone(), false, OrderProjection::default(), None);
+        let native_row = model
+            .matching_position(&native, RemoteEntryKind::File)
+            .unwrap();
+        let source = model.source_position(native_row).unwrap();
+        let object = model.item(native_row).unwrap();
+        let cancel = gio::Cancellable::new();
+
+        for how in [
+            DirectoryOrder::SizeDescending,
+            DirectoryOrder::ModifiedDescending,
+        ] {
+            let order = snapshot.prepare_order(how, &cancel).unwrap();
+            let filter = Projection::matching(&snapshot, &order, "report", &cancel).unwrap();
+            model.set_projection(order, Some(Arc::new(filter)));
+            assert_eq!(
+                model
+                    .entries_at(0..model.n_items())
+                    .into_iter()
+                    .map(|row| row.name)
+                    .collect::<Vec<_>>(),
+                [
+                    "report-folder".into(),
+                    "report-a".into(),
+                    native.clone(),
+                    "report-z".into(),
+                    "report-link".into(),
+                ]
+            );
+            assert_eq!(model.display_position(source), Some(2));
+            assert_eq!(model.item(2), Some(object.clone()));
+        }
+        model.set_show_hidden(true);
+        assert_eq!(model.entry(1).unwrap().name, ".report-hidden");
+        assert_eq!(model.display_position(source), Some(3));
+        cancel.cancel();
+        assert!(
+            snapshot
+                .prepare_order(DirectoryOrder::SizeAscending, &cancel)
+                .is_none()
+        );
     }
 }

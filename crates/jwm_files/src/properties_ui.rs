@@ -387,6 +387,12 @@ pub(super) fn show_remote(
         details.push('\n');
         details.push_str(&size_text(bytes));
     }
+    if let Some(modified) = entry
+        .modified
+        .and_then(|time| crate::primary_list::format_modified(time, "%Y-%m-%d %H:%M:%S %z"))
+    {
+        details.push_str(&format!("\n修改时间：{modified}"));
+    }
     card.append(&property_details(&details));
     layout.append(&card);
     finish_panel(&panel, &layout);

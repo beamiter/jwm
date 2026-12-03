@@ -1,10 +1,12 @@
 use crate::{
     drop_copy_ui::FolderRowTargets,
+    primary_list,
     remote_location::{RemoteEntry, RemoteEntryKind},
-    remote_row_model::{Projection, RemoteRowModel, Snapshot, is_hidden},
+    remote_row_model::{OrderProjection, Projection, RemoteRowModel, Snapshot, is_hidden},
     selection::positions,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_file_core::DirectoryOrder;
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
@@ -15,8 +17,10 @@ use std::{
 #[derive(Clone)]
 pub(super) struct ViewState {
     snapshot: Snapshot,
+    order: OrderProjection,
     position: Position,
     search: Option<SearchState>,
+    listing: Listing,
 }
 
 impl ViewState {
@@ -36,6 +40,7 @@ impl ViewState {
         });
         size_of::<Self>()
             .saturating_add(self.snapshot.weight_bytes())
+            .saturating_add(self.order.weight_bytes())
             .saturating_add(selected)
             .saturating_add(search)
     }
@@ -116,10 +121,12 @@ struct ContextMenu {
 pub(super) struct RemoteView {
     pub(super) widget: gtk::Box,
     list: gtk::ListView,
+    headings: primary_list::Headings,
     pane: gtk::Overlay,
     rows: Rc<FolderRowTargets>,
     context: RefCell<ContextMenu>,
     entries: RemoteRowModel,
+    desired_order: Cell<DirectoryOrder>,
     selection: gtk::MultiSelection,
     listing: Cell<Listing>,
     action_observer: RefCell<Option<ActionObserver>>,
@@ -141,7 +148,7 @@ pub(super) struct RemoteView {
 
 impl Drop for RemoteView {
     fn drop(&mut self) {
-        self.cancel_search();
+        self.cancel_projection();
         self.cancel_scroll();
         if let Some(popup) = self.context.get_mut().popup.take()
             && popup.parent().is_some()
@@ -163,6 +170,8 @@ impl RemoteView {
             .vexpand(true)
             .child(&list)
             .build();
+        let headings = primary_list::headings();
+        headings.align_with(&scroller);
         let empty = gtk::Label::builder()
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
@@ -215,15 +224,18 @@ impl RemoteView {
         search_bar.append(&search_close);
         widget.append(&search_bar);
         widget.append(&loading);
+        widget.append(&headings.widget);
         widget.append(&pane);
 
         let this = Rc::new(Self {
             widget,
             list,
+            headings,
             pane,
             rows: Rc::new(FolderRowTargets::default()),
             context: RefCell::new(ContextMenu::default()),
             entries,
+            desired_order: Cell::new(DirectoryOrder::default()),
             selection,
             listing: Cell::new(Listing::Unavailable),
             action_observer: RefCell::new(None),
@@ -249,42 +261,96 @@ impl RemoteView {
         this
     }
 
-    pub(super) fn set_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
+    pub(super) fn set_details(&self, details: bool) {
+        if self.headings.widget.get_visible() != details {
+            self.close_context();
+            self.headings.widget.set_visible(details);
+        }
+    }
+
+    pub(super) fn bind_order(&self, action: &gio::SimpleAction) {
+        self.headings.bind_order(action);
+    }
+
+    pub(super) fn order(&self) -> DirectoryOrder {
+        self.desired_order.get()
+    }
+
+    pub(super) fn set_order(self: &Rc<Self>, order: DirectoryOrder) {
+        if self.desired_order.replace(order) != order {
+            self.cancel_projection();
+            self.update_projection();
+        }
+    }
+
+    pub(super) fn set_entries(
+        self: &Rc<Self>,
+        snapshot: Snapshot,
+        order: OrderProjection,
+        show_hidden: bool,
+    ) {
         self.update_actions_after(|| {
             self.reset_requests();
-            self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+            self.search_bar.set_visible(false);
+            self.search_entry.set_text("");
+            self.replace_entries(snapshot, show_hidden, Listing::Verified, order, None);
             self.restore_position(&Position::default(), None);
         });
     }
 
-    pub(super) fn refresh_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
+    pub(super) fn refresh_entries(
+        self: &Rc<Self>,
+        snapshot: Snapshot,
+        order: OrderProjection,
+        show_hidden: bool,
+    ) {
         self.update_actions_after(|| {
             let previous = self.entries.snapshot();
             let position = self.position();
             self.reset_requests();
-            self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+            self.replace_entries(snapshot, show_hidden, Listing::Verified, order, None);
             self.restore_position(&position, Some(&previous));
         });
     }
 
     pub(super) fn capture(&self) -> Option<ViewState> {
-        self.has_listing().then(|| {
-            let search = self.search_bar.is_visible().then(|| {
-                let text = self.search_entry.text().to_string();
-                let projection = (self.applied_search.borrow().as_ref() == Some(&text))
-                    .then(|| self.entries.projection())
-                    .flatten();
-                SearchState { text, projection }
-            });
-            ViewState {
-                snapshot: self.entries.snapshot(),
-                position: self.position(),
-                search,
-            }
+        if self.has_listing() {
+            self.capture_displayed()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn capture_displayed(&self) -> Option<ViewState> {
+        let listing = self.listing.get();
+        if listing == Listing::Unavailable {
+            return None;
+        }
+        let search = self.search_bar.is_visible().then(|| {
+            let text = self.search_entry.text().to_string();
+            let projection = (self.applied_search.borrow().as_ref() == Some(&text))
+                .then(|| self.entries.projection())
+                .flatten();
+            SearchState { text, projection }
+        });
+        Some(ViewState {
+            snapshot: self.entries.snapshot(),
+            order: self.entries.ordering(),
+            position: self.position(),
+            search,
+            listing,
         })
     }
 
     pub(super) fn show_cached(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
+        self.restore_state(view, show_hidden, Listing::Cached);
+    }
+
+    pub(super) fn restore_displayed(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
+        self.restore_state(view, show_hidden, view.listing);
+    }
+
+    fn restore_state(self: &Rc<Self>, view: &ViewState, show_hidden: bool, listing: Listing) {
         self.update_actions_after(|| {
             self.reset_requests();
             self.listing.set(Listing::Unavailable);
@@ -299,7 +365,8 @@ impl RemoteView {
             self.replace_entries(
                 view.snapshot.clone(),
                 show_hidden,
-                Listing::Cached,
+                listing,
+                view.order.clone(),
                 projection,
             );
             self.restore_position(&view.position, None);
@@ -311,12 +378,14 @@ impl RemoteView {
         snapshot: Snapshot,
         show_hidden: bool,
         listing: Listing,
+        order: OrderProjection,
         projection: Option<Arc<Projection>>,
     ) {
         self.close_context();
         self.listing.set(listing);
         self.selection.unselect_all();
-        self.entries.replace(snapshot, show_hidden, projection);
+        self.entries
+            .replace(snapshot, show_hidden, order, projection);
         self.update_empty();
     }
 
@@ -336,6 +405,7 @@ impl RemoteView {
                 Snapshot::default(),
                 self.entries.show_hidden(),
                 Listing::Unavailable,
+                OrderProjection::default(),
                 None,
             );
         });
@@ -485,7 +555,7 @@ impl RemoteView {
             return;
         }
         // A refresh rebuilds the name projection in the background.
-        if self.search() {
+        if self.update_projection() {
             self.named_selection.replace(Some((name.to_owned(), kind)));
         } else {
             self.select_visible_name(name, kind);
@@ -553,23 +623,26 @@ impl RemoteView {
         self.pane.add_controller(click);
 
         let keys = gtk::EventControllerKey::new();
+        #[cfg(test)]
+        keys.set_property("name", "jwm-files-remote-keys");
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let Some(view) = weak.upgrade().filter(|view| view.can_activate()) else {
+            let Some(view) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
             let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-            if (key == gdk::Key::Menu && modifiers.is_empty())
-                || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK)
-            {
-                view.keyboard_context();
+            if key == gdk::Key::space && modifiers.is_empty() {
+                if view.can_activate() {
+                    let _ = view.list.activate_action("win.quick-preview", None);
+                }
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::space
-                && modifiers.is_empty()
-                && view.list.activate_action("win.quick-preview", None).is_ok()
+            if view.can_activate()
+                && ((key == gdk::Key::Menu && modifiers.is_empty())
+                    || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK))
             {
+                view.keyboard_context();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -774,7 +847,7 @@ impl RemoteView {
         let weak = Rc::downgrade(self);
         self.search_entry.connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.cancel_search();
+                this.cancel_projection();
                 this.cancel_scroll();
                 this.named_selection.take();
             }
@@ -782,7 +855,7 @@ impl RemoteView {
         let weak = Rc::downgrade(self);
         self.search_entry.connect_search_changed(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.search();
+                this.update_projection();
             }
         });
         let weak = Rc::downgrade(self);
@@ -857,7 +930,7 @@ impl RemoteView {
         }));
         self.scroll_target
             .set(Some(ScrollTarget::Offset(position.scroll)));
-        if !self.search() {
+        if !self.update_projection() {
             self.schedule_scroll();
         }
     }
@@ -867,13 +940,15 @@ impl RemoteView {
             return;
         }
         let weak = Rc::downgrade(self);
-        let first_tick = Cell::new(true);
+        let layouts = Cell::new(2);
         let tick = self.list.add_tick_callback(move |_, _| {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            // Wait through an allocation so the adjustment uses the new model range.
-            if first_tick.replace(false) {
+            // Tick callbacks precede allocation. Let GTK allocate the new model
+            // and settle the old list anchor before applying the saved position.
+            if layouts.get() > 0 {
+                layouts.set(layouts.get() - 1);
                 return glib::ControlFlow::Continue;
             }
             this.scroll_tick.take();
@@ -911,57 +986,85 @@ impl RemoteView {
 
     fn reset_requests(&self) {
         self.cancel_scroll();
-        self.cancel_search();
+        self.cancel_projection();
         self.named_selection.take();
         self.applied_search.take();
     }
 
-    fn apply_filter(&self, filter: Option<Arc<Projection>>) {
-        if filter.is_some() || self.entries.is_filtered() {
-            self.change_projection(|| self.entries.set_filter(filter));
+    fn apply_projection(self: &Rc<Self>, order: OrderProjection, filter: Option<Arc<Projection>>) {
+        let reordered = self.entries.ordering().order() != order.order();
+        if reordered || filter.is_some() || self.entries.is_filtered() {
+            self.change_projection(|| self.entries.set_projection(order, filter));
             self.update_empty();
+        }
+        if reordered && self.scroll_target.get().is_none() && self.selected_count() == 1 {
+            self.scroll_target.set(Some(ScrollTarget::Row(
+                self.selection.selection().minimum(),
+            )));
+            self.schedule_scroll();
         }
     }
 
-    fn close_search(&self) {
+    fn close_search(self: &Rc<Self>) {
         self.search_bar.set_visible(false);
         self.search_entry.set_text("");
         self.reset_requests();
-        self.apply_filter(None);
+        self.update_projection();
         self.focus();
     }
 
-    fn cancel_search(&self) {
+    fn cancel_projection(&self) {
         if let Some(cancel) = self.search_pending.take() {
             cancel.cancel();
         }
     }
 
-    fn search(self: &Rc<Self>) -> bool {
-        if !self.search_bar.is_visible() || self.listing.get() == Listing::Unavailable {
+    fn update_projection(self: &Rc<Self>) -> bool {
+        if self.listing.get() == Listing::Unavailable {
             return false;
         }
-        let text = self.search_entry.text().to_string();
-        if text.trim().is_empty() {
-            self.applied_search.take();
-            self.apply_filter(None);
-            return false;
-        }
-        if self.applied_search.borrow().as_ref() == Some(&text) {
-            return false;
+        let text = self
+            .search_bar
+            .is_visible()
+            .then(|| self.search_entry.text().to_string())
+            .filter(|text| !text.trim().is_empty());
+        let order = self.entries.ordering();
+        let desired = self.order();
+        if order.order() == desired {
+            if text.is_none() {
+                self.applied_search.take();
+                self.apply_projection(order, None);
+                return false;
+            }
+            if self.applied_search.borrow().as_ref() == text.as_ref() {
+                return false;
+            }
         }
         if self.search_pending.borrow().is_some() {
             return true;
         }
-        let source = self.entries.search_source();
+        let snapshot = self.entries.snapshot();
         let cancel = gio::Cancellable::new();
         self.search_pending.replace(Some(cancel.clone()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let worker_cancel = cancel.clone();
             let result = gio::spawn_blocking(move || {
-                let matching = Projection::matching(&source, &text, &worker_cancel);
-                (text, matching)
+                let order = if order.order() == desired {
+                    order
+                } else {
+                    snapshot.prepare_order(desired, &worker_cancel)?
+                };
+                let filter = match &text {
+                    Some(text) => Some(Arc::new(Projection::matching(
+                        &snapshot,
+                        &order,
+                        text,
+                        &worker_cancel,
+                    )?)),
+                    None => None,
+                };
+                Some((order, text, filter))
             })
             .await;
             let Some(this) = weak.upgrade() else {
@@ -972,9 +1075,9 @@ impl RemoteView {
             }
             this.search_pending.take();
             let named = this.named_selection.take();
-            if let Ok((text, Some(filter))) = result {
-                this.applied_search.replace(Some(text));
-                this.apply_filter(Some(Arc::new(filter)));
+            if let Ok(Some((order, text, filter))) = result {
+                this.applied_search.replace(text);
+                this.apply_projection(order, filter);
                 if let Some((name, kind)) = named {
                     this.select_visible_name(&name, kind);
                 }
@@ -1009,12 +1112,14 @@ fn row_commands(
 ) -> Vec<Vec<ContextCommand>> {
     let mut sections = Vec::new();
     let mut transfer = Vec::new();
-    match single {
-        Some(RemoteEntryKind::Directory | RemoteEntryKind::Symlink) => {
-            transfer.push(("open-selection", "打开"));
-        }
-        Some(RemoteEntryKind::File) => transfer.push(("quick-preview", "快速预览")),
-        _ => {}
+    if matches!(
+        single,
+        Some(RemoteEntryKind::Directory | RemoteEntryKind::File | RemoteEntryKind::Symlink)
+    ) {
+        transfer.push(("open-selection", "打开"));
+    }
+    if single == Some(RemoteEntryKind::File) {
+        transfer.push(("quick-preview", "快速预览"));
     }
     if download {
         transfer.push(("remote-download-selection", "下载到…"));
@@ -1047,33 +1152,33 @@ fn folder_commands() -> Vec<Vec<ContextCommand>> {
 fn row_factory(rows: Rc<FolderRowTargets>, view: Weak<RemoteView>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup({
-        let rows = rows.clone();
+        let (rows, view) = (rows.clone(), view.clone());
         move |_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            let (Some(item), Some(view)) = (object.downcast_ref::<gtk::ListItem>(), view.upgrade())
+            else {
                 return;
             };
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let name = gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .margin_end(8)
+                .margin_top(5)
+                .margin_bottom(5)
+                .build();
+            let row = primary_list::detail_row(&name);
             row.add_css_class("jwm-file-row");
             let icon = gtk::Image::new();
             icon.set_pixel_size(20);
             icon.set_margin_start(10);
-            row.append(&icon);
-            let name = gtk::Label::builder()
-                .xalign(0.0)
-                .hexpand(true)
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .margin_top(5)
-                .margin_bottom(5)
-                .build();
-            row.append(&name);
-            let size = gtk::Label::builder()
-                .xalign(1.0)
-                .width_chars(12)
-                .margin_end(10)
-                .build();
-            size.add_css_class("dim-label");
-            size.add_css_class("jwm-numeric");
-            row.append(&size);
+            row.prepend(&icon);
+            for column in std::iter::successors(name.next_sibling(), |column| column.next_sibling())
+            {
+                view.headings
+                    .widget
+                    .bind_property("visible", &column, "visible")
+                    .sync_create()
+                    .build();
+            }
             item.set_child(Some(&row));
             rows.setup(item, &row);
         }
@@ -1108,9 +1213,6 @@ fn bind_row(row: &gtk::Widget, entry: &RemoteEntry) {
     let Some(name) = icon.next_sibling().and_downcast::<gtk::Label>() else {
         return;
     };
-    let Some(size) = name.next_sibling().and_downcast::<gtk::Label>() else {
-        return;
-    };
     let icon_name = match entry.kind {
         RemoteEntryKind::Directory => "folder-symbolic",
         RemoteEntryKind::File => "text-x-generic-symbolic",
@@ -1121,11 +1223,11 @@ fn bind_row(row: &gtk::Widget, entry: &RemoteEntry) {
     let display_name = jwm_file_core::display_native_name(&entry.name);
     name.set_text(&display_name);
     name.set_tooltip_text(Some(&display_name));
-    let formatted_size = entry
-        .size
-        .filter(|_| entry.kind == RemoteEntryKind::File)
-        .map(|bytes| glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS));
-    size.set_text(formatted_size.as_deref().unwrap_or_default());
+    primary_list::bind_details(
+        &name,
+        entry.size.filter(|_| entry.kind == RemoteEntryKind::File),
+        entry.modified,
+    );
     for (active, class) in [
         (is_hidden(entry), "jwm-entry-hidden"),
         (entry.kind == RemoteEntryKind::Symlink, "jwm-entry-symlink"),
@@ -1144,9 +1246,10 @@ mod tests {
     use std::{
         ffi::OsString,
         os::unix::ffi::OsStringExt,
-        time::{Duration, Instant},
+        time::{Duration, Instant, UNIX_EPOCH},
     };
 
+    #[track_caller]
     fn until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready() {
@@ -1161,6 +1264,7 @@ mod tests {
             name,
             kind,
             size: None,
+            modified: None,
         };
         let mut entries: Vec<_> = (0..120)
             .map(|index| {
@@ -1202,6 +1306,7 @@ mod tests {
         assert_eq!(
             names(row_commands(Some(RemoteEntryKind::File), true, true)),
             [
+                "open-selection",
                 "quick-preview",
                 "remote-download-selection",
                 "copy-file",
@@ -1240,6 +1345,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private GTK display"]
+    fn details_keep_the_realized_rows_and_use_the_shared_sort_action() {
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let window = gtk::Window::builder()
+            .default_width(740)
+            .default_height(280)
+            .child(&view.widget)
+            .build();
+        let order = gio::SimpleAction::new_stateful(
+            "listing-order",
+            Some(glib::VariantTy::STRING),
+            &"name-asc".to_variant(),
+        );
+        order.connect_activate(|action, value| action.set_state(value.unwrap()));
+        view.bind_order(&order);
+        let seconds = 1_700_000_123;
+        view.set_entries(
+            Snapshot::new(vec![RemoteEntry {
+                name: OsString::from_vec(b"detail-\xff.txt".to_vec()),
+                kind: RemoteEntryKind::File,
+                size: Some(42),
+                modified: Some(UNIX_EPOCH + Duration::from_secs(seconds as u64)),
+            }]),
+            OrderProjection::default(),
+            false,
+        );
+        window.present();
+        let list = view.list.upcast_ref::<gtk::Widget>();
+        until(|| {
+            view.rows
+                .realized_position(list, 0)
+                .and_then(|item| item.child())
+                .is_some()
+        });
+        view.selection.select_item(0, true);
+        let item = view.rows.realized_position(list, 0).unwrap();
+        let row = item.child().unwrap();
+        let name = row.first_child().unwrap().next_sibling().unwrap();
+        let size = name.next_sibling().and_downcast::<gtk::Label>().unwrap();
+        let time = size.next_sibling().and_downcast::<gtk::Label>().unwrap();
+        assert!(!view.headings.widget.get_visible());
+        assert!(!size.get_visible() && !time.get_visible());
+
+        view.set_details(true);
+        assert!(view.headings.widget.get_visible());
+        assert!(size.get_visible() && time.get_visible());
+        assert_eq!(size.tooltip_text().as_deref(), Some("42 字节"));
+        let expected = glib::DateTime::from_unix_local(seconds).unwrap();
+        assert_eq!(time.text(), expected.format("%Y-%m-%d %H:%M").unwrap());
+        assert_eq!(
+            time.tooltip_text(),
+            Some(expected.format("%Y-%m-%d %H:%M:%S").unwrap())
+        );
+
+        let name_heading = view
+            .headings
+            .widget
+            .first_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        let size_slot = name_heading.next_sibling().unwrap();
+        let size_heading = size_slot
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        let time_heading = size_slot
+            .next_sibling()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        for (heading, state) in [
+            (&name_heading, "name-desc"),
+            (&size_heading, "size-desc"),
+            (&size_heading, "size-asc"),
+            (&time_heading, "modified-desc"),
+        ] {
+            heading.emit_clicked();
+            assert_eq!(
+                order.state().as_ref().and_then(glib::Variant::str),
+                Some(state)
+            );
+        }
+
+        view.set_details(false);
+        assert!(!size.get_visible() && !time.get_visible());
+        assert_eq!(item.child().as_ref(), Some(&row));
+        assert_eq!(
+            view.selected().unwrap().name.as_encoded_bytes(),
+            b"detail-\xff.txt"
+        );
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
     fn action_state_tracks_only_verified_projected_selection() {
         gtk::init().unwrap();
         let view = RemoteView::new();
@@ -1256,6 +1457,7 @@ mod tests {
                 name: name.into(),
                 kind,
                 size: None,
+                modified: None,
             })
             .collect(),
         );
@@ -1273,9 +1475,10 @@ mod tests {
             })
         };
         assert_eq!(pull(), [ActionState::Unavailable]);
+        assert!(view.capture_displayed().is_none());
         view.set_loading(true);
         view.set_loading(true);
-        view.set_entries(snapshot.clone(), false);
+        view.set_entries(snapshot.clone(), OrderProjection::default(), false);
         assert_eq!(pull(), [ActionState::Loading]);
         view.set_loading(false);
         assert_eq!(pull(), [ready(0, None, false)]);
@@ -1287,7 +1490,7 @@ mod tests {
         view.selection.select_item(0, false);
         assert_eq!(pull(), [ready(3, None, false)]);
         view.set_show_hidden(true);
-        view.refresh_entries(snapshot, true);
+        view.refresh_entries(snapshot, OrderProjection::default(), true);
         assert!(pull().is_empty());
 
         view.selection.select_item(1, true);
@@ -1296,12 +1499,31 @@ mod tests {
         assert_eq!(pull(), [ready(0, None, false)]);
         view.selection.select_item(0, true);
         assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::Directory), false)]);
-        let cached = view.capture().unwrap();
+        let verified = view.capture_displayed().unwrap();
         view.mark_stale();
-        view.show_cached(&cached, false);
+        view.show_cached(&verified, false);
         assert_eq!(pull(), [ActionState::Cached]);
         assert_eq!(view.selected_count(), 1);
         assert!(view.selected().is_none());
+        assert!(view.capture().is_none());
+        let cached = view.capture_displayed().unwrap();
+
+        view.set_loading(true);
+        view.restore_displayed(&verified, false);
+        assert!(view.has_listing());
+        assert!(view.selected().is_none());
+        assert_eq!(pull(), [ActionState::Loading]);
+        view.set_loading(false);
+        assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::Directory), false)]);
+        assert_eq!(view.selected().unwrap().name, "folder");
+
+        view.set_loading(true);
+        view.restore_displayed(&cached, false);
+        view.set_loading(false);
+        assert_eq!(pull(), [ActionState::Loading, ActionState::Cached]);
+        assert_eq!(view.selected_count(), 1);
+        assert!(view.selected().is_none());
+        assert!(view.capture().is_none());
         view.clear();
         assert_eq!(pull(), [ActionState::Unavailable]);
     }
@@ -1309,6 +1531,8 @@ mod tests {
     #[test]
     #[ignore = "requires a private GTK display"]
     fn context_menu_dispatches_only_for_the_current_realized_row() {
+        use glib::translate::IntoGlib;
+
         gtk::init().unwrap();
         let view = RemoteView::new();
         let window = gtk::Window::builder()
@@ -1328,12 +1552,31 @@ mod tests {
             let renamed = renamed.clone();
             move |_, _| renamed.set(renamed.get() + 1)
         });
+        let previewed = Rc::new(Cell::new(0_u32));
+        let preview = gio::SimpleAction::new("quick-preview", None);
+        preview.connect_activate({
+            let previewed = previewed.clone();
+            move |_, _| previewed.set(previewed.get() + 1)
+        });
+        let opened = Rc::new(RefCell::new(None));
+        let open = gio::SimpleAction::new("open-selection", None);
+        open.connect_activate({
+            let (view, opened) = (Rc::downgrade(&view), opened.clone());
+            move |_, _| {
+                opened.replace(
+                    view.upgrade()
+                        .and_then(|view| view.selected().map(|entry| entry.name)),
+                );
+            }
+        });
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&copy);
         actions.add_action(&rename);
+        actions.add_action(&preview);
+        actions.add_action(&open);
         window.insert_action_group("win", Some(&actions));
-        let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
-        view.set_entries(listing(&wanted, false), false);
+        let wanted = OsString::from_vec(b"first-row-\xff\n".to_vec());
+        view.set_entries(listing(&wanted, false), OrderProjection::default(), false);
         window.present();
         view.focus();
         let list = view.list.upcast_ref::<gtk::Widget>();
@@ -1343,6 +1586,27 @@ mod tests {
                 && item().and_then(|item| view.context_row(&item)).is_some()
         });
         view.selection.select_item(0, true);
+        let controllers = view.list.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                let keys = controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()?;
+                (keys.name().as_deref() == Some("jwm-files-remote-keys")).then_some(keys)
+            })
+            .unwrap();
+        let space = || {
+            keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[
+                    &gdk::Key::space.into_glib(),
+                    &0_u32,
+                    &gdk::ModifierType::empty(),
+                ],
+            )
+        };
+        assert!(space());
+        assert_eq!(previewed.get(), 1);
         let show = || {
             let row = view.context_row(&item().unwrap()).unwrap();
             view.show_context(true, Some(row), gdk::Rectangle::new(40, 40, 1, 1));
@@ -1361,6 +1625,12 @@ mod tests {
         assert_eq!(renamed.get(), 1);
         assert!(!popup.is_visible());
         let popup = show();
+        popup
+            .activate_action("remote-menu.open-selection", None)
+            .unwrap();
+        assert_eq!(opened.borrow().as_deref(), Some(wanted.as_os_str()));
+        assert!(!popup.is_visible());
+        let popup = show();
         view.set_show_hidden(true);
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
@@ -1371,6 +1641,11 @@ mod tests {
         );
         assert_eq!(copied.get(), 1);
         assert!(popup.activate_action("remote-menu.rename", None).is_err());
+        assert!(
+            popup
+                .activate_action("remote-menu.open-selection", None)
+                .is_err()
+        );
         assert_eq!(renamed.get(), 1);
 
         until(|| item().and_then(|item| view.context_row(&item)).is_some());
@@ -1380,6 +1655,12 @@ mod tests {
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
         assert_eq!(copied.get(), 1);
+        assert!(space());
+        view.mark_stale();
+        view.set_loading(false);
+        assert!(space());
+        assert_eq!(previewed.get(), 1);
+        assert!(view.selection.is_selected(0));
         window.close();
     }
 
@@ -1396,7 +1677,7 @@ mod tests {
         let old_name = OsString::from_vec(b"target-row-110-\xfe\n".to_vec());
         let renamed = OsString::from_vec(b"target-row-110-\xff\n".to_vec());
         assert_eq!(old_name.to_string_lossy(), renamed.to_string_lossy());
-        view.set_entries(listing(&old_name, false), false);
+        view.set_entries(listing(&old_name, false), OrderProjection::default(), false);
         window.present();
         view.open_search();
         view.search_entry.set_text("target");
@@ -1404,7 +1685,7 @@ mod tests {
         view.select_named(&old_name, RemoteEntryKind::File);
         assert_eq!(view.selected().unwrap().name, old_name);
 
-        view.refresh_entries(listing(&renamed, true), false);
+        view.refresh_entries(listing(&renamed, true), OrderProjection::default(), false);
         view.select_named(&renamed, RemoteEntryKind::File);
         assert!(view.named_selection.borrow().is_some());
         let list = view.list.upcast_ref::<gtk::Widget>();
@@ -1430,8 +1711,9 @@ mod tests {
 
         view.select_named(&renamed, RemoteEntryKind::File);
         assert!(view.scroll_tick.borrow().is_some());
-        view.set_entries(listing(&old_name, false), false);
-        until(|| view.entries.n_items() == 121 && view.scroll_target.get().is_none());
+        view.set_entries(listing(&old_name, false), OrderProjection::default(), false);
+        until(|| view.entries.n_items() == 122 && view.scroll_target.get().is_none());
+        assert!(!view.entries.is_filtered());
         assert!(view.selected().is_none());
         assert_eq!(view.scroll.value(), 0.0);
         window.close();
@@ -1448,7 +1730,7 @@ mod tests {
             .child(&view.widget)
             .build();
         let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
-        view.set_entries(listing(&wanted, false), false);
+        view.set_entries(listing(&wanted, false), OrderProjection::default(), false);
         window.present();
         view.open_search();
         view.search_entry.set_text("target");
@@ -1490,6 +1772,19 @@ mod tests {
         assert!(cached.weight_bytes() > 100 * size_of::<RemoteEntry>());
         assert!(cached.search.as_ref().unwrap().projection.is_some());
 
+        view.set_loading(true);
+        view.clear();
+        view.restore_displayed(&cached, false);
+        assert!(view.selected().is_none());
+        view.set_loading(false);
+        until(|| view.scroll_target.get().is_none() && (view.scroll.value() - offset).abs() <= 1.0);
+        assert_eq!(view.search_entry.text(), "target");
+        assert_eq!(view.entries.n_items(), 121);
+        assert_eq!(
+            selected_names(),
+            [wanted.clone(), retained.clone(), changed_kind.clone()]
+        );
+
         view.clear();
         view.show_cached(&cached, false);
         assert_eq!(view.entries.n_items(), 121);
@@ -1510,7 +1805,7 @@ mod tests {
         assert!(!activated.get());
 
         // Verification may complete before the cached list allocates.
-        view.refresh_entries(listing(&wanted, true), false);
+        view.refresh_entries(listing(&wanted, true), OrderProjection::default(), false);
         until(|| {
             view.entries.n_items() == 122
                 && view.scroll_target.get().is_none()
@@ -1531,12 +1826,17 @@ mod tests {
         until(|| view.entries.n_items() == 122);
         assert_eq!(view.selected_entries().len(), 1);
 
+        view.set_entries(listing(&wanted, true), OrderProjection::default(), true);
+        assert!(!view.search_bar.is_visible());
+        assert!(view.search_entry.text().is_empty());
+        assert!(!view.entries.is_filtered());
+
         // An old tab's pending scroll restore must not affect a later listing.
         view.show_cached(&cached, false);
         assert!(view.scroll_tick.borrow().is_some());
         view.clear();
         assert!(view.scroll_tick.borrow().is_none());
-        view.set_entries(listing(&wanted, true), true);
+        view.set_entries(listing(&wanted, true), OrderProjection::default(), true);
         until(|| view.scroll_target.get().is_none() && view.scroll.value() == 0.0);
         assert!(view.selected().is_none());
         assert!(!view.search_bar.is_visible());

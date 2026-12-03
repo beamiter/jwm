@@ -46,9 +46,19 @@ closed tabs, and explicit session save/restore work with remote tabs. GTK bookma
 already contain supported remote addresses can open those locations. Within a
 remote tab, enter a relative path or an absolute path on the same server or
 container. To open a local folder there, use the sidebar or `file:///path`.
-Returning to a recently viewed remote tab can show its previous listing while
-the remote directory refreshes. File actions become available after the refresh
-succeeds. The tab restores its name filter, selection, and scroll position.
+Returning to a recently viewed remote directory can show its previous listing,
+name filter, selection, and scroll position immediately, both within a tab
+and when switching tabs. The address bar shows the directory being checked.
+History and file actions update after the server confirms the listing.
+If that check fails or is cancelled, Files restores the previous directory and
+view. The recent-view cache holds up to six views and 24 MiB per window.
+
+Double-click a regular document, press **Enter**, or choose **打开** to open
+it in the desktop's default application. Files verifies the download and
+hands the application a private read-only copy with the original filename.
+Use **取消打开** in the footer to stop preparing the copy. The session runtime
+directory retains up to 128 opened copies, each at most 64 MiB, for the
+desktop login. Use **下载选中文件…** to keep a file in a local folder.
 
 Select a regular file and press **Space** or choose **预览** for a quick
 preview of UTF‑8 text, static PNG, or JPEG. Text previews show the first
@@ -101,6 +111,10 @@ Remote directory sorting and hidden-name indexing run off the GTK thread.
 The list creates row objects as needed, so opening a large folder avoids
 allocating a GTK object for every entry at once. Press **Ctrl+F** to filter the
 current remote folder by name without rereading the server or container.
+Use **视图 → 排序方式** or turn on **显示大小和修改时间** and select a column
+heading to sort by name, size, or modification time. Changing the order reuses
+the loaded listing and keeps the current name filter and selected filenames.
+Folders stay first and missing values sort after known values in each group.
 
 ## Milestones and ship gates
 

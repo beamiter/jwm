@@ -21,10 +21,15 @@ use std::{
     },
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
+const LIST_TOO_LARGE: &str = "Docker 目录列表过大";
+const MTIME_LIMIT: usize = 32;
+// Each original row has at least a kind, a name byte, and three delimiters.
+const LIST_WIRE_LIMIT: usize = LIST_LIMIT + LIST_LIMIT / 5 * (MTIME_LIMIT + 1);
+const INVALID_LIST: &str = "Docker 目录返回了无效的列表";
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -54,23 +59,37 @@ if [ ! -r . ] || [ ! -x . ]; then
     exit 1
 fi
 if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
-    exec find . -maxdepth 1 -mindepth 1 -printf '%y\0%s\0%f\0'
+    exec find . -maxdepth 1 -mindepth 1 -printf '%y\0%s\0%T@\0%f\0'
 fi
 for entry in ./.[!.]* ./..?* ./*; do
-    size=
     if [ -L "$entry" ]; then
         kind=l
     elif [ -d "$entry" ]; then
         kind=d
     elif [ -f "$entry" ]; then
         kind=f
-        size=$(stat -c %s "$entry" 2>/dev/null) || size=
     elif [ -e "$entry" ]; then
         kind=o
     else
         continue
     fi
-    printf '%s\000%s\000%s\000' "$kind" "$size" "${entry#./}" || exit 1
+    size=
+    modified=
+    fields=$(stat -c '%s:%Y' "$entry" 2>/dev/null) || fields=
+    case "$fields" in
+        *:*)
+            if [ "$kind" = f ]; then
+                size=${fields%%:*}
+            fi
+            modified=${fields#*:}
+            ;;
+        *)
+            if [ "$kind" = f ]; then
+                size=$(stat -c %s "$entry" 2>/dev/null) || size=
+            fi
+            ;;
+    esac
+    printf '%s\000%s\000%s\000%s\000' "$kind" "$size" "$modified" "${entry#./}" || exit 1
 done
 "#;
 
@@ -493,7 +512,7 @@ async fn worker<T: Send + 'static>(
 }
 
 fn capture(command: Command, cancel: &gio::Cancellable) -> Result<Vec<u8>, String> {
-    capture_bounded(command, cancel, LIST_LIMIT, "Docker 目录列表过大")
+    capture_bounded(command, cancel, LIST_LIMIT, LIST_TOO_LARGE)
 }
 
 fn capture_bounded(
@@ -549,46 +568,124 @@ fn preview_from(
     Ok(preview)
 }
 
-fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
-    let invalid = || "Docker 目录返回了无效的列表".to_owned();
-    let mut entries = Vec::new();
-    let mut fields = bytes.split_inclusive(|byte| *byte == 0);
-    while let Some(kind) = fields.next() {
-        let size = fields
-            .next()
-            .and_then(|part| part.strip_suffix(&[0]))
-            .ok_or_else(invalid)?;
-        let name = fields
-            .next()
-            .and_then(|part| part.strip_suffix(&[0]))
-            .ok_or_else(invalid)?;
-        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
-            return Err(invalid());
+#[derive(Default)]
+struct Listing {
+    fields: [Vec<u8>; 4],
+    field: usize,
+    original_bytes: usize,
+    wire_bytes: usize,
+    entries: Vec<RemoteEntry>,
+}
+
+impl Listing {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.wire_bytes += bytes.len();
+        if self.wire_bytes > LIST_WIRE_LIMIT {
+            return Err(LIST_TOO_LARGE.into());
         }
-        let kind = match kind {
-            b"d\0" => RemoteEntryKind::Directory,
-            b"f\0" => RemoteEntryKind::File,
-            b"l\0" => RemoteEntryKind::Symlink,
-            [b'b' | b'c' | b'D' | b'o' | b'p' | b's' | b'?', 0] => RemoteEntryKind::Other,
-            _ => return Err(invalid()),
-        };
-        let size = if matches!(kind, RemoteEntryKind::File) && !size.is_empty() {
-            Some(
-                std::str::from_utf8(size)
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .ok_or_else(invalid)?,
-            )
-        } else {
-            None
-        };
-        entries.push(RemoteEntry {
-            name: OsString::from_vec(name.to_vec()),
-            kind,
-            size,
-        });
+        for fragment in bytes.split_inclusive(|byte| *byte == 0) {
+            let (data, done) = match fragment.strip_suffix(&[0]) {
+                Some(data) => (data, true),
+                None => (fragment, false),
+            };
+            let field = &mut self.fields[self.field];
+            if self.field == 2 {
+                // Retain one extra byte to distinguish an invalid oversized
+                // timestamp from a complete timestamp at the limit.
+                let available = MTIME_LIMIT + 1 - field.len();
+                field.extend_from_slice(&data[..data.len().min(available)]);
+            } else {
+                self.original_bytes += fragment.len();
+                if self.original_bytes > LIST_LIMIT {
+                    return Err(LIST_TOO_LARGE.into());
+                }
+                field.extend_from_slice(data);
+            }
+            if done {
+                self.field += 1;
+                if self.field == self.fields.len() {
+                    let name = std::mem::take(&mut self.fields[3]);
+                    self.entries.push(listing_entry(
+                        &self.fields[0],
+                        &self.fields[1],
+                        &self.fields[2],
+                        name,
+                    )?);
+                    self.fields[..3].iter_mut().for_each(Vec::clear);
+                    self.field = 0;
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(entries)
+
+    fn finish(self) -> Result<Vec<RemoteEntry>, String> {
+        if self.field != 0 || !self.fields[0].is_empty() {
+            return Err(INVALID_LIST.into());
+        }
+        Ok(self.entries)
+    }
+}
+
+fn listing_entry(
+    kind: &[u8],
+    size: &[u8],
+    mtime: &[u8],
+    name: Vec<u8>,
+) -> Result<RemoteEntry, String> {
+    if matches!(name.as_slice(), b"" | b"." | b"..") || name.contains(&b'/') {
+        return Err(INVALID_LIST.into());
+    }
+    let kind = match kind {
+        b"d" => RemoteEntryKind::Directory,
+        b"f" => RemoteEntryKind::File,
+        b"l" => RemoteEntryKind::Symlink,
+        [b'b' | b'c' | b'D' | b'o' | b'p' | b's' | b'?'] => RemoteEntryKind::Other,
+        _ => return Err(INVALID_LIST.into()),
+    };
+    let size = if matches!(kind, RemoteEntryKind::File) && !size.is_empty() {
+        Some(
+            std::str::from_utf8(size)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .ok_or(INVALID_LIST)?,
+        )
+    } else {
+        None
+    };
+    Ok(RemoteEntry {
+        name: OsString::from_vec(name),
+        kind,
+        size,
+        modified: parse_modified(mtime),
+    })
+}
+
+fn parse_modified(bytes: &[u8]) -> Option<SystemTime> {
+    if bytes.len() > MTIME_LIMIT {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let seconds = seconds.parse::<i64>().ok()?;
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let precision = fraction.len().min(9);
+    let nanos = fraction
+        .bytes()
+        .take(precision)
+        .fold(0u32, |nanos, digit| nanos * 10 + u32::from(digit - b'0'))
+        * 10u32.pow((9 - precision) as u32);
+    // GNU find prints the signed whole seconds and then the nonnegative
+    // timespec nanoseconds, even for dates before the Unix epoch.
+    if seconds < 0 {
+        let before = Duration::from_secs(seconds.unsigned_abs())
+            .checked_sub(Duration::from_nanos(u64::from(nanos)))?;
+        UNIX_EPOCH.checked_sub(before)
+    } else {
+        UNIX_EPOCH.checked_add(Duration::new(seconds as u64, nanos))
+    }
 }
 
 pub(super) async fn list(
@@ -597,7 +694,11 @@ pub(super) async fn list(
 ) -> Result<Vec<RemoteEntry>, String> {
     let command = exec(location, LIST_SCRIPT, false)?;
     worker(cancel, move |cancel| {
-        parse_listing(&capture(command, cancel)?)
+        let mut listing = Listing::default();
+        run(command, cancel, COMMAND_TIMEOUT, |bytes| {
+            listing.append(bytes)
+        })?;
+        listing.finish()
     })
     .await
 }
@@ -658,10 +759,15 @@ fn download_to(
         TRANSFER_TIMEOUT,
         |frame| {
             match frame {
-                ReadFrame::Length(length) => progress.set_total(length),
+                ReadFrame::Length(length) => {
+                    destination.check_length(length)?;
+                    progress.set_total(length);
+                }
                 ReadFrame::Bytes(bytes) => {
+                    let written = transferred + bytes.len() as u64;
+                    destination.check_length(written)?;
                     file.write_all(bytes).map_err(|error| error.to_string())?;
-                    transferred += bytes.len() as u64;
+                    transferred = written;
                     progress.advance(bytes.len() as u64);
                 }
             }
@@ -1038,6 +1144,7 @@ mod tests {
             name: path.file_name().unwrap().to_owned(),
             kind,
             size,
+            modified: None,
         }
     }
 
@@ -1224,6 +1331,14 @@ mod tests {
         Source::open(&SelectedSource::new(path.to_owned())).unwrap()
     }
 
+    fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
+        let mut listing = Listing::default();
+        for chunk in bytes.chunks(3) {
+            listing.append(chunk)?;
+        }
+        listing.finish()
+    }
+
     #[test]
     fn listing_keeps_linux_names_and_never_evaluates_them() {
         let fixture = Fixture::new();
@@ -1231,13 +1346,22 @@ mod tests {
         let directory = fixture.0.join(raw_directory);
         fs::create_dir(&directory).unwrap();
         let raw_file = OsString::from_vec(b"-dash\n-\xff".to_vec());
-        fs::write(directory.join(&raw_file), b"test").unwrap();
+        let file = directory.join(&raw_file);
+        fs::write(&file, b"test").unwrap();
+        let modified = UNIX_EPOCH - Duration::from_millis(1250);
+        fs::File::open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         fs::create_dir(directory.join("..dots")).unwrap();
         symlink("nowhere", directory.join(".link")).unwrap();
 
         let cancel = gio::Cancellable::new();
         let fallback = format!("find() {{ return 1; }}\n{LIST_SCRIPT}");
-        for script in [LIST_SCRIPT, &fallback] {
+        for (script, expected_modified) in [
+            (LIST_SCRIPT, modified),
+            (fallback.as_str(), UNIX_EPOCH - Duration::from_secs(2)),
+        ] {
             let command = shell_script(script, &directory);
             let entries = parse_listing(&capture(command, &cancel).unwrap()).unwrap();
             assert_eq!(entries.len(), 3);
@@ -1245,33 +1369,71 @@ mod tests {
                 name: raw_file.clone(),
                 kind: RemoteEntryKind::File,
                 size: Some(4),
+                modified: Some(expected_modified),
             }));
-            assert!(entries.contains(&RemoteEntry {
-                name: "..dots".into(),
-                kind: RemoteEntryKind::Directory,
-                size: None,
-            }));
-            assert!(entries.contains(&RemoteEntry {
-                name: ".link".into(),
-                kind: RemoteEntryKind::Symlink,
-                size: None,
-            }));
+            for (name, kind) in [
+                ("..dots", RemoteEntryKind::Directory),
+                (".link", RemoteEntryKind::Symlink),
+            ] {
+                let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+                assert_eq!(entry.kind, kind);
+                assert_eq!(entry.size, None);
+                assert!(entry.modified.is_some());
+            }
         }
     }
 
     #[test]
     fn malformed_or_partial_docker_records_fail() {
         for bytes in [
-            b"f\x001\0missing-end".as_slice(),
-            b"f\x001\0name\0l\0",
-            b"f\0invalid\0name\0",
-            b"d\0\0..\0",
-            b"d\0\0a/b\0",
-            b"X\0\0name\0",
+            b"f\x001\0\0missing-end".as_slice(),
+            b"f\x001\0\0name\0l\0",
+            b"f\0invalid\0\0name\0",
+            b"d\0\0\0..\0",
+            b"d\0\0\0a/b\0",
+            b"X\0\0\0name\0",
         ] {
             assert!(parse_listing(bytes).is_err(), "{bytes:?}");
         }
         assert!(parse_listing(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn listing_preserves_epoch_and_subseconds_when_reported() {
+        let rows = parse_listing(b"f\x001\0-1.9999999990\0before\0d\0\x000\0epoch\0").unwrap();
+        assert_eq!(rows[0].modified, Some(UNIX_EPOCH - Duration::from_nanos(1)));
+        assert_eq!(rows[1].modified, Some(UNIX_EPOCH));
+        let rows =
+            parse_listing(b"d\0\x002.034\0after\0d\0\0invalid\0unknown\0d\0\0\0missing\0").unwrap();
+        assert_eq!(
+            rows[0].modified,
+            Some(UNIX_EPOCH + Duration::from_millis(2034))
+        );
+        assert_eq!(rows[1].modified, None);
+        assert_eq!(rows[2].modified, None);
+        assert!(parse_modified(b"18446744073709551615.2").is_none());
+    }
+
+    #[test]
+    fn timestamp_overhead_does_not_consume_the_original_listing_budget() {
+        let mut listing = Listing {
+            original_bytes: LIST_LIMIT - 5,
+            ..Listing::default()
+        };
+        listing.append(b"d\0\0-1.5\0n\0").unwrap();
+        assert_eq!(listing.original_bytes, LIST_LIMIT);
+        assert_eq!(
+            listing.entries[0].modified,
+            Some(UNIX_EPOCH - Duration::from_millis(500))
+        );
+        assert_eq!(listing.append(b"d\0\0\0x\0").unwrap_err(), LIST_TOO_LARGE);
+
+        let mut listing = Listing::default();
+        listing.append(b"d\0\0").unwrap();
+        listing.append(&[b'1'; MTIME_LIMIT + 100]).unwrap();
+        assert_eq!(listing.fields[2].len(), MTIME_LIMIT + 1);
+        listing.append(b"\0x\0").unwrap();
+        assert_eq!(listing.finish().unwrap()[0].modified, None);
     }
 
     #[test]
@@ -1499,6 +1661,29 @@ stat() {{
         download_to(shell_reader(&source, None), &target, &cancel, &progress).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
         assert_eq!(progress.snapshot(), (7, Some(7)));
+
+        let bounded = fixture.0.join("bounded");
+        let target_with_limit = Target::new(bounded.clone()).with_limit(6);
+        let progress = Progress::new(None);
+        assert!(
+            download_to(
+                shell_reader(&source, None),
+                &target_with_limit,
+                &cancel,
+                &progress
+            )
+            .unwrap_err()
+            .contains("大小上限")
+        );
+        assert_eq!(progress.snapshot(), (0, None));
+        let mut virtual_file = Command::new("sh");
+        virtual_file.args(["-c", "printf '0\n0123456verified\n'"]);
+        assert!(
+            download_to(virtual_file, &target_with_limit, &cancel, &progress)
+                .unwrap_err()
+                .contains("大小上限")
+        );
+        assert!(!bounded.exists());
 
         fs::write(&source, b"replacement").unwrap();
         let conflict = Progress::new(None);

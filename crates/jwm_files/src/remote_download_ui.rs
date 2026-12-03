@@ -1,10 +1,9 @@
 //! Keep accepted remote downloads alive while the browser changes directory.
 
 use crate::{
-    device_release, remote_docker,
-    remote_download::Target,
+    device_release,
+    remote_download::{self, Target},
     remote_location::RemoteLocation,
-    remote_ssh,
     remote_transfer::{Details, Progress, Report},
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -215,14 +214,7 @@ impl Downloader {
                 }
                 let progress = Progress::new(size);
                 let monitor = progress.monitor(&this.progress);
-                let result = match &source {
-                    RemoteLocation::Sftp { .. } => {
-                        remote_ssh::download(&uri, &target, &cancel, &progress).await
-                    }
-                    RemoteLocation::Docker(location) => {
-                        remote_docker::download(location, &target, &cancel, &progress).await
-                    }
-                };
+                let result = remote_download::download(&source, &target, &cancel, &progress).await;
                 drop(monitor);
                 if total == 1 {
                     single_status = Some(match &result {
