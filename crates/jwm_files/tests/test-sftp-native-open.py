@@ -331,6 +331,18 @@ class WaylandEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             native.verify_wayland_input(self.trace(()), "cancel", [b for b in cancel_keys if b != ["space"]])
 
+    def test_reconnect_requires_f5_two_returns_and_distinct_replacement_bytes(self):
+        self.assertNotEqual(len(native.RECONNECTED), len(native.LARGE))
+        self.assertNotEqual(hashlib.sha256(native.RECONNECTED).digest(), hashlib.sha256(native.LARGE).digest())
+        keys = [["ctrl+f"], ["Escape", "Home"], ["Return"], ["F5"],
+                ["ctrl+f"], ["Escape", "Home"], ["Return"]]
+        self.assertTrue(native.verify_wayland_input(self.trace(()), "reconnect", keys)["xdg_toplevel_close"])
+        for drop in ("F5", "Return"):
+            bad_keys = keys.copy()
+            bad_keys.remove([drop])
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace(()), "reconnect", bad_keys)
+
     def test_window_selection_ignores_xwayland_and_other_pids(self):
         exact = {"pid": 42, "app_id": "org.jwm.Files", "name": "JWM Files · real", "id": 2}
         foreign = {**exact, "pid": 41, "id": 3}
