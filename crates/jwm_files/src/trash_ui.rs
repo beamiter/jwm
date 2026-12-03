@@ -22,6 +22,34 @@ const RESTORE_LABEL: &str = "恢复原件";
 
 pub(super) use jwm_file_core::display_native_name as display_path;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOLD_READ: Cell<bool> = const { Cell::new(false) };
+    static TEST_READ_WAITING: Cell<bool> = const { Cell::new(false) };
+    static TEST_READS_STARTED: Cell<usize> = const { Cell::new(0) };
+    static TEST_REFRESHES_QUEUED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn test_hold_read(hold: bool) {
+    TEST_HOLD_READ.set(hold);
+}
+
+#[cfg(test)]
+pub(super) fn test_read_waiting() -> bool {
+    TEST_READ_WAITING.get()
+}
+
+#[cfg(test)]
+pub(super) fn test_reads_started() -> usize {
+    TEST_READS_STARTED.get()
+}
+
+#[cfg(test)]
+pub(super) fn test_refreshes_queued() -> usize {
+    TEST_REFRESHES_QUEUED.get()
+}
+
 struct Rows {
     labels: Vec<String>,
     entries: Vec<Arc<HomeTrashEntry>>,
@@ -85,6 +113,8 @@ struct View {
     entries: RefCell<Vec<Arc<HomeTrashEntry>>>,
     confirming: Cell<bool>,
     needs_refresh: Cell<bool>,
+    reading: Cell<bool>,
+    refresh_queued: Cell<bool>,
     running: RefCell<Option<Cancellation>>,
     busy: Rc<Cell<bool>>,
     source: TrashSource,
@@ -544,6 +574,24 @@ impl View {
         });
     }
 
+    fn request_refresh(self: &Rc<Self>) {
+        // Only this view's read can defer its own refresh. The shared busy
+        // flag also covers writes, restore preparation, and sibling views.
+        if self.reading.get()
+            && !self.confirming.get()
+            && !crate::device_release::is_preparing(&self.storage_path())
+        {
+            self.refresh_queued.set(true);
+            #[cfg(test)]
+            TEST_REFRESHES_QUEUED.set(TEST_REFRESHES_QUEUED.get() + 1);
+            if let Some(status) = self.status.upgrade() {
+                status.set_text("正在读取回收站… 完成后将从第一批刷新。");
+            }
+            return;
+        }
+        self.read_page(false);
+    }
+
     fn read_page(self: &Rc<Self>, next: bool) {
         let Some(status) = self.status.upgrade() else {
             return;
@@ -609,13 +657,32 @@ impl View {
             return;
         }
         self.busy.set(true);
+        self.reading.set(true);
         self.needs_refresh.set(true);
         self.running.replace(Some(cancel));
+        #[cfg(test)]
+        TEST_READS_STARTED.set(TEST_READS_STARTED.get() + 1);
         self.update_controls();
         status.set_text("正在读取回收站…");
         let view = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = receive.await;
+            #[cfg(test)]
+            if TEST_HOLD_READ.get() {
+                TEST_READ_WAITING.set(true);
+                while TEST_HOLD_READ.get()
+                    && view
+                        .running
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|cancel| cancel.check().is_ok())
+                {
+                    glib::timeout_future(std::time::Duration::from_millis(4)).await;
+                }
+                TEST_READ_WAITING.set(false);
+            }
+            view.reading.set(false);
+            let refresh_again = view.refresh_queued.replace(false) && matches!(&result, Ok(Ok(_)));
             view.busy.set(false);
             let active = view
                 .running
@@ -643,6 +710,9 @@ impl View {
                 }
                 Ok(Err(error)) => status.set_text(&format!("无法继续读取，请刷新：{error}")),
                 Err(_) => status.set_text("回收站读取未返回结果。"),
+            }
+            if refresh_again {
+                view.read_page(false);
             }
             view.update_controls();
         });
@@ -1007,6 +1077,8 @@ fn show_panel(
         entries: RefCell::new(Vec::new()),
         confirming: Cell::new(false),
         needs_refresh: Cell::new(false),
+        reading: Cell::new(false),
+        refresh_queued: Cell::new(false),
         running: RefCell::new(None),
         busy,
         source,
@@ -1067,7 +1139,7 @@ fn show_panel(
             if key == gtk::gdk::Key::F5
                 && (modifiers & gtk::accelerator_get_default_mod_mask()).is_empty()
             {
-                view.read_page(false);
+                view.request_refresh();
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -1077,7 +1149,7 @@ fn show_panel(
     window.add_controller(keys);
     refresh.connect_clicked({
         let view = view.clone();
-        move |_| view.read_page(false)
+        move |_| view.request_refresh()
     });
     next.connect_clicked({
         let view = view.clone();

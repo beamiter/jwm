@@ -314,9 +314,75 @@ fn native_trash_undo_locates_verified_restored_originals() {
             4,
             "refresh must not write operation records"
         );
-        fs::remove_file(metadata).unwrap();
-        fs::remove_file(payload).unwrap();
+        fs::remove_file(&metadata).unwrap();
+        fs::remove_file(&payload).unwrap();
+        xdo(&["key", "--clearmodifiers", "F5"]);
+        until(
+            || rows.n_items() == 4,
+            "the external item is absent again before the held read",
+        );
+        let reads = crate::trash_ui::test_reads_started();
+        crate::trash_ui::test_hold_read(true);
+        xdo(&["key", "--clearmodifiers", "F5"]);
+        until(crate::trash_ui::test_read_waiting, "read completion is held");
+        fs::write(&payload, b"held read refresh payload").unwrap();
+        fs::write(
+            &metadata,
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-01-01T00:00:00\n",
+                source.join(marker).display()
+            ),
+        )
+        .unwrap();
+        let queued_status = |count| {
+            crate::trash_ui::test_refreshes_queued() == count
+                && descendants(&panel.clone().upcast()).into_iter().any(|w| {
+                    w.downcast::<gtk::Label>()
+                        .is_ok_and(|label| label.text().contains("完成后将从第一批刷新"))
+                })
+        };
+        let queued = crate::trash_ui::test_refreshes_queued();
+        for _ in 0..10 {
+            xdo(&["key", "--clearmodifiers", "F5"]);
+        }
+        until(
+            || queued_status(queued + 10),
+            "repeated native F5 is visibly queued during the one held read",
+        );
+        assert_eq!(rows.n_items(), 4);
+        assert_eq!(crate::trash_ui::test_reads_started(), reads + 1);
+        crate::trash_ui::test_hold_read(false);
+        until(
+            || rows.n_items() == 5,
+            "deferred refresh finds the exact file created after the held read",
+        );
+        assert_eq!(crate::trash_ui::test_reads_started(), reads + 2);
+        assert_eq!(fs::read(&payload).unwrap(), b"held read refresh payload");
+        assert!(!source.join(marker).exists());
+        assert_eq!(records().len(), 4);
+        fs::remove_file(&metadata).unwrap();
+        fs::remove_file(&payload).unwrap();
+
+        let reads = crate::trash_ui::test_reads_started();
+        crate::trash_ui::test_hold_read(true);
+        xdo(&["key", "--clearmodifiers", "F5"]);
+        until(crate::trash_ui::test_read_waiting, "closing read is held");
+        let queued = crate::trash_ui::test_refreshes_queued();
+        xdo(&["key", "--clearmodifiers", "F5"]);
+        until(
+            || queued_status(queued + 1),
+            "follow-up is queued before window close",
+        );
         panel.close();
+        crate::trash_ui::test_hold_read(false);
+        until(
+            || !crate::trash_ui::test_read_waiting(),
+            "closed panel releases the held read",
+        );
+        assert_eq!(crate::trash_ui::test_reads_started(), reads + 1);
+        println!(
+            "files-trash-refresh-busy-x11-v1 repeated=10 followups=1 close_followups=0"
+        );
         println!(
             "files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true"
         );
