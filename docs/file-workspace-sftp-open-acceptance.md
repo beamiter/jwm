@@ -16,8 +16,9 @@ The corrected candidate also incorporates the subsequent search-preview commit
 
 The executable is `crates/jwm_files/tests/sftp-native-open.py`. It launches the
 ordinary `jwm-files` binary against an ephemeral real OpenSSH SFTP server. Native
-X11 keyboard events perform selection and activation, AT-SPI independently
-observes the exact GTK row and controls, and a private GIO default text handler
+keyboard events perform selection and activation (XTEST in Xvfb by default;
+Wayland virtual-keyboard input in a separate headless Sway session with
+`--display wayland`). AT-SPI independently observes the exact GTK row and controls, and a private GIO default text handler
 records the actual local document it receives. No product-only test opening
 route or fake SFTP provider is used.
 
@@ -53,7 +54,7 @@ existing noninteractive sudo support for its ephemeral OpenSSH daemon. Do not se
 that variable to bypass the guard on a working desktop.
 
 Each case uses separate temporary HOME and XDG config/data/cache/state/runtime
-directories, a fresh D-Bus session and Xvfb display. The text/plain association is
+directories, a fresh D-Bus session and an owned Xvfb or headless Sway display. The text/plain association is
 written only inside that private configuration. The fixture generates fresh SSH
 host and client keys, writes an isolated known-hosts file for that host key,
 disables interactive credentials and forwarding, and binds only loopback. GVfs
@@ -71,7 +72,11 @@ case names belong in the evidence filenames, not in the temporary runtime path.
 Native dependencies match `.github/workflows/files-sftp-native.yml`: GTK4 build
 dependencies, OpenSSH client/server, GVfs SFTP support, Xvfb, xauth, xdotool, D-Bus,
 AT-SPI, system Python GI bindings, and desktop-file-utils. The locked Rust build
-uses toolchain 1.92.0.
+uses toolchain 1.92.0. The Wayland case also requires Sway and wtype. It disables
+XWayland, rejects inherited display sockets, validates the private socket peer,
+checks the exact GTK process and focused Wayland window, and requires genuine
+`wl_keyboard` presses and an `xdg_toplevel.close` event in the Files client trace.
+The separate upload and original compatibility checks still exercise X11 only.
 
 ## Commands
 
@@ -91,6 +96,9 @@ cargo build --locked
 /usr/bin/python3 tests/sftp-native-open.py \
   --binary "$PWD/target/debug/jwm-files" \
   --output "$RUNNER_TEMP/files-sftp-lifecycle"
+/usr/bin/python3 tests/sftp-native-open.py \
+  --binary "$PWD/target/debug/jwm-files" --display wayland \
+  --output "$RUNNER_TEMP/files-sftp-lifecycle-wayland"
 ```
 
 The existing compatibility checks remain executable:
@@ -107,7 +115,8 @@ checks prerequisites without opening a display and exits 2 when blocked.
 The workflow runs on relevant master changes, pull requests, manual dispatch, and
 `ci/files-sftp-lifecycle-*` candidate branches. Candidate branches allow the exact
 commit to earn its native receipt before master advances. Evidence and diagnostic
-logs are uploaded as `files-sftp-lifecycle`, including when a native case fails.
+logs are uploaded as `files-sftp-lifecycle` (X11) and
+`files-sftp-lifecycle-wayland`, including when a native case fails.
 The artifact has a 14-day retention window; the repository validation record
 preserves the observed outcome and immutable run/commit links.
 
@@ -144,7 +153,9 @@ Python checks, hosted Rust checks, and actual native SFTP outcomes. An absent
 prerequisite or an unexecuted native case is never counted as a pass.
 
 These cases validate the actual GTK4 X11/GVfs/OpenSSH path on the named CI runner.
-They do not establish Wayland behavior, interoperability with every SFTP server,
+This cited X11 run does not establish Wayland behavior. Inspect the separate
+Wayland artifact for that backend. Neither isolated path demonstrates
+interoperability with every SFTP server,
 internet packet-loss performance, desktop-application rendering, or crash/reboot
 recovery. The receipt handler proves default-app dispatch and file contents; it is
 not a full editor. No performance claim is inferred from the deliberately

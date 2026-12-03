@@ -43,7 +43,11 @@ permissions:
 
 jobs:
   sftp-open:
-    name: GTK4 SFTP document lifecycle and safe paste
+    name: GTK4 SFTP document lifecycle (${{ matrix.display }})
+    strategy:
+      fail-fast: false
+      matrix:
+        display: [x11, wayland]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -61,6 +65,9 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi desktop-file-utils gvfs gvfs-backends openssh-server
           sudo install -d -m 0755 /run/sshd
+      - name: Install headless native Wayland input dependencies
+        if: matrix.display == 'wayland'
+        run: bash scripts/ci-install-deps.sh sway wtype
       - name: Build Files
         working-directory: crates/jwm_files
         run: |
@@ -71,23 +78,27 @@ jobs:
           cargo test --locked remote_open_storage::tests
           cargo build --locked
       - name: Test native SFTP document open with a private default application
+        if: matrix.display == 'x11'
         working-directory: crates/jwm_files
         run: /usr/bin/python3 tests/docker-native-open.py --sftp "$PWD/target/debug/jwm-files"
       - name: Test native SFTP clipboard upload without replacing a same-name file
+        if: matrix.display == 'x11'
         working-directory: crates/jwm_files
         run: /usr/bin/python3 tests/docker-native-open.py --sftp-upload "$PWD/target/debug/jwm-files"
       - name: Verify exact SFTP open, cancellation, disconnect and cleanup
         working-directory: crates/jwm_files
         timeout-minutes: 7
+        env:
+          DISPLAY_MODE: ${{ matrix.display }}
         run: |
           /usr/bin/python3 tests/sftp-native-open.py \
-            --binary "$PWD/target/debug/jwm-files" \
+            --binary "$PWD/target/debug/jwm-files" --display "$DISPLAY_MODE" \
             --output "$RUNNER_TEMP/files-sftp-lifecycle"
       - name: Upload SFTP lifecycle receipts and diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: files-sftp-lifecycle
+          name: ${{ matrix.display == 'x11' && 'files-sftp-lifecycle' || 'files-sftp-lifecycle-wayland' }}
           path: ${{ runner.temp }}/files-sftp-lifecycle
           if-no-files-found: ignore
           retention-days: 14
