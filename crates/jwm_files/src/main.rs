@@ -83,6 +83,7 @@ mod remote_docker;
 mod remote_download;
 mod remote_download_ui;
 mod remote_location;
+mod remote_preview_ui;
 mod remote_row_model;
 mod remote_ssh;
 mod remote_transfer;
@@ -2107,7 +2108,6 @@ fn open_window_for_tabs(
         &copy_status,
     );
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
-    preview_ui::install(&window, &state, &selection, &views, &status);
     device_release::register(
         &window,
         &state,
@@ -2121,7 +2121,6 @@ fn open_window_for_tabs(
             copy_buffer,
         },
     );
-    properties_ui::install(&window, &state, &selection, &status);
     let reveal_pending = Rc::new(RefCell::new(None::<(ScanId, RevealRequest)>));
     let reveal_in_flight = Rc::new(Cell::new(0usize));
     let submit_reveal = {
@@ -2273,6 +2272,8 @@ fn open_window_for_tabs(
         },
     );
     let remote_writer = remote_write_ui::Writer::install(&window, &footer, &remote);
+    preview_ui::install(&window, &state, &selection, &views, &status, &remote);
+    properties_ui::install(&window, &state, &selection, &status, &remote);
     copy_ui::install(
         &window,
         &file_actions,

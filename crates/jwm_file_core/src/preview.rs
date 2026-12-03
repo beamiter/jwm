@@ -72,7 +72,7 @@ impl PreviewSource {
     }
 
     pub fn read_text(self, cancel: &Cancellation) -> Result<TextPreview, PreviewError> {
-        decode(self.read(TEXT_PREVIEW_LIMIT, cancel)?)
+        decode_preview_text(self.read(TEXT_PREVIEW_LIMIT, cancel)?)
     }
 
     pub fn image_disk_cache(&self) -> Option<ImageDiskCache> {
@@ -217,7 +217,9 @@ fn io_error(error: Errno) -> PreviewError {
     PreviewError::Io(error.into())
 }
 
-fn decode(mut bytes: Vec<u8>) -> Result<TextPreview, PreviewError> {
+/// Decode a UTF-8 preview prefix. Read up to `TEXT_PREVIEW_LIMIT + 1` bytes
+/// to distinguish a complete prefix from a truncated file.
+pub fn decode_preview_text(mut bytes: Vec<u8>) -> Result<TextPreview, PreviewError> {
     let truncated = bytes.len() > TEXT_PREVIEW_LIMIT;
     bytes.truncate(TEXT_PREVIEW_LIMIT);
     if bytes
@@ -405,14 +407,17 @@ mod tests {
     fn text_preview_bounds_input_and_drops_only_truncated_utf8_tail() {
         let mut content = vec![b'a'; TEXT_PREVIEW_LIMIT - 1];
         content.extend("你好".as_bytes());
-        let preview = decode(content).unwrap();
+        let preview = decode_preview_text(content).unwrap();
         assert!(preview.truncated);
         assert_eq!(preview.text.len(), TEXT_PREVIEW_LIMIT - 1);
-        assert!(matches!(decode(vec![0, b'a']), Err(PreviewError::NotText)));
-        assert!(matches!(decode(vec![0xff]), Err(PreviewError::NotText)));
-        assert!(matches!(decode(vec![0xe4]), Err(PreviewError::NotText)));
+        for bytes in [vec![0, b'a'], vec![0xff], vec![0xe4]] {
+            assert!(matches!(
+                decode_preview_text(bytes),
+                Err(PreviewError::NotText)
+            ));
+        }
         assert_eq!(
-            decode("Markdown # title".into()).unwrap().text,
+            decode_preview_text("Markdown # title".into()).unwrap().text,
             "Markdown # title"
         );
     }

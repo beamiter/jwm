@@ -11,10 +11,13 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     io::{Read, Write},
     path::Component,
+    time::Duration,
 };
 
 const ATTRIBUTES: &str = "standard::name,standard::type,standard::size";
 const BATCH_SIZE: i32 = 128;
+const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn wait_for<T>(
     start: impl FnOnce(oneshot::Sender<Result<T, glib::Error>>),
@@ -147,6 +150,90 @@ pub(super) async fn list(
     result.map_err(error_message)
 }
 
+fn read_preview_on_worker(
+    uri: &str,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(uri);
+    let info = source
+        .query_info(
+            "standard::type",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )
+        .map_err(error_message)?;
+    if info.file_type() != gio::FileType::Regular {
+        return Err("只能预览普通文件。".into());
+    }
+
+    let stream = source.read(Some(cancel)).map_err(error_message)?;
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 64 * 1024];
+        while bytes.len() < byte_limit {
+            let count = (byte_limit - bytes.len()).min(buffer.len());
+            let read = stream
+                .read(&mut buffer[..count], Some(cancel))
+                .map_err(error_message)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        Ok::<_, String>(bytes)
+    })();
+    let closed = stream.close(Some(cancel));
+    let bytes = result?;
+    closed.map_err(error_message)?;
+    check_cancel(cancel)?;
+    Ok(bytes)
+}
+
+struct PreviewRequest<'a> {
+    caller: &'a gio::Cancellable,
+    handler: Option<gio::CancelledHandlerId>,
+    cancellable: gio::Cancellable,
+}
+
+impl Drop for PreviewRequest<'_> {
+    fn drop(&mut self) {
+        self.cancellable.cancel();
+        if let Some(handler) = self.handler.take() {
+            self.caller.disconnect_cancelled(handler);
+        }
+    }
+}
+
+pub(super) async fn read_preview(
+    uri: &str,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if byte_limit > PREVIEW_LIMIT {
+        return Err("SFTP 预览请求超出字节限制".into());
+    }
+    let cancellable = gio::Cancellable::new();
+    let request = PreviewRequest {
+        caller: cancel,
+        handler: cancel.connect_cancelled({
+            let cancellable = cancellable.clone();
+            move |_| cancellable.cancel()
+        }),
+        cancellable,
+    };
+    let uri = uri.to_owned();
+    glib::future_with_timeout(
+        PREVIEW_TIMEOUT,
+        worker(&request.cancellable, move |cancel| {
+            read_preview_on_worker(&uri, byte_limit, cancel)
+        }),
+    )
+    .await
+    .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
+}
+
 fn download_on_worker(
     uri: &str,
     destination: &Target,
@@ -208,10 +295,10 @@ pub(super) async fn download(
     .await
 }
 
-async fn worker(
+async fn worker<T: Send + 'static>(
     cancel: &gio::Cancellable,
-    work: impl FnOnce(&gio::Cancellable) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+    work: impl FnOnce(&gio::Cancellable) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (send, receive) = oneshot::channel();
     let cancel = cancel.clone();
     std::thread::Builder::new()
@@ -376,6 +463,25 @@ mod tests {
         path::{Path, PathBuf},
     };
 
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "jwm-files-sftp-test-{}",
+                glib::uuid_string_random()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn entry_preserves_names_and_classifies_sizes() {
         let info = gio::FileInfo::new();
@@ -402,18 +508,7 @@ mod tests {
 
     #[test]
     fn transfer_progress_counts_payload_and_refines_its_total() {
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let fixture = Fixture(std::env::temp_dir().join(format!(
-            "jwm-files-sftp-test-{}",
-            glib::uuid_string_random()
-        )));
-        fs::create_dir(&fixture.0).unwrap();
+        let fixture = Fixture::new();
         let upload_path = fixture.0.join("local % source");
         let remote_path = fixture.0.join("remote % destination");
         let download_path = fixture.0.join("downloaded bytes");
@@ -439,5 +534,52 @@ mod tests {
         assert!(download_on_worker(uri.as_str(), &target, &cancel, &collision).is_err());
         assert_eq!(collision.snapshot(), (0, Some(amount)));
         assert_eq!(fs::read(&download_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn preview_reads_a_bounded_regular_prefix_and_honors_cancellation() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join(OsStr::from_bytes(b"-preview-\xff\n"));
+        let bytes = (0..=255).collect::<Vec<u8>>().repeat(513);
+        fs::write(&source, &bytes).unwrap();
+        let link = fixture.0.join("link");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let uri = |path: &Path| gio::File::for_path(path).uri();
+        let cancel = gio::Cancellable::new();
+        let limit = 64 * 1024 + 1;
+
+        glib::MainContext::new().block_on(async {
+            assert_eq!(
+                read_preview(&uri(&source), limit, &cancel).await.unwrap(),
+                bytes[..limit]
+            );
+            assert_eq!(
+                read_preview(&uri(&source), bytes.len() + 1, &cancel)
+                    .await
+                    .unwrap(),
+                bytes
+            );
+            assert!(
+                read_preview(&uri(&source), 0, &cancel)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                read_preview(&uri(&source), PREVIEW_LIMIT + 1, &cancel)
+                    .await
+                    .is_err()
+            );
+            assert!(read_preview(&uri(&link), limit, &cancel).await.is_err());
+            assert!(
+                read_preview(&uri(&fixture.0), limit, &cancel)
+                    .await
+                    .is_err()
+            );
+            cancel.cancel();
+            assert!(read_preview(&uri(&source), limit, &cancel).await.is_err());
+        });
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
 }

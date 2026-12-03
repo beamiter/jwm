@@ -23,6 +23,7 @@ use std::{
 };
 
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
+const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -74,6 +75,14 @@ if [ -L "$path" ] || [ ! -f "$path" ]; then
     exit 1
 fi
 exec cat "$path"
+"#;
+
+const PREVIEW_SCRIPT: &str = r#"
+if [ -L "$path" ] || [ ! -f "$path" ]; then
+    printf '%s\n' 'Only regular files can be previewed' >&2
+    exit 1
+fi
+exec head -c "$2" -- "$path"
 "#;
 
 const UPLOAD_SCRIPT: &str = r#"
@@ -451,15 +460,40 @@ async fn worker<T: Send + 'static>(
 }
 
 fn capture(command: Command, cancel: &gio::Cancellable) -> Result<Vec<u8>, String> {
+    capture_bounded(command, cancel, LIST_LIMIT, "Docker 目录列表过大")
+}
+
+fn capture_bounded(
+    command: Command,
+    cancel: &gio::Cancellable,
+    limit: usize,
+    overflow: &str,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     run(command, cancel, COMMAND_TIMEOUT, |chunk| {
-        if bytes.len() + chunk.len() > LIST_LIMIT {
-            return Err("Docker 目录列表过大".into());
+        if chunk.len() > limit - bytes.len() {
+            return Err(overflow.into());
         }
         bytes.extend_from_slice(chunk);
         Ok(())
     })?;
     Ok(bytes)
+}
+
+pub(super) async fn read_preview(
+    location: &DockerLocation,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if byte_limit > PREVIEW_LIMIT {
+        return Err("Docker 预览请求超出字节限制".into());
+    }
+    let mut command = exec(location, PREVIEW_SCRIPT, false)?;
+    command.arg(byte_limit.to_string());
+    worker(cancel, move |cancel| {
+        capture_bounded(command, cancel, byte_limit, "Docker 预览响应超出字节限制")
+    })
+    .await
 }
 
 fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
@@ -814,6 +848,42 @@ mod tests {
             assert!(parse_listing(bytes).is_err(), "{bytes:?}");
         }
         assert!(parse_listing(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_reads_exact_native_prefix_and_refuses_links_and_overflow() {
+        let fixture = Fixture::new();
+        let source = fixture
+            .0
+            .join(OsString::from_vec(b"-preview-'\xff\n".to_vec()));
+        let bytes = (0..=255).collect::<Vec<u8>>().repeat(513);
+        fs::write(&source, &bytes).unwrap();
+        let link = fixture.0.join("link");
+        symlink(&source, &link).unwrap();
+        let cancel = gio::Cancellable::new();
+        let preview = |path: &Path, limit: usize| {
+            let mut command = shell_script(PREVIEW_SCRIPT, path);
+            command.arg(limit.to_string());
+            capture_bounded(command, &cancel, limit, "preview overflow")
+        };
+
+        let limit = 64 * 1024 + 1;
+        assert_eq!(preview(&source, limit).unwrap(), bytes[..limit]);
+        assert_eq!(preview(&source, bytes.len() + 1).unwrap(), bytes);
+        assert!(preview(&source, 0).unwrap().is_empty());
+        assert!(preview(&link, limit).is_err());
+        assert!(preview(&fixture.0, limit).is_err());
+
+        let mut overproduces = Command::new("sh");
+        overproduces.args(["-c", "printf too-much"]);
+        assert_eq!(
+            capture_bounded(overproduces, &cancel, 2, "preview overflow").unwrap_err(),
+            "preview overflow"
+        );
+        cancel.cancel();
+        assert!(preview(&source, limit).is_err());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
 
     #[test]

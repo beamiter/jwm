@@ -1,12 +1,13 @@
 use crate::{
+    drop_copy_ui::FolderRowTargets,
     remote_location::{RemoteEntry, RemoteEntryKind},
     remote_row_model::{Projection, RemoteRowModel, Snapshot, is_hidden},
     selection::positions,
 };
-use gtk4::{self as gtk, gio, glib, prelude::*};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -59,9 +60,38 @@ enum Listing {
     Verified,
 }
 
+struct ContextRow {
+    item: glib::WeakRef<gtk::ListItem>,
+    bound: glib::Object,
+    position: u32,
+}
+
+impl ContextRow {
+    fn matches(&self, view: &RemoteView) -> bool {
+        self.item.upgrade().is_some_and(|item| {
+            item.position() == self.position
+                && item.item().as_ref() == Some(&self.bound)
+                && item
+                    .child()
+                    .is_some_and(|child| child.is_mapped() && child.is_ancestor(&view.list))
+                && view.entries.item(self.position).as_ref() == Some(&self.bound)
+        })
+    }
+}
+
+#[derive(Default)]
+struct ContextMenu {
+    popup: Option<gtk::PopoverMenu>,
+    row: Option<ContextRow>,
+    generation: u64,
+}
+
 pub(super) struct RemoteView {
     pub(super) widget: gtk::Box,
     list: gtk::ListView,
+    pane: gtk::Overlay,
+    rows: Rc<FolderRowTargets>,
+    context: RefCell<ContextMenu>,
     entries: RemoteRowModel,
     selection: gtk::MultiSelection,
     listing: Cell<Listing>,
@@ -83,6 +113,11 @@ impl Drop for RemoteView {
     fn drop(&mut self) {
         self.cancel_search();
         self.cancel_scroll();
+        if let Some(popup) = self.context.get_mut().popup.take()
+            && popup.parent().is_some()
+        {
+            popup.unparent();
+        }
     }
 }
 
@@ -90,7 +125,7 @@ impl RemoteView {
     pub(super) fn new() -> Rc<Self> {
         let entries = RemoteRowModel::new();
         let selection = gtk::MultiSelection::new(Some(entries.clone()));
-        let list = gtk::ListView::new(Some(selection.clone()), Some(row_factory()));
+        let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
         list.set_widget_name("jwm-files-remote-list");
         crate::browser_chrome::accessible_text(&list, "远程目录", None);
 
@@ -155,6 +190,9 @@ impl RemoteView {
         let this = Rc::new(Self {
             widget,
             list,
+            pane,
+            rows: Rc::new(FolderRowTargets::default()),
+            context: RefCell::new(ContextMenu::default()),
             entries,
             selection,
             listing: Cell::new(Listing::Unavailable),
@@ -171,7 +209,10 @@ impl RemoteView {
             spinner,
             cancel,
         });
+        this.list
+            .set_factory(Some(&row_factory(this.rows.clone(), Rc::downgrade(&this))));
         this.install_search(&search_close);
+        this.install_context();
         this
     }
 
@@ -233,6 +274,7 @@ impl RemoteView {
         listing: Listing,
         projection: Option<Arc<Projection>>,
     ) {
+        self.close_context();
         self.listing.set(listing);
         self.selection.unselect_all();
         self.entries.replace(snapshot, show_hidden, projection);
@@ -265,11 +307,15 @@ impl RemoteView {
     pub(super) fn mark_stale(&self) {
         if self.has_listing() {
             self.listing.set(Listing::Cached);
+            self.close_context();
         }
     }
 
     pub(super) fn set_loading(&self, loading: bool) {
         self.loading.set_visible(loading);
+        if loading {
+            self.close_context();
+        }
         self.spinner.set_spinning(loading);
         self.update_empty();
     }
@@ -326,6 +372,269 @@ impl RemoteView {
         self.search_entry.grab_focus();
     }
 
+    fn install_context(self: &Rc<Self>) {
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(view) = weak.upgrade().filter(|view| view.can_activate()) else {
+                return;
+            };
+            let list = view.list.upcast_ref::<gtk::Widget>();
+            let item = view
+                .pane
+                .compute_point(list, &gtk::graphene::Point::new(x as f32, y as f32))
+                .and_then(|point| {
+                    list.pick(point.x() as f64, point.y() as f64, gtk::PickFlags::DEFAULT)
+                })
+                .and_then(|hit| view.rows.for_widget(list, &hit));
+            let row = match item {
+                Some(ref item) => {
+                    let Some(row) = view.context_row(item) else {
+                        return;
+                    };
+                    if !view.selection.is_selected(row.position) {
+                        view.selection.select_item(row.position, true);
+                    }
+                    Some(row)
+                }
+                None => None,
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            view.focus();
+            view.show_context(
+                row.is_some(),
+                row,
+                gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+            );
+        });
+        self.pane.add_controller(click);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(view) = weak.upgrade().filter(|view| view.can_activate()) else {
+                return glib::Propagation::Proceed;
+            };
+            let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+            if (key == gdk::Key::Menu && modifiers.is_empty())
+                || (key == gdk::Key::F10 && modifiers == gdk::ModifierType::SHIFT_MASK)
+            {
+                view.keyboard_context();
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::space
+                && modifiers.is_empty()
+                && view.list.activate_action("win.quick-preview", None).is_ok()
+            {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.list.add_controller(keys);
+
+        self.pane.connect_unmap({
+            let weak = Rc::downgrade(self);
+            move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.close_context();
+                }
+            }
+        });
+        self.selection.connect_selection_changed({
+            let weak = Rc::downgrade(self);
+            move |_, _, _| {
+                if let Some(view) = weak.upgrade() {
+                    view.close_context();
+                }
+            }
+        });
+        self.scroll.connect_value_changed({
+            let weak = Rc::downgrade(self);
+            move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.close_context();
+                }
+            }
+        });
+    }
+
+    fn context_row(&self, item: &gtk::ListItem) -> Option<ContextRow> {
+        let row = ContextRow {
+            item: item.downgrade(),
+            bound: item.item()?,
+            position: item.position(),
+        };
+        row.matches(self).then_some(row)
+    }
+
+    fn keyboard_context(self: &Rc<Self>) {
+        let list = self.list.upcast_ref::<gtk::Widget>();
+        let selection = self.selection.selection();
+        let item = self
+            .list
+            .root()
+            .and_then(|root| root.focus())
+            .and_then(|focus| self.rows.for_widget(list, &focus))
+            .filter(|item| selection.is_empty() || selection.contains(item.position()))
+            .or_else(|| self.rows.realized_position(list, selection.minimum()));
+        let row = item.as_ref().and_then(|item| self.context_row(item));
+        if selection.is_empty()
+            && let Some(row) = &row
+        {
+            self.selection.select_item(row.position, true);
+        }
+        let anchor = item
+            .and_then(|item| item.child()?.compute_bounds(&self.pane))
+            .map_or_else(
+                || gdk::Rectangle::new(8, 8, 1, 1),
+                |bounds| gdk::Rectangle::new(bounds.x() as i32, bounds.y() as i32, 1, 1),
+            );
+        self.show_context(!self.selection.selection().is_empty(), row, anchor);
+    }
+
+    fn show_context(self: &Rc<Self>, rows: bool, row: Option<ContextRow>, anchor: gdk::Rectangle) {
+        self.close_context();
+        if !self.can_activate()
+            || !self.list.is_mapped()
+            || row.as_ref().is_some_and(|row| !row.matches(self))
+        {
+            return;
+        }
+        let selected = self.selection.selection().copy();
+        let commands = if rows {
+            let count = selected.size();
+            let single = (count == 1)
+                .then(|| {
+                    self.entries
+                        .entry(selected.minimum())
+                        .map(|entry| entry.kind)
+                })
+                .flatten();
+            let large = count > jwm_file_core::COPY_BATCH_LIMIT as u64;
+            let regular = count != 0
+                && !large
+                && positions(&selected).all(|position| {
+                    self.entries
+                        .entry(position)
+                        .is_some_and(|entry| entry.kind == RemoteEntryKind::File)
+                });
+            // A large download is validated on activation. Clipboard batches
+            // are bounded, and opening the menu needn't scan the whole list.
+            row_commands(single, regular || large, regular)
+        } else {
+            folder_commands()
+        };
+        let popup = self.context_popup();
+        let generation = {
+            let mut context = self.context.borrow_mut();
+            context.row = row;
+            context.generation
+        };
+        let menu = gio::Menu::new();
+        let actions = gio::SimpleActionGroup::new();
+        for section in commands {
+            let items = gio::Menu::new();
+            for (name, label) in section {
+                items.append(Some(label), Some(&format!("remote-menu.{name}")));
+                let action = gio::SimpleAction::new(name, None);
+                let (weak, selected) = (Rc::downgrade(self), selected.clone());
+                action.connect_activate(move |_, _| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let valid = {
+                        let context = view.context.borrow();
+                        context.generation == generation
+                            && context.row.as_ref().is_none_or(|row| row.matches(&view))
+                    };
+                    if !valid || !view.context_is_current(&selected) {
+                        return;
+                    }
+                    view.close_context();
+                    view.focus();
+                    if view.context.borrow().generation == generation.wrapping_add(1)
+                        && view.context_is_current(&selected)
+                    {
+                        let _ = view.list.activate_action(&format!("win.{name}"), None);
+                    }
+                });
+                actions.add_action(&action);
+            }
+            menu.append_section(None, &items);
+        }
+        popup.insert_action_group("remote-menu", Some(&actions));
+        popup.set_menu_model(Some(&menu));
+        popup.set_pointing_to(Some(&anchor));
+        popup.popup();
+    }
+
+    fn context_is_current(&self, selected: &gtk::Bitset) -> bool {
+        self.can_activate() && self.list.is_mapped() && selected.equals(&self.selection.selection())
+    }
+
+    fn context_popup(self: &Rc<Self>) -> gtk::PopoverMenu {
+        if let Some(popup) = self.context.borrow().popup.as_ref() {
+            return popup.clone();
+        }
+        let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+        popup.set_widget_name("jwm-files-remote-context-menu");
+        popup.set_parent(&self.pane);
+        let weak = Rc::downgrade(self);
+        popup.connect_closed(move |_| {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let generation = view.context.borrow().generation;
+            let weak = weak.clone();
+            // GTK can close the menu before it dispatches the clicked action.
+            glib::idle_add_local_once(move || {
+                if let Some(view) = weak.upgrade() {
+                    let context = view.context.borrow();
+                    let cleared = context.generation == generation
+                        && context
+                            .popup
+                            .as_ref()
+                            .is_some_and(|popup| !popup.is_visible());
+                    drop(context);
+                    if cleared {
+                        view.close_context();
+                    }
+                }
+            });
+        });
+        self.context.borrow_mut().popup = Some(popup.clone());
+        popup
+    }
+
+    fn close_context(&self) {
+        let popup = {
+            let mut context = self.context.borrow_mut();
+            context.generation = context.generation.wrapping_add(1);
+            context.row = None;
+            context.popup.clone()
+        };
+        if let Some(popup) = popup.filter(|popup| popup.menu_model().is_some()) {
+            popup.popdown();
+            popup.set_menu_model(None::<&gio::Menu>);
+            popup.insert_action_group("remote-menu", None::<&gio::SimpleActionGroup>);
+        }
+    }
+
+    fn row_unbound(&self, item: &gtk::ListItem) {
+        let anchored = self
+            .context
+            .borrow()
+            .row
+            .as_ref()
+            .is_some_and(|row| row.item.upgrade().as_ref() == Some(item));
+        if anchored {
+            self.close_context();
+        }
+    }
+
     fn install_search(self: &Rc<Self>, close: &gtk::Button) {
         let weak = Rc::downgrade(self);
         self.search_entry.connect_changed(move |_| {
@@ -362,6 +671,7 @@ impl RemoteView {
     }
 
     fn change_projection(&self, change: impl FnOnce()) {
+        self.close_context();
         let selected = self.selected_sources();
         self.selection.unselect_all();
         change();
@@ -529,35 +839,82 @@ impl RemoteView {
     }
 }
 
-fn row_factory() -> gtk::SignalListItemFactory {
+type ContextCommand = (&'static str, &'static str);
+
+fn row_commands(
+    single: Option<RemoteEntryKind>,
+    download: bool,
+    copy: bool,
+) -> Vec<Vec<ContextCommand>> {
+    let mut sections = Vec::new();
+    let mut transfer = Vec::new();
+    match single {
+        Some(RemoteEntryKind::Directory | RemoteEntryKind::Symlink) => {
+            transfer.push(("open-selection", "打开"));
+        }
+        Some(RemoteEntryKind::File) => transfer.push(("quick-preview", "快速预览")),
+        _ => {}
+    }
+    if download {
+        transfer.push(("remote-download-selection", "下载到…"));
+    }
+    if copy {
+        transfer.push(("copy-file", "复制文件"));
+    }
+    if !transfer.is_empty() {
+        sections.push(transfer);
+    }
+    let mut info = vec![("copy-item-path", "复制远程地址")];
+    if single.is_some() {
+        info.push(("item-properties", "属性"));
+    }
+    sections.push(info);
+    sections
+}
+
+fn folder_commands() -> Vec<Vec<ContextCommand>> {
+    vec![
+        vec![
+            ("remote-upload", "上传文件…"),
+            ("new-folder", "新建文件夹…"),
+        ],
+        vec![("refresh", "刷新")],
+    ]
+}
+
+fn row_factory(rows: Rc<FolderRowTargets>, view: Weak<RemoteView>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, object| {
-        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.add_css_class("jwm-file-row");
-        let icon = gtk::Image::new();
-        icon.set_pixel_size(20);
-        icon.set_margin_start(10);
-        row.append(&icon);
-        let name = gtk::Label::builder()
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .margin_top(5)
-            .margin_bottom(5)
-            .build();
-        row.append(&name);
-        let size = gtk::Label::builder()
-            .xalign(1.0)
-            .width_chars(12)
-            .margin_end(10)
-            .build();
-        size.add_css_class("dim-label");
-        size.add_css_class("jwm-numeric");
-        row.append(&size);
-        item.set_child(Some(&row));
+    factory.connect_setup({
+        let rows = rows.clone();
+        move |_, object| {
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.add_css_class("jwm-file-row");
+            let icon = gtk::Image::new();
+            icon.set_pixel_size(20);
+            icon.set_margin_start(10);
+            row.append(&icon);
+            let name = gtk::Label::builder()
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .margin_top(5)
+                .margin_bottom(5)
+                .build();
+            row.append(&name);
+            let size = gtk::Label::builder()
+                .xalign(1.0)
+                .width_chars(12)
+                .margin_end(10)
+                .build();
+            size.add_css_class("dim-label");
+            size.add_css_class("jwm-numeric");
+            row.append(&size);
+            item.set_child(Some(&row));
+            rows.setup(item, &row);
+        }
     });
     factory.connect_bind(|_, object| {
         if let Some(item) = object.downcast_ref::<gtk::ListItem>()
@@ -567,6 +924,16 @@ fn row_factory() -> gtk::SignalListItemFactory {
             )
         {
             bind_row(&row, &entry.borrow::<RemoteEntry>());
+        }
+    });
+    factory.connect_unbind(move |_, object| {
+        if let (Some(view), Some(item)) = (view.upgrade(), object.downcast_ref::<gtk::ListItem>()) {
+            view.row_unbound(item);
+        }
+    });
+    factory.connect_teardown(move |_, object| {
+        if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+            rows.teardown(item);
         }
     });
     factory
@@ -650,6 +1017,108 @@ mod tests {
             entries.push(entry("earlier-target-row".into(), RemoteEntryKind::File));
         }
         Snapshot::new(entries)
+    }
+
+    #[test]
+    fn context_commands_distinguish_folders_and_transferable_file_sets() {
+        let names = |sections: Vec<Vec<ContextCommand>>| {
+            sections
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(row_commands(Some(RemoteEntryKind::Directory), false, false)),
+            ["open-selection", "copy-item-path", "item-properties"]
+        );
+        assert_eq!(
+            names(row_commands(Some(RemoteEntryKind::File), true, true)),
+            [
+                "quick-preview",
+                "remote-download-selection",
+                "copy-file",
+                "copy-item-path",
+                "item-properties"
+            ]
+        );
+        assert_eq!(
+            names(row_commands(None, true, true)),
+            ["remote-download-selection", "copy-file", "copy-item-path"]
+        );
+        assert_eq!(
+            names(row_commands(None, true, false)),
+            ["remote-download-selection", "copy-item-path"]
+        );
+        assert_eq!(names(row_commands(None, false, false)), ["copy-item-path"]);
+        assert_eq!(
+            names(folder_commands()),
+            ["remote-upload", "new-folder", "refresh"]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn context_menu_dispatches_only_for_the_current_realized_row() {
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let window = gtk::Window::builder()
+            .default_width(500)
+            .default_height(280)
+            .child(&view.widget)
+            .build();
+        let copied = Rc::new(Cell::new(0_u32));
+        let copy = gio::SimpleAction::new("copy-item-path", None);
+        copy.connect_activate({
+            let copied = copied.clone();
+            move |_, _| copied.set(copied.get() + 1)
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&copy);
+        window.insert_action_group("win", Some(&actions));
+        let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
+        view.set_entries(listing(&wanted, false), false);
+        window.present();
+        view.focus();
+        let list = view.list.upcast_ref::<gtk::Widget>();
+        let item = || view.rows.realized_position(list, 0);
+        until(|| {
+            view.scroll_target.get().is_none()
+                && item().and_then(|item| view.context_row(&item)).is_some()
+        });
+        view.selection.select_item(0, true);
+        let show = || {
+            let row = view.context_row(&item().unwrap()).unwrap();
+            view.show_context(true, Some(row), gdk::Rectangle::new(40, 40, 1, 1));
+            let popup = view.context.borrow().popup.clone().unwrap();
+            assert!(popup.is_visible());
+            popup
+        };
+        let popup = show();
+        popup
+            .activate_action("remote-menu.copy-item-path", None)
+            .unwrap();
+        assert_eq!(copied.get(), 1);
+        assert!(!popup.is_visible());
+        let popup = show();
+        view.set_show_hidden(true);
+        assert!(!popup.is_visible());
+        assert!(popup.menu_model().is_none());
+        assert!(
+            popup
+                .activate_action("remote-menu.copy-item-path", None)
+                .is_err()
+        );
+        assert_eq!(copied.get(), 1);
+
+        until(|| item().and_then(|item| view.context_row(&item)).is_some());
+        view.selection.select_item(0, true);
+        let popup = show();
+        view.set_loading(true);
+        assert!(!popup.is_visible());
+        assert!(popup.menu_model().is_none());
+        assert_eq!(copied.get(), 1);
+        window.close();
     }
 
     #[test]

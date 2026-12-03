@@ -2,6 +2,7 @@ use crate::{
     Shared, TabId, remote_docker,
     remote_download_ui::DownloadSource,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_preview_ui::Preview,
     remote_row_model::Snapshot,
     remote_ssh,
     remote_view::{RemoteView, ViewState},
@@ -96,6 +97,7 @@ pub(super) struct Workspace {
     view: Rc<RemoteView>,
     commands: gtk::Box,
     downloader: Rc<crate::remote_download_ui::Downloader>,
+    preview: RefCell<Option<Preview>>,
     displayed: RefCell<Option<ViewKey>>,
     showing_cache: Cell<bool>,
     cache: RefCell<ViewCache>,
@@ -150,6 +152,7 @@ impl Workspace {
         let copy = gtk::Button::with_label("复制地址");
         let download = gtk::Button::with_label("下载选中文件…");
         download.set_tooltip_text(Some("选择保存位置，也可按 Ctrl+C 后粘贴到本地目录"));
+        download.set_action_name(Some("win.remote-download-selection"));
         let upload = gtk::Button::with_label("上传文件…");
         upload.set_tooltip_text(Some("选择本地文件，也可拖入文件或按 Ctrl+V 粘贴"));
         upload.set_action_name(Some("win.remote-upload"));
@@ -177,6 +180,7 @@ impl Workspace {
             view,
             commands,
             downloader: downloader.clone(),
+            preview: RefCell::new(None),
             displayed: RefCell::new(None),
             showing_cache: Cell::new(false),
             cache: RefCell::new(ViewCache::default()),
@@ -205,11 +209,21 @@ impl Workspace {
                 }
             }
         });
-        download.connect_clicked({
+        let download_selection = gio::SimpleAction::new("remote-download-selection", None);
+        download_selection.connect_activate({
+            let weak = Rc::downgrade(&this);
+            move |_, _| {
+                if let Some(this) = weak.upgrade() {
+                    this.choose_download(this.view.selected_entries());
+                }
+            }
+        });
+        window.add_action(&download_selection);
+        window.connect_destroy({
             let weak = Rc::downgrade(&this);
             move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.choose_download(this.view.selected_entries());
+                    this.preview.take();
                 }
             }
         });
@@ -415,6 +429,7 @@ impl Workspace {
         {
             return;
         }
+        self.preview.take();
         self.remember_displayed();
         self.showing_cache.set(false);
         self.view.clear();
@@ -445,8 +460,6 @@ impl Workspace {
                 "folder-terminal",
                 "rename",
                 "batch-rename",
-                "item-properties",
-                "quick-preview",
                 "volume-trash",
                 "move-to-home-trash",
                 "cut-file",
@@ -629,9 +642,12 @@ impl Workspace {
         browser.automatic_scan = None;
         let cancel = gio::Cancellable::new();
         browser.remote_pending = Some(cancel.clone());
-        browser.remote_view.set_loading_message(message);
-        browser.remote_view.set_loading(true);
-        Some((browser.tabs.active_id(), cancel))
+        let tab = browser.tabs.active_id();
+        drop(browser);
+        self.preview.take();
+        self.view.set_loading_message(message);
+        self.view.set_loading(true);
+        Some((tab, cancel))
     }
 
     fn finish(&self, tab: TabId, cancel: &gio::Cancellable) -> Option<Shared> {
@@ -687,11 +703,73 @@ impl Workspace {
                 return;
             }
         };
+        self.choose_sources(key, sources);
+    }
+
+    fn choose_sources(self: &Rc<Self>, key: ViewKey, sources: Vec<DownloadSource>) {
         let weak = Rc::downgrade(self);
         self.downloader.choose(sources, move || {
             weak.upgrade()
                 .is_some_and(|this| this.verified_key().as_ref() == Some(&key))
         });
+    }
+
+    fn single_selection(&self) -> Option<(ViewKey, RemoteEntry)> {
+        let Some(key) = self.verified_key() else {
+            self.notice("请等待远程目录加载完成。");
+            return None;
+        };
+        if self.view.selected_count() == 1
+            && let Some(entry) = self.view.selected()
+        {
+            return Some((key, entry));
+        }
+        self.notice("请选择一个远程项目。");
+        None
+    }
+
+    pub(super) fn preview_selection(self: &Rc<Self>) {
+        let (Some((key, entry)), Some(window)) = (self.single_selection(), self.window.upgrade())
+        else {
+            return;
+        };
+        if entry.kind != RemoteEntryKind::File {
+            self.notice("请选择一个可预览的远程普通文件。");
+            return;
+        }
+        let Some(location) = key.location.child(&entry.name) else {
+            self.notice("无法表示所选项目的远程地址。");
+            return;
+        };
+        let source = (location, entry.name, entry.size);
+        self.preview.take();
+        let download = {
+            let weak = Rc::downgrade(self);
+            let source = source.clone();
+            move || {
+                if let Some(this) = weak.upgrade()
+                    && this.verified_key().as_ref() == Some(&key)
+                {
+                    this.choose_sources(key.clone(), vec![source.clone()]);
+                }
+            }
+        };
+        self.preview
+            .replace(Some(Preview::open(&window, source, download)));
+    }
+
+    pub(super) fn selected_properties(&self) {
+        let (Some((key, entry)), Some(window)) = (self.single_selection(), self.window.upgrade())
+        else {
+            return;
+        };
+        let Some(location) = key.location.child(&entry.name) else {
+            self.notice("无法表示所选项目的远程地址。");
+            return;
+        };
+        if !crate::properties_ui::show_remote(&window, &location, &entry) {
+            self.notice("最多同时打开四个属性窗口。");
+        }
     }
 
     fn notice(&self, message: &str) {

@@ -34,9 +34,9 @@ context name uses that context for browsing and file operations. An address
 without a context name follows the current Docker CLI settings. The user
 needs access to the selected Docker daemon. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)
 
-Linux containers need `sh` for
-browsing, `cat` for transfers, and `mktemp`, `wc`, `tail`, `truncate`, and
-`ln -T` for uploads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
+Linux containers need `sh` for browsing, `head` for previews, `cat` for
+transfers, and `mktemp`, `wc`, `tail`, `truncate`, and `ln -T` for uploads.
+[GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
 
 Remote directories open in the tab strip alongside local folders. Back,
 Forward, Up, directory history, refresh, hidden items, pinning, reopening
@@ -47,6 +47,17 @@ container. To open a local folder there, use the sidebar or `file:///path`.
 Returning to a recently viewed remote tab can show its previous listing while
 the remote directory refreshes. File actions become available after the refresh
 succeeds. The tab restores its name filter, selection, and scroll position.
+
+Press **Space** on a regular file for a quick preview of UTF‑8 text, static
+PNG, or JPEG. Text previews show the first 128 KiB and indicate when more
+content is available. Long lines scroll horizontally. Preview data stays in
+memory. Close the preview or change directories to cancel a read in progress.
+The preview also offers a direct download of the selected file.
+
+Right-click a row or press **Shift+F10** to open its actions. Properties
+(**Alt+Enter**) shows the selected item's name, remote address, type, and
+file size when available. Right-click the empty area to upload files, make a
+folder, or refresh the remote directory.
 
 Select regular files with **Ctrl** or **Shift** and choose **下载选中文件…** to
 copy them to one local directory. Downloads run across tab changes, with a cancel control in the
