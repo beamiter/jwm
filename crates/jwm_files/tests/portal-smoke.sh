@@ -3,6 +3,7 @@
 set -euo pipefail
 binary=$1
 broker=$2
+chrome=${3:-}
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
@@ -12,7 +13,7 @@ cc -std=c11 -Wall -Wextra -Werror -O2 "$here/portal-open-directory.c" \
 
 export HOME="$root/home"
 export XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
-export XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/run"
+export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
 export XDG_CURRENT_DESKTOP=jwm GDK_BACKEND=x11 GSK_RENDERER=cairo
 export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
 mkdir -p "$HOME" "$XDG_DATA_HOME/applications" "$XDG_CONFIG_HOME/xdg-desktop-portal"
@@ -42,9 +43,9 @@ inode/directory=org.jwm.PortalNegative.desktop;
 CONF
 update-desktop-database "$XDG_DATA_HOME/applications"
 
-timeout 45s dbus-run-session -- bash -s -- "$root" "$binary" "$broker" <<'SESSION'
+timeout 75s dbus-run-session -- bash -s -- "$root" "$binary" "$broker" "$chrome" "$here" <<'SESSION'
 set -euo pipefail
-root=$1 binary=$2 broker=$3
+root=$1 binary=$2 broker=$3 chrome=$4 here=$5
 service= portal=
 cleanup() {
   local code=$?
@@ -142,6 +143,45 @@ gdbus call --session --dest org.freedesktop.FileManager1 \
 paste_win=$(wait_window '^JWM Files · .*/paste$')
 [[ $(xdotool getwindowpid "$paste_win") == "$service" ]]
 reveal_win=
+if [[ -n "$chrome" ]]; then
+  owner=$(timeout 2s gdbus call --session --dest org.freedesktop.DBus \
+    --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetNameOwner \
+    org.freedesktop.portal.Desktop)
+  owner=$(sed -nE "s/^\('(:[0-9.]+)',\)$/\1/p" <<<"$owner")
+  [[ -n "$owner" ]]
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$here" /usr/bin/python3 - "$chrome" "$root" "$owner" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+from browser_download_filemanager1 import NAME, reveal_download, wait_for
+
+chrome, raw_root, owner = sys.argv[1:]
+root = Path(raw_root)
+item = root / "portal reveal" / NAME
+version = reveal_download(chrome, root, item, portal_owner=owner)
+window = subprocess.check_output([
+    "timeout", "8s", "xdotool", "search", "--sync", "--onlyvisible",
+    "--name", r"^JWM Files · .*/portal reveal$",
+], text=True, timeout=9).splitlines()
+assert len(window) == 1, window
+subprocess.run(["xdotool", "windowfocus", "--sync", window[0]], check=True, timeout=3)
+subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+c"], check=True, timeout=3)
+
+def exact_clipboard():
+    copied = subprocess.run(["xclip", "-selection", "clipboard", "-out", "-target", "text/uri-list"],
+                            capture_output=True, timeout=2)
+    return copied.returncode == 0 and copied.stdout.decode().splitlines() == [item.as_uri()]
+
+wait_for(exact_clipboard, "GTK did not copy only the exact revealed download")
+print(f"{version}: OpenDirectory → broker ShowItems → exact native selection")
+PYTHON
+  broker_ready
+  files_ready
+  [[ $(xdotool getwindowpid "$(wait_window '^JWM Files · .*/portal reveal$')") == "$service" ]]
+  [[ ! -e "$root/fallback.receipt" ]]
+  exit 0
+fi
 reveal_and_prove regular 'zz sent through FD % 你好.txt' 1
 echo 'GTK4 X11 portal OpenDirectory: Unix FD selected the exact file without fallback'
 reveal_and_prove hidden '.hidden sent through FD % 你好.txt' 2
