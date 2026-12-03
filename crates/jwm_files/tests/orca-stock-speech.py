@@ -210,7 +210,65 @@ def correlate_speech(events, phrase, start_ns):
     return matches
 
 
-def main(root):
+
+def exercise_files(root, executable, trace):
+    handshake = Path(os.environ["XDG_RUNTIME_DIR"]) / "files-orca"
+    handshake.mkdir(mode=0o700)
+    os.environ.update(JWM_FILE_SEARCH_ORCA_HANDSHAKE=str(handshake),
+                      JWM_FILE_SEARCH_PRIVATE_DISPLAY=os.environ["DISPLAY"],
+                      JWM_FILE_SEARCH_PREVIEW_ATSPI="1",
+                      GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix")
+    with (root / "files-native.log").open("wb") as output:
+        proc = sp.Popen([str(executable), "--exact",
+                         "index_native_name_acceptance::native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode",
+                         "--ignored", "--nocapture"], cwd="crates/jwm_files", stdout=output, stderr=sp.STDOUT)
+    cases = []
+    try:
+        for name, other in (("alpha", "beta"), ("beta", "alpha")):
+            marker = handshake / f"{name}.ready"
+
+            def ready():
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Files fixture exited before {name} with status {proc.returncode}")
+                return marker.is_file()
+
+            until(ready, f"Files fixture did not focus the {name} preview")
+            try:
+                pid = marker.read_text().strip()
+                assert pid.isdecimal() and int(pid) == proc.pid
+                window = run("xdotool", "getwindowfocus")
+                assert window.isdecimal() and run("xdotool", "getwindowpid", window) == pid
+                quiet = record(root, f"files-{name}-before", 0.7)
+                input_time = []
+
+                def review():
+                    input_time.append(time.monotonic_ns())
+                    run("xdotool", "key", "--clearmodifiers", "KP_Up")
+
+                pcm = record(root, f"files-{name}-review", 3.0, review)
+                events = trace.snapshot()
+                expected = correlate_speech(events, f"{name} preview", input_time[0])
+                other_utterances = correlate_speech(events, f"{other} preview", input_time[0])
+                confirmed = any(x["events"] == [701, 702] and x["ordered"] for x in expected)
+                stale_completed = any(x["events"] == [701, 702] for x in other_utterances)
+                cases.append({"case": name, "expected": expected, "stale": other_utterances,
+                              "quiet": quiet, "capture": pcm, "expected_completed": confirmed,
+                              "stale_completed": stale_completed})
+            finally:
+                (handshake / f"{name}.observed").touch()
+        assert proc.wait(timeout=20) == 0, "native Files focus or Escape acceptance failed"
+    finally:
+        terminate(proc)
+        (root / "files-ssip-wire.log").write_text(
+            "\n".join(json.dumps(row) for row in trace.snapshot()) + "\n")
+        print((root / "files-native.log").read_text(errors="replace")[-6000:], flush=True)
+        (root / "files-receipt.json").write_text(json.dumps(cases, indent=2) + "\n")
+        print(json.dumps({"files_orca_cases": cases}), flush=True)
+    assert len(cases) == 2 and all(row["expected_completed"] and not row["stale_completed"]
+                                 and row["capture"]["above_threshold"] >= 1600 for row in cases), cases
+
+
+def main(root, files=None):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.getuid() != 0
     assert os.environ.get("JWM_ORCA_X11") == os.environ["DISPLAY"]
     assert Path(os.environ["XAUTHORITY"]).is_file() and "WAYLAND_DISPLAY" not in os.environ
@@ -333,6 +391,9 @@ def main(root):
         assert spoken_request, receipt
         assert len(correlated) == 1 and correlated[0]["events"] == [701, 702], receipt
         assert correlated[0]["ordered"], receipt
+        if files is not None:
+            terminate(proc)
+            exercise_files(root, files, trace)
     except Exception:
         for label in ("stock", "pulse", "orca", "speech-start"):
             log = root / (label + ".log")
@@ -357,4 +418,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--focus":
         focused(int(sys.argv[2]), sys.argv[3])
     else:
-        main(Path(sys.argv[1]).resolve())
+        main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None)

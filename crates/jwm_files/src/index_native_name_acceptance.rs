@@ -606,6 +606,26 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     );
                 }
                 external_preview_accessibility("preview", path, first_line);
+                if let Some(directory) = std::env::var_os("JWM_FILE_SEARCH_ORCA_HANDSHAKE") {
+                    assert_eq!(backend, "x11");
+                    let directory = PathBuf::from(directory);
+                    let name = if hold { "alpha" } else { "beta" };
+                    fs::write(
+                        directory.join(format!("{name}.ready.tmp")),
+                        std::process::id().to_string(),
+                    )
+                    .unwrap();
+                    fs::rename(
+                        directory.join(format!("{name}.ready.tmp")),
+                        directory.join(format!("{name}.ready")),
+                    )
+                    .unwrap();
+                    until(
+                        || directory.join(format!("{name}.observed")).is_file(),
+                        "the independent Orca probe released the preview",
+                    );
+                    assert!(preview_text.has_focus());
+                }
                 send_key("Escape");
                 until(
                     || read_preview().is_empty() && row.has_focus(),

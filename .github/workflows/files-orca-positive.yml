@@ -1,4 +1,4 @@
-name: Files Orca stock speech pilot
+name: Files Orca speech pilot
 
 on:
   workflow_dispatch:
@@ -13,18 +13,29 @@ permissions:
 
 jobs:
   stock-speech:
-    name: Record stock GTK speech with Orca under isolated X11
+    name: Verify stock GTK and Files speech under isolated X11
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.92.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
       - name: Install private accessibility and audio dependencies
         run: |
           bash scripts/ci-install-deps.sh orca speech-dispatcher speech-dispatcher-espeak-ng \
-            pulseaudio pulseaudio-utils gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core
-      - name: Exercise stock GTK focus and capture the private sink
+            pulseaudio pulseaudio-utils libgtk-4-dev libjpeg-dev gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core
+      - name: Build native Files acceptance fixture
+        working-directory: crates/jwm_files
+        run: |
+          cargo test --locked --no-run --message-format=json >"$RUNNER_TEMP/files-test-build.jsonl"
+          python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; candidates=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r["profile"]["test"] and r["target"]["name"]=="jwm-files"]; assert len(candidates)==1,candidates; print("JWM_ORCA_TEST_BINARY="+candidates[0])' "$RUNNER_TEMP/files-test-build.jsonl" >>"$GITHUB_ENV"
+      - name: Exercise stock GTK and Files through Orca and the private sink
         run: |
           set -Eeuo pipefail
           profile=$(mktemp -d "$RUNNER_TEMP/jwm-orca.XXXXXXXXXX")
@@ -38,12 +49,12 @@ jobs:
           /usr/bin/python3 -m py_compile crates/jwm_files/tests/orca-stock-speech.py
           dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
             bash -ec 'export JWM_ORCA_X11="$DISPLAY"; exec /usr/bin/python3 "$@"' bash \
-            crates/jwm_files/tests/orca-stock-speech.py "$PWD/artifacts/orca-stock"
+            crates/jwm_files/tests/orca-stock-speech.py "$PWD/artifacts/orca-stock" "$JWM_ORCA_TEST_BINARY"
       - name: Retain synthetic speech logs and captured audio
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: orca-stock-speech
+          name: orca-files-speech
           path: |
             artifacts/orca-stock/*.json
             artifacts/orca-stock/*.log
