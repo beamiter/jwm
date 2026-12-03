@@ -17,6 +17,8 @@ LOCAL_SOURCES=0  # -L: 终端使用同级共享库源码联编
 BUILD=1          # 更新后是否编译
 BUILD_ALL=0      # 1 = 已知项目全部编译，不管有没有更新
 BUILD_JOBS=1     # 同时编译几个项目；cargo 内部已经并行，默认串行
+CARGO_CLEAN=0
+CLEAN_ONLY=0
 ONLY=""          # 逗号分隔的项目名白名单
 SKIP_BUILD=""    # 只排除构建/安装，仍然更新这些仓库
 SOURCE_MODE="github"
@@ -153,7 +155,7 @@ usage() {
   -f            只允许 fast-forward；分叉时跳过
   -m            merge 所选来源 (允许产生 merge commit)
   -s            工作区有改动时自动 stash，更新后再 stash pop
-  -n            dry-run: 只 fetch 和汇报，不改动工作区也不编译
+  -n            dry-run: 只 fetch 和汇报，不改动工作区或清理、编译产物
   -P            不加 --prune
   -u            自动 push 到所选来源（GitHub/remote/upstream 模式默认开启）
   -g, --github  只从 origin 拉取（默认），不连接其他 remote
@@ -165,22 +167,26 @@ usage() {
   -p, --no-push  只拉取，不推送；host 模式默认不推送，-u 可显式开启
   -q            只输出汇总表
 
+清理选项:
+  --cargo-clean  更新后、构建前用 cargo clean 清理扫描到的 Rust 仓库
+  --clean-only   只清理 Cargo 产物，跳过 Git 更新和构建；可用 -n 预览
+  清理涵盖仓库主构建目录和仓内有 Cargo.toml 的子项目 target 目录，受 -T 范围限制。
+
 构建选项 (只作用于已知项目: jagent jsh jterm_core aether anvil ember frost forge jwm cplus LifeAI.jl):
   -B            全部重新构建，不管本次有没有拉到新提交
-  -N            不构建、不安装，只更新仓库
+  -N            跳过构建和安装，可与 --cargo-clean 合用
   -C            仅编译，不调用安装器
   -I            编译并安装（默认；安装器负责构建）
   -L            五个终端用同级 jterm_core/jagent 源码联编，再安装产物
                 使用临时 manifest/lock，不改各仓库发布依赖版本
-  -T 列表       只更新和构建这些项目，逗号分隔，如 -T jagent,jwm,LifeAI
+  -T 列表       只处理这些项目，逗号分隔，如 -T jagent,jwm,LifeAI
   -X, --skip-build 列表  这些项目仍更新仓库，但跳过编译和安装，如 -X jwm,jsh
                 可重复指定；优先于 -B 和产物缺失时的补编译
   -J N          同时构建几个项目 (默认 1；cargo 内部已经并行)
   -h            显示本帮助
 
 默认目录为当前目录，扫描其下一层的子目录。
-不在已知项目表里的仓库只更新、不构建。默认只处理本次真的有新提交、
-或者产物不存在的项目。
+构建仅适用于已知项目，默认只构建本次有新提交或产物不存在的项目。
 
 各项目的构建方式并不相同，脚本里按名字分派:
   aether            scripts/install.sh —— 用 cargo 构建并安装桌面程序和 SSH helper
@@ -213,12 +219,12 @@ LifeAI.jl 的 Julia 预编译缓存没有稳定的仓库内路径，因此只在
   JSH_INSTALL_ARGS   追加给 jsh/scripts/install-jsh.sh，如 '--bin-dir /path/bin'
   JSH_INSTALL_TARGET 覆盖 jsh 的 target 三元组，例如 x86_64-unknown-linux-gnu
                      (即明确要求动态 glibc 版本；install-jsh.sh 也认这个变量)
-  CARGO_TARGET_DIR   若设置，产物检测也跟着走这个目录
+  CARGO_TARGET_DIR   若设置，主产物的检测和清理使用这个目录；共享目录会整体清理
 
 Git 更新在后台运行，不交互询问 HTTPS 用户名或密码；请先配置 Git 凭据助手。
 GitHub 可先运行 gh auth login，再运行 gh auth setup-git。
 
-退出码: 0 全部成功；1 有仓库更新失败、编译失败或安装失败。
+退出码: 0 全部成功；1 有仓库更新、清理、编译或安装失败。
 EOF
 }
 
@@ -229,6 +235,8 @@ while [ $# -gt 0 ]; do
         --github) args+=(-g); shift ;;
         --upstream) args+=(-U); shift ;;
         --no-push) args+=(-p); shift ;;
+        --cargo-clean) CARGO_CLEAN=1; shift ;;
+        --clean-only) CARGO_CLEAN=1; CLEAN_ONLY=1; shift ;;
         --host|--host-root|--remote|--source|--skip-build)
             if [ $# -lt 2 ] || [ -z "$2" ]; then echo "$1 需要参数" >&2; exit 2; fi
             option="$1"; value="$2"; shift 2
@@ -332,11 +340,12 @@ if [ "$SOURCE_MODE" = remote ] && [[ ! "$SOURCE_REMOTE" =~ ^[A-Za-z0-9][A-Za-z0-
     echo "--remote 需要有效的 remote 名称" >&2; exit 2
 fi
 
-# dry-run 只汇报，不碰工作区，自然也不编译
-[ "$DRY_RUN" -eq 1 ] && BUILD=0
+# dry-run 和仅清理模式都不构建。
+if [ "$DRY_RUN" -eq 1 ] || [ "$CLEAN_ONLY" -eq 1 ]; then BUILD=0; fi
 
-# 编译要用到 cargo；非登录 shell 里 PATH 未必带上 ~/.cargo/bin
-if [ "$BUILD" -eq 1 ] && ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+# 非登录 shell 里 PATH 未必带上 ~/.cargo/bin。
+if { [ "$BUILD" -eq 1 ] || { [ "$CARGO_CLEAN" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; }; } &&
+    ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
     # shellcheck source=/dev/null
     . "$HOME/.cargo/env"
 fi
@@ -395,6 +404,90 @@ fi
 if [ ${#repos[@]} -eq 0 ]; then
     echo "在 $(sanitize_text "$ROOT") 下没有找到 git 仓库" >&2
     exit 0
+fi
+
+run_cargo_clean() {
+    local repo="$1" manifest="$2" target="${3:-}" label
+    label="$(sanitize_text "${repo##*/}/$manifest")"
+    if [ -n "$target" ]; then
+        label+=" ($(sanitize_text "$target"))"
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  预览 %s\n' "$label"
+        return 0
+    fi
+    if ! (
+        cd "$repo" || exit 1
+        # Match the build scripts' target configuration, including older caches without CACHEDIR.TAG.
+        if [ -n "$target" ]; then
+            CARGO_TARGET_DIR="$target" cargo clean --offline --manifest-path "$manifest"
+        else
+            cargo clean --offline --manifest-path "$manifest"
+        fi
+    ) >"$WORKDIR/cargo-clean.log" 2>&1; then
+        printf '  清理失败 %s\n' "$label" >&2
+        cat "$WORKDIR/cargo-clean.log" >&2
+        return 1
+    fi
+    if [ "$QUIET" -eq 0 ]; then
+        printf '  已清理 %s\n' "$label"
+        cat "$WORKDIR/cargo-clean.log"
+    fi
+}
+
+clean_cargo_repo() {
+    local repo="$1" manifest first_manifest="" target result=0
+    local -a subprojects=()
+    if ! git -C "$repo" ls-files -z --cached --others --exclude-standard --deduplicate \
+        -- ':(top,glob)**/Cargo.toml' >"$WORKDIR/cargo-manifests"; then
+        printf '  无法枚举 %s 的 Cargo.toml\n' "$(sanitize_text "${repo##*/}")" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' manifest; do
+        [ -f "$repo/$manifest" ] || continue
+        if [ -z "$first_manifest" ]; then first_manifest="$manifest"; fi
+        if [[ "$manifest" == */Cargo.toml ]] && [ -d "$repo/${manifest%/*}/target" ]; then
+            subprojects+=("$manifest")
+        fi
+    done <"$WORKDIR/cargo-manifests"
+
+    if [ -f "$repo/Cargo.toml" ]; then
+        run_cargo_clean "$repo" Cargo.toml || result=1
+    elif [ -n "$first_manifest" ] && { [ -d "$repo/target" ] || [ -n "${CARGO_TARGET_DIR:-}" ]; }; then
+        # Aether 等仓库从根目录构建子项目，并把产物集中到仓库根目录。
+        run_cargo_clean "$repo" "$first_manifest" "${CARGO_TARGET_DIR:-target}" || result=1
+    fi
+
+    for manifest in "${subprojects[@]}"; do
+        # 即使 Cargo 把此 manifest 归入上级 workspace，也要清理这个目录的旧产物。
+        target="${manifest%/*}/target"
+        [ -d "$repo/$target" ] || continue
+        run_cargo_clean "$repo" "$manifest" "$target" || result=1
+    done
+    return "$result"
+}
+
+declare -a clean_failed=()
+clean_cargo_repos() {
+    local i failures=0
+    printf '\n%s\n' "${C_BLD}—— Cargo 清理 ——${C_RST}"
+    # 先串行清理，再开始构建，避免共用 target 目录时清掉新产物。
+    for i in "${!repos[@]}"; do
+        if ! clean_cargo_repo "${repos[$i]}"; then
+            clean_failed[i]=1
+            failures=$((failures + 1))
+        fi
+    done
+    if [ "$failures" -gt 0 ]; then
+        printf 'Cargo 清理失败 %d 个仓库\n' "$failures"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then printf 'Cargo 清理完成\n'; fi
+}
+
+if [ "$CLEAN_ONLY" -eq 1 ]; then
+    clean_cargo_repos
+    exit $?
 fi
 
 # 单个仓库的更新逻辑。结果写入 $WORKDIR/<idx>.status ("状态|仓库名|说明")，
@@ -1021,6 +1114,9 @@ for line in "${summary[@]}"; do
 done
 printf '%s\n' "${C_DIM}共 ${#repos[@]} 个: 拉取 $n_upd / 推送 $n_push / 双向同步 $n_sync / 最新 $n_ok / 待更新 $n_dry / 跳过 $n_skip / 注意 $n_warn / 失败 $n_fail${C_RST}"
 
+clean_rc=0
+if [ "$CARGO_CLEAN" -eq 1 ]; then clean_cargo_repos || clean_rc=$?; fi
+
 n_bok=0; n_bfail=0; n_bskip=0
 if [ "$BUILD" -eq 1 ]; then
     JSH_TRIPLE="$(jsh_target)"
@@ -1032,6 +1128,10 @@ if [ "$BUILD" -eq 1 ]; then
         in_scope "$name" || continue
         if build_is_skipped "$name"; then
             printf 'SKIP|%s|-X 排除编译和安装\n' "$name" >"$WORKDIR/b$i.status"
+            continue
+        fi
+        if [ "${clean_failed[$i]:-0}" -eq 1 ]; then
+            printf 'SKIP|%s|Cargo 清理失败，未编译\n' "$name" >"$WORKDIR/b$i.status"
             continue
         fi
         st="${git_st[$i]:-FAIL}"
@@ -1179,7 +1279,7 @@ if [ "$BUILD" -eq 1 ]; then
     fi
 fi
 
-if [ "$n_fail" -gt 0 ] || [ "$n_warn" -gt 0 ] || [ "$n_bfail" -gt 0 ]; then
+if [ "$n_fail" -gt 0 ] || [ "$n_warn" -gt 0 ] || [ "$n_bfail" -gt 0 ] || [ "$clean_rc" -ne 0 ]; then
     exit 1
 fi
 exit 0
