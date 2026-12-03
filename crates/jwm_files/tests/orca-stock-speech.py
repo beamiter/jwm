@@ -221,20 +221,20 @@ def correlate_speech(events, phrase, start_ns):
 
 
 
-def review_end(root, trace, label, phrase):
+def review_flat(root, trace, label, phrase):
     key_time = []
 
     def review():
         key_time.append(time.monotonic_ns())
-        run("xdotool", "key", "--clearmodifiers", "End")
+        run("xdotool", "key", "--clearmodifiers", "KP_Up")
 
-    capture = record(root, label, 3.5, review)
+    capture = record(root, label, 4.5, review)
     events = trace.snapshot()
     matching = correlate_speech(events, phrase, key_time[0])
     return capture, events, matching, key_time[0]
 
 
-def exercise_files(root, executable, trace):
+def exercise_files(root, executable, trace, debug):
     handshake = Path(os.environ["XDG_RUNTIME_DIR"]) / "files-orca"
     handshake.mkdir(mode=0o700)
     os.environ.update(JWM_FILE_SEARCH_ORCA_HANDSHAKE=str(handshake),
@@ -261,9 +261,13 @@ def exercise_files(root, executable, trace):
                 assert pid.isdecimal() and int(pid) == proc.pid
                 window = run("xdotool", "getwindowfocus")
                 assert window.isdecimal() and run("xdotool", "getwindowpid", window) == pid
-                quiet = record(root, f"files-{name}-before", 0.7)
-                pcm, events, expected, key_time = review_end(
-                    root, trace, f"files-{name}-end", f"{name} preview")
+                expected_name = f"只读文本预览：sub/{name}/same-preview.txt"
+                until(lambda: any("Locus of focus is" in line and expected_name in line
+                                  for line in debug.read_text(errors="replace").splitlines()[-1200:]),
+                      f"Orca did not track the exact focused {name} preview")
+                quiet = record(root, f"files-{name}-before", 1.0)
+                pcm, events, expected, key_time = review_flat(
+                    root, trace, f"files-{name}-flat", f"{name} preview")
                 other_utterances = correlate_speech(events, f"{other} preview", key_time)
                 confirmed = any(x["events"] == [701, 702] and x["ordered"] for x in expected)
                 stale_completed = any(x["events"] == [701, 702] for x in other_utterances)
@@ -317,6 +321,8 @@ def main(root, files=None):
         until(speech.is_socket, "private Speech Dispatcher socket did not appear")
         versions = {name: run(name, "--version").splitlines()[0]
                     for name in ("orca", "speech-dispatcher", "pulseaudio")}
+        versions["gtk"] = run("dpkg-query", "-W", "-f=\x24{Version}", "libgtk-4-1")
+        versions["atspi"] = run("dpkg-query", "-W", "-f=\x24{Version}", "at-spi2-core")
         import speechd
         direct_events = []
         direct = speechd.SSIPClient("jwm_stock_synthesis")
@@ -411,13 +417,13 @@ def main(root, files=None):
             run("xdotool", "key", "--clearmodifiers", "Tab")
             until(lambda: focus_is(STOCK_LINE), "stock GtkTextView did not receive focus")
             stock_before = record(root, "stock-text-before", 1.2)
-            stock_pcm, _, stock_matches, _ = review_end(root, trace, "stock-text-end", STOCK_LINE)
+            stock_pcm, _, stock_matches, _ = review_flat(root, trace, "stock-text-flat", STOCK_LINE)
             stock_text = {"phrase": STOCK_LINE, "matches": stock_matches,
                           "quiet": stock_before, "capture": stock_pcm}
             (root / "stock-text-receipt.json").write_text(json.dumps(stock_text, indent=2) + "\n")
             print(json.dumps({"stock_text": stock_text}), flush=True)
             terminate(proc)
-            exercise_files(root, files, trace)
+            exercise_files(root, files, trace, debug)
             assert any(x["events"] == [701, 702] and x["ordered"] for x in stock_matches), stock_text
             assert stock_pcm["above_threshold"] >= 1600, stock_text
     except Exception:

@@ -84,8 +84,12 @@ fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     found
 }
 
-fn until(mut ready: impl FnMut() -> bool, reason: &str) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn until(ready: impl FnMut() -> bool, reason: &str) {
+    until_timeout(ready, reason, Duration::from_secs(8));
+}
+
+fn until_timeout(mut ready: impl FnMut() -> bool, reason: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while !ready() {
         assert!(
             Instant::now() < deadline,
@@ -620,9 +624,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                         directory.join(format!("{name}.ready")),
                     )
                     .unwrap();
-                    until(
+                    until_timeout(
                         || directory.join(format!("{name}.observed")).is_file(),
                         "the independent Orca probe released the preview",
+                        Duration::from_secs(25),
                     );
                     assert!(preview_text.has_focus());
                 }

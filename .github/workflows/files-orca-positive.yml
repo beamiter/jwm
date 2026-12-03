@@ -14,7 +14,7 @@ permissions:
 jobs:
   stock-speech:
     name: Verify stock GTK and Files speech under isolated X11
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 18
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -30,6 +30,8 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh orca speech-dispatcher speech-dispatcher-espeak-ng \
             pulseaudio pulseaudio-utils libgtk-4-dev libjpeg-dev gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core
+      - name: Record GTK and accessibility versions
+        run: dpkg-query -W libgtk-4-1 at-spi2-core orca speech-dispatcher
       - name: Build native Files acceptance fixture
         working-directory: crates/jwm_files
         run: |
