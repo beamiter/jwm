@@ -439,7 +439,41 @@ fn install_targets(
 struct BookmarkRow {
     button: gtk4::Button,
     label: String,
-    show_location: bool,
+    location: Option<String>,
+}
+
+// Shared trailing folders are poor labels: the sidebar ellipsizes the start,
+// so two long locations can display exactly the same ending.
+fn compact_local_locations(addresses: &[String]) -> Vec<String> {
+    let mut prefixes: Vec<_> = addresses.iter().map(String::as_str).collect();
+    let mut common_components = 0;
+    while let Some((_, suffix)) = prefixes
+        .first()
+        .and_then(|address| address.rsplit_once('/'))
+    {
+        if suffix.is_empty()
+            || !prefixes.iter().all(|address| {
+                address
+                    .rsplit_once('/')
+                    .is_some_and(|(parent, name)| !parent.is_empty() && name == suffix)
+            })
+        {
+            break;
+        }
+        for prefix in &mut prefixes {
+            *prefix = prefix.rsplit_once('/').unwrap().0;
+        }
+        common_components += 1;
+    }
+    // Keep familiar full paths when only the final folder name matches.
+    if common_components >= 2 {
+        prefixes
+            .into_iter()
+            .map(|prefix| format!("{prefix}/…"))
+            .collect()
+    } else {
+        addresses.to_vec()
+    }
 }
 
 fn render(
@@ -474,26 +508,47 @@ fn render(
     }
 
     drop(incoming);
-    let mut counts = HashMap::new();
+    let mut groups = HashMap::<&str, Vec<&Bookmark>>::new();
     for bookmark in &bookmarks {
-        *counts.entry(bookmark.label.clone()).or_insert(0) += 1;
+        groups.entry(&bookmark.label).or_default().push(bookmark);
+    }
+    let mut locations = HashMap::new();
+    for group in groups.values().filter(|group| group.len() > 1) {
+        let addresses: Vec<_> = group
+            .iter()
+            .map(|bookmark| bookmark.target.address())
+            .collect();
+        let visible = if group
+            .iter()
+            .all(|bookmark| matches!(&bookmark.target, BookmarkTarget::Native(_)))
+        {
+            compact_local_locations(&addresses)
+        } else {
+            addresses
+        };
+        locations.extend(
+            group
+                .iter()
+                .zip(visible)
+                .map(|(bookmark, address)| (bookmark.target.clone(), address)),
+        );
     }
     let mut previous: Option<gtk::Button> = None;
     let mut next = HashMap::with_capacity(bookmarks.len());
     for Bookmark { target, label } in bookmarks {
-        let show_location = counts.get(&label).copied().unwrap_or(0) > 1;
+        let location = locations.remove(&target);
         let row = if let Some(mut row) = rows.remove(&target) {
-            if row.label != label || row.show_location != show_location {
-                update_row(&row.button, &target, &label, show_location);
+            if row.label != label || row.location != location {
+                update_row(&row.button, &target, &label, location.as_deref());
                 row.label = label;
-                row.show_location = show_location;
+                row.location = location;
             }
             list.reorder_child_after(&row.button, previous.as_ref());
             row
         } else {
             let button = gtk::Button::new();
             button.set_widget_name("jwm-files-gtk-bookmark-row");
-            update_row(&button, &target, &label, show_location);
+            update_row(&button, &target, &label, location.as_deref());
             manage::install_row(&button, config.to_path_buf(), target.clone());
             let (open, destination) = (open.clone(), target.clone());
             let pane = pane.downgrade();
@@ -509,7 +564,7 @@ fn render(
             BookmarkRow {
                 button,
                 label,
-                show_location,
+                location,
             }
         };
         previous = Some(row.button.clone());
@@ -524,7 +579,7 @@ fn render(
     }
 }
 
-fn update_row(button: &gtk4::Button, target: &BookmarkTarget, label: &str, show_location: bool) {
+fn update_row(button: &gtk4::Button, target: &BookmarkTarget, label: &str, location: Option<&str>) {
     use gtk4 as gtk;
     use gtk4::prelude::*;
 
@@ -532,10 +587,10 @@ fn update_row(button: &gtk4::Button, target: &BookmarkTarget, label: &str, show_
     text.set_xalign(0.0);
     text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     let selected = target.address();
-    if show_location {
+    if let Some(location) = location {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
         row.append(&text);
-        let location = gtk::Label::new(Some(&selected));
+        let location = gtk::Label::new(Some(location));
         location.set_widget_name("jwm-files-gtk-bookmark-location");
         location.add_css_class("dim-label");
         location.set_xalign(0.0);

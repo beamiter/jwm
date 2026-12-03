@@ -180,6 +180,23 @@ fn rapid_reopen_discards_pending_snapshots_and_releases_workers() {
             .any(|s| s.starts_with("/obsolete") || s == "/superseded")
     );
 
+    // A shared tail must not hide the distinguishing part in the sidebar.
+    let alpha = "/clients/Alpha/shared/reports/quarterly";
+    let beta = "/clients/Beta/shared/reports/quarterly";
+    replace(&format!("file://{alpha} Reports\nfile://{beta} Reports\n"));
+    receipt.recv_timeout(TIMEOUT).unwrap();
+    until(|| children.n_items() == 2, "two same-name long bookmarks");
+    for (i, path, compact) in [(0, alpha, "/clients/Alpha/…"), (1, beta, "/clients/Beta/…")] {
+        let button = children.item(i).and_downcast::<gtk::Button>().unwrap();
+        let row = button.child().and_downcast::<gtk::Box>().unwrap();
+        let location = row.last_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(location.text().as_str(), compact);
+        assert_eq!(button.tooltip_text().as_deref(), Some(path));
+        super::assert_accessible(&button, "Reports", path);
+        button.emit_clicked();
+        assert_eq!(opened.take(), [std::path::PathBuf::from(path)]);
+    }
+
     // Keep the window mapped while dropping an expanded pane with a pending
     // publication. This isolates bookmark resources from display teardown.
     replace("file:///closed\n");
