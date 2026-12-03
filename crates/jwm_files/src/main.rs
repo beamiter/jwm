@@ -89,6 +89,7 @@ mod remote_open_storage;
 mod remote_preview_ui;
 mod remote_rename;
 mod remote_row_model;
+mod remote_shell;
 mod remote_ssh;
 mod remote_transfer;
 mod remote_upload;

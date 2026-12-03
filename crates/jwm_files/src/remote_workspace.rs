@@ -1,5 +1,5 @@
 use crate::{
-    Shared, TabId, remote_docker,
+    Shared, TabId, folder_terminal_handoff, remote_docker,
     remote_download_ui::DownloadSource,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_open::Opener,
@@ -89,6 +89,7 @@ pub(super) struct Workspace {
     downloader: Rc<crate::remote_download_ui::Downloader>,
     opener: Rc<Opener>,
     preview: RefCell<Option<Preview>>,
+    terminal_launching: Cell<bool>,
     displayed: RefCell<Option<ViewKey>>,
     requested: RefCell<Option<LoadTarget>>,
     previous_directory: RefCell<Option<PreviousDirectory>>,
@@ -154,11 +155,15 @@ impl Workspace {
         connect_toolbar_action(&upload, "win.remote-upload");
         let create = gtk::Button::with_label("新建文件夹…");
         connect_toolbar_action(&create, "win.new-folder");
+        let terminal = gtk::Button::with_label("打开终端");
+        terminal.set_widget_name("jwm-files-remote-terminal-action");
+        connect_toolbar_action(&terminal, "win.remote-folder-terminal");
         commands.append(&copy);
         commands.append(&preview);
         commands.append(&download);
         commands.append(&upload);
         commands.append(&create);
+        commands.append(&terminal);
         let view = state.borrow().remote_view.clone();
         view.connect_action_state(move |state| {
             let directory = match state {
@@ -209,6 +214,12 @@ impl Workspace {
                 directory.is_none(),
                 directory.unwrap_or("在当前远程目录中新建文件夹。"),
             );
+            configure_action(
+                &terminal,
+                "打开终端",
+                directory.is_none(),
+                directory.unwrap_or("在当前远程目录打开 SSH 或 Docker 终端。"),
+            );
         });
         view.widget.prepend(&commands);
         let this = Rc::new(Self {
@@ -229,6 +240,7 @@ impl Workspace {
             downloader: downloader.clone(),
             opener: state.borrow().remote_opener.clone(),
             preview: RefCell::new(None),
+            terminal_launching: Cell::new(false),
             displayed: RefCell::new(None),
             requested: RefCell::new(None),
             previous_directory: RefCell::new(None),
@@ -269,6 +281,16 @@ impl Workspace {
             }
         });
         window.add_action(&download_selection);
+        let terminal_action = gio::SimpleAction::new("remote-folder-terminal", None);
+        terminal_action.connect_activate({
+            let weak = Rc::downgrade(&this);
+            move |_, _| {
+                if let Some(this) = weak.upgrade() {
+                    this.open_terminal();
+                }
+            }
+        });
+        window.add_action(&terminal_action);
         window.connect_destroy({
             let weak = Rc::downgrade(&this);
             move |_| {
@@ -314,6 +336,52 @@ impl Workspace {
 
     pub(super) fn verified_location(&self) -> Option<RemoteLocation> {
         Some(self.verified_key()?.location)
+    }
+
+    fn open_terminal(self: &Rc<Self>) {
+        let Some(directory) = self.capture_directory() else {
+            return;
+        };
+        if self.terminal_launching.replace(true) {
+            return;
+        }
+        self.notice("正在请求打开远程终端…");
+        let location = directory.location().clone();
+        let (send, receive) = futures_channel::oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("jwm-files-remote-terminal".into())
+            .spawn(
+                move || match folder_terminal_handoff::spawn_remote(&location) {
+                    Ok(mut child) => {
+                        let _ = send.send(Ok(()));
+                        let _ = child.wait();
+                    }
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                    }
+                },
+            );
+        if let Err(error) = worker {
+            self.terminal_launching.set(false);
+            self.notice(&format!("无法打开远程终端：{error}"));
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = receive.await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.terminal_launching.set(false);
+            if this.capture_directory().as_ref() != Some(&directory) {
+                return;
+            }
+            match result {
+                Ok(Ok(())) => this.notice("已请求打开远程终端，请在终端查看连接状态。"),
+                Ok(Err(error)) => this.notice(&format!("无法打开远程终端：{error}")),
+                Err(_) => this.notice("远程终端启动程序未返回结果。"),
+            }
+        });
     }
 
     pub(super) fn pane(&self) -> &gtk::Box {

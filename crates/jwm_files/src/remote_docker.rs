@@ -7,19 +7,15 @@ use crate::remote_location::{
 use crate::{
     remote_copy::{Input, RelayWriter},
     remote_rename::{self, Outcome},
+    remote_shell::{DECODE_PATH, ENTER_DIRECTORY, encoded_path},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
 use gtk4::{gio, prelude::*};
 use std::{
     ffi::OsString,
-    fmt::Write as _,
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::ffi::{OsStrExt, OsStringExt},
-    },
-    path::Path,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
     process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -44,15 +40,6 @@ const CREATED: &[u8] = b"created\n";
 const REJECTED: &[u8] = b"rejected\n";
 const LENGTH_DIGITS: usize = 20;
 const READ_VERIFIED: &[u8] = b"verified\n";
-
-// Docker serializes argv as JSON. Encode the path before crossing that boundary
-// so native bytes survive. The dot prevents command substitution from removing
-// trailing newlines in a path. All scripts receive the path by argument.
-const DECODE_PATH: &str = r#"
-export LC_ALL=C
-path=$(printf '%b.' "$1") || exit 1
-path=${path%.}
-"#;
 
 const LIST_SCRIPT: &str = r#"
 cd -P "$path" || exit 1
@@ -156,24 +143,24 @@ fi
 exec python3 -I -c "$@"
 "#;
 
-fn shell_path(path: &Path) -> Result<String, String> {
-    let bytes = path.as_os_str().as_bytes();
-    if !path.is_absolute() || bytes.contains(&0) {
-        return Err("容器路径必须为绝对路径".into());
-    }
-    let mut encoded = String::with_capacity(bytes.len() * 5);
-    for byte in bytes {
-        let _ = write!(encoded, "\\0{byte:03o}");
-    }
-    Ok(encoded)
+fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Command, String> {
+    let flags: &[&str] = if interactive { &["--interactive"] } else { &[] };
+    // Docker serializes argv as JSON, so the script receives the native path
+    // encoded as ASCII. Existing scripted I/O runs in the C locale.
+    let mut command = container_shell(location, flags)?;
+    command
+        .arg(format!("export LC_ALL=C\n{DECODE_PATH}{script}"))
+        .arg("jwm-files")
+        .arg(encoded_path(&location.path)?);
+    Ok(command)
 }
 
-fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Command, String> {
-    let mut command = container_shell(location, interactive)?;
+pub(super) fn terminal_command(location: &DockerLocation) -> Result<Command, String> {
+    let mut command = container_shell(location, &["--interactive", "--tty"])?;
     command
-        .arg(format!("{DECODE_PATH}{script}"))
+        .arg(format!("{DECODE_PATH}{ENTER_DIRECTORY}"))
         .arg("jwm-files")
-        .arg(shell_path(&location.path)?);
+        .arg(encoded_path(&location.path)?);
     Ok(command)
 }
 
@@ -207,15 +194,12 @@ fn reader_command(
     Ok(command)
 }
 
-fn container_shell(location: &DockerLocation, interactive: bool) -> Result<Command, String> {
+fn container_shell(location: &DockerLocation, flags: &[&str]) -> Result<Command, String> {
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
     }
     let mut command = docker_command(location.context.as_deref())?;
-    command.arg("exec");
-    if interactive {
-        command.arg("--interactive");
-    }
+    command.arg("exec").args(flags);
     command.args(["--workdir", "/", "--", &location.container, "sh", "-c"]);
     Ok(command)
 }
@@ -1034,7 +1018,7 @@ fn rename_command(
         return Err("Docker 重命名要求原项目和目标位于同一个上下文及容器。".into());
     }
     let args = remote_rename::arguments(&source.path, &target.path, expected)?;
-    let mut command = container_shell(source, false)?;
+    let mut command = container_shell(source, &[])?;
     command
         .args([RENAME_LAUNCH, "jwm-files", remote_rename::SCRIPT])
         .args(args);
@@ -1091,7 +1075,7 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{FileTypeExt, symlink},
-        path::PathBuf,
+        path::{Path, PathBuf},
     };
 
     struct Fixture(PathBuf);
@@ -1150,6 +1134,41 @@ mod tests {
         );
         assert_eq!(inherited.get_envs().count(), 0);
         assert!(docker_command(Some("--host=wrong")).is_err());
+    }
+
+    #[test]
+    fn docker_terminal_passes_context_container_and_native_path_as_data() {
+        let location = DockerLocation {
+            context: Some("stage+east".into()),
+            container: "build-agent".into(),
+            path: PathBuf::from(OsString::from_vec(b"/work tree/'\x80\n".to_vec())),
+        };
+        let command = terminal_command(&location).unwrap();
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args[..10],
+            [
+                "--context",
+                "stage+east",
+                "exec",
+                "--interactive",
+                "--tty",
+                "--workdir",
+                "/",
+                "--",
+                "build-agent",
+                "sh"
+            ]
+        );
+        assert_eq!(args[10], "-c");
+        assert_eq!(args[11], format!("{DECODE_PATH}{ENTER_DIRECTORY}").as_str());
+        assert_eq!(args[12], "jwm-files");
+        assert_eq!(args[13], encoded_path(&location.path).unwrap().as_str());
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "DOCKER_HOST" && value.is_none())
+        );
     }
 
     fn listed(path: &Path, kind: RemoteEntryKind, size: Option<u64>) -> RemoteEntry {
@@ -1323,8 +1342,12 @@ mod tests {
     fn shell_script(script: &str, path: &Path) -> Command {
         let mut command = Command::new("sh");
         command
-            .args(["-c", &format!("{DECODE_PATH}{script}"), "jwm-files"])
-            .arg(shell_path(path).unwrap());
+            .args([
+                "-c",
+                &format!("export LC_ALL=C\n{DECODE_PATH}{script}"),
+                "jwm-files",
+            ])
+            .arg(encoded_path(path).unwrap());
         command
     }
 

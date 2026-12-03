@@ -1,5 +1,5 @@
-//! Launch a terminal from Files with a held native directory, never a shell command string.
-use crate::Shared;
+//! Start the configured desktop terminal from a verified Files location.
+use crate::{Shared, native_path::ADDRESS_URI_LIMIT, remote_location::RemoteLocation};
 use gtk4::{gio, glib, prelude::*};
 use jwm_file_core::{FileIdentity, TerminalChildSetup, TerminalHandoff, TerminalLocator};
 use std::{
@@ -14,6 +14,7 @@ use std::{
 };
 
 const CHILD_FLAG: &str = "--internal-files-terminal-child";
+const REMOTE_CHILD_FLAG: &str = "--internal-files-remote-terminal-child";
 
 struct Launcher {
     program: PathBuf,
@@ -51,15 +52,7 @@ fn pick_launcher(configured_path: &OsStr) -> io::Result<Launcher> {
     ))
 }
 
-fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> io::Result<Child> {
-    let locator = pin.locator();
-    let args = [
-        locator.owner.to_string(),
-        locator.directory.to_string(),
-        locator.reply.to_string(),
-        locator.expected.device.to_string(),
-        locator.expected.inode.to_string(),
-    ];
+fn launcher_command(launcher: &Launcher) -> Command {
     let mut command = Command::new(&launcher.program);
     command
         .env("PATH", &launcher.safe_path)
@@ -69,9 +62,35 @@ fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> 
     if launcher.needs_execute_flag {
         command.arg("-e");
     }
+    command
+}
+
+fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> io::Result<Child> {
+    let locator = pin.locator();
+    let args = [
+        locator.owner.to_string(),
+        locator.directory.to_string(),
+        locator.reply.to_string(),
+        locator.expected.device.to_string(),
+        locator.expected.inode.to_string(),
+    ];
     // The desktop terminal only sees a trusted absolute executable and
     // numeric arguments, never a folder pathname it can re-resolve.
-    command.arg(helper).arg(CHILD_FLAG).args(args).spawn()
+    launcher_command(launcher)
+        .arg(helper)
+        .arg(CHILD_FLAG)
+        .args(args)
+        .spawn()
+}
+
+pub(super) fn spawn_remote(location: &RemoteLocation) -> io::Result<Child> {
+    let launcher = pick_launcher(&std::env::var_os("PATH").unwrap_or_default())?;
+    launcher_command(&launcher)
+        .arg(std::env::current_exe()?)
+        .arg(REMOTE_CHILD_FLAG)
+        // Terminal emulators receive an opaque token without shell metacharacters.
+        .arg(glib::base64_encode(location.uri().as_bytes()).as_str())
+        .spawn()
 }
 
 fn bad_request() -> io::Error {
@@ -111,10 +130,50 @@ fn configured_shell() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+fn parse_remote(args: &[OsString]) -> io::Result<RemoteLocation> {
+    let [token] = args else {
+        return Err(bad_request());
+    };
+    let token = token.to_str().ok_or_else(bad_request)?;
+    if token.len() > ADDRESS_URI_LIMIT.div_ceil(3) * 4
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
+    {
+        return Err(bad_request());
+    }
+    let raw = glib::base64_decode(token);
+    if glib::base64_encode(&raw).as_str() != token {
+        return Err(bad_request());
+    }
+    let uri = std::str::from_utf8(&raw).map_err(|_| bad_request())?;
+    RemoteLocation::parse(uri)
+        .and_then(Result::ok)
+        .ok_or_else(bad_request)
+}
+
+fn run_remote_child(args: &[OsString]) -> glib::ExitCode {
+    let command = parse_remote(args)
+        .map_err(|error| error.to_string())
+        .and_then(|location| match location {
+            RemoteLocation::Sftp { server, path } => {
+                crate::remote_ssh::terminal_command(&server, &path)
+            }
+            RemoteLocation::Docker(location) => crate::remote_docker::terminal_command(&location),
+        });
+    let error = command.map_or_else(|error| error, |mut client| client.exec().to_string());
+    eprintln!("JWM Files could not start the remote terminal: {error}");
+    glib::ExitCode::FAILURE
+}
+
 /// Recognize before GTK/display initialization so this can be a terminal's child.
 pub(super) fn run_if_child() -> Option<glib::ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next()?.as_os_str() != CHILD_FLAG {
+    let flag = arguments.next()?;
+    if flag == REMOTE_CHILD_FLAG {
+        return Some(run_remote_child(&arguments.take(2).collect::<Vec<_>>()));
+    }
+    if flag != CHILD_FLAG {
         return None;
     }
     let args: Vec<_> = arguments.take(6).collect();
@@ -208,4 +267,26 @@ pub(super) fn install(window: &gtk4::ApplicationWindow, state: &Shared, status: 
         });
     });
     window.add_action(&action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_terminal_child_accepts_only_bounded_remote_location_tokens() {
+        for uri in [
+            "sftp://alice%40realm@[::1]:2222/dir%20tree/%27%80%0A",
+            "docker://stage+east@build-agent/dir%20tree",
+        ] {
+            let token = glib::base64_encode(uri.as_bytes());
+            let args = [OsString::from(token.as_str())];
+            assert_eq!(parse_remote(&args).unwrap().uri(), uri);
+        }
+        for token in ["", "broken;token", "ZmlsZTovLy90bXAv", "e==="] {
+            assert!(parse_remote(&[token.into()]).is_err());
+        }
+        assert!(parse_remote(&["a".repeat(ADDRESS_URI_LIMIT * 2).into()]).is_err());
+        assert!(parse_remote(&["eA==".into(), "extra".into()]).is_err());
+    }
 }

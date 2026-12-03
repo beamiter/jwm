@@ -5,6 +5,7 @@ use crate::{
     remote_download::{self, Target},
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_rename::{self, Outcome},
+    remote_shell::{DECODE_PATH, ENTER_DIRECTORY, encoded_path},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
@@ -14,7 +15,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::fd::AsRawFd,
-    path::Component,
+    path::{Component, Path},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -800,8 +801,6 @@ impl RenameWitness {
 }
 
 fn ssh_command(server: &str, arguments: &[String; 5]) -> Result<Command, String> {
-    // `server` comes from RemoteLocation, so user info is escaped, IPv6 is
-    // bracketed, and an optional port has already been validated.
     let mut command = Command::new("ssh");
     command.args([
         "-T",
@@ -810,6 +809,26 @@ fn ssh_command(server: &str, arguments: &[String; 5]) -> Result<Command, String>
         "-oClearAllForwardings=yes",
         "-oStdinNull=no",
     ]);
+    ssh_destination(&mut command, server)?;
+    command.args(["python3", "-I", "-"]).args(arguments);
+    Ok(command)
+}
+
+pub(super) fn terminal_command(server: &str, path: &Path) -> Result<Command, String> {
+    let mut command = Command::new("ssh");
+    command.args(["-t", "-oClearAllForwardings=yes", "-oStdinNull=no"]);
+    ssh_destination(&mut command, server)?;
+    // OpenSSH passes the remote command through the remote login shell. The
+    // fixed script and ASCII octal argument each fit inside single quotes.
+    let path = encoded_path(path)?;
+    command.arg(format!(
+        "exec sh -c '{DECODE_PATH}{ENTER_DIRECTORY}' jwm-files '{path}'"
+    ));
+    Ok(command)
+}
+
+fn ssh_destination(command: &mut Command, server: &str) -> Result<(), String> {
+    // RemoteLocation has validated the endpoint and escaped the user info.
     let host_port = if let Some((user, host_port)) = server.split_once('@') {
         let bytes = glib::Uri::unescape_bytes(user, None).map_err(|error| error.to_string())?;
         let user = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
@@ -830,10 +849,8 @@ fn ssh_command(server: &str, arguments: &[String; 5]) -> Result<Command, String>
     if let Some(port) = port {
         command.args(["-p", port]);
     }
-    command
-        .args(["--", host, "python3", "-I", "-"])
-        .args(arguments);
-    Ok(command)
+    command.args(["--", host]);
+    Ok(())
 }
 
 struct RenameChild(Child);
@@ -1153,6 +1170,57 @@ mod tests {
                 "f",
                 "25"
             ]
+        );
+    }
+
+    #[test]
+    fn ssh_terminal_preserves_endpoint_and_enters_the_literal_native_path() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join(OsStr::from_bytes(b"raw ;'$(false)\x80\n"));
+        fs::create_dir(&path).unwrap();
+        let terminal = terminal_command("alice%40realm@[::1]:2222", &path).unwrap();
+        let args = terminal.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args[..args.len() - 1],
+            [
+                "-t",
+                "-oClearAllForwardings=yes",
+                "-oStdinNull=no",
+                "-l",
+                "alice@realm",
+                "-p",
+                "2222",
+                "--",
+                "::1"
+            ]
+        );
+        let remote_command = args.last().unwrap();
+        assert!(remote_command.is_ascii());
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_command)
+            .env("SHELL", "/bin/sh")
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"pwd -P\nprintf '%s\\n' \"$LC_ALL\"\nexit\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let expected = [path.as_os_str().as_bytes(), b"\nC.UTF-8\n"].concat();
+        assert_eq!(output.stdout, expected);
+
+        let alias = terminal_command("work-alias", &path).unwrap();
+        assert_eq!(
+            alias.get_args().skip(3).take(2).collect::<Vec<_>>(),
+            ["--", "work-alias"]
         );
     }
 
