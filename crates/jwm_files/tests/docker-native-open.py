@@ -44,25 +44,56 @@ def descendants(root, budget=300):
                 queue.append(child)
 
 
-def document_bounds(atspi, pid):
+def application(atspi, pid):
     desktop = atspi.get_desktop(0)
     if desktop is None:
         return None
     for index in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(index)
-        if app is None or app.get_process_id() != pid:
-            continue
-        for item in descendants(app):
-            if item.get_name() != NAME or item.get_role() != atspi.Role.LABEL:
-                continue
-            if not item.get_state_set().contains(atspi.StateType.SHOWING):
-                continue
-            component = item.get_component_iface()
-            if component is not None:
-                bounds = atspi.Component.get_extents(component, atspi.CoordType.SCREEN)
-                if 0 <= bounds.x < 1280 and 0 <= bounds.y < 800 and bounds.width > 0 and bounds.height > 0:
-                    return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
+        if app is not None and app.get_process_id() == pid:
+            return app
     return None
+
+
+def document_row(atspi, pid):
+    app = application(atspi, pid)
+    if app is None:
+        return None
+    for item in descendants(app):
+        if item.get_name() != NAME or item.get_role() != atspi.Role.LABEL:
+            continue
+        if not item.get_state_set().contains(atspi.StateType.SHOWING):
+            continue
+        component = item.get_component_iface()
+        if component is None:
+            continue
+        bounds = atspi.Component.get_extents(component, atspi.CoordType.SCREEN)
+        if 0 <= bounds.x < 1280 and 0 <= bounds.y < 800 and bounds.width > 0 and bounds.height > 0:
+            return item, (bounds.x + bounds.width // 2, bounds.y + bounds.height // 2)
+    return None
+
+
+def exact_selected(atspi, pid):
+    candidate = document_row(atspi, pid)
+    if candidate is None:
+        return False
+    item, _ = candidate
+    for _ in range(5):
+        if item is None or item.get_role() in (atspi.Role.LIST, atspi.Role.FRAME):
+            break
+        if item.get_state_set().contains(atspi.StateType.SELECTED):
+            return True
+        item = item.get_parent()
+    return False
+
+
+def report_visible(atspi, pid):
+    app = application(atspi, pid)
+    if app is None:
+        return []
+    return sorted({item.get_name() for item in descendants(app)
+                   if item.get_role() == atspi.Role.LABEL and item.get_name()
+                   and item.get_state_set().contains(atspi.StateType.SHOWING)})
 
 
 def write_receipt(receipt, document):
@@ -87,6 +118,13 @@ def inside(binary, root, container):
         "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
     assert Atspi.init() == 0, "private AT-SPI unavailable"
     Atspi.set_timeout(750, 1000)
+    receipt = root / "handoff.json"
+    control = root / "launcher-control.txt"
+    control.write_text("local launcher control\n", encoding="utf-8")
+    run("gio", "open", str(control))
+    wait_for(receipt.is_file, "private default text application failed its local positive control")
+    assert Path(json.loads(receipt.read_text(encoding="utf-8"))["path"]) == control
+    receipt.rename(root / "launcher-control.json")
     log = root / "files.log"
     with log.open("w", encoding="utf-8") as output:
         proc = subprocess.Popen([binary, f"docker://{container}/documents"], stdout=output, stderr=output)
@@ -94,20 +132,21 @@ def inside(binary, root, container):
             def locate():
                 assert proc.poll() is None, "Files exited before opening the Docker tab"
                 try:
-                    return document_bounds(Atspi, proc.pid)
+                    return document_row(Atspi, proc.pid)
                 except GLib.Error:
                     return None
 
-            x, y = wait_for(locate, "real Docker tab did not expose the exact remote document")
+            _, (x, y) = wait_for(locate, "real Docker tab did not expose the exact remote document")
             windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
                           "^JWM Files · ").splitlines()
             assert len(windows) == 1, windows
             run("xdotool", "windowfocus", "--sync", windows[0])
             run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "1")
+            wait_for(lambda: exact_selected(Atspi, proc.pid),
+                     "native click did not select the exact Docker row")
             run("xdotool", "key", "--clearmodifiers", "Return")
 
-            receipt = root / "handoff.json"
-            wait_for(receipt.is_file, "default text handler never received the remote document", seconds=18)
+            wait_for(receipt.is_file, "default text handler never received the selected remote document", seconds=25)
             evidence = json.loads(receipt.read_text(encoding="utf-8"))
             path = Path(evidence["path"])
             assert path.name == NAME and path.is_relative_to(root / "run"), evidence
@@ -119,6 +158,13 @@ def inside(binary, root, container):
             print(json.dumps({"backend": "Docker", "display": "X11",
                               "input": "native click + Return", "receipt": evidence}, ensure_ascii=False))
         except Exception:
+            try:
+                print("Visible GTK labels:", json.dumps(report_visible(Atspi, proc.pid), ensure_ascii=False),
+                      file=sys.stderr)
+            except GLib.Error as error:
+                print(f"Could not read diagnostic GTK labels: {error}", file=sys.stderr)
+            runtime_entries = [str(p.relative_to(root / "run")) for p in (root / "run").rglob("*")]
+            print("Private runtime entries:", runtime_entries, file=sys.stderr)
             print(log.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
             raise
         finally:
