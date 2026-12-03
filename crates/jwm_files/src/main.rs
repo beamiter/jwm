@@ -9771,15 +9771,32 @@ mod wayland_acceptance {
         );
 
         stale_rows.select_row(stale_rows.row_at_index(1).as_ref());
+        let tab_count = || {
+            descendants(window.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .filter(|button| button.action_name().as_deref() == Some("win.activate-tab"))
+                .count()
+        };
+        let old_tab_count = tab_count();
         fs::rename(beta.join(duplicate), root.join("old-reveal-beta.txt")).unwrap();
         fs::write(beta.join(duplicate), b"new beta").unwrap();
         let old_window_count = app.windows().len();
         stale_reveal.emit_clicked();
         until(
-            || stale_info.text().as_str() == "文件已变化或不能定位，请刷新此目录。",
+            || {
+                !stale_reveal.is_sensitive()
+                    && matches!(
+                        stale_info.text().as_str(),
+                        crate::index_search_ui::CHANGED_ITEM
+                            | "目录已更新。按 Enter 或点击「查找」重新查找。"
+                    )
+            },
             "stale search reveal rejected",
         );
         assert_eq!(app.windows().len(), old_window_count);
+        assert_eq!(tab_count(), old_tab_count);
+        assert!(stale_panel.is_mapped());
         assert!(refresh.is_sensitive());
         refresh.emit_clicked();
         assert!(!stale_reveal.is_sensitive());
@@ -9820,7 +9837,20 @@ mod wayland_acceptance {
             || window.title().as_deref() == Some(beta_title.as_str()) && exact_selected(&window),
             "fresh duplicate selected and visible in its containing folder",
         );
-        assert_eq!(app.windows().len(), old_window_count - 1);
+        assert_eq!(app.windows().len(), old_window_count);
+        assert_eq!(tab_count(), old_tab_count + 1);
+        action("win.search-subdirectories");
+        until(
+            || stale_panel.is_mapped(),
+            "the original search panel returned",
+        );
+        assert_eq!(field.text().as_str(), "交接");
+        assert_eq!(stale_rows.selected_row(), stale_rows.row_at_index(1));
+        stale_panel.close();
+        until(
+            || !stale_panel.is_mapped(),
+            "the retained search panel closed",
+        );
         assert_eq!(fs::read(beta.join(duplicate)).unwrap(), b"new beta");
         assert_eq!(fs::read(alpha.join(duplicate)).unwrap(), b"alpha");
         println!(
