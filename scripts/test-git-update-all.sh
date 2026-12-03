@@ -42,7 +42,11 @@ make_tool_stubs() {
         # shellcheck disable=SC2016
         printf '%s\n' \
             '#!/bin/sh' \
-            'printf '\''%s:%s\n'\'' "${0##*/}" "$*" >>"${GIT_UPDATE_TEST_LOG:?}"' \
+            'clean_target=""' \
+            'if [ "${0##*/}" = cargo ] && [ "${1:-}" = clean ] && [ -n "${CARGO_TARGET_DIR:-}" ]; then' \
+            '    clean_target=" (target: $CARGO_TARGET_DIR)"' \
+            'fi' \
+            'printf '\''%s:%s%s\n'\'' "${0##*/}" "$*" "$clean_target" >>"${GIT_UPDATE_TEST_LOG:?}"' \
             >"$bin/$tool"
         chmod +x "$bin/$tool"
     done
@@ -169,6 +173,34 @@ run_with_stubs "$TEST_ROOT/skip-build-equals.log" -B -T jagent,LifeAI \
 [ "$(wc -l <"$TEST_ROOT/skip-build-equals.log")" -eq 1 ] \
     || fail "--skip-build=LIST did not exclude the aliased target"
 assert_contains "$TEST_ROOT/skip-build-equals.log" 'cargo:build --release --locked'
+
+# Cleaning covers regular Rust repositories and projects with nested manifests,
+# including Aether's centralized target. A broken remote must not affect clean-only.
+CLEAN_ROOT="$TEST_ROOT/clean"
+for name in aether jagent jcompanion cplus; do
+    init_repo "$CLEAN_ROOT/$name"
+done
+mkdir -p "$CLEAN_ROOT/aether/frontend/target" "$CLEAN_ROOT/aether/target"
+touch "$CLEAN_ROOT/aether/frontend/Cargo.toml" "$CLEAN_ROOT/jcompanion/Cargo.toml"
+git -C "$CLEAN_ROOT/aether" remote add origin "$CLEAN_ROOT/absent.git"
+: >"$TEST_ROOT/clean.log"
+CARGO_TARGET_DIR='' run_with_stubs "$TEST_ROOT/clean.log" --clean-only -n "$CLEAN_ROOT" >"$TEST_ROOT/clean-preview.out"
+assert_log_empty "$TEST_ROOT/clean.log"
+assert_contains "$TEST_ROOT/clean-preview.out" '预览 aether/frontend/Cargo.toml (frontend/target)'
+CARGO_TARGET_DIR='' run_with_stubs "$TEST_ROOT/clean.log" --clean-only -B "$CLEAN_ROOT" >"$TEST_ROOT/clean.out"
+[ "$(wc -l <"$TEST_ROOT/clean.log")" -eq 3 ] || fail "unexpected clean-only commands"
+assert_contains "$TEST_ROOT/clean.log" 'cargo:clean --offline --manifest-path frontend/Cargo.toml (target: target)'
+assert_contains "$TEST_ROOT/clean.log" 'cargo:clean --offline --manifest-path frontend/Cargo.toml (target: frontend/target)'
+assert_contains "$TEST_ROOT/clean.log" 'cargo:clean --offline --manifest-path Cargo.toml'
+
+touch "$CLEAN_ROOT/jagent/Cargo.toml"
+git -C "$CLEAN_ROOT/jagent" add Cargo.toml
+git -C "$CLEAN_ROOT/jagent" commit -q -m 'add Cargo manifest'
+: >"$TEST_ROOT/clean.log"
+CARGO_TARGET_DIR='' run_with_stubs "$TEST_ROOT/clean.log" --cargo-clean -BC -T jagent "$CLEAN_ROOT" \
+    >"$TEST_ROOT/clean-build.out"
+expected=$'cargo:clean --offline --manifest-path Cargo.toml\ncargo:build --release --locked'
+[ "$(cat "$TEST_ROOT/clean.log")" = "$expected" ] || fail "Cargo clean did not run before Cargo build"
 
 # Install targets own their backend selection. In particular anvil/forge's
 # default `--backend auto` must be allowed to choose Nix when Cargo is absent.
