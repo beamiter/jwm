@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Real SFTP → native GTK selection → private default-application acceptance.
+
+Run only on a disposable GitHub Actions runner. Each case owns its OpenSSH
+daemon, keys, loopback TCP proxy, Xvfb display, D-Bus and XDG directories.
+The fault cases observe actual incomplete local staging before injecting a
+native cancel or a TCP disconnect; encrypted transport counts are not used
+as evidence that a file transfer started.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote
+
+
+SCRIPT = Path(__file__).resolve()
+REPOSITORY = SCRIPT.parents[3]
+PROXY = REPOSITORY / "scripts" / "remote-fault-proxy.py"
+SPEC = importlib.util.spec_from_file_location("docker_native_open", SCRIPT.with_name("docker-native-open.py"))
+shared = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(shared)
+NAME = "JWM SFTP 文档 % cafe\u0301.txt"
+shared.NAME = NAME
+SMALL = b"JWM real SFTP complete document, including the final byte.\n" * 4096
+LARGE = (SMALL * (8 * 1024 * 1024 // len(SMALL) + 1))[:8 * 1024 * 1024]
+DECOYS = {"000-wrong-document.txt": b"wrong first row\n",
+          NAME + ".bak": b"wrong nearly-identical name\n",
+          "zz-wrong-document.txt": b"wrong last row\n"}
+SLOT = re.compile(r"jwm-files-remote-open-[0-9]{3}\Z")
+ACCEPTED = "已将本地只读副本交给默认应用。"
+CANCELLED = "已取消打开远程文件。"
+FAILED = "无法打开远程文件："
+run, wait_for = shared.run, shared.wait_for
+
+
+def atomic_json(path, value):
+    staging = path.with_name(path.name + ".tmp")
+    staging.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    staging.replace(path)
+
+
+def read_document(path):
+    """Independent default-app observation, including every byte and inode mode."""
+    path = Path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        assert stat.S_ISREG(before.st_mode), "handler received a non-regular file"
+        digest, count = hashlib.sha256(), 0
+        while block := os.read(fd, 65536):
+            digest.update(block)
+            count += len(block)
+        after = os.fstat(fd)
+        assert (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+        ), "handler file changed during its complete read"
+        visible = path.lstat()
+        assert (visible.st_dev, visible.st_ino) == (after.st_dev, after.st_ino)
+        parent = path.parent.lstat()
+        return {"path": str(path), "name": path.name, "bytes": count,
+                "sha256": digest.hexdigest(), "mode": stat.S_IMODE(after.st_mode),
+                "uid": after.st_uid, "nlink": after.st_nlink,
+                "regular": stat.S_ISREG(after.st_mode), "symlink": stat.S_ISLNK(visible.st_mode),
+                "parent_mode": stat.S_IMODE(parent.st_mode), "parent_uid": parent.st_uid}
+    finally:
+        os.close(fd)
+
+
+def validate_receipt(evidence, runtime, expected_name, expected_payload):
+    """Fail closed on a stale, partial, wrong-row or overly permissive receipt."""
+    path, runtime = Path(evidence["path"]), Path(runtime)
+    assert path.is_absolute() and runtime.is_absolute(), evidence
+    assert path.parent.parent == runtime and SLOT.fullmatch(path.parent.name), evidence
+    assert not runtime.is_symlink() and not path.parent.is_symlink() and not path.is_symlink(), evidence
+    assert path.resolve(strict=True).parent.parent == runtime.resolve(strict=True), evidence
+    assert path.name == expected_name and evidence["name"] == expected_name, evidence
+    assert evidence["bytes"] == len(expected_payload), evidence
+    assert evidence["sha256"] == hashlib.sha256(expected_payload).hexdigest(), evidence
+    assert evidence["mode"] == 0o400, evidence
+    assert evidence["uid"] == os.getuid() and evidence["nlink"] == 1, evidence
+    assert evidence["regular"] is True and evidence["symlink"] is False, evidence
+    assert evidence["parent_mode"] == 0o700 and evidence["parent_uid"] == os.getuid(), evidence
+    current = read_document(path)
+    assert all(evidence.get(key) == value for key, value in current.items()), (evidence, current)
+    return path
+
+
+def write_receipt(directory, document):
+    # The invocation is evidence even if its argument was already deleted or
+    # cannot be read. Recording only successful reads would hide a bad late
+    # launch after cancellation. Publish this event before touching the file.
+    fd, temporary = tempfile.mkstemp(prefix=".launch-", dir=directory)
+    event_id = Path(temporary).name.removeprefix(".launch-")
+    invocation = {"event_id": event_id, "handler_pid": os.getpid(), "path": str(document)}
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(invocation, output, ensure_ascii=False)
+        output.write("\n")
+    Path(temporary).replace(Path(directory) / f"launch-{event_id}.json")
+    evidence = {**read_document(document), **invocation}
+    atomic_json(Path(directory) / f"receipt-{event_id}.json", evidence)
+
+
+def receipts(root):
+    return [json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted((root / "receipts").glob("receipt-*.json"))]
+
+
+def launches(root):
+    return [json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted((root / "receipts").glob("launch-*.json"))]
+
+
+def slots(runtime):
+    return sorted(path.name for path in runtime.iterdir() if SLOT.fullmatch(path.name))
+
+
+def snapshot_fds(pid, runtime):
+    """Observe named and anonymous O_TMPFILE stages without a product hook."""
+    result = []
+    try:
+        descriptors = list(Path(f"/proc/{pid}/fd").iterdir())
+    except FileNotFoundError:
+        return result
+    for descriptor in descriptors:
+        try:
+            target = os.readlink(descriptor).removesuffix(" (deleted)")
+            relative = Path(target).relative_to(runtime)
+            if not relative.parts or not SLOT.fullmatch(relative.parts[0]):
+                continue
+            metadata = descriptor.stat()
+            result.append({"fd": int(descriptor.name), "slot": relative.parts[0],
+                           "bytes": metadata.st_size, "regular": stat.S_ISREG(metadata.st_mode),
+                           "mode": stat.S_IMODE(metadata.st_mode), "nlink": metadata.st_nlink})
+        except (FileNotFoundError, ValueError, PermissionError):
+            continue
+    return result
+
+
+def quiet_no_handoff(root, seconds=1):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert launches(root) == [] and receipts(root) == [], "cancelled/failed operation reached the default application"
+        time.sleep(0.05)
+    return int(seconds * 1000)
+
+
+def native_close(window):
+    """Send the standard WM_DELETE_WINDOW request without requiring a WM."""
+    class Data(ctypes.Union):
+        _fields_ = [("bytes", ctypes.c_char * 20), ("shorts", ctypes.c_short * 10),
+                    ("longs", ctypes.c_long * 5)]
+
+    class ClientMessage(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                    ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                    ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                    ("format", ctypes.c_int), ("data", Data)]
+
+    class Event(ctypes.Union):
+        _fields_ = [("client", ClientMessage), ("pad", ctypes.c_long * 24)]
+
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+    x11.XInternAtom.argtypes, x11.XInternAtom.restype = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int], ctypes.c_ulong
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(Event)]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    assert display, "private X display unavailable for WM_DELETE_WINDOW"
+    try:
+        event = Event()
+        event.client.type, event.client.send_event = 33, 1
+        event.client.display, event.client.window = display, int(window)
+        event.client.message_type = x11.XInternAtom(display, b"WM_PROTOCOLS", 0)
+        event.client.format = 32
+        event.client.data.longs[0] = x11.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
+        assert x11.XSendEvent(display, int(window), 0, 0, ctypes.byref(event)) != 0
+        x11.XFlush(display)
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def select_exact(atspi, pid):
+    run("xdotool", "key", "--clearmodifiers", "ctrl+f")
+    wait_for(lambda: shared.filter_focused(atspi, pid), "Ctrl+F did not focus the native filter")
+    run("xdotool", "key", "--clearmodifiers", "--delay", "100", "Escape", "Home")
+    # Selection is not inferred from a hard-coded row number or coordinates.
+    # Walk the actual list and independently inspect the exact native name.
+    for steps in range(len(DECOYS) + 2):
+        try:
+            wait_for(lambda: shared.exact_focused(atspi, pid), "next row", seconds=0.3)
+            return {"name": NAME, "exact_focused": True, "down_keys": steps,
+                    "input": "Ctrl+F → Escape → Home → Down as needed"}
+        except AssertionError:
+            run("xdotool", "key", "--clearmodifiers", "Down")
+    raise AssertionError("native keyboard did not focus the exact Unicode document among decoys")
+
+
+def cancel_button(atspi, pid):
+    app = shared.application(atspi, pid)
+    if app is not None:
+        for item in shared.descendants(app):
+            if item.get_name() == "取消打开" and item.get_role() == atspi.Role.PUSH_BUTTON:
+                if item.get_state_set().contains(atspi.StateType.SHOWING):
+                    return item
+    return None
+
+
+def inside(binary, root, case, location):
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    payload = SMALL if case == "open" else LARGE
+    runtime = root / "run"
+    outcome = {"case": case, "backend": "SFTP", "display": "X11", "result": "failed",
+               "expected": {"name": NAME, "bytes": len(payload),
+                            "sha256": hashlib.sha256(payload).hexdigest()}}
+    run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path",
+        "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
+    assert Atspi.init() == 0, "private AT-SPI unavailable"
+    Atspi.set_timeout(750, 1000)
+    local = root / "launcher-control.txt"
+    local.write_bytes(b"private default text application control\n")
+    run("gio", "open", str(local))
+    wait_for(lambda: len(receipts(root)) == 1, "local default application positive control failed")
+    control = receipts(root)[0]
+    assert control["path"] == str(local) and control["sha256"] == hashlib.sha256(local.read_bytes()).hexdigest()
+    assert len(launches(root)) == 1 and launches(root)[0]["event_id"] == control["event_id"]
+    outcome["local_control"] = control
+    outcome["local_control_launch"] = launches(root)[0]
+    for receipt in (root / "receipts").glob("receipt-*.json"):
+        receipt.rename(root / "control-receipt.json")
+    for launch in (root / "receipts").glob("launch-*.json"):
+        launch.rename(root / "control-launch.json")
+
+    with (root / "files.log").open("w", encoding="utf-8") as output:
+        proc = subprocess.Popen([binary, location], stdout=output, stderr=output)
+        closed = False
+        try:
+            def observed(call):
+                assert proc.poll() is None, "Files exited unexpectedly"
+                try:
+                    return call()
+                except GLib.Error:
+                    return None
+
+            wait_for(lambda: observed(lambda: shared.document_row(Atspi, proc.pid)),
+                     "real SFTP tab did not expose the exact Unicode document", seconds=20)
+            windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
+                          "^JWM Files · ").splitlines()
+            assert len(windows) == 1, windows
+            run("xdotool", "windowfocus", "--sync", windows[0])
+            outcome["selection"] = select_exact(Atspi, proc.pid)
+            assert launches(root) == [] and receipts(root) == [] and slots(runtime) == []
+            run("xdotool", "key", "--clearmodifiers", "Return")
+
+            def status(prefix):
+                return observed(lambda: next((item for item in shared.report_visible(Atspi, proc.pid)
+                                              if item.startswith(prefix)), None))
+
+            if case != "open":
+                def partial():
+                    assert launches(root) == [] and receipts(root) == [], "fault did not arrive before handoff"
+                    return next((entry for entry in snapshot_fds(proc.pid, runtime)
+                                 if entry["regular"] and 0 < entry["bytes"] < len(payload)), None)
+                outcome["partial_stage"] = wait_for(partial, "no nonzero incomplete local stage observed", seconds=15)
+                assert cancel_button(Atspi, proc.pid), "no native cancel button during partial read"
+                if case == "cancel":
+                    button = cancel_button(Atspi, proc.pid)
+                    assert button.get_component_iface().grab_focus(), "could not focus native Cancel Open"
+                    wait_for(lambda: button.get_state_set().contains(Atspi.StateType.FOCUSED),
+                             "Cancel Open button did not acquire native focus")
+                    run("xdotool", "key", "--clearmodifiers", "space")
+                    outcome["terminal_status"] = wait_for(lambda: status(CANCELLED), "native cancellation not acknowledged")
+                else:
+                    # The outer owner terminates only this fixture's TCP proxy.
+                    # Both actual SSH streams close; no fake backend result is injected.
+                    (root / "disconnect.request").write_text("disconnect this fixture\n", encoding="utf-8")
+                    wait_for((root / "disconnect.ack").is_file, "TCP proxy did not disconnect")
+                    outcome["terminal_status"] = wait_for(lambda: status(FAILED), "no visible disconnected-open error", seconds=20)
+                start = time.monotonic()
+                wait_for(lambda: not slots(runtime) and not snapshot_fds(proc.pid, runtime),
+                         "failed/cancelled open leaked its stage or snapshot", seconds=12)
+                outcome["failure_cleanup"] = {"slots": slots(runtime), "open_fds": snapshot_fds(proc.pid, runtime),
+                                              "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
+                outcome["late_handoff_quiet_ms"] = quiet_no_handoff(root)
+                outcome["failed_operation_handoffs"] = len(launches(root))
+                if case == "cancel":
+                    # Reopening through the same native Files/GVfs session
+                    # proves cancellation did not poison the next operation.
+                    outcome["recovery_selection"] = select_exact(Atspi, proc.pid)
+                    run("xdotool", "key", "--clearmodifiers", "Return")
+
+            if case in ("open", "cancel"):
+                wait_for(lambda: len(receipts(root)) >= 1, "default handler never received the full document", seconds=35)
+                handoffs = receipts(root)
+                assert len(handoffs) == 1, "duplicate default-application launch"
+                assert len(launches(root)) == 1 and launches(root)[0]["event_id"] == handoffs[0]["event_id"]
+                path = validate_receipt(handoffs[0], runtime, NAME, payload)
+                outcome["receipt"] = handoffs[0]
+                outcome["launch"] = launches(root)[0]
+                outcome["accepted_status"] = wait_for(lambda: status(ACCEPTED), "no default-application acknowledgement")
+                assert slots(runtime) == [path.parent.name], "unexpected extra successful-open slots"
+
+            native_close(windows[0])
+            proc.wait(timeout=10)
+            assert proc.returncode == 0, f"Files native close exited {proc.returncode}"
+            closed = True
+            outcome["close_route"] = "WM_DELETE_WINDOW → normal Files exit 0"
+            if case in ("open", "cancel"):
+                validate_receipt(outcome["receipt"], runtime, NAME, payload)
+                outcome["accepted_copy_retained_after_close"] = True
+                assert len(receipts(root)) == 1 and len(launches(root)) == 1, "late duplicate application launch"
+                outcome["total_handoffs"] = 1
+            else:
+                outcome["late_handoff_quiet_ms"] += quiet_no_handoff(root)
+                assert slots(runtime) == []
+                outcome["total_handoffs"] = 0
+            assert read_document(root / "source" / NAME)["sha256"] == hashlib.sha256(payload).hexdigest()
+            assert all((root / "source" / name).read_bytes() == data for name, data in DECOYS.items())
+            outcome["source_unchanged"] = True
+            outcome["result"] = "passed"
+        except Exception as error:
+            outcome["error"] = f"{type(error).__name__}: {error}"
+            try:
+                outcome["visible_labels"] = shared.report_visible(Atspi, proc.pid)
+            except GLib.Error:
+                pass
+            outcome["remaining_slots"] = slots(runtime)
+            outcome["remaining_snapshot_fds"] = snapshot_fds(proc.pid, runtime)
+            raise
+        finally:
+            if not closed and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            atomic_json(root / "case.json", outcome)
+            print(json.dumps(outcome, ensure_ascii=False), flush=True)
+
+
+def setup(root, payload):
+    for name in ("home", "config", "data", "state", "cache", "run", "receipts", "source", "fixture-bin"):
+        (root / name).mkdir(mode=0o700)
+    for name, data in {NAME: payload, **DECOYS}.items():
+        target = root / "source" / name
+        target.write_bytes(data)
+        target.chmod(0o400)
+    applications = root / "data" / "applications"
+    applications.mkdir(mode=0o700)
+    (applications / "org.jwm.Files.SftpReceipt.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Private SFTP document receipt\n"
+        f'Exec=/usr/bin/python3 "{SCRIPT}" --receipt "{root / "receipts"}" %f\n'
+        "MimeType=text/plain;\nNoDisplay=true\n", encoding="utf-8")
+    (root / "config" / "mimeapps.list").write_text(
+        "[Default Applications]\ntext/plain=org.jwm.Files.SftpReceipt.desktop;\n", encoding="utf-8")
+    run("update-desktop-database", str(applications))
+
+
+def environment(root):
+    env = os.environ.copy()
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_MODULES", "NO_AT_BRIDGE",
+                "WAYLAND_DISPLAY", "DISPLAY", "SSH_AUTH_SOCK", "SSH_ASKPASS",
+                "GVFS_DISABLE_FUSE", "GVFS_REMOTE_VOLUME_MONITOR_IGNORE"):
+        env.pop(key, None)
+    env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
+               XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+               XDG_CACHE_HOME=str(root / "cache"), XDG_RUNTIME_DIR=str(root / "run"),
+               GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
+               GIO_USE_VFS="gvfs", GIO_USE_VOLUME_MONITOR="unix", XDG_CURRENT_DESKTOP="jwm",
+               LC_ALL="C.UTF-8", PATH=str(root / "fixture-bin") + os.pathsep + os.environ["PATH"],
+               JWM_FIXTURE_SSH_CONFIG=str(root / "ssh_config"))
+    return env
+
+
+def process_table():
+    table = {}
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_text().rsplit(")", 1)[1].split()
+            table[int(path.parent.name)] = (int(fields[1]), fields[0], int(fields[19]))
+        except (FileNotFoundError, PermissionError, ValueError, IndexError):
+            pass
+    return table
+
+
+def observe_children(parent, identities):
+    table = process_table()
+    if parent in identities and parent in table and identities[parent] != table[parent][2]:
+        return  # Never adopt descendants of a reused, unrelated root PID.
+    todo = [parent]
+    while todo:
+        pid = todo.pop()
+        if pid in table:
+            identities[pid] = table[pid][2]
+        todo.extend(child for child, info in table.items() if info[0] == pid)
+
+
+def live_processes(identities):
+    table = process_table()
+    return {pid: start for pid, start in identities.items()
+            if pid in table and table[pid][2] == start and table[pid][1] != "Z"}
+
+
+def stop_owned_processes(proc, identities, privileged=False):
+    if proc is not None and proc.poll() is None:
+        observe_children(proc.pid, identities)
+    # pidfds + recorded start times prevent a stale PID from targeting an
+    # unrelated process. Only descendants observed under our own child count.
+    helper = """import json, os, signal, sys
+for pid, start in json.loads(sys.argv[1]).items():
+    pid = int(pid)
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            fields = open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()
+            if int(fields[19]) == start:
+                signal.pidfd_send_signal(fd, int(sys.argv[2]))
+        finally:
+            os.close(fd)
+    except (ProcessLookupError, FileNotFoundError):
+        pass
+"""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        living = live_processes(identities)
+        if not living:
+            break
+        command = (["sudo", "-n"] if privileged else []) + [
+            "/usr/bin/python3", "-c", helper, json.dumps(living), str(int(sig))]
+        subprocess.run(command,
+                       check=True, timeout=7, stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + 3
+        while live_processes(identities) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if proc is not None:
+        proc.wait(timeout=3)
+    assert not live_processes(identities), "owned fixture descendants still running"
+
+
+def enable_subreaper():
+    # D-Bus services may daemonize before /proc polling observes their parent.
+    # Keep such orphaned grandchildren under this disposable fixture process
+    # so the final scoped descendant sweep can also observe and reap them.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot enable fixture child subreaper")
+
+
+def reap_adopted_children():
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                return
+        except ChildProcessError:
+            return
+
+
+def port_closed(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            return False
+    except (ConnectionRefusedError, TimeoutError, OSError):
+        return True
+
+
+def stop_process(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+
+
+def execute_case(binary, case, output):
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert os.getuid() != 0 and re.fullmatch(r"[a-zA-Z0-9_-]+", user)
+    result = {"case": case, "result": "failed"}
+    temporary = tempfile.TemporaryDirectory(prefix=f"jwm-sftp-native-{case}-")
+    root = Path(temporary.name)
+    daemon = proxy = native = None
+    identities, native_identities, proxy_identities = {}, {}, {}
+    server_port = proxy_port = None
+    try:
+        setup(root, SMALL if case == "open" else LARGE)
+        for key in ("host", "client"):
+            run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / key))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            server_port = reservation.getsockname()[1]
+        config = root / "sshd_config"
+        config.write_text(
+            f"Port {server_port}\nListenAddress 127.0.0.1\nHostKey {root / 'host'}\n"
+            f"AuthorizedKeysFile {root / 'client.pub'}\nPidFile {root / 'sshd.pid'}\n"
+            f"AllowUsers {user}\nStrictModes no\nUsePAM yes\n"
+            "PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+            "AuthenticationMethods publickey\nDisableForwarding yes\nPermitTTY no\n"
+            "Subsystem sftp internal-sftp\nForceCommand internal-sftp -R\n", encoding="utf-8")
+        with (root / "sshd.log").open("w", encoding="utf-8") as log:
+            daemon = subprocess.Popen(["sudo", "-n", "/usr/sbin/sshd", "-D", "-e", "-f", str(config)],
+                                      stdout=log, stderr=log, start_new_session=True)
+        def server_ready():
+            assert daemon.poll() is None, "fixture sshd exited"
+            observe_children(daemon.pid, identities)
+            return not port_closed(server_port)
+        wait_for(server_ready, "fixture sshd did not start")
+        command = ["/usr/bin/python3", str(PROXY), "--upstream-host", "127.0.0.1",
+                   "--upstream-port", str(server_port), "--chunk-bytes", "8192", "--max-connections", "8"]
+        if case != "open":
+            command += ["--s2c-bytes-per-second", "524288"]
+        with (root / "proxy.log").open("w", encoding="utf-8") as log:
+            proxy = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+        def proxy_ready():
+            assert proxy.poll() is None, "fixture TCP proxy exited"
+            observe_children(proxy.pid, proxy_identities)
+            lines = (root / "proxy.log").read_text(encoding="utf-8").splitlines()
+            return json.loads(lines[0])["listening"][1] if lines else None
+        proxy_port = wait_for(proxy_ready, "fixture TCP proxy did not start")
+        identity = (root / "host.pub").read_text(encoding="utf-8").split()[:2]
+        known = root / "known_hosts"
+        known.write_text("".join(f"[127.0.0.1]:{port} {' '.join(identity)}\n"
+                                 for port in (server_port, proxy_port)), encoding="utf-8")
+        client = root / "ssh_config"
+        client.write_text(
+            f"Host *\n  IdentityFile {root / 'client'}\n  UserKnownHostsFile {known}\n"
+            "  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n"
+            "  BatchMode yes\n  IdentitiesOnly yes\n  IdentityAgent none\n  ConnectTimeout 3\n"
+            "  Compression no\n  ControlMaster no\n  ControlPath none\n", encoding="utf-8")
+        shim = root / "fixture-bin" / "ssh"
+        shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$JWM_FIXTURE_SSH_CONFIG" "$@"\n', encoding="utf-8")
+        shim.chmod(0o700)
+        listing = run("/usr/bin/sftp", "-F", str(client), "-P", str(server_port), "-b", "-",
+                      f"{user}@127.0.0.1", input=f"ls {root / 'source'}\n", timeout=8)
+        assert NAME in listing and all(name in listing for name in DECOYS), "real SFTP positive control failed"
+        location = f"sftp://{user}@127.0.0.1:{proxy_port}{quote(str(root / 'source'), safe='/')}"
+        with (root / "native.log").open("w", encoding="utf-8") as log:
+            native = subprocess.Popen(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
+                                       "-screen 0 1280x800x24 -nolisten tcp -noreset",
+                                       "/usr/bin/python3", str(SCRIPT), "--inside", binary,
+                                       str(root), case, location], env=environment(root), stdout=log,
+                                      stderr=log, start_new_session=True)
+        deadline = time.monotonic() + 110
+        while native.poll() is None:
+            observe_children(daemon.pid, identities)
+            observe_children(native.pid, native_identities)
+            observe_children(proxy.pid, proxy_identities)
+            if (root / "disconnect.request").exists() and not (root / "disconnect.ack").exists():
+                stop_process(proxy)
+                assert port_closed(proxy_port), "proxy still accepting connections after disconnect"
+                (root / "disconnect.ack").write_text("all proxy sessions closed\n", encoding="utf-8")
+            if time.monotonic() > deadline:
+                raise TimeoutError("private native session exceeded 110 seconds")
+            time.sleep(0.05)
+        if (root / "case.json").is_file():
+            result = json.loads((root / "case.json").read_text(encoding="utf-8"))
+        assert native.returncode == 0, f"native case exited {native.returncode}; see {case}-native.log"
+        assert result["result"] == "passed", result
+    except Exception as error:
+        result["result"] = "failed"
+        result["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        cleanup, errors = {}, []
+        # Attempt every owned resource even when one teardown fails.
+        for label, process, tracked, privileged in (
+                ("native", native, native_identities, False),
+                ("proxy", proxy, proxy_identities, False),
+                ("sshd", daemon, identities, True)):
+            try:
+                if process is not None:
+                    stop_owned_processes(process, tracked, privileged)
+                cleanup[f"{label}_remaining_processes"] = list(live_processes(tracked))
+                cleanup[f"{label}_observed_processes"] = len(tracked)
+            except Exception as error:
+                errors.append(f"{label}: {type(error).__name__}: {error}")
+        try:
+            adopted = {}
+            observe_children(os.getpid(), adopted)
+            adopted.pop(os.getpid(), None)
+            cleanup["adopted_descendant_count"] = len(adopted)
+            # This final process tree includes only children of this runner;
+            # privileged cleanup is needed if an unobserved sshd child adopted
+            # by the subreaper outlived its original supervisor.
+            stop_owned_processes(None, adopted, privileged=True)
+            cleanup["fixture_remaining_processes"] = list(live_processes(adopted))
+            reap_adopted_children()
+        except Exception as error:
+            errors.append(f"adopted children: {type(error).__name__}: {error}")
+        for label, port in (("proxy", proxy_port), ("sshd", server_port)):
+            if port is not None:
+                cleanup[f"{label}_port_closed"] = port_closed(port)
+                if not cleanup[f"{label}_port_closed"]:
+                    errors.append(f"{label} loopback port remains open")
+        # Explicit allowlist: private keys and SSH configuration are never artifacts.
+        try:
+            for name in ("files.log", "sshd.log", "proxy.log", "native.log", "control-receipt.json",
+                         "control-launch.json", "case.json"):
+                source = root / name
+                if source.is_file():
+                    shutil.copyfile(source, output / f"{case}-{name}")
+        except Exception as error:
+            errors.append(f"evidence copy: {type(error).__name__}: {error}")
+        try:
+            temporary.cleanup()
+        except Exception as error:
+            errors.append(f"runtime cleanup: {type(error).__name__}: {error}")
+        cleanup["private_runtime_removed"] = not root.exists()
+        if not cleanup["private_runtime_removed"]:
+            errors.append("private runtime remains present")
+        if errors:
+            cleanup["errors"] = errors
+            result["result"] = "failed"
+        result["fixture_cleanup"] = cleanup
+        atomic_json(output / f"{case}.json", result)
+    return result
+
+
+def preflight(binary):
+    missing = []
+    for command in ("sudo", "ssh", "sftp", "ssh-keygen", "xvfb-run", "Xvfb", "xauth", "xdotool",
+                    "dbus-run-session", "gdbus", "gio", "update-desktop-database"):
+        if shutil.which(command) is None:
+            missing.append(command)
+    if not Path("/usr/sbin/sshd").is_file():
+        missing.append("/usr/sbin/sshd")
+    if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
+        missing.append("executable Files binary (--binary)")
+    native_modules = subprocess.run(["/usr/bin/python3", "-c",
+                                    "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
+                                   capture_output=True, text=True)
+    if native_modules.returncode:
+        missing.append("system Python GI / AT-SPI 2.0")
+    if os.getuid() == 0:
+        missing.append("unprivileged runner user")
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        missing.append("disposable GitHub Actions runner (GITHUB_ACTIONS=true)")
+    return {"schema_version": 1, "kind": "sftp-native-preflight",
+            "result": "blocked" if missing else "ready", "missing": missing,
+            "native_cases_executed": 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    if args.output is not None:
+        if args.output.exists() and any(args.output.iterdir()):
+            parser.error("--output must be empty so an old successful summary cannot survive this run")
+        args.output.mkdir(parents=True, exist_ok=True)
+    check = preflight(args.binary)
+    if args.preflight or check["result"] != "ready":
+        if args.output:
+            atomic_json(args.output / "preflight.json", check)
+        print(json.dumps(check, ensure_ascii=False), flush=True)
+        return 0 if check["result"] == "ready" else 2
+    if args.output is None:
+        parser.error("--output is required for native evidence")
+    enable_subreaper()
+    binary = str(Path(args.binary).resolve(strict=True))
+    report = {"schema_version": 1, "kind": "sftp-native-open-lifecycle", "result": "running",
+              "source_commit": run("git", "-C", str(REPOSITORY), "rev-parse", "HEAD"),
+              "tool_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
+              "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(), "cases": []}
+    for case in ("open", "cancel", "disconnect"):
+        result = execute_case(binary, case, args.output)
+        report["cases"].append(result)
+        atomic_json(args.output / "summary.json", report)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    report["result"] = "passed" if all(case["result"] == "passed" for case in report["cases"]) else "failed"
+    atomic_json(args.output / "summary.json", report)
+    print(json.dumps(report, ensure_ascii=False), flush=True)
+    return 0 if report["result"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--receipt":
+        write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--inside":
+        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+    else:
+        sys.exit(main())

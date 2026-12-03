@@ -1,0 +1,69 @@
+{
+  "recorded_at_utc": "2026-12-03T11:56:28.412515+00:00",
+  "scope": "local Python controls only; native GTK/SFTP not executed here",
+  "checks": [
+    {
+      "name": "oracle-tests",
+      "command": [
+        "/usr/bin/python3",
+        "crates/jwm_files/tests/test-sftp-native-open.py",
+        "-v"
+      ],
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "name": "proxy-tests",
+      "command": [
+        "/usr/bin/python3",
+        "scripts/test-remote-fault-proxy.py",
+        "-v"
+      ],
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "name": "python-syntax",
+      "command": [
+        "/usr/bin/python3",
+        "-m",
+        "py_compile",
+        "crates/jwm_files/tests/docker-native-open.py",
+        "crates/jwm_files/tests/sftp-native-open.py",
+        "crates/jwm_files/tests/test-sftp-native-open.py"
+      ],
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "native_preflight": {
+    "schema_version": 1,
+    "kind": "sftp-native-preflight",
+    "result": "blocked",
+    "missing": [
+      "sudo",
+      "xvfb-run",
+      "Xvfb",
+      "xdotool",
+      "executable Files binary (--binary)",
+      "system Python GI / AT-SPI 2.0",
+      "disposable GitHub Actions runner (GITHUB_ACTIONS=true)"
+    ],
+    "native_cases_executed": 0
+  },
+  "source_files": {
+    "crates/jwm_files/tests/sftp-native-open.py": "03c97f489b3866dfbef64e800d04592a7acbae5a3ffdb121adeaff3f311509b4",
+    "crates/jwm_files/tests/test-sftp-native-open.py": "fdbad1a9d4cab31b9a89cf6967df73ee90272693db5f84567d3592e4411f42e0",
+    "crates/jwm_files/src/remote_open_storage.rs": "4578ea41e24dae500a9c3dc4747302953300f7cd5b7d84a36502fd2168bb08cf"
+  }
+}

@@ -1,0 +1,24 @@
+test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel (__main__.ProcessOwnershipTests.test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel) ... ok
+test_reused_parent_pid_does_not_adopt_unrelated_children (__main__.ProcessOwnershipTests.test_reused_parent_pid_does_not_adopt_unrelated_children) ... ok
+test_stale_process_identity_does_not_signal_live_pid (__main__.ProcessOwnershipTests.test_stale_process_identity_does_not_signal_live_pid) ... ok
+test_changed_same_size_tail_is_rejected (__main__.ReceiptTests.test_changed_same_size_tail_is_rejected) ... ok
+test_complete_unicode_document_is_accepted (__main__.ReceiptTests.test_complete_unicode_document_is_accepted) ... ok
+test_current_permissions_are_rechecked (__main__.ReceiptTests.test_current_permissions_are_rechecked) ... ok
+test_each_default_handler_invocation_has_a_distinct_receipt (__main__.ReceiptTests.test_each_default_handler_invocation_has_a_distinct_receipt) ... ok
+test_failed_handler_read_still_records_the_application_launch (__main__.ReceiptTests.test_failed_handler_read_still_records_the_application_launch) ... ok
+test_forged_fields_are_rejected (__main__.ReceiptTests.test_forged_fields_are_rejected) ... ok
+test_hardlink_is_rejected (__main__.ReceiptTests.test_hardlink_is_rejected) ... ok
+test_mode_requires_exact_owner_read_only (__main__.ReceiptTests.test_mode_requires_exact_owner_read_only) ... ok
+test_non_snapshot_directory_is_rejected (__main__.ReceiptTests.test_non_snapshot_directory_is_rejected) ... ok
+test_parent_permissions_are_rechecked (__main__.ReceiptTests.test_parent_permissions_are_rechecked) ... ok
+test_real_anonymous_stage_is_observed_and_released (__main__.ReceiptTests.test_real_anonymous_stage_is_observed_and_released) ... ok
+test_relative_receipt_path_is_rejected (__main__.ReceiptTests.test_relative_receipt_path_is_rejected) ... ok
+test_snapshot_cannot_escape_runtime_via_parent_symlink (__main__.ReceiptTests.test_snapshot_cannot_escape_runtime_via_parent_symlink) ... ok
+test_staging_observer_ignores_unrelated_open_files (__main__.ReceiptTests.test_staging_observer_ignores_unrelated_open_files) ... ok
+test_symlink_leaf_is_rejected (__main__.ReceiptTests.test_symlink_leaf_is_rejected) ... ok
+test_unrelated_runtime_is_rejected (__main__.ReceiptTests.test_unrelated_runtime_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.052s
+
+OK

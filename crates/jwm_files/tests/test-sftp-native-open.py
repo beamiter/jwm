@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Offline negative controls for the native SFTP document acceptance oracle.
+
+These tests exercise the evidence checker against real local files. They do
+not claim a GTK, GIO default-application or SFTP end-to-end observation.
+"""
+
+import copy
+import errno
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name("sftp-native-open.py")
+SPEC = importlib.util.spec_from_file_location("sftp_native_open", SCRIPT)
+native = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = native
+SPEC.loader.exec_module(native)
+
+
+class ReceiptTests(unittest.TestCase):
+    NAME = "JWM 文档 % cafe\u0301.txt"
+    # The differing tail is beyond the 128 KiB text-preview limit.
+    PAYLOAD = (b"same visible prefix\n" * 8192) + b"complete document tail\n"
+    REJECTION = (AssertionError, ValueError, KeyError, TypeError, OSError)
+
+    def setUp(self):
+        self.fixture = tempfile.TemporaryDirectory(prefix="jwm-sftp-oracle-")
+        self.addCleanup(self.fixture.cleanup)
+        self.root = Path(self.fixture.name)
+        self.runtime = self.root / "run"
+        self.runtime.mkdir(mode=0o700)
+        self.slot = self.runtime / "jwm-files-remote-open-000"
+        self.slot.mkdir(mode=0o700)
+        self.document = self.slot / self.NAME
+        self.document.write_bytes(self.PAYLOAD)
+        self.document.chmod(0o400)
+        self.receipt = native.read_document(self.document)
+
+    def validate(self, receipt=None, runtime=None):
+        return native.validate_receipt(
+            self.receipt if receipt is None else receipt,
+            self.runtime if runtime is None else runtime,
+            self.NAME,
+            self.PAYLOAD,
+        )
+
+    def test_complete_unicode_document_is_accepted(self):
+        self.assertGreater(len(self.PAYLOAD), 128 * 1024)
+        self.assertEqual(self.receipt["bytes"], len(self.PAYLOAD))
+        self.assertEqual(self.receipt["sha256"], hashlib.sha256(self.PAYLOAD).hexdigest())
+        self.assertEqual(self.receipt["name"], self.NAME)
+        self.assertEqual(self.receipt["mode"], 0o400)
+        self.validate()
+
+    def test_forged_fields_are_rejected(self):
+        mutations = {
+            "name": "JWM 文档 % café.txt",  # Different native Unicode spelling.
+            "bytes": len(self.PAYLOAD) - 1,
+            "sha256": hashlib.sha256(self.PAYLOAD[:128 * 1024]).hexdigest(),
+            "uid": os.getuid() + 1,
+            "nlink": 2,
+            "regular": False,
+            "symlink": True,
+            "parent_uid": os.getuid() + 1,
+            "parent_mode": 0o755,
+        }
+        for key, value in mutations.items():
+            with self.subTest(field=key):
+                receipt = copy.deepcopy(self.receipt)
+                receipt[key] = value
+                with self.assertRaises(self.REJECTION):
+                    self.validate(receipt)
+
+    def test_mode_requires_exact_owner_read_only(self):
+        for mode in (0, 0o444, 0o600, 0o640, 0o500, 0o4400):
+            with self.subTest(mode=oct(mode)):
+                receipt = copy.deepcopy(self.receipt)
+                receipt["mode"] = mode
+                with self.assertRaises(self.REJECTION):
+                    self.validate(receipt)
+
+    def test_changed_same_size_tail_is_rejected(self):
+        changed = self.PAYLOAD[:-1] + b"!"
+        self.assertEqual(len(changed), len(self.PAYLOAD))
+        self.assertEqual(changed[:128 * 1024], self.PAYLOAD[:128 * 1024])
+        self.document.chmod(0o600)
+        self.document.write_bytes(changed)
+        self.document.chmod(0o400)
+        with self.assertRaises(self.REJECTION):
+            self.validate()
+
+    def test_current_permissions_are_rechecked(self):
+        self.document.chmod(0o444)
+        with self.assertRaises(self.REJECTION):
+            self.validate()
+
+    def test_parent_permissions_are_rechecked(self):
+        self.slot.chmod(0o755)
+        with self.assertRaises(self.REJECTION):
+            self.validate()
+
+    def test_hardlink_is_rejected(self):
+        os.link(self.document, self.root / "second-link")
+        receipt = native.read_document(self.document)
+        self.assertEqual(receipt["nlink"], 2)
+        with self.assertRaises(self.REJECTION):
+            self.validate(receipt)
+
+    def test_symlink_leaf_is_rejected(self):
+        replacement = self.root / "outside-document"
+        self.document.rename(replacement)
+        self.document.symlink_to(replacement)
+        with self.assertRaises(self.REJECTION):
+            receipt = native.read_document(self.document)
+            self.validate(receipt)
+
+    def test_snapshot_cannot_escape_runtime_via_parent_symlink(self):
+        moved = self.root / "moved-slot"
+        self.slot.rename(moved)
+        self.slot.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(self.REJECTION):
+            receipt = native.read_document(self.document)
+            self.validate(receipt)
+
+    def test_unrelated_runtime_is_rejected(self):
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir(mode=0o700)
+        with self.assertRaises(self.REJECTION):
+            self.validate(runtime=unrelated)
+
+    def test_non_snapshot_directory_is_rejected(self):
+        other_slot = self.runtime / "unrelated-application"
+        self.slot.rename(other_slot)
+        receipt = native.read_document(other_slot / self.NAME)
+        with self.assertRaises(self.REJECTION):
+            self.validate(receipt)
+
+    def test_relative_receipt_path_is_rejected(self):
+        receipt = copy.deepcopy(self.receipt)
+        receipt["path"] = str(self.document.relative_to(self.runtime))
+        with self.assertRaises(self.REJECTION):
+            self.validate(receipt)
+
+    def test_each_default_handler_invocation_has_a_distinct_receipt(self):
+        directory = self.root / "receipts"
+        directory.mkdir(mode=0o700)
+        native.write_receipt(directory, self.document)
+        native.write_receipt(directory, self.document)
+        events = native.receipts(self.root)
+        invocations = native.launches(self.root)
+        self.assertEqual(len(events), 2, "a later launch must never overwrite an earlier receipt")
+        self.assertEqual(len(invocations), 2)
+        self.assertEqual(len(list(directory.glob("receipt-*.json"))), 2)
+        self.assertEqual({entry["event_id"] for entry in events},
+                         {entry["event_id"] for entry in invocations})
+        for event in events:
+            self.validate(event)
+
+    def test_failed_handler_read_still_records_the_application_launch(self):
+        directory = self.root / "receipts"
+        directory.mkdir(mode=0o700)
+        missing = self.slot / "already-cancelled-and-removed.txt"
+        with self.assertRaises(FileNotFoundError):
+            native.write_receipt(directory, missing)
+        launches = list(directory.glob("launch-*.json"))
+        self.assertEqual(len(launches), 1,
+                         "a failed handler read must not masquerade as no default-app launch")
+        self.assertEqual(json.loads(launches[0].read_text(encoding="utf-8"))["path"], str(missing))
+        self.assertEqual(native.receipts(self.root), [])
+        with self.assertRaises(AssertionError):
+            native.quiet_no_handoff(self.root, seconds=0.01)
+
+    def test_real_anonymous_stage_is_observed_and_released(self):
+        try:
+            fd = os.open(self.slot, os.O_RDWR | os.O_TMPFILE, 0o600)
+        except OSError as error:
+            if error.errno in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL):
+                self.skipTest("this local filesystem does not support O_TMPFILE")
+            raise
+        try:
+            os.write(fd, b"incomplete real transfer")
+            found = [entry for entry in native.snapshot_fds(os.getpid(), self.runtime)
+                     if entry["fd"] == fd]
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["bytes"], len(b"incomplete real transfer"))
+            self.assertTrue(found[0]["regular"])
+            self.assertEqual(found[0]["nlink"], 0)
+        finally:
+            os.close(fd)
+        self.assertFalse(any(entry["fd"] == fd
+                             for entry in native.snapshot_fds(os.getpid(), self.runtime)))
+
+    def test_staging_observer_ignores_unrelated_open_files(self):
+        unrelated = self.root / "not-a-snapshot"
+        unrelated.write_bytes(b"unrelated bytes")
+        with unrelated.open("rb") as source:
+            self.assertFalse(any(entry["fd"] == source.fileno()
+                                 for entry in native.snapshot_fds(os.getpid(), self.runtime)))
+
+
+class ProcessOwnershipTests(unittest.TestCase):
+    def child(self):
+        proc = subprocess.Popen(["/usr/bin/python3", "-c", "import signal; signal.pause()"],
+                                start_new_session=True)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel(self):
+        owned, unrelated = self.child(), self.child()
+        identities = {}
+        native.observe_children(owned.pid, identities)
+        self.assertIn(owned.pid, identities)
+        self.assertNotIn(unrelated.pid, identities)
+        native.stop_owned_processes(owned, identities)
+        self.assertIsNotNone(owned.returncode)
+        self.assertIsNone(unrelated.poll(), "fixture cleanup must not signal an unrelated process")
+
+    def test_stale_process_identity_does_not_signal_live_pid(self):
+        unrelated = self.child()
+        current_start = native.process_table()[unrelated.pid][2]
+        stale_identity = {unrelated.pid: current_start + 1}
+        native.stop_owned_processes(None, stale_identity)
+        self.assertIsNone(unrelated.poll(), "a reused PID must not inherit an old cleanup identity")
+
+    def test_reused_parent_pid_does_not_adopt_unrelated_children(self):
+        identities = {100: 20}
+        reused_tree = {100: (1, "S", 30), 101: (100, "S", 31)}
+        with patch.object(native, "process_table", return_value=reused_tree):
+            native.observe_children(100, identities)
+        self.assertEqual(identities, {100: 20},
+                         "old root identity and its cleanup boundary must remain unchanged")
+
+
+if __name__ == "__main__":
+    unittest.main()
