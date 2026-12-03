@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Native Docker tab → default application acceptance on a disposable runner."""
+
+from collections import deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+IMAGE = "alpine:3.22.8"
+NAME = "JWM Docker 文档.txt"
+PAYLOAD = b"JWM isolated real Docker remote document; full transfer\n" * 4096
+SCRIPT = Path(__file__).resolve()
+
+
+def run(*args, timeout=8, **kwargs):
+    return subprocess.check_output(args, text=True, timeout=timeout, **kwargs).strip()
+
+
+def wait_for(predicate, failure, seconds=12):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.08)
+    raise AssertionError(failure)
+
+
+def descendants(root, budget=300):
+    queue = deque([root])
+    while queue and budget:
+        node = queue.popleft()
+        budget -= 1
+        yield node
+        for index in range(min(node.get_child_count(), budget)):
+            child = node.get_child_at_index(index)
+            if child is not None:
+                queue.append(child)
+
+
+def document_bounds(atspi, pid):
+    desktop = atspi.get_desktop(0)
+    if desktop is None:
+        return None
+    for index in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(index)
+        if app is None or app.get_process_id() != pid:
+            continue
+        for item in descendants(app):
+            if item.get_name() != NAME or item.get_role() != atspi.Role.LABEL:
+                continue
+            if not item.get_state_set().contains(atspi.StateType.SHOWING):
+                continue
+            component = item.get_component_iface()
+            if component is not None:
+                bounds = atspi.Component.get_extents(component, atspi.CoordType.SCREEN)
+                if 0 <= bounds.x < 1280 and 0 <= bounds.y < 800 and bounds.width > 0 and bounds.height > 0:
+                    return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
+    return None
+
+
+def write_receipt(receipt, document):
+    data = document.read_bytes()
+    evidence = {
+        "path": str(document),
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "mode": stat.S_IMODE(document.stat().st_mode),
+    }
+    staging = receipt.with_suffix(".tmp")
+    staging.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+    staging.replace(receipt)
+
+
+def inside(binary, root, container):
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path",
+        "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
+    assert Atspi.init() == 0, "private AT-SPI unavailable"
+    Atspi.set_timeout(750, 1000)
+    log = root / "files.log"
+    with log.open("w", encoding="utf-8") as output:
+        proc = subprocess.Popen([binary, f"docker://{container}/documents"], stdout=output, stderr=output)
+        try:
+            def locate():
+                assert proc.poll() is None, "Files exited before opening the Docker tab"
+                try:
+                    return document_bounds(Atspi, proc.pid)
+                except GLib.Error:
+                    return None
+
+            x, y = wait_for(locate, "real Docker tab did not expose the exact remote document")
+            windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
+                          "^JWM Files · ").splitlines()
+            assert len(windows) == 1, windows
+            run("xdotool", "windowfocus", "--sync", windows[0])
+            run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "1")
+            run("xdotool", "key", "--clearmodifiers", "Return")
+
+            receipt = root / "handoff.json"
+            wait_for(receipt.is_file, "default text handler never received the remote document", seconds=18)
+            evidence = json.loads(receipt.read_text(encoding="utf-8"))
+            path = Path(evidence["path"])
+            assert path.name == NAME and path.is_relative_to(root / "run"), evidence
+            assert path.is_file() and not path.is_symlink(), evidence
+            assert evidence["mode"] & 0o222 == 0, evidence
+            assert evidence["bytes"] == len(PAYLOAD), evidence
+            assert evidence["sha256"] == hashlib.sha256(PAYLOAD).hexdigest(), evidence
+            assert (root / "source" / NAME).read_bytes() == PAYLOAD
+            print(json.dumps({"backend": "Docker", "display": "X11",
+                              "input": "native click + Return", "receipt": evidence}, ensure_ascii=False))
+        except Exception:
+            print(log.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
+def main(binary):
+    run("docker", "--context", "default", "pull", IMAGE, timeout=90)
+    print("Docker fixture image:", run("docker", "--context", "default", "image", "inspect",
+                                      "--format", "{{json .RepoDigests}}", IMAGE), flush=True)
+    with tempfile.TemporaryDirectory(prefix="jwm-files-docker-") as tmp:
+        root = Path(tmp)
+        for name in ("home", "config", "data", "state", "cache", "run"):
+            (root / name).mkdir(mode=0o700)
+        source = root / "source"
+        source.mkdir(mode=0o755)
+        (source / NAME).write_bytes(PAYLOAD)
+        (source / NAME).chmod(0o644)
+        (source / "unrelated.txt").write_text("incorrect document\n", encoding="utf-8")
+        desktop = root / "data" / "applications"
+        desktop.mkdir()
+        (desktop / "org.jwm.Files.RemoteReceipt.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Private document receipt\n"
+            f'Exec=/usr/bin/python3 "{SCRIPT}" --receipt "{root / "handoff.json"}" %f\n'
+            "MimeType=text/plain;\nNoDisplay=true\n", encoding="utf-8")
+        (root / "config" / "mimeapps.list").write_text(
+            "[Default Applications]\ntext/plain=org.jwm.Files.RemoteReceipt.desktop;\n", encoding="utf-8")
+        run("update-desktop-database", str(desktop))
+        docker = ("docker", "--context", "default")
+        container = run(*docker, "run", "--pull=never", "--rm", "-d", "--read-only", "--network", "none",
+                        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
+                        "--mount", f"type=bind,src={source},dst=/documents,readonly", IMAGE, "sleep", "120",
+                        timeout=20)
+        try:
+            assert len(container) == 64 and bytes.fromhex(container)
+            env = os.environ.copy()
+            for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_MODULES", "NO_AT_BRIDGE",
+                        "WAYLAND_DISPLAY", "DOCKER_HOST", "DOCKER_CONTEXT"):
+                env.pop(key, None)
+            env.update(
+                HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
+                XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"),
+                XDG_RUNTIME_DIR=str(root / "run"), GDK_BACKEND="x11", GSK_RENDERER="cairo",
+                GTK_A11Y="atspi", GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix",
+                XDG_CURRENT_DESKTOP="jwm", LC_ALL="C.UTF-8",
+                DOCKER_CONFIG=str(root / "config" / "docker"),
+            )
+            subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
+                            "-screen 0 1280x800x24 -nolisten tcp -noreset", "/usr/bin/python3", str(SCRIPT),
+                            "--inside", binary, str(root), container], env=env, check=True, timeout=55)
+        finally:
+            subprocess.run([*docker, "rm", "-f", container], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--receipt":
+        write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1] == "--inside":
+        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4])
+    else:
+        main(str(Path(sys.argv[1]).resolve(strict=True)))
