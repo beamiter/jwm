@@ -198,6 +198,15 @@ grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 1, 1\)' "$client_log"
 grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 57, 1\)' "$client_log"
 kill -0 "$weston_pid"
 
+# F5 must arrive as a native Wayland key, not as an X11 GTK fallback.
+trash_test=trash_restore_acceptance::native_trash_undo_locates_verified_restored_originals
+WAYLAND_DEBUG=client JWM_FILE_TRASH_PRIVATE_WESTON_WINDOW="$weston_window" \
+  timeout 45s cargo test --locked "$trash_test" -- --exact --ignored --nocapture >"$client_log" 2>&1
+grep -Fx 'files-trash-refresh-wayland-v1 native_f5=true exact_external_item=true read_only=true' "$client_log"
+grep -Fx 'files-trash-refresh-busy-wayland-v1 repeated=10 followups=1 close_followups=0' "$client_log"
+grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 63, 1\)' "$client_log"
+kill -0 "$weston_pid"
+
 for test_name in \
   thumbnail_acceptance::grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles \
   thumbnail_acceptance::grid_thumbnails_revisit_visible_rows_without_reusing_offscreen_pixels \
