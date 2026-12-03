@@ -236,9 +236,29 @@ fn native_trash_undo_locates_verified_restored_originals() {
             .collect()
     );
 
-    if let Some(display) = std::env::var_os("JWM_FILE_TRASH_PRIVATE_DISPLAY") {
-        assert_eq!(std::env::var_os("DISPLAY"), Some(display));
-        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    let x11_display = std::env::var_os("JWM_FILE_TRASH_PRIVATE_DISPLAY");
+    let weston_window = std::env::var("JWM_FILE_TRASH_PRIVATE_WESTON_WINDOW").ok();
+    if x11_display.is_some() || weston_window.is_some() {
+        let (backend, input_display) = if let Some(display) = x11_display {
+            assert!(weston_window.is_none());
+            assert_eq!(std::env::var_os("DISPLAY"), Some(display.clone()));
+            assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+            ("x11", display)
+        } else {
+            assert!(std::env::var_os("DISPLAY").is_none());
+            assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("wayland"));
+            assert_eq!(
+                std::env::var("WAYLAND_DISPLAY").as_deref(),
+                Ok("jwm-files-test")
+            );
+            let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+                .join("jwm-files-test");
+            assert!(socket.exists());
+            (
+                "wayland",
+                std::env::var_os("JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY").unwrap(),
+            )
+        };
         action("win.home-trash");
         let mut panel = None;
         until(
@@ -279,23 +299,36 @@ fn native_trash_undo_locates_verified_restored_originals() {
             let result = Command::new("timeout")
                 .args(["5s", "xdotool"])
                 .args(args)
+                .env("DISPLAY", &input_display)
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
             String::from_utf8(result.stdout).unwrap().trim().to_owned()
         };
-        let pid = std::process::id().to_string();
-        let xid = xdo(&[
-            "search",
-            "--all",
-            "--onlyvisible",
-            "--pid",
-            &pid,
-            "--name",
-            "^JWM Files · Home Trash$",
-        ]);
+        let xid = if let Some(weston) = weston_window {
+            let found = xdo(&["search", "--onlyvisible", "--class", "^Weston Compositor$"]);
+            assert_eq!(found, weston);
+            until(
+                || panel.is_active(),
+                "the Wayland Trash panel owns the keyboard",
+            );
+            weston
+        } else {
+            let pid = std::process::id().to_string();
+            let found = xdo(&[
+                "search",
+                "--all",
+                "--onlyvisible",
+                "--pid",
+                &pid,
+                "--name",
+                "^JWM Files · Home Trash$",
+            ]);
+            assert!(found.parse::<u64>().is_ok());
+            assert_eq!(xdo(&["getwindowpid", &found]), pid);
+            found
+        };
         assert!(xid.parse::<u64>().is_ok());
-        assert_eq!(xdo(&["getwindowpid", &xid]), pid);
         xdo(&["windowfocus", "--sync", &xid]);
         assert_eq!(xdo(&["getwindowfocus"]), xid);
         xdo(&["key", "--clearmodifiers", "F5"]);
@@ -384,9 +417,9 @@ fn native_trash_undo_locates_verified_restored_originals() {
             "closed panel releases the held read",
         );
         assert_eq!(crate::trash_ui::test_reads_started(), reads + 1);
-        println!("files-trash-refresh-busy-x11-v1 repeated=10 followups=1 close_followups=0");
+        println!("files-trash-refresh-busy-{backend}-v1 repeated=10 followups=1 close_followups=0");
         println!(
-            "files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true"
+            "files-trash-refresh-{backend}-v1 native_f5=true exact_external_item=true read_only=true"
         );
     }
 
