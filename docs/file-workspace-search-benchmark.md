@@ -416,9 +416,10 @@ pilot passes.
 bindings, timing arithmetic, task actions, actual opened content, and referenced
 PNG/accessibility-tree hashes. Optional `--ocr` checks the saved pixels with
 Tesseract English outside the task clock. If whole-frame OCR misses a Nautilus
-result path, Pillow and Tesseract retry on the pixels within each result row.
-The retry requires the complete expected directory for each required row and
-records the source hashes, crop coordinates and the derived PNG and OCR text.
+or Nemo result path, Pillow and Tesseract retry on the pixels within each result
+row. The retry requires the complete expected directory for each required row,
+including the absolute search root in Nemo. It records the source hashes, crop
+coordinates, derived PNG and OCR text.
 Unresolved ambiguities require inspection of the original image. Application
 outcomes remain as recorded. Zero successful observations is an
 explicit non-successful audit result. A formal comparison needs both the

@@ -23,7 +23,7 @@ error-rate or percentile calculations.
 Use --ocr to additionally run local Tesseract English OCR on each unique PNG.
 The first frame must contain alpha or beta, the both-results frame both, and
 the opened frame its complete manifest payload (alpha-proof-4701 or
-beta-proof-7193). If whole-frame OCR misses a Nautilus result path, try OCR on
+beta-proof-7193). If whole-frame OCR misses a Nautilus or Nemo result path, try
 row-bounded crops from its original PNG using the verified accessibility
 geometry. Each required crop must yield the complete expected directory.
 Raw OCR text, processed crops and their provenance are preserved. An OCR miss means
@@ -33,8 +33,8 @@ proof that every path was unclipped. Without --ocr, visual review is explicitly
 not_performed even when structural checks pass. No GUI or network is used.
 
 Requires Python 3.9+ and the adjacent summarize-search-trials.py. With --ocr,
-Tesseract and its eng trained data are needed, plus Pillow for the Nautilus
-cropped retry. All native records and their
+Tesseract and its eng trained data are needed, plus Pillow for cropped
+retries. All native records and their
 available capture chains are checked; successful observations additionally need
 all three endpoints and a verified open. Other outcomes retain their original
 classification. Warmups are checked but excluded from successful-observation
@@ -203,7 +203,7 @@ def validate_original_row(report, row, directory, manifests, validator):
             raise ValueError('canonical validator result is ' + str(result))
         if report['claimed_success']:
             report['expected_content'] = manifest['target_paths'][row['expected_target']]['content']
-            if row.get('app') == 'Nautilus':
+            if row.get('app') in ('Nautilus', 'Nemo'):
                 report['expected_result_paths'] = sorted(targets)
             config_path = contained_file(directory, 'worker-config.json')
             config = parse_json(config_path.read_text(encoding='utf-8'))
@@ -780,7 +780,11 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
                                                                     'receipt': [event.get('width'), event.get('height')]})
                 elif tree is not None and report.get('expected_result_paths') and not warmup \
                         and kind in RESULT_FRAME_KINDS:
-                    crops = nautilus_result_crops(tree, dimensions, report['expected_result_paths'], kind)
+                    targets = report['expected_result_paths']
+                    if row.get('app') == 'Nemo':
+                        crops = nemo_result_crops(tree, dimensions, targets, report.get('declared_scope_root'), kind)
+                    else:
+                        crops = nautilus_result_crops(tree, dimensions, targets, kind)
                     if crops:
                         frame.update(result_path_ocr_crops=crops, tree_sha256=event['tree_sha256'])
             except (OSError, ValueError) as error:
@@ -916,6 +920,16 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
     return report
 
 
+def visible_result_bounds(node, dimensions):
+    box = node.get('bounds')
+    if node.get('showing') is not True or node.get('visible') is not True \
+            or not isinstance(box, list) or len(box) != 4 or not all(integer(v) for v in box):
+        return None
+    x, y, w, h = box
+    width, height = dimensions
+    return box if w > 4 and h > 4 and x + w <= width and y + h <= height else None
+
+
 def nautilus_result_crops(tree, dimensions, targets, kind):
     """Locate each exact target directory inside its own visible result row."""
     context = tree.get('coordinate_context', {})
@@ -927,16 +941,6 @@ def nautilus_result_crops(tree, dimensions, targets, kind):
     by_id = {node['id']: node for node in nodes if isinstance(node, dict) and integer(node.get('id'))}
     if len(by_id) != len(nodes):
         return []
-    width, height = dimensions
-
-    def visible_bounds(node):
-        box = node.get('bounds')
-        if node.get('showing') is not True or node.get('visible') is not True \
-                or not isinstance(box, list) or len(box) != 4 or not all(integer(v) for v in box):
-            return None
-        x, y, w, h = box
-        return box if w > 4 and h > 4 and x + w <= width and y + h <= height else None
-
     crops = []
     for target in targets:
         parent_path, basename = target.rsplit('/', 1)
@@ -955,7 +959,7 @@ def nautilus_result_crops(tree, dimensions, targets, kind):
                 return []
             visited.add(parent)
             ancestor = by_id[parent]
-        label_box, row_box = visible_bounds(label), visible_bounds(ancestor)
+        label_box, row_box = visible_result_bounds(label, dimensions), visible_result_bounds(ancestor, dimensions)
         if not label_box or not row_box or ancestor.get('name') != basename:
             return []
         x, y, w, h = label_box
@@ -972,6 +976,102 @@ def nautilus_result_crops(tree, dimensions, targets, kind):
         a, b = (item['row_bounds'] for item in crops)
         if max(a[0], b[0]) < min(a[0] + a[2], b[0] + b[2]) \
                 and max(a[1], b[1]) < min(a[1] + a[3], b[1] + b[3]):
+            return []
+    return crops
+
+
+def nemo_result_crops(tree, dimensions, targets, scope_root, kind):
+    """Bind each absolute Location cell to the same visible row's Name cell."""
+    context = tree.get('coordinate_context', {})
+    if not isinstance(scope_root, str) or not Path(scope_root).is_absolute() \
+            or not isinstance(context, dict) or context.get('method') != 'gtk3-screen' \
+            or context.get('screen_bounds') != [0, 0, *dimensions]:
+        return []
+    nodes = tree.get('nodes')
+    if not isinstance(nodes, list):
+        return []
+    by_id = {node['id']: node for node in nodes if isinstance(node, dict) and integer(node.get('id'))}
+    if len(by_id) != len(nodes):
+        return []
+
+    def screen_box(node):
+        box = visible_result_bounds(node, dimensions)
+        return box if box == node.get('bounds_screen') else None
+
+    tables = [node for node in by_id.values() if node.get('role') == 'tree table'
+              and node.get('name') == 'List View' and node.get('showing') is True]
+    if len(tables) != 1:
+        return []
+    table = tables[0]
+    table_box = screen_box(table)
+    if table_box is None:
+        return []
+    tx, ty, tw, th = table_box
+    direct = [node for node in by_id.values() if node.get('parent') == table['id']]
+    headers = {}
+    for name in ('Name', 'Location'):
+        matches = [node for node in direct if node.get('role') == 'table column header'
+                   and node.get('name') == name and node.get('showing') is True]
+        if len(matches) != 1 or not screen_box(matches[0]):
+            return []
+        headers[name] = screen_box(matches[0])
+    nx, ny, nw, nh = headers['Name']
+    lx, ly, lw, lh = headers['Location']
+    if not (tx <= nx < nx + nw <= lx < lx + lw <= tx + tw
+            and ny == ly and nh == lh and ty <= ly < ly + lh <= ty + th):
+        return []
+
+    cells = [node for node in direct if node.get('role') == 'table cell']
+    allocated = []
+    for cell in cells:
+        if cell.get('showing') is True and cell.get('visible') is True:
+            box = screen_box(cell)
+            if box is None:
+                return []
+            allocated.append((cell, box))
+
+    def slot(left, width, top, height):
+        return [cell for cell, (x, y, w, h) in allocated
+                if max(left, x) < min(left + width, x + w)
+                and max(top, y) < min(top + height, y + h)]
+
+    crops = []
+    for target in targets:
+        relative = Path(target)
+        expected = str(Path(scope_root) / relative.parent)
+        locations = [node for node in cells
+                     if node.get('showing') is True and node.get('name') == node.get('text') == expected]
+        if not locations and kind == 'first':
+            continue
+        if len(locations) != 1 or not screen_box(locations[0]):
+            return []
+        location = locations[0]
+        x, y, w, h = screen_box(location)
+        if not (lx <= x < x + w <= lx + lw and ly + lh <= y < y + h <= ty + th) \
+                or slot(lx, lw, y, h) != [location]:
+            return []
+        name_cells = slot(nx, nw, y, h)
+        if len(name_cells) != 1:
+            return []
+        name_cell = name_cells[0]
+        name_box = screen_box(name_cell)
+        if not name_box or name_box[1::2] != [y, h] or not nx <= name_box[0] < name_box[0] + name_box[2] <= nx + nw:
+            return []
+        names = [node for node in by_id.values()
+                 if node.get('parent') == name_cell['id'] and node.get('role') == 'table cell'
+                 and node.get('showing') is True and node.get('name') == node.get('text') == relative.name]
+        if len(names) != 1:
+            return []
+        label = screen_box(names[0])
+        # GTK's filename child can geometrically overhang the Name column.
+        if not label or label[1::2] != [y, h] or not name_box[0] <= label[0] < name_box[0] + name_box[2]:
+            return []
+        crops.append({'target_directory': expected, 'table_id': table['id'],
+                      'name_cell_id': names[0]['id'], 'location_cell_id': location['id'],
+                      'location_bounds': [x, y, w, h], 'source_crop_ltrb': [x, y, x + w, y + h]})
+    if len(crops) == 2:
+        a, b = (crop['source_crop_ltrb'] for crop in crops)
+        if max(a[1], b[1]) < min(a[3], b[3]):
             return []
     return crops
 
@@ -1012,7 +1112,7 @@ def result_token_checks(text, kind):
     return checks
 
 
-def nautilus_crop_ocr(key, image_hash, image_path, box, output, tesseract, timeout):
+def result_crop_ocr(key, image_hash, image_path, box, output, tesseract, timeout):
     from PIL import Image, ImageChops, ImageOps
 
     source = image_path.read_bytes()
@@ -1185,7 +1285,7 @@ def main():
                  'OCR is optional. An OCR miss requires manual inspection and never changes an application outcome.',
                  'Positive OCR tokens do not certify unclipped paths, the absence of occlusion, or a performance ranking.',
                  'Whole-frame OCR is shared by identical PNG bytes; references are checked independently.',
-                 'A Nautilus result token miss can retry using nonoverlapping, SHA-verified result geometry and exact directory OCR.',
+                 'A Nautilus or Nemo result token miss can retry using nonoverlapping, SHA-verified result geometry and exact directory OCR.',
                  'Failed/unsupported/not-run records retain their original classification; their available hashes are checked.',
                  'Warmups and non-native worker profiles never count as successful native observations.',
                  'Formal counts require current timing v3 and formal source phase; legacy methods, pilot, diagnostic and warmup records cannot increase them.',
@@ -1283,7 +1383,7 @@ def main():
                 if len(results) % 25 == 0 or len(results) == len(futures):
                     print(json.dumps({'stage': 'ocr', 'completed': len(results), 'total': len(futures)}), flush=True)
             jobs = crop_jobs_for_result_misses(audit['trials'], results, ocr_jobs)
-            futures = {executor.submit(nautilus_crop_ocr, key, *source, ocr_output,
+            futures = {executor.submit(result_crop_ocr, key, *source, ocr_output,
                                        args.tesseract, args.ocr_timeout): key for key, source in jobs.items()}
             for future in as_completed(futures):
                 key = futures[future]

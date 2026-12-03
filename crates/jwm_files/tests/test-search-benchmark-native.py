@@ -262,5 +262,99 @@ class IndependentResultCropAudit(unittest.TestCase):
         self.assertNotIn("result_path_crop_ocr", report["ocr_checks"][0])
 
 
+class IndependentNemoCropAudit(unittest.TestCase):
+    scope = "/tmp/jwm-sb-47141849210/corpora/100000/search-root"
+
+    def setUp(self):
+        def node(identity, parent, role, name, bounds):
+            return {"id": identity, "parent": parent, "role": role, "name": name, "text": name,
+                    "showing": True, "visible": True, "bounds": bounds, "bounds_screen": bounds.copy()}
+
+        self.directories = [str(Path(self.scope) / Path(target).parent) for target in (ALPHA, BETA)]
+        basename = Path(ALPHA).name
+        self.tree = {"coordinate_context": {"method": "gtk3-screen", "screen_bounds": [0, 0, 1600, 1000]},
+                     "nodes": [
+                         node(0, None, "tree table", "List View", [171, 162, 1429, 799]),
+                         node(1, 0, "table column header", "Name", [171, 162, 231, 25]),
+                         node(2, 0, "table column header", "Location", [402, 162, 1198, 25]),
+                         node(3, 0, "table cell", "", [211, 188, 189, 24]),
+                         node(4, 3, "table cell", basename, [227, 188, 215, 24]),
+                         node(5, 0, "table cell", self.directories[0], [404, 188, 1194, 24]),
+                         node(6, 0, "table cell", "", [211, 214, 189, 24]),
+                         node(7, 6, "table cell", basename, [227, 214, 215, 24]),
+                         node(8, 0, "table cell", self.directories[1], [404, 214, 1194, 24]),
+                     ]}
+
+    def crops(self, kind="first-and-both", scope=scope):
+        return AUDIT.nemo_result_crops(self.tree, (1600, 1000), (ALPHA, BETA), scope, kind)
+
+    def test_exact_absolute_locations_are_bound_to_distinct_name_rows(self):
+        crops = self.crops()
+        self.assertEqual(self.directories, [crop["target_directory"] for crop in crops])
+        self.assertEqual([4, 7], [crop["name_cell_id"] for crop in crops])
+        self.assertEqual([5, 8], [crop["location_cell_id"] for crop in crops])
+        self.assertEqual([[404, 188, 1598, 212], [404, 214, 1598, 238]],
+                         [crop["source_crop_ltrb"] for crop in crops])
+        self.assertEqual([], self.crops(scope=self.scope.replace("47141849210", "47122791141")))
+        self.tree["nodes"][8]["showing"] = False
+        self.assertEqual([], self.crops())
+        self.assertEqual(self.directories[:1], [crop["target_directory"] for crop in self.crops("first")])
+
+    def test_rejects_unsubstantiated_or_ambiguous_table_geometry(self):
+        original = self.tree
+        for node_id, changes in (
+            (5, {"parent": 3}),
+            (5, {"bounds_screen": [0, 0, 1194, 24]}),
+            (5, {"bounds": [395, 188, 1194, 24], "bounds_screen": [395, 188, 1194, 24]}),
+            (5, {"bounds": [404, 188, 0, 0], "bounds_screen": [404, 188, 0, 0]}),
+            (4, {"name": "wrong.txt", "text": "wrong.txt"}),
+            (4, {"bounds": [401, 188, 215, 24], "bounds_screen": [401, 188, 215, 24]}),
+            (4, {"bounds": [227, 189, 215, 24], "bounds_screen": [227, 189, 215, 24]}),
+            (7, {"bounds": [227, 188, 215, 24], "bounds_screen": [227, 188, 215, 24]}),
+            (8, {"name": self.directories[0], "text": self.directories[0]}),
+            (8, {"role": "table column header", "name": "Location"}),
+        ):
+            with self.subTest(node=node_id, changes=changes):
+                self.tree = copy.deepcopy(original)
+                self.tree["nodes"][node_id].update(changes)
+                self.assertEqual([], self.crops())
+
+    def test_rejects_a_different_visible_cell_overlapping_either_slot(self):
+        for identity, box in ((3, [211, 189, 189, 22]), (5, [404, 189, 1194, 22])):
+            with self.subTest(identity=identity):
+                original = self.tree["nodes"]
+                overlapping = {**original[identity], "id": 99, "name": "/same-row/other",
+                               "text": "/same-row/other", "bounds": box, "bounds_screen": box}
+                self.tree["nodes"] = original + [overlapping]
+                self.assertEqual([], self.crops())
+                self.tree["nodes"] = original
+
+        original = self.tree["nodes"]
+        location = original[5]
+        self.tree["nodes"] = original + [{**location, "id": 99, "name": "/ambiguous/other",
+                                          "text": "/ambiguous/other", "bounds": [404, 250, 1194, 24]}]
+        self.assertEqual([], self.crops())
+
+    def test_ocr_rejects_a_suffix_from_the_wrong_scope_or_wrong_row(self):
+        crops = [{**crop, "ocr_key": str(index)} for index, crop in enumerate(self.crops())]
+        frame = {"kind": "first-and-both", "ocr_key": "source", "tree_sha256": "original-tree",
+                 "result_path_ocr_crops": crops}
+        raw = {"source": {"returncode": 0, "text": self.directories[1], "ocr_text_file": "ocr/source.txt"}}
+        for texts, status in (
+            (self.directories, "ocr_supported"),
+            (self.directories[::-1], "needs_manual_review"),
+            ([self.directories[0].replace("47141849210", "47122791141"), self.directories[1]],
+             "needs_manual_review"),
+            (["projects/alpha/records", self.directories[1]], "needs_manual_review"),
+            (["", self.directories[1]], "needs_manual_review"),
+        ):
+            with self.subTest(texts=texts):
+                report = {"frames": [frame], "ocr_checks": []}
+                results = {str(index): {"returncode": 0, "text": value}
+                           for index, value in enumerate(texts)}
+                AUDIT.apply_ocr(report, raw, results)
+                self.assertEqual(status, report["visual_review"])
+
+
 if __name__ == "__main__":
     unittest.main()
