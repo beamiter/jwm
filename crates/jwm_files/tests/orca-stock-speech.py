@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Stock GTK speech control. No claim about production Files or literal audio transcription."""
+from array import array
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import time
+import wave
+
+TITLE = "Private Orca GTK control"
+PHRASE = "violet meadow"
+
+
+def control():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib, Gtk
+    Gtk.init()
+    window = Gtk.Window(title=TITLE)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    first = Gtk.Button(label="First button")
+    box.append(first)
+    box.append(Gtk.Button(label=PHRASE))
+    window.set_child(box)
+    window.present()
+    first.grab_focus()
+    GLib.MainLoop().run()
+
+
+def run(*args, timeout=8):
+    return sp.check_output(args, text=True, timeout=timeout).strip()
+
+
+def until(predicate, failure):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(failure)
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=4)
+
+
+def record(root, label, duration, action=lambda: None):
+    raw = root / (label + ".pcm")
+    with raw.open("wb") as stream, (root / (label + "-capture.log")).open("wb") as errors:
+        capture = sp.Popen(["parec", "--raw", "--device=orca_sink.monitor", "--format=s16le",
+                            "--rate=16000", "--channels=1"], stdout=stream, stderr=errors)
+        try:
+            until(lambda: raw.stat().st_size >= 800, "cannot capture from private sink")
+            action()
+            time.sleep(duration)
+        finally:
+            terminate(capture)
+    data = raw.read_bytes()
+    data = data[:len(data) & ~1]
+    with wave.open(str(root / (label + ".wav")), "wb") as output:
+        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        output.writeframes(data)
+    pcm = array("h")
+    pcm.frombytes(data)
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return {"frames": len(pcm), "peak": max((abs(x) for x in pcm), default=0),
+            "above_threshold": sum(abs(x) >= 256 for x in pcm)}
+
+
+def main(root):
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and os.getuid() != 0
+    assert os.environ.get("JWM_ORCA_X11") == os.environ["DISPLAY"]
+    assert Path(os.environ["XAUTHORITY"]).is_file() and "WAYLAND_DISPLAY" not in os.environ
+    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    root.mkdir(parents=True, exist_ok=True)
+    procs = []
+
+    def start(label, *args):
+        with (root / (label + ".log")).open("wb") as output:
+            proc = sp.Popen(args, stdout=output, stderr=sp.STDOUT)
+        procs.append(proc)
+        return proc
+
+    try:
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        pulse, speech = runtime / "audio", runtime / "speech"
+        os.environ.update(PULSE_SERVER=f"unix:{pulse}", PULSE_SINK="orca_sink",
+                          SPEECHD_ADDRESS=f"unix_socket:{speech}")
+        start("pulse", "pulseaudio", "-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1",
+              f"--load=module-native-protocol-unix socket={pulse}", "--load=module-null-sink sink_name=orca_sink")
+        until(pulse.is_socket, "private PulseAudio socket did not appear")
+        assert "orca_sink.monitor" in run("pactl", "list", "short", "sources")
+        run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+            "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "ScreenReaderEnabled", "<true>")
+        start("speech-start", "speech-dispatcher", "--run-single", "--socket-path", str(speech),
+              "--pid-file", str(runtime / "speech.pid"), "--log-dir", str(root))
+        until(speech.is_socket, "private Speech Dispatcher socket did not appear")
+        versions = {name: run(name, "--version").splitlines()[0]
+                    for name in ("orca", "speech-dispatcher", "pulseaudio")}
+        debug = root / "orca-debug.log"
+        start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
+        until(debug.is_file, "Orca did not create its debug trace")
+        proc = start("stock", sys.executable, str(Path(__file__).resolve()), "--control")
+        window = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(proc.pid),
+                     "--name", f"^{TITLE}$")
+        assert window.isdecimal() and run("xdotool", "getwindowpid", window) == str(proc.pid)
+        run("xdotool", "windowfocus", "--sync", window)
+        time.sleep(5)
+        quiet = record(root, "quiet", 1.2)
+        offset = debug.stat().st_size
+        active = record(root, "active", 3.5, lambda: run("xdotool", "key", "--clearmodifiers", "Tab"))
+        with debug.open("rb") as stream:
+            stream.seek(offset)
+            observed = stream.read().decode(errors="replace").splitlines()
+        spoken_request = any("speaking" in line.lower() and PHRASE in line.lower() for line in observed)
+        receipt = {"versions": versions, "x11": True, "stock_only": True, "phrase": PHRASE,
+                   "speech_request_logged": spoken_request, "quiet": quiet, "active": active,
+                   "utterance_audio_correlation": "not established"}
+        (root / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        print(json.dumps(receipt), flush=True)
+        assert quiet["frames"] >= 16000 and quiet["above_threshold"] < 64, receipt
+        assert active["frames"] >= 16000 and active["above_threshold"] >= 1600, receipt
+        assert spoken_request, receipt
+    finally:
+        for proc in reversed(procs):
+            terminate(proc)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--control":
+        control()
+    else:
+        main(Path(sys.argv[1]).resolve())

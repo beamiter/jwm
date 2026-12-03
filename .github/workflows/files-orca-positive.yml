@@ -1,0 +1,51 @@
+name: Files Orca stock speech pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-orca-positive.yml'
+      - 'crates/jwm_files/tests/orca-stock-speech.py'
+
+permissions:
+  contents: read
+
+jobs:
+  stock-speech:
+    name: Record stock GTK speech with Orca under isolated X11
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install private accessibility and audio dependencies
+        run: |
+          bash scripts/ci-install-deps.sh orca speech-dispatcher speech-dispatcher-espeak-ng \
+            pulseaudio pulseaudio-utils gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core
+      - name: Exercise stock GTK focus and capture the private sink
+        run: |
+          set -Eeuo pipefail
+          profile=$(mktemp -d "$RUNNER_TEMP/jwm-orca.XXXXXXXXXX")
+          trap 'rm -rf -- "$profile"' EXIT
+          mkdir -m 0700 "$profile"/{home,config,cache,data,state,run}
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS \
+            GTK_MODULES NO_AT_BRIDGE PULSE_SERVER PULSE_SINK PULSE_SOURCE SPEECHD_ADDRESS
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+          export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi LC_ALL=C.UTF-8 LANGUAGE=en_US:en
+          /usr/bin/python3 -m py_compile crates/jwm_files/tests/orca-stock-speech.py
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
+            bash -ec 'export JWM_ORCA_X11="$DISPLAY"; exec /usr/bin/python3 "$@"' bash \
+            crates/jwm_files/tests/orca-stock-speech.py "$PWD/artifacts/orca-stock"
+      - name: Retain synthetic speech logs and captured audio
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: orca-stock-speech
+          path: |
+            artifacts/orca-stock/*.json
+            artifacts/orca-stock/*.log
+            artifacts/orca-stock/*.wav
+          retention-days: 7
