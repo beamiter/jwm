@@ -467,16 +467,34 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
                 external_preview_accessibility("row_before", path, "");
+                let hold = first_line == "alpha preview";
+                crate::index_search_ui::hold_test_preview_completion(hold);
                 send_key("space");
-                until(
-                    || read_preview().as_str() == first_line,
-                    "the expected preview loaded before the external AT-SPI check",
-                );
+                if hold {
+                    until(
+                        crate::index_search_ui::test_preview_completion_waiting,
+                        "the completed preview is held before publication",
+                    );
+                } else {
+                    until(
+                        || read_preview().as_str() == first_line,
+                        "the expected preview loaded before the external AT-SPI check",
+                    );
+                }
                 send_key("Tab");
                 until(
                     || preview_text.has_focus(),
                     "the preview text has GTK focus",
                 );
+                if hold {
+                    assert!(read_preview().is_empty());
+                    external_preview_accessibility("preview_loading", path, "");
+                    crate::index_search_ui::hold_test_preview_completion(false);
+                    until(
+                        || read_preview().as_str() == first_line && preview_text.has_focus(),
+                        "the completed read publishes without stealing preview focus",
+                    );
+                }
                 external_preview_accessibility("preview", path, first_line);
                 send_key("Escape");
                 until(

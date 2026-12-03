@@ -62,9 +62,9 @@ def inspect(atspi, pid, mode, path, line):
                 continue
             # PyGObject returns an Accessible wrapper whose deprecated
             # get_text() shadows the Text interface method of the same name.
-            end = min(atspi.Text.get_character_count(text), 160)
-            first = atspi.Text.get_text(text, 0, end).split("\n", 1)[0]
-            if first != line:
+            count = atspi.Text.get_character_count(text)
+            first = atspi.Text.get_text(text, 0, min(count, 160)).split("\n", 1)[0] if count else ""
+            if (mode == "preview_loading" and count != 0) or first != line:
                 continue
             description = item.get_description()
             if mode == "control" or (name == f"只读文本预览：{path}" and "Esc" in (description or "")):
@@ -74,7 +74,7 @@ def inspect(atspi, pid, mode, path, line):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["target", "control", "preview", "row_before", "row_after"])
+    parser.add_argument("mode", choices=["target", "control", "preview", "preview_loading", "row_before", "row_after"])
     parser.add_argument("pid", type=int, nargs="?")
     parser.add_argument("path", nargs="?", default="")
     parser.add_argument("line", nargs="?", default="")

@@ -21,6 +21,22 @@ use std::sync::Arc;
 
 const TITLE: &str = "JWM Files · 查找子目录文件名";
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PREVIEW_HELD: Cell<bool> = const { Cell::new(false) };
+    static TEST_PREVIEW_WAITING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn hold_test_preview_completion(hold: bool) {
+    TEST_PREVIEW_HELD.set(hold);
+}
+
+#[cfg(test)]
+pub(super) fn test_preview_completion_waiting() -> bool {
+    TEST_PREVIEW_WAITING.get()
+}
+
 type RevealInFolder = Rc<dyn Fn(PathBuf, RevealRequest)>;
 
 pub(super) fn install(
@@ -887,6 +903,14 @@ impl SearchPanel {
                 Ok::<_, PreviewError>(text)
             })
             .await;
+            #[cfg(test)]
+            if TEST_PREVIEW_HELD.get() {
+                TEST_PREVIEW_WAITING.set(true);
+                while TEST_PREVIEW_HELD.get() {
+                    glib::timeout_future(std::time::Duration::from_millis(4)).await;
+                }
+                TEST_PREVIEW_WAITING.set(false);
+            }
             let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
                 return;
             };
