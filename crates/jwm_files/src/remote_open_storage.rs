@@ -208,7 +208,7 @@ fn storage_error(error: io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gtk4::{gio, glib};
+    use gtk4::{gio, glib, prelude::*};
     use std::{io::Write, os::unix::fs::symlink};
 
     struct Fixture(PathBuf);
@@ -242,6 +242,67 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o400);
         snapshot.keep();
         assert_eq!(fs::read(path).unwrap(), b"document");
+    }
+
+    #[test]
+    fn interrupted_and_cancelled_downloads_reclaim_the_entire_open_slot() {
+        let fixture = Fixture::new();
+        let name = OsStr::new("SFTP 取消 % 文档.txt");
+        for publish in [false, true] {
+            let snapshot = Snapshot::create_in(&fixture.0, name).unwrap();
+            let path = snapshot.path().to_owned();
+            let (stage, mut file) =
+                crate::remote_download::staged_file(&snapshot.target(1024)).unwrap();
+            file.write_all(b"partial remote transfer").unwrap();
+            assert!(!path.exists(), "unconfirmed bytes must not be published");
+            if publish {
+                // Exercise the GIO-to-core cancellation bridge at publication,
+                // after bytes have reached the private staging inode.
+                let cancel = gio::Cancellable::new();
+                cancel.cancel();
+                assert!(stage.publish(&file, &cancel).is_err());
+            } else {
+                // A read/disconnect failure drops staging before prepare()
+                // unwinds and releases the outer runtime slot.
+                drop(stage);
+            }
+            drop(file);
+            assert!(!path.exists());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+            drop(snapshot);
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn rejected_handoff_removes_a_sealed_copy_but_preserves_an_accepted_copy() {
+        let fixture = Fixture::new();
+        let accepted = Snapshot::create_in(&fixture.0, OsStr::new("已打开.txt")).unwrap();
+        let accepted_path = accepted.path().to_owned();
+        let (stage, mut file) =
+            crate::remote_download::staged_file(&accepted.target(1024)).unwrap();
+        file.write_all(b"accepted document").unwrap();
+        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        drop(file);
+        accepted.seal().unwrap();
+        accepted.keep();
+
+        let rejected = Snapshot::create_in(&fixture.0, OsStr::new("未打开.txt")).unwrap();
+        let rejected_path = rejected.path().to_owned();
+        let (stage, mut file) =
+            crate::remote_download::staged_file(&rejected.target(1024)).unwrap();
+        file.write_all(b"rejected document").unwrap();
+        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        drop(file);
+        rejected.seal().unwrap();
+        assert_eq!(fs::metadata(&rejected_path).unwrap().mode() & 0o7777, 0o400);
+        // This is also the stale-result path: no successful default-application
+        // acknowledgement means Snapshot::keep() was never called.
+        drop(rejected);
+        assert!(!rejected_path.parent().unwrap().exists());
+        assert_eq!(fs::read(&accepted_path).unwrap(), b"accepted document");
+        assert_eq!(fs::metadata(&accepted_path).unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }
 
     #[test]

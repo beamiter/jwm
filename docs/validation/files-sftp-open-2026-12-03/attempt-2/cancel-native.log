@@ -1,0 +1,19 @@
+dbus-daemon[8761]: [session uid=1001 pid=8761] Activating service name='org.a11y.Bus' requested by ':1.0' (uid=1001 pid=8776 comm="gdbus call --session --dest org.a11y.Bus --object-" label="unconfined")
+dbus-daemon[8761]: [session uid=1001 pid=8761] Successfully activated service 'org.a11y.Bus'
+dbus-daemon[8761]: [session uid=1001 pid=8761] Activating service name='org.gtk.vfs.Daemon' requested by ':1.3' (uid=1001 pid=8788 comm="gio open /tmp/jwmsftp-svwaxy8o/launcher-control.tx" label="unconfined")
+dbus-daemon[8761]: [session uid=1001 pid=8761] Successfully activated service 'org.gtk.vfs.Daemon'
+dbus-daemon[8787]: Activating service name='org.a11y.atspi.Registry' requested by ':1.0' (uid=1001 pid=8775 comm="/usr/bin/python3 /home/runner/work/jwm/jwm/crates/" label="unconfined")
+dbus-daemon[8787]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+
+** (process:8828): WARNING **: 12:45:45.884: Failed to setup SSH evironment: The name org.gnome.keyring was not provided by any .service files (g-dbus-error-quark, 2)
+{"case": "cancel", "backend": "SFTP", "display": "X11", "result": "failed", "expected": {"name": "JWM SFTP 文档 % café.txt", "bytes": 8388608, "sha256": "3c120d9b15e8d3f43ff02429452da64abcf985cbc6a8d46e78518b56f62b7183"}, "local_control": {"path": "/tmp/jwmsftp-svwaxy8o/launcher-control.txt", "name": "launcher-control.txt", "bytes": 41, "sha256": "ece0ef1bfca4d71d033b499aa6848cb8e2d30f179753b38b68fcda0e01ddf28c", "mode": 420, "uid": 1001, "nlink": 1, "regular": true, "symlink": false, "parent_mode": 448, "parent_uid": 1001, "event_id": "9nza5mom", "handler_pid": 8802}, "local_control_launch": {"event_id": "9nza5mom", "handler_pid": 8802, "path": "/tmp/jwmsftp-svwaxy8o/launcher-control.txt"}, "selection": {"name": "JWM SFTP 文档 % café.txt", "display_name": "JWM SFTP 文档 % cafe\\u{301}.txt", "exact_focused": true, "down_keys": 2, "input": "Ctrl+F → Escape → Home → Down as needed"}, "partial_stage": {"fd": 16, "slot": "jwm-files-remote-open-000", "bytes": 65536, "regular": true, "mode": 384, "nlink": 0}, "error": "Error: atspi_error:  (1)", "visible_labels": ["000-wrong-document.txt", "GTK 书签", "JWM SFTP 文档 % cafe\\\\u{301}.txt", "JWM SFTP 文档 % cafe\\u{301}.txt", "JWM SFTP 文档 % cafe\\u{301}.txt.bak", "home", "sftp://runner@127.0.0.1:32941/tmp/jwmsftp-svwaxy8o/source", "zz-wrong-document.txt", "上传文件…", "下载选中文件…", "主目录", "位置", "共 5 项", "取消打开", "回收站", "复制地址", "操作", "新建文件夹…", "根目录", "桌面", "正在准备打开 JWM SFTP 文档 % cafe\\u{301}.txt…", "目录树", "视图", "设备", "连接远程目录…", "预览"], "remaining_slots": ["jwm-files-remote-open-000"], "remaining_snapshot_fds": [{"fd": 12, "slot": "jwm-files-remote-open-000", "bytes": 4096, "regular": false, "mode": 448, "nlink": 2}, {"fd": 15, "slot": "jwm-files-remote-open-000", "bytes": 4096, "regular": false, "mode": 448, "nlink": 2}, {"fd": 16, "slot": "jwm-files-remote-open-000", "bytes": 131072, "regular": true, "mode": 384, "nlink": 0}, {"fd": 17, "slot": "jwm-files-remote-open-000", "bytes": 131072, "regular": true, "mode": 384, "nlink": 0}]}
+Traceback (most recent call last):
+  File "/home/runner/work/jwm/jwm/crates/jwm_files/tests/sftp-native-open.py", line 727, in <module>
+    inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+  File "/home/runner/work/jwm/jwm/crates/jwm_files/tests/sftp-native-open.py", line 295, in inside
+    assert button.get_component_iface().grab_focus(), "could not focus native Cancel Open"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+gi.repository.GLib.GError: atspi_error:  (1)
+A connection to the bus can't be made
+A connection to the bus can't be made

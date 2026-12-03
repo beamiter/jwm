@@ -1,0 +1,442 @@
+2026-12-03T13:08:21.7113348Z ##[group]Run /usr/bin/python3 -m py_compile tests/docker-native-open.py tests/sftp-native-open.py tests/test-sftp-native-open.py
+2026-12-03T13:08:21.7114088Z [36;1m/usr/bin/python3 -m py_compile tests/docker-native-open.py tests/sftp-native-open.py tests/test-sftp-native-open.py[0m
+2026-12-03T13:08:21.7114574Z [36;1m/usr/bin/python3 tests/test-sftp-native-open.py -v[0m
+2026-12-03T13:08:21.7115068Z [36;1m/usr/bin/python3 ../../scripts/test-remote-fault-proxy.py -v[0m
+2026-12-03T13:08:21.7115423Z [36;1mbash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files[0m
+2026-12-03T13:08:21.7115741Z [36;1mcargo test --locked remote_open_storage::tests[0m
+2026-12-03T13:08:21.7116000Z [36;1mcargo build --locked[0m
+2026-12-03T13:08:21.7140678Z shell: /usr/bin/bash -e {0}
+2026-12-03T13:08:21.7140905Z env:
+2026-12-03T13:08:21.7141086Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T13:08:21.7141291Z   RUSTUP_TOOLCHAIN: 1.92.0
+2026-12-03T13:08:21.7141501Z   CARGO_HOME: /home/runner/.cargo
+2026-12-03T13:08:21.7141768Z   CARGO_INCREMENTAL: 0
+2026-12-03T13:08:21.7141956Z   CARGO_TERM_COLOR: always
+2026-12-03T13:08:21.7142141Z ##[endgroup]
+2026-12-03T13:08:21.9413687Z test_missing_exact_button_stops_at_deadline_without_sending_keys (__main__.CancelFocusTests.test_missing_exact_button_stops_at_deadline_without_sending_keys) ... ok
+2026-12-03T13:08:21.9416506Z test_native_tab_ignores_wrong_and_hidden_controls_until_exact_button_focused (__main__.CancelFocusTests.test_native_tab_ignores_wrong_and_hidden_controls_until_exact_button_focused) ... ok
+2026-12-03T13:08:21.9419848Z test_native_tab_stops_at_key_budget_without_activating_any_control (__main__.CancelFocusTests.test_native_tab_stops_at_key_budget_without_activating_any_control) ... ok
+2026-12-03T13:08:21.9427629Z test_only_transient_accessibility_errors_are_retried (__main__.CancelFocusTests.test_only_transient_accessibility_errors_are_retried) ... ok
+2026-12-03T13:08:21.9428999Z test_control_socket_budget_accepts_107_bytes_and_rejects_108 (__main__.NativeFixtureContractTests.test_control_socket_budget_accepts_107_bytes_and_rejects_108) ... ok
+2026-12-03T13:08:21.9430479Z test_control_socket_budget_counts_native_bytes_instead_of_characters (__main__.NativeFixtureContractTests.test_control_socket_budget_counts_native_bytes_instead_of_characters) ... ok
+2026-12-03T13:08:21.9434441Z test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy (__main__.NativeFixtureContractTests.test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy) ... ok
+2026-12-03T13:08:22.0370065Z test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel (__main__.ProcessOwnershipTests.test_cleanup_terminates_owned_child_and_preserves_unrelated_sentinel) ... ok
+2026-12-03T13:08:22.0371629Z test_reused_parent_pid_does_not_adopt_unrelated_children (__main__.ProcessOwnershipTests.test_reused_parent_pid_does_not_adopt_unrelated_children) ... ok
+2026-12-03T13:08:22.0599462Z test_stale_process_identity_does_not_signal_live_pid (__main__.ProcessOwnershipTests.test_stale_process_identity_does_not_signal_live_pid) ... ok
+2026-12-03T13:08:22.1495930Z test_changed_same_size_tail_is_rejected (__main__.ReceiptTests.test_changed_same_size_tail_is_rejected) ... ok
+2026-12-03T13:08:22.1507506Z test_complete_unicode_document_is_accepted (__main__.ReceiptTests.test_complete_unicode_document_is_accepted) ... ok
+2026-12-03T13:08:22.1515657Z test_current_permissions_are_rechecked (__main__.ReceiptTests.test_current_permissions_are_rechecked) ... ok
+2026-12-03T13:08:22.1537401Z test_each_default_handler_invocation_has_a_distinct_receipt (__main__.ReceiptTests.test_each_default_handler_invocation_has_a_distinct_receipt) ... ok
+2026-12-03T13:08:22.1545202Z test_failed_handler_read_still_records_the_application_launch (__main__.ReceiptTests.test_failed_handler_read_still_records_the_application_launch) ... ok
+2026-12-03T13:08:22.1564460Z test_forged_fields_are_rejected (__main__.ReceiptTests.test_forged_fields_are_rejected) ... ok
+2026-12-03T13:08:22.1572619Z test_hardlink_is_rejected (__main__.ReceiptTests.test_hardlink_is_rejected) ... ok
+2026-12-03T13:08:22.1587347Z test_mode_requires_exact_owner_read_only (__main__.ReceiptTests.test_mode_requires_exact_owner_read_only) ... ok
+2026-12-03T13:08:22.1593766Z test_non_snapshot_directory_is_rejected (__main__.ReceiptTests.test_non_snapshot_directory_is_rejected) ... ok
+2026-12-03T13:08:22.1601341Z test_parent_permissions_are_rechecked (__main__.ReceiptTests.test_parent_permissions_are_rechecked) ... ok
+2026-12-03T13:08:22.1610704Z test_real_anonymous_stage_is_observed_and_released (__main__.ReceiptTests.test_real_anonymous_stage_is_observed_and_released) ... ok
+2026-12-03T13:08:22.1615946Z test_relative_receipt_path_is_rejected (__main__.ReceiptTests.test_relative_receipt_path_is_rejected) ... ok
+2026-12-03T13:08:22.1622568Z test_snapshot_cannot_escape_runtime_via_parent_symlink (__main__.ReceiptTests.test_snapshot_cannot_escape_runtime_via_parent_symlink) ... ok
+2026-12-03T13:08:22.1629836Z test_staging_observer_ignores_unrelated_open_files (__main__.ReceiptTests.test_staging_observer_ignores_unrelated_open_files) ... ok
+2026-12-03T13:08:22.1634694Z test_symlink_leaf_is_rejected (__main__.ReceiptTests.test_symlink_leaf_is_rejected) ... ok
+2026-12-03T13:08:22.1640059Z test_unrelated_runtime_is_rejected (__main__.ReceiptTests.test_unrelated_runtime_is_rejected) ... ok
+2026-12-03T13:08:22.1640577Z 
+2026-12-03T13:08:22.1640781Z ----------------------------------------------------------------------
+2026-12-03T13:08:22.1641163Z Ran 26 tests in 0.223s
+2026-12-03T13:08:22.1641325Z 
+2026-12-03T13:08:22.1641468Z OK
+2026-12-03T13:08:22.4038764Z test_blocked_send_has_one_chunk_and_cancels (__main__.PolicyTests.test_blocked_send_has_one_chunk_and_cancels) ... ok
+2026-12-03T13:08:22.4045479Z test_disconnect_exact_boundary (__main__.PolicyTests.test_disconnect_exact_boundary) ... ok
+2026-12-03T13:08:22.4052750Z test_exact_forward_and_delay_accounting (__main__.PolicyTests.test_exact_forward_and_delay_accounting) ... ok
+2026-12-03T13:08:22.4059662Z test_pause_occurs_at_exact_boundary_once (__main__.PolicyTests.test_pause_occurs_at_exact_boundary_once) ... ok
+2026-12-03T13:08:22.4069948Z test_stopped_reader_cancels_without_read_ahead (__main__.PolicyTests.test_stopped_reader_cancels_without_read_ahead) ... ok
+2026-12-03T13:08:22.4076175Z test_validation (__main__.PolicyTests.test_validation) ... ok
+2026-12-03T13:08:22.4316231Z test_bidirectional_byte_exact_and_half_close (__main__.TransportTests.test_bidirectional_byte_exact_and_half_close) ... ok
+2026-12-03T13:08:22.4367882Z test_shutdown_stopped_reader (__main__.TransportTests.test_shutdown_stopped_reader) ... ok
+2026-12-03T13:08:22.4374315Z 
+2026-12-03T13:08:22.4374661Z ----------------------------------------------------------------------
+2026-12-03T13:08:22.4375076Z Ran 8 tests in 0.201s
+2026-12-03T13:08:22.4375199Z 
+2026-12-03T13:08:22.4375267Z OK
+2026-12-03T13:08:22.4533787Z Files preflight checkout: 18b5b0e1cae74608c0fd8388746e79cffb66ab36
+2026-12-03T13:08:22.4630384Z rustc 1.92.0 (ded5c06cf 2025-12-08)
+2026-12-03T13:08:22.4630797Z binary: rustc
+2026-12-03T13:08:22.4631181Z commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234
+2026-12-03T13:08:22.4631608Z commit-date: 2025-12-08
+2026-12-03T13:08:22.4631937Z host: x86_64-unknown-linux-gnu
+2026-12-03T13:08:22.4632272Z release: 1.92.0
+2026-12-03T13:08:22.4632566Z LLVM version: 21.1.3
+2026-12-03T13:08:22.4705726Z cargo 1.92.0 (344c4567c 2025-10-21)
+2026-12-03T13:08:22.4795567Z rustfmt 1.8.0-stable (ded5c06cf2 2025-12-08)
+2026-12-03T13:08:22.4994220Z clippy 0.1.92 (ded5c06cf2 2025-12-08)
+2026-12-03T13:08:22.5000895Z Checking crates/jwm_files/Cargo.toml on 1.92.0
+2026-12-03T13:08:24.0548669Z [1m[92m    Updating[0m crates.io index
+2026-12-03T13:08:24.7919474Z [1m[92m Downloading[0m crates ...
+2026-12-03T13:08:24.9176427Z [1m[92m  Downloaded[0m adler2 v2.0.1
+2026-12-03T13:08:24.9188445Z [1m[92m  Downloaded[0m block-buffer v0.10.4
+2026-12-03T13:08:24.9229515Z [1m[92m  Downloaded[0m block-buffer v0.12.1
+2026-12-03T13:08:24.9266218Z [1m[92m  Downloaded[0m byteorder-lite v0.1.0
+2026-12-03T13:08:24.9275514Z [1m[92m  Downloaded[0m autocfg v1.5.1
+2026-12-03T13:08:24.9312867Z [1m[92m  Downloaded[0m cairo-rs v0.22.11
+2026-12-03T13:08:24.9346561Z [1m[92m  Downloaded[0m cairo-sys-rs v0.22.9
+2026-12-03T13:08:24.9359568Z [1m[92m  Downloaded[0m digest v0.11.3
+2026-12-03T13:08:24.9380618Z [1m[92m  Downloaded[0m bitflags v2.13.2
+2026-12-03T13:08:24.9403949Z [1m[92m  Downloaded[0m equivalent v1.0.3
+2026-12-03T13:08:24.9411023Z [1m[92m  Downloaded[0m fallible-streaming-iterator v0.1.9
+2026-12-03T13:08:24.9418667Z [1m[92m  Downloaded[0m serde_derive v1.0.229
+2026-12-03T13:08:24.9438406Z [1m[92m  Downloaded[0m bytemuck v1.25.2
+2026-12-03T13:08:24.9458176Z [1m[92m  Downloaded[0m crypto-common v0.2.2
+2026-12-03T13:08:24.9472522Z [1m[92m  Downloaded[0m find-msvc-tools v0.1.15
+2026-12-03T13:08:24.9483797Z [1m[92m  Downloaded[0m crypto-common v0.1.7
+2026-12-03T13:08:24.9491113Z [1m[92m  Downloaded[0m quick-error v2.0.1
+2026-12-03T13:08:24.9499505Z [1m[92m  Downloaded[0m cpufeatures v0.3.1
+2026-12-03T13:08:24.9508683Z [1m[92m  Downloaded[0m cfg-if v1.0.5
+2026-12-03T13:08:24.9522213Z [1m[92m  Downloaded[0m proc-macro-crate v3.5.0
+2026-12-03T13:08:24.9531634Z [1m[92m  Downloaded[0m futures-io v0.3.34
+2026-12-03T13:08:24.9537658Z [1m[92m  Downloaded[0m futures-task v0.3.34
+2026-12-03T13:08:24.9545914Z [1m[92m  Downloaded[0m futures-core v0.3.34
+2026-12-03T13:08:24.9556610Z [1m[92m  Downloaded[0m rustc_version v0.4.1
+2026-12-03T13:08:24.9565329Z [1m[92m  Downloaded[0m gdk-pixbuf v0.22.11
+2026-12-03T13:08:24.9578020Z [1m[92m  Downloaded[0m fallible-iterator v0.3.0
+2026-12-03T13:08:24.9587972Z [1m[92m  Downloaded[0m gdk-pixbuf-sys v0.22.9
+2026-12-03T13:08:24.9597549Z [1m[92m  Downloaded[0m field-offset v0.3.6
+2026-12-03T13:08:24.9606387Z [1m[92m  Downloaded[0m toml_writer v1.2.0+spec-1.1.0
+2026-12-03T13:08:24.9618776Z [1m[92m  Downloaded[0m serde_spanned v1.1.3
+2026-12-03T13:08:24.9629850Z [1m[92m  Downloaded[0m quote v1.0.47
+2026-12-03T13:08:24.9648625Z [1m[92m  Downloaded[0m target-lexicon v0.13.5
+2026-12-03T13:08:24.9660204Z [1m[92m  Downloaded[0m simd-adler32 v0.3.10
+2026-12-03T13:08:24.9671690Z [1m[92m  Downloaded[0m shlex v2.0.1
+2026-12-03T13:08:24.9683021Z [1m[92m  Downloaded[0m graphene-rs v0.22.8
+2026-12-03T13:08:24.9710754Z [1m[92m  Downloaded[0m smallvec v1.16.6
+2026-12-03T13:08:24.9731368Z [1m[92m  Downloaded[0m unicode-ident v1.0.27
+2026-12-03T13:08:24.9753184Z [1m[92m  Downloaded[0m tar v0.4.46
+2026-12-03T13:08:24.9773060Z [1m[92m  Downloaded[0m glib-macros v0.22.11
+2026-12-03T13:08:24.9817976Z [1m[92m  Downloaded[0m tiff v0.11.3
+2026-12-03T13:08:24.9850481Z [1m[92m  Downloaded[0m version_check v0.9.5
+2026-12-03T13:08:24.9858955Z [1m[92m  Downloaded[0m serde_json v1.0.154
+2026-12-03T13:08:24.9900565Z [1m[92m  Downloaded[0m zune-core v0.5.3
+2026-12-03T13:08:24.9913117Z [1m[92m  Downloaded[0m moxcms v0.8.1
+2026-12-03T13:08:24.9970590Z [1m[92m  Downloaded[0m toml_parser v1.1.7+spec-1.1.0
+2026-12-03T13:08:24.9986804Z [1m[92m  Downloaded[0m weezl v0.1.12
+2026-12-03T13:08:25.0009854Z [1m[92m  Downloaded[0m typenum v1.20.1
+2026-12-03T13:08:25.0036455Z [1m[92m  Downloaded[0m gio v0.22.11
+2026-12-03T13:08:25.0127383Z [1m[92m  Downloaded[0m glib v0.22.11
+2026-12-03T13:08:25.0193903Z [1m[92m  Downloaded[0m vcpkg v0.2.15
+2026-12-03T13:08:25.0405318Z [1m[92m  Downloaded[0m zune-jpeg v0.5.15
+2026-12-03T13:08:25.0425295Z [1m[92m  Downloaded[0m toml_edit v0.25.21+spec-1.1.0
+2026-12-03T13:08:25.0447642Z [1m[92m  Downloaded[0m syn v2.0.119
+2026-12-03T13:08:25.0507757Z [1m[92m  Downloaded[0m syn v3.0.10
+2026-12-03T13:08:25.0569735Z [1m[92m  Downloaded[0m zerocopy-derive v0.8.63
+2026-12-03T13:08:25.0627313Z [1m[92m  Downloaded[0m rustix v1.1.5
+2026-12-03T13:08:25.0750752Z [1m[92m  Downloaded[0m winnow v1.0.5
+2026-12-03T13:08:25.0799633Z [1m[92m  Downloaded[0m zlib-rs v0.6.8
+2026-12-03T13:08:25.0831661Z [1m[92m  Downloaded[0m image v0.25.10
+2026-12-03T13:08:25.0885111Z [1m[92m  Downloaded[0m zmij v1.0.23
+2026-12-03T13:08:25.0896017Z [1m[92m  Downloaded[0m gtk4 v0.11.4
+2026-12-03T13:08:25.1064799Z [1m[92m  Downloaded[0m rusqlite v0.43.0
+2026-12-03T13:08:25.1104982Z [1m[92m  Downloaded[0m pulldown-cmark v0.13.6
+2026-12-03T13:08:25.1135627Z [1m[92m  Downloaded[0m futures-util v0.3.34
+2026-12-03T13:08:25.1193346Z [1m[92m  Downloaded[0m cc v1.11.3
+2026-12-03T13:08:25.1219596Z [1m[92m  Downloaded[0m zerocopy v0.8.63
+2026-12-03T13:08:25.1340160Z [1m[92m  Downloaded[0m hashbrown v0.17.2
+2026-12-03T13:08:25.1370508Z [1m[92m  Downloaded[0m version-compare v0.2.1
+2026-12-03T13:08:25.1378358Z [1m[92m  Downloaded[0m unicase v2.10.0
+2026-12-03T13:08:25.1387423Z [1m[92m  Downloaded[0m gtk4-sys v0.11.5
+2026-12-03T13:08:25.1409022Z [1m[92m  Downloaded[0m png v0.18.1
+2026-12-03T13:08:25.1433924Z [1m[92m  Downloaded[0m memchr v2.8.3
+2026-12-03T13:08:25.1461685Z [1m[92m  Downloaded[0m indexmap v2.14.2
+2026-12-03T13:08:25.1485450Z [1m[92m  Downloaded[0m gdk4 v0.11.5
+2026-12-03T13:08:25.1523415Z [1m[92m  Downloaded[0m gio-sys v0.22.11
+2026-12-03T13:08:25.1541459Z [1m[92m  Downloaded[0m gdk4-sys v0.11.5
+2026-12-03T13:08:25.1557102Z [1m[92m  Downloaded[0m serde v1.0.229
+2026-12-03T13:08:25.1577091Z [1m[92m  Downloaded[0m proc-macro2 v1.0.107
+2026-12-03T13:08:25.1593085Z [1m[92m  Downloaded[0m num-traits v0.2.19
+2026-12-03T13:08:25.1607742Z [1m[92m  Downloaded[0m miniz_oxide v0.9.1
+2026-12-03T13:08:25.1622833Z [1m[92m  Downloaded[0m pxfm v0.1.30
+2026-12-03T13:08:25.1763235Z [1m[92m  Downloaded[0m libc v0.2.191
+2026-12-03T13:08:25.1974183Z [1m[92m  Downloaded[0m miniz_oxide v0.8.9
+2026-12-03T13:08:25.1989383Z [1m[92m  Downloaded[0m kamadak-exif v0.6.1
+2026-12-03T13:08:25.2004306Z [1m[92m  Downloaded[0m image-webp v0.2.4
+2026-12-03T13:08:25.2017944Z [1m[92m  Downloaded[0m glib-sys v0.22.11
+2026-12-03T13:08:25.2032108Z [1m[92m  Downloaded[0m flate2 v1.1.10
+2026-12-03T13:08:25.2056489Z [1m[92m  Downloaded[0m crc32fast v1.5.3
+2026-12-03T13:08:25.2069371Z [1m[92m  Downloaded[0m toml v1.2.3+spec-1.1.0
+2026-12-03T13:08:25.2090579Z [1m[92m  Downloaded[0m system-deps v9.0.1
+2026-12-03T13:08:25.2108895Z [1m[92m  Downloaded[0m serde_core v1.0.229
+2026-12-03T13:08:25.2124350Z [1m[92m  Downloaded[0m pango v0.22.9
+2026-12-03T13:08:25.2146604Z [1m[92m  Downloaded[0m gsk4 v0.11.5
+2026-12-03T13:08:25.2175737Z [1m[92m  Downloaded[0m filetime v0.2.29
+2026-12-03T13:08:25.2184468Z [1m[92m  Downloaded[0m semver v1.0.28
+2026-12-03T13:08:25.2196877Z [1m[92m  Downloaded[0m hybrid-array v0.4.15
+2026-12-03T13:08:25.2209201Z [1m[92m  Downloaded[0m half v2.7.1
+2026-12-03T13:08:25.2224805Z [1m[92m  Downloaded[0m generic-array v0.14.7
+2026-12-03T13:08:25.2232943Z [1m[92m  Downloaded[0m digest v0.10.7
+2026-12-03T13:08:25.2242691Z [1m[92m  Downloaded[0m sha2 v0.11.1
+2026-12-03T13:08:25.2259653Z [1m[92m  Downloaded[0m pin-project-lite v0.2.18
+2026-12-03T13:08:25.2284970Z [1m[92m  Downloaded[0m gtk4-macros v0.11.5
+2026-12-03T13:08:25.2296331Z [1m[92m  Downloaded[0m graphene-sys v0.22.9
+2026-12-03T13:08:25.2303617Z [1m[92m  Downloaded[0m gobject-sys v0.22.9
+2026-12-03T13:08:25.2312470Z [1m[92m  Downloaded[0m futures-channel v0.3.34
+2026-12-03T13:08:25.2323466Z [1m[92m  Downloaded[0m fdeflate v0.3.7
+2026-12-03T13:08:25.2332587Z [1m[92m  Downloaded[0m cfg-expr v0.20.11
+2026-12-03T13:08:25.2347748Z [1m[92m  Downloaded[0m slab v0.4.12
+2026-12-03T13:08:25.2354977Z [1m[92m  Downloaded[0m sha2 v0.10.9
+2026-12-03T13:08:25.2367810Z [1m[92m  Downloaded[0m pkg-config v0.3.34
+2026-12-03T13:08:25.2375711Z [1m[92m  Downloaded[0m pango-sys v0.22.11
+2026-12-03T13:08:25.2385069Z [1m[92m  Downloaded[0m gsk4-sys v0.11.5
+2026-12-03T13:08:25.2393778Z [1m[92m  Downloaded[0m futures-executor v0.3.34
+2026-12-03T13:08:25.2402671Z [1m[92m  Downloaded[0m fax v0.2.7
+2026-12-03T13:08:25.2413634Z [1m[92m  Downloaded[0m heck v0.5.0
+2026-12-03T13:08:25.2420544Z [1m[92m  Downloaded[0m toml_datetime v1.1.3+spec-1.1.0
+2026-12-03T13:08:25.2428586Z [1m[92m  Downloaded[0m mutate_once v0.1.2
+2026-12-03T13:08:25.2433345Z [1m[92m  Downloaded[0m memoffset v0.9.1
+2026-12-03T13:08:25.2439904Z [1m[92m  Downloaded[0m cpufeatures v0.2.17
+2026-12-03T13:08:25.2447168Z [1m[92m  Downloaded[0m errno v0.3.15
+2026-12-03T13:08:25.2454927Z [1m[92m  Downloaded[0m itoa v1.0.18
+2026-12-03T13:08:25.2463132Z [1m[92m  Downloaded[0m futures-macro v0.3.34
+2026-12-03T13:08:25.2506398Z [1m[92m  Downloaded[0m libsqlite3-sys v0.40.0
+2026-12-03T13:08:25.2786169Z [1m[92m  Downloaded[0m linux-raw-sys v0.12.1
+2026-12-03T13:08:25.3867332Z [1m[92m   Compiling[0m pkg-config v0.3.34
+2026-12-03T13:08:25.3867863Z [1m[92m   Compiling[0m winnow v1.0.5
+2026-12-03T13:08:25.3868359Z [1m[92m   Compiling[0m toml_datetime v1.1.3+spec-1.1.0
+2026-12-03T13:08:25.3895154Z [1m[92m   Compiling[0m target-lexicon v0.13.5
+2026-12-03T13:08:25.5424346Z [1m[92m   Compiling[0m smallvec v1.16.6
+2026-12-03T13:08:25.6798056Z [1m[92m   Compiling[0m system-deps v9.0.1
+2026-12-03T13:08:25.7480405Z [1m[92m   Compiling[0m heck v0.5.0
+2026-12-03T13:08:25.7898442Z [1m[92m   Compiling[0m serde_spanned v1.1.3
+2026-12-03T13:08:25.8355705Z [1m[92m   Compiling[0m version-compare v0.2.1
+2026-12-03T13:08:25.8662511Z [1m[92m   Compiling[0m cfg-expr v0.20.11
+2026-12-03T13:08:25.9098160Z [1m[92m   Compiling[0m proc-macro2 v1.0.107
+2026-12-03T13:08:25.9788374Z [1m[92m   Compiling[0m libc v0.2.191
+2026-12-03T13:08:26.1294181Z [1m[92m   Compiling[0m quote v1.0.47
+2026-12-03T13:08:26.2379214Z [1m[92m   Compiling[0m unicode-ident v1.0.27
+2026-12-03T13:08:26.2985056Z [1m[92m    Checking[0m bitflags v2.13.2
+2026-12-03T13:08:26.3743316Z [1m[92m   Compiling[0m toml_parser v1.1.7+spec-1.1.0
+2026-12-03T13:08:26.4175485Z [1m[92m   Compiling[0m autocfg v1.5.1
+2026-12-03T13:08:26.6859047Z [1m[92m   Compiling[0m toml v1.2.3+spec-1.1.0
+2026-12-03T13:08:26.9038421Z [1m[92m    Checking[0m cfg-if v1.0.5
+2026-12-03T13:08:27.0173912Z [1m[92m   Compiling[0m syn v3.0.10
+2026-12-03T13:08:27.1224977Z [1m[92m    Checking[0m typenum v1.20.1
+2026-12-03T13:08:27.2988408Z [1m[92m    Checking[0m simd-adler32 v0.3.10
+2026-12-03T13:08:27.3836057Z [1m[92m    Checking[0m memchr v2.8.3
+2026-12-03T13:08:27.6340607Z [1m[92m   Compiling[0m glib-sys v0.22.11
+2026-12-03T13:08:27.6930029Z [1m[92m   Compiling[0m gobject-sys v0.22.9
+2026-12-03T13:08:27.7719194Z [1m[92m   Compiling[0m gio-sys v0.22.11
+2026-12-03T13:08:27.7830428Z [1m[92m   Compiling[0m find-msvc-tools v0.1.15
+2026-12-03T13:08:27.8748345Z [1m[92m    Checking[0m futures-core v0.3.34
+2026-12-03T13:08:27.9245694Z [1m[92m   Compiling[0m version_check v0.9.5
+2026-12-03T13:08:27.9262876Z [1m[92m   Compiling[0m crc32fast v1.5.3
+2026-12-03T13:08:28.0339110Z [1m[92m   Compiling[0m shlex v2.0.1
+2026-12-03T13:08:28.1109850Z [1m[92m    Checking[0m adler2 v2.0.1
+2026-12-03T13:08:28.1241624Z [1m[92m   Compiling[0m generic-array v0.14.7
+2026-12-03T13:08:28.1488886Z [1m[92m   Compiling[0m cc v1.11.3
+2026-12-03T13:08:28.1943917Z [1m[92m    Checking[0m futures-task v0.3.34
+2026-12-03T13:08:28.2607866Z [1m[92m    Checking[0m slab v0.4.12
+2026-12-03T13:08:28.3488372Z [1m[92m    Checking[0m pin-project-lite v0.2.18
+2026-12-03T13:08:28.4658388Z [1m[92m    Checking[0m miniz_oxide v0.9.1
+2026-12-03T13:08:28.5935116Z [1m[92m   Compiling[0m num-traits v0.2.19
+2026-12-03T13:08:28.7658454Z [1m[92m    Checking[0m flate2 v1.1.10
+2026-12-03T13:08:28.9868481Z [1m[92m    Checking[0m futures-channel v0.3.34
+2026-12-03T13:08:29.1008402Z [1m[92m   Compiling[0m pango-sys v0.22.11
+2026-12-03T13:08:29.1088400Z [1m[92m   Compiling[0m cairo-sys-rs v0.22.9
+2026-12-03T13:08:29.1908550Z [1m[92m   Compiling[0m gdk-pixbuf-sys v0.22.9
+2026-12-03T13:08:29.1993629Z [1m[92m    Checking[0m zune-core v0.5.3
+2026-12-03T13:08:29.3258156Z [1m[92m    Checking[0m zune-jpeg v0.5.15
+2026-12-03T13:08:29.5378883Z [1m[92m    Checking[0m miniz_oxide v0.8.9
+2026-12-03T13:08:29.7618650Z [1m[92m    Checking[0m hybrid-array v0.4.15
+2026-12-03T13:08:29.7918307Z [1m[92m    Checking[0m fdeflate v0.3.7
+2026-12-03T13:08:29.8485053Z [1m[92m    Checking[0m pxfm v0.1.30
+2026-12-03T13:08:29.9663039Z [1m[92m   Compiling[0m rustix v1.1.5
+2026-12-03T13:08:30.1839233Z [1m[92m    Checking[0m png v0.18.1
+2026-12-03T13:08:30.3628281Z [1m[92m   Compiling[0m futures-macro v0.3.34
+2026-12-03T13:08:30.3848090Z [1m[92m   Compiling[0m glib-macros v0.22.11
+2026-12-03T13:08:30.8034916Z [1m[92m    Checking[0m crypto-common v0.1.7
+2026-12-03T13:08:30.8448210Z [1m[92m    Checking[0m block-buffer v0.10.4
+2026-12-03T13:08:30.8632980Z [1m[92m    Checking[0m futures-util v0.3.34
+2026-12-03T13:08:30.8957429Z [1m[92m   Compiling[0m gdk4-sys v0.11.5
+2026-12-03T13:08:30.9908468Z [1m[92m   Compiling[0m graphene-sys v0.22.9
+2026-12-03T13:08:31.0688520Z [1m[92m   Compiling[0m syn v2.0.119
+2026-12-03T13:08:31.5988366Z [1m[92m    Checking[0m moxcms v0.8.1
+2026-12-03T13:08:32.1719350Z [1m[92m    Checking[0m futures-executor v0.3.34
+2026-12-03T13:08:32.2376926Z [1m[92m    Checking[0m linux-raw-sys v0.12.1
+2026-12-03T13:08:32.5241276Z [1m[92m   Compiling[0m zerocopy v0.8.63
+2026-12-03T13:08:32.7238486Z [1m[92m   Compiling[0m vcpkg v0.2.15
+2026-12-03T13:08:33.0208540Z [1m[92m    Checking[0m glib v0.22.11
+2026-12-03T13:08:33.2408575Z [1m[92m   Compiling[0m libsqlite3-sys v0.40.0
+2026-12-03T13:08:33.9429209Z [1m[92m    Checking[0m digest v0.10.7
+2026-12-03T13:08:34.0448283Z [1m[92m    Checking[0m block-buffer v0.12.1
+2026-12-03T13:08:34.1218294Z [1m[92m    Checking[0m crypto-common v0.2.2
+2026-12-03T13:08:34.3088556Z [1m[92m   Compiling[0m zerocopy-derive v0.8.63
+2026-12-03T13:08:34.7794137Z [1m[92m   Compiling[0m jwm_content_image v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_image)
+2026-12-03T13:08:34.8828382Z [1m[92m    Checking[0m futures-io v0.3.34
+2026-12-03T13:08:34.9288242Z [1m[92m   Compiling[0m serde_core v1.0.229
+2026-12-03T13:08:35.0578732Z [1m[92m    Checking[0m jwm_content_core v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_core)
+2026-12-03T13:08:35.1188253Z [1m[92m    Checking[0m cpufeatures v0.2.17
+2026-12-03T13:08:35.1375774Z [1m[92m    Checking[0m sha2 v0.10.9
+2026-12-03T13:08:35.4044153Z [1m[92m    Checking[0m digest v0.11.3
+2026-12-03T13:08:37.0698009Z [1m[92m    Checking[0m gio v0.22.11
+2026-12-03T13:08:38.7804899Z [1m[92m   Compiling[0m gsk4-sys v0.11.5
+2026-12-03T13:08:38.8789745Z [1m[92m    Checking[0m filetime v0.2.29
+2026-12-03T13:08:38.9270831Z [1m[92m   Compiling[0m equivalent v1.0.3
+2026-12-03T13:08:38.9439828Z [1m[92m   Compiling[0m hashbrown v0.17.2
+2026-12-03T13:08:39.2642261Z [1m[92m    Checking[0m quick-error v2.0.1
+2026-12-03T13:08:39.2897776Z [1m[92m    Checking[0m cpufeatures v0.3.1
+2026-12-03T13:08:39.3090930Z [1m[92m   Compiling[0m semver v1.0.28
+2026-12-03T13:08:39.5017349Z [1m[92m   Compiling[0m rustc_version v0.4.1
+2026-12-03T13:08:39.6794135Z [1m[92m    Checking[0m sha2 v0.11.1
+2026-12-03T13:08:40.1342281Z [1m[92m   Compiling[0m indexmap v2.14.2
+2026-12-03T13:08:40.6729223Z [1m[92m    Checking[0m tar v0.4.46
+2026-12-03T13:08:40.9962165Z [1m[92m    Checking[0m half v2.7.1
+2026-12-03T13:08:42.3836344Z [1m[92m   Compiling[0m memoffset v0.9.1
+2026-12-03T13:08:42.4281252Z [1m[92m   Compiling[0m serde v1.0.229
+2026-12-03T13:08:42.5162828Z [1m[92m    Checking[0m fax v0.2.7
+2026-12-03T13:08:42.6123435Z [1m[92m    Checking[0m fallible-iterator v0.3.0
+2026-12-03T13:08:42.7512496Z [1m[92m   Compiling[0m zmij v1.0.23
+2026-12-03T13:08:42.8264198Z [1m[92m    Checking[0m byteorder-lite v0.1.0
+2026-12-03T13:08:42.9288237Z [1m[92m    Checking[0m fallible-streaming-iterator v0.1.9
+2026-12-03T13:08:42.9725960Z [1m[92m    Checking[0m weezl v0.1.12
+2026-12-03T13:08:43.0815647Z [1m[92m    Checking[0m tiff v0.11.3
+2026-12-03T13:08:43.5780418Z [1m[92m    Checking[0m image-webp v0.2.4
+2026-12-03T13:08:44.1249861Z [1m[92m   Compiling[0m toml_edit v0.25.21+spec-1.1.0
+2026-12-03T13:08:44.5327840Z [1m[92m    Checking[0m pango v0.22.9
+2026-12-03T13:08:44.7198734Z [1m[92m    Checking[0m gdk-pixbuf v0.22.11
+2026-12-03T13:08:45.0256780Z [1m[92m   Compiling[0m field-offset v0.3.6
+2026-12-03T13:08:45.0793114Z [1m[92m    Checking[0m cairo-rs v0.22.11
+2026-12-03T13:08:45.4058073Z [1m[92m   Compiling[0m serde_derive v1.0.229
+2026-12-03T13:08:45.4409341Z [1m[92m   Compiling[0m gtk4-sys v0.11.5
+2026-12-03T13:08:45.4995981Z [1m[92m   Compiling[0m pulldown-cmark v0.13.6
+2026-12-03T13:08:45.5382238Z [1m[92m   Compiling[0m serde_json v1.0.154
+2026-12-03T13:08:45.5817665Z [1m[92m    Checking[0m bytemuck v1.25.2
+2026-12-03T13:08:45.6781722Z [1m[92m    Checking[0m mutate_once v0.1.2
+2026-12-03T13:08:45.7077252Z [1m[92m    Checking[0m kamadak-exif v0.6.1
+2026-12-03T13:08:45.9608985Z [1m[92m    Checking[0m image v0.25.10
+2026-12-03T13:08:46.8486938Z [1m[92m    Checking[0m gdk4 v0.11.5
+2026-12-03T13:08:47.2502188Z [1m[92m   Compiling[0m proc-macro-crate v3.5.0
+2026-12-03T13:08:47.6192583Z [1m[92m    Checking[0m graphene-rs v0.22.8
+2026-12-03T13:08:48.0048544Z [1m[92m    Checking[0m unicase v2.10.0
+2026-12-03T13:08:48.0584483Z [1m[92m    Checking[0m itoa v1.0.18
+2026-12-03T13:08:48.5053789Z [1m[92m    Checking[0m gsk4 v0.11.5
+2026-12-03T13:08:48.9282346Z [1m[92m   Compiling[0m gtk4-macros v0.11.5
+2026-12-03T13:08:49.0529258Z [1m[92m    Checking[0m jwm_content_metadata v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_metadata)
+2026-12-03T13:08:49.2475372Z [1m[92m    Checking[0m jwm_markdown v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_markdown)
+2026-12-03T13:08:49.2971766Z [1m[92m    Checking[0m jwm_content_recent v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_recent)
+2026-12-03T13:08:49.5518032Z [1m[92m    Checking[0m gtk4 v0.11.4
+2026-12-03T13:08:51.7144003Z [1m[92m    Checking[0m rusqlite v0.43.0
+2026-12-03T13:08:51.7275055Z [1m[92m    Checking[0m jwm_file_core v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_core)
+2026-12-03T13:08:53.4717691Z [1m[92m    Checking[0m jwm_file_index v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_index)
+2026-12-03T13:08:53.4718913Z [1m[92m    Checking[0m jwm_content_index v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_index)
+2026-12-03T13:08:53.4720079Z [1m[92m    Checking[0m jwm_file_ops v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_ops)
+2026-12-03T13:09:00.8878677Z [1m[92m    Checking[0m jwm_files v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_files)
+2026-12-03T13:09:11.9138875Z [1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 47.88s
+2026-12-03T13:09:12.0365006Z [1m[92m   Compiling[0m bitflags v2.13.2
+2026-12-03T13:09:12.0365363Z [1m[92m   Compiling[0m libc v0.2.191
+2026-12-03T13:09:12.0365862Z [1m[92m   Compiling[0m cfg-if v1.0.5
+2026-12-03T13:09:12.0387236Z [1m[92m   Compiling[0m typenum v1.20.1
+2026-12-03T13:09:12.0570649Z [1m[92m   Compiling[0m smallvec v1.16.6
+2026-12-03T13:09:12.1598342Z [1m[92m   Compiling[0m memchr v2.8.3
+2026-12-03T13:09:12.1818192Z [1m[92m   Compiling[0m simd-adler32 v0.3.10
+2026-12-03T13:09:12.2939768Z [1m[92m   Compiling[0m futures-core v0.3.34
+2026-12-03T13:09:12.3608458Z [1m[92m   Compiling[0m adler2 v2.0.1
+2026-12-03T13:09:12.4068966Z [1m[92m   Compiling[0m pin-project-lite v0.2.18
+2026-12-03T13:09:12.4328155Z [1m[92m   Compiling[0m futures-task v0.3.34
+2026-12-03T13:09:12.5072668Z [1m[92m   Compiling[0m slab v0.4.12
+2026-12-03T13:09:12.6072345Z [1m[92m   Compiling[0m futures-util v0.3.34
+2026-12-03T13:09:12.6648427Z [1m[92m   Compiling[0m crc32fast v1.5.3
+2026-12-03T13:09:12.7062907Z [1m[92m   Compiling[0m miniz_oxide v0.9.1
+2026-12-03T13:09:12.7800191Z [1m[92m   Compiling[0m generic-array v0.14.7
+2026-12-03T13:09:12.9298324Z [1m[92m   Compiling[0m glib-sys v0.22.11
+2026-12-03T13:09:13.2134752Z [1m[92m   Compiling[0m gobject-sys v0.22.9
+2026-12-03T13:09:13.2358906Z [1m[92m   Compiling[0m flate2 v1.1.10
+2026-12-03T13:09:13.3178604Z [1m[92m   Compiling[0m futures-channel v0.3.34
+2026-12-03T13:09:13.4378702Z [1m[92m   Compiling[0m gio-sys v0.22.11
+2026-12-03T13:09:13.5067127Z [1m[92m   Compiling[0m zune-core v0.5.3
+2026-12-03T13:09:13.5518490Z [1m[92m   Compiling[0m num-traits v0.2.19
+2026-12-03T13:09:13.6824944Z [1m[92m   Compiling[0m zune-jpeg v0.5.15
+2026-12-03T13:09:14.0738737Z [1m[92m   Compiling[0m hybrid-array v0.4.15
+2026-12-03T13:09:14.2108533Z [1m[92m   Compiling[0m futures-executor v0.3.34
+2026-12-03T13:09:14.3548514Z [1m[92m   Compiling[0m glib v0.22.11
+2026-12-03T13:09:14.3928407Z [1m[92m   Compiling[0m miniz_oxide v0.8.9
+2026-12-03T13:09:14.5141901Z [1m[92m   Compiling[0m fdeflate v0.3.7
+2026-12-03T13:09:14.7188425Z [1m[92m   Compiling[0m pxfm v0.1.30
+2026-12-03T13:09:14.8208402Z [1m[92m   Compiling[0m png v0.18.1
+2026-12-03T13:09:14.8778430Z [1m[92m   Compiling[0m gdk-pixbuf-sys v0.22.9
+2026-12-03T13:09:14.9908541Z [1m[92m   Compiling[0m cairo-sys-rs v0.22.9
+2026-12-03T13:09:15.0871674Z [1m[92m   Compiling[0m pango-sys v0.22.11
+2026-12-03T13:09:15.3438897Z [1m[92m   Compiling[0m crypto-common v0.1.7
+2026-12-03T13:09:15.3918418Z [1m[92m   Compiling[0m block-buffer v0.10.4
+2026-12-03T13:09:15.4518950Z [1m[92m   Compiling[0m linux-raw-sys v0.12.1
+2026-12-03T13:09:15.7618610Z [1m[92m   Compiling[0m rustix v1.1.5
+2026-12-03T13:09:15.7928955Z [1m[92m   Compiling[0m digest v0.10.7
+2026-12-03T13:09:15.9038427Z [1m[92m   Compiling[0m crypto-common v0.2.2
+2026-12-03T13:09:16.9189156Z [1m[92m   Compiling[0m moxcms v0.8.1
+2026-12-03T13:09:17.5068501Z [1m[92m   Compiling[0m block-buffer v0.12.1
+2026-12-03T13:09:17.5835741Z [1m[92m   Compiling[0m futures-io v0.3.34
+2026-12-03T13:09:17.6481980Z [1m[92m   Compiling[0m cpufeatures v0.2.17
+2026-12-03T13:09:17.6728695Z [1m[92m   Compiling[0m jwm_content_core v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_core)
+2026-12-03T13:09:17.7718380Z [1m[92m   Compiling[0m sha2 v0.10.9
+2026-12-03T13:09:18.0318400Z [1m[92m   Compiling[0m digest v0.11.3
+2026-12-03T13:09:18.1163349Z [1m[92m   Compiling[0m zerocopy v0.8.63
+2026-12-03T13:09:18.4638506Z [1m[92m   Compiling[0m graphene-sys v0.22.9
+2026-12-03T13:09:18.5778521Z [1m[92m   Compiling[0m gdk4-sys v0.11.5
+2026-12-03T13:09:18.9348938Z [1m[92m   Compiling[0m filetime v0.2.29
+2026-12-03T13:09:19.0308207Z [1m[92m   Compiling[0m cpufeatures v0.3.1
+2026-12-03T13:09:19.0543352Z [1m[92m   Compiling[0m quick-error v2.0.1
+2026-12-03T13:09:19.0857709Z [1m[92m   Compiling[0m sha2 v0.11.1
+2026-12-03T13:09:19.7018445Z [1m[92m   Compiling[0m tar v0.4.46
+2026-12-03T13:09:20.3868235Z [1m[92m   Compiling[0m gio v0.22.11
+2026-12-03T13:09:21.3648788Z [1m[92m   Compiling[0m jwm_content_image v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_image)
+2026-12-03T13:09:21.6539167Z [1m[92m   Compiling[0m half v2.7.1
+2026-12-03T13:09:21.9538437Z [1m[92m   Compiling[0m libsqlite3-sys v0.40.0
+2026-12-03T13:09:22.0780612Z [1m[92m   Compiling[0m serde_core v1.0.229
+2026-12-03T13:09:22.0919645Z [1m[92m   Compiling[0m fax v0.2.7
+2026-12-03T13:09:22.2648886Z [1m[92m   Compiling[0m byteorder-lite v0.1.0
+2026-12-03T13:09:22.4438299Z [1m[92m   Compiling[0m fallible-iterator v0.3.0
+2026-12-03T13:09:22.6858418Z [1m[92m   Compiling[0m fallible-streaming-iterator v0.1.9
+2026-12-03T13:09:22.7568309Z [1m[92m   Compiling[0m weezl v0.1.12
+2026-12-03T13:09:22.7807984Z [1m[92m   Compiling[0m rusqlite v0.43.0
+2026-12-03T13:09:23.0498322Z [1m[92m   Compiling[0m tiff v0.11.3
+2026-12-03T13:09:23.8758054Z [1m[92m   Compiling[0m image-webp v0.2.4
+2026-12-03T13:09:23.8788328Z [1m[92m   Compiling[0m jwm_file_core v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_core)
+2026-12-03T13:09:24.2678310Z [1m[92m   Compiling[0m cairo-rs v0.22.11
+2026-12-03T13:09:24.9717771Z [1m[92m   Compiling[0m gsk4-sys v0.11.5
+2026-12-03T13:09:24.9968901Z [1m[92m   Compiling[0m bytemuck v1.25.2
+2026-12-03T13:09:25.1529089Z [1m[92m   Compiling[0m mutate_once v0.1.2
+2026-12-03T13:09:25.2007880Z [1m[92m   Compiling[0m kamadak-exif v0.6.1
+2026-12-03T13:09:25.2058009Z [1m[92m   Compiling[0m image v0.25.10
+2026-12-03T13:09:25.8908311Z [1m[92m   Compiling[0m serde v1.0.229
+2026-12-03T13:09:26.3088439Z [1m[92m   Compiling[0m memoffset v0.9.1
+2026-12-03T13:09:26.3298176Z [1m[92m   Compiling[0m zmij v1.0.23
+2026-12-03T13:09:26.5228372Z [1m[92m   Compiling[0m graphene-rs v0.22.8
+2026-12-03T13:09:27.4738846Z [1m[92m   Compiling[0m itoa v1.0.18
+2026-12-03T13:09:27.5713311Z [1m[92m   Compiling[0m unicase v2.10.0
+2026-12-03T13:09:27.6760419Z [1m[92m   Compiling[0m pulldown-cmark v0.13.6
+2026-12-03T13:09:28.9088416Z [1m[92m   Compiling[0m serde_json v1.0.154
+2026-12-03T13:09:29.1028803Z [1m[92m   Compiling[0m jwm_content_metadata v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_metadata)
+2026-12-03T13:09:29.2833433Z [1m[92m   Compiling[0m field-offset v0.3.6
+2026-12-03T13:09:29.3258354Z [1m[92m   Compiling[0m gtk4-sys v0.11.5
+2026-12-03T13:09:29.7858825Z [1m[92m   Compiling[0m jwm_content_index v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_index)
+2026-12-03T13:09:29.7888143Z [1m[92m   Compiling[0m jwm_markdown v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_markdown)
+2026-12-03T13:09:30.0028124Z [1m[92m   Compiling[0m jwm_file_index v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_index)
+2026-12-03T13:09:30.4888609Z [1m[92m   Compiling[0m jwm_file_ops v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_file_ops)
+2026-12-03T13:09:30.5140488Z [1m[92m   Compiling[0m jwm_content_recent v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_content_recent)
+2026-12-03T13:09:31.2896282Z [1m[92m   Compiling[0m gdk-pixbuf v0.22.11
+2026-12-03T13:09:31.2897598Z [1m[92m   Compiling[0m pango v0.22.9
+2026-12-03T13:09:32.8688441Z [1m[92m   Compiling[0m gdk4 v0.11.5
+2026-12-03T13:09:34.7638365Z [1m[92m   Compiling[0m gsk4 v0.11.5
+2026-12-03T13:09:35.4856616Z [1m[92m   Compiling[0m gtk4 v0.11.4
+2026-12-03T13:09:49.8814596Z [1m[92m   Compiling[0m jwm_files v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_files)
+2026-12-03T13:10:06.3639258Z [1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 54.41s
+2026-12-03T13:10:06.3713661Z [1m[92m     Running[0m unittests src/main.rs (target/debug/deps/jwm_files-a2afdd953c39063b)
+2026-12-03T13:10:06.3806178Z 
+2026-12-03T13:10:06.3806908Z running 7 tests
+2026-12-03T13:10:06.3823488Z test remote_open_storage::tests::interrupted_and_cancelled_downloads_reclaim_the_entire_open_slot ... ok
+2026-12-03T13:10:06.3893720Z test remote_open_storage::tests::needs_a_private_runtime_and_refuses_a_runtime_symlink ... ok
+2026-12-03T13:10:06.3903758Z test remote_open_storage::tests::rejects_invalid_names_and_never_removes_a_replaced_slot ... ok
+2026-12-03T13:10:06.3914107Z test remote_open_storage::tests::rejects_unsafe_files_and_leaves_external_targets_unchanged ... ok
+2026-12-03T13:10:06.3916522Z test remote_open_storage::tests::keeps_a_read_only_copy_with_the_exact_native_name ... ok
+2026-12-03T13:10:06.3923536Z test remote_open_storage::tests::rejected_handoff_removes_a_sealed_copy_but_preserves_an_accepted_copy ... ok
+2026-12-03T13:10:06.4066432Z test remote_open_storage::tests::bounds_live_slots_and_reclaims_unopened_ones ... ok
+2026-12-03T13:10:06.4066911Z 
+2026-12-03T13:10:06.4067349Z test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 330 filtered out; finished in 0.03s
+2026-12-03T13:10:06.4067780Z 
+2026-12-03T13:10:06.4774205Z [1m[92m   Compiling[0m jwm_files v0.1.0 (/home/runner/work/jwm/jwm/crates/jwm_files)
+2026-12-03T13:10:14.3173276Z [1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 7.90s

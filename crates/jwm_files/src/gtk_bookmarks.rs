@@ -446,7 +446,7 @@ struct BookmarkRow {
 // so two long locations can display exactly the same ending.
 fn compact_local_locations(addresses: &[String]) -> Vec<String> {
     let mut prefixes: Vec<_> = addresses.iter().map(String::as_str).collect();
-    let mut compacted = false;
+    let mut common_components = 0;
     while let Some((_, suffix)) = prefixes
         .first()
         .and_then(|address| address.rsplit_once('/'))
@@ -463,9 +463,10 @@ fn compact_local_locations(addresses: &[String]) -> Vec<String> {
         for prefix in &mut prefixes {
             *prefix = prefix.rsplit_once('/').unwrap().0;
         }
-        compacted = true;
+        common_components += 1;
     }
-    if compacted {
+    // Keep familiar full paths when only the final folder name matches.
+    if common_components >= 2 {
         prefixes
             .into_iter()
             .map(|prefix| format!("{prefix}/…"))

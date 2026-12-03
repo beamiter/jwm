@@ -1,0 +1,15 @@
+{
+  "path": "/tmp/jwmsftp-2fgnornx/launcher-control.txt",
+  "name": "launcher-control.txt",
+  "bytes": 41,
+  "sha256": "ece0ef1bfca4d71d033b499aa6848cb8e2d30f179753b38b68fcda0e01ddf28c",
+  "mode": 420,
+  "uid": 1001,
+  "nlink": 1,
+  "regular": true,
+  "symlink": false,
+  "parent_mode": 448,
+  "parent_uid": 1001,
+  "event_id": "lg66vikl",
+  "handler_pid": 8605
+}
