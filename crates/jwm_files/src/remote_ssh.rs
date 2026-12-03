@@ -29,8 +29,8 @@ const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
 const UPLOAD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const DIAGNOSTIC_LIMIT: usize = 4096;
 const WITNESS_ATTRIBUTES: &str = "standard::type,standard::size";
-const COPY_FILE_CHANGED: &str = "复制期间 SFTP 源文件已变化。";
-const COPY_VERSION_ATTRIBUTES: [&str; 10] = [
+const READ_FILE_CHANGED: &str = "读取期间 SFTP 源文件已变化。";
+const READ_VERSION_ATTRIBUTES: [&str; 10] = [
     "time::modified",
     "time::modified-usec",
     "time::modified-nsec",
@@ -179,40 +179,16 @@ fn read_preview_on_worker(
     byte_limit: usize,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<u8>, String> {
-    check_cancel(cancel)?;
-    let source = gio::File::for_uri(uri);
-    let info = source
-        .query_info(
-            "standard::type",
-            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            Some(cancel),
-        )
-        .map_err(error_message)?;
-    if info.file_type() != gio::FileType::Regular {
-        return Err("只能预览普通文件。".into());
-    }
-
-    let stream = source.read(Some(cancel)).map_err(error_message)?;
-    let result = (|| {
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 64 * 1024];
-        while bytes.len() < byte_limit {
-            let count = (byte_limit - bytes.len()).min(buffer.len());
-            let read = stream
-                .read(&mut buffer[..count], Some(cancel))
-                .map_err(error_message)?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..read]);
-        }
-        Ok::<_, String>(bytes)
-    })();
-    let closed = stream.close(Some(cancel));
-    let bytes = result?;
-    closed.map_err(error_message)?;
-    check_cancel(cancel)?;
-    Ok(bytes)
+    with_regular_reader(uri, cancel, |reader| {
+        let reader = reader.with_unknown_zero_size();
+        let capacity = reader.size.unwrap_or(0).min(byte_limit as u64) as usize;
+        let mut bytes = Vec::with_capacity(capacity);
+        reader.transfer(Some(byte_limit), |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(bytes)
+    })
 }
 
 struct PreviewRequest<'a> {
@@ -264,44 +240,21 @@ fn download_on_worker(
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
-    let source = gio::File::for_uri(uri);
-    let info = source
-        .query_info(
-            "standard::type,standard::size",
-            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            Some(cancel),
-        )
-        .map_err(error_message)?;
-    if info.file_type() != gio::FileType::Regular {
-        return Err("只能下载普通文件。".into());
-    }
-    if info.has_attribute("standard::size")
-        && let Ok(size) = u64::try_from(info.size())
-    {
-        progress.set_total(size);
-    }
-    let (stage, mut file) = remote_download::staged_file(destination)?;
-    let stream = source.read(Some(cancel)).map_err(error_message)?;
-    let transfer = (|| {
-        let mut buffer = [0; 64 * 1024];
-        let mut transferred = 0u64;
-        loop {
-            let count = stream
-                .read(&mut buffer, Some(cancel))
-                .map_err(error_message)?;
-            if count == 0 {
-                return Ok::<u64, String>(transferred);
-            }
-            file.write_all(&buffer[..count])
-                .map_err(|error| error.to_string())?;
-            transferred += count as u64;
-            progress.advance(count as u64);
+    let (stage, file, transferred) = with_regular_reader(uri, cancel, |reader| {
+        let reader = reader.with_unknown_zero_size();
+        if let Some(size) = reader.size {
+            progress.set_total(size);
         }
-    })();
-    let closed = stream.close(Some(cancel));
-    let transferred = transfer?;
-    closed.map_err(error_message)?;
+        let (stage, mut file) = remote_download::staged_file(destination)?;
+        let transferred = reader.transfer(None, |chunk| {
+            file.write_all(chunk).map_err(|error| error.to_string())?;
+            progress.advance(chunk.len() as u64);
+            Ok(())
+        })?;
+        Ok((stage, file, transferred))
+    })?;
     progress.set_total(transferred);
+    progress.confirming();
     stage.publish(&file, cancel)
 }
 
@@ -320,46 +273,105 @@ pub(super) async fn download(
 }
 
 #[derive(PartialEq, Eq)]
-struct CopyWitness {
-    size: u64,
-    version: [Option<glib::GString>; COPY_VERSION_ATTRIBUTES.len()],
+struct ReadWitness {
+    size: Option<u64>,
+    version: [Option<glib::GString>; READ_VERSION_ATTRIBUTES.len()],
 }
 
-impl CopyWitness {
+impl ReadWitness {
     fn new(info: gio::FileInfo) -> Result<Self, String> {
         if info.file_type() != gio::FileType::Regular || info.is_symlink() {
-            return Err("只能复制 SFTP 普通文件。".into());
+            return Err("只能读取 SFTP 普通文件。".into());
         }
         let size = info
             .has_attribute("standard::size")
-            .then(|| u64::try_from(info.size()).ok())
-            .flatten()
-            .ok_or("SFTP 未提供有效的源文件大小。")?;
-        let version = COPY_VERSION_ATTRIBUTES.map(|attribute| info.attribute_as_string(attribute));
+            .then(|| u64::try_from(info.size()).map_err(|_| "SFTP 返回了无效的源文件大小。"))
+            .transpose()?;
+        let version = READ_VERSION_ATTRIBUTES.map(|attribute| info.attribute_as_string(attribute));
         Ok(Self { size, version })
     }
 
     fn agrees(&self, opened: &Self) -> bool {
-        self.size == opened.size
+        !matches!((self.size, opened.size), (Some(path), Some(handle)) if path != handle)
             && self.version.iter().zip(&opened.version).all(|(path, handle)| {
                 !matches!((path, handle), (Some(path), Some(handle)) if path != handle)
             })
     }
 }
 
-pub(super) fn copy_source(
+struct RegularReader<'a> {
+    stream: &'a gio::FileInputStream,
+    cancel: &'a gio::Cancellable,
+    size: Option<u64>,
+}
+
+impl RegularReader<'_> {
+    fn with_unknown_zero_size(&self) -> Self {
+        // A pseudo-file such as /proc/version can report zero and still return bytes.
+        Self {
+            size: self.size.filter(|&size| size != 0),
+            ..*self
+        }
+    }
+
+    fn transfer(
+        &self,
+        prefix: Option<usize>,
+        mut consume: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let limit = match (self.size, prefix) {
+            (Some(size), Some(prefix)) => Some(size.min(prefix as u64)),
+            (None, Some(prefix)) => Some(prefix as u64),
+            (size, None) => size,
+        };
+        let mut transferred = 0;
+        let mut buffer = [0; 64 * 1024];
+        while limit != Some(transferred) {
+            check_cancel(self.cancel)?;
+            let chunk = limit.map_or(buffer.len(), |limit| {
+                (limit - transferred).min(buffer.len() as u64) as usize
+            });
+            let read = self
+                .stream
+                .read(&mut buffer[..chunk], Some(self.cancel))
+                .map_err(error_message)?;
+            if read == 0 {
+                return if self.size.is_some() {
+                    Err(READ_FILE_CHANGED.into())
+                } else {
+                    Ok(transferred)
+                };
+            }
+            consume(&buffer[..read])?;
+            transferred += read as u64;
+        }
+        // Full transfers require EOF. A preview must stay within its prefix.
+        if prefix.is_none()
+            && self
+                .stream
+                .read(&mut buffer[..1], Some(self.cancel))
+                .map_err(error_message)?
+                != 0
+        {
+            return Err(READ_FILE_CHANGED.into());
+        }
+        Ok(transferred)
+    }
+}
+
+fn with_regular_reader<T>(
     uri: &str,
-    writer: &mut RelayWriter,
     cancel: &gio::Cancellable,
-) -> Result<(), String> {
+    consume: impl FnOnce(&RegularReader<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     check_cancel(cancel)?;
     let source = gio::File::for_uri(uri);
     let attributes = format!(
         "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
-        COPY_VERSION_ATTRIBUTES.join(",")
+        READ_VERSION_ATTRIBUTES.join(",")
     );
     let path_witness = || {
-        CopyWitness::new(
+        ReadWitness::new(
             source
                 .query_info(
                     &attributes,
@@ -372,7 +384,7 @@ pub(super) fn copy_source(
     let before = path_witness()?;
     let stream = source.read(Some(cancel)).map_err(error_message)?;
     let handle_witness = || {
-        CopyWitness::new(
+        ReadWitness::new(
             stream
                 .query_info(&attributes, Some(cancel))
                 .map_err(error_message)?,
@@ -380,43 +392,41 @@ pub(super) fn copy_source(
     };
     let transfer = (|| {
         // GVfs SFTP uses LSTAT for path queries and FSTAT for the open handle.
-        // Compare both before relaying any data and again around close.
+        // Compare both before consuming bytes and again around close.
         let opened = handle_witness()?;
         if !before.agrees(&opened) || path_witness()? != before {
-            return Err(COPY_FILE_CHANGED.into());
+            return Err(READ_FILE_CHANGED.into());
         }
-        writer.begin(opened.size)?;
-        let mut buffer = [0; 64 * 1024];
-        let mut remaining = opened.size;
-        while remaining != 0 {
-            check_cancel(cancel)?;
-            let limit = remaining.min(buffer.len() as u64) as usize;
-            let read = stream
-                .read(&mut buffer[..limit], Some(cancel))
-                .map_err(error_message)?;
-            if read == 0 {
-                return Err(COPY_FILE_CHANGED.into());
-            }
-            writer.write(&buffer[..read])?;
-            remaining -= read as u64;
+        let result = consume(&RegularReader {
+            stream: &stream,
+            cancel,
+            size: opened.size.or(before.size),
+        })?;
+        if handle_witness()? != opened {
+            return Err(READ_FILE_CHANGED.into());
         }
-        if stream
-            .read(&mut buffer[..1], Some(cancel))
-            .map_err(error_message)?
-            != 0
-            || handle_witness()? != opened
-        {
-            return Err(COPY_FILE_CHANGED.into());
-        }
-        Ok::<_, String>(())
+        Ok::<_, String>(result)
     })();
     let closed = stream.close(Some(cancel));
-    transfer?;
+    let result = transfer?;
     closed.map_err(error_message)?;
     if path_witness()? != before {
-        return Err(COPY_FILE_CHANGED.into());
+        return Err(READ_FILE_CHANGED.into());
     }
-    check_cancel(cancel)
+    check_cancel(cancel)?;
+    Ok(result)
+}
+
+pub(super) fn copy_source(
+    uri: &str,
+    writer: &mut RelayWriter,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    with_regular_reader(uri, cancel, |reader| {
+        writer.begin(reader.size.ok_or("SFTP 未提供源文件大小，无法直接复制。")?)?;
+        reader.transfer(None, |chunk| writer.write(chunk))?;
+        Ok(())
+    })
 }
 
 async fn worker<T: Send + 'static>(
@@ -573,6 +583,7 @@ fn upload_input_on_worker(
 
     // Once the native no-overwrite request is in flight, caller cancellation
     // must not discard the stage until the server returns a definite refusal.
+    progress.confirming();
     match upload_control(|deadline| {
         stage.move_(
             &destination,
@@ -1320,5 +1331,75 @@ mod tests {
         });
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn guarded_reader_rejects_a_rebound_path_after_a_prefix() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let moved = fixture.0.join("moved");
+        fs::write(&source, b"original").unwrap();
+        let uri = gio::File::for_path(&source).uri();
+        let cancel = gio::Cancellable::new();
+
+        let result = with_regular_reader(&uri, &cancel, |reader| {
+            let mut preview = Vec::new();
+            reader.transfer(Some(3), |chunk| {
+                preview.extend_from_slice(chunk);
+                Ok(())
+            })?;
+            assert_eq!(preview, b"ori");
+            fs::rename(&source, &moved).unwrap();
+            fs::write(&source, b"replaced").unwrap();
+            Ok(preview)
+        });
+        assert_eq!(result, Err(READ_FILE_CHANGED.into()));
+        assert_eq!(fs::read(&moved).unwrap(), b"original");
+    }
+
+    #[test]
+    fn reader_with_unknown_or_advisory_zero_size_observes_the_prefix_or_eof() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::write(&source, b"bytes").unwrap();
+        let file = gio::File::for_path(source);
+        let cancel = gio::Cancellable::new();
+        for size in [None, Some(0)] {
+            for (prefix, expected) in [
+                (Some(3), &b"byt"[..]),
+                (Some(8), b"bytes"),
+                (None, b"bytes"),
+            ] {
+                let stream = file.read(Some(&cancel)).unwrap();
+                let reader = RegularReader {
+                    stream: &stream,
+                    cancel: &cancel,
+                    size,
+                };
+                let mut output = Vec::new();
+                let length = reader
+                    .with_unknown_zero_size()
+                    .transfer(prefix, |chunk| {
+                        output.extend_from_slice(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
+                stream.close(Some(&cancel)).unwrap();
+                assert_eq!(length, expected.len() as u64);
+                assert_eq!(output, expected);
+            }
+        }
+
+        let stream = file.read(Some(&cancel)).unwrap();
+        let reader = RegularReader {
+            stream: &stream,
+            cancel: &cancel,
+            size: Some(0),
+        };
+        assert_eq!(
+            reader.transfer(None, |_| unreachable!("exact zero-byte transfer")),
+            Err(READ_FILE_CHANGED.into())
+        );
+        stream.close(Some(&cancel)).unwrap();
     }
 }

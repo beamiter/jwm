@@ -3,10 +3,15 @@ use std::{
     ffi::OsStr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const RATE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(super) struct Progress(Arc<Bytes>);
@@ -15,6 +20,7 @@ struct Bytes {
     sent: AtomicU64,
     total: AtomicU64,
     known: AtomicBool,
+    confirming: AtomicBool,
 }
 
 impl Progress {
@@ -23,56 +29,42 @@ impl Progress {
             sent: AtomicU64::new(0),
             total: AtomicU64::new(total.unwrap_or_default()),
             known: AtomicBool::new(total.is_some()),
+            confirming: AtomicBool::new(false),
         }))
     }
 
     pub(super) fn set_total(&self, total: u64) {
         self.0.total.store(total, Relaxed);
-        self.0
-            .known
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.0.known.store(true, Release);
     }
 
     pub(super) fn advance(&self, bytes: u64) {
         self.0.sent.fetch_add(bytes, Relaxed);
     }
 
+    pub(super) fn confirming(&self) {
+        self.0.confirming.store(true, Release);
+    }
+
     pub(super) fn snapshot(&self) -> (u64, Option<u64>) {
-        let known = self.0.known.load(std::sync::atomic::Ordering::Acquire);
+        let known = self.0.known.load(Acquire);
         (
             self.0.sent.load(Relaxed),
             known.then(|| self.0.total.load(Relaxed)),
         )
     }
 
-    fn update(&self, bar: &gtk::ProgressBar) {
-        let (bytes, total) = self.snapshot();
-        let pretty = |size| glib::format_size_full(size, glib::FormatSizeFlags::IEC_UNITS);
-        let text = if let Some(total) = total.filter(|total| bytes <= *total) {
-            // Publication confirmation can still be pending after the bytes arrive.
-            bar.set_fraction(if total == 0 {
-                0.0
-            } else {
-                bytes as f64 / total as f64
-            });
-            format!("{} / {}", pretty(bytes), pretty(total))
-        } else {
-            bar.pulse();
-            pretty(bytes).to_string()
-        };
-        bar.set_text(Some(&text));
-    }
-
     pub(super) fn monitor(&self, bar: &gtk::ProgressBar) -> Monitor {
+        let mut meter = Meter::new(Instant::now(), self.snapshot().0);
         bar.set_fraction(0.0);
-        self.update(bar);
+        meter.update(self, bar);
         bar.set_visible(true);
         let bar = bar.downgrade();
         let timer = glib::timeout_add_local(Duration::from_millis(100), {
             let (bar, progress) = (bar.clone(), self.clone());
             move || {
                 if let Some(bar) = bar.upgrade() {
-                    progress.update(&bar);
+                    meter.update(&progress, &bar);
                 }
                 glib::ControlFlow::Continue
             }
@@ -81,6 +73,101 @@ impl Progress {
             timer: Some(timer),
             bar,
         }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Reading {
+    bytes: u64,
+    total: Option<u64>,
+    rate: u64,
+    confirming: bool,
+}
+
+struct Meter {
+    since: Instant,
+    sampled: u64,
+    rate: u64,
+    shown: Option<Reading>,
+}
+
+impl Meter {
+    fn new(now: Instant, bytes: u64) -> Self {
+        Self {
+            since: now,
+            sampled: bytes,
+            rate: 0,
+            shown: None,
+        }
+    }
+
+    fn sample(&mut self, now: Instant, bytes: u64) -> u64 {
+        let elapsed = now.duration_since(self.since);
+        if elapsed >= RATE_INTERVAL {
+            self.rate = (bytes.saturating_sub(self.sampled) as f64 / elapsed.as_secs_f64()) as u64;
+            self.since = now;
+            self.sampled = bytes;
+        }
+        self.rate
+    }
+
+    fn update(&mut self, progress: &Progress, bar: &gtk::ProgressBar) {
+        let confirming = progress.0.confirming.load(Acquire);
+        let (bytes, total) = progress.snapshot();
+        let total = total.filter(|total| bytes <= *total);
+        let rate = self.sample(Instant::now(), bytes);
+        let reading = Reading {
+            bytes,
+            total,
+            rate: if confirming { 0 } else { rate },
+            confirming,
+        };
+        if total.is_none() && !confirming {
+            bar.pulse();
+        }
+        if self.shown.as_ref() == Some(&reading) {
+            return;
+        }
+        let pretty = |size| glib::format_size_full(size, glib::FormatSizeFlags::IEC_UNITS);
+        let count = total.map_or_else(
+            || pretty(bytes).to_string(),
+            |total| format!("{} / {}", pretty(bytes), pretty(total)),
+        );
+        let (text, description) = if confirming {
+            bar.set_fraction(1.0);
+            ("正在核对写入…", format!("{count}，等待写入确认。"))
+        } else {
+            if let Some(total) = total {
+                bar.set_fraction(if total == 0 {
+                    0.0
+                } else {
+                    bytes as f64 / total as f64
+                });
+            }
+            let description = if rate == 0 {
+                count.clone()
+            } else {
+                format!("{count} · {}/s", pretty(rate))
+            };
+            (count.as_str(), description)
+        };
+        bar.set_text(Some(text));
+        bar.set_tooltip_text(Some(&description));
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| shown.confirming != confirming || shown.rate != reading.rate)
+        {
+            let accessible = if confirming {
+                "等待写入确认。".to_owned()
+            } else if rate == 0 {
+                "正在传输文件。".to_owned()
+            } else {
+                format!("传输速度 {}/s", pretty(rate))
+            };
+            crate::browser_chrome::accessible_text(bar, "传输进度", Some(&accessible));
+        }
+        self.shown = Some(reading);
     }
 }
 
@@ -247,5 +334,16 @@ mod tests {
         });
         bytes.join().unwrap();
         assert_eq!(progress.snapshot(), (8, Some(8)));
+    }
+
+    #[test]
+    fn meter_samples_active_rate_and_clears_it_during_a_stall() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, 10);
+        assert_eq!(meter.sample(start + Duration::from_millis(400), 80), 0);
+        assert_eq!(meter.sample(start + Duration::from_secs(1), 110), 100);
+        assert_eq!(meter.sample(start + Duration::from_millis(1_500), 200), 100);
+        assert_eq!(meter.sample(start + Duration::from_secs(2), 310), 200);
+        assert_eq!(meter.sample(start + Duration::from_secs(3), 310), 0);
     }
 }
