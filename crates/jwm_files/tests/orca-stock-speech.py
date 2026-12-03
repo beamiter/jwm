@@ -56,7 +56,7 @@ def record(root, label, duration, action=lambda: None):
     raw = root / (label + ".pcm")
     with raw.open("wb") as stream, (root / (label + "-capture.log")).open("wb") as errors:
         capture = sp.Popen(["parec", "--raw", "--device=orca_sink.monitor", "--format=s16le",
-                            "--rate=16000", "--channels=1"], stdout=stream, stderr=errors)
+                            "--rate=16000", "--channels=1", "--latency-msec=50"], stdout=stream, stderr=errors)
         try:
             until(lambda: raw.stat().st_size >= 800, "cannot capture from private sink")
             action()
