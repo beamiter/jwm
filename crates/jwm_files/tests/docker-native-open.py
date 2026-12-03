@@ -191,7 +191,7 @@ def inside(binary, root, backend, location):
                     proc.wait(timeout=3)
 
 
-def inside_upload(binary, root, location):
+def inside_upload(binary, root, backend, location):
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, GLib
@@ -201,7 +201,7 @@ def inside_upload(binary, root, location):
     assert Atspi.init() == 0, "private AT-SPI unavailable"
     Atspi.set_timeout(750, 1000)
     source = root / "uploads"
-    target = root / "destination"
+    target = Path(os.environ["JWM_FIXTURE_UPLOAD_TARGET"]) if backend == "SFTP" else root / "destination"
     uri_list = "\r\n".join((source / name).as_uri() for name in (NAME, UPLOAD_NAME)) + "\r\n"
     log = root / "files.log"
     with log.open("w", encoding="utf-8") as output:
@@ -209,12 +209,12 @@ def inside_upload(binary, root, location):
         clipboard = None
         try:
             def ready():
-                assert proc.poll() is None, "Files exited before opening the writable Docker tab"
+                assert proc.poll() is None, f"Files exited before opening the writable {backend} tab"
                 try:
                     return document_row(Atspi, proc.pid)
                 except GLib.Error:
                     return None
-            wait_for(ready, "Docker tab did not show the existing remote conflict file")
+            wait_for(ready, f"{backend} tab did not show the existing remote conflict file")
             windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
                           "^JWM Files · ").splitlines()
             assert len(windows) == 1, windows
@@ -247,13 +247,15 @@ def inside_upload(binary, root, location):
                 except GLib.Error:
                     return None
             status = wait_for(completed, "no visible one-success/one-failure upload receipt", seconds=25)
-            assert f"{NAME}：同名文件或文件夹已存在，未覆盖" in status, status
+            conflict = ("目标名称已被占用，现有项目已保留。" if backend == "SFTP"
+                        else "同名文件或文件夹已存在，未覆盖")
+            assert f"{NAME}：{conflict}" in status, status
             assert {x.name for x in target.iterdir()} == {NAME, UPLOAD_NAME}, sorted(os.listdir(target))
             assert (target / NAME).read_bytes() == PROTECTED, "pre-existing remote destination changed"
             assert (target / UPLOAD_NAME).read_bytes() == UPLOAD_PAYLOAD, "committed destination differs"
             assert (source / NAME).read_bytes() == COLLISION, "colliding local source changed"
             assert (source / UPLOAD_NAME).read_bytes() == UPLOAD_PAYLOAD, "successful local source changed"
-            print(json.dumps({"backend": "Docker", "display": "X11", "input": "external URI clipboard + Ctrl+V",
+            print(json.dumps({"backend": backend, "display": "X11", "input": "external URI clipboard + Ctrl+V",
                               "status": status, "bytes": len(UPLOAD_PAYLOAD),
                               "sha256": hashlib.sha256(UPLOAD_PAYLOAD).hexdigest(),
                               "collision_preserved": True, "sources_preserved": True}, ensure_ascii=False))
@@ -362,7 +364,7 @@ def docker_upload(binary):
             subprocess.run([*docker, "rm", "-f", container], check=True, timeout=10)
 
 
-def sftp_open(binary):
+def sftp_fixture(binary, jail=None):
     # This provisions a disposable daemon and never reads the account's SSH
     # keys, known-hosts file or SSH config. Never run on a user's desktop.
     assert os.environ.get("GITHUB_ACTIONS") == "true", "SFTP fixture requires an isolated Actions runner"
@@ -371,6 +373,18 @@ def sftp_open(binary):
     with tempfile.TemporaryDirectory(prefix="jwm-files-sftp-") as tmp:
         root = Path(tmp)
         source = setup(root)
+        if jail is None:
+            remote_path = str(source)
+            confinement = "ForceCommand internal-sftp -R\n"
+        else:
+            target = jail / "documents"
+            uploads = root / "uploads"
+            uploads.mkdir(mode=0o700)
+            (uploads / NAME).write_bytes(COLLISION)
+            (uploads / UPLOAD_NAME).write_bytes(UPLOAD_PAYLOAD)
+            (target / NAME).write_bytes(PROTECTED)
+            remote_path = "/documents"
+            confinement = f"ChrootDirectory {jail}\nForceCommand internal-sftp -d /documents\n"
         for key in ("host", "client"):
             run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / key))
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
@@ -392,7 +406,7 @@ def sftp_open(binary):
             f"AllowUsers {user}\nStrictModes no\nUsePAM yes\n"
             "PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
             "AuthenticationMethods publickey\nDisableForwarding yes\nPermitTTY no\n"
-            "Subsystem sftp internal-sftp\nForceCommand internal-sftp -R\n", encoding="utf-8")
+            f"Subsystem sftp internal-sftp\n{confinement}", encoding="utf-8")
         wrappers = root / "fixture-bin"
         wrappers.mkdir(mode=0o700)
         shim = wrappers / "ssh"
@@ -412,12 +426,23 @@ def sftp_open(binary):
                     except OSError:
                         return False
                 wait_for(ready, "fixture OpenSSH did not start")
-                root_listing = run("/usr/bin/sftp", "-F", str(client), "-P", str(port), "-b", "-",
-                                   f"{user}@127.0.0.1", input=f"ls {source}\n", timeout=7)
-                assert NAME in root_listing and "unrelated.txt" in root_listing, "real SFTP positive control failed"
-                native(binary, root, "SFTP", f"sftp://{user}@127.0.0.1:{port}{source}",
-                       GIO_USE_VFS="gvfs", PATH=str(wrappers) + os.pathsep + os.environ["PATH"],
-                       JWM_FIXTURE_SSH_CONFIG=str(client))
+                sftp = ("/usr/bin/sftp", "-F", str(client), "-P", str(port), "-b", "-",
+                        f"{user}@127.0.0.1")
+                listing = run(*sftp, input=f"ls {remote_path}\n", timeout=7)
+                assert NAME in listing, "real SFTP positive control failed"
+                options = {"GIO_USE_VFS": "gvfs", "PATH": str(wrappers) + os.pathsep + os.environ["PATH"],
+                           "JWM_FIXTURE_SSH_CONFIG": str(client)}
+                backend = "SFTP"
+                if jail is None:
+                    assert "unrelated.txt" in listing, listing
+                else:
+                    root_listing = run(*sftp, input="ls -1 /\n", timeout=7)
+                    assert [line for line in root_listing.splitlines() if not line.startswith("sftp>")] == [
+                        "/documents"
+                    ], root_listing
+                    backend = "SFTP upload"
+                    options["JWM_FIXTURE_UPLOAD_TARGET"] = str(target)
+                native(binary, root, backend, f"sftp://{user}@127.0.0.1:{port}{remote_path}", **options)
             except Exception:
                 print(log.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
                 raise
@@ -427,17 +452,35 @@ def sftp_open(binary):
                     daemon.wait(timeout=7)
 
 
+def sftp_upload(binary):
+    assert os.environ.get("GITHUB_ACTIONS") == "true", "SFTP fixture requires an isolated Actions runner"
+    assert os.getuid() != 0, "run the test as an unprivileged user"
+    # OpenSSH requires every parent of ChrootDirectory to be owned by root
+    # and not writable by the test user. Only /documents is writable.
+    jail = Path(run("sudo", "-n", "mktemp", "-d", "/run/sshd/jwm-files-XXXXXXXXXX"))
+    assert re.fullmatch(r"/run/sshd/jwm-files-[a-zA-Z0-9]{10}", str(jail)), jail
+    try:
+        run("sudo", "-n", "chmod", "0755", str(jail))
+        run("sudo", "-n", "install", "-d", "-m", "0700", "-o", str(os.getuid()),
+            "-g", str(os.getgid()), str(jail / "documents"))
+        sftp_fixture(binary, jail)
+    finally:
+        run("sudo", "-n", "rm", "-r", "--", str(jail))
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--receipt":
         write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "--inside":
-        if sys.argv[4] == "Docker upload":
-            inside_upload(sys.argv[2], Path(sys.argv[3]), sys.argv[5])
+        if sys.argv[4] in ("Docker upload", "SFTP upload"):
+            inside_upload(sys.argv[2], Path(sys.argv[3]), sys.argv[4].split()[0], sys.argv[5])
         else:
             inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
     elif sys.argv[1] == "--docker-upload":
         docker_upload(str(Path(sys.argv[2]).resolve(strict=True)))
     elif sys.argv[1] == "--sftp":
-        sftp_open(str(Path(sys.argv[2]).resolve(strict=True)))
+        sftp_fixture(str(Path(sys.argv[2]).resolve(strict=True)))
+    elif sys.argv[1] == "--sftp-upload":
+        sftp_upload(str(Path(sys.argv[2]).resolve(strict=True)))
     else:
         docker_open(str(Path(sys.argv[1]).resolve(strict=True)))
