@@ -195,6 +195,9 @@ pub(super) fn install(
                 copy_ui::notice(&status, SOURCE_CHANGED);
                 return;
             };
+            if tab.remote.is_some() {
+                return;
+            }
             if device_release::is_preparing(&tab.path) {
                 copy_ui::notice(&status, device_release::PREPARING);
                 return;

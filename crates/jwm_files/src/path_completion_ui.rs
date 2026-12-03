@@ -79,6 +79,11 @@ impl Completion {
             return None;
         }
         let browser = browser.borrow();
+        if browser.tabs.active().remote.is_some()
+            || crate::remote_location::RemoteLocation::parse(&text).is_some()
+        {
+            return None;
+        }
         Some(Input {
             text: text.into(),
             scope: Scope {

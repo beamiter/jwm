@@ -1,6 +1,6 @@
 # JWM File Workspace
 
-JWM Files is the local file manager for JWM. It uses a standalone Rust
+JWM Files is the file manager for JWM. It uses a standalone Rust
 provider and operation layer with a GTK4 desktop client. JWM sessions select
 Files for local folders at startup. Applications continue to use the system
 file chooser.
@@ -14,6 +14,35 @@ selection and coordinate release of local devices. The JWM session's
 FileManager1 service joins that same process on the matching display, so it
 can reuse a window opened from the menu or terminal. A launcher on a different
 display sharing the same session bus opens a separate instance on that display.
+
+## SSH and Docker directories
+
+Choose **连接远程目录…** in the sidebar, or enter an address with **Ctrl+L**.
+You can open the same address from a terminal:
+
+```sh
+jwm-files 'ssh://alice@dev.example:2222/home/alice'
+jwm-files 'docker://workbench/workspace'
+```
+
+`ssh://` and `sftp://` both use the desktop's GIO/GVfs SFTP backend,
+which handles authentication and host-key prompts on the user session bus.
+Install the GVfs SFTP backend if the desktop lacks it. For Docker, the
+connection dialog can list running containers from the active Docker context.
+The user needs access to that Docker daemon. Linux containers need `sh` for
+browsing and `cat` for downloads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
+
+Remote directories open in the tab strip alongside local folders. Back,
+Forward, Up, directory history, refresh, hidden items, pinning, reopening
+closed tabs, and explicit session save/restore work with remote tabs. GTK bookmarks that
+already contain supported remote addresses can open those locations. Within a
+remote tab, enter a relative path or an absolute path on the same server or
+container. To open a local folder there, use the sidebar or `file:///path`.
+
+Select a regular file and choose **下载选中文件…** to copy it to a local
+directory. Existing names are protected from overwrite. The remote view
+supports browsing and downloading regular files. Creating, uploading,
+renaming, moving, and deleting remote files are outside this workflow.
 
 ## Milestones and ship gates
 
@@ -471,8 +500,8 @@ its parent, while other parents can still finish. The call succeeds once
 every parent confirms its exact selection. The service passes the validated
 startup ID to the window it presents.
 Actual foreground focus and Wayland token behavior need desktop-session
-acceptance. Requests currently accept local locations; remote GVFS URI support
-remains a separate provider capability.
+acceptance. FileManager1 accepts local locations. Open remote directories
+through the Files address bar, sidebar, or command line.
 
 The native Linux integration test starts the packaged XDG Desktop Portal
 on a private X11 session bus and sends a real `OpenDirectory` descriptor
@@ -513,14 +542,14 @@ to the caller. Up to four properties panels can be open per process.
 
 ### GTK folder bookmarks
 
-Expand **GTK 书签** to read local folder bookmarks from the shared
+Expand **GTK 书签** to read folder bookmarks from the shared
 `gtk-3.0/bookmarks` file under the active XDG configuration directory.
-Select a bookmark to open its exact native path. **Ctrl+D** adds the current
-folder to the shared list. Right-click a bookmark or use **Shift+F10**
-to change its label or remove it. Edits preserve unrelated entries, including remote bookmarks
-from other apps. If the target bookmark changes while its dialog is open,
-refresh the panel before retrying. The panel shows up to 64 distinct local
-paths in source order.
+Select a bookmark to open its native path or remote address. **Ctrl+D** adds
+the current local folder to the shared list. Right-click a local bookmark or
+use **Shift+F10** to change its label or remove it. Edits preserve unrelated
+entries, including remote bookmarks from other apps. If the target bookmark
+changes while its dialog is open, refresh the panel before retrying. The panel
+shows up to 64 distinct local and 64 distinct remote locations in source order.
 If multiple bookmarks have the same label, their paths appear below the label
 so you can tell them apart without hovering. Each bookmark also exposes its
 label and complete target path to accessibility tools.

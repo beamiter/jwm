@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use super::{Cancellation, run_worker_with_metadata};
+use super::{BookmarkTarget, Cancellation, run_worker_with_metadata};
 
 // The native lifecycle test runs alone in a mapped, idle X11 process. Linux
 // truncates the worker's pthread name to the first 15 bytes in task/<tid>/comm.
@@ -84,7 +84,10 @@ fn real_queue_overflow_reloads_snapshot_after_target_event_is_lost() {
             .unwrap()
             .unwrap()
     };
-    assert_eq!(receive()[0].path, std::path::Path::new("/before"));
+    assert_eq!(
+        receive()[0].target,
+        BookmarkTarget::Native("/before".into())
+    );
     // The watch is armed and its sole reader is held in the first publish.
     // Alternating event masks prevent coalescing; the final change to
     // "bookmarks" happens only after the unrelated events saturate the queue.
@@ -95,7 +98,7 @@ fn real_queue_overflow_reloads_snapshot_after_target_event_is_lost() {
     }
     fs::write(&source, b"file:///after\n").unwrap();
     resume.send(()).unwrap();
-    assert_eq!(receive()[0].path, std::path::Path::new("/after"));
+    assert_eq!(receive()[0].target, BookmarkTarget::Native("/after".into()));
     drop(stop);
     worker.join().unwrap();
     fs::remove_dir_all(config).unwrap();
@@ -229,5 +232,8 @@ fn armed_worker_retries_read_after_fd_pressure_eases() {
     drop(peer);
     worker.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
-    assert_eq!(recovered.unwrap().unwrap()[0].path, Path::new("/keep"));
+    assert_eq!(
+        recovered.unwrap().unwrap()[0].target,
+        BookmarkTarget::Native("/keep".into())
+    );
 }

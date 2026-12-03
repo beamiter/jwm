@@ -1,5 +1,6 @@
-//! Route ordinary local launches to the browser already on this display.
+//! Route ordinary launches to the browser already on this display.
 use crate::file_manager_bus::{self, JwmSession, SessionController};
+use crate::remote_location::RemoteLocation;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::RefCell,
@@ -14,13 +15,46 @@ const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
+    Remote(RemoteLocation),
     Session { pid: u32, started: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum LaunchLocation {
+    Native(PathBuf),
+    Remote(RemoteLocation),
+}
+
+impl LaunchLocation {
+    pub(super) fn open(
+        self,
+        app: &gtk::Application,
+        home: &Path,
+        special: &[(glib::UserDirectory, Option<PathBuf>)],
+        copy_buffer: &crate::copy_ui::CopyBuffer,
+    ) {
+        match self {
+            Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
+            Self::Remote(location) => crate::open_window_with_tabs(
+                app,
+                crate::Tabs::new_remote(location),
+                home,
+                special,
+                copy_buffer,
+                None,
+            ),
+        }
+    }
 }
 
 fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
     match arguments {
         [path, _, _, _] if Path::new(path).is_absolute() => {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
+        }
+        [verb, uri, _, _, _] if verb == OsStr::new("--remote-directory") => {
+            let location = RemoteLocation::parse(uri.to_str()?)?.ok()?;
+            Some((LaunchRequest::Remote(location), &arguments[2..]))
         }
         [verb, pid, started, _, _, _] if verb == OsStr::new("--jwm-session") => Some((
             LaunchRequest::Session {
@@ -34,7 +68,7 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
 }
 
 pub(super) fn run(
-    initial: PathBuf,
+    initial: LaunchLocation,
     home: &Path,
     special: &[(glib::UserDirectory, Option<PathBuf>)],
     session: Option<JwmSession>,
@@ -56,7 +90,7 @@ pub(super) fn run(
             OsString::new()
         },
     ];
-    let session_request = session.is_some();
+    let needs_new_receiver = session.is_some() || matches!(initial, LaunchLocation::Remote(_));
     let mut args = vec![OsString::from("jwm-files"), OsString::from("--")];
     if let Some(session) = session {
         let (pid, started) = session.wire_identity();
@@ -66,27 +100,33 @@ pub(super) fn run(
             OsString::from(started.to_string()),
         ]);
     } else {
-        args.push(initial.into_os_string());
+        match initial {
+            LaunchLocation::Native(path) => args.push(path.into_os_string()),
+            LaunchLocation::Remote(location) => {
+                args.extend([OsString::from("--remote-directory"), location.uri().into()]);
+            }
+        }
     }
     args.extend(scope.iter().cloned());
 
     let flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
     let result = run_on_display(flags, &args, &scope, home, special);
-    let result =
-        if result == DIFFERENT_DISPLAY || (session_request && result == glib::ExitCode::FAILURE) {
-            // A user session bus can be shared by independent display sessions.
-            // Older ordinary clients also reject the new session-only verb. The
-            // standalone receiver still revalidates its exact session identity.
-            run_on_display(
-                flags | gio::ApplicationFlags::NON_UNIQUE,
-                &args,
-                &scope,
-                home,
-                special,
-            )
-        } else {
-            result
-        };
+    let result = if result == DIFFERENT_DISPLAY
+        || (needs_new_receiver && result == glib::ExitCode::FAILURE)
+    {
+        // A user session bus can be shared by independent display sessions.
+        // Older ordinary clients also reject the new session-only verb. The
+        // standalone receiver still revalidates its exact session identity.
+        run_on_display(
+            flags | gio::ApplicationFlags::NON_UNIQUE,
+            &args,
+            &scope,
+            home,
+            special,
+        )
+    } else {
+        result
+    };
     if result == WINDOW_LIMIT_REACHED {
         eprintln!(
             "JWM Files can open up to {} browser windows.",
@@ -137,6 +177,12 @@ fn run_on_display(
                     return WINDOW_LIMIT_REACHED;
                 }
                 crate::open_window(app, path, &home, &special, &copy_buffer);
+            }
+            LaunchRequest::Remote(location) => {
+                if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
+                    return WINDOW_LIMIT_REACHED;
+                }
+                LaunchLocation::Remote(location).open(app, &home, &special, &copy_buffer);
             }
             LaunchRequest::Session { pid, started } => {
                 let Some(requested) = JwmSession::from_wire(pid, started) else {
@@ -189,6 +235,26 @@ mod tests {
         assert_eq!(scope, &arguments[1..]);
         assert!(request(&arguments[..3]).is_none());
         assert!(request(&["relative".into(), "backend".into(), ":1".into(), "".into()]).is_none());
+    }
+
+    #[test]
+    fn remote_wire_routes_only_validated_directory_addresses() {
+        let mut arguments = [
+            "--remote-directory".into(),
+            "ssh://alice@host/docs%20and%20notes".into(),
+            "GdkX11Display".into(),
+            ":1".into(),
+            "".into(),
+        ];
+        let (LaunchRequest::Remote(location), scope) = request(&arguments).unwrap() else {
+            panic!("expected a remote directory request");
+        };
+        assert_eq!(location.uri(), "sftp://alice@host/docs%20and%20notes");
+        assert_eq!(scope, &arguments[2..]);
+        arguments[1] = "sftp://alice:password@host/".into();
+        assert!(request(&arguments).is_none());
+        arguments[1] = "/tmp/test".into();
+        assert!(request(&arguments).is_none());
     }
 
     #[test]

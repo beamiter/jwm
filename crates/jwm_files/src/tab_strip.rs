@@ -1,4 +1,7 @@
-use crate::tabs::{TabId, Tabs};
+use crate::{
+    remote_location::RemoteLocation,
+    tabs::{TabId, Tabs},
+};
 use glib::translate::ToGlibPtr;
 use gtk::{glib, prelude::*};
 use gtk4 as gtk;
@@ -9,7 +12,45 @@ use std::{
 };
 
 pub(super) const PINNED_CLASS: &str = "jwm-files-tab-pinned";
-type Presentation = (TabId, Vec<(TabId, PathBuf)>, Vec<bool>, bool);
+type Presentation = (TabId, Vec<TabLabel>, Vec<bool>, bool);
+
+#[derive(PartialEq, Eq)]
+pub(super) struct TabLabel {
+    pub(super) id: TabId,
+    pub(super) title: String,
+    pub(super) location: String,
+}
+
+pub(super) fn describe_tabs<'a>(
+    locations: impl IntoIterator<Item = (TabId, &'a Path, Option<&'a RemoteLocation>)>,
+) -> Vec<TabLabel> {
+    let locations: Vec<_> = locations.into_iter().collect();
+    let native: Vec<_> = locations
+        .iter()
+        .filter(|(_, _, remote)| remote.is_none())
+        .map(|(id, path, _)| (*id, path.to_path_buf()))
+        .collect();
+    let mut names = tab_labels(&native).into_iter();
+    locations
+        .into_iter()
+        .map(|(id, path, remote)| {
+            let (title, location) = remote.map_or_else(
+                || {
+                    (
+                        names.next().expect("a label for each native tab"),
+                        display_path(path),
+                    )
+                },
+                |remote| (remote.label(), remote.uri()),
+            );
+            TabLabel {
+                id,
+                title,
+                location,
+            }
+        })
+        .collect()
+}
 
 struct ActiveReveal {
     scroll: glib::WeakRef<gtk::ScrolledWindow>,
@@ -465,13 +506,18 @@ impl TabStrip {
     pub(super) fn sync(&self, tabs: &Tabs) {
         self.context.update(tabs);
         let active = tabs.active_id();
-        let paths: Vec<_> = tabs
-            .iter()
-            .map(|(id, path)| (id, path.to_path_buf()))
-            .collect();
+        let paths = describe_tabs(tabs.iter().map(|(id, path)| {
+            (
+                id,
+                path,
+                tabs.tab(id)
+                    .and_then(|tab| tab.remote.as_ref())
+                    .map(|remote| remote.location()),
+            )
+        }));
         let pinned = paths
             .iter()
-            .map(|(id, _)| tabs.tab(*id).is_some_and(|tab| tab.pinned))
+            .map(|entry| tabs.tab(entry.id).is_some_and(|tab| tab.pinned))
             .collect::<Vec<_>>();
         let active_pinned = tabs.tab(active).is_some_and(|tab| tab.pinned);
         if self
@@ -496,7 +542,7 @@ impl TabStrip {
                     && next
                         .1
                         .iter()
-                        .any(|(wanted, _)| wanted.action_parameter() == id)
+                        .any(|wanted| wanted.id.action_parameter() == id)
                 {
                     existing.push((id, button));
                 } else {
@@ -505,7 +551,15 @@ impl TabStrip {
             }
         }
         let mut previous = None::<gtk::Button>;
-        for (((id, path), pinned), name) in next.1.iter().zip(&next.2).zip(tab_labels(&next.1)) {
+        for (
+            TabLabel {
+                id,
+                title: name,
+                location,
+            },
+            pinned,
+        ) in next.1.iter().zip(&next.2)
+        {
             let button = existing
                 .iter()
                 .find(|(existing, _)| *existing == id.action_parameter())
@@ -531,19 +585,19 @@ impl TabStrip {
                 let title = if *pinned {
                     format!("固定 · {name}")
                 } else {
-                    name
+                    name.clone()
                 };
                 // Long names keep enough room to read before the strip scrolls.
                 label.set_width_chars(title.chars().count().min(12) as i32);
                 label.set_text(&title);
             }
             let current = *id == active;
-            let path_text = display_path(path);
+            let path_text = location;
             let tooltip = match (current, *pinned) {
                 (true, true) => format!("当前固定标签页：{path_text}"),
                 (false, true) => format!("固定标签页：{path_text}"),
                 (true, false) => format!("当前标签页：{path_text}"),
-                (false, false) => path_text,
+                (false, false) => path_text.clone(),
             };
             if *pinned {
                 button.add_css_class(PINNED_CLASS);

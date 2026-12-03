@@ -3,7 +3,6 @@ use crate::{
     path_query::PathQuery,
     tabs::{TabId, Tabs},
 };
-use jwm_file_core::display_native_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Presentation {
@@ -21,20 +20,29 @@ pub(super) struct Entry {
 
 impl Presentation {
     pub(super) fn from_tabs(tabs: &Tabs) -> Self {
-        let paths: Vec<_> = tabs
-            .iter()
-            .map(|(id, path)| (id, path.to_path_buf()))
-            .collect();
-        let labels = crate::tab_strip::tab_labels(&paths);
-        let entries = paths
-            .into_iter()
-            .zip(labels)
-            .map(|((id, path), label)| Entry {
+        let labels = crate::tab_strip::describe_tabs(tabs.iter().map(|(id, path)| {
+            (
                 id,
-                label,
-                path: display_native_name(path.as_os_str()),
-                pinned: tabs.tab(id).is_some_and(|tab| tab.pinned),
-            })
+                path,
+                tabs.tab(id)
+                    .and_then(|tab| tab.remote.as_ref())
+                    .map(|remote| remote.location()),
+            )
+        }));
+        let entries = labels
+            .into_iter()
+            .map(
+                |crate::tab_strip::TabLabel {
+                     id,
+                     title,
+                     location,
+                 }| Entry {
+                    id,
+                    label: title,
+                    path: location,
+                    pinned: tabs.tab(id).is_some_and(|tab| tab.pinned),
+                },
+            )
             .collect();
         Self {
             active: tabs.active_id(),

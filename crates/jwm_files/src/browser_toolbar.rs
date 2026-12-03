@@ -140,8 +140,8 @@ impl Toolbar {
         let address = gtk::Entry::builder()
             .hexpand(true)
             .width_chars(8)
-            .placeholder_text("输入目录路径")
-            .tooltip_text("输入目录路径（Ctrl+L）")
+            .placeholder_text("输入目录路径或远程地址")
+            .tooltip_text("输入目录路径或远程地址（Ctrl+L）")
             .build();
         let location_bar = gtk::Stack::builder()
             .hexpand(true)

@@ -11,6 +11,7 @@ use std::{
 struct PresentedTab {
     id: TabId,
     path: PathBuf,
+    remote: Option<crate::remote_location::RemoteLocation>,
     pinned: bool,
     close: bool,
     close_others: bool,
@@ -52,6 +53,10 @@ impl Context {
                 .map(|(id, path)| PresentedTab {
                     id,
                     path: path.to_path_buf(),
+                    remote: tabs
+                        .tab(id)
+                        .and_then(|tab| tab.remote.as_ref())
+                        .map(|remote| remote.location().clone()),
                     pinned: tabs.tab(id).is_some_and(|tab| tab.pinned),
                     close: tabs.can_close(id),
                     close_others: tabs.can_close_others(id),
@@ -88,7 +93,7 @@ impl Context {
             "close" => tab.close,
             "close-others" => tab.close_others,
             "close-right" => tab.close_right,
-            "move-window" => shown.tabs.len() > 1,
+            "move-window" => shown.tabs.len() > 1 && tab.remote.is_none(),
             "toggle-pin" => true,
             "reopen" => shown.reopen,
             "duplicate" => shown.duplicate,

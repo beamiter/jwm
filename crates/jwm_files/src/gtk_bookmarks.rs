@@ -1,4 +1,4 @@
-//! Compatibility with GTK's shared local folder bookmarks.
+//! Compatibility with GTK's shared folder bookmarks.
 mod edit;
 mod manage;
 pub(crate) use manage::install_actions;
@@ -18,7 +18,7 @@ use jwm_file_core::{
     PreviewVersion,
 };
 
-use crate::wake::Wake;
+use crate::{remote_location::RemoteLocation, wake::Wake};
 
 const VISIBLE_LIMIT: usize = 64;
 const URI_LIMIT: usize = 4096;
@@ -26,9 +26,48 @@ const LABEL_LIMIT: usize = 128;
 const IDENTITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Bookmark {
-    pub(super) path: PathBuf,
-    pub(super) label: String,
+struct Bookmark {
+    target: BookmarkTarget,
+    label: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum BookmarkTarget {
+    Native(PathBuf),
+    Remote(RemoteLocation),
+}
+
+impl BookmarkTarget {
+    fn parse(uri: &str) -> Option<Self> {
+        if uri.len() > URI_LIMIT {
+            return None;
+        }
+        if let Some(remote) = RemoteLocation::parse(uri) {
+            return remote.ok().map(Self::Remote);
+        }
+        crate::native_path::local_file_uri(uri, URI_LIMIT)
+            .ok()
+            .map(Self::Native)
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Native(path) => {
+                jwm_file_core::display_native_name(path.file_name().unwrap_or(path.as_os_str()))
+            }
+            Self::Remote(location) => location.label(),
+        }
+    }
+
+    fn address(&self) -> String {
+        match self {
+            Self::Native(path) => crate::native_path::path_text(path)
+                .0
+                .escape_debug()
+                .to_string(),
+            Self::Remote(location) => location.uri(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,16 +126,22 @@ fn load(parent: &Path, cancel: &Cancellation, metadata: io::Result<fs::Metadata>
 
 fn parse(text: &str) -> Vec<Bookmark> {
     let mut seen = HashSet::new();
+    let (mut native_count, mut remote_count) = (0, 0);
     text.lines()
         .filter_map(|line| {
             let (uri, label) = line.split_once(' ').unwrap_or((line, ""));
-            let path = crate::native_path::local_file_uri(uri, URI_LIMIT).ok()?;
-            if !seen.insert(path.clone()) {
+            let target = BookmarkTarget::parse(uri)?;
+            let count = match &target {
+                BookmarkTarget::Native(_) => &mut native_count,
+                BookmarkTarget::Remote(_) => &mut remote_count,
+            };
+            if *count == VISIBLE_LIMIT || !seen.insert(target.clone()) {
                 return None;
             }
+            *count += 1;
             let label = label.trim();
             let label = if label.is_empty() {
-                jwm_file_core::display_native_name(path.file_name().unwrap_or(path.as_os_str()))
+                target.label()
             } else {
                 label
                     .chars()
@@ -105,9 +150,8 @@ fn parse(text: &str) -> Vec<Bookmark> {
                     .escape_debug()
                     .to_string()
             };
-            Some(Bookmark { path, label })
+            Some(Bookmark { target, label })
         })
-        .take(VISIBLE_LIMIT)
         .collect()
 }
 
@@ -259,13 +303,46 @@ impl Drop for Subscription {
     }
 }
 
+pub(super) fn install_with_remote(
+    config: PathBuf,
+    open_native: impl Fn(PathBuf) + 'static,
+    open_remote: impl Fn(RemoteLocation) + 'static,
+) -> gtk4::Expander {
+    install_targets(
+        config,
+        move |target| match target {
+            BookmarkTarget::Native(path) => open_native(path),
+            BookmarkTarget::Remote(location) => open_remote(location),
+        },
+        || {},
+    )
+}
+
+#[cfg(test)]
 pub(super) fn install(config: PathBuf, open: impl Fn(PathBuf) + 'static) -> gtk4::Expander {
     install_notifying(config, open, || {})
 }
 
+#[cfg(test)]
 fn install_notifying(
     config: PathBuf,
     open: impl Fn(PathBuf) + 'static,
+    published: impl Fn() + Clone + Send + 'static,
+) -> gtk4::Expander {
+    install_targets(
+        config,
+        move |target| {
+            if let BookmarkTarget::Native(path) = target {
+                open(path);
+            }
+        },
+        published,
+    )
+}
+
+fn install_targets(
+    config: PathBuf,
+    open: impl Fn(BookmarkTarget) + 'static,
     published: impl Fn() + Clone + Send + 'static,
 ) -> gtk4::Expander {
     use gtk4 as gtk;
@@ -275,7 +352,7 @@ fn install_notifying(
     let expander = gtk::Expander::new(Some("GTK 书签"));
     expander.set_widget_name("jwm-files-gtk-bookmarks");
     expander.set_tooltip_text(Some(
-        "本地文件夹书签；右键可重命名或移除，Ctrl+D 添加当前目录",
+        "本地及远程文件夹书签。右键管理本地书签，Ctrl+D 添加当前本地目录。",
     ));
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let scroll = gtk::ScrolledWindow::builder()
@@ -368,8 +445,8 @@ struct BookmarkRow {
 fn render(
     pane: &gtk4::Expander,
     list: &gtk4::Box,
-    open: &std::rc::Rc<impl Fn(PathBuf) + 'static>,
-    rows: &mut HashMap<PathBuf, BookmarkRow>,
+    open: &std::rc::Rc<impl Fn(BookmarkTarget) + 'static>,
+    rows: &mut HashMap<BookmarkTarget, BookmarkRow>,
     result: Snapshot,
     config: &Path,
 ) {
@@ -378,18 +455,15 @@ fn render(
 
     let (bookmarks, status) = match result {
         Ok(bookmarks) if !bookmarks.is_empty() => (bookmarks, None),
-        Ok(_) => (Vec::new(), Some("没有本地 GTK 书签。")),
+        Ok(_) => (Vec::new(), Some("没有可用的 GTK 书签。")),
         Err(_) => (Vec::new(), Some("无法读取 GTK 书签。")),
     };
-    let incoming: HashSet<_> = bookmarks
-        .iter()
-        .map(|bookmark| bookmark.path.as_path())
-        .collect();
+    let incoming: HashSet<_> = bookmarks.iter().map(|bookmark| &bookmark.target).collect();
     // A surviving target keeps its very same widget (and keyboard focus).
     // Never let GTK move the focus from a deleted row to an arbitrary sibling.
     if rows
         .iter()
-        .any(|(path, row)| row.button.is_focus() && !incoming.contains(path.as_path()))
+        .any(|(target, row)| row.button.is_focus() && !incoming.contains(target))
     {
         pane.grab_focus();
     }
@@ -406,11 +480,11 @@ fn render(
     }
     let mut previous: Option<gtk::Button> = None;
     let mut next = HashMap::with_capacity(bookmarks.len());
-    for Bookmark { path, label } in bookmarks {
+    for Bookmark { target, label } in bookmarks {
         let show_location = counts.get(&label).copied().unwrap_or(0) > 1;
-        let row = if let Some(mut row) = rows.remove(&path) {
+        let row = if let Some(mut row) = rows.remove(&target) {
             if row.label != label || row.show_location != show_location {
-                update_row(&row.button, &path, &label, show_location);
+                update_row(&row.button, &target, &label, show_location);
                 row.label = label;
                 row.show_location = show_location;
             }
@@ -419,9 +493,11 @@ fn render(
         } else {
             let button = gtk::Button::new();
             button.set_widget_name("jwm-files-gtk-bookmark-row");
-            update_row(&button, &path, &label, show_location);
-            manage::install_row(&button, config.to_path_buf(), path.clone());
-            let (open, destination) = (open.clone(), path.clone());
+            update_row(&button, &target, &label, show_location);
+            if let BookmarkTarget::Native(path) = &target {
+                manage::install_row(&button, config.to_path_buf(), path.clone());
+            }
+            let (open, destination) = (open.clone(), target.clone());
             let pane = pane.downgrade();
             button.connect_clicked(move |button| {
                 if pane
@@ -439,7 +515,7 @@ fn render(
             }
         };
         previous = Some(row.button.clone());
-        next.insert(path, row);
+        next.insert(target, row);
     }
     for (_, row) in rows.drain() {
         list.remove(&row.button);
@@ -450,17 +526,14 @@ fn render(
     }
 }
 
-fn update_row(button: &gtk4::Button, path: &Path, label: &str, show_location: bool) {
+fn update_row(button: &gtk4::Button, target: &BookmarkTarget, label: &str, show_location: bool) {
     use gtk4 as gtk;
     use gtk4::prelude::*;
 
     let text = gtk::Label::new(Some(label));
     text.set_xalign(0.0);
     text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    let selected = crate::native_path::path_text(path)
-        .0
-        .escape_debug()
-        .to_string();
+    let selected = target.address();
     if show_location {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
         row.append(&text);
@@ -648,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_native_bookmarks_in_order_without_remote_or_duplicates() {
+    fn imports_native_bookmarks_in_order_without_invalid_locations_or_duplicates() {
         let bookmarks = parse(
             "file:///tmp/space%20name 中文 名称\r\n\
              smb://server/share Network\n\
@@ -659,10 +732,48 @@ mod tests {
              file:///tmp/%2E%2E/out Refuse\n",
         );
         assert_eq!(bookmarks.len(), 2);
-        assert_eq!(bookmarks[0].path, Path::new("/tmp/space name"));
+        assert_eq!(
+            bookmarks[0].target,
+            BookmarkTarget::Native("/tmp/space name".into())
+        );
         assert_eq!(bookmarks[0].label, "中文 名称");
-        assert_eq!(bookmarks[1].path.as_os_str().as_bytes(), b"/tmp/raw-\xff");
+        let BookmarkTarget::Native(path) = &bookmarks[1].target else {
+            panic!("expected a native path");
+        };
+        assert_eq!(path.as_os_str().as_bytes(), b"/tmp/raw-\xff");
         assert_eq!(bookmarks[1].label, r"raw-\xFF");
+    }
+
+    #[test]
+    fn imports_supported_remote_bookmarks_in_order_without_credentials_or_alias_duplicates() {
+        let bookmarks = parse(
+            "ssh://alice@host/work%20tree Workspace\n\
+             file:///tmp/local Local\n\
+             sftp://alice@host/work%20tree Alias\n\
+             sftp://alice:secret@host/invalid Refuse\n\
+             docker://devbox/path%FF\n\
+             docker://invalid/path?query Refuse\n",
+        );
+        let rows: Vec<_> = bookmarks
+            .iter()
+            .map(|bookmark| (bookmark.target.address(), bookmark.label.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("sftp://alice@host/work%20tree".into(), "Workspace"),
+                ("/tmp/local".into(), "Local"),
+                ("docker://devbox/path%FF".into(), r"path\xFF · devbox"),
+            ]
+        );
+
+        let mut input: String = (0..=VISIBLE_LIMIT)
+            .map(|index| format!("docker://box{index}/\n"))
+            .collect();
+        input.push_str("file:///still-visible\n");
+        let bookmarks = parse(&input);
+        assert_eq!(bookmarks.len(), VISIBLE_LIMIT + 1);
+        assert_eq!(bookmarks.last().unwrap().target.address(), "/still-visible");
     }
 }
 

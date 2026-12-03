@@ -1,6 +1,7 @@
 //! Searchable, tab-scoped visits retain their original history positions.
 use crate::{
-    Shared, TabId, navigation::Destination, path_query::PathQuery, row_model::FileRowModel,
+    Shared, TabId, navigation::Destination, path_query::PathQuery, remote_location::RemoteLocation,
+    row_model::FileRowModel,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
@@ -30,6 +31,12 @@ struct Record {
     path: String,
     current: bool,
 }
+
+pub(super) enum Target {
+    Native(Destination),
+    Remote(usize, RemoteLocation),
+}
+
 struct History {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     state: Weak<RefCell<crate::Browser>>,
@@ -44,7 +51,7 @@ struct History {
     generation: Cell<u64>,
     composing: Cell<bool>,
     origin_focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
-    navigate: Box<dyn Fn(Destination)>,
+    navigate: Box<dyn Fn(Target)>,
 }
 
 pub(super) fn button() -> gtk::MenuButton {
@@ -118,23 +125,28 @@ impl History {
         };
         let (scope, visits) = {
             let browser = state.borrow();
-            if browser.dialog_open {
+            if browser.dialog_open || browser.remote_pending.is_some() {
                 self.dismiss();
                 return;
             }
-            let visits = browser
-                .tabs
-                .active()
-                .navigation
-                .visits()
-                .map(|(index, path, current)| {
-                    (
-                        index,
-                        jwm_file_core::display_native_name(path.as_os_str()),
-                        current,
-                    )
-                })
-                .collect::<Vec<_>>();
+            let tab = browser.tabs.active();
+            let visits: Vec<_> = if let Some(remote) = &tab.remote {
+                remote
+                    .visits()
+                    .map(|(index, location, current)| (index, location.uri(), current))
+                    .collect()
+            } else {
+                tab.navigation
+                    .visits()
+                    .map(|(index, path, current)| {
+                        (
+                            index,
+                            jwm_file_core::display_native_name(path.as_os_str()),
+                            current,
+                        )
+                    })
+                    .collect()
+            };
             (Scope::current(&browser), visits)
         };
         let focus = self
@@ -292,7 +304,16 @@ impl History {
                 if Scope::current(&browser) != expected || browser.dialog_open {
                     return;
                 }
-                browser.tabs.active().navigation.history_destination(visit)
+                let tab = browser.tabs.active();
+                if let Some(remote) = &tab.remote {
+                    remote
+                        .history_target(visit)
+                        .map(|location| Target::Remote(visit, location))
+                } else {
+                    tab.navigation
+                        .history_destination(visit)
+                        .map(Target::Native)
+                }
             };
             if let Some(target) = target {
                 (history.navigate)(target);
@@ -307,7 +328,7 @@ pub(super) fn install(
     views: &gtk::Stack,
     state: &Shared,
     model: &FileRowModel,
-    navigate: impl Fn(Destination) + 'static,
+    navigate: impl Fn(Target) + 'static,
 ) {
     let popup = gtk::Popover::new();
     popup.set_widget_name("jwm-files-history-popup");
@@ -500,12 +521,19 @@ pub(super) fn install(
     window.add_action(&action);
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (window, view) = (window.downgrade(), views.downgrade());
+    let (weak_window, view, weak_state) =
+        (window.downgrade(), views.downgrade(), Rc::downgrade(state));
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         if key == gdk::Key::Down
             && modifiers & gtk::accelerator_get_default_mod_mask() == gdk::ModifierType::ALT_MASK
-            && let (Some(window), Some(view)) = (window.upgrade(), view.upgrade())
-            && crate::primary_has_focus(&window, &view)
+            && let (Some(window), Some(view)) = (weak_window.upgrade(), view.upgrade())
+            && (crate::primary_has_focus(&window, &view)
+                || weak_state.upgrade().is_some_and(|state| {
+                    let browser = state.borrow();
+                    browser.tabs.active().remote.is_some()
+                        && gtk::prelude::GtkWindowExt::focus(&window)
+                            .is_some_and(|focus| focus.is_ancestor(&browser.remote_view.widget))
+                }))
             && view.activate_action("win.navigation-history", None).is_ok()
         {
             glib::Propagation::Stop
@@ -513,5 +541,5 @@ pub(super) fn install(
             glib::Propagation::Proceed
         }
     });
-    views.add_controller(keys);
+    window.add_controller(keys);
 }

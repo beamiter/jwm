@@ -36,11 +36,12 @@ pub(super) fn install(button: &gtk::MenuButton, recent: &gio::Menu, state: &Shar
             let (closed, available) = {
                 let browser = state.borrow();
                 (
-                    browser
-                        .tabs
-                        .closed_tabs()
-                        .map(|(id, path)| (id, path.to_path_buf()))
-                        .collect::<Vec<_>>(),
+                    crate::tab_strip::describe_tabs(
+                        browser
+                            .tabs
+                            .closed_tabs()
+                            .map(|(id, path)| (id, path, browser.tabs.closed_remote(id))),
+                    ),
                     browser.tabs.can_open_tabs(1),
                 )
             };
@@ -52,8 +53,8 @@ pub(super) fn install(button: &gtk::MenuButton, recent: &gio::Menu, state: &Shar
                 placeholder(&recent, "标签页已满，关闭标签页后可恢复");
                 return;
             }
-            for ((id, _), label) in closed.iter().zip(crate::tab_strip::tab_labels(&closed)) {
-                let item = gio::MenuItem::new(Some(&label), None);
+            for crate::tab_strip::TabLabel { id, title, .. } in closed {
+                let item = gio::MenuItem::new(Some(&title), None);
                 item.set_action_and_target_value(
                     Some("win.reopen-closed-tab"),
                     Some(&id.action_parameter().to_variant()),

@@ -1,5 +1,9 @@
 //! Independent tab records; one shared view reloads the newly active tab.
-use crate::{navigation::Navigation, saved_session::SavedTabs};
+use crate::{
+    navigation::Navigation,
+    remote_location::{RemoteLocation, RemoteTab},
+    saved_session::{SavedTabs, remote_token},
+};
 use std::path::{Path, PathBuf};
 
 const LIMIT: usize = crate::saved_session::MAX_TABS;
@@ -25,6 +29,8 @@ pub(super) struct Tab {
     pub(super) navigation: Navigation,
     pub(super) first_open: Option<jwm_file_core::ObservedListedDirectory>,
     pub(super) observed_directory: Option<jwm_file_core::ObservedDirectory>,
+    // Remote tabs have their own location and never supply a native path or handle.
+    pub(super) remote: Option<RemoteTab>,
 }
 
 impl Tab {
@@ -35,7 +41,22 @@ impl Tab {
             navigation: Navigation::default(),
             first_open: None,
             observed_directory: None,
+            remote: None,
         }
+    }
+
+    fn new_remote(location: RemoteLocation) -> Self {
+        Self {
+            remote: Some(RemoteTab::new(location)),
+            ..Self::new(PathBuf::new())
+        }
+    }
+
+    fn session_token(&self) -> PathBuf {
+        self.remote.as_ref().map_or_else(
+            || self.path.clone(),
+            |remote| remote.location().uri().into(),
+        )
     }
 }
 
@@ -73,7 +94,11 @@ impl Tabs {
 
     pub(super) fn snapshot(&self) -> SavedTabs {
         SavedTabs {
-            paths: self.iter().map(|(_, path)| path.to_path_buf()).collect(),
+            paths: self
+                .records
+                .iter()
+                .map(|(_, tab)| tab.session_token())
+                .collect(),
             active: self.active,
             pinned: self.pinned_count(),
         }
@@ -92,7 +117,7 @@ impl Tabs {
             .into_iter()
             .enumerate()
             .map(|(index, path)| {
-                let mut tab = Tab::new(path);
+                let mut tab = remote_token(&path).map_or_else(|| Tab::new(path), Tab::new_remote);
                 tab.pinned = index < saved.pinned;
                 (TabId(index as u64 + 1), tab)
             })
@@ -128,15 +153,30 @@ impl Tabs {
     }
 
     pub(super) fn new_next(&mut self) -> bool {
+        if let Some(remote) = &self.active().remote {
+            return self.new_next_remote(remote.location().clone());
+        }
         self.new_next_at(self.active().path.clone())
     }
 
     pub(super) fn new_next_at(&mut self, path: PathBuf) -> bool {
+        self.insert_next(Tab::new(path))
+    }
+
+    pub(super) fn new_remote(location: RemoteLocation) -> Self {
+        Self::from_tab(Tab::new_remote(location))
+    }
+
+    pub(super) fn new_next_remote(&mut self, location: RemoteLocation) -> bool {
+        self.insert_next(Tab::new_remote(location))
+    }
+
+    fn insert_next(&mut self, tab: Tab) -> bool {
         let Some(id) = self.claim_id() else {
             return false;
         };
         self.active = (self.active + 1).max(self.pinned_count());
-        self.records.insert(self.active, (id, Tab::new(path)));
+        self.records.insert(self.active, (id, tab));
         true
     }
 
@@ -216,6 +256,16 @@ impl Tabs {
             .iter()
             .rev()
             .map(|closed| (closed.id, closed.tab.path.as_path()))
+    }
+
+    pub(super) fn closed_remote(&self, id: TabId) -> Option<&RemoteLocation> {
+        self.closed
+            .iter()
+            .find(|closed| closed.id == id)?
+            .tab
+            .remote
+            .as_ref()
+            .map(RemoteTab::location)
     }
 
     pub(super) fn reopen_latest(&mut self) -> bool {

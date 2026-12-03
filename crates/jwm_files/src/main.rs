@@ -77,6 +77,12 @@ mod recent_content_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod recent_tabs_acceptance;
 mod recently_closed_menu;
+mod remote_docker;
+mod remote_download;
+mod remote_location;
+mod remote_ssh;
+mod remote_view;
+mod remote_workspace;
 #[cfg(all(test, target_os = "linux"))]
 mod rename_batch_acceptance;
 mod rename_batch_ui;
@@ -145,6 +151,7 @@ use jwm_file_core::{
     Location, ScanId, ScanWorker,
 };
 use navigation::{Destination, TabRevealDirectory};
+use remote_location::RemoteLocation;
 use rename_undo_ui::RenameUndo;
 use selection::PrimarySelectionExt;
 use std::cell::{Cell, RefCell};
@@ -171,6 +178,8 @@ struct Browser {
     wake: Wake,
     tabs: Tabs,
     pending: Option<(ScanId, Destination)>,
+    remote_pending: Option<gio::Cancellable>,
+    remote_view: Rc<remote_view::RemoteView>,
     show_hidden: bool,
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
@@ -194,6 +203,13 @@ struct Browser {
 }
 
 impl Browser {
+    fn cancel_remote(&mut self) {
+        if let Some(cancel) = self.remote_pending.take() {
+            cancel.cancel();
+            self.remote_view.set_loading(false);
+        }
+    }
+
     fn path(&self) -> &PathBuf {
         &self.tabs.active().path
     }
@@ -1245,6 +1261,9 @@ fn request_directory_scan(
     };
     let target = guarded.map_or(target, Destination::FirstOpen);
     let path = target.path().to_path_buf();
+    if path.as_os_str().is_empty() {
+        return false;
+    }
     let new_tab = matches!(
         &target,
         Destination::NewTab { .. } | Destination::NewTabs { .. }
@@ -1259,6 +1278,7 @@ fn request_directory_scan(
     }
     let (preview, summary) = {
         let mut browser = state.borrow_mut();
+        browser.cancel_remote();
         let options = ListOptions {
             show_hidden: browser.show_hidden || target.includes_hidden_outputs(),
         };
@@ -1528,6 +1548,7 @@ fn open_window_for_tabs(
         reveal = None;
     }
     let initial = initial_tabs.active().path.clone();
+    let initial_remote = initial_tabs.active().remote.is_some();
     let initial_show_hidden = transfer.as_ref().map_or_else(
         || reveal.as_ref().is_some_and(RevealRequest::includes_hidden),
         |transfer| transfer.show_hidden,
@@ -1565,7 +1586,7 @@ fn open_window_for_tabs(
         let options = ListOptions {
             show_hidden: initial_show_hidden,
         };
-        let id = match &initial_destination {
+        let id = (!initial_remote).then(|| match &initial_destination {
             Destination::FirstOpen(directory) => worker.submit_observed_listed_ordered(
                 directory.clone(),
                 Vec::new(),
@@ -1588,7 +1609,7 @@ fn open_window_for_tabs(
                 initial_view.order,
                 reveal.as_ref().and_then(|request| request.indexed.clone()),
             ),
-        };
+        });
         (worker, id)
     });
     let window = gtk::ApplicationWindow::builder()
@@ -1837,7 +1858,14 @@ fn open_window_for_tabs(
     primary_overlay.set_child(Some(&views));
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
-    panes.set_end_child(Some(&comparison_split));
+    let remote_view = remote_view::RemoteView::new();
+    let workspace_stack = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
+    workspace_stack.add_named(&comparison_split, Some("local"));
+    workspace_stack.add_named(&remote_view.widget, Some("remote"));
+    panes.set_end_child(Some(&workspace_stack));
     panes.set_position(180);
     panes.set_resize_start_child(false);
     layout.append(&panes);
@@ -1946,7 +1974,9 @@ fn open_window_for_tabs(
         listing_preview: listing_preview.clone(),
         wake,
         tabs: initial_tabs,
-        pending: Some((initial_scan, initial_destination)),
+        pending: initial_scan.map(|id| (id, initial_destination)),
+        remote_pending: None,
+        remote_view,
         show_hidden: initial_show_hidden,
         order: initial_view.order,
         committed_order: initial_view.order,
@@ -2015,11 +2045,6 @@ fn open_window_for_tabs(
         move |mount| start_scan(&state, mount, &address, &status)
     });
     sidebar.append(&mounts);
-    let bookmarks = gtk_bookmarks::install(glib::user_config_dir(), {
-        let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        move |path| start_scan(&state, path, &address, &status)
-    });
-    sidebar.append(&bookmarks);
     gtk_bookmarks::install_actions(&window, &state, &status);
     let order_action = primary_list::install_order(&window, {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
@@ -2058,7 +2083,7 @@ fn open_window_for_tabs(
     let finder = find_in_folder::install(
         app,
         &window,
-        find_bar,
+        find_bar.clone(),
         &state,
         &selection,
         list.upcast_ref(),
@@ -2232,6 +2257,35 @@ fn open_window_for_tabs(
     );
     location_bar.add_named(&breadcrumb.container, Some("path"));
     location_bar.set_visible_child_name("path");
+    let remote = remote_workspace::Workspace::install(
+        &state,
+        &window,
+        remote_workspace::Widgets {
+            content: &workspace_stack,
+            location_bar: &location_bar,
+            address: &address,
+            status: &status,
+            tabs: &tabs,
+            local_selection: &selection,
+            local_model: &model,
+            finder: &find_bar,
+            drop_strip: &drop_strip,
+        },
+    );
+    sidebar.insert_child_after(&remote.connection_button(), sidebar.first_child().as_ref());
+    let bookmarks = gtk_bookmarks::install_with_remote(
+        glib::user_config_dir(),
+        {
+            let (state, address, status) = (state.clone(), address.clone(), status.clone());
+            move |path| start_scan(&state, path, &address, &status)
+        },
+        {
+            let remote = remote.clone();
+            move |location| remote.open(location)
+        },
+    );
+    // Keep devices, bookmarks, and the folder tree in sidebar order.
+    sidebar.insert_child_after(&bookmarks, Some(&mounts));
     #[cfg(target_os = "linux")]
     {
         let tree_hidden = Rc::new(Cell::new(hidden.is_active()));
@@ -2241,7 +2295,12 @@ fn open_window_for_tabs(
             start_scan(&tree_state, path, &tree_address, &tree_status);
         }) {
             Ok(tree) => {
-                tree.set_root(initial.to_path_buf());
+                let tree_root = if initial_remote {
+                    home.to_path_buf()
+                } else {
+                    initial.clone()
+                };
+                tree.set_root(tree_root.clone());
                 let root_here = gtk::Button::from_icon_name("find-location-symbolic");
                 root_here.add_css_class("flat");
                 root_here.set_tooltip_text(Some("以当前目录为树根"));
@@ -2253,11 +2312,14 @@ fn open_window_for_tabs(
                 sidebar.append(&tree_header);
                 sidebar.append(&tree.view);
                 let tree = Rc::new(tree);
-                let root_path = Rc::new(RefCell::new(initial.to_path_buf()));
+                let root_path = Rc::new(RefCell::new(tree_root));
                 {
                     let (tree, root_path, state) = (tree.clone(), root_path.clone(), state.clone());
                     root_here.connect_clicked(move |_| {
                         let path = state.borrow().path().clone();
+                        if path.as_os_str().is_empty() {
+                            return;
+                        }
                         *root_path.borrow_mut() = path.clone();
                         tree.set_root(path);
                     });
@@ -2307,7 +2369,14 @@ fn open_window_for_tabs(
     {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let action = gio::SimpleAction::new("up", None);
+        let remote = remote.clone();
         action.connect_activate(move |_, _| {
+            if let Some(location) = remote.location() {
+                if let Some(parent) = location.parent() {
+                    remote.visit(parent, None);
+                }
+                return;
+            }
             let target = state.borrow().parent_destination();
             if let Some(target) = target {
                 request_scan(&state, target, &address, &status);
@@ -2319,7 +2388,12 @@ fn open_window_for_tabs(
     {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let action = gio::SimpleAction::new("refresh", None);
+        let remote = remote.clone();
         action.connect_activate(move |_, _| {
+            if let Some(location) = remote.location() {
+                remote.visit(location, None);
+                return;
+            }
             let target = state.borrow().requested_destination();
             request_scan(&state, target, &address, &status);
         });
@@ -2336,6 +2410,10 @@ fn open_window_for_tabs(
                     return;
                 }
                 browser.show_hidden = active;
+                if browser.tabs.active().remote.is_some() {
+                    browser.remote_view.set_show_hidden(active);
+                    return;
+                }
                 browser
                     .pending
                     .as_ref()
@@ -2350,9 +2428,33 @@ fn open_window_for_tabs(
     {
         let (state, status, home) = (state.clone(), status.clone(), home.to_path_buf());
         let (weak_bar, weak_views) = (location_bar.downgrade(), views.downgrade());
+        let remote = remote.clone();
         address.connect_activate(move |entry| {
             let input = entry.text();
             if input.is_empty() {
+                return;
+            }
+            if let Some(parsed) = RemoteLocation::parse(&input) {
+                match parsed {
+                    Ok(location) => remote.open(location),
+                    Err(error) => status.set_text(error),
+                }
+                return;
+            }
+            if let Some(location) = remote.location() {
+                if input.starts_with("file://") {
+                    match native_path::local_file_uri(&input, native_path::ADDRESS_URI_LIMIT) {
+                        Ok(path) => start_scan(&state, path, entry, &status),
+                        Err(_) => status.set_text("仅支持有效的本地文件 URI。"),
+                    }
+                } else if input.contains("://") {
+                    status.set_text("支持 ssh://、sftp:// 和 docker:// 远程地址。");
+                } else {
+                    match location.resolve_path(&input) {
+                        Ok(target) => remote.visit(target, None),
+                        Err(error) => status.set_text(error),
+                    }
+                }
                 return;
             }
             let target = state.borrow().requested_destination();
@@ -2381,6 +2483,7 @@ fn open_window_for_tabs(
     address_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let state = state.clone();
+        let remote = remote.clone();
         let (bar, entry, views) = (
             location_bar.downgrade(),
             address.downgrade(),
@@ -2389,6 +2492,9 @@ fn open_window_for_tabs(
         address_keys.connect_key_pressed(move |_, key, _, _| {
             if key != gtk::gdk::Key::Escape {
                 return glib::Propagation::Proceed;
+            }
+            if remote.restore_address() {
+                return glib::Propagation::Stop;
             }
             if let Some(entry) = entry.upgrade() {
                 let destination = state.borrow().requested_destination();
@@ -2427,7 +2533,11 @@ fn open_window_for_tabs(
         grid.connect_activate(move |_, row| grid_activation(row));
         let open = gio::SimpleAction::new("open-selection", None);
         let (parent, selection) = (window.downgrade(), selection.downgrade());
+        let remote = remote.clone();
         open.connect_activate(move |_, _| {
+            if remote.open_selection() {
+                return;
+            }
             let (Some(window), Some(selection), Some(status)) = (
                 parent.upgrade(),
                 selection.upgrade(),
@@ -2470,7 +2580,11 @@ fn open_window_for_tabs(
     ] {
         let action = gtk::gio::SimpleAction::new(name, None);
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        let remote = remote.clone();
         action.connect_activate(move |_, _| {
+            if remote.history(is_back) {
+                return;
+            }
             let target = {
                 let browser = state.borrow();
                 if is_back {
@@ -2496,7 +2610,15 @@ fn open_window_for_tabs(
             location_bar.downgrade(),
             views.downgrade(),
         );
+        let remote = remote.clone();
         move |target| {
+            let target = match target {
+                navigation_history::Target::Native(target) => target,
+                navigation_history::Target::Remote(index, location) => {
+                    remote.visit(location, Some(index));
+                    return;
+                }
+            };
             let (Some(state), Some(address), Some(status)) =
                 (state.upgrade(), address.upgrade(), status.upgrade())
             else {
@@ -2733,15 +2855,26 @@ fn open_window_for_tabs(
                 status.set_text(&format!("最多可打开 {WINDOW_LIMIT} 个文件窗口。"));
                 return;
             }
-            let path = {
+            let (path, remote) = {
                 let browser = state.borrow();
                 if browser.dialog_open {
                     return;
                 }
                 // Follow the committed directory, not a typed or pending path.
-                browser.path().clone()
+                (browser.path().clone(), browser.tabs.active().remote.clone())
             };
-            open_window(&app, &path, &home, &special, &copy_buffer);
+            if let Some(remote) = remote {
+                open_window_with_tabs(
+                    &app,
+                    Tabs::new_remote(remote.location().clone()),
+                    &home,
+                    &special,
+                    &copy_buffer,
+                    None,
+                );
+            } else {
+                open_window(&app, &path, &home, &special, &copy_buffer);
+            }
         }
     });
     window.add_action(&new_window);
@@ -2766,6 +2899,7 @@ fn open_window_for_tabs(
             model.clone(),
             selection.clone(),
         );
+        let remote = remote.clone();
         let open_tab = move |name: &str, parameter: Option<&glib::Variant>| {
             let (state, selection) = (&tab_state, &tab_selection);
             let (Some(window), Some(tabs)) = (weak_window.upgrade(), tabs.upgrade()) else {
@@ -2894,13 +3028,28 @@ fn open_window_for_tabs(
                     }
                     return;
                 }
-                let target = browser.current_tab_destination();
+                let target = browser
+                    .tabs
+                    .active()
+                    .remote
+                    .is_none()
+                    .then(|| browser.current_tab_destination());
                 // Reload using the shared scanner. A tab holds navigation and
                 // view observations, so the old rows and handle can be released.
+                browser.cancel_remote();
+                if target.is_none() {
+                    browser.pending = None;
+                    drop(browser.worker.release_directory());
+                }
                 browser.entries = Arc::default();
                 browser.invalidate_directory();
                 target
             };
+            let Some(target) = target else {
+                remote.show_active();
+                return;
+            };
+            remote.show_local();
             let path = target.path().to_path_buf();
             request_scan(state, target, &address, &status);
             tabs.sync(&state.borrow().tabs);
@@ -3002,6 +3151,7 @@ fn open_window_for_tabs(
         let state = state.clone();
         window.connect_close_request(move |_| {
             let mut state = state.borrow_mut();
+            state.cancel_remote();
             if let Some(active) = state.activation.take() {
                 active.cancel.cancel();
             }
@@ -3012,8 +3162,12 @@ fn open_window_for_tabs(
             glib::Propagation::Proceed
         });
     }
-    address.set_text(&native_path::path_text(&initial).0);
-    status.set_text("正在读取目录…");
+    if initial_remote {
+        remote.show_active();
+    } else {
+        address.set_text(&native_path::path_text(&initial).0);
+        status.set_text("正在读取目录…");
+    }
     let weak_window = window.downgrade();
     let weak_primary = views.downgrade();
     let hidden_on_commit = hidden.downgrade();
@@ -3021,7 +3175,7 @@ fn open_window_for_tabs(
     let location_on_reveal = location_bar.downgrade();
     // Associate each reveal only with its own scan, never a later visit.
     reveal_pending
-        .replace(reveal.map(|request| (initial_scan, request.tracked(&reveal_in_flight))));
+        .replace(initial_scan.zip(reveal.map(|request| request.tracked(&reveal_in_flight))));
     let reveal_on_destroy = reveal_pending.clone();
     let receiving_transfer = transfer.is_some();
     let transfer_pending = Rc::new(RefCell::new(transfer));
@@ -3034,7 +3188,7 @@ fn open_window_for_tabs(
         if browser
             .pending
             .as_ref()
-            .is_none_or(|(id, _)| *id != initial_scan)
+            .is_none_or(|(id, _)| Some(*id) != initial_scan)
             && let Some(transfer) = transfer_pending.take()
         {
             drop(browser);
@@ -3344,6 +3498,7 @@ fn open_window_for_tabs(
                         }
                     }
                     tab.path = path;
+                    tab.remote = None;
                     tab.first_open = None;
                     tab.observed_directory = reply.observed_directory;
                     if new_tab || background_startup.is_some() {
@@ -3483,9 +3638,15 @@ fn open_window_for_tabs(
                     }
                     let order = browser.committed_order;
                     browser.order = order;
-                    window.set_title(Some(&crate::browser_title(browser.path().as_os_str())));
+                    let restore_remote = browser.tabs.active().remote.is_some();
+                    if !restore_remote {
+                        window.set_title(Some(&crate::browser_title(browser.path().as_os_str())));
+                    }
                     browser.wake.signal();
                     drop(browser);
+                    if restore_remote {
+                        remote.restore_address();
+                    }
                     primary_list::sync_order(&order_action, order);
                     listing_preview.restore();
                     if failed_background && let Some((_, request)) = requested_item {
@@ -3509,6 +3670,7 @@ fn open_window_for_tabs(
             tabs.sync(&browser.tabs);
             browser_toolbar::sync_navigation(&window, &browser.tabs.active().navigation);
             drop(browser);
+            remote.show_local();
             if reveal_hidden_outputs && let Some(hidden) = hidden_on_commit.upgrade() {
                 hidden.set_active(true);
             }
@@ -3658,7 +3820,7 @@ fn open_window_for_tabs(
             if let Some(feedback) = location_feedback {
                 feedback(Err("当前选区已变化，请重新定位。"));
             }
-            if let Some(transfer) = transfer_pending.take() {
+            if let (Some(transfer), Some(initial_scan)) = (transfer_pending.take(), initial_scan) {
                 transfer.present_when_ready(&window, &state, initial_scan);
             }
             return glib::ControlFlow::Continue;
@@ -4021,6 +4183,7 @@ fn open_window_for_tabs(
             if let Some(state) = state.upgrade()
                 && let Ok(mut state) = state.try_borrow_mut()
             {
+                state.cancel_remote();
                 if let Some(transfer) = state.mutation.as_ref().and_then(|work| work.copy.as_ref())
                 {
                     transfer.request_cancel(jwm_file_ops::CancellationOrigin::System);
@@ -4037,7 +4200,8 @@ fn open_window_for_tabs(
 fn launch_directory(
     cwd: &Path,
     args: impl IntoIterator<Item = OsString>,
-) -> Result<PathBuf, &'static str> {
+) -> Result<browser_launch::LaunchLocation, &'static str> {
+    use browser_launch::LaunchLocation;
     let mut args = args.into_iter();
     let argument = args.next();
     let path = if argument.as_deref() == Some(std::ffi::OsStr::new("--")) {
@@ -4046,9 +4210,18 @@ fn launch_directory(
         argument
     };
     if args.next().is_some() {
-        return Err("expected at most one local directory");
+        return Err("expected at most one directory or remote URI");
     }
-    Ok(path.map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path)))
+    if let Some(location) = path
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(RemoteLocation::parse)
+    {
+        return location.map(LaunchLocation::Remote);
+    }
+    Ok(LaunchLocation::Native(
+        path.map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path)),
+    ))
 }
 
 fn main() -> glib::ExitCode {
@@ -4156,7 +4329,7 @@ fn main() -> glib::ExitCode {
         if let Some(window) = app.active_window() {
             window.present();
         } else {
-            open_window(app, &initial, &home, &special, &copy_buffer);
+            initial.clone().open(app, &home, &special, &copy_buffer);
         }
     });
     app.run_with_args(&["jwm-files"])
@@ -4239,21 +4412,29 @@ mod activation_tests {
     }
     #[test]
     fn desktop_launch_preserves_literal_local_directory_argument() {
+        use browser_launch::LaunchLocation;
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let cwd = Path::new("/tmp/jwm");
         let raw = OsString::from_vec(b"-\xe7\xa9\xba \xe6\xa0\xbc%\x80".to_vec());
-        assert_eq!(launch_directory(cwd, []).unwrap(), cwd);
-        assert_eq!(launch_directory(cwd, ["--".into()]).unwrap(), cwd);
         assert_eq!(
-            launch_directory(cwd, ["--".into(), raw])
-                .unwrap()
-                .as_os_str()
-                .as_bytes(),
+            launch_directory(cwd, []).unwrap(),
+            LaunchLocation::Native(cwd.into())
+        );
+        assert_eq!(
+            launch_directory(cwd, ["--".into()]).unwrap(),
+            LaunchLocation::Native(cwd.into())
+        );
+        let LaunchLocation::Native(path) = launch_directory(cwd, ["--".into(), raw]).unwrap()
+        else {
+            panic!("expected a native path");
+        };
+        assert_eq!(
+            path.as_os_str().as_bytes(),
             b"/tmp/jwm/-\xe7\xa9\xba \xe6\xa0\xbc%\x80"
         );
         assert_eq!(
             launch_directory(cwd, ["/home/test/space name".into()]).unwrap(),
-            Path::new("/home/test/space name")
+            LaunchLocation::Native("/home/test/space name".into())
         );
         assert!(launch_directory(cwd, ["--".into(), "one".into(), "two".into()]).is_err());
     }
@@ -6418,7 +6599,7 @@ mod wayland_acceptance {
             descendants(pane.upcast_ref()).into_iter().any(|widget| {
                 widget
                     .downcast::<gtk::Label>()
-                    .is_ok_and(|label| label.text().as_str() == "没有本地 GTK 书签。")
+                    .is_ok_and(|label| label.text().as_str() == "没有可用的 GTK 书签。")
             })
         };
         let row_for = |path: &Path| {

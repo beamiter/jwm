@@ -50,7 +50,11 @@ pub(super) fn install(
             };
             let snapshot = if save {
                 let browser = state.borrow();
-                if browser.dialog_open || browser.pending.is_some() || browser.parent.is_none() {
+                if browser.dialog_open
+                    || browser.pending.is_some()
+                    || browser.remote_pending.is_some()
+                    || (browser.parent.is_none() && browser.tabs.active().remote.is_none())
+                {
                     status.set_text("目录尚未就绪，暂不能保存标签页。");
                     return;
                 }

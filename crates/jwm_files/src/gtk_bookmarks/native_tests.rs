@@ -221,9 +221,15 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
         .create(config.join("gtk-3.0"))
         .unwrap();
     let file = config.join("gtk-3.0/bookmarks");
-    let before = b"file:///chosen Original\nsmb://server/keep Remote\n";
-    fs::write(&file, before).unwrap();
-    let pane = super::install(config.clone(), |_| panic!("editing must not navigate"));
+    let remote_source = "ssh://server/keep%20raw Remote\nsmb://server/keep Unsupported\n";
+    let before = format!("file:///chosen Original\n{remote_source}");
+    fs::write(&file, &before).unwrap();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let pane =
+        super::install_with_remote(config.clone(), |_| panic!("editing must not navigate"), {
+            let opened = opened.clone();
+            move |location| opened.borrow_mut().push(location.uri())
+        });
     let window = gtk::Window::builder().child(&pane).build();
     window.present();
     pane.set_expanded(true);
@@ -236,17 +242,24 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
         }
         all
     }
-    let row = || {
+    let find_row = |address: &str| {
         widgets(pane.upcast_ref()).into_iter().find_map(|widget| {
             let button = widget.downcast::<gtk::Button>().ok()?;
-            (button.widget_name() == "jwm-files-gtk-bookmark-row").then_some(button)
+            (button.widget_name() == "jwm-files-gtk-bookmark-row"
+                && button.tooltip_text().as_deref() == Some(address))
+            .then_some(button)
         })
     };
+    let row = || find_row("/chosen");
+    let remote = || find_row("sftp://server/keep%20raw");
     until(
-        || row().is_some_and(|row| row.is_mapped()),
-        "bookmark row mapped",
+        || row().is_some_and(|row| row.is_mapped()) && remote().is_some_and(|row| row.is_mapped()),
+        "local and remote bookmark rows mapped",
     );
-    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    let remote_row = remote().unwrap();
+    assert!(opened.borrow().is_empty());
+    super::assert_accessible(&remote_row, "Remote", "sftp://server/keep%20raw");
     for rename in [true, false] {
         let row = row().unwrap();
         let actions = widgets(row.upcast_ref());
@@ -295,9 +308,9 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
         }
         dialog.response(gtk::ResponseType::Accept);
         let expected = if rename {
-            "file:///chosen Updated 资料\nsmb://server/keep Remote\n"
+            format!("file:///chosen Updated 资料\n{remote_source}")
         } else {
-            "smb://server/keep Remote\n"
+            remote_source.into()
         };
         until(
             || fs::read(&file).is_ok_and(|bytes| bytes == expected.as_bytes()),
@@ -317,6 +330,11 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
         }
     }
     until(|| row().is_none(), "watcher removed exact local row");
+    assert_eq!(remote().unwrap(), remote_row);
+    assert!(opened.borrow().is_empty());
+    remote_row.emit_clicked();
+    assert_eq!(*opened.borrow(), ["sftp://server/keep%20raw"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), remote_source);
     pane.set_expanded(false);
     window.destroy();
     until(
