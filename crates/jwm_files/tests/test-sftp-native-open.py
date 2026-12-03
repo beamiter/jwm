@@ -300,6 +300,49 @@ class NativeFixtureContractTests(unittest.TestCase):
             native.control_socket_budget(Path(str(root) + "é"))
 
 
+class WaylandEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def trace(presses, *, close=True):
+        lines = [f"[123.000] wl_keyboard@42.key(7, 100, {code}, 1)" for code in presses]
+        if close:
+            lines.append("[123.010] xdg_toplevel@12.close()")
+        return "\n".join(lines)
+
+    def test_key_batches_require_fixed_wtype_order_and_control_modifier(self):
+        self.assertTrue(native.wayland_key_delivered(self.trace((1, 2, 3)), ("Escape", "Home")))
+        self.assertTrue(native.wayland_key_delivered(self.trace((2,)), ("Return",)))
+        self.assertFalse(native.wayland_key_delivered(self.trace((3, 2)), ("Escape", "Home")))
+        self.assertFalse(native.wayland_key_delivered(self.trace((1, 2, 2)), ("Return",)))
+        self.assertFalse(native.wayland_key_delivered(self.trace((2,)), ("ctrl+f",)))
+        modified = "[123.000] wl_keyboard@42.modifiers(7, 4, 0, 0, 0)\n" + self.trace((2,))
+        self.assertTrue(native.wayland_key_delivered(modified, ("ctrl+f",)))
+        released = self.trace((2,)).replace(", 2, 1)", ", 2, 0)")
+        self.assertFalse(native.wayland_key_delivered(released, ("space",)))
+
+    def test_requires_each_case_keys_and_one_native_close(self):
+        open_keys = [["ctrl+f"], ["Escape", "Home"], ["Return"]]
+        cancel_keys = open_keys + [["Tab"], ["space"]] + open_keys
+        for case, batches in (("open", open_keys), ("disconnect", open_keys), ("cancel", cancel_keys)):
+            self.assertTrue(native.verify_wayland_input(self.trace(()), case, batches)["xdg_toplevel_close"])
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace((), close=False), case, batches)
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace(()), case, batches + [["Return"]])
+        with self.assertRaises(AssertionError):
+            native.verify_wayland_input(self.trace(()), "cancel", [b for b in cancel_keys if b != ["space"]])
+
+    def test_window_selection_ignores_xwayland_and_other_pids(self):
+        exact = {"pid": 42, "app_id": "org.jwm.Files", "name": "JWM Files · real", "id": 2}
+        foreign = {**exact, "pid": 41, "id": 3}
+        wrong_app = {**exact, "app_id": None, "id": 4}
+        tree = {"nodes": [wrong_app], "floating_nodes": [foreign, exact]}
+        self.assertIs(native.sway_files_window(tree, 42), exact)
+        self.assertIsNone(native.sway_files_window(tree, 43))
+        tree["nodes"].append({**exact, "id": 5})
+        with self.assertRaises(AssertionError):
+            native.sway_files_window(tree, 42)
+
+
 class CancelFocusTests(unittest.TestCase):
     class Button:
         def __init__(self, name="取消打开", role="button", showing=True, focused=False):
