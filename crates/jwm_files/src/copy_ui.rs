@@ -2790,6 +2790,8 @@ pub(super) fn install(
         Some("恢复已保存标签页（Ctrl+Alt+R）"),
         Some("win.restore-tabs"),
     );
+    tabs.append(Some("保存所有文件窗口"), Some("win.save-workspace"));
+    tabs.append(Some("恢复已保存窗口"), Some("win.restore-workspace"));
 
     places.append(Some("在当前目录查找（Ctrl+F）"), Some("win.find-in-folder"));
     places.append(Some("查找子目录文件名"), Some("win.search-subdirectories"));

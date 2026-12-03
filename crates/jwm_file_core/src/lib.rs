@@ -201,9 +201,11 @@ pub use scan_worker::WatchNotice;
 pub use scan_worker::{ScanCommit, ScanId, ScanPreview, ScanReply, ScanWorker};
 #[cfg(target_os = "linux")]
 pub use session_state_file::{
-    FILES_TAB_STATE_CAP, FilesViewPreferencePatch, FilesViewPreferences,
-    open_files_operation_state_root, open_files_state_root, read_files_tab_state,
-    read_files_view_preferences, update_files_view_preferences, write_files_tab_state,
+    FILES_TAB_STATE_CAP, FILES_WORKSPACE_STATE_CAP, FILES_WORKSPACE_WINDOW_CAP,
+    FilesViewPreferencePatch, FilesViewPreferences, open_files_operation_state_root,
+    open_files_state_root, read_files_tab_state, read_files_view_preferences,
+    read_files_workspace_state, update_files_view_preferences, write_files_tab_state,
+    write_files_workspace_state,
 };
 #[cfg(target_os = "linux")]
 pub use terminal_handoff::{TerminalChildSetup, TerminalHandoff, TerminalLocator};

@@ -179,7 +179,7 @@ use tabs::{TabId, Tabs};
 use wake::{SignalOnDrop, Wake};
 
 const APP_ID: &str = "org.jwm.Files";
-const WINDOW_LIMIT: usize = 8;
+const WINDOW_LIMIT: usize = jwm_file_core::FILES_WORKSPACE_WINDOW_CAP;
 
 fn browser_title(path: &std::ffi::OsStr) -> String {
     format!("JWM Files · {}", jwm_file_core::display_native_name(path))
@@ -4345,6 +4345,12 @@ fn launch_directory(
     use browser_launch::LaunchLocation;
     let mut args = args.into_iter();
     let argument = args.next();
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--restore-workspace")) {
+        if args.next().is_some() {
+            return Err("--restore-workspace does not take a directory");
+        }
+        return Ok(LaunchLocation::RestoreWorkspace);
+    }
     if argument.as_deref() == Some(std::ffi::OsStr::new("--reveal")) {
         let path = cwd.join(args.next().ok_or("--reveal requires a local item path")?);
         if args.next().is_some() || path.file_name().is_none() {
@@ -4430,7 +4436,7 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --restore-workspace: {error}"
             );
             return glib::ExitCode::FAILURE;
         }

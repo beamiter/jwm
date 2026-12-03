@@ -1184,7 +1184,14 @@ This does not save selection, closed tabs, clipboard, navigation history,
 or other windows. If a saved directory is unavailable, its tab remains
 listed with the usual directory error and you can navigate to another.
 
-Files stores one private, atomically replaced record under
+Use **操作 → 标签页 → 保存所有文件窗口** to save the tabs, pins, and active tab
+of every Files window in the current session. **恢复已保存窗口** opens the
+saved group as additional windows when there is room for the complete group.
+Run `jwm-files --restore-workspace` after closing Files to restore a workspace
+that uses all eight window slots. The group is stored independently of the
+single-window save. Saving and restoring remain explicit actions.
+
+Files stores the private, atomically replaced records under
 `$XDG_STATE_HOME/jwm-files`, or `$HOME/.local/state/jwm-files`. A
 configured absolute state root must already exist and be privately owned
 and must not pass through a symlink. No default applications are changed.

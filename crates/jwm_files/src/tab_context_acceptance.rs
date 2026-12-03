@@ -486,7 +486,7 @@ fn native_pinned_tabs_preserve_view_group_close_and_saved_session() {
         || status.text() == "已保存此窗口的标签页。",
         "session save committed",
     );
-    let bytes = fs::read(record).unwrap();
+    let bytes = fs::read(&record).unwrap();
     assert!(bytes.starts_with(b"JWMFILE2\x03\x02\x02"));
     let saved = crate::saved_session::SavedTabs::decode(&bytes).unwrap();
     assert_eq!(
@@ -517,6 +517,68 @@ fn native_pinned_tabs_preserve_view_group_close_and_saved_session() {
         "restored active ordinary tab opens its exact directory",
     );
     restored.close();
+
+    crate::open_window(
+        &app,
+        &paths[2],
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let second = app
+        .windows()
+        .into_iter()
+        .find(|other| other != &window)
+        .unwrap();
+    let title = |path: &Path| crate::browser_title(path.as_os_str());
+    until(
+        || {
+            second.title().as_deref() == Some(title(&paths[2]).as_str())
+                && descendants(second.upcast_ref()).iter().any(|widget| {
+                    widget
+                        .downcast_ref::<gtk::ListView>()
+                        .and_then(|list| list.model())
+                        .is_some_and(|model| model.n_items() == 1)
+                })
+        },
+        "another window has loaded its own directory",
+    );
+    window_action("win.save-workspace");
+    until(
+        || status.text() == "已保存所有文件窗口的标签页。",
+        "both windows were saved in one record",
+    );
+    assert_eq!(fs::read(record).unwrap(), bytes);
+    let workspace = fs::read(scratch.join("jwm-files/workspace-v1")).unwrap();
+    let saved_windows = crate::saved_session::decode_workspace(&workspace).unwrap();
+    assert_eq!(saved_windows.len(), 2);
+    assert_eq!(saved_windows[0].paths, [paths[2].clone()]);
+    assert_eq!(saved_windows[1], saved);
+
+    second.close();
+    window_action("win.restore-workspace");
+    until(
+        || {
+            let additional = app.windows().into_iter().filter(|other| other != &window);
+            let titles = additional
+                .filter_map(|window| window.title())
+                .collect::<Vec<_>>();
+            titles.iter().any(|text| text.as_str() == title(&paths[2]))
+                && titles.iter().any(|text| text.as_str() == title(&paths[3]))
+        },
+        "both saved windows opened as a group without replacing the current window",
+    );
+    for restored in app.windows().into_iter().filter(|other| other != &window) {
+        if restored.title().as_deref() == Some(title(&paths[3]).as_str()) {
+            let tabs = visible_tabs(&restored);
+            assert_eq!(
+                tabs.iter().map(pinned).collect::<Vec<_>>(),
+                [true, true, false]
+            );
+            assert!(tabs[2].has_css_class("suggested-action"));
+        }
+        restored.close();
+    }
     window.close();
     println!(
         "GTK4 pinned tabs: exact menu scoping, close protection and raw-path save/restore verified"

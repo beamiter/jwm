@@ -1,6 +1,6 @@
 //! Bounded, lossless snapshot of one Files window's open tabs.
 use crate::{native_path::ADDRESS_URI_LIMIT, remote_location::RemoteLocation};
-use jwm_file_core::FILES_TAB_STATE_CAP;
+use jwm_file_core::{FILES_TAB_STATE_CAP, FILES_WORKSPACE_STATE_CAP, FILES_WORKSPACE_WINDOW_CAP};
 use std::{
     io::{self, ErrorKind},
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -10,6 +10,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"JWMFILE1";
 const PINNED_MAGIC: &[u8; 8] = b"JWMFILE2";
 const REMOTE_MAGIC: &[u8; 8] = b"JWMFILE3";
+const WORKSPACE_MAGIC: &[u8; 8] = b"JWMWORK1";
 // The version-three length word reserves its high bit for remote URI tokens.
 const REMOTE_ENTRY: u16 = 1 << 15;
 const MAX_PATH_BYTES: usize = 4096;
@@ -154,9 +155,73 @@ impl SavedTabs {
     }
 }
 
+pub(super) fn encode_workspace(windows: &[SavedTabs]) -> io::Result<Vec<u8>> {
+    if windows.is_empty() || windows.len() > FILES_WORKSPACE_WINDOW_CAP {
+        return Err(invalid());
+    }
+    let mut output = WORKSPACE_MAGIC.to_vec();
+    output.push(windows.len() as u8);
+    for window in windows {
+        let tabs = window.encode()?;
+        output.extend_from_slice(&(tabs.len() as u32).to_le_bytes());
+        output.extend(tabs);
+    }
+    Ok(output)
+}
+
+pub(super) fn decode_workspace(bytes: &[u8]) -> io::Result<Vec<SavedTabs>> {
+    if bytes.len() > FILES_WORKSPACE_STATE_CAP {
+        return Err(invalid());
+    }
+    let (&count, mut rest) = bytes
+        .strip_prefix(WORKSPACE_MAGIC)
+        .and_then(|bytes| bytes.split_first())
+        .ok_or_else(invalid)?;
+    let count = usize::from(count);
+    if count == 0 || count > FILES_WORKSPACE_WINDOW_CAP {
+        return Err(invalid());
+    }
+    let mut windows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (length, tail) = rest.split_at_checked(4).ok_or_else(invalid)?;
+        let length = u32::from_le_bytes(length.try_into().map_err(|_| invalid())?) as usize;
+        let (tabs, tail) = tail.split_at_checked(length).ok_or_else(invalid)?;
+        windows.push(SavedTabs::decode(tabs)?);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    Ok(windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_preserves_window_order_and_rejects_partial_or_extra_records() {
+        let windows = vec![
+            SavedTabs {
+                paths: vec![PathBuf::from(std::ffi::OsString::from_vec(
+                    b"/work/\xff".to_vec(),
+                ))],
+                active: 0,
+                pinned: 0,
+            },
+            SavedTabs {
+                paths: vec![PathBuf::from("/projects"), PathBuf::from("/tmp")],
+                active: 1,
+                pinned: 1,
+            },
+        ];
+        let mut encoded = encode_workspace(&windows).unwrap();
+        assert_eq!(decode_workspace(&encoded).unwrap(), windows);
+        assert!(decode_workspace(&encoded[..encoded.len() - 1]).is_err());
+        assert!(SavedTabs::decode(&encoded).is_err());
+        encoded.push(0);
+        assert!(decode_workspace(&encoded).is_err());
+    }
 
     #[test]
     fn unpinned_sessions_preserve_exact_version_one_bytes() {

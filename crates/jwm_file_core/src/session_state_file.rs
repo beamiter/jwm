@@ -16,8 +16,12 @@ use std::{
 
 const DIRECTORY: &str = "jwm-files";
 const RECORD: &str = "tabs-v1";
+const WORKSPACE_RECORD: &str = "workspace-v1";
 const VIEW_RECORD: &str = "view-preferences-v1";
 pub const FILES_TAB_STATE_CAP: usize = 8 + 3 + 16 * (2 + 4096);
+pub const FILES_WORKSPACE_WINDOW_CAP: usize = 8;
+pub const FILES_WORKSPACE_STATE_CAP: usize =
+    9 + FILES_WORKSPACE_WINDOW_CAP * (4 + FILES_TAB_STATE_CAP);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,10 +244,6 @@ fn open_private(base: &DirectoryHandle, ensure: bool) -> io::Result<OwnedFd> {
     Ok(dir)
 }
 
-fn validate_record(dir: &OwnedFd) -> io::Result<OwnedFd> {
-    validate_named_record(dir, RECORD)
-}
-
 fn validate_named_record(dir: &OwnedFd, record: &str) -> io::Result<OwnedFd> {
     // O_PATH establishes type before any data open. It cannot block on a FIFO
     // and doesn't run a device open hook. NOFOLLOW pins, but rejects, a link.
@@ -269,6 +269,11 @@ fn validate_named_record(dir: &OwnedFd, record: &str) -> io::Result<OwnedFd> {
 pub fn read_files_tab_state(base: &DirectoryHandle) -> io::Result<Vec<u8>> {
     let dir = open_private(base, false)?;
     read_record(&dir, RECORD, FILES_TAB_STATE_CAP)
+}
+
+pub fn read_files_workspace_state(base: &DirectoryHandle) -> io::Result<Vec<u8>> {
+    let dir = open_private(base, false)?;
+    read_record(&dir, WORKSPACE_RECORD, FILES_WORKSPACE_STATE_CAP)
 }
 
 fn read_record(dir: &OwnedFd, record: &str, cap: usize) -> io::Result<Vec<u8>> {
@@ -387,19 +392,32 @@ impl Drop for TempFile<'_> {
 /// Persist only an explicitly encoded snapshot. On an error after rename,
 /// durability is uncertain; callers should not say the former file survived.
 pub fn write_files_tab_state(base: &DirectoryHandle, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() || bytes.len() > FILES_TAB_STATE_CAP {
+    write_session_state(base, RECORD, FILES_TAB_STATE_CAP, bytes)
+}
+
+pub fn write_files_workspace_state(base: &DirectoryHandle, bytes: &[u8]) -> io::Result<()> {
+    write_session_state(base, WORKSPACE_RECORD, FILES_WORKSPACE_STATE_CAP, bytes)
+}
+
+fn write_session_state(
+    base: &DirectoryHandle,
+    record: &str,
+    cap: usize,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > cap {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "invalid Files session state size",
         ));
     }
     let dir = open_private(base, true)?;
-    match validate_record(&dir) {
+    match validate_named_record(&dir, record) {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    write_record(&dir, RECORD, bytes)
+    write_record(&dir, record, bytes)
 }
 
 fn write_record(dir: &OwnedFd, record: &str, bytes: &[u8]) -> io::Result<()> {

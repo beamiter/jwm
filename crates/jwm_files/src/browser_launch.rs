@@ -3,7 +3,7 @@ use crate::file_manager_bus::{self, JwmSession, SessionController};
 use crate::remote_location::RemoteLocation;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     rc::Rc,
@@ -12,10 +12,12 @@ use std::{
 const DIFFERENT_DISPLAY: glib::ExitCode = glib::ExitCode::new(3);
 const WINDOW_LIMIT_REACHED: glib::ExitCode = glib::ExitCode::new(4);
 const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
+const WORKSPACE_RESTORE_FAILED: glib::ExitCode = glib::ExitCode::new(6);
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
     Reveal(&'a Path),
+    RestoreWorkspace,
     Remote(RemoteLocation),
     Session { pid: u32, started: u64 },
 }
@@ -24,6 +26,7 @@ enum LaunchRequest<'a> {
 pub(super) enum LaunchLocation {
     Native(PathBuf),
     Reveal(PathBuf),
+    RestoreWorkspace,
     Remote(RemoteLocation),
 }
 
@@ -39,6 +42,13 @@ impl LaunchLocation {
             Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
             Self::Reveal(path) => {
                 reveal(app, &path, home, special, copy_buffer);
+            }
+            Self::RestoreWorkspace => {
+                crate::session_ui::restore_workspace(app, home, special, copy_buffer, |result| {
+                    if let Err(error) = result {
+                        eprintln!("{error}");
+                    }
+                });
             }
             Self::Remote(location) => crate::open_window_with_tabs(
                 app,
@@ -61,6 +71,9 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
             if verb == OsStr::new("--reveal") && Path::new(path).is_absolute() =>
         {
             Some((LaunchRequest::Reveal(Path::new(path)), &arguments[2..]))
+        }
+        [verb, _, _, _] if verb == OsStr::new("--restore-workspace") => {
+            Some((LaunchRequest::RestoreWorkspace, &arguments[1..]))
         }
         [verb, uri, _, _, _] if verb == OsStr::new("--remote-directory") => {
             let location = RemoteLocation::parse(uri.to_str()?)?.ok()?;
@@ -155,6 +168,9 @@ pub(super) fn run(
             LaunchLocation::Reveal(path) => {
                 args.extend([OsString::from("--reveal"), path.into_os_string()]);
             }
+            LaunchLocation::RestoreWorkspace => {
+                args.push(OsString::from("--restore-workspace"));
+            }
             LaunchLocation::Remote(location) => {
                 args.extend([OsString::from("--remote-directory"), location.uri().into()]);
             }
@@ -186,6 +202,9 @@ pub(super) fn run(
             crate::WINDOW_LIMIT
         );
     }
+    if result == WORKSPACE_RESTORE_FAILED {
+        eprintln!("JWM Files could not restore the saved workspace.");
+    }
     result
 }
 
@@ -209,6 +228,8 @@ fn run_on_display(
         }
     });
     let (home, special, scope) = (home.to_path_buf(), special.to_vec(), scope.clone());
+    let local_restore_failed = Rc::new(Cell::new(false));
+    let restore_failed = Rc::clone(&local_restore_failed);
     app.connect_command_line(move |app, command| {
         // The sender resolved relative paths against its own cwd before
         // releasing that directory. GApplication forwards native byte strings.
@@ -232,6 +253,28 @@ fn run_on_display(
                 crate::open_window(app, path, &home, &special, &copy_buffer);
             }
             LaunchRequest::Reveal(path) => return reveal(app, path, &home, &special, &copy_buffer),
+            LaunchRequest::RestoreWorkspace => {
+                let command = command.clone();
+                let restore_failed = Rc::clone(&restore_failed);
+                crate::session_ui::restore_workspace(
+                    app,
+                    &home,
+                    &special,
+                    &copy_buffer,
+                    move |result| {
+                        if let Err(error) = result {
+                            eprintln!("{error}");
+                            if command.is_remote() {
+                                command.set_exit_code(WORKSPACE_RESTORE_FAILED);
+                            } else {
+                                // GApplication captures the local exit code before
+                                // the asynchronous workspace read finishes.
+                                restore_failed.set(true);
+                            }
+                        }
+                    },
+                );
+            }
             LaunchRequest::Remote(location) => {
                 if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
                     return WINDOW_LIMIT_REACHED;
@@ -270,7 +313,12 @@ fn run_on_display(
             window.present();
         }
     });
-    app.run_with_args_os(args)
+    let result = app.run_with_args_os(args);
+    if local_restore_failed.get() {
+        WORKSPACE_RESTORE_FAILED
+    } else {
+        result
+    }
 }
 
 #[cfg(test)]
