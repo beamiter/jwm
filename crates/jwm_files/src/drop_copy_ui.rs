@@ -1,5 +1,7 @@
 //! Exact local drags with standard URI export for other applications (COPY only).
-use crate::{Shared, copy_ui, selection::PrimarySelectionExt, trash_ui};
+use crate::{
+    Shared, copy_ui, remote_upload::SelectedSource, selection::PrimarySelectionExt, trash_ui,
+};
 use gtk::{gdk, glib, prelude::*};
 use gtk4 as gtk;
 use jwm_file_core::{FileEntry, FileKind};
@@ -112,6 +114,23 @@ fn is_ours(offer: &Offer, drag: &gdk::Drag) -> bool {
 
 pub(super) fn is_active_drag(drag: &gdk::Drag) -> bool {
     ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|offer| is_ours(offer, drag)))
+}
+
+pub(super) fn upload_source(drag: &gdk::Drag) -> Option<Result<SelectedSource, &'static str>> {
+    ACTIVE.with_borrow(|active| {
+        let offer = active.as_ref().filter(|offer| is_ours(offer, drag))?;
+        let pending = &offer.pending;
+        let source = &pending.source;
+        Some(if pending.kind == FileKind::Regular {
+            Ok(SelectedSource::observed(
+                source.path.join(&source.name),
+                source.parent.identity(),
+                source.identity,
+            ))
+        } else {
+            Err("请拖入要上传的本地普通文件。")
+        })
+    })
 }
 
 fn clear(drag: &gdk::Drag) {

@@ -4,6 +4,11 @@ use crate::{
     context_scope::Scope,
     copy_operations::{self, CopyFailure, ReversalScope},
     navigation::PublishedEntry,
+    remote_clipboard,
+    remote_download_ui::Downloader,
+    remote_upload::SelectedSource,
+    remote_workspace::Workspace,
+    remote_write_ui::{COPY_BEFORE_UPLOAD, Writer},
     row_model::FileRowModel,
     selection::{self, ObservedSelection, PrimarySelectionExt},
     system_transfer,
@@ -404,6 +409,88 @@ fn paste(
         });
     } else {
         notice(status, "请先复制或剪切要粘贴的项目。");
+    }
+}
+
+fn observed_uploads(buffer: &CopyBuffer) -> Option<Result<Vec<SelectedSource>, &'static str>> {
+    let stored = buffer.borrow();
+    Some(match stored.as_ref()? {
+        StoredCopy::Single(source) => Ok(vec![SelectedSource::observed(
+            source.path.join(&source.name),
+            source.parent.identity(),
+            source.identity,
+        )]),
+        StoredCopy::Batch(source) => Ok(source
+            .files
+            .iter()
+            .map(|(name, identity)| {
+                SelectedSource::observed(
+                    source.path.join(name),
+                    source.parent.identity(),
+                    *identity,
+                )
+            })
+            .collect()),
+        StoredCopy::Selection(source, SelectionIntent::Copy)
+            if source.rows.iter().all(|row| row.kind == FileKind::Regular) =>
+        {
+            Ok(source
+                .rows
+                .iter()
+                .map(|row| {
+                    SelectedSource::observed(
+                        source.path.join(&row.name),
+                        source.parent.identity(),
+                        row.identity,
+                    )
+                })
+                .collect())
+        }
+        StoredCopy::Cut(..) | StoredCopy::Selection(_, SelectionIntent::Cut) => {
+            Err(COPY_BEFORE_UPLOAD)
+        }
+        StoredCopy::Tree(_) | StoredCopy::Selection(_, SelectionIntent::Copy) => {
+            Err("请选择要上传的本地普通文件。")
+        }
+    })
+}
+
+fn paste_files(
+    window: &gtk::ApplicationWindow,
+    state: &Shared,
+    buffer: &CopyBuffer,
+    status: &gtk::Label,
+    remote: &Workspace,
+    writer: &Rc<Writer>,
+    downloader: &Rc<Downloader>,
+) {
+    let clipboard = window.clipboard();
+    let remote_sources = remote_clipboard::sources(&clipboard);
+    if remote.location().is_some() {
+        if remote_sources.is_some() {
+            notice(status, "请切换到要保存文件的本地目录。");
+        } else {
+            let native = system_transfer::owns(&clipboard)
+                .then(|| observed_uploads(buffer))
+                .flatten();
+            writer.paste_upload(&clipboard, native);
+        }
+    } else if let Some(sources) = remote_sources {
+        let destination = {
+            let browser = state.borrow();
+            browser
+                .parent
+                .as_ref()
+                .filter(|_| browser.pending.is_none() && !browser.dialog_open)
+                .map(|parent| (browser.path().clone(), parent.identity()))
+        };
+        if let Some((directory, identity)) = destination {
+            downloader.paste_into(sources.to_vec(), directory, identity);
+        } else {
+            notice(status, "请先打开要保存文件的本地目录。");
+        }
+    } else {
+        paste(window, state, buffer, status, PasteMode::Main);
     }
 }
 
@@ -2643,6 +2730,13 @@ fn many_job(
     }
 }
 
+pub(super) struct Panes<'a> {
+    pub(super) local: &'a gtk::Stack,
+    pub(super) remote: &'a Rc<Workspace>,
+    pub(super) writer: &'a Rc<Writer>,
+    pub(super) downloader: &'a Rc<Downloader>,
+}
+
 pub(super) fn install(
     window: &gtk::ApplicationWindow,
     menu_button: &gtk::MenuButton,
@@ -2650,7 +2744,12 @@ pub(super) fn install(
     buffer: &CopyBuffer,
     selection: &gtk::MultiSelection,
     status: &gtk::Label,
-    primary: &gtk::Stack,
+    Panes {
+        local,
+        remote,
+        writer,
+        downloader,
+    }: Panes<'_>,
 ) {
     let menu = gio::Menu::new();
     let files = gio::Menu::new();
@@ -2735,12 +2834,19 @@ pub(super) fn install(
             selection.clone(),
             status.clone(),
         );
+        let (remote, writer, downloader) = (remote.clone(), writer.clone(), downloader.clone());
         let weak_window = window.downgrade();
         action.connect_activate(move |action, _| {
             let Some(window) = weak_window.upgrade() else {
                 return;
             };
             match action.name().as_str() {
+                "copy-file" if remote.location().is_some() => {
+                    if remote.copy_files(&window.clipboard()) {
+                        buffer.take();
+                        sync_cut_visuals(&buffer);
+                    }
+                }
                 "copy-file" => stash(
                     &window,
                     &state,
@@ -2761,8 +2867,19 @@ pub(super) fn install(
                     &status,
                     SelectionIntent::Cut,
                 ),
+                "copy-item-path" if remote.location().is_some() => {
+                    remote.copy_address(&window.clipboard());
+                }
                 "copy-item-path" => copy_path(&window, &state, selection.selected(), &status),
-                "paste-file" => paste(&window, &state, &buffer, &status, PasteMode::Main),
+                "paste-file" => paste_files(
+                    &window,
+                    &state,
+                    &buffer,
+                    &status,
+                    &remote,
+                    &writer,
+                    &downloader,
+                ),
                 "paste-as-copy" => paste(&window, &state, &buffer, &status, PasteMode::Sibling),
                 "paste-with-record" => paste(&window, &state, &buffer, &status, PasteMode::Managed),
                 _ => {
@@ -2825,7 +2942,8 @@ pub(super) fn install(
     keys.set_property("name", "jwm-files-file-shortcuts");
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak_window = window.downgrade();
-    let primary = primary.downgrade();
+    let primary = local.downgrade();
+    let remote_pane = remote.pane().downgrade();
     let buffer = buffer.clone();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         use gtk::gdk::{Key, ModifierType};
@@ -2883,7 +3001,10 @@ pub(super) fn install(
             }
             in_primary |= primary
                 .as_ref()
-                .is_some_and(|pane| pane.upcast_ref::<gtk::Widget>() == &widget);
+                .is_some_and(|pane| pane.upcast_ref::<gtk::Widget>() == &widget)
+                || remote_pane
+                    .upgrade()
+                    .is_some_and(|pane| pane.upcast_ref::<gtk::Widget>() == &widget);
             focused = widget.parent();
         }
         if needs_primary && !in_primary {

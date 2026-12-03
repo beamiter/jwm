@@ -5,18 +5,22 @@ use crate::{
     remote_location::RemoteLocation,
     remote_ssh,
     remote_transfer::{Details, Progress, Report},
-    remote_workspace,
+    remote_upload::SelectedSource,
+    remote_workspace::{self, UploadDestination},
+    system_transfer,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::OsStr,
     path::PathBuf,
     rc::{Rc, Weak},
 };
 
+pub(super) const COPY_BEFORE_UPLOAD: &str = "请先复制要上传的本地文件（Ctrl+C）。";
+
 struct Upload {
-    source: PathBuf,
+    source: SelectedSource,
     target: RemoteLocation,
 }
 
@@ -42,6 +46,7 @@ pub(super) struct Writer {
     dismiss: gtk::Button,
     pending: RefCell<Option<gio::Cancellable>>,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
+    reading_clipboard: Cell<bool>,
     upload_folder: RefCell<Option<PathBuf>>,
 }
 
@@ -88,6 +93,7 @@ impl Writer {
             dismiss,
             pending: RefCell::new(None),
             chooser: RefCell::new(None),
+            reading_clipboard: Cell::new(false),
             upload_folder: RefCell::new(None),
         });
         writer.cancel.connect_clicked({
@@ -116,6 +122,31 @@ impl Writer {
             move |_, _| writer.choose_upload()
         });
         window.add_action(&upload);
+        if crate::drop_copy_ui::available() {
+            system_transfer::install_upload_drop(
+                remote.pane(),
+                {
+                    let writer = Rc::downgrade(&writer);
+                    move || writer.upgrade()?.capture_upload()
+                },
+                {
+                    let writer = Rc::downgrade(&writer);
+                    move |target, sources| {
+                        writer
+                            .upgrade()
+                            .is_some_and(|writer| writer.upload_into(target, sources))
+                    }
+                },
+                {
+                    let writer = Rc::downgrade(&writer);
+                    move |target, error| {
+                        if let Some(writer) = writer.upgrade() {
+                            writer.upload_error(&target, error);
+                        }
+                    }
+                },
+            );
+        }
         window.connect_destroy({
             let weak = Rc::downgrade(&writer);
             move |_| {
@@ -154,11 +185,99 @@ impl Writer {
         Some((window, parent))
     }
 
+    fn upload_busy(&self) -> bool {
+        self.pending.borrow().is_some()
+            || self.chooser.borrow().is_some()
+            || self.reading_clipboard.get()
+    }
+
+    fn capture_upload(&self) -> Option<UploadDestination> {
+        if self.upload_busy() {
+            return None;
+        }
+        self.remote.upgrade()?.capture_upload()
+    }
+
+    fn upload_error(&self, target: &UploadDestination, message: &str) {
+        if self
+            .remote
+            .upgrade()
+            .and_then(|view| view.capture_upload())
+            .as_ref()
+            == Some(target)
+        {
+            self.notice(message);
+        }
+    }
+
+    pub(super) fn paste_upload(
+        self: &Rc<Self>,
+        clipboard: &gtk::gdk::Clipboard,
+        native: Option<Result<Vec<SelectedSource>, &'static str>>,
+    ) {
+        if self.upload_busy() {
+            self.notice("请等待当前远程操作完成。");
+            return;
+        }
+        let Some(target) = self.capture_upload() else {
+            self.notice("请等待远程目标文件夹加载完成。");
+            return;
+        };
+        if let Some(native) = native {
+            match native {
+                Ok(sources) => {
+                    self.upload_into(target, sources);
+                }
+                Err(error) => self.notice(error),
+            }
+            return;
+        }
+        if !system_transfer::has_files(clipboard) {
+            self.notice("请先复制要上传的本地文件。");
+            return;
+        }
+        self.reading_clipboard.set(true);
+        let read = system_transfer::read(clipboard);
+        let writer = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = read.await;
+            let Some(writer) = writer.upgrade() else {
+                return;
+            };
+            writer.reading_clipboard.set(false);
+            match result {
+                Ok(transfer) if transfer.cut => writer.upload_error(&target, COPY_BEFORE_UPLOAD),
+                Ok(transfer) => {
+                    writer.upload_into(
+                        target,
+                        transfer
+                            .paths
+                            .into_iter()
+                            .map(SelectedSource::new)
+                            .collect(),
+                    );
+                }
+                Err(error) => writer.upload_error(&target, &error),
+            }
+        });
+    }
+
+    fn upload_into(
+        self: &Rc<Self>,
+        target: UploadDestination,
+        sources: Vec<SelectedSource>,
+    ) -> bool {
+        if self.capture_upload().as_ref() != Some(&target) {
+            return false;
+        }
+        self.submit_uploads(target.location().clone(), sources)
+    }
+
     fn choose_upload(self: &Rc<Self>) {
         let Some((window, parent)) = self.ready() else {
             return;
         };
-        if self.chooser.borrow().is_some() {
+        if self.upload_busy() {
             return;
         }
         let chooser = gtk::FileChooserNative::builder()
@@ -192,20 +311,39 @@ impl Writer {
     }
 
     fn submit_selection(self: &Rc<Self>, parent: RemoteLocation, files: &gio::ListModel) {
-        let uploads = (0..files.n_items())
+        let sources = (0..files.n_items())
             .map(|index| {
                 let source = files.item(index)?.downcast::<gio::File>().ok()?.path()?;
-                let target = parent.child(source.file_name()?)?;
+                Some(SelectedSource::new(source))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(sources) = sources.filter(|files| !files.is_empty()) else {
+            self.notice("请选择名称有效的本地文件。");
+            return;
+        };
+        let folder = sources[0].path().parent().map(PathBuf::from);
+        if self.submit_uploads(parent, sources) {
+            self.upload_folder.replace(folder);
+        }
+    }
+
+    fn submit_uploads(
+        self: &Rc<Self>,
+        parent: RemoteLocation,
+        sources: Vec<SelectedSource>,
+    ) -> bool {
+        let uploads = sources
+            .into_iter()
+            .map(|source| {
+                let target = parent.child(source.path().file_name()?)?;
                 Some(Upload { source, target })
             })
             .collect::<Option<Vec<_>>>();
         let Some(uploads) = uploads.filter(|files| !files.is_empty()) else {
             self.notice("请选择名称有效的本地文件。");
-            return;
+            return false;
         };
-        self.upload_folder
-            .replace(uploads[0].source.parent().map(PathBuf::from));
-        self.submit(parent, Write::Upload(uploads));
+        self.submit(parent, Write::Upload(uploads))
     }
 
     pub(super) fn create_directory(self: &Rc<Self>) {
@@ -266,25 +404,22 @@ impl Writer {
         entry.grab_focus();
     }
 
-    fn submit(self: &Rc<Self>, parent: RemoteLocation, operation: Write) {
+    fn submit(self: &Rc<Self>, parent: RemoteLocation, operation: Write) -> bool {
         let Some((window, current)) = self.ready() else {
-            return;
+            return false;
         };
         if current != parent {
             self.notice("远程目录已变化，请重新选择目标。");
-            return;
+            return false;
         }
         let lease = match &operation {
             Write::Upload(uploads) => {
-                let paths: Vec<_> = uploads
-                    .iter()
-                    .map(|upload| upload.source.as_path())
-                    .collect();
+                let paths: Vec<_> = uploads.iter().map(|upload| upload.source.path()).collect();
                 match device_release::hold_transfer(&paths) {
                     Ok(lease) => Some(lease),
                     Err(error) => {
                         self.notice(error);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -314,6 +449,7 @@ impl Writer {
             }
             drop(hold);
         });
+        true
     }
 
     async fn upload(&self, uploads: Vec<Upload>, cancel: &gio::Cancellable) -> Outcome {
@@ -323,7 +459,7 @@ impl Writer {
             if cancel.is_cancelled() {
                 break;
             }
-            let name = source.file_name().expect("validated upload source");
+            let name = source.path().file_name().expect("validated upload source");
             let address = target.uri();
             if total == 1 {
                 self.notice(&format!("正在上传文件… {address}"));

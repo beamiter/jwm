@@ -77,6 +77,7 @@ mod recent_content_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod recent_tabs_acceptance;
 mod recently_closed_menu;
+mod remote_clipboard;
 mod remote_connect_ui;
 mod remote_docker;
 mod remote_download;
@@ -2233,15 +2234,6 @@ fn open_window_for_tabs(
         drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
         drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, grid_rows);
     }
-    copy_ui::install(
-        &window,
-        &file_actions,
-        &state,
-        copy_buffer,
-        &selection,
-        &copy_status,
-        &views,
-    );
     let breadcrumb = breadcrumb::Breadcrumb::with_new_tab(
         {
             let (state, address, status) = (state.clone(), address.clone(), status.clone());
@@ -2281,6 +2273,20 @@ fn open_window_for_tabs(
         },
     );
     let remote_writer = remote_write_ui::Writer::install(&window, &footer, &remote);
+    copy_ui::install(
+        &window,
+        &file_actions,
+        &state,
+        copy_buffer,
+        &selection,
+        &copy_status,
+        copy_ui::Panes {
+            local: &views,
+            remote: &remote,
+            writer: &remote_writer,
+            downloader: &remote_downloader,
+        },
+    );
     sidebar.insert_child_after(&remote.connection_button(), sidebar.first_child().as_ref());
     let bookmarks = gtk_bookmarks::install_with_remote(
         glib::user_config_dir(),

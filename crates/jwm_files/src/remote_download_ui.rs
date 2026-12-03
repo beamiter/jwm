@@ -2,14 +2,16 @@
 
 use crate::{
     device_release, remote_docker,
+    remote_download::Target,
     remote_location::RemoteLocation,
     remote_ssh,
     remote_transfer::{Details, Progress, Report},
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_file_core::FileIdentity;
 use std::{cell::RefCell, ffi::OsString, path::PathBuf, rc::Rc};
 
-type DownloadSource = (RemoteLocation, OsString, Option<u64>);
+pub(super) type DownloadSource = (RemoteLocation, OsString, Option<u64>);
 
 pub(super) struct Downloader {
     window: glib::WeakRef<gtk::ApplicationWindow>,
@@ -141,7 +143,7 @@ impl Downloader {
                         } else if let Some(directory) = chooser.file().and_then(|file| file.path())
                         {
                             this.folder.replace(Some(directory.clone()));
-                            this.download(sources, directory);
+                            this.download(sources, directory, None);
                         } else {
                             this.notice("请选择一个本地下载目录。");
                         }
@@ -154,16 +156,37 @@ impl Downloader {
         chooser.show();
     }
 
-    fn download(self: &Rc<Self>, sources: Vec<DownloadSource>, directory: PathBuf) {
+    pub(super) fn paste_into(
+        self: &Rc<Self>,
+        sources: Vec<DownloadSource>,
+        directory: PathBuf,
+        identity: FileIdentity,
+    ) -> bool {
+        if self.pending.borrow().is_some() || self.chooser.borrow().is_some() {
+            self.notice("请等待此窗口的当前下载操作结束。");
+            return false;
+        }
+        self.download(sources, directory, Some(identity))
+    }
+
+    fn download(
+        self: &Rc<Self>,
+        sources: Vec<DownloadSource>,
+        directory: PathBuf,
+        identity: Option<FileIdentity>,
+    ) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
         let Some(window) = self.window.upgrade() else {
-            return;
+            return false;
         };
         let hold = window.application().map(|app| app.hold());
         let lease = match device_release::hold_transfer(&[&directory]) {
             Ok(lease) => lease,
             Err(error) => {
                 self.notice(error);
-                return;
+                return false;
             }
         };
         let cancel = gio::Cancellable::new();
@@ -181,6 +204,10 @@ impl Downloader {
                 }
                 let uri = source.uri();
                 let path = directory.join(&name);
+                let target = match identity {
+                    Some(identity) => Target::observed(path, identity),
+                    None => Target::new(path),
+                };
                 if total == 1 {
                     this.set_status(&format!("正在下载 {uri}…"));
                 } else {
@@ -190,10 +217,10 @@ impl Downloader {
                 let monitor = progress.monitor(&this.progress);
                 let result = match &source {
                     RemoteLocation::Sftp { .. } => {
-                        remote_ssh::download(&uri, &path, &cancel, &progress).await
+                        remote_ssh::download(&uri, &target, &cancel, &progress).await
                     }
                     RemoteLocation::Docker(location) => {
-                        remote_docker::download(location, &path, &cancel, &progress).await
+                        remote_docker::download(location, &target, &cancel, &progress).await
                     }
                 };
                 drop(monitor);
@@ -201,7 +228,7 @@ impl Downloader {
                     single_status = Some(match &result {
                         Ok(()) => format!(
                             "已下载到 {}",
-                            jwm_file_core::display_native_name(path.as_os_str())
+                            jwm_file_core::display_native_name(target.path().as_os_str())
                         ),
                         Err(error) => format!("无法下载远程文件：{error}"),
                     });
@@ -230,6 +257,7 @@ impl Downloader {
             }
             drop(hold);
         });
+        true
     }
 
     fn set_status(&self, text: &str) {

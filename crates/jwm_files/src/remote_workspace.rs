@@ -1,5 +1,6 @@
 use crate::{
     Shared, TabId, remote_docker,
+    remote_download_ui::DownloadSource,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_row_model::Snapshot,
     remote_ssh,
@@ -21,6 +22,18 @@ const CACHE_BYTES: usize = 24 * 1024 * 1024;
 struct ViewKey {
     tab: TabId,
     location: RemoteLocation,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct UploadDestination {
+    key: ViewKey,
+    epoch: u64,
+}
+
+impl UploadDestination {
+    pub(super) fn location(&self) -> &RemoteLocation {
+        &self.key.location
+    }
 }
 
 impl ViewKey {
@@ -136,7 +149,9 @@ impl Workspace {
         commands.set_margin_top(6);
         let copy = gtk::Button::with_label("复制地址");
         let download = gtk::Button::with_label("下载选中文件…");
+        download.set_tooltip_text(Some("选择保存位置，也可按 Ctrl+C 后粘贴到本地目录"));
         let upload = gtk::Button::with_label("上传文件…");
+        upload.set_tooltip_text(Some("选择本地文件，也可拖入文件或按 Ctrl+V 粘贴"));
         upload.set_action_name(Some("win.remote-upload"));
         let create = gtk::Button::with_label("新建文件夹…");
         create.set_action_name(Some("win.new-folder"));
@@ -185,29 +200,8 @@ impl Workspace {
         copy.connect_clicked({
             let weak = Rc::downgrade(&this);
             move |button| {
-                if let Some(this) = weak.upgrade()
-                    && let Some(location) = this.location()
-                {
-                    let selected = this.view.selected_entries();
-                    if selected.is_empty() {
-                        button.clipboard().set_text(&location.uri());
-                        this.notice("已复制远程地址。");
-                        return;
-                    }
-                    let addresses = selected
-                        .iter()
-                        .map(|entry| location.child(&entry.name).map(|child| child.uri()))
-                        .collect::<Option<Vec<_>>>();
-                    if let Some(addresses) = addresses {
-                        button.clipboard().set_text(&addresses.join("\n"));
-                        if addresses.len() == 1 {
-                            this.notice("已复制远程地址。");
-                        } else {
-                            this.notice(&format!("已复制 {} 个远程地址。", addresses.len()));
-                        }
-                    } else {
-                        this.notice("选区中含有无法表示的远程地址。");
-                    }
+                if let Some(this) = weak.upgrade() {
+                    this.copy_address(&button.clipboard());
                 }
             }
         });
@@ -247,6 +241,74 @@ impl Workspace {
 
     pub(super) fn verified_location(&self) -> Option<RemoteLocation> {
         Some(self.verified_key()?.location)
+    }
+
+    pub(super) fn pane(&self) -> &gtk::Box {
+        &self.view.widget
+    }
+
+    pub(super) fn capture_upload(&self) -> Option<UploadDestination> {
+        let key = self.verified_key()?;
+        let epoch = self.state.upgrade()?.borrow().comparison_scan_epoch;
+        Some(UploadDestination { key, epoch })
+    }
+
+    pub(super) fn copy_address(&self, clipboard: &gtk::gdk::Clipboard) {
+        let Some(location) = self.location() else {
+            return;
+        };
+        let selected = self.view.selected_entries();
+        let addresses = selected
+            .iter()
+            .map(|entry| location.child(&entry.name).map(|child| child.uri()))
+            .collect::<Option<Vec<_>>>();
+        match addresses.as_deref() {
+            Some([]) => {
+                clipboard.set_text(&location.uri());
+                self.notice("已复制远程地址。");
+            }
+            Some([address]) => {
+                clipboard.set_text(address);
+                self.notice("已复制远程地址。");
+            }
+            Some(addresses) => {
+                clipboard.set_text(&addresses.join("\n"));
+                self.notice(&format!("已复制 {} 个远程地址。", addresses.len()));
+            }
+            None => self.notice("选区中含有无法表示的远程地址。"),
+        }
+    }
+
+    pub(super) fn copy_files(&self, clipboard: &gtk::gdk::Clipboard) -> bool {
+        let Some(key) = self.verified_key() else {
+            self.notice("请等待远程目录加载完成。");
+            return false;
+        };
+        if self.view.selected_count() > jwm_file_core::COPY_BATCH_LIMIT as u64 {
+            self.notice(&format!(
+                "每次最多复制 {} 个项目。",
+                jwm_file_core::COPY_BATCH_LIMIT
+            ));
+            return false;
+        }
+        let sources = match download_sources(&key, self.view.selected_entries()) {
+            Ok(sources) => sources,
+            Err(message) => {
+                self.notice(message);
+                return false;
+            }
+        };
+        let count = sources.len();
+        match crate::remote_clipboard::publish(clipboard, sources) {
+            Ok(()) => {
+                self.notice(&format!("已复制 {count} 个远程文件，可粘贴到本地目录。"));
+                true
+            }
+            Err(message) => {
+                self.notice(message);
+                false
+            }
+        }
     }
 
     pub(super) fn refresh_after_write(self: &Rc<Self>, parent: RemoteLocation) {
@@ -387,7 +449,8 @@ impl Workspace {
                 "quick-preview",
                 "volume-trash",
                 "move-to-home-trash",
-                "paste-file",
+                "cut-file",
+                "duplicate-file",
                 "paste-as-copy",
                 "paste-with-record",
             ] {
@@ -617,24 +680,12 @@ impl Workspace {
         let Some(key) = self.verified_key() else {
             return;
         };
-        if entries.is_empty()
-            || entries
-                .iter()
-                .any(|entry| entry.kind != RemoteEntryKind::File)
-        {
-            self.notice("请选择要下载的普通文件。");
-            return;
-        }
-        let sources = entries
-            .into_iter()
-            .map(|entry| {
-                let location = key.location.child(&entry.name)?;
-                Some((location, entry.name, entry.size))
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(sources) = sources else {
-            self.notice("选区中含有无法表示的远程地址。");
-            return;
+        let sources = match download_sources(&key, entries) {
+            Ok(sources) => sources,
+            Err(message) => {
+                self.notice(message);
+                return;
+            }
         };
         let weak = Rc::downgrade(self);
         self.downloader.choose(sources, move || {
@@ -671,6 +722,29 @@ impl Workspace {
         let workspace = self.clone();
         crate::remote_connect_ui::show(&window, move |location| workspace.open(location));
     }
+}
+
+fn download_sources(
+    key: &ViewKey,
+    entries: Vec<RemoteEntry>,
+) -> Result<Vec<DownloadSource>, &'static str> {
+    if entries.is_empty()
+        || entries
+            .iter()
+            .any(|entry| entry.kind != RemoteEntryKind::File)
+    {
+        return Err("请选择要传输的远程普通文件。");
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            let location = key
+                .location
+                .child(&entry.name)
+                .ok_or("选区中含有无法表示的远程地址。")?;
+            Ok((location, entry.name, entry.size))
+        })
+        .collect()
 }
 
 fn set_enabled(window: &gtk::ApplicationWindow, name: &str, enabled: bool) {

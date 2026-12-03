@@ -1,7 +1,8 @@
 //! File transfer formats shared with other Linux desktop applications.
+use crate::remote_upload::SelectedSource;
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4 as gtk;
-use std::{cell::RefCell, collections::HashSet, path::PathBuf, time::Duration};
+use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const URI_LIST: &str = "text/uri-list";
@@ -97,13 +98,21 @@ pub(super) fn read(
             return Err(CHANGED.into());
         }
         let clipboard = &observation.clipboard;
+        let formats = clipboard.formats();
+        let offered: Vec<_> = MIME_TYPES
+            .into_iter()
+            .filter(|mime| formats.contain_mime_type(mime))
+            .collect();
+        if offered.is_empty() {
+            return Err("请先复制或剪切要粘贴的项目。".into());
+        }
         let result = glib::future_with_timeout(Duration::from_secs(5), async {
             let (stream, mime) = clipboard
-                .read_future(&MIME_TYPES, glib::Priority::DEFAULT)
+                .read_future(&offered, glib::Priority::DEFAULT)
                 .await
                 .map_err(|error| format!("无法读取文件剪贴板：{error}"))?;
             let mut transfer = read_stream(&stream, &mime).await?;
-            if mime == URI_LIST && clipboard.formats().contain_mime_type(KDE_CUT) {
+            if mime == URI_LIST && formats.contain_mime_type(KDE_CUT) {
                 let (stream, _) = clipboard
                     .read_future(&[KDE_CUT], glib::Priority::DEFAULT)
                     .await
@@ -215,6 +224,22 @@ fn decode(mime: &str, bytes: &[u8]) -> Result<Transfer, &'static str> {
     Ok(Transfer { paths, cut })
 }
 
+fn accepts_uri_copy(drop: &gdk::Drop) -> bool {
+    drop.actions().contains(gdk::DragAction::COPY) && drop.formats().contain_mime_type(URI_LIST)
+}
+
+async fn read_drop(drop: &gdk::Drop) -> Result<Transfer, String> {
+    glib::future_with_timeout(Duration::from_secs(5), async {
+        let (stream, mime) = drop
+            .read_future(&[URI_LIST], glib::Priority::DEFAULT)
+            .await
+            .map_err(|error| format!("无法读取拖放项目：{error}"))?;
+        read_stream(&stream, &mime).await
+    })
+    .await
+    .map_err(|_| "读取拖放项目超时，请重试。".to_owned())?
+}
+
 pub(super) fn install_drop(
     destination: &impl IsA<gtk::Widget>,
     state: &crate::Shared,
@@ -223,8 +248,7 @@ pub(super) fn install_drop(
     let formats = gdk::ContentFormats::new(&[URI_LIST]);
     let target = gtk::DropTargetAsync::new(Some(formats), gdk::DragAction::COPY);
     target.connect_accept(|_, drop| {
-        drop.actions().contains(gdk::DragAction::COPY)
-            && drop.formats().contain_mime_type(URI_LIST)
+        accepts_uri_copy(drop)
             && !drop
                 .drag()
                 .is_some_and(|drag| crate::drop_copy_ui::is_active_drag(&drag))
@@ -255,17 +279,7 @@ pub(super) fn install_drop(
             let operations = state.borrow().copy_operations.clone();
             let drop = drop.clone();
             glib::MainContext::default().spawn_local(async move {
-                let result = glib::future_with_timeout(Duration::from_secs(5), async {
-                    let (stream, mime) = drop
-                        .read_future(&[URI_LIST], glib::Priority::DEFAULT)
-                        .await
-                        .map_err(|error| format!("无法读取拖放项目：{error}"))?;
-                    read_stream(&stream, &mime).await
-                })
-                .await
-                .map_err(|_| "读取拖放项目超时，请重试。".to_owned())
-                .and_then(|result| result);
-                let accepted = match result {
+                let accepted = match read_drop(&drop).await {
                     Ok(transfer) => crate::copy_ui::prepare_external(
                         reserved,
                         parent,
@@ -289,6 +303,86 @@ pub(super) fn install_drop(
         }
     });
     destination.add_controller(target);
+}
+
+struct DropReceipt {
+    drop: gdk::Drop,
+    action: gdk::DragAction,
+}
+
+impl DropReceipt {
+    fn accept(&mut self) {
+        self.action = gdk::DragAction::COPY;
+    }
+}
+
+impl Drop for DropReceipt {
+    fn drop(&mut self) {
+        self.drop.finish(self.action);
+    }
+}
+
+/// Upload retains the source witness for an authenticated JWM drag and reads
+/// the standard URI offer from other apps. The destination rechecks the release key.
+pub(super) fn install_upload_drop<K: 'static>(
+    widget: &impl IsA<gtk::Widget>,
+    capture: impl Fn() -> Option<K> + 'static,
+    receive: impl Fn(K, Vec<SelectedSource>) -> bool + 'static,
+    failed: impl Fn(K, &str) + 'static,
+) {
+    let formats = gdk::ContentFormats::new(&[URI_LIST]);
+    let target = gtk::DropTargetAsync::new(Some(formats), gdk::DragAction::COPY);
+    let capture = Rc::new(capture);
+    target.connect_accept({
+        let capture = capture.clone();
+        move |_, drop| accepts_uri_copy(drop) && capture().is_some()
+    });
+    let (receive, failed) = (Rc::new(receive), Rc::new(failed));
+    target.connect_drop(move |_, drop, _, _| {
+        if !accepts_uri_copy(drop) {
+            return false;
+        }
+        let Some(key) = capture() else {
+            return false;
+        };
+        let mut receipt = DropReceipt {
+            drop: drop.clone(),
+            action: gdk::DragAction::empty(),
+        };
+        if let Some(source) = drop
+            .drag()
+            .as_ref()
+            .and_then(crate::drop_copy_ui::upload_source)
+        {
+            match source {
+                Ok(source) => {
+                    if receive(key, vec![source]) {
+                        receipt.accept();
+                    }
+                }
+                Err(error) => failed(key, error),
+            }
+            return true;
+        }
+        let (receive, failed) = (receive.clone(), failed.clone());
+        glib::MainContext::default().spawn_local(async move {
+            match read_drop(&receipt.drop).await {
+                Ok(transfer) => {
+                    let sources = transfer
+                        .paths
+                        .into_iter()
+                        .map(SelectedSource::new)
+                        .collect();
+                    if receive(key, sources) {
+                        receipt.accept();
+                    }
+                }
+                Err(error) => failed(key, &error),
+            }
+        });
+        true
+    });
+    widget.add_controller(target);
 }
 
 #[cfg(test)]
