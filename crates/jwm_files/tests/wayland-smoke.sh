@@ -2,6 +2,7 @@
 set -euo pipefail
 
 benchmark=false
+atspi=false
 parent_display=
 case "${1:-}" in
   "")
@@ -10,7 +11,14 @@ case "${1:-}" in
     exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
       bash -ec 'export JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY="$DISPLAY"; exec bash "$0" --private-input-seat' "$0"
     ;;
+  --atspi)
+    exec env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+      -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS -u GTK_MODULES -u NO_AT_BRIDGE \
+      dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+      bash -ec 'export JWM_FILE_SEARCH_PRIVATE_WESTON_X_DISPLAY="$DISPLAY"; exec bash "$0" --private-input-seat --atspi' "$0"
+    ;;
   --private-input-seat)
+    if [[ "${2:-}" == --atspi ]]; then atspi=true; fi
     parent_display=${DISPLAY:?missing Xvfb display}
     weston_command=(env "DISPLAY=$parent_display" weston --backend=x11)
     ;;
@@ -18,7 +26,7 @@ case "${1:-}" in
     benchmark=true
     weston_command=(weston --backend=headless)
     ;;
-  *) echo "Usage: $0 [--fresh-benchmark]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [--fresh-benchmark|--atspi]" >&2; exit 2 ;;
 esac
 
 fixture=$(mktemp -d)
@@ -93,6 +101,16 @@ weston_window=$(DISPLAY="$parent_display" timeout 8s xdotool search --sync --onl
   --class '^Weston Compositor$')
 [[ "$weston_window" =~ ^[0-9]+$ ]]
 DISPLAY="$parent_display" timeout 8s xdotool windowfocus --sync "$weston_window"
+if [[ "$atspi" == true ]]; then
+  WAYLAND_DEBUG=client JWM_FILE_SEARCH_PRIVATE_WESTON_WINDOW="$weston_window" \
+    bash tests/search-preview-atspi.sh --private-weston >"$client_log" 2>&1
+  grep -E '^\{"mode": "(control|row_before|preview|row_after)"' "$client_log"
+  for key in 1 15 57; do
+    grep -Eq "wl_keyboard[@#][0-9]+\\.key\\([0-9]+, [0-9]+, $key, 1\\)" "$client_log"
+  done
+  kill -0 "$weston_pid"
+  exit 0
+fi
 WAYLAND_DEBUG=client timeout 45s cargo test --locked native_wayland_window_maps_and_navigates --   --ignored --nocapture >"$client_log" 2>&1
 grep -F 'GTK4 Wayland smoke: native window mapped and navigation replaced the listing' "$client_log"
 grep -Eq 'wl_seat[@#][0-9]+\.get_pointer\(' "$client_log"
