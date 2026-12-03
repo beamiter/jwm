@@ -1,6 +1,7 @@
-"""Drive a real browser download row against the private FileManager1 service."""
+"""Drive a real browser download row against private desktop interfaces."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import subprocess
 import threading
 import time
@@ -90,7 +91,31 @@ def stop(process):
             process.wait(timeout=3)
 
 
-def reveal_download(binary, fixture, item):
+def reveal_route(trace, item, portal_owner):
+    # Attribute the exact ShowItems payload to the broker rather than merely
+    # accepting that both interfaces appeared somewhere on the private bus.
+    calls = re.split(r"(?=^method call )", trace, flags=re.MULTILINE)
+    portal = None
+    for call in calls:
+        header, _, body = call.partition("\n")
+        sender = re.search(r"\bsender=([^ ]+)", header)
+        if sender is None:
+            continue
+        sender = sender[1]
+        if "interface=org.freedesktop.portal.OpenURI; member=OpenDirectory" in header:
+            portal = sender
+        if ("interface=org.freedesktop.FileManager1; member=ShowItems" not in header
+                or f'string "{item.as_uri()}"' not in body):
+            continue
+        if portal_owner is None:
+            return True
+        assert sender == portal_owner, "the exact ShowItems bypassed the portal broker"
+        assert portal and portal != portal_owner, "missing client OpenDirectory before broker forwarding"
+        return True
+    return False
+
+
+def reveal_download(binary, fixture, item, *, portal_owner=None):
     assert item.name == NAME and not item.exists()
     version = subprocess.check_output([binary, "--version"], text=True, timeout=5).strip()
     profile = fixture / "chrome"
@@ -109,6 +134,7 @@ def reveal_download(binary, fixture, item):
             monitor = subprocess.Popen([
                 "dbus-monitor", "--session",
                 "type='method_call',interface='org.freedesktop.FileManager1',member='ShowItems'",
+                "type='method_call',interface='org.freedesktop.portal.OpenURI',member='OpenDirectory'",
             ], stdout=bus_log, stderr=bus_log)
             wait_for(lambda: trace.stat().st_size, "private D-Bus monitor did not start")
             url = f"http://127.0.0.1:{server.server_port}/"
@@ -155,9 +181,8 @@ def reveal_download(binary, fixture, item):
             else:
                 browser.click(f"({row})?.querySelector('#quick-show-in-folder:not([hidden]), #show:not([hidden])')",
                               "Show in folder")
-            wait_for(lambda: "member=ShowItems" in trace.read_text()
-                     and item.as_uri() in trace.read_text(),
-                     "the browser did not send FileManager1 ShowItems for the exact download URI")
+            wait_for(lambda: reveal_route(trace.read_text(), item, portal_owner),
+                     "no verified desktop reveal route for the exact download URI")
             return version
     except Exception:
         for path in (log, trace):

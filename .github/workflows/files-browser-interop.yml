@@ -9,6 +9,8 @@ on:
       - 'crates/jwm_files/src/file_manager_bus.rs'
       - 'crates/jwm_files/tests/default-service-smoke.py'
       - 'crates/jwm_files/tests/browser_download_filemanager1.py'
+      - 'crates/jwm_files/tests/portal-smoke.sh'
+      - 'crates/jwm_files/tests/portal-open-directory.c'
   push:
     branches: [master]
     paths:
@@ -16,13 +18,15 @@ on:
       - 'crates/jwm_files/src/file_manager_bus.rs'
       - 'crates/jwm_files/tests/default-service-smoke.py'
       - 'crates/jwm_files/tests/browser_download_filemanager1.py'
+      - 'crates/jwm_files/tests/portal-smoke.sh'
+      - 'crates/jwm_files/tests/portal-open-directory.c'
 
 permissions:
   contents: read
 
 jobs:
   browser-filemanager1:
-    name: Chrome downloads Show in folder (private FileManager1)
+    name: Chrome downloads Show in folder (private FileManager1 and Portal)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -46,3 +50,13 @@ jobs:
           export JWM_FILES_SERVICE_CHROME="$(command -v google-chrome)"
           test -n "$JWM_FILES_SERVICE_CHROME"
           /usr/bin/python3 tests/default-service-smoke.py "$PWD/target/debug/jwm-files"
+      - name: Install the private OpenDirectory portal test dependencies
+        run: bash scripts/ci-install-deps.sh xdg-desktop-portal xdg-desktop-portal-gtk
+      - name: Verify real browser reveal through the real desktop portal
+        working-directory: crates/jwm_files
+        run: |
+          chrome=$(command -v google-chrome)
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          test -x "$chrome" && test -x "$broker"
+          xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            bash tests/portal-smoke.sh "$PWD/target/debug/jwm-files" "$broker" "$chrome"
