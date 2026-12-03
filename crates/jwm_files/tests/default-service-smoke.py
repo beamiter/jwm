@@ -72,9 +72,14 @@ def inside(binary):
     target = root / "desktop 空格 %"
     target.mkdir()
     qt_client = os.environ.get("JWM_FILES_SERVICE_QT_CLIENT")
-    item = target / (os.fsdecode(b".hidden raw%\x83.txt") if qt_client else ".hidden.txt")
-    item.write_bytes(b"FileManager1 hidden reveal")
-    if qt_client:
+    browser = os.environ.get("JWM_FILES_SERVICE_CHROME")
+    assert not (qt_client and browser)
+    if browser:
+        item = target / "jwm-browser-download.txt"
+    else:
+        item = target / (os.fsdecode(b".hidden raw%\x83.txt") if qt_client else ".hidden.txt")
+        item.write_bytes(b"FileManager1 hidden reveal")
+    if qt_client or browser:
         (target / "visible decoy.txt").write_bytes(b"not the Qt request")
     helper = [sys.executable, str(ROOT / "scripts/jwm-files-default")]
     processes = []
@@ -87,6 +92,10 @@ def inside(binary):
         if qt_client:
             version = run(qt_client, item.as_uri())
             assert version.startswith("Qt "), version
+        elif browser:
+            from browser_download_filemanager1 import reveal_download
+            assert not has_owner("org.freedesktop.portal.Desktop")
+            version = reveal_download(browser, root, item)
         else:
             call(NAME, OBJECT, NAME + ".ShowItems", repr([item.as_uri()]), "")
         owner = bus("GetNameOwner", NAME).split("'")[1]
@@ -97,12 +106,15 @@ def inside(binary):
         windows = run("xdotool", "search", "--onlyvisible", "--pid", str(pid), "--name", "^JWM Files · ").splitlines()
         assert len(windows) == 1, windows
         assert run("xdotool", "getwindowname", windows[0]) == "JWM Files · " + str(target)
-        if qt_client:
+        if qt_client or browser:
             assert run("xdotool", "getwindowpid", windows[0]) == str(pid)
             run("xdotool", "windowfocus", "--sync", windows[0])
             run("xdotool", "key", "--clearmodifiers", "ctrl+c")
             wait_for(lambda: selected_uri_list() == [item.as_uri()])
-            print(f"{version} FileManager1: exact hidden raw item selected and exported as a URI")
+            if browser:
+                print(f"{version} FileManager1: browser download row selected exact item URI")
+            else:
+                print(f"{version} FileManager1: exact hidden raw item selected and exported as a URI")
         json.loads(run(*helper, "disable", "--json"))
         wait_for(lambda: not has_owner(NAME))
         assert not service.exists()
@@ -140,12 +152,19 @@ def main():
         qt_client = str(Path(qt_client).resolve(strict=True))
         if not os.access(qt_client, os.X_OK) or not shutil.which("xclip"):
             raise SystemExit("missing executable Qt test client or xclip")
+    browser = os.environ.get("JWM_FILES_SERVICE_CHROME")
+    if browser:
+        browser = str(Path(browser).resolve(strict=True))
+        if not os.access(browser, os.X_OK) or not shutil.which("xclip"):
+            raise SystemExit("missing executable Google Chrome or xclip")
     with tempfile.TemporaryDirectory(prefix="jwm-files-service-") as directory:
         fixture = Path(directory)
         env = os.environ.copy()
         env["JWM_FILES_SERVICE_FIXTURE"] = directory
         if qt_client:
             env["JWM_FILES_SERVICE_QT_CLIENT"] = qt_client
+        if browser:
+            env["JWM_FILES_SERVICE_CHROME"] = browser
         for key, name in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                           ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
                           ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_DIRS", "system-config"),
@@ -170,7 +189,7 @@ def main():
         result = subprocess.run(["dbus-run-session", "--config-file", str(bus_config), "--", "xvfb-run", "-a", "-s",
                                  "-screen 0 1280x800x24 -nolisten tcp -noreset",
                                  sys.executable, str(Path(__file__).resolve()), "--inside", str(binary)],
-                                env=env, timeout=45, check=False)
+                                env=env, timeout=75 if browser else 45, check=False)
         if result.returncode:
             raise SystemExit(result.returncode)
 

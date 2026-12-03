@@ -1,0 +1,48 @@
+name: Files browser desktop interface
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-browser-interop.yml'
+      - 'crates/jwm_files/src/file_manager_bus.rs'
+      - 'crates/jwm_files/tests/default-service-smoke.py'
+      - 'crates/jwm_files/tests/browser_download_filemanager1.py'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-browser-interop.yml'
+      - 'crates/jwm_files/src/file_manager_bus.rs'
+      - 'crates/jwm_files/tests/default-service-smoke.py'
+      - 'crates/jwm_files/tests/browser_download_filemanager1.py'
+
+permissions:
+  contents: read
+
+jobs:
+  browser-filemanager1:
+    name: Chrome downloads Show in folder (private FileManager1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.92.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install private X11 GTK dependencies and DevTools transport
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 desktop-file-utils python3-websocket
+      - name: Build Files
+        working-directory: crates/jwm_files
+        run: cargo build --locked
+      - name: Verify real browser reveal on a private bus
+        working-directory: crates/jwm_files
+        run: |
+          export JWM_FILES_SERVICE_CHROME="$(command -v google-chrome)"
+          test -n "$JWM_FILES_SERVICE_CHROME"
+          /usr/bin/python3 tests/default-service-smoke.py "$PWD/target/debug/jwm-files"
