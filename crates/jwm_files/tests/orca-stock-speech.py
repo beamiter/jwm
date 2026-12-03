@@ -3,9 +3,13 @@
 from array import array
 import json
 import os
+import select
+import socket
+import socketserver
 from pathlib import Path
 import subprocess as sp
 import sys
+import threading
 import time
 import wave
 
@@ -101,6 +105,104 @@ def record(root, label, duration, action=lambda: None):
             "above_threshold": sum(abs(x) >= 256 for x in pcm)}
 
 
+class SpeechTrace(socketserver.ThreadingUnixStreamServer):
+    """Unmodified forwarder for the private, synthetic Orca control only."""
+
+    daemon_threads = True
+
+    def __init__(self, address, upstream):
+        super().__init__(str(address), SpeechTraceHandler)
+        self.upstream = str(upstream)
+        self.events = []
+        self.lock = threading.Lock()
+        self.sequence = 0
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.events)
+
+
+class SpeechTraceHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        trace = self.server
+        with trace.lock:
+            trace.sequence += 1
+            connection = trace.sequence
+        with socket.socket(socket.AF_UNIX) as upstream:
+            upstream.settimeout(4)
+            upstream.connect(trace.upstream)
+            self.request.settimeout(4)
+            peers = {self.request: (upstream, "request"), upstream: (self.request, "reply")}
+            pending = {peer: b"" for peer in peers}
+            while True:
+                ready, _, _ = select.select(list(peers), [], [], 8)
+                for peer in ready:
+                    data = peer.recv(8192)
+                    if not data:
+                        return
+                    recipient, direction = peers[peer]
+                    lines = (pending[peer] + data).split(b"\r\n")
+                    pending[peer] = lines.pop()
+                    if len(pending[peer]) > 65536:
+                        raise RuntimeError("unexpectedly long SSIP line")
+                    with trace.lock:
+                        if len(trace.events) + len(lines) > 20000:
+                            raise RuntimeError("SSIP trace limit exceeded")
+                        trace.events.extend(
+                            (connection, direction, time.monotonic_ns(), line.decode(errors="replace"))
+                            for line in lines)
+                    recipient.sendall(data)
+
+
+def correlate_speech(events, phrase, start_ns):
+    from collections import defaultdict
+    clients = defaultdict(list)
+    for connection, direction, timestamp, line in events:
+        clients[connection].append((direction, timestamp, line))
+
+    matches = []
+    for connection, lines in clients.items():
+        data = None
+        waiting = None
+        replies = []
+        utterances = {}
+        notifications = defaultdict(list)
+        for direction, timestamp, line in lines:
+            if direction == "request":
+                if data is not None:
+                    if line == ".":
+                        waiting = (timestamp, "\n".join(data))
+                        data = None
+                    else:
+                        data.append(line)
+                elif line.upper() == "SPEAK":
+                    data = []
+                continue
+            if len(line) < 4 or not line[:3].isdecimal():
+                continue
+            code, separator = int(line[:3]), line[3]
+            if separator == "-":
+                replies.append((code, line[4:]))
+            elif separator == " ":
+                fields = [field for field_code, field in replies if field_code == code]
+                replies.clear()
+                if code in (701, 702, 703) and fields and fields[0].isdigit():
+                    notifications[int(fields[0])].append((code, timestamp))
+                elif waiting and 200 <= code < 300 and fields and fields[0].isdigit():
+                    utterances[int(fields[0])] = waiting
+                    waiting = None
+                elif waiting and 300 <= code < 700:
+                    waiting = None
+        for message_id, (queued_after, body) in utterances.items():
+            if queued_after >= start_ns and phrase.casefold() in body.casefold():
+                received = notifications[message_id]
+                matches.append({"connection": connection, "id": message_id, "text": body,
+                                "events": [code for code, _ in received],
+                                "ordered": len(received) == 2 and
+                                start_ns <= queued_after <= received[0][1] <= received[1][1]})
+    return matches
+
+
 def main(root):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.getuid() != 0
     assert os.environ.get("JWM_ORCA_X11") == os.environ["DISPLAY"]
@@ -108,6 +210,8 @@ def main(root):
     assert os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     root.mkdir(parents=True, exist_ok=True)
     procs = []
+    trace = None
+    observer = None
 
     def start(label, *args):
         with (root / (label + ".log")).open("wb") as output:
@@ -170,6 +274,11 @@ def main(root):
 
         until(lambda: focus_is("First button"), "independent AT-SPI did not observe initial focus")
         debug = root / "orca-debug.log"
+        observer_path = runtime / "trace"
+        trace = SpeechTrace(observer_path, speech)
+        observer = threading.Thread(target=trace.serve_forever, daemon=True)
+        observer.start()
+        os.environ["SPEECHD_ADDRESS"] = f"unix_socket:{observer_path}"
         start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
         until(debug.is_file, "Orca did not create its debug trace")
         time.sleep(3)
@@ -184,7 +293,16 @@ def main(root):
         else:
             raise RuntimeError(f"stock desktop never reached audible quiet: {quiet_trials}")
         offset = debug.stat().st_size
-        active = record(root, "active", 3.5, lambda: run("xdotool", "key", "--clearmodifiers", "Tab"))
+        input_time = []
+
+        def tab():
+            input_time.append(time.monotonic_ns())
+            run("xdotool", "key", "--clearmodifiers", "Tab")
+
+        active = record(root, "active", 3.5, tab)
+        events = trace.snapshot()
+        (root / "ssip-wire.log").write_text("\n".join(json.dumps(row) for row in events) + "\n")
+        correlated = correlate_speech(events, PHRASE, input_time[0])
         focus_verified = focus_is(PHRASE)
         with debug.open("rb") as stream:
             stream.seek(offset)
@@ -193,13 +311,16 @@ def main(root):
         receipt = {"versions": versions, "x11": True, "stock_only": True, "phrase": PHRASE,
                    "speech_request_logged": spoken_request, "quiet": quiet, "quiet_trials": quiet_trials,
                    "active": active, "atspi_target_focused": focus_verified,
-                   "utterance_audio_correlation": "not established"}
+                   "phrase_notifications": correlated,
+                   "pcm_scope": "isolated capture interval, not literal transcription"}
         (root / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt), flush=True)
         assert quiet["frames"] >= 16000 and quiet["above_threshold"] < 64, receipt
         assert active["frames"] >= 16000 and active["above_threshold"] >= 1600, receipt
         assert focus_verified, receipt
         assert spoken_request, receipt
+        assert len(correlated) == 1 and correlated[0]["events"] == [701, 702], receipt
+        assert correlated[0]["ordered"], receipt
     except Exception:
         for label in ("stock", "pulse", "orca", "speech-start"):
             log = root / (label + ".log")
@@ -209,6 +330,11 @@ def main(root):
     finally:
         for proc in reversed(procs):
             terminate(proc)
+        if observer is not None:
+            trace.shutdown()
+            observer.join(timeout=2)
+        if trace is not None:
+            trace.server_close()
 
 
 if __name__ == "__main__":
