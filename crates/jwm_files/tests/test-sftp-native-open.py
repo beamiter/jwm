@@ -300,6 +300,38 @@ class NativeFixtureContractTests(unittest.TestCase):
             native.control_socket_budget(Path(str(root) + "é"))
 
 
+class WaylandEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def trace(presses, *, close=True):
+        lines = [f"[123.000] wl_keyboard@42.key(7, 100, {code}, 1)" for code in presses]
+        if close:
+            lines.append("[123.010] xdg_toplevel@12.close()")
+        return "\n".join(lines)
+
+    def test_requires_native_press_and_close_for_each_case(self):
+        open_keys = (33, 1, 102, 28)
+        cancel_keys = (33, 1, 102, 28, 15, 57, 33, 1, 102, 28)
+        for case, presses in (("open", open_keys), ("disconnect", open_keys), ("cancel", cancel_keys)):
+            self.assertTrue(native.verify_wayland_input(self.trace(presses), case)["xdg_toplevel_close"])
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace(presses, close=False), case)
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace(presses + (28,)), case)
+        with self.assertRaises(AssertionError):
+            native.verify_wayland_input(self.trace(cancel_keys).replace(", 57, 1)", ", 57, 0)"), "cancel")
+
+    def test_window_selection_ignores_xwayland_and_other_pids(self):
+        exact = {"pid": 42, "app_id": "org.jwm.Files", "name": "JWM Files · real", "id": 2}
+        foreign = {**exact, "pid": 41, "id": 3}
+        wrong_app = {**exact, "app_id": None, "id": 4}
+        tree = {"nodes": [wrong_app], "floating_nodes": [foreign, exact]}
+        self.assertIs(native.sway_files_window(tree, 42), exact)
+        self.assertIsNone(native.sway_files_window(tree, 43))
+        tree["nodes"].append({**exact, "id": 5})
+        with self.assertRaises(AssertionError):
+            native.sway_files_window(tree, 42)
+
+
 class CancelFocusTests(unittest.TestCase):
     class Button:
         def __init__(self, name="取消打开", role="button", showing=True, focused=False):

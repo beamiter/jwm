@@ -2,7 +2,7 @@
 """Real SFTP → native GTK selection → private default-application acceptance.
 
 Run only on a disposable GitHub Actions runner. Each case owns its OpenSSH
-daemon, keys, loopback TCP proxy, Xvfb display, D-Bus and XDG directories.
+daemon, keys, loopback TCP proxy, Xvfb or headless Sway, D-Bus and XDG directories.
 The fault cases observe actual incomplete local staging before injecting a
 native cancel or a TCP disconnect; encrypted transport counts are not used
 as evidence that a file transfer started.
@@ -10,6 +10,7 @@ as evidence that a file transfer started.
 
 import argparse
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -21,6 +22,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -202,10 +204,137 @@ def native_close(window):
         x11.XCloseDisplay(display)
 
 
-def select_exact(atspi, pid):
-    run("xdotool", "key", "--clearmodifiers", "ctrl+f")
+def x11_key(*keys):
+    delay = ("--delay", "100") if len(keys) > 1 else ()
+    run("xdotool", "key", "--clearmodifiers", *delay, *keys)
+
+
+def sway_nodes(node):
+    yield node
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from sway_nodes(child)
+
+
+def sway_files_window(tree, pid):
+    candidates = [node for node in sway_nodes(tree)
+                  if node.get("pid") == pid and node.get("app_id") == "org.jwm.Files"
+                  and (node.get("name") or "").startswith("JWM Files · ")]
+    assert len(candidates) <= 1, "ambiguous native Files window"
+    return candidates[0] if candidates else None
+
+
+def verify_wayland_input(trace, case):
+    presses = [int(code) for code in re.findall(
+        r"wl_keyboard@\d+\.key\(\s*\d+,\s*\d+,\s*(\d+),\s*1\s*\)", trace)]
+    # Linux input codes: F (Ctrl+F), Escape, Home and Return.
+    required = {33, 1, 102, 28}
+    if case == "cancel":
+        required.update({15, 57})  # Tab to the exact button; Space activates it.
+        assert presses.count(28) == 2, "expected one Return and a distinct recovery Return"
+    else:
+        assert presses.count(28) == 1, "expected one exact activation Return"
+    assert required.issubset(presses), "missing Files wl_keyboard events"
+    assert len(re.findall(r"xdg_toplevel@\d+\.close\(\)", trace)) == 1, \
+        "did not receive exactly one native Wayland close"
+    return {"wl_keyboard_required_press_codes": sorted(required), "xdg_toplevel_close": True}
+
+
+def verify_owned_socket(path, owner):
+    assert owner.poll() is None and path.is_socket(), "private Sway not running"
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(2)
+        probe.connect(str(path))
+        pid, uid, _ = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    assert (pid, uid) == (owner.pid, os.getuid()), f"unexpected private compositor peer: {path.name}"
+
+
+class WaylandKeys:
+    def __init__(self, owner, wayland, ipc):
+        self.owner = owner
+        self.wayland, self.ipc = wayland, ipc
+        self.pid = None
+        self.window_id = None
+
+    def message(self, *args):
+        verify_owned_socket(self.ipc, self.owner)
+        return json.loads(run("swaymsg", "-s", str(self.ipc), "-r", *args))
+
+    def target(self):
+        return sway_files_window(self.message("-t", "get_tree"), self.pid)
+
+    def claim(self, pid):
+        self.pid = pid
+        node = wait_for(self.target, "private Sway did not expose the exact Files window")
+        self.window_id = node["id"]
+        assert type(self.window_id) is int
+        response = self.message(f"[con_id={self.window_id}] focus")
+        assert response and all(item.get("success") for item in response)
+        wait_for(self.focused, "private Sway could not focus the exact Files window")
+
+    def focused(self):
+        node = self.target()
+        return node and node["id"] == self.window_id and node.get("focused") is True
+
+    def key(self, *keys):
+        assert self.focused(), "native input refused: private Files window is not focused"
+        verify_owned_socket(self.wayland, self.owner)
+        args = ["-k", "Shift_L", "-s", "120"]  # Establish the virtual keyboard.
+        for key in keys:
+            if key == "ctrl+f":
+                args.extend(("-M", "ctrl", "-k", "f", "-m", "ctrl"))
+            else:
+                args.extend(("-k", key))
+            if len(keys) > 1:
+                args.extend(("-s", "100"))
+        run("wtype", *args, env={**os.environ, "WAYLAND_DISPLAY": self.wayland.name})
+
+    def close(self):
+        assert self.focused(), "native close refused: private Files window is not focused"
+        response = self.message(f"[con_id={self.window_id}] kill")
+        assert response and all(item.get("success") for item in response)
+
+
+@contextmanager
+def display_session(root, display):
+    if display == "x11":
+        assert os.environ.get("DISPLAY") and os.environ.get("GDK_BACKEND") == "x11"
+        yield None
+        return
+    runtime = root / "run"
+    assert display == "wayland" and os.environ.get("GDK_BACKEND") == "wayland"
+    assert os.environ.get("XDG_RUNTIME_DIR") == str(runtime)
+    assert not any(os.environ.get(key) for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET",
+                                                  "SWAYSOCK"))
+    config = root / "sway.conf"
+    config.write_text("xwayland disable\noutput HEADLESS-1 resolution 1280x800\n"
+                      "default_border none\nfocus_follows_mouse no\n", encoding="utf-8")
+    with (root / "sway.log").open("w", encoding="utf-8") as log:
+        owner = subprocess.Popen(["sway", "--unsupported-gpu", "-c", str(config)],
+                                 env={**os.environ, "WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman",
+                                      "WLR_LIBINPUT_NO_DEVICES": "1"}, stdout=log, stderr=log, start_new_session=True)
+
+    def socket_for(pattern):
+        assert owner.poll() is None, "private Sway exited before exposing its sockets"
+        matches = [p for p in runtime.glob(pattern) if p.is_socket()]
+        assert len(matches) <= 1, f"ambiguous private Sway socket {pattern}"
+        return matches[0] if matches else None
+
+    try:
+        wayland = wait_for(lambda: socket_for("wayland-*"), "private Wayland socket absent")
+        ipc = wait_for(lambda: socket_for("sway-ipc.*.sock"), "private Sway IPC absent")
+        verify_owned_socket(wayland, owner)
+        verify_owned_socket(ipc, owner)
+        os.environ["WAYLAND_DISPLAY"] = wayland.name
+        yield WaylandKeys(owner, wayland, ipc)
+    finally:
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        stop_process(owner)
+
+
+def select_exact(atspi, pid, press_key=x11_key):
+    press_key("ctrl+f")
     wait_for(lambda: shared.filter_focused(atspi, pid), "Ctrl+F did not focus the native filter")
-    run("xdotool", "key", "--clearmodifiers", "--delay", "100", "Escape", "Home")
+    press_key("Escape", "Home")
     # Selection is not inferred from a hard-coded row number or coordinates.
     # Walk the actual list and independently inspect the exact native name.
     for steps in range(len(DECOYS) + 2):
@@ -214,7 +343,7 @@ def select_exact(atspi, pid):
             return {"name": NAME, "display_name": DISPLAY_NAME, "exact_focused": True, "down_keys": steps,
                     "input": "Ctrl+F → Escape → Home → Down as needed"}
         except AssertionError:
-            run("xdotool", "key", "--clearmodifiers", "Down")
+            press_key("Down")
     raise AssertionError("native keyboard did not focus the exact Unicode document among decoys")
 
 
@@ -237,7 +366,7 @@ def focus_cancel_button(atspi, pid, *, press_key=None, max_tabs=40, seconds=6,
     bounded by both a key count and a wall-clock deadline.
     """
     if press_key is None:
-        press_key = lambda key: run("xdotool", "key", "--clearmodifiers", key)
+        press_key = x11_key
     started, tabs, button = clock(), 0, None
     while True:
         focused = False
@@ -266,14 +395,16 @@ def focus_cancel_button(atspi, pid, *, press_key=None, max_tabs=40, seconds=6,
         sleep(0.04)
 
 
-def inside(binary, root, case, location):
+def inside(binary, root, case, location, wayland):
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, GLib
 
     payload = SMALL if case == "open" else LARGE
     runtime = root / "run"
-    outcome = {"case": case, "backend": "SFTP", "display": "X11", "result": "failed",
+    display = "Wayland" if wayland is not None else "X11"
+    press_key = wayland.key if wayland is not None else x11_key
+    outcome = {"case": case, "backend": "SFTP", "display": display, "result": "failed",
                "expected": {"name": NAME, "bytes": len(payload),
                             "sha256": hashlib.sha256(payload).hexdigest()}}
     run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path",
@@ -295,7 +426,8 @@ def inside(binary, root, case, location):
         launch.rename(root / "control-launch.json")
 
     with (root / "files.log").open("w", encoding="utf-8") as output:
-        proc = subprocess.Popen([binary, location], stdout=output, stderr=output)
+        process_env = {**os.environ, "WAYLAND_DEBUG": "client"} if wayland is not None else None
+        proc = subprocess.Popen([binary, location], env=process_env, stdout=output, stderr=output)
         closed = False
         try:
             def observed(call):
@@ -309,13 +441,18 @@ def inside(binary, root, case, location):
                      "real SFTP tab did not expose the exact Unicode document", seconds=20)
             wait_for(lambda: observed(lambda: LITERAL_ESCAPE_DISPLAY in shared.report_visible(Atspi, proc.pid)),
                      "literal-backslash decoy was not distinguishable from the combining-character row")
-            windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
-                          "^JWM Files · ").splitlines()
-            assert len(windows) == 1, windows
-            run("xdotool", "windowfocus", "--sync", windows[0])
-            outcome["selection"] = select_exact(Atspi, proc.pid)
+            if wayland is not None:
+                wayland.claim(proc.pid)
+                outcome["native_window"] = {"con_id": wayland.window_id, "pid": proc.pid,
+                                            "x11_available": False}
+            else:
+                windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
+                              "^JWM Files · ").splitlines()
+                assert len(windows) == 1, windows
+                run("xdotool", "windowfocus", "--sync", windows[0])
+            outcome["selection"] = select_exact(Atspi, proc.pid, press_key)
             assert launches(root) == [] and receipts(root) == [] and slots(runtime) == []
-            run("xdotool", "key", "--clearmodifiers", "Return")
+            press_key("Return")
 
             def status(prefix):
                 return observed(lambda: next((item for item in shared.report_visible(Atspi, proc.pid)
@@ -329,8 +466,9 @@ def inside(binary, root, case, location):
                 outcome["partial_stage"] = wait_for(partial, "no nonzero incomplete local stage observed", seconds=15)
                 assert cancel_button(Atspi, proc.pid), "no native cancel button during partial read"
                 if case == "cancel":
-                    outcome["cancel_input"] = focus_cancel_button(Atspi, proc.pid, transient_errors=(GLib.Error,))
-                    run("xdotool", "key", "--clearmodifiers", "space")
+                    outcome["cancel_input"] = focus_cancel_button(
+                        Atspi, proc.pid, press_key=press_key, transient_errors=(GLib.Error,))
+                    press_key("space")
                     outcome["terminal_status"] = wait_for(lambda: status(CANCELLED), "native cancellation not acknowledged")
                 else:
                     # The outer owner terminates only this fixture's TCP proxy.
@@ -348,8 +486,8 @@ def inside(binary, root, case, location):
                 if case == "cancel":
                     # Reopening through the same native Files/GVfs session
                     # proves cancellation did not poison the next operation.
-                    outcome["recovery_selection"] = select_exact(Atspi, proc.pid)
-                    run("xdotool", "key", "--clearmodifiers", "Return")
+                    outcome["recovery_selection"] = select_exact(Atspi, proc.pid, press_key)
+                    press_key("Return")
 
             if case in ("open", "cancel"):
                 wait_for(lambda: len(receipts(root)) >= 1, "default handler never received the full document", seconds=35)
@@ -362,11 +500,18 @@ def inside(binary, root, case, location):
                 outcome["accepted_status"] = wait_for(lambda: status(ACCEPTED), "no default-application acknowledgement")
                 assert slots(runtime) == [path.parent.name], "unexpected extra successful-open slots"
 
-            native_close(windows[0])
+            if wayland is not None:
+                wayland.close()
+                outcome["close_route"] = "Sway → xdg_toplevel.close → normal Files exit 0"
+            else:
+                native_close(windows[0])
+                outcome["close_route"] = "WM_DELETE_WINDOW → normal Files exit 0"
             proc.wait(timeout=10)
             assert proc.returncode == 0, f"Files native close exited {proc.returncode}"
             closed = True
-            outcome["close_route"] = "WM_DELETE_WINDOW → normal Files exit 0"
+            if wayland is not None:
+                outcome["native_protocol"] = verify_wayland_input(
+                    (root / "files.log").read_text(encoding="utf-8", errors="replace"), case)
             if case in ("open", "cancel"):
                 validate_receipt(outcome["receipt"], runtime, NAME, payload)
                 outcome["accepted_copy_retained_after_close"] = True
@@ -419,16 +564,17 @@ def setup(root, payload):
     run("update-desktop-database", str(applications))
 
 
-def environment(root):
+def environment(root, display):
     env = os.environ.copy()
     for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_MODULES", "NO_AT_BRIDGE",
-                "WAYLAND_DISPLAY", "DISPLAY", "SSH_AUTH_SOCK", "SSH_ASKPASS",
+                "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "DISPLAY", "XAUTHORITY",
+                "WAYLAND_DEBUG", "SSH_AUTH_SOCK", "SSH_ASKPASS",
                 "GVFS_DISABLE_FUSE", "GVFS_REMOTE_VOLUME_MONITOR_IGNORE"):
         env.pop(key, None)
     env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
                XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
                XDG_CACHE_HOME=str(root / "cache"), XDG_RUNTIME_DIR=str(root / "run"),
-               GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi",
+               GDK_BACKEND=display, GSK_RENDERER="cairo", GTK_A11Y="atspi",
                GIO_USE_VFS="gvfs", GIO_USE_VOLUME_MONITOR="unix", XDG_CURRENT_DESKTOP="jwm",
                LC_ALL="C.UTF-8", PATH=str(root / "fixture-bin") + os.pathsep + os.environ["PATH"],
                JWM_FIXTURE_SSH_CONFIG=str(root / "ssh_config"),
@@ -542,10 +688,10 @@ def control_socket_budget(root):
     return size
 
 
-def execute_case(binary, case, output):
+def execute_case(binary, case, output, display):
     user = pwd.getpwuid(os.getuid()).pw_name
     assert os.getuid() != 0 and re.fullmatch(r"[a-zA-Z0-9_-]+", user)
-    result = {"case": case, "result": "failed"}
+    result = {"case": case, "display": {"x11": "X11", "wayland": "Wayland"}[display], "result": "failed"}
     # GVfs adds its own OpenSSH ControlPath below XDG_RUNTIME_DIR; OpenSSH
     # appends a random suffix when creating that Unix socket. Keep every case
     # root uniformly short so the socket fits Linux's 108-byte sun_path.
@@ -609,12 +755,13 @@ def execute_case(binary, case, output):
                       f"{user}@127.0.0.1", input=f"ls {root / 'source'}\n", timeout=8)
         assert NAME in listing and all(name in listing for name in DECOYS), "real SFTP positive control failed"
         location = f"sftp://{user}@127.0.0.1:{proxy_port}{quote(str(root / 'source'), safe='/')}"
+        entry = ["dbus-run-session", "--"]
+        if display == "x11":
+            entry.extend(("xvfb-run", "-a", "-s", "-screen 0 1280x800x24 -nolisten tcp -noreset"))
         with (root / "native.log").open("w", encoding="utf-8") as log:
-            native = subprocess.Popen(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
-                                       "-screen 0 1280x800x24 -nolisten tcp -noreset",
-                                       "/usr/bin/python3", str(SCRIPT), "--inside", binary,
-                                       str(root), case, location], env=environment(root), stdout=log,
-                                      stderr=log, start_new_session=True)
+            native = subprocess.Popen(
+                [*entry, "/usr/bin/python3", str(SCRIPT), "--inside", binary, str(root), case, location,
+                 display], env=environment(root, display), stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + 110
         while native.poll() is None:
             observe_children(daemon.pid, identities)
@@ -674,7 +821,7 @@ def execute_case(binary, case, output):
                     errors.append(f"{label} loopback port remains open")
         # Explicit allowlist: private keys and SSH configuration are never artifacts.
         try:
-            for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "native.log", "control-receipt.json",
+            for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "native.log", "sway.log", "control-receipt.json",
                          "control-launch.json", "case.json"):
                 source = root / name
                 if source.is_file():
@@ -696,10 +843,11 @@ def execute_case(binary, case, output):
     return result
 
 
-def preflight(binary):
+def preflight(binary, display):
     missing = []
-    for command in ("sudo", "ssh", "sftp", "ssh-keygen", "xvfb-run", "Xvfb", "xauth", "xdotool",
-                    "dbus-run-session", "gdbus", "gio", "update-desktop-database"):
+    mode_tools = ("xvfb-run", "Xvfb", "xauth", "xdotool") if display == "x11" else ("sway", "swaymsg", "wtype")
+    for command in ("sudo", "ssh", "sftp", "ssh-keygen", "dbus-run-session", "gdbus", "gio",
+                    "update-desktop-database", *mode_tools):
         if shutil.which(command) is None:
             missing.append(command)
     if not Path("/usr/sbin/sshd").is_file():
@@ -715,7 +863,7 @@ def preflight(binary):
         missing.append("unprivileged runner user")
     if os.environ.get("GITHUB_ACTIONS") != "true":
         missing.append("disposable GitHub Actions runner (GITHUB_ACTIONS=true)")
-    return {"schema_version": 1, "kind": "sftp-native-preflight",
+    return {"schema_version": 1, "kind": "sftp-native-preflight", "display": display,
             "result": "blocked" if missing else "ready", "missing": missing,
             "native_cases_executed": 0}
 
@@ -723,6 +871,7 @@ def preflight(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary")
+    parser.add_argument("--display", choices=("x11", "wayland"), default="x11")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
@@ -730,7 +879,7 @@ def main():
         if args.output.exists() and any(args.output.iterdir()):
             parser.error("--output must be empty so an old successful summary cannot survive this run")
         args.output.mkdir(parents=True, exist_ok=True)
-    check = preflight(args.binary)
+    check = preflight(args.binary, args.display)
     if args.preflight or check["result"] != "ready":
         if args.output:
             atomic_json(args.output / "preflight.json", check)
@@ -741,11 +890,11 @@ def main():
     enable_subreaper()
     binary = str(Path(args.binary).resolve(strict=True))
     report = {"schema_version": 1, "kind": "sftp-native-open-lifecycle", "result": "running",
-              "source_commit": run("git", "-C", str(REPOSITORY), "rev-parse", "HEAD"),
+              "display": args.display, "source_commit": run("git", "-C", str(REPOSITORY), "rev-parse", "HEAD"),
               "tool_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
               "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(), "cases": []}
     for case in ("open", "cancel", "disconnect"):
-        result = execute_case(binary, case, args.output)
+        result = execute_case(binary, case, args.output, args.display)
         report["cases"].append(result)
         atomic_json(args.output / "summary.json", report)
         print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -759,6 +908,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--receipt":
         write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
     elif len(sys.argv) > 1 and sys.argv[1] == "--inside":
-        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+        with display_session(Path(sys.argv[3]), sys.argv[6]) as wayland:
+            inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5], wayland)
     else:
         sys.exit(main())
