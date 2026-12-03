@@ -61,6 +61,26 @@ enum Listing {
     Verified,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ActionState {
+    Unavailable,
+    Loading,
+    Cached,
+    Ready(SelectionActions),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SelectionActions {
+    pub(super) count: u64,
+    pub(super) single: Option<RemoteEntryKind>,
+    pub(super) download: bool,
+}
+
+struct ActionObserver {
+    notify: Rc<dyn Fn(ActionState)>,
+    last: Cell<ActionState>,
+}
+
 #[derive(Clone, Copy)]
 enum ScrollTarget {
     Offset(f64),
@@ -102,6 +122,8 @@ pub(super) struct RemoteView {
     entries: RemoteRowModel,
     selection: gtk::MultiSelection,
     listing: Cell<Listing>,
+    action_observer: RefCell<Option<ActionObserver>>,
+    updating_actions: Cell<bool>,
     scroll: gtk::Adjustment,
     scroll_target: Cell<Option<ScrollTarget>>,
     scroll_tick: RefCell<Option<gtk::TickCallbackId>>,
@@ -204,6 +226,8 @@ impl RemoteView {
             entries,
             selection,
             listing: Cell::new(Listing::Unavailable),
+            action_observer: RefCell::new(None),
+            updating_actions: Cell::new(false),
             scroll: scroller.vadjustment(),
             scroll_target: Cell::new(None),
             scroll_tick: RefCell::new(None),
@@ -226,17 +250,21 @@ impl RemoteView {
     }
 
     pub(super) fn set_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
-        self.reset_requests();
-        self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
-        self.restore_position(&Position::default(), None);
+        self.update_actions_after(|| {
+            self.reset_requests();
+            self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+            self.restore_position(&Position::default(), None);
+        });
     }
 
     pub(super) fn refresh_entries(self: &Rc<Self>, snapshot: Snapshot, show_hidden: bool) {
-        let previous = self.entries.snapshot();
-        let position = self.position();
-        self.reset_requests();
-        self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
-        self.restore_position(&position, Some(&previous));
+        self.update_actions_after(|| {
+            let previous = self.entries.snapshot();
+            let position = self.position();
+            self.reset_requests();
+            self.replace_entries(snapshot, show_hidden, Listing::Verified, None);
+            self.restore_position(&position, Some(&previous));
+        });
     }
 
     pub(super) fn capture(&self) -> Option<ViewState> {
@@ -257,23 +285,25 @@ impl RemoteView {
     }
 
     pub(super) fn show_cached(self: &Rc<Self>, view: &ViewState, show_hidden: bool) {
-        self.reset_requests();
-        self.listing.set(Listing::Unavailable);
-        self.search_bar.set_visible(view.search.is_some());
-        self.search_entry
-            .set_text(view.search.as_ref().map_or("", |search| &search.text));
-        let projection = view.search.as_ref().and_then(|search| {
-            let projection = search.projection.clone()?;
-            self.applied_search.replace(Some(search.text.clone()));
-            Some(projection)
+        self.update_actions_after(|| {
+            self.reset_requests();
+            self.listing.set(Listing::Unavailable);
+            self.search_bar.set_visible(view.search.is_some());
+            self.search_entry
+                .set_text(view.search.as_ref().map_or("", |search| &search.text));
+            let projection = view.search.as_ref().and_then(|search| {
+                let projection = search.projection.clone()?;
+                self.applied_search.replace(Some(search.text.clone()));
+                Some(projection)
+            });
+            self.replace_entries(
+                view.snapshot.clone(),
+                show_hidden,
+                Listing::Cached,
+                projection,
+            );
+            self.restore_position(&view.position, None);
         });
-        self.replace_entries(
-            view.snapshot.clone(),
-            show_hidden,
-            Listing::Cached,
-            projection,
-        );
-        self.restore_position(&view.position, None);
     }
 
     fn replace_entries(
@@ -298,15 +328,17 @@ impl RemoteView {
     }
 
     pub(super) fn clear(&self) {
-        self.reset_requests();
-        self.search_bar.set_visible(false);
-        self.search_entry.set_text("");
-        self.replace_entries(
-            Snapshot::default(),
-            self.entries.show_hidden(),
-            Listing::Unavailable,
-            None,
-        );
+        self.update_actions_after(|| {
+            self.reset_requests();
+            self.search_bar.set_visible(false);
+            self.search_entry.set_text("");
+            self.replace_entries(
+                Snapshot::default(),
+                self.entries.show_hidden(),
+                Listing::Unavailable,
+                None,
+            );
+        });
     }
 
     pub(super) fn has_listing(&self) -> bool {
@@ -318,6 +350,7 @@ impl RemoteView {
             self.listing.set(Listing::Cached);
             self.cancel_named_selection();
             self.close_context();
+            self.notify_action_state();
         }
     }
 
@@ -329,6 +362,7 @@ impl RemoteView {
         }
         self.spinner.set_spinning(loading);
         self.update_empty();
+        self.notify_action_state();
     }
 
     pub(super) fn set_loading_message(&self, message: &str) {
@@ -370,6 +404,82 @@ impl RemoteView {
         self.selection.selection().size()
     }
 
+    pub(super) fn connect_action_state(&self, notify: impl Fn(ActionState) + 'static) {
+        let state = self.action_state();
+        let notify = Rc::new(notify);
+        self.action_observer.replace(Some(ActionObserver {
+            notify: notify.clone(),
+            last: Cell::new(state),
+        }));
+        notify(state);
+    }
+
+    fn update_actions_after(&self, update: impl FnOnce()) {
+        let updating = self.updating_actions.replace(true);
+        update();
+        self.updating_actions.set(updating);
+        self.notify_action_state();
+    }
+
+    fn notify_action_state(&self) {
+        if self.updating_actions.get() {
+            return;
+        }
+        let (notify, state) = {
+            let observer = self.action_observer.borrow();
+            let Some(observer) = observer.as_ref() else {
+                return;
+            };
+            let state = self.action_state();
+            if observer.last.replace(state) == state {
+                return;
+            }
+            (observer.notify.clone(), state)
+        };
+        notify(state);
+    }
+
+    fn action_state(&self) -> ActionState {
+        if self.loading.get_visible() {
+            return ActionState::Loading;
+        }
+        match self.listing.get() {
+            Listing::Unavailable => ActionState::Unavailable,
+            Listing::Cached => ActionState::Cached,
+            Listing::Verified => {
+                ActionState::Ready(self.selection_actions(&self.selection.selection()))
+            }
+        }
+    }
+
+    fn selection_actions(&self, selected: &gtk::Bitset) -> SelectionActions {
+        let count = selected.size();
+        let single = (count == 1)
+            .then(|| {
+                self.entries
+                    .entry(selected.minimum())
+                    .map(|entry| entry.kind)
+            })
+            .flatten();
+        // Workspace validates large sets on submission. Inspecting every
+        // selected row here would block keyboard selection in big folders.
+        let download = match count {
+            0 => false,
+            1 => single == Some(RemoteEntryKind::File),
+            n if n > jwm_file_core::COPY_BATCH_LIMIT as u64 => true,
+            _ => positions(selected).all(|position| {
+                self.entries
+                    .entry(position)
+                    .is_some_and(|entry| entry.kind == RemoteEntryKind::File)
+            }),
+        };
+        SelectionActions {
+            count,
+            single,
+            download,
+        }
+    }
+
     pub(super) fn select_named(self: &Rc<Self>, name: &OsStr, kind: RemoteEntryKind) {
         if !self.can_activate() {
             return;
@@ -391,7 +501,7 @@ impl RemoteView {
     }
 
     fn can_activate(&self) -> bool {
-        self.has_listing() && !self.loading.is_visible()
+        self.has_listing() && !self.loading.get_visible()
     }
 
     pub(super) fn focus(&self) {
@@ -481,6 +591,7 @@ impl RemoteView {
                 if let Some(view) = weak.upgrade() {
                     view.cancel_named_selection();
                     view.close_context();
+                    view.notify_action_state();
                 }
             }
         });
@@ -538,25 +649,16 @@ impl RemoteView {
         }
         let selected = self.selection.selection().copy();
         let commands = if rows {
-            let count = selected.size();
-            let single = (count == 1)
-                .then(|| {
-                    self.entries
-                        .entry(selected.minimum())
-                        .map(|entry| entry.kind)
-                })
-                .flatten();
-            let large = count > jwm_file_core::COPY_BATCH_LIMIT as u64;
-            let regular = count != 0
-                && !large
-                && positions(&selected).all(|position| {
-                    self.entries
-                        .entry(position)
-                        .is_some_and(|entry| entry.kind == RemoteEntryKind::File)
-                });
-            // A large download is validated on activation. Clipboard batches
-            // are bounded, and opening the menu needn't scan the whole list.
-            row_commands(single, regular || large, regular)
+            let SelectionActions {
+                count,
+                single,
+                download,
+            } = self.selection_actions(&selected);
+            row_commands(
+                single,
+                download,
+                download && count <= jwm_file_core::COPY_BATCH_LIMIT as u64,
+            )
         } else {
             folder_commands()
         };
@@ -705,15 +807,17 @@ impl RemoteView {
     }
 
     fn change_projection(&self, change: impl FnOnce()) {
-        self.close_context();
-        let selected = self.selected_sources();
-        self.selection.unselect_all();
-        change();
-        self.select_projected(
-            selected
-                .into_iter()
-                .filter_map(|index| self.entries.display_position(index)),
-        );
+        self.update_actions_after(|| {
+            self.close_context();
+            let selected = self.selected_sources();
+            self.selection.unselect_all();
+            change();
+            self.select_projected(
+                selected
+                    .into_iter()
+                    .filter_map(|index| self.entries.display_position(index)),
+            );
+        });
     }
 
     fn selected_sources(&self) -> Vec<u32> {
@@ -890,7 +994,7 @@ impl RemoteView {
         });
         self.empty.set_visible(
             self.listing.get() != Listing::Unavailable
-                && !self.loading.is_visible()
+                && !self.loading.get_visible()
                 && self.entries.n_items() == 0,
         );
     }
@@ -1132,6 +1236,74 @@ mod tests {
             names(folder_commands()),
             ["remote-upload", "new-folder", "refresh"]
         );
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn action_state_tracks_only_verified_projected_selection() {
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let _window = gtk::Window::builder().child(&view.widget).build();
+        let snapshot = Snapshot::new(
+            [
+                ("folder", RemoteEntryKind::Directory),
+                ("file-one", RemoteEntryKind::File),
+                ("file-two", RemoteEntryKind::File),
+                (".hidden", RemoteEntryKind::File),
+            ]
+            .into_iter()
+            .map(|(name, kind)| RemoteEntry {
+                name: name.into(),
+                kind,
+                size: None,
+            })
+            .collect(),
+        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        view.connect_action_state({
+            let events = events.clone();
+            move |state| events.borrow_mut().push(state)
+        });
+        let pull = || events.take();
+        let ready = |count, single, download| {
+            ActionState::Ready(SelectionActions {
+                count,
+                single,
+                download,
+            })
+        };
+        assert_eq!(pull(), [ActionState::Unavailable]);
+        view.set_loading(true);
+        view.set_loading(true);
+        view.set_entries(snapshot.clone(), false);
+        assert_eq!(pull(), [ActionState::Loading]);
+        view.set_loading(false);
+        assert_eq!(pull(), [ready(0, None, false)]);
+
+        view.selection.select_item(1, true);
+        assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::File), true)]);
+        view.selection.select_item(2, false);
+        assert_eq!(pull(), [ready(2, None, true)]);
+        view.selection.select_item(0, false);
+        assert_eq!(pull(), [ready(3, None, false)]);
+        view.set_show_hidden(true);
+        view.refresh_entries(snapshot, true);
+        assert!(pull().is_empty());
+
+        view.selection.select_item(1, true);
+        assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::File), true)]);
+        view.set_show_hidden(false);
+        assert_eq!(pull(), [ready(0, None, false)]);
+        view.selection.select_item(0, true);
+        assert_eq!(pull(), [ready(1, Some(RemoteEntryKind::Directory), false)]);
+        let cached = view.capture().unwrap();
+        view.mark_stale();
+        view.show_cached(&cached, false);
+        assert_eq!(pull(), [ActionState::Cached]);
+        assert_eq!(view.selected_count(), 1);
+        assert!(view.selected().is_none());
+        view.clear();
+        assert_eq!(pull(), [ActionState::Unavailable]);
     }
 
     #[test]

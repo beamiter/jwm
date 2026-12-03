@@ -5,7 +5,7 @@ use crate::{
     remote_preview_ui::Preview,
     remote_row_model::Snapshot,
     remote_ssh,
-    remote_view::{RemoteView, ViewState},
+    remote_view::{ActionState, RemoteView, ViewState},
     selection::PrimarySelectionExt,
     tab_strip::TabStrip,
 };
@@ -170,19 +170,73 @@ impl Workspace {
         commands.set_margin_end(8);
         commands.set_margin_top(6);
         let copy = gtk::Button::with_label("复制地址");
+        let preview = gtk::Button::with_label("预览");
+        preview.set_widget_name("jwm-files-remote-preview-action");
+        connect_toolbar_action(&preview, "win.quick-preview");
         let download = gtk::Button::with_label("下载选中文件…");
-        download.set_tooltip_text(Some("选择保存位置，也可按 Ctrl+C 后粘贴到本地目录"));
-        download.set_action_name(Some("win.remote-download-selection"));
+        download.set_widget_name("jwm-files-remote-download-action");
+        connect_toolbar_action(&download, "win.remote-download-selection");
         let upload = gtk::Button::with_label("上传文件…");
-        upload.set_tooltip_text(Some("选择本地文件，也可拖入文件或按 Ctrl+V 粘贴"));
-        upload.set_action_name(Some("win.remote-upload"));
+        upload.set_widget_name("jwm-files-remote-upload-action");
+        connect_toolbar_action(&upload, "win.remote-upload");
         let create = gtk::Button::with_label("新建文件夹…");
-        create.set_action_name(Some("win.new-folder"));
+        connect_toolbar_action(&create, "win.new-folder");
         commands.append(&copy);
+        commands.append(&preview);
         commands.append(&download);
         commands.append(&upload);
         commands.append(&create);
         let view = state.borrow().remote_view.clone();
+        view.connect_action_state(move |state| {
+            let directory = match state {
+                ActionState::Unavailable => Some("请先打开远程目录。"),
+                ActionState::Loading => Some("正在读取远程目录。"),
+                ActionState::Cached => Some("正在显示上次的列表。刷新后可操作。"),
+                ActionState::Ready(_) => None,
+            };
+            let (previewable, downloadable, count) = match state {
+                ActionState::Ready(selection) => (
+                    selection.single == Some(RemoteEntryKind::File),
+                    selection.download,
+                    selection.count,
+                ),
+                _ => (false, false, 0),
+            };
+            configure_action(
+                &preview,
+                "预览",
+                previewable,
+                directory.unwrap_or(if previewable {
+                    "快速预览（空格）"
+                } else {
+                    "请选择一个普通文件。"
+                }),
+            );
+            configure_action(
+                &download,
+                "下载选中文件…",
+                downloadable,
+                directory.unwrap_or(if downloadable {
+                    "选择本地保存位置。"
+                } else if count == 0 {
+                    "请选择要下载的文件。"
+                } else {
+                    "请选择普通文件。"
+                }),
+            );
+            configure_action(
+                &upload,
+                "上传文件…",
+                directory.is_none(),
+                directory.unwrap_or("选择本地文件，也可拖入文件或按 Ctrl+V 粘贴。"),
+            );
+            configure_action(
+                &create,
+                "新建文件夹…",
+                directory.is_none(),
+                directory.unwrap_or("在当前远程目录中新建文件夹。"),
+            );
+        });
         view.widget.prepend(&commands);
         let this = Rc::new(Self {
             state: Rc::downgrade(state),
@@ -685,6 +739,7 @@ impl Workspace {
                     this.cache.borrow_mut().forget(&key);
                     this.displayed.replace(Some(key));
                     this.showing_cache.set(false);
+                    this.view.set_loading(false);
                     if let Some((name, kind)) = reveal {
                         this.view.select_named(&name, kind);
                     }
@@ -700,6 +755,7 @@ impl Workspace {
                         this.view.mark_stale();
                         this.showing_cache.set(true);
                     }
+                    this.view.set_loading(false);
                     if let Some(current) = this.location() {
                         this.sync(&current);
                     }
@@ -749,7 +805,6 @@ impl Workspace {
             browser.remote_pending.take();
         }
         self.requested.take();
-        self.view.set_loading(false);
         Some(state)
     }
 
@@ -923,4 +978,18 @@ fn set_enabled(window: &gtk::ApplicationWindow, name: &str, enabled: bool) {
     {
         action.set_enabled(enabled);
     }
+}
+
+fn configure_action(button: &gtk::Button, label: &str, enabled: bool, description: &str) {
+    button.set_sensitive(enabled);
+    button.set_tooltip_text(Some(description));
+    crate::browser_chrome::accessible_text(button, label, Some(description));
+}
+
+fn connect_toolbar_action(button: &gtk::Button, action: &'static str) {
+    // The view owns sensitivity. GtkActionable would also set it from the
+    // window action, which remains available for guarded shortcut dispatch.
+    button.connect_clicked(move |button| {
+        let _ = button.activate_action(action, None);
+    });
 }

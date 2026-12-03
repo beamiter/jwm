@@ -71,20 +71,49 @@ class Browser:
         raise TimeoutError(method)
 
     def click(self, expression, label):
-        # JS only locates a visible hit target. CDP then sends actual input.
+        # Resolve a live, hittable control after WebUI layout/hover changes.
+        # JS only observes: the actual interaction still comes from CDP input.
         query = f"""(() => {{
           const el = ({expression});
-          if (!el) return null;
+          if (!el?.isConnected || el.hidden || el.disabled) return null;
           const r = el.getBoundingClientRect();
-          if (!r.width || !r.height || el.hidden) return null;
-          return {{x: r.x + r.width/2, y: r.y + r.height/2}};
+          if (!r.width || !r.height) return null;
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          const hit = el.getRootNode().elementFromPoint(x, y);
+          return hit && (hit === el || el.contains(hit)) ? {{x, y}} : null;
         }})()"""
-        def position():
-            reply = self.call("Runtime.evaluate", expression=query, returnByValue=True)
+
+        def evaluate(expr):
+            reply = self.call("Runtime.evaluate", expression=expr, returnByValue=True)
             return reply.get("result", {}).get("value")
-        point = wait_for(position, "browser button not visible: " + label)
+
+        previous = None
+
+        def stable_position():
+            nonlocal previous
+            current = evaluate(query)
+            stable = current and current == previous
+            previous = current
+            return current if stable else None
+
+        point = wait_for(stable_position, "browser button was not stably hittable: " + label)
+        self.call("Input.dispatchMouseEvent", type="mouseMoved", **point)
+        previous = None
+        point = wait_for(stable_position, "browser button moved away on hover: " + label)
+        armed = evaluate(f"""(() => {{
+          const el = ({expression});
+          if (!el?.isConnected) return false;
+          globalThis.jwmFixtureTrustedClick = false;
+          el.addEventListener('click', event => {{
+            globalThis.jwmFixtureTrustedClick = event.isTrusted;
+          }}, {{capture: true, once: true}});
+          return true;
+        }})()""")
+        assert armed, "browser button disappeared before click: " + label
         self.call("Input.dispatchMouseEvent", type="mousePressed", button="left", clickCount=1, **point)
         self.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", clickCount=1, **point)
+        wait_for(lambda: evaluate("globalThis.jwmFixtureTrustedClick === true"),
+                 "trusted native click did not reach the browser button: " + label, seconds=3)
 
 
 def stop(process):
@@ -183,6 +212,7 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
             wait_for(lambda: item.is_file() and item.read_bytes() == PAYLOAD,
                      "the browser did not save the requested fixture bytes", seconds=15)
             browser.call("Page.navigate", url="chrome://downloads/")
+            browser.call("Page.bringToFront")
             row = """(() => {
               const manager = document.querySelector('downloads-manager')?.shadowRoot;
               if (!manager) return null;
@@ -207,7 +237,7 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
                 browser.click(f"({row})?.querySelector('#quick-show-in-folder:not([hidden]), #show:not([hidden])')",
                               "Show in folder")
             wait_for(lambda: reveal_route(trace.read_text(), item, portal_owner),
-                     "no verified desktop reveal route for the exact download URI")
+                     f"{version}: trusted click reached Downloads, but no verified desktop reveal route")
             return version
     except Exception:
         for path in (log, trace):

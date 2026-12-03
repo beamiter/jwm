@@ -28,13 +28,15 @@ const LIST_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const READ_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 4096;
 const UPLOAD_TRAILER: &str = "jwm-files-upload-ready";
 const PUBLISHED: &[u8] = b"published\n";
 const CREATED: &[u8] = b"created\n";
 const REJECTED: &[u8] = b"rejected\n";
-const COPY_LENGTH_DIGITS: usize = 20;
+const LENGTH_DIGITS: usize = 20;
+const READ_VERIFIED: &[u8] = b"verified\n";
 
 // Docker serializes argv as JSON. Encode the path before crossing that boundary
 // so native bytes survive. The dot prevents command substitution from removing
@@ -72,60 +74,14 @@ for entry in ./.[!.]* ./..?* ./*; do
 done
 "#;
 
-const DOWNLOAD_SCRIPT: &str = r#"
-if [ -L "$path" ] || [ ! -f "$path" ]; then
-    printf '%s\n' 'Only regular files can be downloaded' >&2
-    exit 1
-fi
-exec cat "$path"
+const READER_LAUNCH: &str = r#"
+# Start a child of this shell so it is not already a process-group leader.
+set +m
+setsid sh -c "$2" jwm-reader "$path" "$3" "$4" "$5" "$$"
+exit "$?"
 "#;
 
-const COPY_SOURCE_SCRIPT: &str = r#"
-reject() {
-    printf '%s\n' "$1" >&2
-    exit 1
-}
-parent=${path%/*}
-parent=${parent:-/}
-name=${path##*/}
-[ -n "$name" ] || reject 'Only regular files can be copied'
-cd -P "$parent" || exit 1
-file=./$name
-directory=$(stat -Lc '%d:%i' -- .) || exit 1
-format='%s:%f:%d:%i:%y:%z'
-before=$(stat -c "$format" -- "$file") || exit 1
-size=${before%%:*}
-mode=${before#*:}
-mode=${mode%%:*}
-case "$size" in
-    ''|*[!0-9]*) reject 'Invalid source file size' ;;
-esac
-case "$mode" in
-    8[0-9a-f][0-9a-f][0-9a-f]) ;;
-    *) reject 'Only regular files can be copied' ;;
-esac
-
-unchanged() {
-    [ "$before" = "$(stat -Lc "$format" -- /proc/self/fd/3)" ] &&
-    [ "$before" = "$(stat -c "$format" -- "$file")" ] &&
-    [ "$directory" = "$(stat -Lc '%d:%i' -- "$parent")" ]
-}
-# Compare the actual open file before sending any bytes. In particular, a
-# symlink substituted at the leaf must not send data from its target.
-exec 3< "$file" || exit 1
-unchanged || reject 'The source file changed before copying'
-printf '%s\n' "$size" || exit 1
-cat <&3 || exit 1
-unchanged || reject 'The source file changed during copying'
-"#;
-
-const PREVIEW_SCRIPT: &str = r#"
-if [ -L "$path" ] || [ ! -f "$path" ]; then
-    printf '%s\n' 'Only regular files can be previewed' >&2
-    exit 1
-fi
-exec head -c "$2" -- "$path"
-"#;
+const READER_SCRIPT: &str = include_str!("remote_docker_reader.sh");
 
 const UPLOAD_SCRIPT: &str = r#"
 reject() {
@@ -200,6 +156,36 @@ fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Co
     Ok(command)
 }
 
+fn reader_args(
+    command: &mut Command,
+    script: &str,
+    limit: Option<usize>,
+    open_timeout: Duration,
+    transfer_timeout: Duration,
+) {
+    command
+        .arg(script)
+        .arg(limit.map_or_else(|| "-".to_owned(), |limit| limit.to_string()))
+        .arg(open_timeout.as_secs().to_string())
+        .arg(transfer_timeout.as_secs().to_string());
+}
+
+fn reader_command(
+    location: &DockerLocation,
+    limit: Option<usize>,
+    timeout: Duration,
+) -> Result<Command, String> {
+    let mut command = exec(location, READER_LAUNCH, false)?;
+    reader_args(
+        &mut command,
+        READER_SCRIPT,
+        limit,
+        READ_OPEN_TIMEOUT,
+        timeout,
+    );
+    Ok(command)
+}
+
 fn container_shell(location: &DockerLocation, interactive: bool) -> Result<Command, String> {
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
@@ -271,6 +257,7 @@ impl<'a> Upload<'a> {
                     return Err("上传期间源文件大小发生变化".into());
                 }
                 self.source.verify(cancel)?;
+                self.progress.confirming();
                 self.length = UPLOAD_TRAILER.len();
                 self.buffer[..self.length].copy_from_slice(UPLOAD_TRAILER.as_bytes());
                 self.trailer = true;
@@ -534,12 +521,32 @@ pub(super) async fn read_preview(
     if byte_limit > PREVIEW_LIMIT {
         return Err("Docker 预览请求超出字节限制".into());
     }
-    let mut command = exec(location, PREVIEW_SCRIPT, false)?;
-    command.arg(byte_limit.to_string());
+    let command = reader_command(location, Some(byte_limit), COMMAND_TIMEOUT)?;
     worker(cancel, move |cancel| {
-        capture_bounded(command, cancel, byte_limit, "Docker 预览响应超出字节限制")
+        preview_from(command, byte_limit, cancel)
     })
     .await
+}
+
+fn preview_from(
+    command: Command,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    let mut preview = Vec::new();
+    read_framed(
+        command,
+        ReadMode::Preview(byte_limit),
+        cancel,
+        COMMAND_TIMEOUT,
+        |frame| {
+            if let ReadFrame::Bytes(bytes) = frame {
+                preview.extend_from_slice(bytes);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(preview)
 }
 
 fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
@@ -643,14 +650,26 @@ fn download_to(
     progress: &Progress,
 ) -> Result<(), String> {
     let (stage, mut file) = staged_file(destination)?;
-    let mut transferred = 0u64;
-    run(command, cancel, TRANSFER_TIMEOUT, |bytes| {
-        file.write_all(bytes).map_err(|error| error.to_string())?;
-        transferred += bytes.len() as u64;
-        progress.advance(bytes.len() as u64);
-        Ok(())
-    })?;
+    let mut transferred = 0;
+    read_framed(
+        command,
+        ReadMode::Download,
+        cancel,
+        TRANSFER_TIMEOUT,
+        |frame| {
+            match frame {
+                ReadFrame::Length(length) => progress.set_total(length),
+                ReadFrame::Bytes(bytes) => {
+                    file.write_all(bytes).map_err(|error| error.to_string())?;
+                    transferred += bytes.len() as u64;
+                    progress.advance(bytes.len() as u64);
+                }
+            }
+            Ok(())
+        },
+    )?;
     progress.set_total(transferred);
+    progress.confirming();
     stage.publish(&file, cancel)
 }
 
@@ -660,7 +679,7 @@ pub(super) async fn download(
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
-    let command = exec(location, DOWNLOAD_SCRIPT, false)?;
+    let command = reader_command(location, None, TRANSFER_TIMEOUT)?;
     let destination = destination.clone();
     let progress = progress.clone();
     worker(cancel, move |cancel| {
@@ -674,16 +693,71 @@ pub(super) fn copy_source(
     writer: &mut RelayWriter,
     cancel: &gio::Cancellable,
 ) -> Result<(), String> {
-    let command = exec(location, COPY_SOURCE_SCRIPT, false)?;
+    let command = reader_command(location, None, TRANSFER_TIMEOUT)?;
+    read_framed(
+        command,
+        ReadMode::Copy,
+        cancel,
+        TRANSFER_TIMEOUT,
+        |frame| match frame {
+            ReadFrame::Length(length) => writer.begin(length),
+            ReadFrame::Bytes(bytes) => writer.write(bytes),
+        },
+    )
+}
+
+enum ReadFrame<'a> {
+    Length(u64),
+    Bytes(&'a [u8]),
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Preview(usize),
+    Download,
+    Copy,
+}
+
+enum ReadBody {
+    Exact(u64),
+    Virtual { remaining: u64, tail: Vec<u8> },
+}
+
+impl ReadMode {
+    fn body(self, length: u64) -> ReadBody {
+        match (self, length) {
+            (Self::Preview(limit), 0) => ReadBody::Virtual {
+                remaining: limit as u64,
+                tail: Vec::new(),
+            },
+            (Self::Download, 0) => ReadBody::Virtual {
+                remaining: u64::MAX,
+                tail: Vec::new(),
+            },
+            (Self::Preview(limit), length) => ReadBody::Exact(length.min(limit as u64)),
+            (_, length) => ReadBody::Exact(length),
+        }
+    }
+}
+
+fn read_framed(
+    command: Command,
+    mode: ReadMode,
+    cancel: &gio::Cancellable,
+    timeout: Duration,
+    mut consume: impl FnMut(ReadFrame<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let invalid_header = || "Docker 返回了无效的源文件大小".to_owned();
-    let mut header = Vec::with_capacity(COPY_LENGTH_DIGITS);
-    let mut remaining = None;
-    run(command, cancel, TRANSFER_TIMEOUT, |mut bytes| {
-        if remaining.is_none() {
+    let changed_length = || "读取期间 Docker 源文件大小发生变化".to_owned();
+    let missing_receipt = || "Docker 没有返回完整的读取回执".to_owned();
+    let mut header = Vec::with_capacity(LENGTH_DIGITS);
+    let mut body = None;
+    let mut receipt = 0;
+    run(command, cancel, timeout, |mut bytes| {
+        if body.is_none() {
             let newline = bytes.iter().position(|byte| *byte == b'\n');
             let digits = &bytes[..newline.unwrap_or(bytes.len())];
-            if digits.len() > COPY_LENGTH_DIGITS - header.len()
-                || !digits.iter().all(u8::is_ascii_digit)
+            if digits.len() > LENGTH_DIGITS - header.len() || !digits.iter().all(u8::is_ascii_digit)
             {
                 return Err(invalid_header());
             }
@@ -695,23 +769,45 @@ pub(super) fn copy_source(
                 .ok()
                 .and_then(|digits| digits.parse::<u64>().ok())
                 .ok_or_else(invalid_header)?;
-            writer.begin(length)?;
-            remaining = Some(length);
+            consume(ReadFrame::Length(length))?;
+            body = Some(mode.body(length));
             bytes = &bytes[newline + 1..];
         }
-        let remaining = remaining.as_mut().expect("source length initialized");
-        if bytes.len() as u64 > *remaining {
-            return Err("复制期间 Docker 源文件大小发生变化".into());
+        let remaining = match body.as_mut().expect("source length initialized") {
+            ReadBody::Exact(remaining) => remaining,
+            ReadBody::Virtual { remaining, tail } => {
+                // Procfs can report zero despite supplying bytes. Retain only
+                // the possible end receipt when passing its data downstream.
+                tail.extend_from_slice(bytes);
+                let count = tail.len().saturating_sub(READ_VERIFIED.len());
+                *remaining = remaining
+                    .checked_sub(count as u64)
+                    .ok_or_else(changed_length)?;
+                if count != 0 {
+                    consume(ReadFrame::Bytes(&tail[..count]))?;
+                    tail.drain(..count);
+                }
+                return Ok(());
+            }
+        };
+        let body_bytes = (*remaining).min(bytes.len() as u64) as usize;
+        if body_bytes != 0 {
+            consume(ReadFrame::Bytes(&bytes[..body_bytes]))?;
+            *remaining -= body_bytes as u64;
         }
-        if !bytes.is_empty() {
-            writer.write(bytes)?;
-            *remaining -= bytes.len() as u64;
+        let footer = &bytes[body_bytes..];
+        if !READ_VERIFIED[receipt..].starts_with(footer) {
+            return Err("Docker 返回了无效的读取回执".into());
         }
+        receipt += footer.len();
         Ok(())
     })?;
-    match remaining {
-        Some(0) => Ok(()),
-        Some(_) => Err("复制期间 Docker 源文件大小发生变化".into()),
+    match body {
+        Some(ReadBody::Exact(0)) if receipt == READ_VERIFIED.len() => Ok(()),
+        Some(ReadBody::Exact(0)) => Err(missing_receipt()),
+        Some(ReadBody::Exact(_)) => Err(changed_length()),
+        Some(ReadBody::Virtual { tail, .. }) if tail == READ_VERIFIED => Ok(()),
+        Some(ReadBody::Virtual { .. }) => Err(missing_receipt()),
         None => Err(invalid_header()),
     }
 }
@@ -873,7 +969,11 @@ fn mkdir(command: Command, cancel: &gio::Cancellable) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, symlink},
+        path::PathBuf,
+    };
 
     struct Fixture(PathBuf);
 
@@ -1108,6 +1208,18 @@ mod tests {
         command
     }
 
+    fn shell_reader(path: &Path, limit: Option<usize>) -> Command {
+        let mut command = shell_script(READER_LAUNCH, path);
+        reader_args(
+            &mut command,
+            READER_SCRIPT,
+            limit,
+            READ_OPEN_TIMEOUT,
+            COMMAND_TIMEOUT,
+        );
+        command
+    }
+
     fn open_source(path: &Path) -> Source {
         Source::open(&SelectedSource::new(path.to_owned())).unwrap()
     }
@@ -1173,11 +1285,8 @@ mod tests {
         let link = fixture.0.join("link");
         symlink(&source, &link).unwrap();
         let cancel = gio::Cancellable::new();
-        let preview = |path: &Path, limit: usize| {
-            let mut command = shell_script(PREVIEW_SCRIPT, path);
-            command.arg(limit.to_string());
-            capture_bounded(command, &cancel, limit, "preview overflow")
-        };
+        let preview =
+            |path: &Path, limit| preview_from(shell_reader(path, Some(limit)), limit, &cancel);
 
         let limit = 64 * 1024 + 1;
         assert_eq!(preview(&source, limit).unwrap(), bytes[..limit]);
@@ -1187,11 +1296,8 @@ mod tests {
         assert!(preview(&fixture.0, limit).is_err());
 
         let mut overproduces = Command::new("sh");
-        overproduces.args(["-c", "printf too-much"]);
-        assert_eq!(
-            capture_bounded(overproduces, &cancel, 2, "preview overflow").unwrap_err(),
-            "preview overflow"
-        );
+        overproduces.args(["-c", "printf '4\ntoo-much'"]);
+        assert!(preview_from(overproduces, 2, &cancel).is_err());
         cancel.cancel();
         assert!(preview(&source, limit).is_err());
         assert_eq!(fs::read(&source).unwrap(), bytes);
@@ -1199,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_source_frames_literal_names_and_refuses_non_regular_entries() {
+    fn reader_frames_literal_names_and_refuses_non_regular_entries() {
         let fixture = Fixture::new();
         let source = fixture
             .0
@@ -1208,16 +1314,56 @@ mod tests {
         fs::write(&source, b"content\0\xff").unwrap();
         symlink(&source, &link).unwrap();
         let cancel = gio::Cancellable::new();
-        let copy = |path: &Path| capture(shell_script(COPY_SOURCE_SCRIPT, path), &cancel);
-        assert_eq!(copy(&source).unwrap(), b"9\ncontent\0\xff");
+        let copy = |path: &Path| capture(shell_reader(path, None), &cancel);
+        assert_eq!(copy(&source).unwrap(), b"9\ncontent\0\xffverified\n");
         assert!(copy(&link).is_err());
         assert!(copy(&fixture.0).is_err());
         fs::write(&source, b"").unwrap();
-        assert_eq!(copy(&source).unwrap(), b"0\n");
+        assert_eq!(copy(&source).unwrap(), b"0\nverified\n");
     }
 
     #[test]
-    fn copy_source_verifies_the_actual_file_before_and_after_reading() {
+    fn preview_and_download_keep_zero_stat_size_proc_files_readable() {
+        let path = Path::new("/proc/version");
+        let expected = fs::read(path).unwrap();
+        let cancel = gio::Cancellable::new();
+        assert_eq!(
+            preview_from(shell_reader(path, Some(8)), 8, &cancel).unwrap(),
+            expected[..8]
+        );
+        let mut oversized = Command::new("sh");
+        oversized.args(["-c", "printf '0\n012345678verified\n'"]);
+        assert!(preview_from(oversized, 8, &cancel).is_err());
+
+        let fixture = Fixture::new();
+        let destination = fixture.0.join("version");
+        let progress = Progress::new(None);
+        download_to(
+            shell_reader(path, None),
+            &Target::new(destination.clone()),
+            &cancel,
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(fs::read(destination).unwrap(), expected);
+        assert_eq!(
+            progress.snapshot(),
+            (expected.len() as u64, Some(expected.len() as u64))
+        );
+        assert!(
+            read_framed(
+                shell_reader(path, None),
+                ReadMode::Copy,
+                &cancel,
+                COMMAND_TIMEOUT,
+                |_| Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reader_verifies_the_actual_file_before_and_after_reading() {
         let fixture = Fixture::new();
         let source = fixture.0.join("source");
         let replacement = fixture.0.join("replacement");
@@ -1232,20 +1378,23 @@ stat() {{
         mv -- ./replacement "$4"
     fi
 }}
-{COPY_SOURCE_SCRIPT}
+{READER_SCRIPT}
 "#
         );
         let copy = |script: &str| {
             let mut bytes = Vec::new();
-            let result = run(
-                shell_script(script, &source),
-                &cancel,
+            let mut command = shell_script(READER_LAUNCH, &source);
+            reader_args(
+                &mut command,
+                script,
+                None,
+                READ_OPEN_TIMEOUT,
                 COMMAND_TIMEOUT,
-                |chunk| {
-                    bytes.extend_from_slice(chunk);
-                    Ok(())
-                },
             );
+            let result = run(command, &cancel, COMMAND_TIMEOUT, |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            });
             (bytes, result.unwrap_err())
         };
         let (bytes, error) = copy(&swap_before_open);
@@ -1258,12 +1407,57 @@ cat() {{
     command cat "$@" || return
     printf modified > "$file"
 }}
-{COPY_SOURCE_SCRIPT}
+{READER_SCRIPT}
 "#
         );
         let (bytes, error) = copy(&mutate_after_read);
         assert_eq!(bytes, b"8\nreplaced");
         assert!(error.contains("changed during"), "{error}");
+    }
+
+    #[test]
+    fn reader_stops_a_fifo_substituted_after_the_regular_file_check() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::write(&source, b"regular").unwrap();
+        let replace_with_fifo = format!(
+            r#"
+printf '%s\n' "$$" > "${{1%/*}}/reader-pid"
+stat() {{
+    command stat "$@" || return
+    if [ "$1" = -c ] && [ ! -p "$4" ]; then
+        rm -- "$4" && mkfifo -- "$4"
+    fi
+}}
+{READER_SCRIPT}
+"#
+        );
+        let mut command = shell_script(READER_LAUNCH, &source);
+        reader_args(
+            &mut command,
+            &replace_with_fifo,
+            None,
+            Duration::from_secs(1),
+            COMMAND_TIMEOUT,
+        );
+        let start = Instant::now();
+        let mut emitted_bytes = false;
+        let result = run(
+            command,
+            &gio::Cancellable::new(),
+            Duration::from_secs(5),
+            |_| {
+                emitted_bytes = true;
+                Ok(())
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("Timed out opening"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!emitted_bytes);
+        assert!(fs::symlink_metadata(&source).unwrap().file_type().is_fifo());
+        let session = fs::read_to_string(fixture.0.join("reader-pid")).unwrap();
+        assert!(!Path::new("/proc").join(session.trim()).exists());
     }
 
     #[test]
@@ -1302,31 +1496,20 @@ cat() {{
         let target = Target::new(destination.clone());
         let cancel = gio::Cancellable::new();
         let progress = Progress::new(Some(999));
-        download_to(
-            shell_script(DOWNLOAD_SCRIPT, &source),
-            &target,
-            &cancel,
-            &progress,
-        )
-        .unwrap();
+        download_to(shell_reader(&source, None), &target, &cancel, &progress).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
         assert_eq!(progress.snapshot(), (7, Some(7)));
 
         fs::write(&source, b"replacement").unwrap();
         let conflict = Progress::new(None);
-        let result = download_to(
-            shell_script(DOWNLOAD_SCRIPT, &source),
-            &target,
-            &cancel,
-            &conflict,
-        );
+        let result = download_to(shell_reader(&source, None), &target, &cancel, &conflict);
         assert!(result.is_err());
         assert_eq!(conflict.snapshot(), (0, None));
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
 
         let destination = fixture.0.join("missing");
         let mut command = Command::new("sh");
-        command.args(["-c", "printf partial; exit 1"]);
+        command.args(["-c", "printf '8\npartial'; exit 1"]);
         let partial = Progress::new(None);
         assert!(
             download_to(
@@ -1337,7 +1520,19 @@ cat() {{
             )
             .is_err()
         );
-        assert_eq!(partial.snapshot(), (7, None));
+        assert_eq!(partial.snapshot(), (7, Some(8)));
+        assert!(!destination.exists());
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '7\npartial'"]);
+        let error = download_to(
+            command,
+            &Target::new(destination.clone()),
+            &cancel,
+            &partial,
+        )
+        .unwrap_err();
+        assert!(error.contains("完整的读取回执"), "{error}");
         assert!(!destination.exists());
     }
 
