@@ -47,6 +47,13 @@ def wait_for(predicate):
     raise RuntimeError("private service did not reach its expected state")
 
 
+def selected_uri_list():
+    result = subprocess.run(["xclip", "-selection", "clipboard", "-out", "-target", "text/uri-list"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, timeout=3, check=False)
+    return result.stdout.splitlines() if result.returncode == 0 else []
+
+
 def inside(binary):
     root = Path(os.environ["JWM_FILES_SERVICE_FIXTURE"])
     apps = Path(os.environ["XDG_DATA_HOME"]) / "applications"
@@ -64,8 +71,11 @@ def inside(binary):
     run("dbus-update-activation-environment", "DISPLAY", "XAUTHORITY")
     target = root / "desktop 空格 %"
     target.mkdir()
-    item = target / ".hidden.txt"
+    qt_client = os.environ.get("JWM_FILES_SERVICE_QT_CLIENT")
+    item = target / (os.fsdecode(b".hidden raw%\x83.txt") if qt_client else ".hidden.txt")
     item.write_bytes(b"FileManager1 hidden reveal")
+    if qt_client:
+        (target / "visible decoy.txt").write_bytes(b"not the Qt request")
     helper = [sys.executable, str(ROOT / "scripts/jwm-files-default")]
     processes = []
     try:
@@ -74,7 +84,11 @@ def inside(binary):
         assert enabled["state"] == "enabled", enabled
         assert service.exists()
         assert not has_owner(NAME), "opt-in service activates on the first folder request"
-        call(NAME, OBJECT, NAME + ".ShowItems", repr([item.as_uri()]), "")
+        if qt_client:
+            version = run(qt_client, item.as_uri())
+            assert version.startswith("Qt "), version
+        else:
+            call(NAME, OBJECT, NAME + ".ShowItems", repr([item.as_uri()]), "")
         owner = bus("GetNameOwner", NAME).split("'")[1]
         pid = int(bus("GetConnectionUnixProcessID", owner).replace("(uint32 ", "").replace(",)", ""))
         assert Path(f"/proc/{pid}/exe").resolve() == binary
@@ -83,6 +97,12 @@ def inside(binary):
         windows = run("xdotool", "search", "--onlyvisible", "--pid", str(pid), "--name", "^JWM Files · ").splitlines()
         assert len(windows) == 1, windows
         assert run("xdotool", "getwindowname", windows[0]) == "JWM Files · " + str(target)
+        if qt_client:
+            assert run("xdotool", "getwindowpid", windows[0]) == str(pid)
+            run("xdotool", "windowfocus", "--sync", windows[0])
+            run("xdotool", "key", "--clearmodifiers", "ctrl+c")
+            wait_for(lambda: selected_uri_list() == [item.as_uri()])
+            print(f"{version} FileManager1: exact hidden raw item selected and exported as a URI")
         json.loads(run(*helper, "disable", "--json"))
         wait_for(lambda: not has_owner(NAME))
         assert not service.exists()
@@ -115,10 +135,17 @@ def main():
         inside(Path(sys.argv[2]).resolve(strict=True))
         return
     binary = (Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/debug/jwm-files").resolve(strict=True)
+    qt_client = os.environ.get("JWM_FILES_SERVICE_QT_CLIENT")
+    if qt_client:
+        qt_client = str(Path(qt_client).resolve(strict=True))
+        if not os.access(qt_client, os.X_OK) or not shutil.which("xclip"):
+            raise SystemExit("missing executable Qt test client or xclip")
     with tempfile.TemporaryDirectory(prefix="jwm-files-service-") as directory:
         fixture = Path(directory)
         env = os.environ.copy()
         env["JWM_FILES_SERVICE_FIXTURE"] = directory
+        if qt_client:
+            env["JWM_FILES_SERVICE_QT_CLIENT"] = qt_client
         for key, name in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                           ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
                           ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_DIRS", "system-config"),
