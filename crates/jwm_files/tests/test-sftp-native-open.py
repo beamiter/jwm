@@ -308,17 +308,28 @@ class WaylandEvidenceTests(unittest.TestCase):
             lines.append("[123.010] xdg_toplevel@12.close()")
         return "\n".join(lines)
 
-    def test_requires_native_press_and_close_for_each_case(self):
-        open_keys = (33, 1, 102, 28)
-        cancel_keys = (33, 1, 102, 28, 15, 57, 33, 1, 102, 28)
-        for case, presses in (("open", open_keys), ("disconnect", open_keys), ("cancel", cancel_keys)):
-            self.assertTrue(native.verify_wayland_input(self.trace(presses), case)["xdg_toplevel_close"])
+    def test_key_batches_require_fixed_wtype_order_and_control_modifier(self):
+        self.assertTrue(native.wayland_key_delivered(self.trace((1, 2, 3)), ("Escape", "Home")))
+        self.assertTrue(native.wayland_key_delivered(self.trace((2,)), ("Return",)))
+        self.assertFalse(native.wayland_key_delivered(self.trace((3, 2)), ("Escape", "Home")))
+        self.assertFalse(native.wayland_key_delivered(self.trace((1, 2, 2)), ("Return",)))
+        self.assertFalse(native.wayland_key_delivered(self.trace((2,)), ("ctrl+f",)))
+        modified = "[123.000] wl_keyboard@42.modifiers(7, 4, 0, 0, 0)\n" + self.trace((2,))
+        self.assertTrue(native.wayland_key_delivered(modified, ("ctrl+f",)))
+        released = self.trace((2,)).replace(", 2, 1)", ", 2, 0)")
+        self.assertFalse(native.wayland_key_delivered(released, ("space",)))
+
+    def test_requires_each_case_keys_and_one_native_close(self):
+        open_keys = [["ctrl+f"], ["Escape", "Home"], ["Return"]]
+        cancel_keys = open_keys + [["Tab"], ["space"]] + open_keys
+        for case, batches in (("open", open_keys), ("disconnect", open_keys), ("cancel", cancel_keys)):
+            self.assertTrue(native.verify_wayland_input(self.trace(()), case, batches)["xdg_toplevel_close"])
             with self.assertRaises(AssertionError):
-                native.verify_wayland_input(self.trace(presses, close=False), case)
+                native.verify_wayland_input(self.trace((), close=False), case, batches)
             with self.assertRaises(AssertionError):
-                native.verify_wayland_input(self.trace(presses + (28,)), case)
+                native.verify_wayland_input(self.trace(()), case, batches + [["Return"]])
         with self.assertRaises(AssertionError):
-            native.verify_wayland_input(self.trace(cancel_keys).replace(", 57, 1)", ", 57, 0)"), "cancel")
+            native.verify_wayland_input(self.trace(()), "cancel", [b for b in cancel_keys if b != ["space"]])
 
     def test_window_selection_ignores_xwayland_and_other_pids(self):
         exact = {"pid": 42, "app_id": "org.jwm.Files", "name": "JWM Files · real", "id": 2}

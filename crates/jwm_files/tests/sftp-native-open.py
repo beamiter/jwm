@@ -223,20 +223,26 @@ def sway_files_window(tree, pid):
     return candidates[0] if candidates else None
 
 
-def verify_wayland_input(trace, case):
+def wayland_key_delivered(trace, keys):
+    # wtype creates a local keymap in command order. Code 1 is our
+    # Shift_L primer, and requested keys start at 2, not Linux evdev.
     presses = [int(code) for code in re.findall(
-        r"wl_keyboard@\d+\.key\(\s*\d+,\s*\d+,\s*(\d+),\s*1\s*\)", trace)]
-    # Linux input codes: F (Ctrl+F), Escape, Home and Return.
-    required = {33, 1, 102, 28}
+        r"wl_keyboard@\d+\.key\(\s*\d+,\s*\d+,\s*(\d+),\s*1\s*\)", trace)
+               if code != "1"]
+    if presses != list(range(2, 2 + len(keys))):
+        return False
+    return "ctrl+f" not in keys or bool(re.search(r"wl_keyboard@\d+\.modifiers\(\d+, 4,", trace))
+
+
+def verify_wayland_input(trace, case, batches):
+    keys = [key for batch in batches for key in batch]
+    assert {"ctrl+f", "Escape", "Home", "Return"}.issubset(keys), "missing Files key receipts"
+    assert keys.count("Return") == (2 if case == "cancel" else 1), "wrong activation count"
     if case == "cancel":
-        required.update({15, 57})  # Tab to the exact button; Space activates it.
-        assert presses.count(28) == 2, "expected one Return and a distinct recovery Return"
-    else:
-        assert presses.count(28) == 1, "expected one exact activation Return"
-    assert required.issubset(presses), "missing Files wl_keyboard events"
+        assert {"Tab", "space"}.issubset(keys), "missing native cancel keys"
     assert len(re.findall(r"xdg_toplevel@\d+\.close\(\)", trace)) == 1, \
         "did not receive exactly one native Wayland close"
-    return {"wl_keyboard_required_press_codes": sorted(required), "xdg_toplevel_close": True}
+    return {"keyboard_batches": batches, "xdg_toplevel_close": True}
 
 
 def verify_owned_socket(path, owner):
@@ -249,9 +255,10 @@ def verify_owned_socket(path, owner):
 
 
 class WaylandKeys:
-    def __init__(self, owner, wayland, ipc):
-        self.owner = owner
-        self.wayland, self.ipc = wayland, ipc
+    def __init__(self, owner, anchor, wayland, ipc, trace):
+        self.owner, self.anchor = owner, anchor
+        self.wayland, self.ipc, self.trace = wayland, ipc, trace
+        self.batches = []
         self.pid = None
         self.window_id = None
 
@@ -276,6 +283,7 @@ class WaylandKeys:
         return node and node["id"] == self.window_id and node.get("focused") is True
 
     def key(self, *keys):
+        assert self.anchor.poll() is None, "persistent Wayland keyboard exited"
         assert self.focused(), "native input refused: private Files window is not focused"
         verify_owned_socket(self.wayland, self.owner)
         args = ["-k", "Shift_L", "-s", "120"]  # Establish the virtual keyboard.
@@ -286,7 +294,16 @@ class WaylandKeys:
                 args.extend(("-k", key))
             if len(keys) > 1:
                 args.extend(("-s", "100"))
+        before = self.trace.stat().st_size
         run("wtype", *args, env={**os.environ, "WAYLAND_DISPLAY": self.wayland.name})
+
+        def received():
+            with self.trace.open("rb") as log:
+                log.seek(before)
+                return wayland_key_delivered(log.read().decode(errors="replace"), keys)
+
+        wait_for(received, f"GTK did not receive exactly the native key batch {keys}", seconds=2)
+        self.batches.append(list(keys))
 
     def close(self):
         assert self.focused(), "native close refused: private Files window is not focused"
@@ -319,16 +336,25 @@ def display_session(root, display):
         assert len(matches) <= 1, f"ambiguous private Sway socket {pattern}"
         return matches[0] if matches else None
 
+    anchor = None
     try:
         wayland = wait_for(lambda: socket_for("wayland-*"), "private Wayland socket absent")
         ipc = wait_for(lambda: socket_for("sway-ipc.*.sock"), "private Sway IPC absent")
         verify_owned_socket(wayland, owner)
         verify_owned_socket(ipc, owner)
         os.environ["WAYLAND_DISPLAY"] = wayland.name
-        yield WaylandKeys(owner, wayland, ipc)
+        # Leaving the last virtual keyboard disconnected makes Sway send
+        # capabilities(0), which revokes GTK and AT-SPI focus between keys.
+        # Keep a private idle device attached for the complete case.
+        anchor = subprocess.Popen(["wtype", "-s", "100", "-k", "Shift_L", "-s", "120000"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        yield WaylandKeys(owner, anchor, wayland, ipc, root / "files.log")
     finally:
         os.environ.pop("WAYLAND_DISPLAY", None)
-        stop_process(owner)
+        try:
+            stop_process(anchor)
+        finally:
+            stop_process(owner)
 
 
 def select_exact(atspi, pid, press_key=x11_key):
@@ -511,7 +537,7 @@ def inside(binary, root, case, location, wayland):
             closed = True
             if wayland is not None:
                 outcome["native_protocol"] = verify_wayland_input(
-                    (root / "files.log").read_text(encoding="utf-8", errors="replace"), case)
+                    (root / "files.log").read_text(encoding="utf-8", errors="replace"), case, wayland.batches)
             if case in ("open", "cancel"):
                 validate_receipt(outcome["receipt"], runtime, NAME, payload)
                 outcome["accepted_copy_retained_after_close"] = True
