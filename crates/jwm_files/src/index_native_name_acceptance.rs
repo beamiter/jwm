@@ -551,6 +551,32 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 samples_us[14], samples_us[28],
             );
         }
+        assert!(alpha.grab_focus());
+        send_key("ctrl+f");
+        until(
+            || {
+                gtk::prelude::GtkWindowExt::focus(&first).is_some_and(|focus| {
+                    focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+                }) && query.selection_bounds() == Some((0, query.text_length().into()))
+            },
+            "Ctrl+F focuses the same search and selects the entire previous query",
+        );
+        send_key("k");
+        until(
+            || query.text().as_str() == "k" && results.row_at_index(0).is_none(),
+            "typing replaces the query without running a new search",
+        );
+        send_key("Return");
+        until(
+            || {
+                let names = row_names(&results);
+                names.len() == 3 && names.iter().all(|name| name.starts_with("sub/kind-item-"))
+            },
+            "Return runs the new query in the same panel",
+        );
+        assert_eq!(panel(&app).as_ref(), Some(&first));
+        println!("GTK4 {backend} search: Ctrl+F reused the panel for a different query");
+
         assert!(query.grab_focus());
         send_key("space");
         until(
