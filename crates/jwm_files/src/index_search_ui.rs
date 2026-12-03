@@ -1452,7 +1452,12 @@ fn show(
         };
         let alt = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK);
         let keyboard_modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-        if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+        if key == gtk::gdk::Key::f && keyboard_modifiers == gtk::gdk::ModifierType::CONTROL_MASK {
+            if !ui.entry.grab_focus() {
+                return glib::Propagation::Proceed;
+            }
+            ui.entry.select_region(0, -1);
+        } else if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
             && keyboard_modifiers == gtk::gdk::ModifierType::CONTROL_MASK
             && ui.reveal.is_sensitive()
             && ui.selected_row_has_focus()

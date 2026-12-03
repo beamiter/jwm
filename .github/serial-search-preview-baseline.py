@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 path = Path("crates/jwm_files/src/index_search_ui.rs")
-base = "8d19665f53587811dc3520f620b57edebe686e61"
+base = "7d9adb0adada14e5b74d746a203ad050653b6429"
 original = subprocess.check_output(["git", "show", f"{base}:{path}"], text=True)
 candidate = path.read_text()
 start = "#[cfg(test)]\nthread_local! {"

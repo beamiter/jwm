@@ -60,7 +60,7 @@ jobs:
       - name: Confirm the serial baseline blocks the identical paused-read regression
         if: matrix.backend == 'X11'
         run: |
-          git fetch --no-tags --depth=1 origin 8d19665f53587811dc3520f620b57edebe686e61
+          git fetch --no-tags --depth=1 origin 7d9adb0adada14e5b74d746a203ad050653b6429
           trap 'git restore --source="$GITHUB_SHA" -- crates/jwm_files/src/index_search_ui.rs' EXIT
           python3 .github/serial-search-preview-baseline.py
           set +e
