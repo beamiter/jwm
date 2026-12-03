@@ -48,15 +48,19 @@ Returning to a recently viewed remote tab can show its previous listing while
 the remote directory refreshes. File actions become available after the refresh
 succeeds. The tab restores its name filter, selection, and scroll position.
 
-Select a regular file and choose **下载选中文件…** to copy it to a local
-directory. Downloads run across tab changes, with a cancel control in the
+Select regular files with **Ctrl** or **Shift** and choose **下载选中文件…** to
+copy them to one local directory. Downloads run across tab changes, with a cancel control in the
 window footer. Once the download finishes, **打开所在目录** opens its local
 directory in a tab. The download streams to a private stage on the destination
 filesystem before publishing the completed file.
 
-Use **上传文件…** to copy a regular local file into the current remote directory,
-or **新建文件夹…** to create a remote directory there. Uploads and downloads
-protect existing destinations. Uploads stage the file
+Use **上传文件…** to select one or more regular local files for upload to the
+current remote directory, or **新建文件夹…** to create a remote directory there.
+The footer shows each file's byte progress. A batch continues past individual
+failures and shows their names and reasons under **详情**. Cancel stops the
+remaining transfers and keeps files whose transfers have completed.
+
+Uploads and downloads protect existing destinations. Uploads stage each file
 privately before publication. Docker publishes using a hard link in the same
 directory. SFTP uses the server's native no-overwrite move. If the connection
 breaks during publication and the result is uncertain, refresh the remote

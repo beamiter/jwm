@@ -84,6 +84,7 @@ mod remote_download_ui;
 mod remote_location;
 mod remote_row_model;
 mod remote_ssh;
+mod remote_transfer;
 mod remote_upload;
 mod remote_view;
 mod remote_workspace;

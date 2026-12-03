@@ -4,7 +4,7 @@ use crate::remote_download::staged_file;
 use crate::remote_location::{
     DockerLocation, RemoteEntry, RemoteEntryKind, valid_container, valid_docker_context,
 };
-use crate::remote_upload::Source;
+use crate::{remote_transfer::Progress, remote_upload::Source};
 use gtk4::{gio, prelude::*};
 use std::{
     ffi::OsString,
@@ -169,6 +169,7 @@ fn docker_command(context: Option<&str>) -> Result<Command, String> {
 
 struct Upload {
     source: Source,
+    progress: Progress,
     remaining: u64,
     buffer: [u8; 32 * 1024],
     position: usize,
@@ -177,10 +178,11 @@ struct Upload {
 }
 
 impl Upload {
-    fn new(source: Source) -> Self {
+    fn new(source: Source, progress: Progress) -> Self {
         Self {
             remaining: source.length(),
             source,
+            progress,
             buffer: [0; 32 * 1024],
             position: 0,
             length: 0,
@@ -228,6 +230,9 @@ impl Upload {
         match stdin.write(&self.buffer[self.position..self.length]) {
             Ok(0) => Err("无法向 Docker 写入上传数据".into()),
             Ok(written) => {
+                if !self.trailer {
+                    self.progress.advance(written as u64);
+                }
                 self.position += written;
                 Ok(self.trailer_sent())
             }
@@ -552,11 +557,17 @@ fn download_to(
     command: Command,
     destination: &Path,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let (stage, mut file) = staged_file(destination)?;
+    let mut transferred = 0u64;
     run(command, cancel, TRANSFER_TIMEOUT, |bytes| {
-        file.write_all(bytes).map_err(|error| error.to_string())
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        transferred += bytes.len() as u64;
+        progress.advance(bytes.len() as u64);
+        Ok(())
     })?;
+    progress.set_total(transferred);
     stage.publish(&file, cancel)
 }
 
@@ -564,11 +575,13 @@ pub(super) async fn download(
     location: &DockerLocation,
     destination: &Path,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let command = exec(location, DOWNLOAD_SCRIPT, false)?;
     let destination = destination.to_owned();
+    let progress = progress.clone();
     worker(cancel, move |cancel| {
-        download_to(command, &destination, cancel)
+        download_to(command, &destination, cancel, &progress)
     })
     .await
 }
@@ -577,6 +590,7 @@ fn upload_from(
     mut command: Command,
     source: Source,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let length = source.length();
     let total = length
@@ -584,9 +598,10 @@ fn upload_from(
         .filter(|total| *total <= i64::MAX as u64)
         .ok_or_else(|| "文件超出 Docker 上传支持的大小".to_owned())?;
     command.args([length.to_string(), total.to_string(), UPLOAD_TRAILER.into()]);
+    progress.set_total(length);
 
     let child = RunningChild::spawn(command, true, cancel)?;
-    let mut upload = Upload::new(source);
+    let mut upload = Upload::new(source, progress.clone());
     let mut receipt = Vec::new();
     let status = run_pipes(
         child,
@@ -617,11 +632,13 @@ pub(super) async fn upload(
     source: &Path,
     target: &DockerLocation,
     cancel: &gio::Cancellable,
+    progress: &Progress,
 ) -> Result<(), String> {
     let command = exec(target, UPLOAD_SCRIPT, true)?;
     let source = source.to_owned();
+    let progress = progress.clone();
     worker(cancel, move |cancel| {
-        upload_from(command, Source::open(&source)?, cancel)
+        upload_from(command, Source::open(&source)?, cancel, &progress)
     })
     .await
 }
@@ -826,27 +843,35 @@ mod tests {
         fs::write(&source, b"bytes\0\xff").unwrap();
         let destination = fixture.0.join("destination");
         let cancel = gio::Cancellable::new();
+        let progress = Progress::new(Some(999));
         download_to(
             shell_script(DOWNLOAD_SCRIPT, &source),
             &destination,
             &cancel,
+            &progress,
         )
         .unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
+        assert_eq!(progress.snapshot(), (7, Some(7)));
 
         fs::write(&source, b"replacement").unwrap();
+        let conflict = Progress::new(None);
         let result = download_to(
             shell_script(DOWNLOAD_SCRIPT, &source),
             &destination,
             &cancel,
+            &conflict,
         );
         assert!(result.is_err());
+        assert_eq!(conflict.snapshot(), (0, None));
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
 
         let destination = fixture.0.join("missing");
         let mut command = Command::new("sh");
         command.args(["-c", "printf partial; exit 1"]);
-        assert!(download_to(command, &destination, &cancel).is_err());
+        let partial = Progress::new(None);
+        assert!(download_to(command, &destination, &cancel, &partial).is_err());
+        assert_eq!(partial.snapshot(), (7, None));
         assert!(!destination.exists());
     }
 
@@ -857,30 +882,35 @@ mod tests {
         let raw = OsString::from_vec(b"-raw-\xff\n".to_vec());
         let destination = fixture.0.join(raw);
         let cancel = gio::Cancellable::new();
-        let upload = |destination: &Path| {
+        let upload = |destination: &Path, progress: &Progress| {
             upload_from(
                 shell_script(UPLOAD_SCRIPT, destination),
                 Source::open(&source).unwrap(),
                 &cancel,
+                progress,
             )
         };
         fs::write(&source, b"test\0\xff").unwrap();
-        upload(&destination).unwrap();
+        let progress = Progress::new(Some(999));
+        upload(&destination, &progress).unwrap();
+        assert_eq!(progress.snapshot(), (6, Some(6)));
         assert_eq!(fs::read(&destination).unwrap(), b"test\0\xff");
 
         fs::write(&source, b"").unwrap();
         let empty = fixture.0.join("empty");
-        upload(&empty).unwrap();
+        let progress = Progress::new(None);
+        upload(&empty, &progress).unwrap();
+        assert_eq!(progress.snapshot(), (0, Some(0)));
         assert_eq!(fs::read(&empty).unwrap(), b"");
-        assert!(upload(&destination).is_err());
+        assert!(upload(&destination, &Progress::new(None)).is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"test\0\xff");
 
         let directory = fixture.0.join("directory");
         fs::create_dir(&directory).unwrap();
         let link = fixture.0.join("link");
         symlink(&directory, &link).unwrap();
-        assert!(upload(&directory).is_err());
-        assert!(upload(&link).is_err());
+        assert!(upload(&directory, &Progress::new(None)).is_err());
+        assert!(upload(&link, &Progress::new(None)).is_err());
         assert_eq!(fs::read_link(&link).unwrap(), directory);
         assert!(fs::read_dir(&directory).unwrap().next().is_none());
     }
@@ -900,7 +930,12 @@ mod tests {
             let command = shell_script(UPLOAD_SCRIPT, &destination);
             let source = Source::open(source).unwrap();
             barrier.wait();
-            upload_from(command, source, &gio::Cancellable::new())
+            upload_from(
+                command,
+                source,
+                &gio::Cancellable::new(),
+                &Progress::new(None),
+            )
         };
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| upload(&first));
@@ -937,14 +972,19 @@ mod tests {
             }
             stop.cancel();
         });
+        let progress = Progress::new(None);
         let result = upload_from(
             shell_script(&slow_script, &destination),
             Source::open(&source).unwrap(),
             &cancel,
+            &progress,
         );
         canceller.join().unwrap();
         let error = result.unwrap_err();
         assert!(error.contains("取消"), "{error}");
+        let (transferred, total) = progress.snapshot();
+        assert_eq!(total, Some(4 * 1024 * 1024));
+        assert!(transferred < total.unwrap());
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(fs::read_dir(&directory).unwrap().next().is_none());
     }
@@ -958,7 +998,15 @@ mod tests {
         fs::write(&source, b"initial").unwrap();
         let input = Source::open(&source).unwrap();
         fs::write(&source, format!("initial{UPLOAD_TRAILER}")).unwrap();
-        assert!(upload_from(shell_script(UPLOAD_SCRIPT, &destination), input, &cancel).is_err());
+        assert!(
+            upload_from(
+                shell_script(UPLOAD_SCRIPT, &destination),
+                input,
+                &cancel,
+                &Progress::new(None)
+            )
+            .is_err()
+        );
         assert!(!destination.exists());
 
         let missing_receipt = UPLOAD_SCRIPT.replace("printf 'published\\n'", "exit 9");
@@ -966,6 +1014,7 @@ mod tests {
             shell_script(&missing_receipt, &destination),
             Source::open(&source).unwrap(),
             &cancel,
+            &Progress::new(None),
         );
         let error = result.unwrap_err();
         assert!(error.contains("无法确认"), "{error}");
@@ -978,6 +1027,7 @@ mod tests {
             shell_script(&late_collision, &collision),
             Source::open(&source).unwrap(),
             &cancel,
+            &Progress::new(None),
         );
         let error = result.unwrap_err();
         assert!(!error.contains("无法确认"), "{error}");

@@ -188,13 +188,26 @@ impl Workspace {
                 if let Some(this) = weak.upgrade()
                     && let Some(location) = this.location()
                 {
-                    let location = this
-                        .view
-                        .selected()
-                        .and_then(|entry| location.child(&entry.name))
-                        .unwrap_or(location);
-                    button.clipboard().set_text(&location.uri());
-                    this.notice("已复制远程地址。");
+                    let selected = this.view.selected_entries();
+                    if selected.is_empty() {
+                        button.clipboard().set_text(&location.uri());
+                        this.notice("已复制远程地址。");
+                        return;
+                    }
+                    let addresses = selected
+                        .iter()
+                        .map(|entry| location.child(&entry.name).map(|child| child.uri()))
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(addresses) = addresses {
+                        button.clipboard().set_text(&addresses.join("\n"));
+                        if addresses.len() == 1 {
+                            this.notice("已复制远程地址。");
+                        } else {
+                            this.notice(&format!("已复制 {} 个远程地址。", addresses.len()));
+                        }
+                    } else {
+                        this.notice("选区中含有无法表示的远程地址。");
+                    }
                 }
             }
         });
@@ -202,15 +215,7 @@ impl Workspace {
             let weak = Rc::downgrade(&this);
             move |_| {
                 if let Some(this) = weak.upgrade() {
-                    if let Some(entry) = this
-                        .view
-                        .selected()
-                        .filter(|entry| entry.kind == RemoteEntryKind::File)
-                    {
-                        this.choose_download(entry);
-                    } else {
-                        this.notice("请选择一个要下载的普通文件。");
-                    }
+                    this.choose_download(this.view.selected_entries());
                 }
             }
         });
@@ -603,20 +608,36 @@ impl Workspace {
                     self.visit(child, None);
                 }
             }
-            RemoteEntryKind::File => self.choose_download(entry),
+            RemoteEntryKind::File => self.choose_download(vec![entry]),
             RemoteEntryKind::Other => self.notice("此类型的远程项目无法打开。"),
         }
     }
 
-    fn choose_download(self: &Rc<Self>, entry: RemoteEntry) {
+    fn choose_download(self: &Rc<Self>, entries: Vec<RemoteEntry>) {
         let Some(key) = self.verified_key() else {
             return;
         };
-        let Some(source) = key.location.child(&entry.name) else {
+        if entries.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.kind != RemoteEntryKind::File)
+        {
+            self.notice("请选择要下载的普通文件。");
+            return;
+        }
+        let sources = entries
+            .into_iter()
+            .map(|entry| {
+                let location = key.location.child(&entry.name)?;
+                Some((location, entry.name, entry.size))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(sources) = sources else {
+            self.notice("选区中含有无法表示的远程地址。");
             return;
         };
         let weak = Rc::downgrade(self);
-        self.downloader.choose(source, entry.name, move || {
+        self.downloader.choose(sources, move || {
             weak.upgrade()
                 .is_some_and(|this| this.verified_key().as_ref() == Some(&key))
         });

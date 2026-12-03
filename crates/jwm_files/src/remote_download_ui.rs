@@ -1,15 +1,24 @@
-//! Keep an accepted remote download alive while the browser changes directory.
+//! Keep accepted remote downloads alive while the browser changes directory.
 
-use crate::{device_release, remote_docker, remote_location::RemoteLocation, remote_ssh};
+use crate::{
+    device_release, remote_docker,
+    remote_location::RemoteLocation,
+    remote_ssh,
+    remote_transfer::{Details, Progress, Report},
+};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{cell::RefCell, ffi::OsString, path::PathBuf, rc::Rc};
+
+type DownloadSource = (RemoteLocation, OsString, Option<u64>);
 
 pub(super) struct Downloader {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     banner: gtk::Box,
     status: gtk::Label,
+    progress: gtk::ProgressBar,
     cancel: gtk::Button,
     reveal: gtk::Button,
+    details: Details,
     dismiss: gtk::Button,
     pending: RefCell<Option<gio::Cancellable>>,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
@@ -26,24 +35,36 @@ impl Downloader {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         status.set_widget_name("jwm-files-remote-download-status");
+        let progress = gtk::ProgressBar::builder()
+            .valign(gtk::Align::Center)
+            .width_request(110)
+            .show_text(true)
+            .visible(false)
+            .build();
+        progress.set_widget_name("jwm-files-remote-download-progress");
         let cancel = gtk::Button::with_label("取消下载");
         cancel.set_widget_name("jwm-files-remote-download-cancel");
         let reveal = gtk::Button::with_label("打开所在目录");
+        let details = Details::new();
         let dismiss = gtk::Button::from_icon_name("window-close-symbolic");
         dismiss.add_css_class("flat");
         dismiss.set_tooltip_text(Some("关闭下载提示"));
         crate::browser_chrome::accessible_text(&dismiss, "关闭下载提示", None);
         banner.append(&status);
+        banner.append(&progress);
         banner.append(&cancel);
         banner.append(&reveal);
+        banner.append(&details.button);
         banner.append(&dismiss);
         footer.append(&banner);
         let this = Rc::new(Self {
             window: window.downgrade(),
             banner,
             status,
+            progress,
             cancel,
             reveal,
+            details,
             dismiss,
             pending: RefCell::new(None),
             chooser: RefCell::new(None),
@@ -87,11 +108,11 @@ impl Downloader {
 
     pub(super) fn choose(
         self: &Rc<Self>,
-        source: RemoteLocation,
-        name: OsString,
+        sources: Vec<DownloadSource>,
         current: impl Fn() -> bool + 'static,
     ) {
-        if self.pending.borrow().is_some() || self.chooser.borrow().is_some() {
+        if sources.is_empty() || self.pending.borrow().is_some() || self.chooser.borrow().is_some()
+        {
             return;
         }
         let Some(window) = self.window.upgrade() else {
@@ -108,17 +129,19 @@ impl Downloader {
         let _ = chooser.set_current_folder(Some(&gio::File::for_path(folder)));
         chooser.connect_response({
             let weak = Rc::downgrade(self);
+            let sources = RefCell::new(Some(sources));
             move |chooser, response| {
                 if let Some(this) = weak.upgrade() {
                     this.chooser.take();
-                    if response == gtk::ResponseType::Accept {
+                    if response == gtk::ResponseType::Accept
+                        && let Some(sources) = sources.take()
+                    {
                         if !current() {
                             this.notice("远程位置已变化，请重新选择文件。");
                         } else if let Some(directory) = chooser.file().and_then(|file| file.path())
                         {
-                            let path = directory.join(&name);
-                            this.folder.replace(Some(directory));
-                            this.download(source.clone(), path);
+                            this.folder.replace(Some(directory.clone()));
+                            this.download(sources, directory);
                         } else {
                             this.notice("请选择一个本地下载目录。");
                         }
@@ -131,12 +154,12 @@ impl Downloader {
         chooser.show();
     }
 
-    fn download(self: &Rc<Self>, source: RemoteLocation, path: PathBuf) {
+    fn download(self: &Rc<Self>, sources: Vec<DownloadSource>, directory: PathBuf) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
         let hold = window.application().map(|app| app.hold());
-        let lease = match device_release::hold_transfer(&[&path]) {
+        let lease = match device_release::hold_transfer(&[&directory]) {
             Ok(lease) => lease,
             Err(error) => {
                 self.notice(error);
@@ -146,33 +169,64 @@ impl Downloader {
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
         self.cancel.set_sensitive(true);
-        self.notice(&format!("正在下载 {}…", source.uri()));
+        self.notice("正在准备远程下载…");
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let result = match &source {
-                RemoteLocation::Sftp { .. } => {
-                    remote_ssh::download(&source.uri(), &path, &cancel).await
+            let total = sources.len();
+            let mut report = Report::new(total);
+            let mut single_status = None;
+            for (index, (source, name, size)) in sources.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
                 }
-                RemoteLocation::Docker(location) => {
-                    remote_docker::download(location, &path, &cancel).await
+                let uri = source.uri();
+                let path = directory.join(&name);
+                if total == 1 {
+                    this.set_status(&format!("正在下载 {uri}…"));
+                } else {
+                    this.set_status(&format!("正在下载 {}/{total} · {uri}", index + 1));
                 }
-            };
+                let progress = Progress::new(size);
+                let monitor = progress.monitor(&this.progress);
+                let result = match &source {
+                    RemoteLocation::Sftp { .. } => {
+                        remote_ssh::download(&uri, &path, &cancel, &progress).await
+                    }
+                    RemoteLocation::Docker(location) => {
+                        remote_docker::download(location, &path, &cancel, &progress).await
+                    }
+                };
+                drop(monitor);
+                if total == 1 {
+                    single_status = Some(match &result {
+                        Ok(()) => format!(
+                            "已下载到 {}",
+                            jwm_file_core::display_native_name(path.as_os_str())
+                        ),
+                        Err(error) => format!("无法下载远程文件：{error}"),
+                    });
+                }
+                report.record(&name, result);
+            }
             drop(lease);
             this.pending.take();
-            match result {
-                Ok(()) => {
-                    this.notice(&format!(
-                        "已下载到 {}",
-                        jwm_file_core::display_native_name(path.as_os_str())
-                    ));
-                    if let Some(parent) = path.parent() {
-                        let target = parent.as_os_str().as_encoded_bytes().to_vec().to_variant();
-                        this.reveal.set_action_target_value(Some(&target));
-                        this.reveal.set_action_name(Some("win.open-path-in-tab"));
-                        this.reveal.set_visible(true);
-                    }
-                }
-                Err(error) => this.notice(&format!("无法下载远程文件：{error}")),
+            if let Some(status) = single_status {
+                this.notice(&status);
+            } else {
+                this.notice(&report.summary("下载"));
+            }
+            if total > 1 && report.succeeded() != total {
+                this.details.set_report(&report, "下载");
+            }
+            if report.succeeded() != 0 {
+                let target = directory
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec()
+                    .to_variant();
+                this.reveal.set_action_target_value(Some(&target));
+                this.reveal.set_action_name(Some("win.open-path-in-tab"));
+                this.reveal.set_visible(true);
             }
             drop(hold);
         });
@@ -189,6 +243,7 @@ impl Downloader {
         self.cancel.set_visible(busy);
         self.dismiss.set_visible(!busy);
         self.reveal.set_visible(false);
+        self.details.clear();
         self.banner.set_visible(true);
     }
 }
