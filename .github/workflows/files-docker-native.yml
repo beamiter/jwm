@@ -11,6 +11,10 @@ on:
       - 'crates/jwm_files/src/remote_download*'
       - 'crates/jwm_files/src/remote_open*'
       - 'crates/jwm_files/src/remote_transfer.rs'
+      - 'crates/jwm_files/src/remote_upload.rs'
+      - 'crates/jwm_files/src/remote_write_ui.rs'
+      - 'crates/jwm_files/src/copy_ui.rs'
+      - 'crates/jwm_files/src/system_transfer.rs'
       - 'crates/jwm_files/src/remote_location.rs'
       - 'crates/jwm_files/src/remote_view.rs'
       - 'crates/jwm_files/src/remote_workspace.rs'
@@ -24,6 +28,10 @@ on:
       - 'crates/jwm_files/src/remote_download*'
       - 'crates/jwm_files/src/remote_open*'
       - 'crates/jwm_files/src/remote_transfer.rs'
+      - 'crates/jwm_files/src/remote_upload.rs'
+      - 'crates/jwm_files/src/remote_write_ui.rs'
+      - 'crates/jwm_files/src/copy_ui.rs'
+      - 'crates/jwm_files/src/system_transfer.rs'
       - 'crates/jwm_files/src/remote_location.rs'
       - 'crates/jwm_files/src/remote_view.rs'
       - 'crates/jwm_files/src/remote_workspace.rs'
@@ -34,7 +42,7 @@ permissions:
 
 jobs:
   docker-open:
-    name: GTK4 opens exact Docker document in its default application
+    name: GTK4 opens and safely pastes real Docker documents
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -48,7 +56,7 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Install native test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi desktop-file-utils
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi desktop-file-utils
       - name: Build Files
         working-directory: crates/jwm_files
         run: |
@@ -57,3 +65,6 @@ jobs:
       - name: Test native Docker directory open with a private default application
         working-directory: crates/jwm_files
         run: /usr/bin/python3 tests/docker-native-open.py "$PWD/target/debug/jwm-files"
+      - name: Verify external file clipboard paste and preserve an existing Docker file
+        working-directory: crates/jwm_files
+        run: /usr/bin/python3 tests/docker-native-open.py --docker-upload "$PWD/target/debug/jwm-files"
