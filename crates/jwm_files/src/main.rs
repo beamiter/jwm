@@ -5114,6 +5114,71 @@ mod wayland_acceptance {
                 .unwrap()
                 .response(gtk::ResponseType::Accept);
         };
+        let display = std::env::var_os("JWM_FILE_VOLUME_TRASH_PRIVATE_DISPLAY").unwrap();
+        assert_eq!(std::env::var_os("DISPLAY"), Some(display));
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+        let xdo = |args: &[&str]| {
+            let result = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let pid = std::process::id().to_string();
+        let xid = xdo(&[
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &pid,
+            "--name",
+            "^JWM Files · Volume Trash$",
+        ]);
+        assert!(xid.parse::<u64>().is_ok());
+        assert_eq!(xdo(&["getwindowpid", &xid]), pid);
+        xdo(&["windowfocus", "--sync", &xid]);
+        assert_eq!(xdo(&["getwindowfocus"]), xid);
+        let marker = "external-refresh-marker.txt";
+        for (selected, selected_root, other_root, original_row) in [
+            (0, &shared, &private, trash_ui::display_path(name)),
+            (1, &private, &shared, "older.txt".into()),
+        ] {
+            storage.set_selected(selected);
+            until(
+                || storage.is_sensitive() && row_with(&original_row).is_some(),
+                "the selected Trash directory is listed before refresh",
+            );
+            let payload = selected_root.join("files").join(marker);
+            let metadata = selected_root.join("info").join(format!("{marker}.trashinfo"));
+            fs::write(&payload, b"external volume Trash entry").unwrap();
+            fs::write(
+                &metadata,
+                b"[Trash Info]\nPath=source/external-refresh-marker.txt\nDeletionDate=2026-01-01T00:00:00\n",
+            )
+            .unwrap();
+            assert!(row_with(marker).is_none());
+            xdo(&["key", "--clearmodifiers", "F5"]);
+            until(
+                || storage.is_sensitive() && row_with(marker).is_some(),
+                "native F5 finds the externally added entry only in the selected volume Trash",
+            );
+            assert_eq!(storage.selected(), selected);
+            assert!(row_with(&original_row).is_some());
+            assert_eq!(fs::read(&payload).unwrap(), b"external volume Trash entry");
+            assert!(!source.join(marker).exists());
+            assert!(!other_root.join("files").join(marker).exists());
+            fs::remove_file(metadata).unwrap();
+            fs::remove_file(payload).unwrap();
+        }
+        storage.set_selected(0);
+        until(
+            || storage.is_sensitive() && row_with(&trash_ui::display_path(name)).is_some(),
+            "sticky scope returns before the normal restore checks",
+        );
+        println!("files-volume-trash-refresh-x11-v1 native_f5=true sticky_and_private=true");
+
         restore_row(&trash_ui::display_path(name));
         until(|| file.exists(), "sticky trash item restored");
         assert_eq!(fs::read(&file).unwrap(), b"exact volume data");

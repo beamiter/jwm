@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 export LC_ALL=C
 
-for tool in sudo mkfs.ext4 mount umount losetup findmnt truncate python3 dbus-run-session xvfb-run; do
+for tool in sudo mkfs.ext4 mount umount losetup findmnt truncate python3 dbus-run-session xvfb-run xdotool; do
     command -v "$tool" >/dev/null
 done
 sudo -n true
@@ -54,4 +54,5 @@ export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
 export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix JWM_FILE_VOLUME_TRASH_FIXTURE="$fixture"
 cd "$(dirname "$0")/.."
 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-    cargo test --locked wayland_acceptance::native_volume_trash_round_trip -- --exact --ignored --nocapture
+    bash -ec 'export JWM_FILE_VOLUME_TRASH_PRIVATE_DISPLAY="$DISPLAY"; exec cargo test --locked \
+      wayland_acceptance::native_volume_trash_round_trip -- --exact --ignored --nocapture'
