@@ -324,7 +324,10 @@ fn native_trash_undo_locates_verified_restored_originals() {
         let reads = crate::trash_ui::test_reads_started();
         crate::trash_ui::test_hold_read(true);
         xdo(&["key", "--clearmodifiers", "F5"]);
-        until(crate::trash_ui::test_read_waiting, "read completion is held");
+        until(
+            crate::trash_ui::test_read_waiting,
+            "read completion is held",
+        );
         fs::write(&payload, b"held read refresh payload").unwrap();
         fs::write(
             &metadata,
@@ -357,6 +360,7 @@ fn native_trash_undo_locates_verified_restored_originals() {
             "deferred refresh finds the exact file created after the held read",
         );
         assert_eq!(crate::trash_ui::test_reads_started(), reads + 2);
+        assert!((0..rows.n_items()).any(|i| rows.string(i).is_some_and(|s| s.contains(marker))));
         assert_eq!(fs::read(&payload).unwrap(), b"held read refresh payload");
         assert!(!source.join(marker).exists());
         assert_eq!(records().len(), 4);
@@ -380,9 +384,7 @@ fn native_trash_undo_locates_verified_restored_originals() {
             "closed panel releases the held read",
         );
         assert_eq!(crate::trash_ui::test_reads_started(), reads + 1);
-        println!(
-            "files-trash-refresh-busy-x11-v1 repeated=10 followups=1 close_followups=0"
-        );
+        println!("files-trash-refresh-busy-x11-v1 repeated=10 followups=1 close_followups=0");
         println!(
             "files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true"
         );
