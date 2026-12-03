@@ -447,7 +447,10 @@ struct BookmarkRow {
 fn compact_local_locations(addresses: &[String]) -> Vec<String> {
     let mut prefixes: Vec<_> = addresses.iter().map(String::as_str).collect();
     let mut compacted = false;
-    while let Some((_, suffix)) = prefixes.first().and_then(|address| address.rsplit_once('/')) {
+    while let Some((_, suffix)) = prefixes
+        .first()
+        .and_then(|address| address.rsplit_once('/'))
+    {
         if suffix.is_empty()
             || !prefixes.iter().all(|address| {
                 address
