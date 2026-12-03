@@ -76,7 +76,7 @@ DRM/KMS. Do not replace a working desktop until this gate passes.
 
 | Scenario | Required observation |
 | --- | --- |
-| GTK and Qt Wayland text fields; browser and terminal | Type `nihao`, see composition/candidates, confirm `你好` with Space/number/Enter exactly once |
+| GTK and Qt Wayland text fields; browser and terminal | Type `nihao`, see composition/candidates, confirm `你好` exactly once with the input method’s configured candidate selection key |
 | Chinese/English toggle, punctuation, Backspace, Escape | No missing/duplicate keys; cancellation and punctuation are correct |
 | Unhandled fcitx keys | Reach the app once; no CPU spin or keyboard-grab loop |
 | Physical Shift/Ctrl/Alt held while enabling/disabling IME | No stuck or lost modifier; CapsLock/NumLock survive focus and IME destruction |
@@ -95,11 +95,16 @@ the insertion point.
 
 | Step | Expected observation |
 | --- | --- |
-| In the terminal editor, type `nihao` and select `你好` from the candidates. Repeat with Space, a candidate number and Enter in separate attempts. | Each candidate reaches the editor once. The keys have no window or launcher side effect. |
+| In the terminal editor, type `nihao` and select `你好` from the candidates. Repeat with Space and a candidate number in separate attempts. Test Enter separately against the active input method’s configuration. | Each selected candidate reaches the editor once. The keys have no window or launcher side effect. |
 | Open the launcher with Alt+R, then dismiss it with Esc. Type another Pinyin phrase. | The same editor and insertion point receive the next composition without a click. |
-| Switch to Files. With the search entry focused, select a candidate using Space, a number and Enter in separate attempts. | Candidate keys stay with the input method while candidates are active. Committing a candidate leaves the text in the entry without opening or previewing a result. |
+| Switch to Files. With the Files filename search entry focused, press Escape during active Pinyin, then compose again and select a candidate with Space or a number. Test the configured behavior of Enter separately. | Escape clears preedit without closing the panel. Candidate keys stay with the input method. Committing a candidate leaves the text in the entry without opening, searching for or previewing a result. |
 | Submit the query after composition, focus a result, press Space to preview and Esc to close the preview. Move the pointer over a different result without clicking. | The preview closes onto the original result. The keyboard target, query and scroll position can be checked before and after. |
 | Alt+Tab back to the terminal and compose again. With a second physical output, repeat after moving focus to that output and back. | The intended terminal editor receives the next composition. The candidate popup follows the focused editor on the active output. |
+
+Fcitx5 Pinyin can use Return to commit raw Latin Pinyin during composition;
+do not count that as selecting the Chinese candidate. The isolated Files native
+fixture uses digit 1 or Space for candidate selection, and sends a distinct
+Return only after the Chinese text is committed.
 
 Record the focused window and control, candidate key, committed text and any
 unexpected action for each step. Use the `ime` case in the

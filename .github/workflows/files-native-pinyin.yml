@@ -64,17 +64,25 @@ jobs:
           assert len(binaries) == 1, binaries
           print(binaries[0])
           PY
-      - name: Prove actual Pinyin preedit, candidate commit and exact explicit search
+      - name: Prove native Pinyin commit, cancel, search and preview shortcuts
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           scope=$(mktemp -d)
           trap 'rm -rf -- "$scope"' EXIT
-          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$scope" \
-            JWM_FCITX_ISOLATED=1 GSETTINGS_BACKEND=memory \
-            timeout -k 15s 120s dbus-run-session -- /usr/bin/python3 -I \
-            crates/jwm_files/tests/nested-pinyin.py --jwm "$PWD/target/release/jwm" \
-            --files "$(cat evidence/files-binary.txt)" --out "$PWD/evidence/native"
+          native_case() {
+            local output="$1"
+            shift
+            env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$scope" \
+              JWM_FCITX_ISOLATED=1 GSETTINGS_BACKEND=memory \
+              timeout -k 15s 120s dbus-run-session -- /usr/bin/python3 -I \
+              crates/jwm_files/tests/nested-pinyin.py --jwm "$PWD/target/release/jwm" \
+              --files "$(cat evidence/files-binary.txt)" --out "$PWD/evidence/$output" "$@"
+          }
+          native_case native
           grep -Fx 'files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true' evidence/native/files.log
+          native_case shortcuts --shortcuts
+          grep -Fx 'files-pinyin-shortcuts-v1 escape_cancel=true space_commit_queries=0 submit_queries=1 preview_exact=true escape_focus=true' evidence/shortcuts/files.log
       - name: Retain evidence and failure diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
