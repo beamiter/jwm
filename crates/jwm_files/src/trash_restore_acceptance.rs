@@ -251,8 +251,8 @@ fn native_trash_undo_locates_verified_restored_originals() {
                 std::env::var("WAYLAND_DISPLAY").as_deref(),
                 Ok("jwm-files-test")
             );
-            let socket = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
-                .join("jwm-files-test");
+            let socket =
+                PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("jwm-files-test");
             assert!(socket.exists());
             (
                 "wayland",
