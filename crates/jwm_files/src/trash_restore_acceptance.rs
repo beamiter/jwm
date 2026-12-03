@@ -257,7 +257,10 @@ fn native_trash_undo_locates_verified_restored_originals() {
             .find_map(|v| v.model().and_downcast::<gtk::SingleSelection>())
             .and_then(|model| model.model().and_downcast::<gtk::StringList>())
             .unwrap();
-        until(|| rows.n_items() == 4, "initial Home Trash snapshot appears");
+        until(
+            || rows.n_items() == 4,
+            "initial Home Trash snapshot appears",
+        );
         let marker = "external-refresh-marker.txt";
         let trash = root.join("data/Trash");
         let payload = trash.join("files").join(marker);
@@ -306,11 +309,17 @@ fn native_trash_undo_locates_verified_restored_originals() {
         );
         assert_eq!(fs::read(&payload).unwrap(), b"external Trash payload");
         assert!(!source.join(marker).exists());
-        assert_eq!(records().len(), 4, "refresh must not write operation records");
+        assert_eq!(
+            records().len(),
+            4,
+            "refresh must not write operation records"
+        );
         fs::remove_file(metadata).unwrap();
         fs::remove_file(payload).unwrap();
         panel.close();
-        println!("files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true");
+        println!(
+            "files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true"
+        );
     }
 
     fs::write(source.join(conflict), b"occupied original sentinel").unwrap();
