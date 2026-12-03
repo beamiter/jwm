@@ -29,6 +29,31 @@ def control():
     GLib.MainLoop().run()
 
 
+def focused(pid, name):
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    assert Atspi.init() == 0
+    Atspi.set_timeout(750, 1000)
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is None or app.get_process_id() != pid:
+            continue
+        stack = [app]
+        for _ in range(100):
+            if not stack:
+                break
+            item = stack.pop()
+            if (item.get_name() == name and item.get_role() == Atspi.Role.PUSH_BUTTON
+                    and item.get_state_set().contains(Atspi.StateType.FOCUSED)):
+                print(name, flush=True)
+                return
+            stack.extend(child for i in range(item.get_child_count())
+                         if (child := item.get_child_at_index(i)) is not None)
+    raise SystemExit(1)
+
+
 def run(*args, timeout=8):
     return sp.check_output(args, text=True, timeout=timeout).strip()
 
@@ -106,10 +131,23 @@ def main(root):
         until(speech.is_socket, "private Speech Dispatcher socket did not appear")
         versions = {name: run(name, "--version").splitlines()[0]
                     for name in ("orca", "speech-dispatcher", "pulseaudio")}
-        debug = root / "orca-debug.log"
-        start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
-        until(debug.is_file, "Orca did not create its debug trace")
-        proc = start("stock", sys.executable, str(Path(__file__).resolve()), "--control")
+        import speechd
+        direct_events = []
+        direct = speechd.SSIPClient("jwm_stock_synthesis")
+        try:
+            synthesis = record(root, "direct-synthesis", 4.5, lambda: direct.speak(
+                "The direct synthesis control is speaking.",
+                callback=lambda event, **kwargs: direct_events.append(event)))
+        finally:
+            direct.close()
+        direct_receipt = {"versions": versions, "events": direct_events, "sink": synthesis}
+        (root / "direct-synthesis.json").write_text(json.dumps(direct_receipt, indent=2) + "\n")
+        print(json.dumps(direct_receipt), flush=True)
+        assert direct_events[:2] == ["begin", "end"], direct_receipt
+        assert synthesis["above_threshold"] >= 1600, direct_receipt
+
+        script = str(Path(__file__).resolve())
+        proc = start("stock", sys.executable, script, "--control")
         windows = []
 
         def control_mapped():
@@ -124,6 +162,17 @@ def main(root):
         window, = windows
         assert window.isdecimal() and run("xdotool", "getwindowpid", window) == str(proc.pid)
         run("xdotool", "windowfocus", "--sync", window)
+
+        def focus_is(name):
+            probe = sp.run([sys.executable, script, "--focus", str(proc.pid), name],
+                           capture_output=True, text=True, timeout=4)
+            return probe.returncode == 0 and probe.stdout.strip() == name
+
+        until(lambda: focus_is("First button"), "independent AT-SPI did not observe initial focus")
+        debug = root / "orca-debug.log"
+        start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
+        until(debug.is_file, "Orca did not create its debug trace")
+        time.sleep(3)
         # Orca can still be reading the initial window even several seconds
         # after focus. Observe a complete quiet window before injecting Tab.
         quiet_trials = []
@@ -136,18 +185,20 @@ def main(root):
             raise RuntimeError(f"stock desktop never reached audible quiet: {quiet_trials}")
         offset = debug.stat().st_size
         active = record(root, "active", 3.5, lambda: run("xdotool", "key", "--clearmodifiers", "Tab"))
+        focus_verified = focus_is(PHRASE)
         with debug.open("rb") as stream:
             stream.seek(offset)
             observed = stream.read().decode(errors="replace").splitlines()
         spoken_request = any("speaking" in line.lower() and PHRASE in line.lower() for line in observed)
         receipt = {"versions": versions, "x11": True, "stock_only": True, "phrase": PHRASE,
                    "speech_request_logged": spoken_request, "quiet": quiet, "quiet_trials": quiet_trials,
-                   "active": active,
+                   "active": active, "atspi_target_focused": focus_verified,
                    "utterance_audio_correlation": "not established"}
         (root / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt), flush=True)
         assert quiet["frames"] >= 16000 and quiet["above_threshold"] < 64, receipt
         assert active["frames"] >= 16000 and active["above_threshold"] >= 1600, receipt
+        assert focus_verified, receipt
         assert spoken_request, receipt
     except Exception:
         for label in ("stock", "pulse", "orca", "speech-start"):
@@ -163,5 +214,7 @@ def main(root):
 if __name__ == "__main__":
     if sys.argv[1] == "--control":
         control()
+    elif sys.argv[1] == "--focus":
+        focused(int(sys.argv[2]), sys.argv[3])
     else:
         main(Path(sys.argv[1]).resolve())
