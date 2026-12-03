@@ -86,6 +86,27 @@ DRM/KMS. Do not replace a working desktop until this gate passes.
 | Lock before/during composition; unlock; kill/restart fcitx | No app input while locked, no virtual locker input, no replay after unlock; physical locker input works |
 | Candidate popup and click selection | Correct position and selected text under multi-output scale changes |
 
+### Terminal, launcher and Files sequence
+
+Run this sequence in the same session with a Wayland terminal, JWM Files and
+fcitx5 Pinyin. Leave the terminal and Files visible on the same tag. Prepare a
+Files search with two identifiable results and a terminal text editor showing
+the insertion point.
+
+| Step | Expected observation |
+| --- | --- |
+| In the terminal editor, type `nihao` and select `你好` from the candidates. Repeat with Space, a candidate number and Enter in separate attempts. | Each candidate reaches the editor once. The keys have no window or launcher side effect. |
+| Open the launcher with Alt+R, then dismiss it with Esc. Type another Pinyin phrase. | The same editor and insertion point receive the next composition without a click. |
+| Switch to Files. With the search entry focused, select a candidate using Space, a number and Enter in separate attempts. | Candidate keys stay with the input method while candidates are active. Committing a candidate leaves the text in the entry without opening or previewing a result. |
+| Submit the query after composition, focus a result, press Space to preview and Esc to close the preview. Move the pointer over a different result without clicking. | The preview closes onto the original result. The keyboard target, query and scroll position can be checked before and after. |
+| Alt+Tab back to the terminal and compose again. With a second physical output, repeat after moving focus to that output and back. | The intended terminal editor receives the next composition. The candidate popup follows the focused editor on the active output. |
+
+Record the focused window and control, candidate key, committed text and any
+unexpected action for each step. Use the `ime` case in the
+[daily-drive evidence gate](daily-drive.md#run-the-daily-drive-acceptance-gate).
+A single-output run can cover the first sequence. Record the two-output
+observation only when both outputs were present during the run.
+
 ## Rollback
 
 Keep the upstream backport, compositor adapter, tests and this documentation in
