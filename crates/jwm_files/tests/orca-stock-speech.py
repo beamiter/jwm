@@ -212,6 +212,7 @@ def main(root):
     procs = []
     trace = None
     observer = None
+    direct = None
 
     def start(label, *args):
         with (root / (label + ".log")).open("wb") as output:
@@ -230,7 +231,7 @@ def main(root):
         assert "orca_sink.monitor" in run("pactl", "list", "short", "sources")
         run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
             "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "ScreenReaderEnabled", "<true>")
-        start("speech-start", "speech-dispatcher", "--run-single", "--socket-path", str(speech),
+        speech_service = start("speech-start", "speech-dispatcher", "--run-single", "--socket-path", str(speech),
               "--pid-file", str(runtime / "speech.pid"), "--log-dir", str(root))
         until(speech.is_socket, "private Speech Dispatcher socket did not appear")
         versions = {name: run(name, "--version").splitlines()[0]
@@ -238,12 +239,11 @@ def main(root):
         import speechd
         direct_events = []
         direct = speechd.SSIPClient("jwm_stock_synthesis")
-        try:
-            synthesis = record(root, "direct-synthesis", 4.5, lambda: direct.speak(
-                "The direct synthesis control is speaking.",
-                callback=lambda event, **kwargs: direct_events.append(event)))
-        finally:
-            direct.close()
+        # Keep the known-good connection open across both phases. In CI
+        # the private listener refused reconnections after closing this client.
+        synthesis = record(root, "direct-synthesis", 4.5, lambda: direct.speak(
+            "The direct synthesis control is speaking.",
+            callback=lambda event, **kwargs: direct_events.append(event)))
         direct_receipt = {"versions": versions, "events": direct_events, "sink": synthesis}
         (root / "direct-synthesis.json").write_text(json.dumps(direct_receipt, indent=2) + "\n")
         print(json.dumps(direct_receipt), flush=True)
@@ -274,6 +274,11 @@ def main(root):
 
         until(lambda: focus_is("First button"), "independent AT-SPI did not observe initial focus")
         debug = root / "orca-debug.log"
+        if speech_service.poll() is not None:
+            raise RuntimeError(f"private Speech Dispatcher exited with status {speech_service.returncode}")
+        with socket.socket(socket.AF_UNIX) as probe_socket:
+            probe_socket.settimeout(3)
+            probe_socket.connect(str(speech))
         observer_path = runtime / "trace"
         trace = SpeechTrace(observer_path, speech)
         observer = threading.Thread(target=trace.serve_forever, daemon=True)
@@ -328,6 +333,8 @@ def main(root):
                 print(f"{label}: {log.read_text(errors='replace')[-2000:]}", file=sys.stderr)
         raise
     finally:
+        if direct is not None:
+            direct.close()
         for proc in reversed(procs):
             terminate(proc)
         if observer is not None:
