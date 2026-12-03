@@ -110,8 +110,18 @@ def main(root):
         start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
         until(debug.is_file, "Orca did not create its debug trace")
         proc = start("stock", sys.executable, str(Path(__file__).resolve()), "--control")
-        window = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(proc.pid),
-                     "--name", f"^{TITLE}$")
+        windows = []
+
+        def control_mapped():
+            if proc.poll() is not None:
+                raise RuntimeError(f"stock GTK exited with status {proc.returncode}")
+            query = sp.run(["xdotool", "search", "--all", "--onlyvisible", "--pid", str(proc.pid),
+                            "--name", f"^{TITLE}$"], capture_output=True, text=True, timeout=3)
+            windows[:] = query.stdout.splitlines()
+            return len(windows) == 1
+
+        until(control_mapped, "the stock GTK control did not map exactly one owned window")
+        window, = windows
         assert window.isdecimal() and run("xdotool", "getwindowpid", window) == str(proc.pid)
         run("xdotool", "windowfocus", "--sync", window)
         # Orca can still be reading the initial window even several seconds
@@ -139,6 +149,12 @@ def main(root):
         assert quiet["frames"] >= 16000 and quiet["above_threshold"] < 64, receipt
         assert active["frames"] >= 16000 and active["above_threshold"] >= 1600, receipt
         assert spoken_request, receipt
+    except Exception:
+        for label in ("stock", "pulse", "orca", "speech-start"):
+            log = root / (label + ".log")
+            if log.is_file():
+                print(f"{label}: {log.read_text(errors='replace')[-2000:]}", file=sys.stderr)
+        raise
     finally:
         for proc in reversed(procs):
             terminate(proc)
