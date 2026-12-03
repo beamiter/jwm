@@ -89,7 +89,7 @@ jobs:
           PY
       - name: Verify both native targets before the formal matrix
         id: native_smoke
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: |
           /usr/bin/python3 - <<'PY'
           import json, os, subprocess, sys
@@ -99,18 +99,18 @@ jobs:
               '/usr/bin/python3', 'crates/jwm_files/tests/run-search-benchmark.py',
               '--output', str(root), '--jwm-binary',
               os.environ['GITHUB_WORKSPACE'] + '/crates/jwm_files/target/release/jwm-files',
-              '--build-label', 'release', '--files', '10000', '--surfaces', 'fresh',
+              '--build-label', 'release', '--files', '10000', '--surfaces', 'fresh', 'reused',
               '--samples', '2', '--max-attempts', '2', '--timeout-ms', '20000',
               '--post-validation-timeout-ms', '20000'])
           index = json.loads((root / 'index.json').read_text()) if (root / 'index.json').is_file() else {}
           groups = [group for state in index.get('states', [])
                     for group in (state.get('summary') or {}).get('cohorts', [])]
           passed = (result.returncode in (0, 1) and not index.get('unfinished_states')
-                    and len(groups) == 3 and all(group['passed'] == 2 and group['all_trials_passed']
+                    and len(groups) == 6 and all(group['passed'] == 2 and group['all_trials_passed']
                                                 for group in groups))
           gate = {'schema': 'jwm-search-native-smoke-gate-1', 'passed': passed,
-                  'purpose': 'two real target opens per app; diagnostic only, excluded from formal samples',
-                  'formal_matrix_policy': 'run only when every native adapter passed both targets',
+                  'purpose': 'two real target opens per app and surface; diagnostic only, excluded from formal samples',
+                  'formal_matrix_policy': 'run only when every native adapter passed both targets on both surfaces',
                   'runner_exitcode': result.returncode}
           root.mkdir(exist_ok=True)
           (root / 'gate.json').write_text(json.dumps(gate, indent=2) + '\n')

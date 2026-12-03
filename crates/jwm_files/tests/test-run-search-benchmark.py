@@ -47,6 +47,7 @@ class SearchRunner(unittest.TestCase):
             rows = [json.loads(line) for line in (cohort / "trials.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["outcome"], "not_run")
+            self.assertEqual(rows[0]["open_flow"], "native-result-open")
             self.assertIn("preflight-only", rows[0]["reason"])
             self.assertNotIn("verified_open_ms", rows[0])
             self.assertEqual(rows[0]["receipt_sha256"], runner.sha256(cohort / rows[0]["receipt"]))

@@ -20,8 +20,7 @@ from xml.sax.saxutils import escape
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[2]
 APPS = {"jwm-files": "JWM Files", "nemo": "Nemo", "nautilus": "Nautilus"}
-OPEN_FLOWS = {"jwm-files": "native-reveal-then-open", "nemo": "native-result-open",
-              "nautilus": "native-result-open"}
+OPEN_FLOW = "native-result-open"
 DEPENDENCIES = ("Xvfb", "xvfb-run", "xauth", "dbus-run-session", "dbus-daemon", "xdotool", "xclip",
                 "update-desktop-database", "gsettings", "xprop")
 TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v3"
@@ -380,9 +379,9 @@ def write_report(output, index):
               "- Driver interruptions retain all confirmed queries but do not invent another attempt. When another query's start cannot be established, total attempts and the overall error rate are unknown, and the cohort cannot qualify. JSON retains the error rate among confirmed recorded attempts separately.",
               "- A formal sample requires 30 successful observed trials and at least 15 successes for each duplicate. This sample qualification does not erase failures; the complete-run exit status still reports them.",
               "- Timing starts at scoped-search input dispatch and includes automation, AT-SPI polling and X11 capture overhead. It does not measure physical monitor presentation or human deliberation.",
-              "- Native selection/open proceeds as soon as both paths are distinguishable. Complete-result-set verification for streaming searches happens after the content-open endpoint under the separately recorded validation timeout; a failed audit invalidates the sample.",
+              "- Nemo and Nautilus select and open as soon as both paths are distinguishable, then verify the complete streaming results under a separate timeout. JWM verifies its completed page before opening. A failed verification invalidates the sample.",
               "- Fresh/reused describe the search surface, not OS cache. OS cache is unknown; no global cache dropping is performed.",
-              "- The primary workflow uses each application's native reveal/open controls. JWM's reveal closes its search panel, so reusing that same panel after a verified native open is unsupported; reopening a panel is a different state.",
+              "- All three applications open the selected result directly. JWM also verifies that the original panel, query, result order and selected row survive the open.",
               "- Screenshot encoding, evidence hashing and JSON writes are deferred until after the task clock stops. Pixel acquisition and accessibility observation remain inside the clock and their overhead is reported, not subtracted.",
               "- The private session bus exposes only accessibility activation services. External Tracker/miner services are excluded. Apps may still build their own in-process filename index; implementations are not assumed equivalent.",
               "- Index preparation is null unless independently measured. On-demand work remains in query latency; an unobservable component is not reported as zero.",
@@ -483,7 +482,7 @@ def main(argv=None):
         metadata = {"app": APPS[app], "app_version": apps[app]["app_version"], "os": hardware["os"],
                     "machine": hardware["machine"], "filesystem": hardware["filesystem"],
                     "display": hardware["display"], "locale": "C.UTF-8", "build": apps[app]["build"],
-                    "recording": RECORDING, "surface": surface, "open_flow": OPEN_FLOWS[app],
+                    "recording": RECORDING, "surface": surface, "open_flow": OPEN_FLOW,
                     "index_state": "on-demand-no-background-index" if surface == "fresh" else "reused-search-no-background-index",
                     "os_cache": "unknown", "timeout_ms": args.timeout_ms,
                     "post_validation_timeout_ms": args.post_validation_timeout_ms, "corpus_file_count": count,
@@ -523,7 +522,7 @@ def main(argv=None):
             finalize_child(cohort_dir, config, launched)
         exitcode, summary = summarize_cohort(args, manifest, cohort_dir)
         index["states"].append({"app": APPS[app], "file_count": count, "surface": surface,
-                                "open_flow": OPEN_FLOWS[app],
+                                "open_flow": OPEN_FLOW,
                                 "directory": cohort_dir.name, "validator_exitcode": exitcode, "summary": summary})
         index["unfinished_states"] = schedule[number + 1:]
         write_json(output / "index.json", index)

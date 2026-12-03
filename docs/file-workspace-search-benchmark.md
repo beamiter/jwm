@@ -20,7 +20,7 @@ The output directory must not already exist. Open its `search-root` as the searc
 1. Start at the root with the file manager focused. The trial target is the file under `projects/beta/records`; use `projects/alpha/records` on alternating trials.
 2. Start the clock when invoking the file manager's scoped search. Search for the exact query from the manifest as a **filename substring**, limited to the selected directory and descendants. In JWM Files use **Ctrl+Shift+F** or **操作 → 查找子目录文件名**. Do not start from a terminal, a known full path, or a preselected result.
 3. Record when both intended rows are first visible and distinguishable by path. Also record any in-scope content-only or out-of-scope results; those are incorrect for this mode. If filename filtering or scoped search cannot be configured, report the limitation rather than substituting a different task silently.
-4. Use the app's own reveal/open flow. If none exists, copy the selected result path (or URI) and open it with the file manager or a text viewer; in JWM Files the copy action is **复制完整路径**; include every extra user action. Stop the end-to-end clock once the target's content is visibly open. Check the distinct payload against the manifest. A wrong duplicate, missing row, timeout, or unverified payload is not a successful trial.
+4. Select the target result, then press **Enter** to open it from the search surface. Count every input. Stop the end-to-end clock once the target's content is visibly open. Check the distinct payload against the manifest. A wrong duplicate, missing row, timeout, or unverified payload is not a successful trial.
 
 For repeated trials, record results separately for a fresh search surface and for a subsequent query on a reused surface, where supported. Record OS and app versions, hardware, filesystem, display backend, locale, indexing state and whether it is known, search mode, recording method, and whether any setup time was excluded. Do not call a freshly opened window or panel a cold filesystem cache. Do not drop system caches. If background indexing is a prerequisite, record that separately and keep its state consistent inside each trial set. For Linux comparisons use the same machine and filesystem for JWM Files, Nemo and Nautilus; report Finder in a separate macOS cohort and do not attribute hardware differences to the apps.
 
@@ -201,24 +201,17 @@ opens for each duplicate.
 ### Common task and timing
 
 The driver invokes each file manager's scoped filename search using XTEST,
-enters the manifest query, obtains the actual result-set paths through the
-file manager's own selection/copy flow, and chooses the requested duplicate
-using the visible relative path. Extra copy, reveal, selection, and open
-actions are counted. The primary open workflow is `native-reveal-then-open`
-for JWM Files and `native-result-open` for Nemo and Nautilus. JWM's
-**在所在目录中显示** control navigates the main window to the selected file,
-selects it and closes the modal search panel; Return then opens that actual
-selection. Consequently the same search surface cannot be reused after this
-native open: both JWM `reused` states are explicitly `unsupported`. Reopening
-a panel or copying a path to a helper would be different workflows, not
-subsequent queries on that same surface. The default matrix therefore plans
-ten supported cohorts (300 successes) and two explicitly unavailable states.
-
-For JWM Files, the main list or grid handles Return for its current
-selection. Focus on another row in that same view does not require a click;
-focus outside the selected view still does. Record the exact driver revision
-when comparing action counts or timing across runs. Earlier runs using the
-fallback click are retained as recorded, not relabeled or adjusted.
+enters the manifest query, and selects the requested duplicate by its visible
+relative path. It opens that result with Return in each file manager's native
+search surface (`native-result-open`). JWM's fresh trial counts five inputs
+from invoking search through opening the file. After the open endpoint, the
+driver returns to the same JWM search window and verifies its X11 window ID,
+query, completed page, result order and selected row. Reused trials check the
+previous query, run a distinct query that completes with no matches, and
+submit the benchmark query on that same window. The default matrix plans
+twelve cohorts (360 successes). Record the exact driver revision when
+comparing action counts or timing across runs. Historical JWM receipts retain
+the `native-reveal-then-open` flow and the outcomes reported at the time.
 
 A dedicated text viewer is registered only in that state's
 private profile; it hashes the bytes it actually opens, presents that content,
@@ -273,9 +266,9 @@ checked **after** the content-open timestamp, with an independent
 `--post-validation-timeout-ms` budget (default 60000). The driver keeps the
 actual open timestamp if that audit fails, but the trial is not a successful
 sample. Extra, missing, out-of-scope or content-only hits still fail. JWM's
-completed last-page ordinal is checked in the result frame before native
-reveal closes its panel. No application is charged an added serial wait for
-audit completion in its content-open interval.
+completed last-page ordinal is checked before the native open. Returning to
+the panel and checking its retained state also uses the post-validation time
+budget. The clock for visible open excludes those checks.
 
 The earlier `v1` driver serialized JWM index readiness before input, performed
 artifact writes during the task and used a copied-path JWM open helper. Its
@@ -411,14 +404,13 @@ step fails. A completed unit test, preflight, worker benchmark or artifact
 upload must not be described as a completed native comparison. Only actual
 state receipts establish how many valid observations were collected.
 
-CI first opens both duplicates once in each application's 10K fresh state.
-Those six diagnostic observations live under `pilot/` and never count toward
-the formal matrix. The full matrix runs only if all six opens pass; otherwise
-the complete matrix is saved as `not_run`, with `pilot/gate.json` explaining
-the blocking adapter check. This prevents repeatedly timing a broken UI
-adapter. CI publishes the short adapter evidence early. Independent index
-diagnostics run on the same host once the adapter check passes and remain
-separate; a failed adapter check does not repeatedly benchmark that component.
+CI first opens both duplicates once in each application's 10K fresh and reused
+states. Those twelve diagnostic observations live under `pilot/` and stay
+outside the formal matrix. The full matrix runs only if all twelve opens pass.
+When an open fails, CI saves the full matrix as `not_run` and records the
+blocking adapter check in `pilot/gate.json`. CI publishes the pilot evidence
+early and runs the independent index diagnostics on the same host once the
+pilot passes.
 
 `audit-search-benchmark.py` independently checks original receipts, manifest
 bindings, timing arithmetic, task actions, actual opened content, and referenced

@@ -1,6 +1,6 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
 use crate::index_worker::{Busy, IndexWorker, Ready};
-use crate::{IndexedReveal, RevealRequest, Shared, native_path, trash_ui};
+use crate::{IndexedReveal, RevealRequest, Shared, native_path, tabs::TabId, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -20,6 +20,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 const TITLE: &str = "JWM Files · 查找子目录文件名";
+pub(super) const CHANGED_ITEM: &str = "文件已变化或不可访问，请刷新此目录。";
 
 #[cfg(test)]
 thread_local! {
@@ -51,7 +52,7 @@ pub(super) fn install(
     let state_ref = Rc::downgrade(state);
     let status_ref = status.downgrade();
     let primary_views = primary_views.downgrade();
-    let panel_ref = glib::WeakRef::<gtk::Window>::new();
+    let panel_ref = RefCell::new(Weak::<SearchPanel>::new());
     let reveal_in_folder: RevealInFolder = Rc::new(reveal_in_folder);
     action.connect_activate(move |_, _| {
         let (Some(window), Some(state), Some(status)) = (
@@ -61,24 +62,30 @@ pub(super) fn install(
         ) else {
             return;
         };
-        if let Some(panel) = panel_ref.upgrade()
-            && panel.is_visible()
+        if let Some(ui) = panel_ref.borrow().upgrade().filter(|ui| !ui.closed.get())
+            && let Some(panel) = ui.window.upgrade()
         {
-            panel.present();
-            return;
+            if panel.is_visible() || current(&ui.browser) {
+                panel.present();
+                return;
+            }
+            panel.close();
         }
         let selected = {
             let browser = state.borrow();
             if browser.pending.is_some() {
                 None
             } else {
-                browser
-                    .parent
-                    .as_ref()
-                    .map(|parent| (browser.path().clone(), parent.clone()))
+                browser.parent.as_ref().map(|parent| {
+                    (
+                        browser.tabs.active_id(),
+                        browser.path().clone(),
+                        parent.clone(),
+                    )
+                })
             }
         };
-        let Some((root, held)) = selected else {
+        let Some((tab, root, held)) = selected else {
             status.set_text("请先打开一个已载入的本地目录。");
             return;
         };
@@ -86,39 +93,52 @@ pub(super) fn install(
             status.set_text(crate::device_release::PREPARING);
             return;
         }
-        if let Some(panel) = show(
+        if let Some(ui) = show(
             &window,
-            &state,
-            &root,
-            &held,
+            BrowserScope {
+                state: Rc::downgrade(&state),
+                tab,
+                path: root,
+                held: RefCell::new(Some(held)),
+            },
             &status,
             &primary_views,
             &reveal_in_folder,
         ) {
-            panel_ref.set(Some(&panel));
+            panel_ref.replace(Rc::downgrade(&ui));
         }
     });
     window.add_action(&action);
 }
 
-type BrowserScope = (
-    Weak<RefCell<crate::Browser>>,
-    std::path::PathBuf,
-    RefCell<Option<Arc<DirectoryHandle>>>,
-);
+struct BrowserScope {
+    state: Weak<RefCell<crate::Browser>>,
+    tab: TabId,
+    path: PathBuf,
+    held: RefCell<Option<Arc<DirectoryHandle>>>,
+}
 
 fn current(scope: &BrowserScope) -> bool {
-    let Some(state) = scope.0.upgrade() else {
+    let Some(state) = scope.state.upgrade() else {
         return false;
     };
-    let Some(held) = scope.2.borrow().as_ref().map(|handle| handle.identity()) else {
+    let Some(held) = scope.held.borrow().as_ref().map(|handle| handle.identity()) else {
         return false;
     };
     let browser = state.borrow();
+    if browser.tabs.active_id() != scope.tab {
+        return browser.tabs.tab(scope.tab).is_some_and(|tab| {
+            tab.path == scope.path
+                && tab
+                    .observed_directory
+                    .as_ref()
+                    .is_some_and(|directory| directory.identity == held)
+        });
+    }
     // A background reload of the same directory does not change the search root.
-    browser.path() == &scope.1
+    browser.path() == &scope.path
         && browser.pending.as_ref().is_none_or(|(id, target)| {
-            browser.automatic_scan == Some(*id) && target.path() == scope.1.as_path()
+            browser.automatic_scan == Some(*id) && target.path() == scope.path
         })
         && browser
             .parent
@@ -176,6 +196,7 @@ struct SearchPanel {
     reading: Cell<bool>,
     querying: Cell<bool>,
     revealing: Cell<bool>,
+    opening: RefCell<Option<Cancellation>>,
     ready: Cell<bool>,
     stale: Cell<bool>,
     queued: Cell<bool>,
@@ -189,6 +210,7 @@ struct SearchPanel {
     next: gtk::Button,
     refresh: gtk::Button,
     copy: gtk::Button,
+    open: gtk::Button,
     reveal: gtk::Button,
     preview: gtk::Button,
     preview_pending: RefCell<Option<Cancellation>>,
@@ -218,16 +240,17 @@ fn open_panels() -> Vec<Rc<SearchPanel>> {
 pub(super) fn device_paths() -> Vec<PathBuf> {
     open_panels()
         .iter()
-        .map(|panel| panel.browser.1.clone())
+        .map(|panel| panel.browser.path.clone())
         .collect()
 }
 
 pub(super) fn device_preflight(under: &dyn Fn(&Path) -> bool) -> Result<(), String> {
     if open_panels().iter().any(|panel| {
-        under(&panel.browser.1)
+        under(&panel.browser.path)
             && (panel.reading.get()
                 || panel.querying.get()
                 || panel.revealing.get()
+                || panel.opening.borrow().is_some()
                 || panel.preview_pending.borrow().is_some())
     }) {
         return Err("请等此设备上的子目录搜索完成后再试。".into());
@@ -238,7 +261,7 @@ pub(super) fn device_preflight(under: &dyn Fn(&Path) -> bool) -> Result<(), Stri
 pub(super) fn release_on_mount(under: &dyn Fn(&Path) -> bool) {
     for panel in open_panels()
         .into_iter()
-        .filter(|panel| under(&panel.browser.1))
+        .filter(|panel| under(&panel.browser.path))
     {
         panel.close();
         if let Some(window) = panel.window.upgrade() {
@@ -251,12 +274,18 @@ impl SearchPanel {
     fn close(&self) {
         self.closed.set(true);
         self.clear_preview();
+        if let Some(cancel) = self.opening.take() {
+            cancel.cancel();
+        }
         self.worker.take();
-        self.browser.2.take();
+        self.browser.held.take();
     }
 
     fn idle(&self) -> bool {
-        !self.reading.get() && !self.querying.get() && !self.revealing.get()
+        !self.reading.get()
+            && !self.querying.get()
+            && !self.revealing.get()
+            && self.opening.borrow().is_none()
     }
 
     fn controls(&self) {
@@ -278,10 +307,10 @@ impl SearchPanel {
             .set_sensitive(usable && !pages.history.is_empty());
         self.next.set_sensitive(usable && pages.next.is_some());
         self.refresh.set_sensitive(idle && root_current);
-        self.show_hidden
-            .set_sensitive(!self.revealing.get() && root_current);
-        self.kind
-            .set_sensitive(!self.revealing.get() && root_current);
+        let editable_scope =
+            !self.revealing.get() && self.opening.borrow().is_none() && root_current;
+        self.show_hidden.set_sensitive(editable_scope);
+        self.kind.set_sensitive(editable_scope);
         let selected = usable && pages.scope.is_some() && self.list.selected_row().is_some();
         self.copy.set_sensitive(selected);
         let kind = self
@@ -289,6 +318,8 @@ impl SearchPanel {
             .selected_row()
             .and_then(|row| pages.items.get(row.index() as usize))
             .and_then(|item| item.reveal_kind());
+        self.open
+            .set_sensitive(selected && root_current && kind == Some(FileKind::Regular));
         self.reveal.set_sensitive(selected && kind.is_some());
         let preview_visible = self.preview_area.is_visible();
         self.preview.set_label(if preview_visible {
@@ -322,6 +353,7 @@ impl SearchPanel {
 
     fn invalidate(&self) {
         self.clear_preview();
+        self.cancel_open();
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.queued.set(false);
         if let Some(worker) = self.worker.borrow().as_ref() {
@@ -339,6 +371,33 @@ impl SearchPanel {
     fn selected(&self) -> Option<Vec<u8>> {
         let row = self.list.selected_row()?;
         self.pages.borrow().paths.get(row.index() as usize).cloned()
+    }
+
+    fn cancel_open(&self) {
+        if let Some(cancel) = self.opening.borrow().as_ref() {
+            cancel.cancel();
+        }
+    }
+
+    fn selected_item(&self) -> Option<(Vec<u8>, IndexedItem, IndexScope)> {
+        let i = self.list.selected_row()?.index() as usize;
+        let pages = self.pages.borrow();
+        Some((
+            pages.paths.get(i)?.clone(),
+            *pages.items.get(i)?,
+            pages.scope?,
+        ))
+    }
+
+    fn location(&self, raw: &[u8], item: IndexedItem) -> Option<IndexedReveal> {
+        Some(IndexedReveal {
+            root: self.browser.path.clone(),
+            root_identity: self.browser.held.borrow().as_ref()?.identity(),
+            relative: PathBuf::from(OsStr::from_bytes(raw)),
+            parent: item.parent_identity,
+            item: item.identity,
+            kind: item.reveal_kind()?,
+        })
     }
 
     fn remember_selection(&self) {
@@ -373,7 +432,7 @@ impl SearchPanel {
             return;
         }
         let include = self.show_hidden.is_active();
-        if self.revealing.get() {
+        if self.revealing.get() || self.opening.borrow().is_some() {
             if include != self.hidden_scope.get() {
                 self.show_hidden.set_active(self.hidden_scope.get());
             }
@@ -386,7 +445,13 @@ impl SearchPanel {
             self.root_changed();
             return;
         }
-        let Some(identity) = self.browser.2.borrow().as_ref().map(|root| root.identity()) else {
+        let Some(identity) = self
+            .browser
+            .held
+            .borrow()
+            .as_ref()
+            .map(|root| root.identity())
+        else {
             self.root_changed();
             return;
         };
@@ -402,7 +467,7 @@ impl SearchPanel {
         let literal = self.entry.text();
         self.queued
             .set(!literal.is_empty() && literal.len() <= NameQuery::MAX_BYTES);
-        match IndexWorker::start_with_hidden(self.browser.1.clone(), identity, include) {
+        match IndexWorker::start_with_hidden(self.browser.path.clone(), identity, include) {
             Ok((worker, answer)) => {
                 self.worker.replace(Some(worker));
                 self.info.set_text("正在更新搜索范围…");
@@ -685,9 +750,6 @@ impl SearchPanel {
                 pages.first_ordinal = pages.first_ordinal.saturating_sub(page.paths.len());
             }
         }
-        let count = page.paths.len();
-        let first = pages.first_ordinal + 1;
-        let more = page.next.is_some();
         pages.scope = page.scope;
         pages.paths = page.paths;
         pages.items = page.items;
@@ -756,18 +818,22 @@ impl SearchPanel {
                 glib::ControlFlow::Break
             });
         }
-        if count == 0 {
-            self.info.set_text("没有匹配的文件名。");
-        } else {
-            let last = first + count - 1;
-            let tail = if more {
-                "还有结果"
-            } else {
-                "已到最后一页"
-            };
-            self.info
-                .set_text(&format!("第 {first}–{last} 项 · {tail}"));
+        self.info.set_text(&self.page_status());
+    }
+
+    fn page_status(&self) -> String {
+        let pages = self.pages.borrow();
+        if pages.paths.is_empty() {
+            return "没有匹配的文件名。".into();
         }
+        let first = pages.first_ordinal + 1;
+        let last = pages.first_ordinal + pages.paths.len();
+        let tail = if pages.next.is_some() {
+            "还有结果"
+        } else {
+            "已到最后一页"
+        };
+        format!("第 {first}–{last} 项 · {tail}")
     }
 
     fn copy_path(&self) {
@@ -789,7 +855,7 @@ impl SearchPanel {
             return;
         }
         let Some(raw) = self.selected() else { return };
-        let path = self.browser.1.join(OsStr::from_bytes(&raw));
+        let path = self.browser.path.join(OsStr::from_bytes(&raw));
         let (text, uri) = native_path::path_text(&path);
         gtk::prelude::WidgetExt::display(&self.copy)
             .clipboard()
@@ -798,6 +864,104 @@ impl SearchPanel {
             "已复制文件 URI，保留完整路径。"
         } else {
             "已复制完整路径。"
+        });
+    }
+
+    fn open_selected(self: &Rc<Self>) {
+        if self.closed.get() || !self.open.is_sensitive() || !current(&self.browser) {
+            return;
+        }
+        let Some((raw, item, scope)) = self.selected_item() else {
+            return;
+        };
+        let Some(location) = self
+            .location(&raw, item)
+            .filter(|entry| entry.kind == FileKind::Regular)
+        else {
+            return;
+        };
+        if self.index_changed(scope) {
+            self.mark_stale();
+            self.controls();
+            return;
+        }
+        if crate::device_release::is_preparing(&location.root) {
+            self.info.set_text(crate::device_release::PREPARING);
+            return;
+        }
+
+        let path = location.root.join(&location.relative);
+        let file = gio::File::for_path(&path);
+        let cancel = Cancellation::default();
+        self.opening.replace(Some(cancel.clone()));
+        self.controls();
+        self.info.set_text("正在核对所选文件…");
+        let epoch = self.epoch.get();
+        let generation = self.worker_generation.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let checked = check_open(&file, location, &cancel).await;
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
+                return;
+            };
+            let selection_current = || {
+                !ui.closed.get()
+                    && cancel.check().is_ok()
+                    && epoch == ui.epoch.get()
+                    && generation == ui.worker_generation.get()
+                    && current(&ui.browser)
+                    && ui.selected().as_ref() == Some(&raw)
+            };
+
+            let message = if !selection_current() {
+                None
+            } else {
+                match checked {
+                    None => {
+                        ui.clear_preview();
+                        ui.stale.set(true);
+                        Some(CHANGED_ITEM.to_owned())
+                    }
+                    Some(_) if ui.index_changed(scope) => {
+                        ui.mark_stale();
+                        None
+                    }
+                    Some(Ok(info))
+                        if info.file_type() == gio::FileType::Regular
+                            && crate::safe_document(
+                                &path,
+                                info.content_type().as_deref(),
+                                info.boolean("access::can-execute"),
+                            ) =>
+                    {
+                        let launch_context =
+                            gtk::prelude::WidgetExt::display(&ui.open).app_launch_context();
+                        match gio::AppInfo::launch_default_for_uri_future(
+                            &file.uri(),
+                            Some(&launch_context),
+                        )
+                        .await
+                        {
+                            Ok(()) => Some(ui.page_status()),
+                            Err(error) => Some(format!("无法打开文件：{error}")),
+                        }
+                    }
+                    Some(Ok(_)) => Some("该项目不是可打开的文档。".into()),
+                    Some(Err(error)) => Some(format!("无法检查文件：{error}")),
+                }
+            };
+            ui.opening.take();
+            if ui.closed.get() {
+                return;
+            }
+            if ui.queued.replace(false) {
+                ui.submit(Direction::First);
+            } else if selection_current()
+                && let Some(message) = message
+            {
+                ui.info.set_text(&message);
+            }
+            ui.controls();
         });
     }
 
@@ -852,11 +1016,16 @@ impl SearchPanel {
         }
         let (raw, item) = (raw.clone(), *item);
         drop(pages);
-        let Some(root_identity) = self.browser.2.borrow().as_ref().map(|held| held.identity())
+        let Some(root_identity) = self
+            .browser
+            .held
+            .borrow()
+            .as_ref()
+            .map(|held| held.identity())
         else {
             return;
         };
-        if crate::device_release::is_preparing(&self.browser.1) {
+        if crate::device_release::is_preparing(&self.browser.path) {
             self.info.set_text(crate::device_release::PREPARING);
             return;
         }
@@ -874,7 +1043,7 @@ impl SearchPanel {
         self.preview_info.set_text("正在读取文本预览…");
         self.preview_area.set_visible(true);
         self.controls();
-        let root = self.browser.1.clone();
+        let root = self.browser.path.clone();
         let relative = PathBuf::from(OsStr::from_bytes(&raw));
         let epoch = self.epoch.get();
         let generation = self.worker_generation.get();
@@ -955,28 +1124,18 @@ impl SearchPanel {
             self.root_changed();
             return;
         }
-        let Some(row) = self.list.selected_row() else {
+        let Some((raw, saved, scope)) = self.selected_item() else {
             return;
         };
-        let i = row.index() as usize;
-        let pages = self.pages.borrow();
-        let (Some(raw), Some(scope), Some(saved)) = (
-            pages.paths.get(i).cloned(),
-            pages.scope,
-            pages.items.get(i).copied(),
-        ) else {
+        let Some(indexed) = self.location(&raw, saved) else {
             return;
         };
-        drop(pages);
-        let Some(kind) = saved.reveal_kind() else {
-            return;
-        };
-        let relative = PathBuf::from(OsStr::from_bytes(&raw));
-        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+        let (Some(name), Some(parent)) = (indexed.relative.file_name(), indexed.relative.parent())
+        else {
             return;
         };
         let name = name.to_os_string();
-        let parent = self.browser.1.join(parent);
+        let parent = indexed.root.join(parent);
         let answer = self
             .worker
             .borrow()
@@ -1018,21 +1177,9 @@ impl SearchPanel {
             if !matches!(response, Ok(Ok(Some(observed))) if observed == saved) {
                 ui.revealing.set(false);
                 ui.stale.set(true);
-                ui.info.set_text("文件已变化或不能定位，请刷新此目录。");
+                ui.info.set_text(CHANGED_ITEM);
                 ui.controls();
                 return;
-            };
-            let Some(root_identity) = ui.browser.2.borrow().as_ref().map(|held| held.identity())
-            else {
-                return;
-            };
-            let indexed = IndexedReveal {
-                root: ui.browser.1.clone(),
-                root_identity,
-                relative,
-                parent: saved.parent_identity,
-                item: saved.identity,
-                kind,
             };
             // Keep the modal search panel and its selection until the destination scan commits.
             if let Some(window) = ui.window.upgrade() {
@@ -1059,11 +1206,18 @@ impl SearchPanel {
                             window.set_sensitive(true);
                             match outcome {
                                 Ok(()) => {
-                                    window.close();
-                                    // Move focus after closing the modal, so Return opens the revealed selection.
+                                    ui.info.set_text(&ui.page_status());
+                                    ui.controls();
+                                    window.set_visible(false);
+                                    if let Some(parent) = window.transient_for() {
+                                        parent.present();
+                                    }
                                     crate::focus_current_view(&ui.primary_views);
                                 }
                                 Err(reason) => {
+                                    if reason == CHANGED_ITEM {
+                                        ui.stale.set(true);
+                                    }
                                     ui.info.set_text(reason);
                                     ui.controls();
                                 }
@@ -1074,6 +1228,41 @@ impl SearchPanel {
             );
         });
     }
+}
+
+async fn verify_open(location: IndexedReveal, cancel: Cancellation) -> bool {
+    matches!(
+        gio::spawn_blocking(move || validate_indexed_regular(
+            &location.root,
+            location.root_identity,
+            &location.relative,
+            location.parent,
+            location.item,
+            &cancel,
+        ))
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn check_open(
+    file: &gio::File,
+    location: IndexedReveal,
+    cancel: &Cancellation,
+) -> Option<Result<gio::FileInfo, glib::Error>> {
+    if !verify_open(location.clone(), cancel.clone()).await {
+        return None;
+    }
+    let info = file
+        .query_info_future(
+            "standard::type,standard::content-type,access::can-execute",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            glib::Priority::DEFAULT,
+        )
+        .await;
+    // The MIME query can take time. Check the same root, parent and item
+    // again before passing its original URI to the default app.
+    verify_open(location, cancel.clone()).await.then_some(info)
 }
 
 fn page_button(label: &str, name: &str) -> gtk::Button {
@@ -1097,14 +1286,16 @@ fn on_click(
 
 fn show(
     parent: &gtk::ApplicationWindow,
-    state: &Shared,
-    root: &Path,
-    held: &Arc<DirectoryHandle>,
+    browser: BrowserScope,
     status: &gtk::Label,
     primary_views: &glib::WeakRef<gtk::Stack>,
     reveal_in_folder: &RevealInFolder,
-) -> Option<gtk::Window> {
-    let (worker, ready) = match IndexWorker::start(root.to_path_buf(), held.identity()) {
+) -> Option<Rc<SearchPanel>> {
+    let root = &browser.path;
+    let held = browser.held.borrow();
+    let identity = held.as_ref()?.identity();
+    drop(held);
+    let (worker, ready) = match IndexWorker::start(root.to_path_buf(), identity) {
         Ok(ready) => ready,
         Err(_) => {
             status.set_text("无法启动目录搜索。");
@@ -1204,14 +1395,18 @@ fn show(
     let next = page_button("下一页", "jwm-files-index-next-page");
     let refresh = page_button("刷新此目录", "jwm-files-index-refresh");
     let copy = page_button("复制完整路径", "jwm-files-index-copy-path");
+    let open = page_button("打开文件", "jwm-files-index-open");
+    open.set_tooltip_text(Some("结果列表中按 Enter 打开选中的文件"));
     let preview = page_button("预览文本", "jwm-files-index-preview");
     preview.set_tooltip_text(Some(
         "结果列表中按空格预览，Tab 阅读正文，Esc 返回选中的结果",
     ));
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
-    reveal.set_tooltip_text(Some("结果列表中按 Ctrl+Enter 在所在目录中显示"));
+    reveal.set_tooltip_text(Some("Ctrl+Enter 在新标签页中显示，Ctrl+Shift+F 返回搜索"));
     let close = gtk::Button::with_label("关闭");
-    for button in [&previous, &next, &refresh, &copy, &preview, &reveal, &close] {
+    for button in [
+        &previous, &next, &refresh, &copy, &preview, &open, &reveal, &close,
+    ] {
         footer.append(button);
     }
     column.append(&footer);
@@ -1219,11 +1414,7 @@ fn show(
 
     let ui = Rc::new(SearchPanel {
         window: panel.downgrade(),
-        browser: (
-            Rc::downgrade(state),
-            root.to_path_buf(),
-            RefCell::new(Some(held.clone())),
-        ),
+        browser,
         primary_views: primary_views.clone(),
         worker: RefCell::new(Some(worker)),
         reveal_in_folder: reveal_in_folder.clone(),
@@ -1235,6 +1426,7 @@ fn show(
         reading: Cell::new(true),
         querying: Cell::new(false),
         revealing: Cell::new(false),
+        opening: RefCell::new(None),
         ready: Cell::new(false),
         stale: Cell::new(false),
         queued: Cell::new(false),
@@ -1248,6 +1440,7 @@ fn show(
         next,
         refresh,
         copy,
+        open,
         reveal,
         preview,
         preview_pending: RefCell::new(None),
@@ -1264,6 +1457,7 @@ fn show(
     on_click(&ui.search, &ui, |ui| ui.submit(Direction::First));
     on_click(&ui.refresh, &ui, SearchPanel::refresh);
     on_click(&ui.copy, &ui, |ui| ui.copy_path());
+    on_click(&ui.open, &ui, SearchPanel::open_selected);
     on_click(&ui.reveal, &ui, SearchPanel::reveal_selected);
     on_click(&ui.preview, &ui, SearchPanel::toggle_preview);
     on_click(&close, &ui, |ui| {
@@ -1274,8 +1468,17 @@ fn show(
     let weak = Rc::downgrade(&ui);
     ui.list.connect_row_selected(move |_, _| {
         if let Some(ui) = weak.upgrade() {
+            ui.cancel_open();
             ui.clear_preview();
             ui.controls();
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    ui.list.connect_row_activated(move |list, row| {
+        if let Some(ui) = weak.upgrade()
+            && list.selected_row().as_ref() == Some(row)
+        {
+            ui.open_selected();
         }
     });
     let weak = Rc::downgrade(&ui);
@@ -1380,6 +1583,16 @@ fn show(
             if !ui.preview_area.is_visible() {
                 ui.preview_selected();
             }
+        } else if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+            && ui.selected_row_has_focus()
+        {
+            if ui.open.is_sensitive() {
+                ui.open_selected();
+            } else if ui.stale.get() && ui.search.is_sensitive() {
+                ui.submit(Direction::First);
+            } else {
+                return glib::Propagation::Proceed;
+            }
         } else {
             return glib::Propagation::Proceed;
         }
@@ -1417,6 +1630,9 @@ fn show(
             glib::Propagation::Proceed
         }
     });
-    panel.connect_destroy(move |_| ui.close());
-    Some(panel)
+    panel.connect_destroy({
+        let ui = ui.clone();
+        move |_| ui.close()
+    });
+    Some(ui)
 }

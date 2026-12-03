@@ -12,7 +12,9 @@ artifact is allowed and is excluded from the input scan.
 Timing v3 is the current native-flow method: Nemo/Nautilus open when both paths
 are visible, then verify native completion and the complete result set after
 the open endpoint, under a separate recorded timeout. JWM's bounded result-page
-completion precedes its native reveal. Timing v1/v2 remain diagnostic_only:
+completion precedes the direct open, and the original search surface is checked
+afterward. Historical JWM reveal/open receipts keep their original audit.
+Timing v1/v2 remain diagnostic_only:
 v1 wrote artifacts during timing and used JWM copy-path opening; v2 additionally
 waited for full native completion before opening streaming search results.
 This script never pools methods or replaces the validator's sample-count,
@@ -72,8 +74,12 @@ TIMING_V2 = 'xtest-to-atspi-visible-and-x11-capture-v2'
 TIMING_V3 = 'xtest-to-atspi-visible-and-x11-capture-v3'
 NATIVE_TIMING_METHODS = (TIMING_V2, TIMING_V3)
 DIAGNOSTIC_TIMING_METHODS = (TIMING_V1, TIMING_V2)
-OPEN_FLOWS = {'JWM Files': 'native-reveal-then-open', 'Nemo': 'native-result-open',
-              'Nautilus': 'native-result-open'}
+DIRECT_OPEN = 'native-result-open'
+REVEAL_OPEN = 'native-reveal-then-open'
+OPEN_FLOWS = {'JWM Files': (DIRECT_OPEN, REVEAL_OPEN), 'Nemo': (DIRECT_OPEN,),
+              'Nautilus': (DIRECT_OPEN,)}
+SEARCH_TITLE = 'JWM Files · 查找子目录文件名'
+RESET_QUERY = 'jwm-benchmark-absent-reset'
 ACTION_EVENTS = ('xtest-action', 'launch-controlled-viewer')
 METRIC_FRAMES = (('first_correct_ms', 'first'), ('both_correct_ms', 'both'),
                  ('verified_open_ms', 'opened'))
@@ -494,6 +500,74 @@ def audit_post_validation(report, row, events, completed, trees):
         problem(report, 'v3-complete-clipboard-outside-post-validation-clock', copied)
 
 
+def jwm_search_state(tree, query, paths, selected_path):
+    if not isinstance(tree, dict) or tree.get('title') != SEARCH_TITLE or not isinstance(paths, list):
+        return False
+    nodes = tree.get('nodes', [])
+    if not isinstance(nodes, list):
+        return False
+    if sum(node.get('showing') is True and node.get('editable') is True and node.get('text') == query
+           for node in nodes if isinstance(node, dict)) != 1:
+        return False
+    status = f'第 1–{len(paths)} 项 · 已到最后一页' if paths else '没有匹配的文件名。'
+    if status not in visible_strings(tree):
+        return False
+    by_id = {node.get('id'): node for node in nodes if isinstance(node, dict)}
+    observed_paths, selected = [], []
+    for node in by_id.values():
+        name = node.get('text') or node.get('name', '')
+        if not (node.get('role') == 'label' and node.get('showing')
+                and isinstance(name, str) and '/' in name and name.endswith('.txt')):
+            continue
+        parent = node
+        visited = set()
+        while parent.get('role') != 'list item':
+            identity = parent.get('parent')
+            if identity in visited or identity not in by_id:
+                break
+            visited.add(identity)
+            parent = by_id[identity]
+        if parent.get('role') == 'list item' and parent.get('showing'):
+            observed_paths.append(name)
+            if parent.get('selected'):
+                selected.append(name)
+    return observed_paths == paths and (selected_path is None or selected == [selected_path])
+
+
+def audit_jwm_direct_open(report, row, events, task_actions, start, stop):
+    def one_event(name):
+        matches = [event for event in events if event.get('event') == name]
+        return matches[0] if len(matches) == 1 else {}
+
+    basis = one_event('result-selection-basis').get('observed_tree', {})
+    retained = one_event('native-search-retained-after-open')
+    restored = retained.get('observed_tree', {})
+    validation_start_ns = retained.get('validation_started_ns')
+    restored_ns, retained_ns = restored.get('monotonic_ns'), retained.get('monotonic_ns')
+    xid = basis.get('window')
+    paths, query = row.get('result_paths'), row.get('query')
+    timeout_ms = row.get('post_validation_timeout_ms')
+    if len(task_actions) != 5 or task_actions[-2].get('action') != 'select the instructed duplicate by its visible path':
+        problem(report, 'jwm-direct-open-action-sequence-invalid', task_actions)
+    if not (isinstance(xid, str) and xid.isdecimal() and restored.get('window') == xid
+            and retained.get('outside_task_clock') is True and restored.get('during_task_clock') is False
+            and all(integer(value) for value in (validation_start_ns, restored_ns, retained_ns))
+            and stop < validation_start_ns <= restored_ns <= retained_ns
+            and type(timeout_ms) in (int, float) and (retained_ns - validation_start_ns) / 1e6 <= timeout_ms
+            and jwm_search_state(basis, query, paths, None)
+            and jwm_search_state(restored, query, paths, row.get('expected_target'))):
+        problem(report, 'jwm-search-state-after-open-invalid', xid)
+    if row.get('surface') == 'reused':
+        previous = one_event('previous-query-input-observed').get('observed_tree', {})
+        reset = one_event('reset-query-cleared-results').get('native_empty_state', {})
+        previous_ns, reset_ns = previous.get('monotonic_ns'), reset.get('monotonic_ns')
+        if not (xid and previous.get('window') == reset.get('window') == xid
+                and integer(previous_ns) and integer(reset_ns) and previous_ns < reset_ns < start
+                and jwm_search_state(previous, query, paths, None)
+                and jwm_search_state(reset, RESET_QUERY, [], None)):
+            problem(report, 'jwm-reused-search-state-invalid', xid)
+
+
 def audit_native_flow(report, row, events, observation, trees):
     start, stop = report.get('monotonic_start_ns'), report.get('monotonic_stop_ns')
     if not integer(start) or not integer(stop):
@@ -518,6 +592,9 @@ def audit_native_flow(report, row, events, observation, trees):
     if row.get('app') == 'JWM Files':
         if row.get('timing_method') == TIMING_V3:
             audit_jwm_result_geometry(report, row, events, trees)
+        if row.get('open_flow') == DIRECT_OPEN:
+            audit_jwm_direct_open(report, row, events, task_actions, start, stop)
+            return
         if row.get('surface') == 'reused':
             problem(report, 'unsupported-reused-reveal-success',
                     'native reveal closes JWM search, so this flow cannot reuse the same search surface')
@@ -615,7 +692,7 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
         problem(report, 'trace-timing-method-mismatch', trace.get('timing_method'))
     native_timing = row.get('timing_method') in NATIVE_TIMING_METHODS
     if native_timing and (trace.get('open_flow') != row.get('open_flow')
-                  or row.get('open_flow') != OPEN_FLOWS.get(row.get('app'))):
+                  or row.get('open_flow') not in OPEN_FLOWS.get(row.get('app'), ())):
         problem(report, 'native-open-flow-mismatch', {'row': row.get('open_flow'),
                                                      'trace': trace.get('open_flow')})
     fields = {key: value for key, value in row.items() if key not in ('receipt', 'receipt_sha256')}

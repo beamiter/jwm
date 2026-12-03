@@ -238,7 +238,8 @@ impl Browser {
                 | Destination::VisitReveal { path, .. } => Destination::Visit(path.clone()),
                 Destination::NewTab { .. }
                 | Destination::NewTabs { .. }
-                | Destination::RevealTab { .. } => self.current_tab_destination(),
+                | Destination::RevealTab { .. }
+                | Destination::IndexedRevealTab { .. } => self.current_tab_destination(),
                 destination => destination.clone(),
             },
         )
@@ -1283,7 +1284,10 @@ fn request_directory_scan(
         &target,
         Destination::NewTab { .. } | Destination::NewTabs { .. }
     );
-    let background_reveal = matches!(&target, Destination::RevealTab { .. });
+    let tab_reveal = matches!(
+        &target,
+        Destination::RevealTab { .. } | Destination::IndexedRevealTab { .. }
+    );
     if device_release::is_preparing(&path) {
         status.set_text(device_release::PREPARING);
         if let Some(feedback) = target.location_feedback() {
@@ -1341,6 +1345,13 @@ fn request_directory_scan(
                     options,
                     browser.order,
                 ),
+                Destination::IndexedRevealTab { .. } => submit_directory(
+                    &browser.worker,
+                    &path,
+                    options.show_hidden,
+                    browser.order,
+                    observed,
+                ),
                 _ => submit_directory(
                     &browser.worker,
                     &path,
@@ -1363,7 +1374,7 @@ fn request_directory_scan(
     };
     selection_summary::hide(&summary);
     preview.restore();
-    if background_reveal {
+    if tab_reveal {
         status.set_text("正在核对要定位的文件…");
     } else if new_tab {
         status.set_text("正在核对新标签页的文件夹…");
@@ -1438,6 +1449,12 @@ fn open_window(
 }
 
 type RevealCallback = Box<dyn FnOnce(Result<(), &'static str>)>;
+enum RevealPlacement {
+    Current,
+    Existing(TabId, TabRevealDirectory, String),
+    IndexedNew(PathBuf),
+}
+
 struct RevealRequest {
     names: Vec<OsString>,
     indexed: Option<IndexedReveal>,
@@ -2165,10 +2182,7 @@ fn open_window_for_tabs(
             selection.downgrade(),
         );
         let (pending, in_flight) = (reveal_pending.clone(), reveal_in_flight.clone());
-        move |folder: PathBuf,
-              background: Option<(TabId, TabRevealDirectory, String)>,
-              mut request: RevealRequest,
-              preserve_selection| {
+        move |placement: RevealPlacement, mut request: RevealRequest| {
             let (
                 Some(state),
                 Some(address),
@@ -2187,31 +2201,49 @@ fn open_window_for_tabs(
             else {
                 return;
             };
-            if state.borrow().pending.is_some() || device_release::is_preparing(&folder) {
+            if state.borrow().pending.is_some() {
+                request.reply(Err("目录正在读取，请稍后重试定位。"));
                 return;
             }
-            let target = if let Some((tab, directory, startup)) = background {
-                let browser = state.borrow();
-                Destination::RevealTab {
-                    directory,
-                    tab,
-                    origin: browser.tabs.active_id(),
-                    selection_epoch: browser.selection_epoch.get(),
-                    show_hidden: request.includes_hidden(),
-                    startup,
+            let preserve_current = matches!(&placement, RevealPlacement::Current);
+            let target = match placement {
+                RevealPlacement::Current => {
+                    let folder = state.borrow().path().clone();
+                    if device_release::is_preparing(&folder) {
+                        return;
+                    }
+                    if request.includes_hidden() {
+                        hidden.set_active(true);
+                    }
+                    toggle.set_active(false); // Reveal uses the list's exact visible row.
+                    Destination::Visit(folder)
                 }
-            } else {
-                if request.includes_hidden() {
-                    hidden.set_active(true);
+                RevealPlacement::Existing(tab, directory, startup) => {
+                    let browser = state.borrow();
+                    Destination::RevealTab {
+                        directory,
+                        tab,
+                        origin: browser.tabs.active_id(),
+                        selection_epoch: browser.selection_epoch.get(),
+                        show_hidden: request.includes_hidden(),
+                        startup,
+                    }
                 }
-                toggle.set_active(false); // Reveal uses the list's exact visible row.
-                Destination::Visit(folder)
+                RevealPlacement::IndexedNew(path) => {
+                    let browser = state.borrow();
+                    if !browser.tabs.can_open_tabs(1) {
+                        request.reply(Err("最多可打开 16 个标签页，请关闭一个后重试。"));
+                        return;
+                    }
+                    Destination::IndexedRevealTab {
+                        path,
+                        origin: browser.tabs.active_id(),
+                        selection_epoch: browser.selection_epoch.get(),
+                        show_hidden: request.includes_hidden(),
+                    }
+                }
             };
-            if preserve_selection {
-                request.expected_selection = Some(selection.selection().copy());
-            }
-            let preserve_current =
-                preserve_selection && !matches!(target, Destination::RevealTab { .. });
+            request.expected_selection = Some(selection.selection().copy());
             if request_directory_scan(
                 &state,
                 target,
@@ -2226,20 +2258,17 @@ fn open_window_for_tabs(
         }
     };
     reveal_windows::register(&window, &state, &reveal_in_flight, {
-        let state = Rc::downgrade(&state);
         let submit_reveal = submit_reveal.clone();
         move |request, background: Option<(TabId, TabRevealDirectory, String)>| {
-            if let Some(state) = state.upgrade() {
-                let folder = background.as_ref().map_or_else(
-                    || state.borrow().path().clone(),
-                    |(_, directory, _)| directory.path().to_path_buf(),
-                );
-                submit_reveal(folder, background, request, true);
-            }
+            let placement = background
+                .map_or(RevealPlacement::Current, |(tab, directory, startup)| {
+                    RevealPlacement::Existing(tab, directory, startup)
+                });
+            submit_reveal(placement, request);
         }
     });
     index_search_ui::install(&window, &state, &status, &views, move |folder, request| {
-        submit_reveal(folder, None, request, false);
+        submit_reveal(RevealPlacement::IndexedNew(folder), request);
     });
     app.set_accels_for_action("win.search-subdirectories", &["<Control><Shift>f"]);
     folder_terminal_handoff::install(&window, &state, &status);
@@ -3281,6 +3310,7 @@ fn open_window_for_tabs(
         let mut restore_scroll = None;
         let mut reveal_selection = None;
         let mut reveal_hidden_outputs = false;
+        let mut reveal_into_tab = false;
         let mut background_startup = None;
         let mut location_feedback = None;
         if let Some((reply, watch)) = browser.worker.take_reply_for_commit()
@@ -3340,6 +3370,9 @@ fn open_window_for_tabs(
                         address.set_text(&native_path::path_text(browser.path()).0);
                         status.set_text("文件已变化或不能定位，请重新搜索。");
                         browser.wake.signal();
+                        if let Some((_, request)) = requested_item {
+                            request.reply(Err(index_search_ui::CHANGED_ITEM));
+                        }
                         return glib::ControlFlow::Continue;
                     }
                     let output_rows = if let Destination::ObservedOutputs {
@@ -3427,10 +3460,45 @@ fn open_window_for_tabs(
                     let path = requested.path().to_path_buf();
                     let new_tab = matches!(
                         requested,
-                        Destination::NewTab { .. } | Destination::NewTabs { .. }
+                        Destination::NewTab { .. }
+                            | Destination::NewTabs { .. }
+                            | Destination::IndexedRevealTab { .. }
                     );
                     let includes_hidden_outputs = requested.includes_hidden_outputs();
                     let requested = match requested {
+                        Destination::IndexedRevealTab {
+                            origin,
+                            selection_epoch,
+                            ..
+                        } => {
+                            if browser.tabs.active_id() != origin
+                                || browser.selection_epoch.get() != selection_epoch
+                                || browser.dialog_open
+                                || device_release::is_preparing(&path)
+                                || requested_item.is_none()
+                                || snapshot.local_parent.is_none()
+                            {
+                                let message = "未完成定位，当前标签页已保留。";
+                                status.set_text(message);
+                                browser.wake.signal();
+                                if let Some((_, request)) = requested_item {
+                                    request.reply(Err(message));
+                                }
+                                return glib::ControlFlow::Continue;
+                            }
+                            browser.remember_view(&selection.selection());
+                            if !browser.tabs.new_next_at(path.clone()) {
+                                let message = "最多可打开 16 个标签页，请关闭一个后重试。";
+                                status.set_text(message);
+                                browser.wake.signal();
+                                if let Some((_, request)) = requested_item {
+                                    request.reply(Err(message));
+                                }
+                                return glib::ControlFlow::Continue;
+                            }
+                            reveal_into_tab = true;
+                            Destination::Visit(path.clone())
+                        }
                         Destination::RevealTab {
                             directory,
                             tab,
@@ -3475,6 +3543,7 @@ fn open_window_for_tabs(
                                 browser.wake.signal();
                                 return glib::ControlFlow::Continue;
                             }
+                            reveal_into_tab = true;
                             background_startup = Some(startup);
                             Destination::Visit(path.clone())
                         }
@@ -3677,6 +3746,7 @@ fn open_window_for_tabs(
                     }
                     address.set_text(&native_path::path_text(browser.path()).0);
                     let failed_background = matches!(&requested, Destination::RevealTab { .. });
+                    let failed_indexed = matches!(&requested, Destination::IndexedRevealTab { .. });
                     match requested {
                         Destination::Refresh { .. } | Destination::RefreshReveal { .. } => {
                             browser.invalidate_directory();
@@ -3692,6 +3762,9 @@ fn open_window_for_tabs(
                         }
                         Destination::RevealTab { .. } => {
                             status.set_text("后台标签页的目录已变化或不可访问。");
+                        }
+                        Destination::IndexedRevealTab { .. } => {
+                            status.set_text(index_search_ui::CHANGED_ITEM);
                         }
                         Destination::FirstOpen(_) => {
                             status.set_text("文件夹已变化或不可访问，未加载标签页。");
@@ -3713,10 +3786,14 @@ fn open_window_for_tabs(
                     }
                     primary_list::sync_order(&order_action, order);
                     listing_preview.restore();
-                    if failed_background && let Some((_, request)) = requested_item {
-                        request.reply(Err(
-                            "The background tab directory changed or could not be opened",
-                        ));
+                    if let Some((_, request)) = requested_item {
+                        if failed_indexed {
+                            request.reply(Err(index_search_ui::CHANGED_ITEM));
+                        } else if failed_background {
+                            request.reply(Err(
+                                "The background tab directory changed or could not be opened",
+                            ));
+                        }
                     }
                     if let Some(feedback) = output_feedback {
                         feedback(Err("记录中的目标目录已变化或不可访问。"));
@@ -3738,7 +3815,7 @@ fn open_window_for_tabs(
             if reveal_hidden_outputs && let Some(hidden) = hidden_on_commit.upgrade() {
                 hidden.set_active(true);
             }
-            if background_startup.is_some() {
+            if reveal_into_tab {
                 if let Some(toggle) = list_on_reveal.upgrade() {
                     toggle.set_active(false);
                 }
