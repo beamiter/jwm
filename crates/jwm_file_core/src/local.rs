@@ -37,7 +37,32 @@ impl FileProvider for LocalProvider {
             options,
             cancellation,
             ScanMode::Watched,
-            Some(publish),
+            Some(&mut |entries, _| publish(entries)),
+            true,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn list_with_observed_preview(
+        &self,
+        location: &Location,
+        options: ListOptions,
+        cancellation: &Cancellation,
+        publish: &mut dyn FnMut(Vec<FileEntry>, Option<ObservedDirectory>),
+    ) -> Result<DirectorySnapshot, ListError> {
+        cancellation.check()?;
+        let Location::Local(path) = location;
+        list_linux(
+            location,
+            options,
+            cancellation,
+            ScanMode::Watched,
+            Some(&mut |entries, parent| {
+                publish(
+                    entries,
+                    Some(ObservedDirectory::capture(path.clone(), parent)),
+                );
+            }),
             true,
         )
     }
@@ -241,6 +266,43 @@ impl ObservedDirectory {
         Ok(directory)
     }
 
+    /// Recheck an ordinary file observed under this directory without reading
+    /// its contents. A later URI consumer still resolves the path independently.
+    pub fn validate_regular_entry(
+        &self,
+        entry: &FileEntry,
+        cancel: &Cancellation,
+    ) -> Result<(), ListError> {
+        use rustix::fs::{self, AtFlags};
+
+        let failure = |source| ListError::ReadDirectory {
+            path: self.path.clone(),
+            source,
+        };
+        if entry.kind != FileKind::Regular
+            || entry.identity.is_none()
+            || !self.path.is_absolute()
+            || !crate::mkdir::single_name(&entry.name)
+            || entry.location != Location::Local(self.path.join(&entry.name))
+        {
+            return Err(failure(std::io::ErrorKind::InvalidInput.into()));
+        }
+        let parent = self.open(cancel)?;
+        let stat = fs::statat(
+            &parent.fd,
+            entry.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| failure(error.into()))?;
+        if entry_from_stat(&self.path, entry.name.clone(), &stat) != *entry {
+            return Err(failure(std::io::Error::other(
+                "observed regular file changed",
+            )));
+        }
+        self.open(cancel)?;
+        cancel.check()
+    }
+
     pub(crate) fn list(
         self,
         options: ListOptions,
@@ -436,12 +498,15 @@ fn list_local(
 }
 
 #[cfg(target_os = "linux")]
+type PublishPreview<'a> = dyn FnMut(Vec<FileEntry>, &crate::DirectoryHandle) + 'a;
+
+#[cfg(target_os = "linux")]
 fn list_linux(
     location: &Location,
     options: ListOptions,
     cancellation: &Cancellation,
     mode: ScanMode,
-    publish: Option<&mut dyn FnMut(Vec<FileEntry>)>,
+    publish: Option<&mut PublishPreview<'_>>,
     order_by_name: bool,
 ) -> Result<DirectorySnapshot, ListError> {
     use crate::{DirectoryHandle, DirectoryWatch};
@@ -513,7 +578,15 @@ fn list_linux(
         }
     }
     if let Some((names, publish)) = staged {
-        entries = names.hydrate(&parent, path, cancellation, &mut skipped_entries, publish)?;
+        entries = names.hydrate(
+            &parent,
+            path,
+            cancellation,
+            &mut skipped_entries,
+            &mut |entries| {
+                publish(entries, &parent);
+            },
+        )?;
     } else if order_by_name {
         sort_entries(&mut entries, cancellation)?;
     }

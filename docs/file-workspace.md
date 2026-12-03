@@ -132,6 +132,12 @@ warm directory display 200 ms, 10,000-entry first display 500 ms. These are
 targets, not measurements. Record desktop/backend, filesystem, fixture size,
 warm/cold definition and sample count with any reported timings.
 
+In a large local directory sorted by name, you can press **Enter**, double-click,
+or choose **打开** on an already visible regular document while the listing
+continues to load. Files rechecks the displayed directory and selected file
+before handing its URI to the default application. Directory and symlink
+activation and file changes wait for the full listing.
+
 For a separate first-paint measurement, run from `crates/jwm_files`
 with a private X11 display:
 

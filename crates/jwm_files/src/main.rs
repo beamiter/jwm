@@ -23,6 +23,7 @@ mod device_release_acceptance;
 #[cfg(all(test, target_os = "linux"))]
 mod directory_usage_acceptance;
 mod directory_usage_ui;
+mod document_open;
 mod drop_copy_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod duplicate_acceptance;
@@ -192,6 +193,7 @@ struct Browser {
     wake: Wake,
     tabs: Tabs,
     pending: Option<(ScanId, Destination)>,
+    pending_preview_origin: Option<(ScanId, TabId)>,
     remote_pending: Option<gio::Cancellable>,
     remote_view: Rc<remote_view::RemoteView>,
     remote_opener: Rc<remote_open::Opener>,
@@ -1366,6 +1368,7 @@ fn request_directory_scan(
         }
         browser.comparison_scan_epoch = browser.comparison_scan_epoch.wrapping_add(1);
         browser.empty_folder.hide();
+        browser.pending_preview_origin = Some((id, browser.tabs.active_id()));
         browser.pending = Some((id, target));
         browser.automatic_scan = preserve_selection.then_some(id);
         (
@@ -1613,8 +1616,15 @@ fn open_window_for_tabs(
     // The bounded mailbox keeps the latest result until the UI pump attaches.
     let (wake, mut notifications) = Wake::channel();
     let scan_wake = wake.clone();
-    let scanner =
-        ScanWorker::start_progressive_notifying(LocalProvider, move || scan_wake.signal());
+    #[cfg(all(test, target_os = "linux"))]
+    let prefix_open_gate = bench_ui::take_prefix_open_gate();
+    let scanner = ScanWorker::start_progressive_notifying(LocalProvider, move || {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(gate) = &prefix_open_gate {
+            return gate.signal(&scan_wake);
+        }
+        scan_wake.signal();
+    });
     let initial_worker = scanner.map(|worker| {
         let options = ListOptions {
             show_hidden: initial_show_hidden,
@@ -2017,6 +2027,7 @@ fn open_window_for_tabs(
         empty_folder,
         listing_preview: listing_preview.clone(),
         wake,
+        pending_preview_origin: initial_scan.map(|id| (id, initial_tabs.active_id())),
         tabs: initial_tabs,
         pending: initial_scan.map(|id| (id, initial_destination)),
         remote_pending: None,
@@ -2588,11 +2599,26 @@ fn open_window_for_tabs(
     path_completion_ui::install(&address, &state, home, &status);
     {
         let selection_status = status.downgrade();
+        let committed_selection = selection.downgrade();
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        let activate = move |index| {
+        let activate = move |shown: Option<gtk::SelectionModel>, index| {
             let row = {
                 let browser = state.borrow();
                 if browser.pending.is_some() {
+                    let target = shown.as_ref().and_then(|shown| {
+                        browser.listing_preview.open_target(&browser, shown, index)
+                    });
+                    drop(browser);
+                    if let Some(target) = target {
+                        listing_preview::open_document(&state, &status, target);
+                    }
+                    return;
+                }
+                if let Some(shown) = &shown
+                    && committed_selection.upgrade().is_none_or(|committed| {
+                        shown != committed.upcast_ref::<gtk::SelectionModel>()
+                    })
+                {
                     return;
                 }
                 browser
@@ -2605,11 +2631,12 @@ fn open_window_for_tabs(
             }
         };
         let list_activation = activate.clone();
-        list.connect_activate(move |_, row| list_activation(row));
+        list.connect_activate(move |view, row| list_activation(view.model(), row));
         let grid_activation = activate.clone();
-        grid.connect_activate(move |_, row| grid_activation(row));
+        grid.connect_activate(move |view, row| grid_activation(view.model(), row));
         let open = gio::SimpleAction::new("open-selection", None);
-        let (parent, selection) = (window.downgrade(), selection.downgrade());
+        let (parent, selection, views) =
+            (window.downgrade(), selection.downgrade(), views.downgrade());
         let remote = remote.clone();
         open.connect_activate(move |_, _| {
             if remote.open_selection() {
@@ -2625,11 +2652,25 @@ fn open_window_for_tabs(
             if comparison::has_focus(&window) {
                 return;
             }
-            let row = selection.selected();
+            let shown = views
+                .upgrade()
+                .and_then(|views| primary_list::active_view(&views))
+                .and_then(|view| {
+                    view.downcast_ref::<gtk::ListView>()
+                        .and_then(gtk::ListView::model)
+                        .or_else(|| {
+                            view.downcast_ref::<gtk::GridView>()
+                                .and_then(gtk::GridView::model)
+                        })
+                });
+            let row = shown
+                .as_ref()
+                .and_then(|model| model.downcast_ref::<gtk::MultiSelection>())
+                .map_or_else(|| selection.selected(), gtk::MultiSelection::selected);
             if row == gtk::INVALID_LIST_POSITION {
                 status.set_text("请选择一个要打开的项目。");
             } else {
-                activate(row);
+                activate(shown, row);
             }
         });
         window.add_action(&open);
@@ -3986,11 +4027,15 @@ fn open_window_for_tabs(
                 .as_ref()
                 .is_none_or(|(id, _)| *id != prefix.id)
         {
-            // The prefix selection has no operation context. History, parent FD,
-            // the operation selection and the item count change on a full reply.
+            // The prefix carries observations for early regular-file opens.
+            // History, the parent FD and mutation selection still commit together.
+            let tab = browser.tabs.active_id();
+            let observed_directory = prefix
+                .observed_directory
+                .filter(|_| browser.pending_preview_origin == Some((prefix.id, tab)));
             browser.wake.signal();
             drop(browser);
-            listing_preview.show(prefix.id, prefix.entries);
+            listing_preview.show(prefix.id, tab, prefix.entries, observed_directory);
             return glib::ControlFlow::Continue;
         }
         let mut worker_lost = false;

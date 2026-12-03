@@ -1230,39 +1230,23 @@ impl SearchPanel {
     }
 }
 
-async fn verify_open(location: IndexedReveal, cancel: Cancellation) -> bool {
-    matches!(
-        gio::spawn_blocking(move || validate_indexed_regular(
-            &location.root,
-            location.root_identity,
-            &location.relative,
-            location.parent,
-            location.item,
-            &cancel,
-        ))
-        .await,
-        Ok(Ok(()))
-    )
-}
-
 async fn check_open(
     file: &gio::File,
     location: IndexedReveal,
     cancel: &Cancellation,
 ) -> Option<Result<gio::FileInfo, glib::Error>> {
-    if !verify_open(location.clone(), cancel.clone()).await {
-        return None;
-    }
-    let info = file
-        .query_info_future(
-            "standard::type,standard::content-type,access::can-execute",
-            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            glib::Priority::DEFAULT,
+    crate::document_open::check(file, cancel, move |cancel| {
+        validate_indexed_regular(
+            &location.root,
+            location.root_identity,
+            &location.relative,
+            location.parent,
+            location.item,
+            cancel,
         )
-        .await;
-    // The MIME query can take time. Check the same root, parent and item
-    // again before passing its original URI to the default app.
-    verify_open(location, cancel.clone()).await.then_some(info)
+        .is_ok()
+    })
+    .await
 }
 
 fn page_button(label: &str, name: &str) -> gtk::Button {

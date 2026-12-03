@@ -17,6 +17,9 @@ pub struct ScanId(u64);
 pub struct ScanPreview {
     pub id: ScanId,
     pub entries: Vec<FileEntry>,
+    /// Descriptor-free evidence from the directory that produced these rows.
+    #[cfg(target_os = "linux")]
+    pub observed_directory: Option<crate::ObservedDirectory>,
 }
 
 pub struct ScanReply {
@@ -509,22 +512,40 @@ fn run(shared: &Mailbox, provider: impl FileProvider, notify: impl Fn(), progres
             ScanTarget::Location(location)
                 if progressive && request.order == DirectoryOrder::NameAscending =>
             {
-                provider.list_with_preview(
+                let publish = |preview| {
+                    let mut state = mailbox.lock().expect("scan mailbox poisoned");
+                    if !state.stopping && request.id.0 == state.latest {
+                        state.preview = Some(preview);
+                        drop(state);
+                        notify();
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let snapshot = provider.list_with_observed_preview(
+                    &location,
+                    request.options,
+                    &request.cancel,
+                    &mut |entries, observed_directory| {
+                        publish(ScanPreview {
+                            id: request.id,
+                            entries,
+                            observed_directory,
+                        })
+                    },
+                );
+                #[cfg(not(target_os = "linux"))]
+                let snapshot = provider.list_with_preview(
                     &location,
                     request.options,
                     &request.cancel,
                     &mut |entries| {
-                        let mut state = mailbox.lock().expect("scan mailbox poisoned");
-                        if !state.stopping && request.id.0 == state.latest {
-                            state.preview = Some(ScanPreview {
-                                id: request.id,
-                                entries,
-                            });
-                            drop(state);
-                            notify();
-                        }
+                        publish(ScanPreview {
+                            id: request.id,
+                            entries,
+                        })
                     },
-                )
+                );
+                snapshot
             }
             ScanTarget::Location(location) if request.order == DirectoryOrder::NameAscending => {
                 provider.list_with_watch(&location, request.options, &request.cancel)
@@ -1014,7 +1035,10 @@ mod tests {
         assert!(worker.take_preview().is_none());
         resume.send(()).unwrap();
         wake.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(worker.take_preview().unwrap().id, last);
+        let preview = worker.take_preview().unwrap();
+        assert_eq!(preview.id, last);
+        #[cfg(target_os = "linux")]
+        assert!(preview.observed_directory.is_none());
         assert!(worker.take_reply().is_none());
         resume.send(()).unwrap();
         wake.recv_timeout(Duration::from_secs(5)).unwrap();

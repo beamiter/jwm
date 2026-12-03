@@ -299,6 +299,232 @@ fn select_provisional_first_row(
     })
 }
 
+const PREFIX_OPEN_DOCUMENT: &str = "00-prefix document.txt";
+
+#[derive(Default)]
+pub(super) struct PrefixOpenGate(std::sync::Mutex<Option<mpsc::Receiver<()>>>);
+
+impl PrefixOpenGate {
+    fn hold_next(&self) -> mpsc::Sender<()> {
+        let (resume, paused) = mpsc::channel();
+        assert!(self.0.lock().unwrap().replace(paused).is_none());
+        resume
+    }
+
+    pub(super) fn signal(&self, wake: &Wake) {
+        let paused = self.0.lock().unwrap().take();
+        wake.signal();
+        if let Some(paused) = paused {
+            // Dropping the sender on failure also lets the worker exit.
+            let _ = paused.recv_timeout(Duration::from_secs(12));
+        }
+    }
+}
+
+thread_local! {
+    static PREFIX_OPEN_GATE: RefCell<Option<Arc<PrefixOpenGate>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn take_prefix_open_gate() -> Option<Arc<PrefixOpenGate>> {
+    PREFIX_OPEN_GATE.with(RefCell::take)
+}
+
+#[test]
+#[ignore = "requires private GTK/X11 and a D-Bus session"]
+fn native_provisional_open_dispatches_only_the_witnessed_file_before_commit() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config");
+    let data = fixture.0.join("data");
+    fs::create_dir(&config).unwrap();
+    fs::create_dir_all(data.join("applications")).unwrap();
+    fs::write(
+        config.join("mimeapps.list"),
+        "[Default Applications]\ntext/plain=org.jwm.PrefixOpenTest.desktop;\n",
+    )
+    .unwrap();
+    let handler = fixture.0.join("record.py");
+    fs::write(
+        &handler,
+        r#"import os, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+with pathlib.Path(__file__).with_name('opened').open('ab') as receipt:
+    receipt.write(os.fsencode(path) + b'\0' + path.read_bytes() + b'\0')
+"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("applications/org.jwm.PrefixOpenTest.desktop"),
+        format!(
+            "[Desktop Entry]\nName=Prefix Open Test\nType=Application\nExec=/usr/bin/python3 \"{}\" %f\nMimeType=text/plain;\nNoDisplay=true\n",
+            handler.display()
+        ),
+    )
+    .unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "bench_ui::provisional_open_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("JWM_FILE_PREFIX_OPEN_ROOT", &fixture.0)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CONFIG_DIRS", &config)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_STATE_HOME", fixture.0.join("state"))
+        .env("XDG_CACHE_HOME", fixture.0.join("cache"))
+        .status()
+        .unwrap();
+    assert!(
+        result.success(),
+        "native prefix Open child exited with {result}"
+    );
+}
+
+#[test]
+#[ignore = "internal child for the isolated prefix Open regression"]
+fn provisional_open_child() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = PathBuf::from(std::env::var_os("JWM_FILE_PREFIX_OPEN_ROOT").unwrap());
+    let initial = root.join("initial");
+    let large = root.join("large");
+    let superseding = root.join("superseding");
+    for path in [&initial, &large, &superseding] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(initial.join("initial.txt"), b"initial\n").unwrap();
+    fs::write(superseding.join("superseding.txt"), b"superseding\n").unwrap();
+    let document = large.join(PREFIX_OPEN_DOCUMENT);
+    fs::write(&document, b"witnessed prefix\n").unwrap();
+    for index in 0..100_000 {
+        fs::File::create_new(large.join(format!("entry-{index:06}"))).unwrap();
+    }
+    let receipt = root.join("opened");
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.PrefixOpenAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let gate = Arc::new(PrefixOpenGate::default());
+    PREFIX_OPEN_GATE.with(|slot| slot.replace(Some(gate.clone())));
+    open_window(&app, &initial, &root, &[], &copy_ui::CopyBuffer::default());
+    let window = app.active_window().unwrap();
+    let primary = primary_list(&window);
+    let mut address = None;
+    assert!(visit(window.upcast_ref(), &mut |widget| {
+        address = widget.clone().downcast::<gtk::Entry>().ok();
+        address.is_some()
+    }));
+    let address = address.unwrap();
+    let mut status = None;
+    assert!(visit(window.upcast_ref(), &mut |widget| {
+        if widget.widget_name() == "jwm-files-directory-status" {
+            status = widget.clone().downcast::<gtk::Label>().ok();
+        }
+        status.is_some()
+    }));
+    let status = status.unwrap();
+    let navigate = |path: &Path| {
+        gtk::prelude::WidgetExt::activate_action(&window, "win.location", None).unwrap();
+        address.set_text(&native_path::path_text(path).0);
+        address.emit_activate();
+    };
+    let names = || committed_rows(&primary).map(|rows| rows.n_items());
+    let capture = |path: &Path| crate::browser_title(path.as_os_str());
+    let committed = |path: &Path, count| {
+        window.title().as_deref() == Some(capture(path).as_str()) && names() == Some(count)
+    };
+    until(|| committed(&initial, 1));
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Trial {
+        BeforeCommit,
+        Replaced,
+        Superseded,
+    }
+
+    let mut expected = document.as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(b"\0witnessed prefix\n\0");
+    for trial in [Trial::BeforeCommit, Trial::Replaced, Trial::Superseded] {
+        let chosen = Rc::new(Cell::new(false));
+        let activation_started = Rc::new(Cell::new(false));
+        let handler = select_provisional_first_row(&primary, &chosen, {
+            let (window, address, primary, status) = (
+                window.clone(),
+                address.clone(),
+                primary.clone(),
+                status.clone(),
+            );
+            let (root, document, superseding) =
+                (root.clone(), document.clone(), superseding.clone());
+            let activation_started = activation_started.clone();
+            move || {
+                if trial == Trial::Replaced {
+                    fs::rename(&document, root.join("old-original.txt")).unwrap();
+                    fs::write(&document, b"substitute file\n").unwrap();
+                }
+                if trial == Trial::BeforeCommit {
+                    gtk::prelude::WidgetExt::activate_action(&window, "win.open-selection", None)
+                        .unwrap();
+                } else {
+                    primary.emit_by_name::<()>("activate", &[&0u32]);
+                }
+                activation_started.set(status.text() == "正在核对所选文件…");
+                if trial == Trial::Superseded {
+                    address.set_text(&native_path::path_text(&superseding).0);
+                    address.emit_activate();
+                }
+            }
+        });
+        // Hold the genuine scanner after it posts the prefix, so launch and
+        // MIME validation must run before it can finish reading the tail.
+        let resume = gate.hold_next();
+        navigate(&large);
+        until(|| chosen.get());
+        assert!(
+            activation_started.get(),
+            "did not start checking the provisional row in {trial:?}"
+        );
+        if trial == Trial::BeforeCommit {
+            until(|| fs::read(&receipt).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(window.title().as_deref(), Some(capture(&initial).as_str()));
+            assert!(displayed_rows(&primary).is_some_and(|rows| rows.is_provisional()));
+        } else if trial == Trial::Replaced {
+            until(|| status.text() == crate::index_search_ui::CHANGED_ITEM);
+        }
+        resume.send(()).unwrap();
+        let (destination, count) = if trial == Trial::Superseded {
+            (&superseding, 1)
+        } else {
+            (&large, 100_001)
+        };
+        until(|| committed(destination, count));
+        primary.disconnect(handler);
+        if trial == Trial::Superseded {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if !glib::MainContext::default().iteration(false) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        assert_eq!(
+            fs::read(&receipt).unwrap(),
+            expected,
+            "unexpected default-app launch in {trial:?}"
+        );
+        navigate(&initial);
+        until(|| committed(&initial, 1));
+    }
+    println!(
+        "Files opened the witnessed prefix before commit and refused replaced and superseded rows"
+    );
+    window.close();
+}
+
 #[test]
 #[ignore = "opt-in directory switching benchmark requiring a private graphic display"]
 fn directory_switch_benchmark() {

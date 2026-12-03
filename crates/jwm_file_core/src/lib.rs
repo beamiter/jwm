@@ -378,6 +378,21 @@ pub trait FileProvider: Send + Sync {
         self.list_with_watch(location, options, cancellation)
     }
 
+    /// Supply the directory observation that produced a preview, when the
+    /// provider can capture it from the same open directory as the entries.
+    #[cfg(target_os = "linux")]
+    fn list_with_observed_preview(
+        &self,
+        location: &Location,
+        options: ListOptions,
+        cancellation: &Cancellation,
+        publish: &mut dyn FnMut(Vec<FileEntry>, Option<ObservedDirectory>),
+    ) -> Result<DirectorySnapshot, ListError> {
+        self.list_with_preview(location, options, cancellation, &mut |entries| {
+            publish(entries, None);
+        })
+    }
+
     /// Providers that can watch may arm a watch before reading a snapshot.
     fn list_with_watch(
         &self,

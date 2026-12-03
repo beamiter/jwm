@@ -500,6 +500,75 @@ fn progressive_prefix_matches_full_native_order_and_tail_counts_races() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn observed_prefix_requires_its_original_regular_file_and_parent() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+
+    let root = Fixture::new();
+    let directory = root.0.join("directory");
+    fs::create_dir(&directory).unwrap();
+    let name = OsStr::from_bytes(b"a\xff.txt");
+    let file = directory.join(name);
+    fs::write(&file, b"file shown in the prefix").unwrap();
+    symlink(name, directory.join("link.txt")).unwrap();
+    for index in 0..512 {
+        fs::File::create(directory.join(format!("m{index:04}"))).unwrap();
+    }
+    let cancel = Cancellation::default();
+    let mut published = None;
+    let snapshot = LocalProvider
+        .list_with_observed_preview(
+            &Location::Local(directory.clone()),
+            ListOptions::default(),
+            &cancel,
+            &mut |mut entries, observed| {
+                assert!(published.is_none());
+                let observed = observed.unwrap();
+                let entry = entries.remove(0);
+                assert_eq!(entry.name, name);
+                observed.validate_regular_entry(&entry, &cancel).unwrap();
+                assert!(
+                    observed
+                        .validate_regular_entry(&entries[0], &cancel)
+                        .is_err()
+                );
+                published = Some((observed, entry));
+            },
+        )
+        .unwrap();
+    let (observed, entry) = published.unwrap();
+    assert_eq!(
+        observed.identity,
+        snapshot.local_parent.as_ref().unwrap().identity()
+    );
+
+    let relocated = root.0.join("relocated");
+    fs::rename(&directory, &relocated).unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::hard_link(relocated.join(name), &file).unwrap();
+    assert!(observed.validate_regular_entry(&entry, &cancel).is_err());
+    fs::remove_file(&file).unwrap();
+    fs::remove_dir(&directory).unwrap();
+    fs::rename(&relocated, &directory).unwrap();
+    observed.validate_regular_entry(&entry, &cancel).unwrap();
+
+    fs::write(&file, b"edited").unwrap();
+    assert!(observed.validate_regular_entry(&entry, &cancel).is_err());
+
+    let replaced = root.0.join("replaced");
+    fs::rename(&file, &replaced).unwrap();
+    fs::write(&file, b"file shown in the prefix").unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(entry.modified.unwrap())
+        .unwrap();
+    assert!(observed.validate_regular_entry(&entry, &cancel).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cancelling_from_sorted_prefix_stops_tail_publication() {
     let root = Fixture::new();
     for n in 0..600 {

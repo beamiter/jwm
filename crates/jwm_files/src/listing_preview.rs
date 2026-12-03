@@ -1,14 +1,20 @@
 //! A sorted first page can paint and carry a provisional selection while a
-//! scan is pending. File operations continue to use the committed model.
+//! scan is pending. Only an explicitly opened regular file may use it before
+//! commit, with its original directory and file observations.
 #[cfg(test)]
 use crate::selection::PrimarySelectionExt;
-use crate::{row_model::FileRowModel, selection::SavedSelection};
+use crate::{
+    Activation, Browser, Shared, row_model::FileRowModel, selection::SavedSelection, tabs::TabId,
+};
 use gtk::prelude::*;
 use gtk4 as gtk;
-use gtk4::glib;
-use jwm_file_core::{DirectoryOrder, FileEntry, ScanId};
+use gtk4::{gio, glib};
+use jwm_file_core::{
+    Cancellation, DirectoryOrder, FileEntry, FileKind, Location, ObservedDirectory, ScanId,
+};
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -20,9 +26,121 @@ pub(crate) struct ScrollOffsets {
 
 struct Prefix {
     id: ScanId,
+    tab: TabId,
     rows: FileRowModel,
     entries: Arc<Vec<FileEntry>>,
     selection: gtk::SelectionModel,
+    observed_directory: Option<ObservedDirectory>,
+}
+
+pub(super) struct DocumentTarget {
+    id: ScanId,
+    tab: TabId,
+    parent: ObservedDirectory,
+    entry: FileEntry,
+}
+
+impl DocumentTarget {
+    fn current(&self, browser: &Browser) -> bool {
+        let Location::Local(path) = &self.entry.location;
+        if browser.tabs.active_id() != self.tab
+            || browser.dialog_open
+            || crate::device_release::is_preparing(path)
+        {
+            return false;
+        }
+        match browser.pending.as_ref() {
+            Some((id, destination)) => {
+                *id == self.id
+                    && browser.pending_preview_origin == Some((self.id, self.tab))
+                    && destination.path() == self.parent.path
+            }
+            None => {
+                browser.active_scan == Some(self.id)
+                    && browser.path() == &self.parent.path
+                    && browser.tabs.active().observed_directory.as_ref() == Some(&self.parent)
+            }
+        }
+    }
+}
+
+pub(super) fn open_document(state: &Shared, status: &gtk::Label, target: DocumentTarget) {
+    let Location::Local(path) = &target.entry.location;
+    let cancel = gio::Cancellable::new();
+    {
+        let mut browser = state.borrow_mut();
+        if !target.current(&browser)
+            || browser
+                .activation
+                .as_ref()
+                .is_some_and(|active| active.path == *path)
+        {
+            return;
+        }
+        if let Some(previous) = browser.activation.replace(Activation {
+            path: path.clone(),
+            cancel: cancel.clone(),
+        }) {
+            previous.cancel.cancel();
+        }
+    }
+    let worker_cancel = Cancellation::default();
+    cancel.connect_cancelled({
+        let worker_cancel = worker_cancel.clone();
+        move |_| worker_cancel.cancel()
+    });
+    status.set_text("正在核对所选文件…");
+    let file = gio::File::for_path(path);
+    let (state, status) = (Rc::downgrade(state), status.downgrade());
+    glib::spawn_future_local(async move {
+        let parent = target.parent.clone();
+        let entry = target.entry.clone();
+        let checked = crate::document_open::check(&file, &worker_cancel, move |cancel| {
+            parent.validate_regular_entry(&entry, cancel).is_ok()
+        })
+        .await;
+        let Some(state) = state.upgrade() else { return };
+        if !crate::current_activation(&state, &cancel) {
+            return;
+        }
+        let current = target.current(&state.borrow());
+        let Some(status) = status.upgrade().filter(|_| current) else {
+            crate::finish_activation(&state, &cancel);
+            return;
+        };
+        let Location::Local(path) = &target.entry.location;
+        let message = match checked {
+            Some(Ok(info))
+                if info.file_type() == gio::FileType::Regular
+                    && crate::safe_document(
+                        path,
+                        info.content_type().as_deref(),
+                        info.boolean("access::can-execute"),
+                    ) =>
+            {
+                let done = cancel.clone();
+                gio::AppInfo::launch_default_for_uri_async(
+                    &file.uri(),
+                    None::<&gio::AppLaunchContext>,
+                    Some(&cancel),
+                    move |result| {
+                        if crate::finish_activation(&state, &done) {
+                            match result {
+                                Ok(()) => status.set_text("已交给系统应用打开"),
+                                Err(error) => status.set_text(&format!("无法打开文件：{error}")),
+                            }
+                        }
+                    },
+                );
+                return;
+            }
+            None => crate::index_search_ui::CHANGED_ITEM.to_owned(),
+            Some(Ok(_)) => "该项目不是可打开的文档。".into(),
+            Some(Err(error)) => format!("无法检查文件：{error}"),
+        };
+        crate::finish_activation(&state, &cancel);
+        status.set_text(&message);
+    });
 }
 
 pub(crate) struct ListingPreview {
@@ -48,7 +166,13 @@ impl ListingPreview {
         }
     }
 
-    pub(crate) fn show(&self, id: ScanId, entries: Vec<FileEntry>) {
+    pub(crate) fn show(
+        &self,
+        id: ScanId,
+        tab: TabId,
+        entries: Vec<FileEntry>,
+        observed_directory: Option<ObservedDirectory>,
+    ) {
         let entries = Arc::new(entries);
         let rows = FileRowModel::new();
         #[cfg(test)]
@@ -64,14 +188,39 @@ impl ListingPreview {
         };
         let prefix = Prefix {
             id,
+            tab,
             rows,
             entries,
             selection: selection.clone(),
+            observed_directory,
         };
         if self.prefix.replace(Some(prefix)).is_none() {
             self.committed_offsets.set(self.current_offsets());
         }
         self.set_model(&selection);
+    }
+
+    pub(super) fn open_target(
+        &self,
+        browser: &Browser,
+        shown: &gtk::SelectionModel,
+        row: u32,
+    ) -> Option<DocumentTarget> {
+        let prefix = self.prefix.borrow();
+        let prefix = prefix
+            .as_ref()
+            .filter(|prefix| &prefix.selection == shown)?;
+        let entry = prefix.entries.get(row as usize)?;
+        if entry.kind != FileKind::Regular || entry.identity.is_none() {
+            return None;
+        }
+        let target = DocumentTarget {
+            id: prefix.id,
+            tab: prefix.tab,
+            parent: prefix.observed_directory.clone()?,
+            entry: entry.clone(),
+        };
+        target.current(browser).then_some(target)
     }
 
     fn current_offsets(&self) -> ScrollOffsets {
@@ -205,7 +354,7 @@ impl ListingPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jwm_file_core::{FileIdentity, FileKind, ListOptions, LocalProvider, Location, ScanWorker};
+    use jwm_file_core::{FileIdentity, ListOptions, LocalProvider, ScanWorker};
 
     fn entry(name: &str) -> FileEntry {
         FileEntry {
@@ -244,7 +393,8 @@ mod tests {
         let scan_b = worker.submit(Location::Local("".into()), ListOptions::default());
         let order = DirectoryOrder::NameAscending;
 
-        preview.show(scan_a, vec![entry("no-witness")]);
+        let tab = TabId::from_action_parameter(1);
+        preview.show(scan_a, tab, vec![entry("no-witness")], None);
         let prefix = list
             .model()
             .unwrap()
@@ -274,13 +424,13 @@ mod tests {
                 }
             }
         });
-        preview.show(scan_a, vec![entry("superseded")]);
+        preview.show(scan_a, tab, vec![entry("superseded")], None);
         assert_eq!(list.model().as_ref(), Some(committed.upcast_ref()));
         assert_eq!(grid.model(), list.model());
         list.disconnect(handler);
 
         let abandoned = observed("abandoned-a", 10);
-        preview.show(scan_a, vec![abandoned.clone()]);
+        preview.show(scan_a, tab, vec![abandoned.clone()], None);
         list.activate_action("list.select-item", Some(&(0u32, false, false).to_variant()))
             .unwrap();
         assert!(list.model().unwrap().is_selected(0));
@@ -292,7 +442,12 @@ mod tests {
         let first = observed("final-a", 11);
         let second = observed("final-b", 12);
         let third = observed("final-c", 13);
-        preview.show(scan_b, vec![first.clone(), second, third.clone()]);
+        preview.show(
+            scan_b,
+            tab,
+            vec![first.clone(), second, third.clone()],
+            None,
+        );
         let prefix = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
         assert!(prefix.selection().is_empty());
         let unchanged = prefix.item(0).unwrap();
