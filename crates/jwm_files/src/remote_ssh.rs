@@ -1,16 +1,16 @@
 //! SFTP access through the desktop's GIO backend.
 
 use crate::{
-    remote_download,
+    remote_download::{self, Target},
     remote_location::{RemoteEntry, RemoteEntryKind},
     remote_transfer::Progress,
-    remote_upload::Source,
+    remote_upload::{SelectedSource, Source},
 };
 use futures_channel::oneshot;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     io::{Read, Write},
-    path::{Component, Path},
+    path::Component,
 };
 
 const ATTRIBUTES: &str = "standard::name,standard::type,standard::size";
@@ -149,7 +149,7 @@ pub(super) async fn list(
 
 fn download_on_worker(
     uri: &str,
-    destination: &Path,
+    destination: &Target,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
@@ -196,11 +196,11 @@ fn download_on_worker(
 
 pub(super) async fn download(
     uri: &str,
-    destination: &Path,
+    destination: &Target,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
-    let (uri, destination) = (uri.to_owned(), destination.to_owned());
+    let (uri, destination) = (uri.to_owned(), destination.clone());
     let progress = progress.clone();
     worker(cancel, move |cancel| {
         download_on_worker(&uri, &destination, cancel, &progress)
@@ -293,7 +293,7 @@ fn discard_upload(stage: &gio::File, error: String) -> String {
 }
 
 fn upload_on_worker(
-    source: &Path,
+    source: &SelectedSource,
     destination_uri: &str,
     cancel: &gio::Cancellable,
     progress: &Progress,
@@ -337,12 +337,12 @@ fn upload_on_worker(
 }
 
 pub(super) async fn upload(
-    source: &Path,
+    source: &SelectedSource,
     destination_uri: &str,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
-    let (source, destination) = (source.to_owned(), destination_uri.to_owned());
+    let (source, destination) = (source.clone(), destination_uri.to_owned());
     let progress = progress.clone();
     worker(cancel, move |cancel| {
         upload_on_worker(&source, &destination, cancel, &progress)
@@ -424,17 +424,19 @@ mod tests {
         let cancel = gio::Cancellable::new();
 
         let upload = Progress::new(None);
-        upload_on_worker(&upload_path, uri.as_str(), &cancel, &upload).unwrap();
+        let source = SelectedSource::new(upload_path);
+        upload_on_worker(&source, uri.as_str(), &cancel, &upload).unwrap();
         assert_eq!(upload.snapshot(), (amount, Some(amount)));
         assert_eq!(fs::read(&remote_path).unwrap(), bytes);
 
         let download = Progress::new(Some(15));
-        download_on_worker(uri.as_str(), &download_path, &cancel, &download).unwrap();
+        let target = Target::new(download_path.clone());
+        download_on_worker(uri.as_str(), &target, &cancel, &download).unwrap();
         assert_eq!(download.snapshot(), (amount, Some(amount)));
         assert_eq!(fs::read(&download_path).unwrap(), bytes);
 
         let collision = Progress::new(None);
-        assert!(download_on_worker(uri.as_str(), &download_path, &cancel, &collision).is_err());
+        assert!(download_on_worker(uri.as_str(), &target, &cancel, &collision).is_err());
         assert_eq!(collision.snapshot(), (0, Some(amount)));
         assert_eq!(fs::read(&download_path).unwrap(), bytes);
     }

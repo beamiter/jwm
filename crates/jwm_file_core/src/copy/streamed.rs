@@ -23,11 +23,21 @@ impl StagedRegularFile {
     /// checked here and protected again by the no-replace publication syscall.
     /// Dropping the stage discards bytes that were never published.
     pub fn create(destination: CopyDestination<'_>) -> Result<(Self, File), CopyError> {
-        Self::prepare(destination, FileStaging::create)
+        Self::prepare(destination, None, FileStaging::create)
+    }
+
+    /// Stage only in the previously observed destination directory. Compare
+    /// the observation with the same descriptor used for staging and commit.
+    pub fn create_observed(
+        destination: CopyDestination<'_>,
+        expected_parent: FileIdentity,
+    ) -> Result<(Self, File), CopyError> {
+        Self::prepare(destination, Some(expected_parent), FileStaging::create)
     }
 
     fn prepare(
         destination: CopyDestination<'_>,
+        expected_parent: Option<FileIdentity>,
         create: impl FnOnce(DirectoryHandle) -> Result<FileStaging<DirectoryHandle>, CopyError>,
     ) -> Result<(Self, File), CopyError> {
         if !destination.displayed_parent.is_absolute()
@@ -36,6 +46,9 @@ impl StagedRegularFile {
             return Err(CopyError::InvalidName);
         }
         let parent = DirectoryHandle::open(destination.displayed_parent).map_err(CopyError::Io)?;
+        if expected_parent.is_some_and(|expected| expected != parent.identity()) {
+            return Err(CopyError::ParentChanged);
+        }
         match fs::statat(&parent.fd, destination.name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => return Err(CopyError::DestinationExists),
             Err(Errno::NOENT) => (),
@@ -167,7 +180,7 @@ mod tests {
         ] {
             let fixture = Fixture::new();
             let (stage, mut writer) =
-                StagedRegularFile::prepare(target(&fixture.0, name), create).unwrap();
+                StagedRegularFile::prepare(target(&fixture.0, name), None, create).unwrap();
             let path = fixture.0.join(name);
             let written_inode = writer.metadata().unwrap().ino();
             let target_device = fs::metadata(&fixture.0).unwrap().dev();
@@ -194,7 +207,7 @@ mod tests {
         let fixture = Fixture::new();
         let destination = target(&fixture.0, OsStr::new("file"));
         let (stage, mut writer) =
-            StagedRegularFile::prepare(destination, FileStaging::create_named).unwrap();
+            StagedRegularFile::prepare(destination, None, FileStaging::create_named).unwrap();
         writer.write_all(b"unpublished").unwrap();
         symlink("missing", fixture.0.join("file")).unwrap();
 
@@ -218,6 +231,7 @@ mod tests {
         let fixture = Fixture::new();
         let (stage, mut writer) = StagedRegularFile::prepare(
             target(&fixture.0, OsStr::new("file")),
+            None,
             FileStaging::create_named,
         )
         .unwrap();
@@ -241,12 +255,22 @@ mod tests {
         let fixture = Fixture::new();
         let selected = fixture.0.join("selected");
         let original = fixture.0.join("original");
-        fs::create_dir(&selected).unwrap();
+        let replacement = fixture.0.join("replacement");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        symlink(&original, &selected).unwrap();
+        let observed = DirectoryHandle::open(&selected).unwrap().identity();
+        let destination = target(&selected, OsStr::new("file"));
         let (stage, mut writer) =
-            StagedRegularFile::create(target(&selected, OsStr::new("file"))).unwrap();
+            StagedRegularFile::create_observed(destination, observed).unwrap();
         writer.write_all(b"unpublished").unwrap();
-        fs::rename(&selected, &original).unwrap();
-        fs::create_dir(&selected).unwrap();
+        let alias = fixture.0.join("alias");
+        symlink(&replacement, &alias).unwrap();
+        fs::rename(&alias, &selected).unwrap();
+        assert!(matches!(
+            StagedRegularFile::create_observed(destination, observed),
+            Err(CopyError::ParentChanged)
+        ));
         assert!(matches!(
             stage.publish(&writer, &Cancellation::default()),
             Err(CopyError::ParentChanged)
@@ -268,7 +292,7 @@ mod tests {
         let fixture = Fixture::new();
         let destination = target(&fixture.0, OsStr::new("file"));
         let (stage, mut writer) =
-            StagedRegularFile::prepare(destination, FileStaging::create_named).unwrap();
+            StagedRegularFile::prepare(destination, None, FileStaging::create_named).unwrap();
         writer.write_all(b"private data").unwrap();
         let hidden = fixture.named_stage_path();
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
@@ -279,7 +303,7 @@ mod tests {
         assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
 
         let (stage, mut writer) =
-            StagedRegularFile::prepare(destination, FileStaging::create_named).unwrap();
+            StagedRegularFile::prepare(destination, None, FileStaging::create_named).unwrap();
         writer.write_all(b"own staged data").unwrap();
         let hidden = fixture.named_stage_path();
         fs::rename(hidden.join("payload"), hidden.join("moved")).unwrap();

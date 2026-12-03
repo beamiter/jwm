@@ -309,6 +309,10 @@ impl RemoteView {
             .entries_at(positions(&self.selection.selection()))
     }
 
+    pub(super) fn selected_count(&self) -> u64 {
+        self.selection.selection().size()
+    }
+
     fn can_activate(&self) -> bool {
         self.has_listing() && !self.loading.is_visible()
     }

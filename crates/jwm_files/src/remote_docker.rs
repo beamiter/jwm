@@ -1,10 +1,13 @@
 //! Docker filesystem access through an explicit or inherited CLI context.
 
-use crate::remote_download::staged_file;
+use crate::remote_download::{Target, staged_file};
 use crate::remote_location::{
     DockerLocation, RemoteEntry, RemoteEntryKind, valid_container, valid_docker_context,
 };
-use crate::{remote_transfer::Progress, remote_upload::Source};
+use crate::{
+    remote_transfer::Progress,
+    remote_upload::{SelectedSource, Source},
+};
 use gtk4::{gio, prelude::*};
 use std::{
     ffi::OsString,
@@ -555,7 +558,7 @@ pub(super) async fn containers(
 
 fn download_to(
     command: Command,
-    destination: &Path,
+    destination: &Target,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
@@ -573,12 +576,12 @@ fn download_to(
 
 pub(super) async fn download(
     location: &DockerLocation,
-    destination: &Path,
+    destination: &Target,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
     let command = exec(location, DOWNLOAD_SCRIPT, false)?;
-    let destination = destination.to_owned();
+    let destination = destination.clone();
     let progress = progress.clone();
     worker(cancel, move |cancel| {
         download_to(command, &destination, cancel, &progress)
@@ -629,13 +632,13 @@ fn upload_from(
 }
 
 pub(super) async fn upload(
-    source: &Path,
+    source: &SelectedSource,
     target: &DockerLocation,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
     let command = exec(target, UPLOAD_SCRIPT, true)?;
-    let source = source.to_owned();
+    let source = source.clone();
     let progress = progress.clone();
     worker(cancel, move |cancel| {
         upload_from(command, Source::open(&source)?, cancel, &progress)
@@ -759,6 +762,10 @@ mod tests {
         command
     }
 
+    fn open_source(path: &Path) -> Source {
+        Source::open(&SelectedSource::new(path.to_owned())).unwrap()
+    }
+
     #[test]
     fn listing_keeps_linux_names_and_never_evaluates_them() {
         let fixture = Fixture::new();
@@ -842,11 +849,12 @@ mod tests {
         let source = fixture.0.join("source");
         fs::write(&source, b"bytes\0\xff").unwrap();
         let destination = fixture.0.join("destination");
+        let target = Target::new(destination.clone());
         let cancel = gio::Cancellable::new();
         let progress = Progress::new(Some(999));
         download_to(
             shell_script(DOWNLOAD_SCRIPT, &source),
-            &destination,
+            &target,
             &cancel,
             &progress,
         )
@@ -858,7 +866,7 @@ mod tests {
         let conflict = Progress::new(None);
         let result = download_to(
             shell_script(DOWNLOAD_SCRIPT, &source),
-            &destination,
+            &target,
             &cancel,
             &conflict,
         );
@@ -870,9 +878,47 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "printf partial; exit 1"]);
         let partial = Progress::new(None);
-        assert!(download_to(command, &destination, &cancel, &partial).is_err());
+        assert!(
+            download_to(
+                command,
+                &Target::new(destination.clone()),
+                &cancel,
+                &partial
+            )
+            .is_err()
+        );
         assert_eq!(partial.snapshot(), (7, None));
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn download_does_not_start_when_the_observed_destination_has_changed() {
+        let fixture = Fixture::new();
+        let selected = fixture.0.join("selected");
+        let moved = fixture.0.join("moved");
+        fs::create_dir(&selected).unwrap();
+        let identity = jwm_file_core::DirectoryHandle::open(&selected)
+            .unwrap()
+            .identity();
+        let target = Target::observed(selected.join("file"), identity);
+        fs::rename(&selected, &moved).unwrap();
+        fs::create_dir(&selected).unwrap();
+
+        let mut command = Command::new("sh");
+        let started = fixture.0.join("started");
+        command
+            .args(["-c", ": > \"$1\"; printf unintended", "jwm-test"])
+            .arg(&started);
+        let result = download_to(
+            command,
+            &target,
+            &gio::Cancellable::new(),
+            &Progress::new(None),
+        );
+        assert!(result.is_err());
+        assert!(!started.exists());
+        assert!(fs::read_dir(&selected).unwrap().next().is_none());
+        assert!(fs::read_dir(&moved).unwrap().next().is_none());
     }
 
     #[test]
@@ -885,7 +931,7 @@ mod tests {
         let upload = |destination: &Path, progress: &Progress| {
             upload_from(
                 shell_script(UPLOAD_SCRIPT, destination),
-                Source::open(&source).unwrap(),
+                open_source(&source),
                 &cancel,
                 progress,
             )
@@ -928,7 +974,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(2);
         let upload = |source: &Path| {
             let command = shell_script(UPLOAD_SCRIPT, &destination);
-            let source = Source::open(source).unwrap();
+            let source = open_source(source);
             barrier.wait();
             upload_from(
                 command,
@@ -975,7 +1021,7 @@ mod tests {
         let progress = Progress::new(None);
         let result = upload_from(
             shell_script(&slow_script, &destination),
-            Source::open(&source).unwrap(),
+            open_source(&source),
             &cancel,
             &progress,
         );
@@ -996,7 +1042,7 @@ mod tests {
         let destination = fixture.0.join("destination");
         let cancel = gio::Cancellable::new();
         fs::write(&source, b"initial").unwrap();
-        let input = Source::open(&source).unwrap();
+        let input = open_source(&source);
         fs::write(&source, format!("initial{UPLOAD_TRAILER}")).unwrap();
         assert!(
             upload_from(
@@ -1012,7 +1058,7 @@ mod tests {
         let missing_receipt = UPLOAD_SCRIPT.replace("printf 'published\\n'", "exit 9");
         let result = upload_from(
             shell_script(&missing_receipt, &destination),
-            Source::open(&source).unwrap(),
+            open_source(&source),
             &cancel,
             &Progress::new(None),
         );
@@ -1025,7 +1071,7 @@ mod tests {
             UPLOAD_SCRIPT.replace("if ! ln -T", "printf 'existing' > \"./$name\"\nif ! ln -T");
         let result = upload_from(
             shell_script(&late_collision, &collision),
-            Source::open(&source).unwrap(),
+            open_source(&source),
             &cancel,
             &Progress::new(None),
         );
