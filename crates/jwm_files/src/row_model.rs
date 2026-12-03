@@ -140,6 +140,8 @@ impl RowPresentation {
 #[derive(Default)]
 struct Rows {
     entries: Arc<Vec<FileEntry>>,
+    #[cfg(test)]
+    provisional: bool,
     live: HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>,
     // Keep realized prefix rows alive across the views' model swap. Their
     // first request returns them to the regular weak cache.
@@ -218,6 +220,20 @@ glib::wrapper! {
 impl FileRowModel {
     pub(crate) fn new() -> Self {
         glib::Object::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_provisional(&self) {
+        use glib::subclass::prelude::ObjectSubclassIsExt;
+
+        self.imp().state.borrow_mut().provisional = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_provisional(&self) -> bool {
+        use glib::subclass::prelude::ObjectSubclassIsExt;
+
+        self.imp().state.borrow().provisional
     }
 
     pub(crate) fn represents(&self, entries: &Arc<Vec<FileEntry>>) -> bool {

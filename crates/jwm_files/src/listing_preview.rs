@@ -1,13 +1,12 @@
-//! A sorted first page can paint while a scan is pending. Keep it separate
-//! from the selection model that file operations use and restore that model
-//! synchronously when navigation supersedes the preview or the scan finishes.
-use crate::row_model::FileRowModel;
+//! A sorted first page can paint and carry a provisional selection while a
+//! scan is pending. File operations continue to use the committed model.
 #[cfg(test)]
 use crate::selection::PrimarySelectionExt;
+use crate::{row_model::FileRowModel, selection::SavedSelection};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::glib;
-use jwm_file_core::FileEntry;
+use jwm_file_core::{DirectoryOrder, FileEntry, ScanId};
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
@@ -19,11 +18,18 @@ pub(crate) struct ScrollOffsets {
     grid: f64,
 }
 
+struct Prefix {
+    id: ScanId,
+    rows: FileRowModel,
+    entries: Arc<Vec<FileEntry>>,
+    selection: gtk::SelectionModel,
+}
+
 pub(crate) struct ListingPreview {
     list: glib::WeakRef<gtk::ListView>,
     grid: glib::WeakRef<gtk::GridView>,
     committed: glib::WeakRef<gtk::MultiSelection>,
-    prefix: RefCell<Option<FileRowModel>>,
+    prefix: RefCell<Option<Prefix>>,
     committed_offsets: Cell<ScrollOffsets>,
 }
 
@@ -42,13 +48,30 @@ impl ListingPreview {
         }
     }
 
-    pub(crate) fn show(&self, entries: Vec<FileEntry>) {
+    pub(crate) fn show(&self, id: ScanId, entries: Vec<FileEntry>) {
+        let entries = Arc::new(entries);
         let rows = FileRowModel::new();
-        rows.replace(Arc::new(entries));
-        if self.prefix.replace(Some(rows.clone())).is_none() {
+        #[cfg(test)]
+        rows.mark_provisional();
+        rows.replace(entries.clone());
+        // The local provider hydrates every published entry with fstatat.
+        // A provider without those witnesses still gets a presentation hint.
+        let selection: gtk::SelectionModel = if entries.iter().all(|entry| entry.identity.is_some())
+        {
+            gtk::MultiSelection::new(Some(rows.clone())).upcast()
+        } else {
+            gtk::NoSelection::new(Some(rows.clone())).upcast()
+        };
+        let prefix = Prefix {
+            id,
+            rows,
+            entries,
+            selection: selection.clone(),
+        };
+        if self.prefix.replace(Some(prefix)).is_none() {
             self.committed_offsets.set(self.current_offsets());
         }
-        self.set_model(&gtk::NoSelection::new(Some(rows)));
+        self.set_model(&selection);
     }
 
     fn current_offsets(&self) -> ScrollOffsets {
@@ -107,10 +130,33 @@ impl ListingPreview {
         }
     }
 
-    pub(crate) fn finish(&self, model: &FileRowModel, entries: Arc<Vec<FileEntry>>) {
-        let prefix = self.prefix.borrow().clone();
-        if let Some(prefix) = prefix {
-            model.replace_reusing_prefix(entries, &prefix);
+    pub(crate) fn selection_for(
+        &self,
+        id: ScanId,
+        entries: &[FileEntry],
+        order: DirectoryOrder,
+    ) -> Option<(gtk::Bitset, ScrollOffsets)> {
+        let saved = {
+            let prefix = self.prefix.borrow();
+            let prefix = prefix.as_ref().filter(|prefix| prefix.id == id)?;
+            let selection = prefix.selection.selection();
+            if selection.is_empty() {
+                return None;
+            }
+            SavedSelection::capture(&prefix.entries, &selection)
+        };
+        Some((saved.rows_for(entries, order), self.current_offsets()))
+    }
+
+    pub(crate) fn finish(&self, id: ScanId, model: &FileRowModel, entries: Arc<Vec<FileEntry>>) {
+        let prefix_rows = self
+            .prefix
+            .borrow()
+            .as_ref()
+            .filter(|prefix| prefix.id == id)
+            .map(|prefix| prefix.rows.clone());
+        if let Some(prefix_rows) = prefix_rows {
+            model.replace_reusing_prefix(entries, &prefix_rows);
         } else {
             model.replace(entries);
         }
@@ -159,7 +205,7 @@ impl ListingPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jwm_file_core::{FileIdentity, FileKind, Location};
+    use jwm_file_core::{FileIdentity, FileKind, ListOptions, LocalProvider, Location, ScanWorker};
 
     fn entry(name: &str) -> FileEntry {
         FileEntry {
@@ -169,6 +215,14 @@ mod tests {
             identity: None,
             bytes: None,
             modified: None,
+        }
+    }
+
+    fn observed(name: &str, inode: u64) -> FileEntry {
+        FileEntry {
+            identity: Some(FileIdentity { device: 1, inode }),
+            bytes: Some(100),
+            ..entry(name)
         }
     }
 
@@ -185,7 +239,12 @@ mod tests {
         let grid = gtk::GridView::builder().model(&committed).build();
         let preview = std::rc::Rc::new(ListingPreview::new(&list, &grid, &committed));
 
-        preview.show(vec![entry("next-a")]);
+        let worker = ScanWorker::start(LocalProvider).unwrap();
+        let scan_a = worker.submit(Location::Local("".into()), ListOptions::default());
+        let scan_b = worker.submit(Location::Local("".into()), ListOptions::default());
+        let order = DirectoryOrder::NameAscending;
+
+        preview.show(scan_a, vec![entry("no-witness")]);
         let prefix = list
             .model()
             .unwrap()
@@ -215,45 +274,59 @@ mod tests {
                 }
             }
         });
-        preview.show(vec![entry("superseded")]);
+        preview.show(scan_a, vec![entry("superseded")]);
         assert_eq!(list.model().as_ref(), Some(committed.upcast_ref()));
         assert_eq!(grid.model(), list.model());
         list.disconnect(handler);
 
-        let mut first = entry("final-a");
-        first.identity = Some(FileIdentity {
-            device: 1,
-            inode: 1,
-        });
-        let mut changed = entry("final-b");
-        changed.identity = Some(FileIdentity {
-            device: 1,
-            inode: 2,
-        });
-        let missing_identity = entry("final-c");
-        preview.show(vec![
-            first.clone(),
-            changed.clone(),
-            missing_identity.clone(),
-        ]);
-        let prefix = list.model().unwrap();
+        let abandoned = observed("abandoned-a", 10);
+        preview.show(scan_a, vec![abandoned.clone()]);
+        list.activate_action("list.select-item", Some(&(0u32, false, false).to_variant()))
+            .unwrap();
+        assert!(list.model().unwrap().is_selected(0));
+        assert!(committed.is_selected(1));
+        assert!(preview.selection_for(scan_b, &[abandoned], order).is_none());
+        preview.restore();
+        assert!(committed.is_selected(1));
+
+        let first = observed("final-a", 11);
+        let second = observed("final-b", 12);
+        let third = observed("final-c", 13);
+        preview.show(scan_b, vec![first.clone(), second, third.clone()]);
+        let prefix = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        assert!(prefix.selection().is_empty());
         let unchanged = prefix.item(0).unwrap();
         let replaced = prefix.item(1).unwrap();
-        let unobserved = prefix.item(2).unwrap();
-        changed.identity = Some(FileIdentity {
-            device: 1,
-            inode: 3,
-        });
-        preview.finish(
-            &rows,
-            Arc::new(vec![first, changed, missing_identity, entry("final-d")]),
-        );
+        let modified = prefix.item(2).unwrap();
+        grid.activate_action("list.select-item", Some(&(0u32, false, false).to_variant()))
+            .unwrap();
+        assert!(prefix.is_selected(0));
+        prefix.select_range(1, 2, false);
+        assert_eq!(prefix.selection().size(), 3);
+        assert!(committed.is_selected(1));
+
+        let complete = Arc::new(vec![
+            first,
+            observed("final-b", 14),
+            FileEntry {
+                bytes: Some(101),
+                ..third
+            },
+            observed("final-d", 15),
+        ]);
+        let (carried, _) = preview.selection_for(scan_b, &complete, order).unwrap();
+        assert_eq!(carried.size(), 1);
+        assert!(carried.contains(0));
+        preview.finish(scan_b, &rows, complete);
+        assert!(committed.selection().is_empty());
+        committed.set_selection(&carried, &carried);
         assert_eq!(list.model().as_ref(), Some(committed.upcast_ref()));
         assert_eq!(list.model().unwrap().n_items(), 4);
         assert_eq!(grid.model(), list.model());
         assert_eq!(rows.item(0), Some(unchanged));
         assert_ne!(rows.item(1), Some(replaced));
-        assert_ne!(rows.item(2), Some(unobserved));
+        assert_ne!(rows.item(2), Some(modified));
+        assert_eq!(committed.selected(), 0);
         assert_eq!(
             rows.native_name_at(3).as_deref(),
             Some(std::ffi::OsStr::new("final-d"))

@@ -206,14 +206,47 @@ fn native_listing_benchmark() {
             }
             navigate(&base);
             until(|| at(&base) && model.n_items() == 0);
-            // Keep the GTK main thread in a single input turn. The worker can
-            // run concurrently, but none of the superseded requests may commit.
+            let chosen = Rc::new(Cell::new(false));
+            let handler = select_provisional_first_row(&primary, &chosen, || {});
+            navigate(&path);
+            until(|| at(&path) && first_row(&marker));
+            primary.disconnect(handler);
+            assert!(
+                chosen.get(),
+                "large directory never showed a selectable prefix"
+            );
+            let committed = primary.model().unwrap();
+            assert_eq!(committed.selection().size(), 1);
+            assert!(committed.is_selected(0));
+            navigate(&base);
+            until(|| at(&base) && model.n_items() == 0);
+
             let intermediate = fixture.0.join("middle");
             let target = fixture.0.join("final");
             fs::create_dir(&intermediate).unwrap();
             fs::create_dir(&target).unwrap();
             fs::File::create_new(intermediate.join("middle-only")).unwrap();
             fs::File::create_new(target.join("final-only")).unwrap();
+
+            chosen.set(false);
+            let handler = select_provisional_first_row(&primary, &chosen, {
+                let (address, target) = (address.clone(), target.clone());
+                move || {
+                    address.set_text(&native_path::path_text(&target).0);
+                    address.emit_activate();
+                }
+            });
+            navigate(&path);
+            confirm_native_listing(&window, &target, "final-only");
+            primary.disconnect(handler);
+            assert!(chosen.get(), "large directory prefix was never superseded");
+            assert!(primary.model().unwrap().selection().is_empty());
+            gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+            until(|| at(&base) && model.n_items() == 0);
+            println!(
+                "files-list-prefix native selection survived commit and was discarded on supersession"
+            );
+
             let published = Rc::new(RefCell::new(Vec::new()));
             let changed = model.connect_items_changed({
                 let published = published.clone();
@@ -223,6 +256,8 @@ fn native_listing_benchmark() {
                     }
                 }
             });
+            // Submit the burst in one GTK input turn. The scan worker can run
+            // concurrently, but only the final request may commit.
             for destination in [&path, &intermediate, &path, &target] {
                 navigate(destination);
             }
@@ -246,6 +281,22 @@ fn native_listing_benchmark() {
         fs::remove_dir_all(path).unwrap();
     }
     window.close();
+}
+
+fn select_provisional_first_row(
+    list: &gtk::ListView,
+    chosen: &Rc<Cell<bool>>,
+    after: impl Fn() + 'static,
+) -> glib::SignalHandlerId {
+    let chosen = chosen.clone();
+    list.connect_model_notify(move |list| {
+        if displayed_rows(list).is_some_and(|rows| rows.is_provisional()) && !chosen.replace(true) {
+            list.activate_action("list.select-item", Some(&(0u32, false, false).to_variant()))
+                .unwrap();
+            assert!(list.model().unwrap().is_selected(0));
+            after();
+        }
+    })
 }
 
 #[test]
@@ -375,12 +426,7 @@ fn directory_switch_benchmark() {
     let preview = list.connect_model_notify(move |list| {
         // Returning to the previous committed selection while another scan
         // runs is legitimate. A new provisional model must be for this request.
-        if let Some(rows) = list
-            .model()
-            .and_downcast::<gtk::NoSelection>()
-            .and_then(|selection| selection.model())
-            .and_downcast::<row_model::FileRowModel>()
-        {
+        if let Some(rows) = displayed_rows(list).filter(row_model::FileRowModel::is_provisional) {
             inspect(&rows);
         }
     });
@@ -442,12 +488,7 @@ fn primary_list(window: &gtk::Window) -> gtk::ListView {
         let Some(list) = widget.downcast_ref::<gtk::ListView>() else {
             return false;
         };
-        let provisional = list
-            .model()
-            .and_downcast::<gtk::NoSelection>()
-            .and_then(|selection| selection.model())
-            .is_some_and(|model| model.is::<row_model::FileRowModel>());
-        if provisional || committed_rows(list).is_some() {
+        if displayed_rows(list).is_some() {
             found = Some(list.clone());
             return true;
         }
@@ -457,10 +498,17 @@ fn primary_list(window: &gtk::Window) -> gtk::ListView {
 }
 
 fn committed_rows(list: &gtk::ListView) -> Option<row_model::FileRowModel> {
-    list.model()
-        .and_downcast::<gtk::MultiSelection>()
-        .and_then(|selection| selection.model())
-        .and_downcast::<row_model::FileRowModel>()
+    displayed_rows(list).filter(|rows| !rows.is_provisional())
+}
+
+fn displayed_rows(list: &gtk::ListView) -> Option<row_model::FileRowModel> {
+    let selection = list.model()?;
+    let model = if let Some(selection) = selection.downcast_ref::<gtk::MultiSelection>() {
+        selection.model()
+    } else {
+        selection.downcast_ref::<gtk::NoSelection>()?.model()
+    };
+    model.and_downcast()
 }
 
 const FRESH_FIRST_ROW: &str = "JWM_FILES_FIRST_CORRECT_ROW_PAINTED";
@@ -666,7 +714,7 @@ fn fresh_window_child() {
                     let selection = list.model().expect("visible file model");
                     observed.set(Some((
                         selection.n_items(),
-                        selection.is::<gtk::NoSelection>(),
+                        displayed_rows(&list).is_some_and(|rows| rows.is_provisional()),
                     )));
                     println!("{FRESH_FIRST_ROW}");
                     std::io::Write::flush(&mut std::io::stdout()).unwrap();

@@ -3306,7 +3306,7 @@ fn open_window_for_tabs(
             reveal_pending.take();
         }
         queue_panel.update(&browser.transfer_queue);
-        let mut replaced = false;
+        let mut committed_scan = None;
         let mut restore_selection = None;
         let mut restore_scroll = None;
         let mut reveal_selection = None;
@@ -3638,6 +3638,7 @@ fn open_window_for_tabs(
                     }
                     watch.commit();
                     browser.active_scan = Some(id);
+                    committed_scan = Some(id);
                     browser.reload_due = None;
                     browser.entries = Arc::new(snapshot.entries);
                     browser.committed_order = browser.order;
@@ -3672,7 +3673,6 @@ fn open_window_for_tabs(
                         browser.show_hidden = true;
                         reveal_hidden_outputs = true;
                     }
-                    replaced = true;
                     if browser.entries.is_empty()
                         && snapshot.skipped_entries == 0
                         && browser.parent.is_some()
@@ -3735,6 +3735,16 @@ fn open_window_for_tabs(
                             reveal_selection = Some((None, anchor, rows, id));
                         }
                         status.set_text(&label);
+                    }
+                    if reveal_selection.is_none()
+                        && let Some((rows, offsets)) = listing_preview.selection_for(
+                            id,
+                            &browser.entries,
+                            browser.committed_order,
+                        )
+                    {
+                        restore_selection = Some((rows, id));
+                        restore_scroll = Some((offsets, id));
                     }
                     window.set_title(Some(&crate::browser_title(browser.path().as_os_str())));
                 }
@@ -3803,7 +3813,7 @@ fn open_window_for_tabs(
                 }
             }
         }
-        if replaced {
+        if let Some(id) = committed_scan {
             // A reply and a notice/mutation may have shared one wake. Process
             // remaining results in a separate turn after replacing GTK rows.
             browser.wake.signal();
@@ -3834,7 +3844,7 @@ fn open_window_for_tabs(
             reveal_widget.position.set(position);
             reveal_widget.item.set(None);
             reveal_widget.grid_item.set(None);
-            listing_preview.finish(&model, entries);
+            listing_preview.finish(id, &model, entries);
             finder.snapshot_changed();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
@@ -3976,11 +3986,11 @@ fn open_window_for_tabs(
                 .as_ref()
                 .is_none_or(|(id, _)| *id != prefix.id)
         {
-            // A prefix has no operation context. History, parent FD, selection,
-            // reveal completion and the item count change only on a full reply.
+            // The prefix selection has no operation context. History, parent FD,
+            // the operation selection and the item count change on a full reply.
             browser.wake.signal();
             drop(browser);
-            listing_preview.show(prefix.entries);
+            listing_preview.show(prefix.id, prefix.entries);
             return glib::ControlFlow::Continue;
         }
         let mut worker_lost = false;
