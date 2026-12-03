@@ -5,7 +5,7 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
 use jwm_file_core::{
-    Cancellation, DirectoryHandle, FileKind, NameQuery, PreviewError, WalkSummary,
+    Cancellation, DirectoryHandle, FileIdentity, FileKind, NameQuery, PreviewError, WalkSummary,
     open_indexed_preview, validate_indexed_regular,
 };
 use jwm_file_index::{
@@ -22,10 +22,53 @@ use std::sync::Arc;
 const TITLE: &str = "JWM Files · 查找子目录文件名";
 pub(super) const CHANGED_ITEM: &str = "文件已变化或不可访问，请刷新此目录。";
 
+// Cancellation cannot interrupt a blocked filesystem call. Keep two real read
+// slots across all panels (including closed panels), plus one latest queued
+// request per panel. A queued request owns no file descriptor or worker.
+const MAX_PREVIEW_READS: usize = 2;
+
+thread_local! {
+    static PREVIEW_READS: RefCell<Vec<Weak<PathBuf>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn reserve_preview_read(root: &Path) -> Option<Rc<PathBuf>> {
+    PREVIEW_READS.with_borrow_mut(|reads| {
+        reads.retain(|read| read.strong_count() > 0);
+        if reads.len() >= MAX_PREVIEW_READS {
+            return None;
+        }
+        let read = Rc::new(root.to_path_buf());
+        reads.push(Rc::downgrade(&read));
+        Some(read)
+    })
+}
+
+fn preview_read_paths() -> Vec<PathBuf> {
+    PREVIEW_READS.with_borrow(|reads| {
+        reads
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|root| (*root).clone())
+            .collect()
+    })
+}
+
+struct PreviewRequest {
+    raw: Vec<u8>,
+    item: IndexedItem,
+    scope: IndexScope,
+    root_identity: FileIdentity,
+    epoch: u64,
+    generation: u64,
+    cancel: Cancellation,
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_PREVIEW_HELD: Cell<bool> = const { Cell::new(false) };
-    static TEST_PREVIEW_WAITING: Cell<bool> = const { Cell::new(false) };
+    static TEST_PREVIEW_HELD_PATHS: RefCell<std::collections::HashSet<PathBuf>> = RefCell::default();
+    static TEST_PREVIEW_WAITING: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static TEST_PREVIEW_STARTED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -35,7 +78,46 @@ pub(super) fn hold_test_preview_completion(hold: bool) {
 
 #[cfg(test)]
 pub(super) fn test_preview_completion_waiting() -> bool {
-    TEST_PREVIEW_WAITING.get()
+    TEST_PREVIEW_WAITING.with_borrow(|waiting| !waiting.is_empty())
+}
+
+#[cfg(test)]
+pub(super) fn hold_test_preview_path(path: &str, hold: bool) {
+    TEST_PREVIEW_HELD_PATHS.with_borrow_mut(|paths| {
+        if hold {
+            paths.insert(path.into());
+        } else {
+            paths.remove(Path::new(path));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn test_preview_completion_waiting_for(path: &str) -> bool {
+    TEST_PREVIEW_WAITING.with_borrow(|waiting| waiting.iter().any(|item| item == Path::new(path)))
+}
+
+#[cfg(test)]
+pub(super) fn test_preview_started_count() -> usize {
+    TEST_PREVIEW_STARTED.get()
+}
+
+#[cfg(test)]
+async fn pause_test_preview_completion(relative: &Path) {
+    let held = || {
+        TEST_PREVIEW_HELD.get()
+            || TEST_PREVIEW_HELD_PATHS.with_borrow(|paths| paths.contains(relative))
+    };
+    if held() {
+        TEST_PREVIEW_WAITING.with_borrow_mut(|waiting| waiting.push(relative.to_path_buf()));
+        while held() {
+            glib::timeout_future(std::time::Duration::from_millis(4)).await;
+        }
+        TEST_PREVIEW_WAITING.with_borrow_mut(|waiting| {
+            let index = waiting.iter().position(|path| path == relative).unwrap();
+            waiting.swap_remove(index);
+        });
+    }
 }
 
 type RevealInFolder = Rc<dyn Fn(PathBuf, RevealRequest)>;
@@ -213,7 +295,8 @@ struct SearchPanel {
     open: gtk::Button,
     reveal: gtk::Button,
     preview: gtk::Button,
-    preview_pending: RefCell<Option<Cancellation>>,
+    preview_current: RefCell<Option<Rc<PreviewRequest>>>,
+    preview_queued: RefCell<Option<Rc<PreviewRequest>>>,
     preview_area: gtk::Box,
     preview_path: gtk::Label,
     preview_info: gtk::Label,
@@ -241,18 +324,16 @@ pub(super) fn device_paths() -> Vec<PathBuf> {
     open_panels()
         .iter()
         .map(|panel| panel.browser.path.clone())
+        .chain(preview_read_paths())
         .collect()
 }
 
 pub(super) fn device_preflight(under: &dyn Fn(&Path) -> bool) -> Result<(), String> {
-    if open_panels().iter().any(|panel| {
-        under(&panel.browser.path)
-            && (panel.reading.get()
-                || panel.querying.get()
-                || panel.revealing.get()
-                || panel.opening.borrow().is_some()
-                || panel.preview_pending.borrow().is_some())
-    }) {
+    if preview_read_paths().iter().any(|root| under(root))
+        || open_panels()
+            .iter()
+            .any(|panel| under(&panel.browser.path) && !panel.idle())
+    {
         return Err("请等此设备上的子目录搜索完成后再试。".into());
     }
     Ok(())
@@ -328,11 +409,7 @@ impl SearchPanel {
             "预览文本"
         });
         self.preview.set_sensitive(
-            preview_visible
-                || selected
-                    && root_current
-                    && kind == Some(FileKind::Regular)
-                    && self.preview_pending.borrow().is_none(),
+            preview_visible || selected && root_current && kind == Some(FileKind::Regular),
         );
     }
 
@@ -966,9 +1043,10 @@ impl SearchPanel {
     }
 
     fn clear_preview(&self) {
-        if let Some(cancel) = self.preview_pending.borrow().as_ref() {
-            cancel.cancel();
+        if let Some(request) = self.preview_current.take() {
+            request.cancel.cancel();
         }
+        self.preview_queued.take();
         self.preview_area.set_visible(false);
         self.preview_path.set_text("");
         self.preview_path.set_tooltip_text(None);
@@ -1008,7 +1086,9 @@ impl SearchPanel {
         };
         let index = row.index() as usize;
         let pages = self.pages.borrow();
-        let (Some(raw), Some(item)) = (pages.paths.get(index), pages.items.get(index)) else {
+        let (Some(raw), Some(item), Some(scope)) =
+            (pages.paths.get(index), pages.items.get(index), pages.scope)
+        else {
             return;
         };
         if item.reveal_kind() != Some(FileKind::Regular) {
@@ -1030,8 +1110,17 @@ impl SearchPanel {
             return;
         }
         self.clear_preview();
-        let cancel = Cancellation::default();
-        self.preview_pending.replace(Some(cancel.clone()));
+        let request = Rc::new(PreviewRequest {
+            raw: raw.clone(),
+            item,
+            scope,
+            root_identity,
+            epoch: self.epoch.get(),
+            generation: self.worker_generation.get(),
+            cancel: Cancellation::default(),
+        });
+        self.preview_current.replace(Some(request.clone()));
+        self.preview_queued.replace(Some(request));
         let display_path = trash_ui::display_path(OsStr::from_bytes(&raw));
         self.preview_path.set_text(&display_path);
         self.preview_path.set_tooltip_text(Some(&display_path));
@@ -1043,13 +1132,62 @@ impl SearchPanel {
         self.preview_info.set_text("正在读取文本预览…");
         self.preview_area.set_visible(true);
         self.controls();
+        self.start_queued_preview();
+    }
+
+    fn owns_preview(&self, request: &Rc<PreviewRequest>) -> bool {
+        self.preview_current
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, request))
+    }
+
+    fn preview_is_current(&self, request: &Rc<PreviewRequest>) -> bool {
+        if !self.owns_preview(request)
+            || self.closed.get()
+            || request.cancel.check().is_err()
+            || request.epoch != self.epoch.get()
+            || request.generation != self.worker_generation.get()
+            || self.stale.get()
+            || !current(&self.browser)
+            || crate::device_release::is_preparing(&self.browser.path)
+            || self.selected().as_ref() != Some(&request.raw)
+        {
+            return false;
+        }
+        let pages = self.pages.borrow();
+        pages.scope == Some(request.scope)
+            && !self.index_changed(request.scope)
+            && self
+                .list
+                .selected_row()
+                .is_some_and(|row| pages.items.get(row.index() as usize) == Some(&request.item))
+    }
+
+    fn start_queued_preview(self: &Rc<Self>) {
+        let Some(request) = self.preview_queued.borrow().clone() else {
+            return;
+        };
+        if !self.preview_is_current(&request) {
+            self.clear_preview();
+            self.controls();
+            return;
+        }
+        let Some(read_slot) = reserve_preview_read(&self.browser.path) else {
+            return;
+        };
+        self.preview_queued.take();
+        #[cfg(test)]
+        TEST_PREVIEW_STARTED.set(TEST_PREVIEW_STARTED.get() + 1);
         let root = self.browser.path.clone();
-        let relative = PathBuf::from(OsStr::from_bytes(&raw));
-        let epoch = self.epoch.get();
-        let generation = self.worker_generation.get();
+        let relative = PathBuf::from(OsStr::from_bytes(&request.raw));
+        let root_identity = request.root_identity;
+        let item = request.item;
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let read_cancel = cancel.clone();
+            let read_cancel = request.cancel.clone();
+            #[cfg(test)]
+            let held_relative = relative.clone();
             let result = gio::spawn_blocking(move || {
                 let text = open_indexed_preview(
                     &root,
@@ -1073,46 +1211,37 @@ impl SearchPanel {
             })
             .await;
             #[cfg(test)]
-            if TEST_PREVIEW_HELD.get() {
-                TEST_PREVIEW_WAITING.set(true);
-                while TEST_PREVIEW_HELD.get() {
-                    glib::timeout_future(std::time::Duration::from_millis(4)).await;
-                }
-                TEST_PREVIEW_WAITING.set(false);
-            }
-            let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
-                return;
-            };
-            ui.preview_pending.take();
-            if cancel.check().is_err()
-                || epoch != ui.epoch.get()
-                || generation != ui.worker_generation.get()
-                || ui.stale.get()
-                || !current(&ui.browser)
-                || ui.selected().as_ref() != Some(&raw)
-                || ui
-                    .pages
-                    .borrow()
-                    .scope
-                    .is_none_or(|scope| ui.index_changed(scope))
+            pause_test_preview_completion(&held_relative).await;
+            // Only this completed worker releases its slot. Even a cancelled
+            // read from a destroyed panel remains visible to device preflight.
+            drop(read_slot);
+            if let Some(ui) = weak.upgrade()
+                && ui.owns_preview(&request)
             {
-                ui.clear_preview();
-                ui.controls();
-                return;
-            }
-            match result {
-                Ok(Ok(text)) => {
-                    ui.preview_info.set_text(if text.truncated {
-                        "只读文本预览（已截断） · Tab 阅读 · Esc 返回结果"
-                    } else {
-                        "只读文本预览 · Tab 阅读 · Esc 返回结果"
-                    });
-                    ui.preview_text.buffer().set_text(&text.text);
+                if ui.preview_is_current(&request) {
+                    ui.preview_current.take();
+                    match result {
+                        Ok(Ok(text)) => {
+                            ui.preview_info.set_text(if text.truncated {
+                                "只读文本预览（已截断） · Tab 阅读 · Esc 返回结果"
+                            } else {
+                                "只读文本预览 · Tab 阅读 · Esc 返回结果"
+                            });
+                            ui.preview_text.buffer().set_text(&text.text);
+                        }
+                        Ok(Err(error)) => ui.preview_info.set_text(&format!("无法预览：{error}")),
+                        Err(_) => ui.preview_info.set_text("无法读取文本预览。"),
+                    }
+                } else {
+                    ui.clear_preview();
                 }
-                Ok(Err(error)) => ui.preview_info.set_text(&format!("无法预览：{error}")),
-                Err(_) => ui.preview_info.set_text("无法读取文本预览。"),
+                ui.controls();
             }
-            ui.controls();
+            // An obsolete completion must not clear text, accessibility labels
+            // or focus. It can only make room for each panel's latest request.
+            for panel in open_panels() {
+                panel.start_queued_preview();
+            }
         });
     }
 
@@ -1443,7 +1572,8 @@ fn show(
         open,
         reveal,
         preview,
-        preview_pending: RefCell::new(None),
+        preview_current: RefCell::new(None),
+        preview_queued: RefCell::new(None),
         preview_area,
         preview_path,
         preview_info,

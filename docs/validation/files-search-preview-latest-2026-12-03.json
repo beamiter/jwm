@@ -1,0 +1,471 @@
+{
+  "schema": "jwm.files.search-preview.latest-request-wins.v1",
+  "date": "2026-12-03",
+  "repository": "beamiter/jwm",
+  "initial_master": "8d19665f53587811dc3520f620b57edebe686e61",
+  "integration_base": "7d9adb0adada14e5b74d746a203ad050653b6429",
+  "required_ancestor": "c7f6114907a9c50c60f82688b610808eff1e6961",
+  "candidate_commit": "799e7190c125ca20601dcf9172168e5193123e93",
+  "ci_run": {
+    "id": 47100951217,
+    "url": "https://github.com/beamiter/jwm/actions/runs/47100951217",
+    "conclusion": "success"
+  },
+  "source_files_verified_identical_to_ci": {
+    "crates/jwm_files/src/index_search_ui.rs": {
+      "git_blob_sha": "54799fb0b38554496046797ed0a416b0440fc636",
+      "sha256": "d7296928020f8438a030f0927dddf884d753e56f3b29db61cce2ce7e3d219d4f"
+    },
+    "crates/jwm_files/src/index_native_name_acceptance.rs": {
+      "git_blob_sha": "e8c59fed728bc3108da9690c884a1562ed67029c",
+      "sha256": "7a8e76503d038bbb4e63b7a7ae6f957498d615735d97465cf7a4164f6d5dfa87"
+    },
+    "crates/jwm_files/tests/wayland-smoke.sh": {
+      "git_blob_sha": "1da245355b31dcd0180282d2610b4e6097bbf057",
+      "sha256": "82fc3ea2ed6acea18ffa7335216caf1f0539d5a8a56208e6d1d30e4824c27fa7"
+    }
+  },
+  "bounds": {
+    "outstanding_reads_per_process": 2,
+    "queued_requests_per_panel": 1,
+    "text_limit_bytes": 131072,
+    "read_limit_for_truncation_bytes": 131073
+  },
+  "local_validation": {
+    "files": {
+      "passed": 219,
+      "failed": 0,
+      "ignored": 116,
+      "log_sha256": "9a82bf63b9e96650bfb4c2ee8b73fdc3624481752ee22b0ce9ace00447462a0a"
+    },
+    "core_preview": {
+      "passed": 17,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "8d4e073642c1c1a951f2af41049974ff11ee91b5c9e86b2fec2b24398c192c1e"
+    },
+    "core_index_walk": {
+      "passed": 9,
+      "failed": 0,
+      "ignored": 0,
+      "log_sha256": "e0a36923b324f83d9e411d51ed074ec83baa5274e82df67012a70bbe51d1afb8"
+    }
+  },
+  "preflight": {
+    "rust_1_92_0": {
+      "check_tests": "passed",
+      "rustfmt": "passed",
+      "clippy_all_targets_deny_warnings": "passed"
+    },
+    "stable_1_100_1": {
+      "rustfmt": "passed",
+      "clippy_all_targets_deny_warnings": "passed"
+    }
+  },
+  "native_validation": {
+    "x11": {
+      "job_id": 144234248416,
+      "job_url": "https://github.com/beamiter/jwm/actions/runs/47100951217/job/144234248416",
+      "conclusion": "success",
+      "log_sha256": "735144386c22ffec2f4ba8d71b3961b31e830aadde0f2241e128a8670a352141",
+      "receipts": [
+        {
+          "timestamp_utc": "2026-12-03T12:11:23.9681540Z",
+          "event": "files-search-preview-serial-v1",
+          "fields": {
+            "blocked_by_cancelled_callback": true,
+            "expected_failure": true
+          },
+          "raw": "files-search-preview-serial-v1 blocked_by_cancelled_callback=true expected_failure=true"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:43.5209798Z",
+          "event": "files-search-preview-latest-v1",
+          "fields": {
+            "backend": "x11",
+            "stale": "success",
+            "new_text_before_old_release": true,
+            "request_to_text_us": 9655
+          },
+          "raw": "files-search-preview-latest-v1 backend=x11 stale=success new_text_before_old_release=true request_to_text_us=9655"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:43.5441905Z",
+          "event": "files-search-preview-latest-v1",
+          "fields": {
+            "backend": "x11",
+            "stale": "error",
+            "new_text_before_old_release": true,
+            "request_to_text_us": 8832
+          },
+          "raw": "files-search-preview-latest-v1 backend=x11 stale=error new_text_before_old_release=true request_to_text_us=8832"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:43.6070267Z",
+          "event": "files-search-preview-bound-v1",
+          "fields": {
+            "backend": "x11",
+            "requests": 35,
+            "started": 3,
+            "held_slots": 2,
+            "latest": "alpha"
+          },
+          "raw": "files-search-preview-bound-v1 backend=x11 requests=35 started=3 held_slots=2 latest=alpha"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:56.3832371Z",
+          "event": "files-search-preview-atspi-latest-v1",
+          "fields": {
+            "backend": "x11",
+            "text_and_focus_preserved": true
+          },
+          "raw": "files-search-preview-atspi-latest-v1 backend=x11 text_and_focus_preserved=true"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:56.5930073Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "x11",
+            "mode": "dismiss",
+            "queued_started": false
+          },
+          "raw": "files-search-preview-cancel-v1 backend=x11 mode=dismiss queued_started=false"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:56.6328357Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "x11",
+            "mode": "query",
+            "queued_started": false
+          },
+          "raw": "files-search-preview-cancel-v1 backend=x11 mode=query queued_started=false"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:56.7099275Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "x11",
+            "mode": "close",
+            "queued_started": false,
+            "preflight_waited": true,
+            "reopened_started": 1
+          },
+          "raw": "files-search-preview-cancel-v1 backend=x11 mode=close queued_started=false preflight_waited=true reopened_started=1"
+        }
+      ],
+      "atspi_observations": [
+        {
+          "timestamp_utc": "2026-12-03T12:11:24.6299221Z",
+          "observation": {
+            "mode": "control",
+            "pid": 8670,
+            "name": "",
+            "description": "",
+            "first_line": "stock GtkTextView positive control"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:45.0888161Z",
+          "observation": {
+            "mode": "row_before",
+            "pid": 8755,
+            "name": "sub/alpha/same-preview.txt",
+            "focused_row_path": "sub/alpha/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:46.2971449Z",
+          "observation": {
+            "mode": "preview_loading",
+            "pid": 8755,
+            "name": "只读文本预览：sub/alpha/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": ""
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:47.4313983Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8755,
+            "name": "只读文本预览：sub/alpha/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "alpha preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:48.7886261Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8755,
+            "name": "sub/alpha/same-preview.txt",
+            "focused_row_path": "sub/alpha/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:50.0749234Z",
+          "observation": {
+            "mode": "row_before",
+            "pid": 8755,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:51.2840279Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8755,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:52.6530670Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8755,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:53.8785679Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8755,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:55.0127468Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8755,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:11:56.3830610Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8755,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        }
+      ],
+      "test_results": [
+        "test result: ok. 219 passed; 0 failed; 116 ignored; 0 measured; 0 filtered out; finished in 4.12s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 334 filtered out; finished in 14.24s"
+      ],
+      "expected_serial_assertion_observed": true
+    },
+    "wayland": {
+      "job_id": 144234247892,
+      "job_url": "https://github.com/beamiter/jwm/actions/runs/47100951217/job/144234247892",
+      "conclusion": "success",
+      "log_sha256": "a7b79c4f911fe2caddd4ec32d80d2fa1aecf991e89fe2f134a147cb1eaed9f44",
+      "receipts": [
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9158836Z",
+          "event": "files-search-preview-latest-v1",
+          "fields": {
+            "backend": "wayland",
+            "stale": "success",
+            "new_text_before_old_release": true,
+            "request_to_text_us": 8742
+          },
+          "raw": "files-search-preview-latest-v1 backend=wayland stale=success new_text_before_old_release=true request_to_text_us=8742"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9159937Z",
+          "event": "files-search-preview-latest-v1",
+          "fields": {
+            "backend": "wayland",
+            "stale": "error",
+            "new_text_before_old_release": true,
+            "request_to_text_us": 8429
+          },
+          "raw": "files-search-preview-latest-v1 backend=wayland stale=error new_text_before_old_release=true request_to_text_us=8429"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9160676Z",
+          "event": "files-search-preview-bound-v1",
+          "fields": {
+            "backend": "wayland",
+            "requests": 35,
+            "started": 3,
+            "held_slots": 2,
+            "latest": "alpha"
+          },
+          "raw": "files-search-preview-bound-v1 backend=wayland requests=35 started=3 held_slots=2 latest=alpha"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9161327Z",
+          "event": "files-search-preview-atspi-latest-v1",
+          "fields": {
+            "backend": "wayland",
+            "text_and_focus_preserved": true
+          },
+          "raw": "files-search-preview-atspi-latest-v1 backend=wayland text_and_focus_preserved=true"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9161912Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "wayland",
+            "mode": "dismiss",
+            "queued_started": false
+          },
+          "raw": "files-search-preview-cancel-v1 backend=wayland mode=dismiss queued_started=false"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9162466Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "wayland",
+            "mode": "query",
+            "queued_started": false
+          },
+          "raw": "files-search-preview-cancel-v1 backend=wayland mode=query queued_started=false"
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9163155Z",
+          "event": "files-search-preview-cancel-v1",
+          "fields": {
+            "backend": "wayland",
+            "mode": "close",
+            "queued_started": false,
+            "preflight_waited": true,
+            "reopened_started": 1
+          },
+          "raw": "files-search-preview-cancel-v1 backend=wayland mode=close queued_started=false preflight_waited=true reopened_started=1"
+        }
+      ],
+      "atspi_observations": [
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9143101Z",
+          "observation": {
+            "mode": "control",
+            "pid": 5891,
+            "name": "",
+            "description": "",
+            "first_line": "stock GtkTextView positive control"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9143982Z",
+          "observation": {
+            "mode": "row_before",
+            "pid": 8319,
+            "name": "sub/alpha/same-preview.txt",
+            "focused_row_path": "sub/alpha/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9146330Z",
+          "observation": {
+            "mode": "preview_loading",
+            "pid": 8319,
+            "name": "只读文本预览：sub/alpha/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": ""
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9147405Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8319,
+            "name": "只读文本预览：sub/alpha/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "alpha preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9148226Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8319,
+            "name": "sub/alpha/same-preview.txt",
+            "focused_row_path": "sub/alpha/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9148993Z",
+          "observation": {
+            "mode": "row_before",
+            "pid": 8319,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9149894Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8319,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9150950Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8319,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9151825Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8319,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9152796Z",
+          "observation": {
+            "mode": "preview",
+            "pid": 8319,
+            "name": "只读文本预览：sub/beta/same-preview.txt",
+            "description": "按 Esc 关闭预览并返回选中的搜索结果。",
+            "first_line": "beta preview"
+          }
+        },
+        {
+          "timestamp_utc": "2026-12-03T12:09:51.9153563Z",
+          "observation": {
+            "mode": "row_after",
+            "pid": 8319,
+            "name": "sub/beta/same-preview.txt",
+            "focused_row_path": "sub/beta/same-preview.txt"
+          }
+        }
+      ],
+      "test_results": [],
+      "expected_serial_assertion_observed": false
+    }
+  },
+  "scope_notes": [
+    "Timing observations are single controlled debug-build requests to GtkTextBuffer updates, including main-context polling; not display-presentation latency, percentiles or a speedup benchmark.",
+    "The serial negative control restores the integration-base scheduler and extends only cfg(test) pause/counter hooks; the precise gate assertion must fail.",
+    "Two OS-blocked reads still occupy both slots; cancellation does not free a slot early.",
+    "Device preflight is verified while old completions remain held and across close/reopen; no physical device was unmounted.",
+    "Both native backends use private Xvfb/D-Bus/XDG state; Wayland GTK clients connect to private Weston. Current desktop configuration was not changed.",
+    "Candidate-only CI trigger and negative-control helper are excluded from the production patch."
+  ]
+}
