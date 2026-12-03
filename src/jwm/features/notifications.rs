@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::gif_recording::{GifNotificationAction, RecordingArtifact};
+
 /// Records kept before the oldest is evicted. Deep enough to cover a work
 /// session's backlog, bounded so a chatty application cannot grow the
 /// compositor's heap without limit.
@@ -123,6 +125,9 @@ pub struct NotificationRecord {
     /// The buttons the sender offered, in the order it offered them — the
     /// specification requires that order to be the display order.
     pub actions: Vec<NotificationAction>,
+    /// A locally generated recording action, pinned to this session's artifact.
+    #[serde(skip)]
+    recording_artifact: Option<RecordingArtifact>,
 }
 
 /// A posting request, before the center assigns an identifier.
@@ -463,6 +468,7 @@ impl NotificationCenter {
             // Replacement overwrites the buttons too: a progress
             // notification that stops offering Cancel stops showing it.
             existing.actions = sanitize_actions(&request.actions);
+            existing.recording_artifact = None;
             return existing.id;
         }
 
@@ -476,6 +482,7 @@ impl NotificationCenter {
             posted_unix_ms,
             suppressed,
             actions: sanitize_actions(&request.actions),
+            recording_artifact: None,
         });
         while self.records.len() > MAX_HISTORY {
             if let Some(evicted) = self.records.pop_front() {
@@ -756,7 +763,16 @@ pub fn serialize_history<'a>(
     let file = HistoryFile {
         version: HISTORY_FILE_VERSION,
         next_id,
-        notifications: kept.into_iter().cloned().collect(),
+        notifications: kept
+            .into_iter()
+            .cloned()
+            .map(|mut record| {
+                if record.recording_artifact.is_some() {
+                    record.actions.clear();
+                }
+                record
+            })
+            .collect(),
     };
     serde_json::to_string(&file).unwrap_or_else(|_| {
         // Strings, integers and vectors cannot fail to serialize; should that
@@ -1169,11 +1185,44 @@ impl crate::jwm::Jwm {
         request: &NotificationRequest,
         timeout_ms: u32,
     ) -> u32 {
-        let suppressed = self.do_not_disturb;
+        self.post_notification_with_artifact(
+            backend,
+            request,
+            timeout_ms,
+            self.do_not_disturb,
+            None,
+        )
+    }
+
+    pub(super) fn post_recording_notification(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        request: &NotificationRequest,
+        timeout_ms: u32,
+        artifact: Option<RecordingArtifact>,
+    ) {
+        let suppressed = !system_toast_allowed(self.do_not_disturb, request.urgency);
+        self.post_notification_with_artifact(backend, request, timeout_ms, suppressed, artifact);
+    }
+
+    fn post_notification_with_artifact(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        request: &NotificationRequest,
+        timeout_ms: u32,
+        suppressed: bool,
+        artifact: Option<RecordingArtifact>,
+    ) -> u32 {
         let id = self
             .features
             .notifications
             .push(request, now_unix_ms(), suppressed);
+        if let Some(artifact) = artifact
+            && let Some(record) = self.features.notifications.records.back_mut()
+            && record.id == id
+        {
+            record.recording_artifact = Some(artifact);
+        }
         // The cap evicts silently in the pure history. An evicted record was
         // never closed — its toast expiring closes nothing — and its sender
         // is still owed the one `NotificationClosed` the contract promises;
@@ -1319,6 +1368,31 @@ impl crate::jwm::Jwm {
             serde_json::json!({ "id": id, "action": action }),
         );
         self.close_notification(id, CloseReason::Dismissed);
+        true
+    }
+
+    pub(crate) fn dispatch_notification_action(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        id: u32,
+        key: &str,
+    ) -> bool {
+        let artifact = self
+            .features
+            .notifications
+            .get(id)
+            .and_then(|record| record.recording_artifact.clone());
+        let (Some(action), Some(artifact)) = (GifNotificationAction::from_key(key), artifact)
+        else {
+            return self.invoke_agent_or_notification_action(backend, id, key);
+        };
+        if self.features.system_ui.is_locked()
+            || !self.features.monitor_lock.is_empty()
+            || !self.invoke_notification_action(id, key)
+        {
+            return false;
+        }
+        self.invoke_gif_notification_action(backend, action, artifact);
         true
     }
 
@@ -2030,6 +2104,7 @@ mod tests {
                 posted_unix_ms: u64::from(id),
                 suppressed: false,
                 actions: Vec::new(),
+                recording_artifact: None,
             })
             .collect();
 

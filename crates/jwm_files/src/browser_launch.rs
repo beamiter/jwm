@@ -15,6 +15,7 @@ const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
+    Reveal(&'a Path),
     Remote(RemoteLocation),
     Session { pid: u32, started: u64 },
 }
@@ -22,6 +23,7 @@ enum LaunchRequest<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LaunchLocation {
     Native(PathBuf),
+    Reveal(PathBuf),
     Remote(RemoteLocation),
 }
 
@@ -35,6 +37,9 @@ impl LaunchLocation {
     ) {
         match self {
             Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
+            Self::Reveal(path) => {
+                reveal(app, &path, home, special, copy_buffer);
+            }
             Self::Remote(location) => crate::open_window_with_tabs(
                 app,
                 crate::Tabs::new_remote(location),
@@ -52,6 +57,11 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
         [path, _, _, _] if Path::new(path).is_absolute() => {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
         }
+        [verb, path, _, _, _]
+            if verb == OsStr::new("--reveal") && Path::new(path).is_absolute() =>
+        {
+            Some((LaunchRequest::Reveal(Path::new(path)), &arguments[2..]))
+        }
         [verb, uri, _, _, _] if verb == OsStr::new("--remote-directory") => {
             let location = RemoteLocation::parse(uri.to_str()?)?.ok()?;
             Some((LaunchRequest::Remote(location), &arguments[2..]))
@@ -65,6 +75,46 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
         )),
         _ => None,
     }
+}
+
+fn reveal(
+    app: &gtk::Application,
+    path: &Path,
+    home: &Path,
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
+    copy_buffer: &crate::copy_ui::CopyBuffer,
+) -> glib::ExitCode {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return glib::ExitCode::FAILURE;
+    };
+    if crate::device_release::is_preparing(parent) {
+        eprintln!("The requested item is on a device being detached");
+        return glib::ExitCode::FAILURE;
+    }
+    let target = crate::reveal_windows::find_items(app, &[parent])
+        .into_iter()
+        .next()
+        .flatten();
+    if target.is_none() && crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
+        return WINDOW_LIMIT_REACHED;
+    }
+    let request = crate::RevealRequest {
+        names: vec![name.to_owned()],
+        indexed: None,
+        complete: Some(Box::new(|result| {
+            if let Err(error) = result {
+                eprintln!("Unable to reveal the requested item: {error}");
+            }
+        })),
+        expires: None,
+        expected_selection: None,
+    };
+    if let Some(target) = target {
+        target.submit(request, "");
+    } else {
+        crate::open_window_with_reveal(app, parent, home, special, copy_buffer, Some(request));
+    }
+    glib::ExitCode::SUCCESS
 }
 
 pub(super) fn run(
@@ -90,7 +140,7 @@ pub(super) fn run(
             OsString::new()
         },
     ];
-    let needs_new_receiver = session.is_some() || matches!(initial, LaunchLocation::Remote(_));
+    let needs_new_receiver = session.is_some() || !matches!(initial, LaunchLocation::Native(_));
     let mut args = vec![OsString::from("jwm-files"), OsString::from("--")];
     if let Some(session) = session {
         let (pid, started) = session.wire_identity();
@@ -102,6 +152,9 @@ pub(super) fn run(
     } else {
         match initial {
             LaunchLocation::Native(path) => args.push(path.into_os_string()),
+            LaunchLocation::Reveal(path) => {
+                args.extend([OsString::from("--reveal"), path.into_os_string()]);
+            }
             LaunchLocation::Remote(location) => {
                 args.extend([OsString::from("--remote-directory"), location.uri().into()]);
             }
@@ -178,6 +231,7 @@ fn run_on_display(
                 }
                 crate::open_window(app, path, &home, &special, &copy_buffer);
             }
+            LaunchRequest::Reveal(path) => return reveal(app, path, &home, &special, &copy_buffer),
             LaunchRequest::Remote(location) => {
                 if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
                     return WINDOW_LIMIT_REACHED;
@@ -235,6 +289,34 @@ mod tests {
         assert_eq!(scope, &arguments[1..]);
         assert!(request(&arguments[..3]).is_none());
         assert!(request(&["relative".into(), "backend".into(), ":1".into(), "".into()]).is_none());
+    }
+
+    #[test]
+    fn reveal_wire_preserves_a_native_item_path() {
+        let raw = OsString::from_vec(b"/tmp/folder/recording-%\x80.gif".to_vec());
+        let cwd = Path::new("/tmp");
+        assert_eq!(
+            crate::launch_directory(cwd, ["--reveal".into(), raw.clone()]).unwrap(),
+            LaunchLocation::Reveal(PathBuf::from(&raw)),
+        );
+        let mut arguments = [
+            "--reveal".into(),
+            raw,
+            "GdkX11Display".into(),
+            ":1".into(),
+            "".into(),
+        ];
+        let (LaunchRequest::Reveal(path), scope) = request(&arguments).unwrap() else {
+            panic!("expected a local item to reveal");
+        };
+        assert_eq!(
+            path.as_os_str().as_bytes(),
+            b"/tmp/folder/recording-%\x80.gif"
+        );
+        assert_eq!(scope, &arguments[2..]);
+        arguments[1] = "relative.gif".into();
+        assert!(request(&arguments).is_none());
+        assert!(crate::launch_directory(cwd, ["--reveal".into()]).is_err());
     }
 
     #[test]

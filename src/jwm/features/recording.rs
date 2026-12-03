@@ -82,6 +82,7 @@ pub(crate) struct RecordingFileIdentity {
     path: String,
     len: u64,
     modified: Option<std::time::SystemTime>,
+    device: u64,
     inode: u64,
 }
 
@@ -89,13 +90,18 @@ impl RecordingFileIdentity {
     /// The identity of a non-empty file at `path`; `None` for a missing or
     /// empty one, which is never worth a probe.
     pub(crate) fn of(path: &str) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Self::from_metadata(path, &metadata)
+    }
+
+    pub(super) fn from_metadata(path: &str, metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = std::fs::metadata(path).ok()?;
         (metadata.len() > 0).then(|| Self {
             path: path.to_owned(),
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            device: metadata.dev(),
             inode: metadata.ino(),
         })
     }
@@ -793,6 +799,7 @@ mod tests {
             path: "/tmp/old.mp4".to_string(),
             len: 16,
             modified: None,
+            device: 0,
             inode: 1,
         });
         state.start("/tmp/new.mp4".to_string());

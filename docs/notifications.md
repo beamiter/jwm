@@ -203,6 +203,11 @@ Rules worth knowing, all unit tested:
 A notification arriving while you are choosing does not move your place: the
 panel rebuild keeps the selected row and its cursor.
 
+GIF completion notifications offer **Open**, **Show in Files**, and **Copy
+path**. If export fails and the completed source video is still available,
+the actions target that video. The buttons remain available in notification
+history for the current JWM session.
+
 ## The D-Bus bridge
 
 `bridge/` is a small separate crate implementing `org.freedesktop.Notifications`
@@ -316,6 +321,7 @@ JWM posts its own toasts for a few state changes:
 - configuration reload succeeded (short, normal) or failed (critical, with
   the parse error in the body),
 - screen recording stopped (with the output path),
+- GIF export completed or failed,
 - audio recording started or stopped (both with the output path, once the
   recorder is actually running), and its failures (critical, so they break
   through Do Not Disturb) — see

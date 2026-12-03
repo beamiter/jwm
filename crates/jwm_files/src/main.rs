@@ -4345,6 +4345,13 @@ fn launch_directory(
     use browser_launch::LaunchLocation;
     let mut args = args.into_iter();
     let argument = args.next();
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--reveal")) {
+        let path = cwd.join(args.next().ok_or("--reveal requires a local item path")?);
+        if args.next().is_some() || path.file_name().is_none() {
+            return Err("--reveal requires exactly one local item path");
+        }
+        return Ok(LaunchLocation::Reveal(path));
+    }
     let path = if argument.as_deref() == Some(std::ffi::OsStr::new("--")) {
         args.next()
     } else {
@@ -4422,7 +4429,9 @@ fn main() -> glib::ExitCode {
     let initial = match launch_directory(&cwd, arguments) {
         Ok(initial) => initial,
         Err(error) => {
-            eprintln!("Usage: jwm-files [--file-manager-service] [--] [directory]: {error}");
+            eprintln!(
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH: {error}"
+            );
             return glib::ExitCode::FAILURE;
         }
     };
