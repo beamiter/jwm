@@ -8,6 +8,7 @@ use futures_channel::oneshot;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
+use jwm_content_core::image_collection::{CLI_PREFIX, ImageCollection, MAX_IMAGES};
 use jwm_file_core::{
     ArchiveEntryKind, ArchivePreview, Cancellation, DirectoryHandle, FileEntry, FileIdentity,
     FileKind, PreviewError, PreviewFormat, PreviewSize, PreviewVersion, TextPreview, WavePreview,
@@ -74,6 +75,15 @@ pub(crate) fn release_for_mount(
                     .borrow()
                     .as_ref()
                     .is_some_and(|request| under(&request.target.path));
+            if let Some(job) = preview
+                .viewer_handoff
+                .borrow()
+                .as_ref()
+                .filter(|job| under(&job.path))
+            {
+                job.cancel.cancel();
+                waiting.push(job.done.wait());
+            }
             if preview
                 .running_path
                 .borrow()
@@ -115,6 +125,13 @@ struct PreviewCursor {
     tab: TabId,
     position: usize,
     target: Target,
+    collection: Option<SelectedImages>,
+}
+
+#[derive(Clone)]
+struct SelectedImages {
+    entries: Rc<[(usize, Target)]>,
+    current: usize,
 }
 
 impl PreviewCursor {
@@ -134,26 +151,81 @@ impl PreviewCursor {
                 bytes: entry.bytes,
                 modified: entry.modified,
             },
+            collection: None,
         })
     }
 
-    fn step(&self, browser: &Browser, forward: bool) -> Option<Self> {
-        if browser.tabs.active_id() != self.tab
-            || browser.path() != &self.target.path
-            || browser.parent.as_ref()?.identity() != self.target.parent.identity()
-        {
-            return None;
+    fn from_selection(browser: &Browser, selected: &gtk::Bitset) -> Option<Self> {
+        match selected.size() as usize {
+            0 => None,
+            1 => Self::at(browser, selected.minimum() as usize),
+            count if count <= MAX_IMAGES => {
+                let entries: Vec<_> = crate::selection::positions(selected)
+                    .map(|position| {
+                        let cursor = Self::at(browser, position as usize)?;
+                        images::format(Path::new(&cursor.target.name))?;
+                        Some((cursor.position, cursor.target))
+                    })
+                    .collect::<Option<_>>()?;
+                let (position, target) = entries.first()?.clone();
+                Some(Self {
+                    tab: browser.tabs.active_id(),
+                    position,
+                    target,
+                    collection: Some(SelectedImages {
+                        entries: entries.into(),
+                        current: 0,
+                    }),
+                })
+            }
+            _ => None,
         }
+    }
+
+    fn in_browser(&self, browser: &Browser) -> bool {
+        browser.tabs.active_id() == self.tab
+            && browser.path() == &self.target.path
+            && browser
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.identity() == self.target.parent.identity())
+    }
+
+    fn position_of(browser: &Browser, position: usize, target: &Target) -> Option<usize> {
         let current = |entry: &FileEntry| {
             entry.kind == FileKind::Regular
-                && entry.name == self.target.name
-                && entry.identity == Some(self.target.identity)
+                && entry.name == target.name
+                && entry.identity == Some(target.identity)
         };
-        let position = if browser.entries.get(self.position).is_some_and(current) {
-            self.position
+        if browser.entries.get(position).is_some_and(current) {
+            Some(position)
         } else {
-            browser.entries.iter().position(current)?
-        };
+            browser.entries.iter().position(current)
+        }
+    }
+
+    fn step(&self, browser: &Browser, forward: bool) -> Option<Self> {
+        if !self.in_browser(browser) {
+            return None;
+        }
+        if let Some(collection) = &self.collection {
+            let current = if forward {
+                collection.current + 1
+            } else {
+                collection.current.checked_sub(1)?
+            };
+            let (row, target) = collection.entries.get(current)?;
+            return Some(Self {
+                tab: self.tab,
+                position: Self::position_of(browser, *row, target).unwrap_or(usize::MAX),
+                target: target.clone(),
+                collection: Some(SelectedImages {
+                    entries: collection.entries.clone(),
+                    current,
+                }),
+            });
+        }
+        let position = Self::position_of(browser, self.position, &self.target)?;
         let valid = |entry: &FileEntry| entry.kind == FileKind::Regular && entry.identity.is_some();
         let next = if forward {
             position + 1 + browser.entries[position + 1..].iter().position(valid)?
@@ -591,6 +663,8 @@ struct View {
     previous: glib::WeakRef<gtk::Button>,
     next: glib::WeakRef<gtk::Button>,
     extract: glib::WeakRef<gtk::Button>,
+    open_selection: glib::WeakRef<gtk::Button>,
+    open_viewer: glib::WeakRef<gtk::Button>,
     copy_text: glib::WeakRef<gtk::Button>,
     wrap_toggle: glib::WeakRef<gtk::ToggleButton>,
     find_toggle: glib::WeakRef<gtk::Button>,
@@ -843,6 +917,61 @@ struct PreviewState {
     layout_queued: Cell<bool>,
     paint_trace: RefCell<Option<PaintTrace>>,
     active_trace: Cell<Option<Trace>>,
+    viewer_handoff: RefCell<Option<ViewerHandoff>>,
+}
+
+struct ViewerHandoff {
+    path: PathBuf,
+    cancel: Cancellation,
+    done: Completion,
+}
+
+fn prepare_viewer_collection(
+    targets: Vec<Target>,
+    index: usize,
+    expected: PreviewVersion,
+    actual: bool,
+    cancel: &Cancellation,
+) -> Result<(Vec<PathBuf>, ImageCollection), PreviewError> {
+    let (mut paths, mut versions) = (
+        Vec::with_capacity(targets.len()),
+        Vec::with_capacity(targets.len()),
+    );
+    for target in targets {
+        let source = target.parent.open_preview_source(
+            &target.path,
+            &target.name,
+            target.identity,
+            cancel,
+        )?;
+        let version = source.version();
+        if index == paths.len() && version != expected {
+            return Err(PreviewError::Changed);
+        }
+        paths.push(target.path.join(target.name));
+        versions.push(version);
+    }
+    Ok((
+        paths,
+        ImageCollection {
+            index,
+            actual,
+            versions,
+        },
+    ))
+}
+
+fn launch_viewer(paths: &[PathBuf], collection: &ImageCollection) -> Result<(), glib::Error> {
+    use std::ffi::OsStr;
+
+    let hint = format!("{CLI_PREFIX}{}", collection.encode());
+    let mut args = vec![
+        OsStr::new("jwm-image-viewer"),
+        OsStr::new(&hint),
+        OsStr::new("--"),
+    ];
+    args.extend(paths.iter().map(|path| path.as_os_str()));
+    gio::Subprocess::newv(&args, gio::SubprocessFlags::NONE).map(|_| ())
 }
 
 impl PreviewState {
@@ -859,6 +988,9 @@ impl PreviewState {
         }
         if let Some(prefetch) = self.prefetch.borrow().as_ref() {
             paths.push(prefetch.path().to_owned());
+        }
+        if let Some(job) = self.viewer_handoff.borrow().as_ref() {
+            paths.push(job.path.clone());
         }
         paths
     }
@@ -896,6 +1028,135 @@ impl PreviewState {
         if let Some(cancel) = self.running.borrow().as_ref() {
             cancel.cancel();
         }
+        self.cancel_viewer_handoff();
+    }
+
+    fn cancel_viewer_handoff(&self) {
+        if let Some(job) = self.viewer_handoff.borrow().as_ref() {
+            job.cancel.cancel();
+        }
+    }
+
+    fn open_viewer(self: &Rc<Self>) {
+        if self.viewer_handoff.borrow().is_some() {
+            return;
+        }
+        let (Some(view), Some(shown), Some(browser), Some(selection)) = (
+            self.current.borrow().clone(),
+            self.shown.get(),
+            self.browser.upgrade(),
+            self.selection.upgrade(),
+        ) else {
+            return;
+        };
+        let (path, targets, index) = {
+            let current = self.cursor.borrow();
+            let Some(cursor) = current.as_ref() else {
+                return;
+            };
+            let browser = browser.borrow();
+            if !committed(&selection, &browser)
+                || !cursor.in_browser(&browser)
+                || crate::device_release::is_preparing(&cursor.target.path)
+            {
+                return;
+            }
+            let (targets, index) = cursor.collection.as_ref().map_or_else(
+                || (vec![cursor.target.clone()], 0),
+                |collection| {
+                    (
+                        collection
+                            .entries
+                            .iter()
+                            .map(|(_, target)| target.clone())
+                            .collect(),
+                        collection.current,
+                    )
+                },
+            );
+            (cursor.target.path.clone(), targets, index)
+        };
+        let actual = view
+            .image
+            .size_button
+            .upgrade()
+            .is_some_and(|button| button.is_active());
+        let cancel = Cancellation::default();
+        let done = Completion::default();
+        let (send, receive) = oneshot::channel();
+        let (worker_cancel, worker_done) = (cancel.clone(), done.clone());
+        if let Err(error) = thread::Builder::new()
+            .name("jwm-files-viewer-handoff".into())
+            .spawn(move || {
+                let result = prepare_viewer_collection(
+                    targets,
+                    index,
+                    shown.version,
+                    actual,
+                    &worker_cancel,
+                );
+                worker_done.finish();
+                let _ = send.send(result);
+            })
+        {
+            if let Some(notice) = view.notice.upgrade() {
+                notice.set_text(&format!("无法检查图片集合：{error}"));
+            }
+            return;
+        }
+        self.viewer_handoff.replace(Some(ViewerHandoff {
+            path,
+            cancel: cancel.clone(),
+            done,
+        }));
+        if let Some(button) = view.open_viewer.upgrade() {
+            button.set_sensitive(false);
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = receive.await;
+            let Some(state) = weak.upgrade() else { return };
+            state.viewer_handoff.take();
+            if let Some(button) = state
+                .current
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.open_viewer.upgrade())
+            {
+                button.set_sensitive(true);
+            }
+            let (Some(browser), Some(selection)) =
+                (state.browser.upgrade(), state.selection.upgrade())
+            else {
+                return;
+            };
+            if cancel.check().is_err()
+                || !state.cursor.borrow().as_ref().is_some_and(|cursor| {
+                    let browser = browser.borrow();
+                    cursor.in_browser(&browser) && committed(&selection, &browser)
+                })
+            {
+                return;
+            }
+            let result = result
+                .map_err(|error| error.to_string())
+                .and_then(|checked| checked.map_err(|error| error.to_string()))
+                .and_then(|(paths, collection)| {
+                    launch_viewer(&paths, &collection).map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(()) => {
+                    if let Some(window) = view.window.upgrade() {
+                        window.close();
+                    }
+                }
+                Err(error) => {
+                    if let Some(notice) = view.notice.upgrade() {
+                        notice.set_text(&format!("无法在图片查看器中打开：{error}"));
+                    }
+                }
+            }
+        });
     }
 
     fn step(self: &Rc<Self>, forward: bool) -> Option<()> {
@@ -911,10 +1172,15 @@ impl PreviewState {
             }
             self.cursor.borrow().as_ref()?.step(&browser, forward)?
         };
-        let row = u32::try_from(cursor.position).ok()?;
-        selection.set_selected(row);
-        if selection.selected() == row && committed(&selection, &state.borrow()) {
-            self.scroll_primary_to(&selection, row);
+        if let Ok(row) = u32::try_from(cursor.position) {
+            if cursor.collection.is_none() {
+                selection.set_selected(row);
+            }
+            if (cursor.collection.is_some() || selection.selected() == row)
+                && committed(&selection, &state.borrow())
+            {
+                self.scroll_primary_to(&selection, row);
+            }
         }
         self.reverse.set(!forward);
         let cause = if forward {
@@ -954,7 +1220,9 @@ impl PreviewState {
         cursor: PreviewCursor,
         cause: RequestCause,
     ) {
+        self.cancel_viewer_handoff();
         let target = cursor.target.clone();
+        let multiple = cursor.collection.is_some();
         let neighbors = self.browser.upgrade().map(|state| {
             let browser = state.borrow();
             (
@@ -977,6 +1245,12 @@ impl PreviewState {
         }
         if let Some(next) = view.next.upgrade() {
             next.set_sensitive(has_next);
+        }
+        if let Some(button) = view.open_selection.upgrade() {
+            button.set_visible(!multiple);
+        }
+        if let Some(button) = view.open_viewer.upgrade() {
+            button.set_visible(false);
         }
         self.shown.set(None);
         let source = jwm_file_core::display_native_name(target.path.join(&target.name).as_os_str());
@@ -1429,6 +1703,9 @@ impl PreviewState {
                         fit_width: image.width,
                         fit_height: image.height,
                     }));
+                    if let Some(button) = view.open_viewer.upgrade() {
+                        button.set_visible(true);
+                    }
                 }
                 notice.set_text(&description);
                 if let Some(scroll) = view.text_scroll.upgrade() {
@@ -1451,6 +1728,10 @@ impl PreviewState {
             }
             Err(error) => {
                 self.shown.set(None);
+                self.cancel_viewer_handoff();
+                if let Some(button) = view.open_viewer.upgrade() {
+                    button.set_visible(false);
+                }
                 view.image.clear();
                 let message = match error {
                     PreviewError::NotStaticPng => "不是有效的静态 PNG，无法预览。".into(),
@@ -1647,6 +1928,18 @@ impl PreviewState {
             });
         }
         bar.append(&open_button);
+        let open_viewer = gtk::Button::with_label("在图片查看器中打开");
+        open_viewer.set_widget_name("jwm-files-preview-open-viewer");
+        open_viewer.set_visible(false);
+        {
+            let preview = Rc::downgrade(self);
+            open_viewer.connect_clicked(move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    preview.open_viewer();
+                }
+            });
+        }
+        bar.append(&open_viewer);
         header.append(&bar);
         layout.append(&header);
 
@@ -1801,6 +2094,7 @@ impl PreviewState {
             next.upcast_ref::<gtk::Widget>().downgrade(),
             extract.upcast_ref::<gtk::Widget>().downgrade(),
             open_button.upcast_ref::<gtk::Widget>().downgrade(),
+            open_viewer.upcast_ref::<gtk::Widget>().downgrade(),
         ];
         let view = View {
             window_cookie: cookie,
@@ -1810,6 +2104,8 @@ impl PreviewState {
             previous: previous.downgrade(),
             next: next.downgrade(),
             extract: extract.downgrade(),
+            open_selection: open_button.downgrade(),
+            open_viewer: open_viewer.downgrade(),
             copy_text: copy_text.downgrade(),
             wrap_toggle: wrap_toggle.downgrade(),
             find_toggle: find_toggle.downgrade(),
@@ -2087,10 +2383,11 @@ pub(super) fn install(
                     selection.n_items().into(),
                 ]
             });
-            if let Some(state) = weak.upgrade()
-                && let Some(job) = state.prefetch.borrow().as_ref()
-            {
-                job.cancel();
+            if let Some(state) = weak.upgrade() {
+                if let Some(job) = state.prefetch.borrow().as_ref() {
+                    job.cancel();
+                }
+                state.cancel_viewer_handoff();
             }
         }
     });
@@ -2125,20 +2422,22 @@ pub(super) fn install(
                 });
                 return;
             }
-            let selected = selection.selected();
+            let selected = selection.selection();
             record(Event::Action, || {
                 [
                     1,
                     0,
                     browser.entries.len() as u64,
-                    selected.into(),
+                    selected.minimum().into(),
                     browser.selection_epoch.get(),
                 ]
             });
-            PreviewCursor::at(&browser, selected as usize)
+            PreviewCursor::from_selection(&browser, &selected)
         };
         let Some(cursor) = cursor else {
-            status.set_text("请选择一个可预览的普通文件。");
+            status.set_text(&format!(
+                "请选择一个可预览的普通文件，或选择不超过 {MAX_IMAGES} 张 PNG/JPEG 图片。"
+            ));
             return;
         };
         record(Event::Cursor, || {
@@ -2157,6 +2456,140 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires private X11 and D-Bus sessions plus jwm-image-viewer on PATH"]
+    fn native_viewer_opens_the_current_image_of_the_files_selection() {
+        use std::{
+            fs,
+            process::{Child, Command},
+            time::Duration,
+        };
+
+        fn until<T>(why: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+            let limit = Instant::now() + Duration::from_secs(8);
+            loop {
+                for _ in 0..16 {
+                    if !glib::MainContext::default().iteration(false) {
+                        break;
+                    }
+                }
+                if let Some(value) = observe() {
+                    return value;
+                }
+                assert!(Instant::now() < limit, "Viewer handoff timed out: {why}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct ViewerProcess(Child);
+        impl Drop for ViewerProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let xd = |args: &[&str]| {
+            let output = Command::new("xdotool").args(args).output().unwrap();
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8(output.stdout).unwrap().trim().to_owned())
+        };
+        gtk::init().unwrap();
+        let directory = Fixture(
+            std::env::temp_dir().join(format!("jwm-viewer-handoff-{}", std::process::id())),
+        );
+        fs::create_dir(&directory.0).unwrap();
+        let fixture =
+            include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg");
+        let names = ["a first.jpg", "m excluded.jpg", "z current.jpg"];
+        for name in names {
+            fs::write(directory.0.join(name), fixture).unwrap();
+        }
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ViewerHandoffTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &directory.0,
+            &directory.0,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let preview = PREVIEWS.with_borrow(|all| all.last().unwrap().upgrade().unwrap());
+        let browser = preview.browser.upgrade().unwrap();
+        let selection = preview.selection.upgrade().unwrap();
+        until("Files listed all three images", || {
+            (committed(&selection, &browser.borrow()) && browser.borrow().entries.len() == 3)
+                .then_some(())
+        });
+        let viewer = ViewerProcess(
+            Command::new("jwm-image-viewer")
+                .arg("--")
+                .arg(directory.0.join(names[1]))
+                .spawn()
+                .unwrap(),
+        );
+        until("the existing Viewer opened", || {
+            xd(&["search", "--onlyvisible", "--name", "^m excluded[.]jpg"])
+        });
+
+        selection.select_item(2, true);
+        selection.select_item(0, false);
+        let saved = selection.selection();
+        let owner = preview.owner.upgrade().unwrap();
+        gtk::prelude::WidgetExt::activate_action(&owner, "win.quick-preview", None).unwrap();
+        until("preview decoded the first selected image", || {
+            preview.shown.get()
+        });
+        assert_eq!(
+            preview.cursor.borrow().as_ref().unwrap().target.name,
+            names[0]
+        );
+        preview.step(true).unwrap();
+        until("preview decoded the second selected image", || {
+            preview.shown.get()
+        });
+        assert_eq!(
+            preview.cursor.borrow().as_ref().unwrap().target.name,
+            names[2]
+        );
+        let view = preview.current.borrow().as_ref().unwrap().clone();
+        view.open_viewer.upgrade().unwrap().emit_clicked();
+        let opened = until("the promoted Viewer opened at the current image", || {
+            xd(&["search", "--onlyvisible", "--name", "^z current[.]jpg"])
+        });
+        assert_eq!(
+            xd(&["getwindowpid", &opened]).unwrap(),
+            viewer.0.id().to_string()
+        );
+        assert!(xd(&["windowfocus", "--sync", &opened]).is_some());
+        assert!(xd(&["key", "Right"]).is_some());
+        assert_eq!(
+            until("Right wrapped to the first selected image", || xd(&[
+                "search",
+                "--onlyvisible",
+                "--name",
+                "^a first[.]jpg"
+            ])),
+            opened
+        );
+        assert_eq!(
+            crate::selection::positions(&selection.selection()).collect::<Vec<_>>(),
+            crate::selection::positions(&saved).collect::<Vec<_>>()
+        );
+        assert!(preview.current.borrow().is_none());
+        owner.close();
+    }
 
     #[test]
     fn completion_waiters_survive_registration_before_and_after_worker_exit() {
@@ -2199,6 +2632,7 @@ mod tests {
             state.cursor.replace(Some(PreviewCursor {
                 tab: TabId::from_action_parameter(1),
                 position: 0,
+                collection: None,
                 target: Target {
                     parent: parent.clone(),
                     path: root.clone(),

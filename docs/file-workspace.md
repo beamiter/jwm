@@ -1623,6 +1623,14 @@ its decoded size in GTK logical pixels, with scrolling in both directions
 as needed. It does not promise one physical screen pixel per image pixel.
 Switching files resets Fit and both scroll positions.
 
+Select up to 128 local PNG and JPEG files and press Space to preview the
+selection in the order shown in Files. Moving between these images scrolls
+the Files view and preserves the original selection. **在图片查看器中打开**
+opens that collection in JWM Image Viewer at the current image and carries
+the Fit or 100% setting for that image. Files checks the selected file
+identities before handing them off. Closing Viewer returns to the Files
+window with the selection still available.
+
 Fit requests use the allocated image area and the display scale. The size
 label always reports the oriented source dimensions. With libjpeg-turbo
 development files available at build time, eligible baseline JPEGs can be
@@ -1636,10 +1644,9 @@ direction of travel may have its compressed bytes read ahead. Closing the
 preview cancels pending work and releases the session's cache.
 Set `JWM_FILE_PREVIEW_PREFETCH=0` to measure browsing without read-ahead.
 
-Decoding runs off the UI thread and accepts up to 8 MiB of input,
-8,388,608 pixels, and 8,192 pixels per axis. It rejects animated or invalid
-PNG data, never uses an external viewer and does not process embedded text
-or ICC profiles.
+Quick Preview decoding runs off the UI thread and accepts up to 8 MiB of
+input, 8,388,608 pixels, and 8,192 pixels per axis. It rejects animated or
+invalid PNG data and does not process embedded text or ICC profiles.
 JPEG uses the primary EXIF orientation tag when valid, without reading
 thumbnail directories or loading external resources. Progressive JPEGs
 are limited to 36 scans. Quick Preview and icon-grid thumbnails share the

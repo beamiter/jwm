@@ -297,10 +297,7 @@ pub(super) fn decode_for_view(
     if cancelled.load(Ordering::Relaxed) {
         return Err("已取消图片解码。".into());
     }
-    let (source, version) = open_image_file(path)?;
-    if expected.is_some_and(|expected| expected != version) {
-        return Err(super::CHANGED_IMAGE.into());
-    }
+    let (source, version) = super::open_expected_image_file(path, expected)?;
     if speculative_budget.is_none()
         && super::region::Header::probe(&source)
             .ok()
@@ -361,9 +358,10 @@ pub(super) fn decode_for_view(
 #[cfg(not(test))]
 pub(super) fn thumbnail(
     path: &Path,
+    expected: Option<FileVersion>,
     cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
-    let (source, version) = open_image_file(path)?;
+    let (source, version) = super::open_expected_image_file(path, expected)?;
     let frame = decode_isolated(
         &source,
         path.extension().unwrap_or_default(),
@@ -381,9 +379,10 @@ pub(super) fn thumbnail(
 #[cfg(test)]
 pub(super) fn thumbnail(
     path: &Path,
+    expected: Option<FileVersion>,
     _cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
-    super::decode_versioned_image(path, None)
+    super::decode_versioned_image(path, None, expected)
         .map(|(image, version)| (reduce_thumbnail(image), version))
 }
 
@@ -394,10 +393,7 @@ pub(super) fn decode_for_view(
     expected: Option<FileVersion>,
     cancelled: &AtomicBool,
 ) -> Result<(PreparedImage, FileVersion), String> {
-    let (source, version) = open_image_file(path)?;
-    if expected.is_some_and(|expected| expected != version) {
-        return Err(super::CHANGED_IMAGE.into());
-    }
+    let (source, version) = super::open_expected_image_file(path, expected)?;
     if speculative_budget.is_none()
         && super::region::Header::probe(&source)
             .ok()

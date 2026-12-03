@@ -1,4 +1,7 @@
-use super::{PreparedImage, open_image_file, surface, verify_image_source, worker};
+use super::{
+    CollectionVersions, PreparedImage, open_expected_image_file, surface, verify_image_source,
+    worker,
+};
 use crate::ui::{self, Icon, Rect};
 use cairo::{Context, Filter, ImageSurface};
 use jwm_content_core::{ByteCache, FileVersion};
@@ -73,6 +76,7 @@ pub(crate) struct Gallery {
     ready: HashSet<PathBuf>,
     cache: ByteCache<Cached>,
     job: Option<Job>,
+    collection_versions: Option<CollectionVersions>,
 }
 
 impl Gallery {
@@ -88,6 +92,7 @@ impl Gallery {
             ready: HashSet::new(),
             cache: ByteCache::new(CACHE_BYTES, CACHE_ENTRIES),
             job: None,
+            collection_versions: None,
         }
     }
 
@@ -96,6 +101,10 @@ impl Gallery {
         self.row = 0;
         self.set_wanted(Vec::new());
         self.cache.clear();
+    }
+
+    pub(super) fn set_collection_versions(&mut self, versions: Option<CollectionVersions>) {
+        self.collection_versions = versions;
     }
 
     pub(crate) fn toggle_grid(&mut self, current: usize, body: Rect, count: usize) {
@@ -304,12 +313,17 @@ impl Gallery {
             .filter(|path| seen.insert(*path))
             .enumerate()
         {
-            let version = self
+            let decoded = self
                 .cache
                 .iter()
                 .find(|item| item.path == *path)
                 .map(|item| item.version);
-            lanes[index % 2].push((path.clone(), version));
+            let expected = self
+                .collection_versions
+                .as_ref()
+                .and_then(|versions| versions.get(path))
+                .copied();
+            lanes[index % 2].push((path.clone(), decoded, expected));
         }
         let (send, reply) = mpsc::sync_channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -319,19 +333,20 @@ impl Gallery {
             let _ = std::thread::Builder::new()
                 .name("jwm-thumbnail".into())
                 .spawn(move || {
-                    for (target, decoded) in lane {
+                    for (target, decoded, expected) in lane {
                         if token.load(Ordering::Relaxed) {
                             break;
                         }
                         let result = (|| {
-                            if let Some(expected) = decoded {
-                                let (source, version) = open_image_file(&target)?;
-                                if expected == version {
+                            if let Some(decoded) = decoded {
+                                let (source, version) =
+                                    open_expected_image_file(&target, expected)?;
+                                if decoded == version {
                                     verify_image_source(&source, &target, version)?;
                                     return Ok(Thumbnail::Valid);
                                 }
                             }
-                            worker::thumbnail(&target, &token)
+                            worker::thumbnail(&target, expected, &token)
                                 .map(|(image, version)| Thumbnail::Decoded(image, version))
                         })();
                         if token.load(Ordering::Relaxed) || send.send((target, result)).is_err() {

@@ -2,6 +2,8 @@
 
 mod byte_cache;
 pub mod commands;
+#[cfg(unix)]
+pub mod image_collection;
 pub use byte_cache::ByteCache;
 
 #[cfg(unix)]

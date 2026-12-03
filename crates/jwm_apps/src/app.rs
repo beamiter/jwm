@@ -187,7 +187,20 @@ impl App {
         } else {
             Document::Image(Box::new(Viewer::new(paths)))
         };
-        Ok(Self {
+        Ok(Self::from_document(document))
+    }
+
+    pub(crate) fn with_image_collection(
+        paths: Vec<PathBuf>,
+        collection: jwm_content_core::image_collection::ImageCollection,
+    ) -> Self {
+        Self::from_document(Document::Image(Box::new(Viewer::with_collection(
+            paths, collection,
+        ))))
+    }
+
+    fn from_document(document: Document) -> Self {
+        Self {
             document,
             effects: vec![],
             dialog: None,
@@ -205,7 +218,7 @@ impl App {
             focused: true,
             caret: true,
             next_blink: Instant::now() + Duration::from_millis(500),
-        })
+        }
     }
     pub fn title(&self) -> String {
         match &self.document {

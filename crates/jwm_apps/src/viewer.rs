@@ -1,7 +1,9 @@
 use crate::{neighbors_until_cancelled, ui::Rect};
 use cairo::{Format, ImageSurface, Matrix};
+use jwm_content_core::image_collection::ImageCollection;
 use jwm_content_core::{ByteCache, FileVersion};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::BufReader,
     os::unix::fs::OpenOptionsExt,
@@ -57,6 +59,17 @@ fn open_image_file(path: &Path) -> Result<(File, FileVersion), String> {
     Ok((file, opened))
 }
 
+fn open_expected_image_file(
+    path: &Path,
+    expected: Option<FileVersion>,
+) -> Result<(File, FileVersion), String> {
+    let (source, version) = open_image_file(path)?;
+    if expected.is_some_and(|expected| expected != version) {
+        return Err(CHANGED_IMAGE.into());
+    }
+    Ok((source, version))
+}
+
 fn verify_image_source(file: &File, path: &Path, version: FileVersion) -> Result<(), String> {
     let opened = file.metadata().map_err(|error| error.to_string())?;
     if FileVersion::from(&opened) != version
@@ -74,14 +87,15 @@ pub fn decode(path: &Path) -> Result<DecodedImage, String> {
 }
 
 fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
-    decode_versioned_image(path, None).map(|(image, _)| image)
+    decode_versioned_image(path, None, None).map(|(image, _)| image)
 }
 
 fn decode_versioned_image(
     path: &Path,
     speculative_budget: Option<u64>,
+    expected: Option<FileVersion>,
 ) -> Result<(image::DynamicImage, FileVersion), String> {
-    let (source, version) = open_image_file(path)?;
+    let (source, version) = open_expected_image_file(path, expected)?;
     let image = decode_source(
         &source,
         image::ImageFormat::from_path(path).ok(),
@@ -281,6 +295,8 @@ const PREFETCH_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const PREFETCH_WORKING_BYTES: u64 = 64 * 1024 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+type CollectionVersions = Arc<HashMap<PathBuf, FileVersion>>;
+
 struct CachedImage {
     path: PathBuf,
     version: FileVersion,
@@ -343,6 +359,8 @@ struct DeferredNavigation {
 pub(crate) struct Viewer {
     pub paths: Arc<[PathBuf]>,
     pub index: usize,
+    collection_versions: Option<CollectionVersions>,
+    open_actual_size: bool,
     pub image: Option<ImageSurface>,
     regions: Option<tiles::Tiles>,
     pub fit: bool,
@@ -380,6 +398,8 @@ impl Viewer {
         let mut this = Self {
             paths: Arc::from([]),
             index: 0,
+            collection_versions: None,
+            open_actual_size: false,
             image: None,
             regions: None,
             fit: true,
@@ -414,16 +434,35 @@ impl Viewer {
         this.open(paths);
         this
     }
+
+    pub(crate) fn with_collection(paths: Vec<PathBuf>, collection: ImageCollection) -> Self {
+        let mut viewer = Self::new(Vec::new());
+        viewer.open_paths(paths, Some(collection));
+        viewer
+    }
+
     pub fn open(&mut self, paths: Vec<PathBuf>) {
+        self.open_paths(paths, None);
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, collection: Option<ImageCollection>) {
         if paths.is_empty() {
             return;
         }
+        let (index, actual) = collection.as_ref().map_or((0, false), |collection| {
+            (collection.index, collection.actual)
+        });
+        self.collection_versions = collection
+            .map(|collection| Arc::new(paths.iter().cloned().zip(collection.versions).collect()));
         self.cache.clear();
         self.paths = paths.into();
-        self.index = 0;
+        self.index = index;
         self.gallery.close_grid();
-        self.gallery.reset(0);
-        self.load(true);
+        self.gallery.reset(index);
+        self.gallery
+            .set_collection_versions(self.collection_versions.clone());
+        self.load(self.collection_versions.is_none());
+        self.open_actual_size = actual;
     }
     pub fn title(&self) -> String {
         self.paths
@@ -463,7 +502,12 @@ impl Viewer {
     }
 
     pub(crate) fn photo_search(&self, session: u64) -> Result<PhotoSearch, String> {
-        PhotoSearch::new(self.paths.clone(), self.photo_search_cache.clone(), session)
+        PhotoSearch::new(
+            self.paths.clone(),
+            self.collection_versions.clone(),
+            self.photo_search_cache.clone(),
+            session,
+        )
     }
 
     pub(crate) fn owns_photo_search(&self, view: &PhotoSearch) -> bool {
@@ -537,6 +581,7 @@ impl Viewer {
             return;
         };
         self.generation = self.generation.wrapping_add(1);
+        self.open_actual_size = false;
         self.reset_crop();
         self.crop_notice = None;
         self.shown_version = None;
@@ -550,10 +595,15 @@ impl Viewer {
         self.prefetch_attempted.clear();
         self.scan_after_decode = scan && self.paths.len() == 1;
         self.pending = Some(LoadRequest {
+            expected: self
+                .collection_versions
+                .as_ref()
+                .and_then(|versions| versions.get(&path))
+                .copied()
+                .or(expected),
             path: path.clone(),
             scan: self.scan_after_decode,
             generation: self.generation,
-            expected,
         });
         self.pending_scan = None;
         self.deferred_navigation = DeferredNavigation::default();
@@ -717,6 +767,11 @@ impl Viewer {
         let Some(path) = path else {
             return;
         };
+        let expected = self
+            .collection_versions
+            .as_ref()
+            .and_then(|versions| versions.get(&path))
+            .copied();
         self.prefetch_attempted.push(path.clone());
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -727,7 +782,7 @@ impl Viewer {
         });
         let budget = PREFETCH_WORKING_BYTES - self.cache.bytes() as u64;
         std::thread::spawn(move || {
-            let result = worker::decode_for_view(&path, Some(budget), None, &cancelled)
+            let result = worker::decode_for_view(&path, Some(budget), expected, &cancelled)
                 .ok()
                 .map(|(image, version)| CachedImage {
                     path,
@@ -786,7 +841,10 @@ impl Viewer {
                 self.rotation = 0;
                 self.flip_x = false;
                 self.flip_y = false;
-                self.fit = true;
+                self.fit = !std::mem::take(&mut self.open_actual_size);
+                if !self.fit {
+                    self.zoom = 1.;
+                }
                 self.pan = (0., 0.);
             }
             Err(error) => {
@@ -1265,12 +1323,82 @@ mod tests {
     use super::*;
 
     fn cached_image(path: &Path) -> CachedImage {
-        let (image, version) = decode_versioned_image(path, None).unwrap();
+        let (image, version) = decode_versioned_image(path, None, None).unwrap();
         CachedImage {
             path: path.to_owned(),
             version,
             image: prepare_image(image),
         }
+    }
+
+    #[test]
+    fn explicit_collection_keeps_order_current_image_and_file_versions() {
+        use std::time::{Duration, Instant};
+
+        let directory =
+            std::env::temp_dir().join(format!("jwm-viewer-collection-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let paths = [directory.join("z-last.png"), directory.join("a-first.png")];
+        for (path, width) in paths.iter().zip([3, 5]) {
+            image::RgbImage::new(width, 2).save(path).unwrap();
+        }
+        let versions = paths
+            .iter()
+            .map(|path| open_image_file(path).unwrap().1)
+            .collect::<Vec<_>>();
+        let mut viewer = Viewer::with_collection(
+            paths.to_vec(),
+            ImageCollection {
+                index: 1,
+                actual: true,
+                versions: versions.clone(),
+            },
+        );
+        let finish_decode = |viewer: &mut Viewer| {
+            let started = Instant::now();
+            while !viewer.poll_decode() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(viewer.paths.as_ref(), &paths);
+        assert_eq!(viewer.index, 1);
+        assert_eq!(viewer.gallery.cursor, 1);
+        finish_decode(&mut viewer);
+        assert_eq!(viewer.dimensions(), (5., 2.));
+        assert!(viewer.actual_pixels());
+
+        let replacement = directory.join("replacement.png");
+        image::RgbImage::new(7, 2).save(&replacement).unwrap();
+        fs::rename(replacement, &paths[0]).unwrap();
+        viewer.navigate(-1);
+        assert_eq!(viewer.index, 0);
+        finish_decode(&mut viewer);
+        assert!(viewer.image.is_none());
+        assert!(viewer.message.contains(CHANGED_IMAGE));
+        viewer.navigate(1);
+        finish_decode(&mut viewer);
+        assert!(viewer.fit);
+        assert_eq!(viewer.dimensions(), (5., 2.));
+
+        let mut single = Viewer::with_collection(
+            vec![paths[1].clone()],
+            ImageCollection {
+                index: 0,
+                actual: false,
+                versions: vec![versions[1]],
+            },
+        );
+        finish_decode(&mut single);
+        assert_eq!(single.paths.as_ref(), &paths[1..]);
+        assert!(!single.discovering_neighbors());
     }
 
     #[test]
@@ -1358,7 +1486,7 @@ mod tests {
         ));
         fs::write(&path, b"P6\n3000 2000\n255\n").unwrap();
         assert!(
-            matches!(decode_versioned_image(&path, Some(32 * 1024 * 1024)),
+            matches!(decode_versioned_image(&path, Some(32 * 1024 * 1024), None),
             Err(message) if message.contains("预取内存预算"))
         );
         fs::remove_file(path).unwrap();

@@ -1,5 +1,7 @@
 //! One latest-query worker per open photo search, with a versioned session cache.
-use super::{metadata::ReadSlot, open_image_file, verify_image_source, worker};
+use super::{
+    CollectionVersions, metadata::ReadSlot, open_expected_image_file, verify_image_source, worker,
+};
 use crate::editor::Editor;
 use jwm_content_core::{ByteCache, FileVersion};
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
@@ -192,6 +194,7 @@ fn ui_name(path: &Path) -> String {
 
 fn scan(
     paths: &[PathBuf],
+    versions: Option<&CollectionVersions>,
     cache: &Cache,
     request: &Request,
     mut publish: impl FnMut(&SearchResult),
@@ -220,6 +223,7 @@ fn scan(
         {
             match examine(
                 path,
+                versions.and_then(|versions| versions.get(path)).copied(),
                 &request.cancelled,
                 cache,
                 needed,
@@ -262,12 +266,13 @@ fn scan(
 
 fn examine<'a>(
     path: &Path,
+    expected: Option<FileVersion>,
     cancelled: &AtomicBool,
     cache: &Cache,
     mut needed: impl Iterator<Item = &'a Term>,
     cache_hits: &mut usize,
 ) -> Result<Option<(FileVersion, String)>, String> {
-    let (source, version) = open_image_file(path)?;
+    let (source, version) = open_expected_image_file(path, expected)?;
     let Some(first) = needed.next() else {
         return Ok(Some((version, String::new())));
     };
@@ -311,6 +316,7 @@ pub(crate) struct PhotoSearch {
 impl PhotoSearch {
     pub(super) fn new(
         paths: Arc<[PathBuf]>,
+        versions: Option<CollectionVersions>,
         cache: Arc<Cache>,
         session: u64,
     ) -> Result<Self, String> {
@@ -337,7 +343,7 @@ impl PhotoSearch {
                     if !request.query.is_empty() {
                         std::thread::sleep(DEBOUNCE);
                     }
-                    scan(&sources, &cache, &request, |result| {
+                    scan(&sources, versions.as_ref(), &cache, &request, |result| {
                         *inbox.reply.lock().unwrap() = Some(result.clone());
                     });
                 }
@@ -450,7 +456,9 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let mut answer = SearchResult::default();
-        scan(paths, cache, &request, |result| answer = result.clone());
+        scan(paths, None, cache, &request, |result| {
+            answer = result.clone()
+        });
         answer
     }
 
@@ -460,7 +468,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("17-花.png");
         image::RgbImage::new(2, 2).save(&path).unwrap();
-        let version = open_image_file(&path).unwrap().1;
+        let version = open_expected_image_file(&path, None).unwrap().1;
         let cache = Cache::new();
         cache.put(
             version,

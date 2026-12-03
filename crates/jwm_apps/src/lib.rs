@@ -1,4 +1,5 @@
 //! Native JWM applications: Cairo/Pango scenes on X11 and Wayland software surfaces.
+use jwm_content_core::image_collection::{CLI_PREFIX, ImageCollection};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -17,6 +18,7 @@ pub mod viewer;
 pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
     let mut paths = Vec::new();
     let mut literal = false;
+    let mut collection = None;
     for argument in std::env::args_os().skip(1) {
         if !literal && argument == "--" {
             literal = true;
@@ -37,9 +39,31 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
+        if !notes
+            && !literal
+            && let Some(value) = argument
+                .to_str()
+                .and_then(|value| value.strip_prefix(CLI_PREFIX))
+        {
+            if collection.replace(value.to_owned()).is_some() {
+                eprintln!("{name}: multiple image collection options");
+                return ExitCode::FAILURE;
+            }
+            continue;
+        }
         paths.push(PathBuf::from(argument));
     }
-    match host::run(id, notes, paths) {
+    let collection = match collection {
+        Some(value) => {
+            let Some(collection) = ImageCollection::decode(&value, paths.len()) else {
+                eprintln!("{name}: invalid image collection");
+                return ExitCode::FAILURE;
+            };
+            Some(collection)
+        }
+        None => None,
+    };
+    match host::run(id, notes, paths, collection) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{name}: {error}");

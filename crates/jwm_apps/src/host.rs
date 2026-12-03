@@ -2,8 +2,9 @@
 //! winit owns X11/xdg-shell input, IME and window requests, softbuffer presents.
 use crate::app::{App, Effect};
 use gio::prelude::*;
+use jwm_content_core::image_collection::{HINT_PREFIX, ImageCollection};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU32,
     path::{Path, PathBuf},
     rc::Rc,
@@ -33,6 +34,55 @@ impl From<accesskit_winit::Event> for UserEvent {
 }
 
 type Error = Box<dyn std::error::Error>;
+
+#[derive(Default)]
+struct OpenRequest {
+    paths: Vec<PathBuf>,
+    collection: Option<ImageCollection>,
+}
+
+impl OpenRequest {
+    fn valid_collection_paths(paths: &[PathBuf]) -> bool {
+        let mut seen = HashSet::with_capacity(paths.len());
+        paths
+            .iter()
+            .all(|path| path.is_absolute() && seen.insert(path))
+    }
+
+    fn from_activation(files: &[gio::File], hint: &str, notes: bool) -> Option<Self> {
+        let paths: Vec<_> = files.iter().filter_map(gio::File::path).collect();
+        let collection = if !notes && hint.starts_with(HINT_PREFIX) {
+            if paths.len() != files.len() || !Self::valid_collection_paths(&paths) {
+                return None;
+            }
+            Some(ImageCollection::decode(hint, paths.len())?)
+        } else {
+            None
+        };
+        Some(Self { paths, collection })
+    }
+
+    fn groups(self, notes: bool) -> Vec<Self> {
+        if notes && !self.paths.is_empty() {
+            self.paths
+                .into_iter()
+                .map(|path| vec![path].into())
+                .collect()
+        } else {
+            vec![self]
+        }
+    }
+}
+
+impl From<Vec<PathBuf>> for OpenRequest {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            collection: None,
+        }
+    }
+}
+
 struct NativeWindow {
     #[cfg(feature = "accessibility")]
     accessibility: Option<(
@@ -51,23 +101,33 @@ struct Host {
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     id: String,
     theme: crate::theme::ThemeWatcher,
-    initial: Option<(bool, Vec<PathBuf>)>,
+    initial: Option<(bool, OpenRequest)>,
     windows: HashMap<WindowId, NativeWindow>,
     clipboard: Option<arboard::Clipboard>,
     failure: Option<String>,
-    requests: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    requests: std::sync::mpsc::Receiver<OpenRequest>,
 }
-pub(crate) fn run(id: &str, notes: bool, paths: Vec<PathBuf>) -> Result<(), Error> {
+pub(crate) fn run(
+    id: &str,
+    notes: bool,
+    paths: Vec<PathBuf>,
+    collection: Option<ImageCollection>,
+) -> Result<(), Error> {
+    if collection.is_some() && !OpenRequest::valid_collection_paths(&paths) {
+        return Err("图片集合需要互不重复的本地绝对路径。".into());
+    }
     // GApplication supplies desktop activation/single-instance dispatch only;
     // it owns no widgets. Pump its context beside the native event loop.
     let application = gio::Application::new(Some(id), gio::ApplicationFlags::HANDLES_OPEN);
     let (sender, requests) = std::sync::mpsc::channel();
     let activate = sender.clone();
     application.connect_activate(move |_| {
-        let _ = activate.send(vec![]);
+        let _ = activate.send(OpenRequest::default());
     });
-    application.connect_open(move |_, files, _| {
-        let _ = sender.send(files.iter().filter_map(|file| file.path()).collect());
+    application.connect_open(move |_, files, hint| {
+        if let Some(request) = OpenRequest::from_activation(files, hint, notes) {
+            let _ = sender.send(request);
+        }
     });
     let registered = application.register(gio::Cancellable::NONE).is_ok();
     if registered && application.is_remote() {
@@ -76,7 +136,9 @@ pub(crate) fn run(id: &str, notes: bool, paths: Vec<PathBuf>) -> Result<(), Erro
         } else {
             application.open(
                 &paths.iter().map(gio::File::for_path).collect::<Vec<_>>(),
-                "",
+                &collection
+                    .as_ref()
+                    .map_or_else(String::new, ImageCollection::encode),
             );
         }
         // GApplication queues secondary activation asynchronously. Its normal
@@ -93,7 +155,7 @@ pub(crate) fn run(id: &str, notes: bool, paths: Vec<PathBuf>) -> Result<(), Erro
         proxy: event_loop.create_proxy(),
         id: id.into(),
         theme: crate::theme::ThemeWatcher::start(),
-        initial: Some((notes, paths)),
+        initial: Some((notes, OpenRequest { paths, collection })),
         windows: HashMap::new(),
         clipboard: arboard::Clipboard::new().ok(),
         failure: None,
@@ -203,8 +265,9 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         notes: bool,
-        paths: Vec<PathBuf>,
+        request: OpenRequest,
     ) -> Result<(), Error> {
+        let OpenRequest { paths, collection } = request;
         // Focus files already opened in this process rather than split their edits.
         if notes
             && let Some(path) = paths.first()
@@ -213,7 +276,10 @@ impl Host {
             existing.window.focus_window();
             return Ok(());
         }
-        let mut app = App::new(notes, paths)?;
+        let mut app = match collection {
+            Some(collection) => App::with_image_collection(paths, collection),
+            None => App::new(notes, paths)?,
+        };
         let identity = if notes {
             "org.jwm.Notes"
         } else {
@@ -272,7 +338,7 @@ impl Host {
         for effect in effects {
             match effect {
                 Effect::OpenNote(path) => {
-                    if let Err(error) = self.open(event_loop, true, vec![path])
+                    if let Err(error) = self.open(event_loop, true, vec![path].into())
                         && let Some(native) = self.windows.get_mut(&id)
                     {
                         native.app.show_error(error.to_string());
@@ -281,7 +347,7 @@ impl Host {
                 Effect::SaveAs(path, close) => self.save_as(id, &path, close),
                 Effect::KeepConflictCopy(revision) => self.keep_conflict_copy(id, revision),
                 Effect::Notebook => {
-                    if let Err(error) = self.open(event_loop, true, vec![]) {
+                    if let Err(error) = self.open(event_loop, true, OpenRequest::default()) {
                         eprintln!("new notebook: {error}");
                     }
                 }
@@ -367,17 +433,13 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((notes, paths)) = self.initial.take() else {
+        let Some((notes, request)) = self.initial.take() else {
             return;
         };
-        if notes && !paths.is_empty() {
-            for path in paths {
-                if let Err(error) = self.open(event_loop, true, vec![path]) {
-                    self.failure = Some(error.to_string());
-                }
+        for request in request.groups(notes) {
+            if let Err(error) = self.open(event_loop, notes, request) {
+                self.failure = Some(error.to_string());
             }
-        } else if let Err(error) = self.open(event_loop, notes, paths) {
-            self.failure = Some(error.to_string());
         }
         if self.windows.is_empty() {
             event_loop.exit();
@@ -497,9 +559,9 @@ impl ApplicationHandler<UserEvent> for Host {
             }
             context.iteration(false);
         }
-        while let Ok(paths) = self.requests.try_recv() {
+        while let Ok(request) = self.requests.try_recv() {
             let notes = self.id == "org.jwm.Notes";
-            if paths.is_empty() && let Some(native) = self.windows.values().find(|native| {
+            if request.paths.is_empty() && let Some(native) = self.windows.values().find(|native| {
                 !notes
                     || matches!(&native.app.document, crate::app::Document::Notes(n) if n.managed)
             }) {
@@ -508,13 +570,8 @@ impl ApplicationHandler<UserEvent> for Host {
             }
             // An empty Notes launch means the managed notebook, not an
             // arbitrary standalone editor in the same GApplication process.
-            let groups = if notes && !paths.is_empty() {
-                paths.into_iter().map(|p| vec![p]).collect()
-            } else {
-                vec![paths]
-            };
-            for paths in groups {
-                if let Err(error) = self.open(event_loop, notes, paths)
+            for request in request.groups(notes) {
+                if let Err(error) = self.open(event_loop, notes, request)
                     && let Some(native) = self.windows.values_mut().next()
                 {
                     native.app.show_error(error.to_string());
@@ -632,5 +689,53 @@ impl NativeWindow {
         self.window
             .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(2., 20.));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jwm_content_core::FileVersion;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[test]
+    fn activation_roundtrips_collection_order_index_and_native_paths() {
+        let paths = vec![
+            PathBuf::from("/tmp/image-z.png"),
+            PathBuf::from(OsString::from_vec(b"/tmp/image-\xff.png".to_vec())),
+        ];
+        let version = FileVersion::from(&std::fs::metadata("/tmp").unwrap());
+        let collection = ImageCollection {
+            index: 1,
+            actual: true,
+            versions: vec![version; 2],
+        };
+        let files = paths.iter().map(gio::File::for_path).collect::<Vec<_>>();
+        let hint = collection.encode();
+        let request = OpenRequest::from_activation(&files, &hint, false).unwrap();
+        assert_eq!(request.paths, paths);
+        assert_eq!(request.collection, Some(collection));
+        assert!(
+            OpenRequest::from_activation(&files, "ordinary", false)
+                .unwrap()
+                .collection
+                .is_none()
+        );
+        assert!(OpenRequest::from_activation(&files, HINT_PREFIX, false).is_none());
+        assert!(
+            OpenRequest::from_activation(&[files[0].clone(), files[0].clone()], &hint, false)
+                .is_none()
+        );
+        assert!(
+            OpenRequest::from_activation(
+                &[
+                    files[0].clone(),
+                    gio::File::for_uri("sftp://host/image.png")
+                ],
+                &hint,
+                false
+            )
+            .is_none()
+        );
     }
 }
