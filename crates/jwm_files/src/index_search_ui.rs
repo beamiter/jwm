@@ -69,6 +69,7 @@ thread_local! {
     static TEST_PREVIEW_HELD_PATHS: RefCell<std::collections::HashSet<PathBuf>> = RefCell::default();
     static TEST_PREVIEW_WAITING: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static TEST_PREVIEW_STARTED: Cell<usize> = const { Cell::new(0) };
+    static TEST_SUBMITTED_QUERIES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -100,6 +101,11 @@ pub(super) fn test_preview_completion_waiting_for(path: &str) -> bool {
 #[cfg(test)]
 pub(super) fn test_preview_started_count() -> usize {
     TEST_PREVIEW_STARTED.get()
+}
+
+#[cfg(test)]
+pub(super) fn test_submitted_query_count() -> usize {
+    TEST_SUBMITTED_QUERIES.get()
 }
 
 #[cfg(test)]
@@ -722,7 +728,11 @@ impl SearchPanel {
             .as_ref()
             .map(|worker| worker.query_filtered(literal, target.start.clone(), order, kind));
         let answer = match answer {
-            Some(Ok(answer)) => answer,
+            Some(Ok(answer)) => {
+                #[cfg(test)]
+                TEST_SUBMITTED_QUERIES.set(TEST_SUBMITTED_QUERIES.get() + 1);
+                answer
+            }
             Some(Err(Busy::Pending)) => {
                 self.querying.set(true);
                 self.controls();

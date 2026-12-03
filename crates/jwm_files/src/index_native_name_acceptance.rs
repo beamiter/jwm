@@ -1560,3 +1560,96 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         "GTK4 recursive pagination: a changed literal ran from a stale view without manual refresh"
     );
 }
+
+#[test]
+#[ignore = "requires the private nested JWM and real Fcitx Pinyin driver"]
+fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("wayland"));
+    assert!(std::env::var_os("DISPLAY").is_none());
+    assert!(std::env::var_os("GTK_IM_MODULE").is_none());
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let receipt = runtime.join("files-pinyin-acceptance");
+    assert!(receipt.is_dir());
+    assert_eq!(crate::index_search_ui::test_submitted_query_count(), 0);
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let sub = fixture.0.join("search-root").join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("你好.txt"), b"exact Unicode target").unwrap();
+    fs::write(sub.join("nihao.txt"), b"Latin decoy").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.PinyinAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let root = sub.parent().unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, root, &fixture.0, &[], &buffer);
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(
+        || model.native_name_at(0).as_deref() == Some(OsStr::new("sub")),
+        "the Pinyin fixture directory committed",
+    );
+    action(&browser, "win.search-subdirectories");
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "the Pinyin fixture search panel mapped",
+    );
+    let window = panel(&app).unwrap();
+    let query: gtk::Entry = named(&window, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&window, "jwm-files-index-results");
+    let status: gtk::Label = named(&window, "jwm-files-index-status");
+    until(
+        || status.text().starts_with("目录已读取"),
+        "the Pinyin fixture index is ready",
+    );
+    assert!(query.grab_focus());
+    assert!(query.text().is_empty());
+    assert!(results.row_at_index(0).is_none());
+    fs::write(receipt.join("ready"), b"").unwrap();
+
+    let count = crate::index_search_ui::test_submitted_query_count;
+    until(
+        || {
+            assert_eq!(count(), 0, "preedit or its commit submitted a search");
+            assert!(results.row_at_index(0).is_none());
+            query.text().as_str() == "你好"
+        },
+        "digit 1 committed the first real Pinyin candidate, exactly 你好",
+    );
+    // Keep pumping the GTK main loop before the driver can submit with Return.
+    let committed = Instant::now();
+    until(
+        || {
+            assert_eq!(count(), 0, "candidate commit queued a delayed search");
+            assert_eq!(query.text().as_str(), "你好");
+            assert!(results.row_at_index(0).is_none());
+            committed.elapsed() >= Duration::from_millis(350)
+        },
+        "the IME commit settled with no query",
+    );
+    fs::write(receipt.join("committed"), b"").unwrap();
+
+    until(
+        || {
+            assert!(count() <= 1, "Return submitted more than once");
+            count() == 1 && row_names(&results) == ["sub/你好.txt"]
+        },
+        "a distinct real Return returned only the exact Unicode path",
+    );
+    let answered = Instant::now();
+    until(
+        || {
+            assert_eq!(count(), 1);
+            assert_eq!(row_names(&results), ["sub/你好.txt"]);
+            answered.elapsed() >= Duration::from_millis(350)
+        },
+        "the exact result settled with no duplicate search",
+    );
+    println!("files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true");
+    window.close();
+    browser.close();
+}
