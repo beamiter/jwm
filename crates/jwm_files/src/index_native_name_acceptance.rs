@@ -473,7 +473,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     "the expected preview loaded before the external AT-SPI check",
                 );
                 send_key("Tab");
-                until(|| preview_text.has_focus(), "the preview text has GTK focus");
+                until(
+                    || preview_text.has_focus(),
+                    "the preview text has GTK focus",
+                );
                 external_preview_accessibility("preview", path, first_line);
                 send_key("Escape");
                 until(

@@ -26,7 +26,10 @@ export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi
 export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
 timeout 5s gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
   --method org.freedesktop.DBus.Properties.Set \
-  org.a11y.Status IsScreenReaderEnabled '<true>' >/dev/null
+  org.a11y.Status ScreenReaderEnabled '<true>' >/dev/null
+status=$(timeout 5s gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+  --method org.freedesktop.DBus.Properties.Get org.a11y.Status ScreenReaderEnabled)
+[[ "$status" == '(<true>,)' ]]
 /usr/bin/python3 tests/search-preview-atspi.py target >"$fixture/control.log" 2>&1 &
 control=$!
 if ! window=$(timeout 8s xdotool search --sync --all --onlyvisible --pid "$control" \
