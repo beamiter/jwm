@@ -53,6 +53,8 @@ export XDG_DATA_HOME="$fixture/data" XDG_STATE_HOME="$fixture/state"
 export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
 export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix JWM_FILE_VOLUME_TRASH_FIXTURE="$fixture"
 cd "$(dirname "$0")/.."
+# The nested shell must expand DISPLAY after xvfb-run has selected the server.
+# shellcheck disable=SC2016
 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
     bash -ec 'export JWM_FILE_VOLUME_TRASH_PRIVATE_DISPLAY="$DISPLAY"; exec cargo test --locked \
       wayland_acceptance::native_volume_trash_round_trip -- --exact --ignored --nocapture'

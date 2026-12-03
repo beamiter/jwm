@@ -5151,7 +5151,9 @@ mod wayland_acceptance {
                 "the selected Trash directory is listed before refresh",
             );
             let payload = selected_root.join("files").join(marker);
-            let metadata = selected_root.join("info").join(format!("{marker}.trashinfo"));
+            let metadata = selected_root
+                .join("info")
+                .join(format!("{marker}.trashinfo"));
             fs::write(&payload, b"external volume Trash entry").unwrap();
             fs::write(
                 &metadata,
