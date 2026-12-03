@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 TITLE = "Private Orca GTK control"
 PHRASE = "violet meadow"
+STOCK_LINE = "amber harbor"
 
 
 def control():
@@ -28,6 +29,9 @@ def control():
     first = Gtk.Button(label="First button")
     box.append(first)
     box.append(Gtk.Button(label=PHRASE))
+    view = Gtk.TextView(editable=False, accepts_tab=False, monospace=True)
+    view.get_buffer().set_text(STOCK_LINE)
+    box.append(view)
     window.set_child(box)
     window.present()
     first.grab_focus()
@@ -50,10 +54,16 @@ def focused(pid, name):
             if not stack:
                 break
             item = stack.pop()
-            if (item.get_name() == name and item.get_role() == Atspi.Role.PUSH_BUTTON
-                    and item.get_state_set().contains(Atspi.StateType.FOCUSED)):
-                print(name, flush=True)
-                return
+            if item.get_state_set().contains(Atspi.StateType.FOCUSED):
+                if name == STOCK_LINE:
+                    iface = item.get_text_iface()
+                    matched = (iface is not None and
+                               Atspi.Text.get_text(iface, 0, -1) == STOCK_LINE)
+                else:
+                    matched = item.get_name() == name and item.get_role() == Atspi.Role.PUSH_BUTTON
+                if matched:
+                    print(name, flush=True)
+                    return
             stack.extend(child for i in range(item.get_child_count())
                          if (child := item.get_child_at_index(i)) is not None)
     raise SystemExit(1)
@@ -211,6 +221,19 @@ def correlate_speech(events, phrase, start_ns):
 
 
 
+def review_end(root, trace, label, phrase):
+    key_time = []
+
+    def review():
+        key_time.append(time.monotonic_ns())
+        run("xdotool", "key", "--clearmodifiers", "End")
+
+    capture = record(root, label, 3.5, review)
+    events = trace.snapshot()
+    matching = correlate_speech(events, phrase, key_time[0])
+    return capture, events, matching, key_time[0]
+
+
 def exercise_files(root, executable, trace):
     handshake = Path(os.environ["XDG_RUNTIME_DIR"]) / "files-orca"
     handshake.mkdir(mode=0o700)
@@ -239,16 +262,9 @@ def exercise_files(root, executable, trace):
                 window = run("xdotool", "getwindowfocus")
                 assert window.isdecimal() and run("xdotool", "getwindowpid", window) == pid
                 quiet = record(root, f"files-{name}-before", 0.7)
-                input_time = []
-
-                def review():
-                    input_time.append(time.monotonic_ns())
-                    run("xdotool", "key", "--clearmodifiers", "KP_Up")
-
-                pcm = record(root, f"files-{name}-review", 3.0, review)
-                events = trace.snapshot()
-                expected = correlate_speech(events, f"{name} preview", input_time[0])
-                other_utterances = correlate_speech(events, f"{other} preview", input_time[0])
+                pcm, events, expected, key_time = review_end(
+                    root, trace, f"files-{name}-end", f"{name} preview")
+                other_utterances = correlate_speech(events, f"{other} preview", key_time)
                 confirmed = any(x["events"] == [701, 702] and x["ordered"] for x in expected)
                 stale_completed = any(x["events"] == [701, 702] for x in other_utterances)
                 cases.append({"case": name, "expected": expected, "stale": other_utterances,
@@ -392,8 +408,18 @@ def main(root, files=None):
         assert len(correlated) == 1 and correlated[0]["events"] == [701, 702], receipt
         assert correlated[0]["ordered"], receipt
         if files is not None:
+            run("xdotool", "key", "--clearmodifiers", "Tab")
+            until(lambda: focus_is(STOCK_LINE), "stock GtkTextView did not receive focus")
+            stock_before = record(root, "stock-text-before", 1.2)
+            stock_pcm, _, stock_matches, _ = review_end(root, trace, "stock-text-end", STOCK_LINE)
+            stock_text = {"phrase": STOCK_LINE, "matches": stock_matches,
+                          "quiet": stock_before, "capture": stock_pcm}
+            (root / "stock-text-receipt.json").write_text(json.dumps(stock_text, indent=2) + "\n")
+            print(json.dumps({"stock_text": stock_text}), flush=True)
             terminate(proc)
             exercise_files(root, files, trace)
+            assert any(x["events"] == [701, 702] and x["ordered"] for x in stock_matches), stock_text
+            assert stock_pcm["above_threshold"] >= 1600, stock_text
     except Exception:
         for label in ("stock", "pulse", "orca", "speech-start"):
             log = root / (label + ".log")
