@@ -10,6 +10,7 @@ on:
       - 'crates/jwm_files/src/index_native_name_acceptance.rs'
       - 'crates/jwm_files/src/browser_chrome.rs'
       - 'crates/jwm_files/tests/search-preview-atspi.*'
+      - 'crates/jwm_files/tests/wayland-smoke.sh'
   push:
     branches: [master]
     paths:
@@ -18,13 +19,18 @@ on:
       - 'crates/jwm_files/src/index_native_name_acceptance.rs'
       - 'crates/jwm_files/src/browser_chrome.rs'
       - 'crates/jwm_files/tests/search-preview-atspi.*'
+      - 'crates/jwm_files/tests/wayland-smoke.sh'
 
 permissions:
   contents: read
 
 jobs:
   stock-and-files:
-    name: Independent AT-SPI focus and text (X11)
+    name: Independent AT-SPI focus and text (${{ matrix.backend }})
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [X11, Wayland]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -41,6 +47,14 @@ jobs:
         run: |
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi
           dpkg-query -W at-spi2-core gir1.2-atspi-2.0 libgtk-4-1
-      - name: Verify stock GTK control, exact preview text and Escape focus
+      - name: Install Weston for native Wayland accessibility
+        if: matrix.backend == 'Wayland'
+        run: bash scripts/ci-install-deps.sh weston
+      - name: Verify stock GTK control, exact preview text and Escape focus (X11)
+        if: matrix.backend == 'X11'
         working-directory: crates/jwm_files
         run: bash tests/search-preview-atspi.sh
+      - name: Verify stock GTK control, exact preview text and Escape focus (Wayland)
+        if: matrix.backend == 'Wayland'
+        working-directory: crates/jwm_files
+        run: bash tests/wayland-smoke.sh --atspi

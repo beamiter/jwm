@@ -460,7 +460,6 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             "the button also closes the preview",
         );
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_ATSPI").is_some() {
-            assert_eq!(backend, "x11");
             for (row, path, first_line) in [
                 (&alpha, "sub/alpha/same-preview.txt", "alpha preview"),
                 (&beta, "sub/beta/same-preview.txt", "beta preview"),
