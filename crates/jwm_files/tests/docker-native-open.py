@@ -64,27 +64,29 @@ def document_row(atspi, pid):
             continue
         if not item.get_state_set().contains(atspi.StateType.SHOWING):
             continue
-        component = item.get_component_iface()
-        if component is None:
-            continue
-        bounds = atspi.Component.get_extents(component, atspi.CoordType.SCREEN)
-        if 0 <= bounds.x < 1280 and 0 <= bounds.y < 800 and bounds.width > 0 and bounds.height > 0:
-            return item, (bounds.x + bounds.width // 2, bounds.y + bounds.height // 2)
+        return item
     return None
 
 
-def exact_selected(atspi, pid):
-    candidate = document_row(atspi, pid)
-    if candidate is None:
+def exact_focused(atspi, pid):
+    item = document_row(atspi, pid)
+    if item is None:
         return False
-    item, _ = candidate
     for _ in range(5):
         if item is None or item.get_role() in (atspi.Role.LIST, atspi.Role.FRAME):
             break
-        if item.get_state_set().contains(atspi.StateType.SELECTED):
+        if item.get_state_set().contains(atspi.StateType.FOCUSED):
             return True
         item = item.get_parent()
     return False
+
+
+def filter_focused(atspi, pid):
+    app = application(atspi, pid)
+    if app is None:
+        return False
+    return any(item.get_name() == "筛选名称" and item.get_state_set().contains(atspi.StateType.FOCUSED)
+               for item in descendants(app))
 
 
 def report_visible(atspi, pid):
@@ -136,14 +138,19 @@ def inside(binary, root, container):
                 except GLib.Error:
                     return None
 
-            _, (x, y) = wait_for(locate, "real Docker tab did not expose the exact remote document")
+            wait_for(locate, "real Docker tab did not expose the exact remote document")
             windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
                           "^JWM Files · ").splitlines()
             assert len(windows) == 1, windows
             run("xdotool", "windowfocus", "--sync", windows[0])
-            run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "1")
-            wait_for(lambda: exact_selected(Atspi, proc.pid),
-                     "native click did not select the exact Docker row")
+            # Use the actual keyboard route: Escape closes the remote filter
+            # and puts native focus back in the list, so no screen-coordinate
+            # assumptions are needed.
+            run("xdotool", "key", "--clearmodifiers", "ctrl+f")
+            wait_for(lambda: filter_focused(Atspi, proc.pid), "Ctrl+F did not focus the remote file filter")
+            run("xdotool", "key", "--clearmodifiers", "--delay", "120", "Escape", "Home")
+            wait_for(lambda: exact_focused(Atspi, proc.pid),
+                     "keyboard navigation did not focus the exact Docker row")
             run("xdotool", "key", "--clearmodifiers", "Return")
 
             wait_for(receipt.is_file, "default text handler never received the selected remote document", seconds=25)
@@ -156,7 +163,7 @@ def inside(binary, root, container):
             assert evidence["sha256"] == hashlib.sha256(PAYLOAD).hexdigest(), evidence
             assert (root / "source" / NAME).read_bytes() == PAYLOAD
             print(json.dumps({"backend": "Docker", "display": "X11",
-                              "input": "native click + Return", "receipt": evidence}, ensure_ascii=False))
+                              "input": "native Ctrl+F → Escape → Home → Return", "receipt": evidence}, ensure_ascii=False))
         except Exception:
             try:
                 print("Visible GTK labels:", json.dumps(report_visible(Atspi, proc.pid), ensure_ascii=False),
