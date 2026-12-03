@@ -2,17 +2,17 @@
 
 use crate::{
     device_release, remote_docker,
-    remote_location::RemoteLocation,
-    remote_ssh,
+    remote_location::{RemoteEntryKind, RemoteLocation},
+    remote_rename, remote_ssh,
     remote_transfer::{Details, Progress, Report},
     remote_upload::SelectedSource,
-    remote_workspace::{self, UploadDestination},
+    remote_workspace::{self, RenameSelection, VerifiedDirectory},
     system_transfer,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::PathBuf,
     rc::{Rc, Weak},
 };
@@ -27,6 +27,12 @@ struct Upload {
 enum Write {
     Upload(Vec<Upload>),
     CreateDirectory(RemoteLocation),
+    Rename(Rename),
+}
+
+struct Rename {
+    selection: RenameSelection,
+    name: OsString,
 }
 
 struct Outcome {
@@ -191,18 +197,18 @@ impl Writer {
             || self.reading_clipboard.get()
     }
 
-    fn capture_upload(&self) -> Option<UploadDestination> {
+    fn capture_upload(&self) -> Option<VerifiedDirectory> {
         if self.upload_busy() {
             return None;
         }
-        self.remote.upgrade()?.capture_upload()
+        self.remote.upgrade()?.capture_directory()
     }
 
-    fn upload_error(&self, target: &UploadDestination, message: &str) {
+    fn upload_error(&self, target: &VerifiedDirectory, message: &str) {
         if self
             .remote
             .upgrade()
-            .and_then(|view| view.capture_upload())
+            .and_then(|view| view.capture_directory())
             .as_ref()
             == Some(target)
         {
@@ -264,7 +270,7 @@ impl Writer {
 
     fn upload_into(
         self: &Rc<Self>,
-        target: UploadDestination,
+        target: VerifiedDirectory,
         sources: Vec<SelectedSource>,
     ) -> bool {
         if self.capture_upload().as_ref() != Some(&target) {
@@ -350,38 +356,14 @@ impl Writer {
         let Some((window, parent)) = self.ready() else {
             return;
         };
-        let dialog = gtk::Dialog::builder()
-            .transient_for(&window)
-            .title("新建远程文件夹")
-            .modal(true)
-            .destroy_with_parent(true)
-            .default_width(450)
-            .build();
-        dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button("创建", gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Accept);
-        let panel = dialog.content_area();
-        panel.set_spacing(8);
-        panel.set_margin_start(12);
-        panel.set_margin_end(12);
-        panel.set_margin_top(12);
-        panel.set_margin_bottom(12);
-        let location = parent.uri();
-        let destination = gtk::Label::builder()
-            .label(&location)
-            .tooltip_text(&location)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .build();
-        let entry = gtk::Entry::builder()
-            .placeholder_text("文件夹名称")
-            .activates_default(true)
-            .build();
-        entry.set_widget_name("jwm-files-remote-directory-name");
-        let feedback = gtk::Label::builder().xalign(0.0).visible(false).build();
-        panel.append(&destination);
-        panel.append(&entry);
-        panel.append(&feedback);
+        let (dialog, entry, feedback) = name_prompt(
+            &window,
+            "新建远程文件夹",
+            "创建",
+            &parent.uri(),
+            "文件夹名称",
+            "jwm-files-remote-directory-name",
+        );
         dialog.connect_response({
             let weak = Rc::downgrade(self);
             let entry = entry.clone();
@@ -404,12 +386,92 @@ impl Writer {
         entry.grab_focus();
     }
 
+    pub(super) fn rename_selection(self: &Rc<Self>) {
+        if self.upload_busy() {
+            self.notice("请等待当前远程操作完成。");
+            return;
+        }
+        let (Some(window), Some(remote)) = (self.window.upgrade(), self.remote.upgrade()) else {
+            return;
+        };
+        let Some(selection) = remote.rename_selection() else {
+            return;
+        };
+        let Some(source) = selection.parent().child(&selection.entry.name) else {
+            self.notice("无法表示所选项目的远程地址。");
+            return;
+        };
+        let (dialog, entry, feedback) = name_prompt(
+            &window,
+            "重命名远程项目",
+            "重命名",
+            &source.uri(),
+            "新名称",
+            "jwm-files-remote-rename-name",
+        );
+        let end = if let Some(initial) = selection.entry.name.to_str() {
+            entry.set_text(initial);
+            let kind = if selection.entry.kind == RemoteEntryKind::Directory {
+                jwm_file_core::FileKind::Directory
+            } else {
+                jwm_file_core::FileKind::Regular
+            };
+            crate::rename_selection_end(initial, kind)
+        } else {
+            let display = jwm_file_core::display_native_name(&selection.entry.name);
+            let original = gtk::Label::builder()
+                .label(format!("原名：{display}"))
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build();
+            let panel = dialog.content_area();
+            panel.insert_child_after(&original, panel.first_child().as_ref());
+            -1
+        };
+        dialog.connect_response({
+            let weak = Rc::downgrade(self);
+            let entry = entry.clone();
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept
+                    && let Some(writer) = weak.upgrade()
+                {
+                    let name = OsString::from(entry.text().as_str());
+                    if name == selection.entry.name || selection.parent().child(&name).is_none() {
+                        feedback.set_text("请输入不同的有效新名称。名称不能包含 /。");
+                        feedback.set_visible(true);
+                        return;
+                    }
+                    writer.submit(
+                        selection.parent().clone(),
+                        Write::Rename(Rename {
+                            selection: selection.clone(),
+                            name,
+                        }),
+                    );
+                }
+                dialog.destroy();
+            }
+        });
+        dialog.present();
+        entry.grab_focus();
+        entry.select_region(0, end);
+    }
+
     fn submit(self: &Rc<Self>, parent: RemoteLocation, operation: Write) -> bool {
         let Some((window, current)) = self.ready() else {
             return false;
         };
         if current != parent {
             self.notice("远程目录已变化，请重新选择目标。");
+            return false;
+        }
+        if let Write::Rename(rename) = &operation
+            && !self
+                .remote
+                .upgrade()
+                .is_some_and(|view| view.still_rename_selection(&rename.selection))
+        {
+            self.notice("远程目录或所选项目已变化，请重新选择。");
             return false;
         }
         let lease = match &operation {
@@ -423,7 +485,7 @@ impl Writer {
                     }
                 }
             }
-            Write::CreateDirectory(_) => None,
+            Write::CreateDirectory(_) | Write::Rename(_) => None,
         };
         let hold = window.application().map(|app| app.hold());
         let cancel = gio::Cancellable::new();
@@ -432,9 +494,10 @@ impl Writer {
         self.details.clear();
         let writer = self.clone();
         glib::spawn_future_local(async move {
-            let outcome = match operation {
-                Write::Upload(uploads) => writer.upload(uploads, &cancel).await,
-                Write::CreateDirectory(target) => writer.mkdir(&target, &cancel).await,
+            let (outcome, renamed) = match operation {
+                Write::Upload(uploads) => (writer.upload(uploads, &cancel).await, None),
+                Write::CreateDirectory(target) => (writer.mkdir(&target, &cancel).await, None),
+                Write::Rename(rename) => writer.rename(rename, &cancel).await,
             };
             drop(lease);
             writer.pending.take();
@@ -445,7 +508,11 @@ impl Writer {
             if outcome.changed
                 && let Some(remote) = writer.remote.upgrade()
             {
-                remote.refresh_after_write(parent);
+                if let Some((selection, name)) = renamed {
+                    remote.refresh_after_rename(selection, name);
+                } else {
+                    remote.refresh_after_write(parent);
+                }
             }
             drop(hold);
         });
@@ -520,4 +587,91 @@ impl Writer {
             report: None,
         }
     }
+
+    async fn rename(
+        &self,
+        rename: Rename,
+        cancel: &gio::Cancellable,
+    ) -> (Outcome, Option<(RenameSelection, OsString)>) {
+        let name = jwm_file_core::display_native_name(&rename.name);
+        self.notice(&format!("正在重命名远程项目… {name}"));
+        let expected = &rename.selection.entry;
+        let parent = rename.selection.parent();
+        let receipt = match (parent.child(&expected.name), parent.child(&rename.name)) {
+            (
+                Some(source @ RemoteLocation::Sftp { .. }),
+                Some(target @ RemoteLocation::Sftp { .. }),
+            ) => remote_ssh::rename(&source.uri(), &target.uri(), expected, cancel).await,
+            (Some(RemoteLocation::Docker(source)), Some(RemoteLocation::Docker(target))) => {
+                remote_docker::rename(&source, &target, expected, cancel).await
+            }
+            _ => remote_rename::Outcome::Rejected("请选择同一远程目录中的有效新名称。".into()),
+        };
+        let (message, changed, confirmed) = match receipt {
+            remote_rename::Outcome::Renamed => (format!("已重命名为 {name}。"), true, true),
+            remote_rename::Outcome::RenamedWithWarning(warning) => {
+                (format!("已重命名为 {name}。{warning}"), true, true)
+            }
+            remote_rename::Outcome::Rejected(error) => (format!("重命名：{error}"), false, false),
+            remote_rename::Outcome::Uncertain(error) => (
+                format!("无法确认远程重命名结果，请核对目录。{error}"),
+                true,
+                false,
+            ),
+        };
+        (
+            Outcome {
+                message,
+                changed,
+                report: None,
+            },
+            confirmed.then_some((rename.selection, rename.name)),
+        )
+    }
+}
+
+fn name_prompt(
+    window: &gtk::ApplicationWindow,
+    title: &str,
+    accept: &str,
+    location: &str,
+    placeholder: &str,
+    widget_name: &str,
+) -> (gtk::Dialog, gtk::Entry, gtk::Label) {
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .title(title)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(450)
+        .build();
+    dialog.add_button("取消", gtk::ResponseType::Cancel);
+    dialog.add_button(accept, gtk::ResponseType::Accept);
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let panel = dialog.content_area();
+    panel.set_spacing(8);
+    panel.set_margin_start(12);
+    panel.set_margin_end(12);
+    panel.set_margin_top(12);
+    panel.set_margin_bottom(12);
+    let destination = gtk::Label::builder()
+        .label(location)
+        .tooltip_text(location)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build();
+    let entry = gtk::Entry::builder()
+        .placeholder_text(placeholder)
+        .activates_default(true)
+        .build();
+    entry.set_widget_name(widget_name);
+    let feedback = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    panel.append(&destination);
+    panel.append(&entry);
+    panel.append(&feedback);
+    (dialog, entry, feedback)
 }

@@ -7,6 +7,7 @@ use crate::{
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    ffi::{OsStr, OsString},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -60,6 +61,12 @@ enum Listing {
     Verified,
 }
 
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Offset(f64),
+    Row(u32),
+}
+
 struct ContextRow {
     item: glib::WeakRef<gtk::ListItem>,
     bound: glib::Object,
@@ -96,8 +103,9 @@ pub(super) struct RemoteView {
     selection: gtk::MultiSelection,
     listing: Cell<Listing>,
     scroll: gtk::Adjustment,
-    scroll_target: Cell<Option<f64>>,
+    scroll_target: Cell<Option<ScrollTarget>>,
     scroll_tick: RefCell<Option<gtk::TickCallbackId>>,
+    named_selection: RefCell<Option<(OsString, RemoteEntryKind)>>,
     search_bar: gtk::Box,
     search_entry: gtk::SearchEntry,
     search_pending: RefCell<Option<gio::Cancellable>>,
@@ -199,6 +207,7 @@ impl RemoteView {
             scroll: scroller.vadjustment(),
             scroll_target: Cell::new(None),
             scroll_tick: RefCell::new(None),
+            named_selection: RefCell::new(None),
             search_bar,
             search_entry,
             search_pending: RefCell::new(None),
@@ -307,6 +316,7 @@ impl RemoteView {
     pub(super) fn mark_stale(&self) {
         if self.has_listing() {
             self.listing.set(Listing::Cached);
+            self.cancel_named_selection();
             self.close_context();
         }
     }
@@ -314,6 +324,7 @@ impl RemoteView {
     pub(super) fn set_loading(&self, loading: bool) {
         self.loading.set_visible(loading);
         if loading {
+            self.cancel_named_selection();
             self.close_context();
         }
         self.spinner.set_spinning(loading);
@@ -357,6 +368,26 @@ impl RemoteView {
 
     pub(super) fn selected_count(&self) -> u64 {
         self.selection.selection().size()
+    }
+
+    pub(super) fn select_named(self: &Rc<Self>, name: &OsStr, kind: RemoteEntryKind) {
+        if !self.can_activate() {
+            return;
+        }
+        // A refresh rebuilds the name projection in the background.
+        if self.search() {
+            self.named_selection.replace(Some((name.to_owned(), kind)));
+        } else {
+            self.select_visible_name(name, kind);
+        }
+    }
+
+    fn select_visible_name(self: &Rc<Self>, name: &OsStr, kind: RemoteEntryKind) {
+        if let Some(row) = self.entries.matching_position(name, kind) {
+            self.selection.select_item(row, true);
+            self.scroll_target.set(Some(ScrollTarget::Row(row)));
+            self.schedule_scroll();
+        }
     }
 
     fn can_activate(&self) -> bool {
@@ -439,6 +470,7 @@ impl RemoteView {
             let weak = Rc::downgrade(self);
             move |_| {
                 if let Some(view) = weak.upgrade() {
+                    view.cancel_named_selection();
                     view.close_context();
                 }
             }
@@ -447,6 +479,7 @@ impl RemoteView {
             let weak = Rc::downgrade(self);
             move |_, _, _| {
                 if let Some(view) = weak.upgrade() {
+                    view.cancel_named_selection();
                     view.close_context();
                 }
             }
@@ -641,6 +674,7 @@ impl RemoteView {
             if let Some(this) = weak.upgrade() {
                 this.cancel_search();
                 this.cancel_scroll();
+                this.named_selection.take();
             }
         });
         let weak = Rc::downgrade(self);
@@ -701,10 +735,10 @@ impl RemoteView {
     fn position(&self) -> Position {
         Position {
             selected: self.selected_sources().into(),
-            scroll: self
-                .scroll_target
-                .get()
-                .unwrap_or_else(|| self.scroll.value()),
+            scroll: match self.scroll_target.get() {
+                Some(ScrollTarget::Offset(offset)) => offset,
+                _ => self.scroll.value(),
+            },
         }
     }
 
@@ -717,7 +751,8 @@ impl RemoteView {
                 self.entries.display_position(source)
             }
         }));
-        self.scroll_target.set(Some(position.scroll));
+        self.scroll_target
+            .set(Some(ScrollTarget::Offset(position.scroll)));
         if !self.search() {
             self.schedule_scroll();
         }
@@ -738,8 +773,18 @@ impl RemoteView {
                 return glib::ControlFlow::Continue;
             }
             this.scroll_tick.take();
-            if let Some(target) = this.scroll_target.take() {
-                this.scroll.set_value(target);
+            match this.scroll_target.take() {
+                Some(ScrollTarget::Offset(offset)) => this.scroll.set_value(offset),
+                Some(ScrollTarget::Row(row))
+                    if this.can_activate()
+                        && this.selection.is_selected(row)
+                        && this.selected_count() == 1 =>
+                {
+                    let _ = this
+                        .list
+                        .activate_action("list.scroll-to-item", Some(&row.to_variant()));
+                }
+                _ => {}
             }
             glib::ControlFlow::Break
         });
@@ -753,9 +798,17 @@ impl RemoteView {
         }
     }
 
+    fn cancel_named_selection(&self) {
+        self.named_selection.take();
+        if matches!(self.scroll_target.get(), Some(ScrollTarget::Row(_))) {
+            self.cancel_scroll();
+        }
+    }
+
     fn reset_requests(&self) {
         self.cancel_scroll();
         self.cancel_search();
+        self.named_selection.take();
         self.applied_search.take();
     }
 
@@ -814,9 +867,13 @@ impl RemoteView {
                 return;
             }
             this.search_pending.take();
+            let named = this.named_selection.take();
             if let Ok((text, Some(filter))) = result {
                 this.applied_search.replace(Some(text));
                 this.apply_filter(Some(Arc::new(filter)));
+                if let Some((name, kind)) = named {
+                    this.select_visible_name(&name, kind);
+                }
             }
             this.schedule_scroll();
         });
@@ -866,6 +923,7 @@ fn row_commands(
     }
     let mut info = vec![("copy-item-path", "复制远程地址")];
     if single.is_some() {
+        info.push(("rename", "重命名…"));
         info.push(("item-properties", "属性"));
     }
     sections.push(info);
@@ -1030,7 +1088,12 @@ mod tests {
         };
         assert_eq!(
             names(row_commands(Some(RemoteEntryKind::Directory), false, false)),
-            ["open-selection", "copy-item-path", "item-properties"]
+            [
+                "open-selection",
+                "copy-item-path",
+                "rename",
+                "item-properties"
+            ]
         );
         assert_eq!(
             names(row_commands(Some(RemoteEntryKind::File), true, true)),
@@ -1039,8 +1102,22 @@ mod tests {
                 "remote-download-selection",
                 "copy-file",
                 "copy-item-path",
+                "rename",
                 "item-properties"
             ]
+        );
+        assert_eq!(
+            names(row_commands(Some(RemoteEntryKind::Symlink), false, false)),
+            [
+                "open-selection",
+                "copy-item-path",
+                "rename",
+                "item-properties"
+            ]
+        );
+        assert_eq!(
+            names(row_commands(Some(RemoteEntryKind::Other), false, false)),
+            ["copy-item-path", "rename", "item-properties"]
         );
         assert_eq!(
             names(row_commands(None, true, true)),
@@ -1073,8 +1150,15 @@ mod tests {
             let copied = copied.clone();
             move |_, _| copied.set(copied.get() + 1)
         });
+        let renamed = Rc::new(Cell::new(0_u32));
+        let rename = gio::SimpleAction::new("rename", None);
+        rename.connect_activate({
+            let renamed = renamed.clone();
+            move |_, _| renamed.set(renamed.get() + 1)
+        });
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&copy);
+        actions.add_action(&rename);
         window.insert_action_group("win", Some(&actions));
         let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
         view.set_entries(listing(&wanted, false), false);
@@ -1101,6 +1185,10 @@ mod tests {
         assert_eq!(copied.get(), 1);
         assert!(!popup.is_visible());
         let popup = show();
+        popup.activate_action("remote-menu.rename", None).unwrap();
+        assert_eq!(renamed.get(), 1);
+        assert!(!popup.is_visible());
+        let popup = show();
         view.set_show_hidden(true);
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
@@ -1110,6 +1198,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(copied.get(), 1);
+        assert!(popup.activate_action("remote-menu.rename", None).is_err());
+        assert_eq!(renamed.get(), 1);
 
         until(|| item().and_then(|item| view.context_row(&item)).is_some());
         view.selection.select_item(0, true);
@@ -1118,6 +1208,60 @@ mod tests {
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
         assert_eq!(copied.get(), 1);
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn renamed_item_is_revealed_by_exact_name_after_projection() {
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let window = gtk::Window::builder()
+            .default_width(500)
+            .default_height(280)
+            .child(&view.widget)
+            .build();
+        let old_name = OsString::from_vec(b"target-row-110-\xfe\n".to_vec());
+        let renamed = OsString::from_vec(b"target-row-110-\xff\n".to_vec());
+        assert_eq!(old_name.to_string_lossy(), renamed.to_string_lossy());
+        view.set_entries(listing(&old_name, false), false);
+        window.present();
+        view.open_search();
+        view.search_entry.set_text("target");
+        until(|| view.entries.n_items() == 121 && view.scroll_target.get().is_none());
+        view.select_named(&old_name, RemoteEntryKind::File);
+        assert_eq!(view.selected().unwrap().name, old_name);
+
+        view.refresh_entries(listing(&renamed, true), false);
+        view.select_named(&renamed, RemoteEntryKind::File);
+        assert!(view.named_selection.borrow().is_some());
+        let list = view.list.upcast_ref::<gtk::Widget>();
+        until(|| {
+            view.scroll_target.get().is_none()
+                && view.selected().is_some_and(|entry| entry.name == renamed)
+                && view
+                    .rows
+                    .realized_position(list, view.selection.selection().minimum())
+                    .and_then(|item| item.child())
+                    .is_some_and(|child| crate::visible_in_file_view(&child, list))
+        });
+        assert!(view.scroll.value() > 2000.0);
+        assert_eq!(view.search_entry.text(), "target");
+
+        view.selection.unselect_all();
+        view.select_named(&old_name, RemoteEntryKind::File);
+        view.select_named(&renamed, RemoteEntryKind::Directory);
+        view.select_named(OsStr::new(".target-hidden"), RemoteEntryKind::File);
+        view.select_named(OsStr::new("other-name"), RemoteEntryKind::File);
+        assert!(view.selected().is_none());
+        assert!(view.scroll_target.get().is_none());
+
+        view.select_named(&renamed, RemoteEntryKind::File);
+        assert!(view.scroll_tick.borrow().is_some());
+        view.set_entries(listing(&old_name, false), false);
+        until(|| view.entries.n_items() == 121 && view.scroll_target.get().is_none());
+        assert!(view.selected().is_none());
+        assert_eq!(view.scroll.value(), 0.0);
         window.close();
     }
 

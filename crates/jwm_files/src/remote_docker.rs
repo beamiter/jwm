@@ -5,6 +5,7 @@ use crate::remote_location::{
     DockerLocation, RemoteEntry, RemoteEntryKind, valid_container, valid_docker_context,
 };
 use crate::{
+    remote_rename::{self, Outcome},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
@@ -128,6 +129,15 @@ else
 fi
 "#;
 
+const RENAME_LAUNCH: &str = r#"
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' 'Python 3 is unavailable in this container' >&2
+    printf 'rejected:unsupported\n'
+    exit 1
+fi
+exec python3 -I -c "$@"
+"#;
+
 fn shell_path(path: &Path) -> Result<String, String> {
     let bytes = path.as_os_str().as_bytes();
     if !path.is_absolute() || bytes.contains(&0) {
@@ -141,6 +151,15 @@ fn shell_path(path: &Path) -> Result<String, String> {
 }
 
 fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Command, String> {
+    let mut command = container_shell(location, interactive)?;
+    command
+        .arg(format!("{DECODE_PATH}{script}"))
+        .arg("jwm-files")
+        .arg(shell_path(&location.path)?);
+    Ok(command)
+}
+
+fn container_shell(location: &DockerLocation, interactive: bool) -> Result<Command, String> {
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
     }
@@ -149,11 +168,7 @@ fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Co
     if interactive {
         command.arg("--interactive");
     }
-    command
-        .args(["--workdir", "/", "--", &location.container, "sh", "-c"])
-        .arg(format!("{DECODE_PATH}{script}"))
-        .arg("jwm-files")
-        .arg(shell_path(&location.path)?);
+    command.args(["--workdir", "/", "--", &location.container, "sh", "-c"]);
     Ok(command)
 }
 
@@ -688,6 +703,54 @@ pub(super) async fn make_directory(
     worker(cancel, move |cancel| mkdir(command, cancel)).await
 }
 
+pub(super) async fn rename(
+    source: &DockerLocation,
+    target: &DockerLocation,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Outcome {
+    let command = match rename_command(source, target, expected) {
+        Ok(command) => command,
+        Err(error) => return Outcome::Rejected(error),
+    };
+    worker(cancel, move |cancel| Ok(rename_on_worker(command, cancel)))
+        .await
+        .unwrap_or_else(Outcome::Uncertain)
+}
+
+fn rename_command(
+    source: &DockerLocation,
+    target: &DockerLocation,
+    expected: &RemoteEntry,
+) -> Result<Command, String> {
+    if source.context != target.context || source.container != target.container {
+        return Err("Docker 重命名要求原项目和目标位于同一个上下文及容器。".into());
+    }
+    let args = remote_rename::arguments(&source.path, &target.path, expected)?;
+    let mut command = container_shell(source, false)?;
+    command
+        .args([RENAME_LAUNCH, "jwm-files", remote_rename::SCRIPT])
+        .args(args);
+    Ok(command)
+}
+
+fn rename_on_worker(command: Command, cancel: &gio::Cancellable) -> Outcome {
+    let child = match RunningChild::spawn(command, false, cancel) {
+        Ok(child) => child,
+        Err(error) => return Outcome::Rejected(error),
+    };
+    let mut receipt = Vec::new();
+    let status = run_pipes(child, cancel, COMMAND_TIMEOUT, None, |chunk| {
+        if chunk.len() > remote_rename::RECEIPT_LIMIT - receipt.len() {
+            receipt.clear();
+            return Err("Docker 返回了无效的重命名回执".into());
+        }
+        receipt.extend_from_slice(chunk);
+        Ok(())
+    });
+    remote_rename::interpret(&receipt, status.err())
+}
+
 fn mkdir(command: Command, cancel: &gio::Cancellable) -> Result<(), String> {
     let child = RunningChild::spawn(command, false, cancel)?;
     // mkdir can publish as soon as the command starts. A later cancellation
@@ -776,6 +839,163 @@ mod tests {
         );
         assert_eq!(inherited.get_envs().count(), 0);
         assert!(docker_command(Some("--host=wrong")).is_err());
+    }
+
+    fn listed(path: &Path, kind: RemoteEntryKind, size: Option<u64>) -> RemoteEntry {
+        RemoteEntry {
+            name: path.file_name().unwrap().to_owned(),
+            kind,
+            size,
+        }
+    }
+
+    fn local_rename(source: &Path, target: &Path, entry: &RemoteEntry) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", RENAME_LAUNCH, "jwm-files", remote_rename::SCRIPT])
+            .args(remote_rename::arguments(source, target, entry).unwrap());
+        command
+    }
+
+    #[test]
+    fn rename_preserves_native_names_symlinks_and_existing_targets() {
+        let fixture = Fixture::new();
+        let source = fixture
+            .0
+            .join(OsString::from_vec(b"-source %\xff\n".to_vec()));
+        let target = fixture
+            .0
+            .join(OsString::from_vec(b"-target '$(literal)\x80\n".to_vec()));
+        fs::write(&source, b"payload").unwrap();
+        let entry = listed(&source, RemoteEntryKind::File, Some(7));
+        let cancel = gio::Cancellable::new();
+        assert_eq!(
+            rename_on_worker(local_rename(&source, &target, &entry), &cancel),
+            Outcome::Renamed
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+
+        let link = fixture.0.join("dangling-link");
+        symlink("missing", &link).unwrap();
+        let entry = listed(&link, RemoteEntryKind::Symlink, None);
+        assert!(matches!(
+            rename_on_worker(local_rename(&link, &target, &entry), &cancel),
+            Outcome::Rejected(_)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing"));
+        let renamed = fixture.0.join("renamed-link");
+        assert_eq!(
+            rename_on_worker(local_rename(&link, &renamed, &entry), &cancel),
+            Outcome::Renamed
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_link(&renamed).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn rename_rejects_changed_metadata_and_missing_capability() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let target = fixture.0.join("target");
+        fs::write(&source, b"different bytes").unwrap();
+        let old_size = listed(&source, RemoteEntryKind::File, Some(6));
+        let wrong_kind = listed(&source, RemoteEntryKind::Directory, None);
+        let cancel = gio::Cancellable::new();
+        for entry in [old_size, wrong_kind] {
+            let result = rename_on_worker(local_rename(&source, &target, &entry), &cancel);
+            assert!(matches!(result, Outcome::Rejected(message) if message.contains("已变化")));
+        }
+
+        let entry = listed(&source, RemoteEntryKind::File, Some(15));
+        let mut command = local_rename(&source, &target, &entry);
+        command.env("PATH", fixture.0.join("missing-bin"));
+        let result = rename_on_worker(command, &cancel);
+        assert!(matches!(result, Outcome::Rejected(message) if message.contains("Python 3")));
+        assert_eq!(fs::read(source).unwrap(), b"different bytes");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn rename_checks_namespace_witness_without_following_its_name() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let target = fixture.0.join("target");
+        let token_path = fixture.0.join("token");
+        let witness = fixture.0.join("witness");
+        let token = b"receipt\0\xff";
+        fs::write(&source, b"payload").unwrap();
+        fs::write(&token_path, token).unwrap();
+        symlink(&token_path, &witness).unwrap();
+        let entry = listed(&source, RemoteEntryKind::File, Some(7));
+        let cancel = gio::Cancellable::new();
+        let invoke = |bytes: &[u8]| {
+            let mut command = local_rename(&source, &target, &entry);
+            command.args([remote_rename::hex(b"witness"), remote_rename::hex(bytes)]);
+            rename_on_worker(command, &cancel)
+        };
+        assert!(matches!(invoke(token), Outcome::Rejected(_)));
+        assert!(!target.exists());
+        fs::remove_file(&witness).unwrap();
+        fs::write(&witness, token).unwrap();
+        assert!(matches!(invoke(b"incorrect"), Outcome::Rejected(_)));
+        assert!(!target.exists());
+        assert_eq!(invoke(token), Outcome::Renamed);
+        assert_eq!(fs::read(&witness).unwrap(), token);
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn rename_rejects_context_changes_and_discarded_receipts_are_uncertain() {
+        let fixture = Fixture::new();
+        let source = DockerLocation {
+            context: Some("west".into()),
+            container: "box".into(),
+            path: "/folder/source".into(),
+        };
+        let mut target = DockerLocation {
+            context: Some("east".into()),
+            container: "box".into(),
+            path: "/folder/target".into(),
+        };
+        let entry = listed(&source.path, RemoteEntryKind::File, None);
+        assert!(rename_command(&source, &target, &entry).is_err());
+        target.context = source.context.clone();
+        target.container = "other".into();
+        assert!(rename_command(&source, &target, &entry).is_err());
+
+        let cancel = gio::Cancellable::new();
+        let command = || {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", r#"touch "$1"; exec sleep 10"#, "jwm-test"])
+                .arg(fixture.0.join("started"));
+            command
+        };
+        cancel.cancel();
+        assert!(matches!(
+            rename_on_worker(command(), &cancel),
+            Outcome::Rejected(_)
+        ));
+        assert!(!fixture.0.join("started").exists());
+
+        let cancel = gio::Cancellable::new();
+        let stop = cancel.clone();
+        let entered = fixture.0.join("started");
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !entered.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.cancel();
+        });
+        assert!(matches!(
+            rename_on_worker(command(), &cancel),
+            Outcome::Uncertain(_)
+        ));
+        canceller.join().unwrap();
+        assert!(fixture.0.join("started").exists());
     }
 
     #[test]

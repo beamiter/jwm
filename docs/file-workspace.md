@@ -59,6 +59,14 @@ Right-click a row or press **Shift+F10** to open its actions. Properties
 file size when available. Right-click the empty area to upload files, make a
 folder, or refresh the remote directory.
 
+Select one entry and press **F2** or choose **重命名…** to rename it within its
+remote directory. The filesystem atomically refuses existing names. After a
+confirmed rename, the refreshed list selects the new name if the current view
+shows it. Rename needs Python 3 with `ctypes` and a Linux filesystem supporting
+`renameat2(RENAME_NOREPLACE)` on the remote host or inside the container.
+For SSH/SFTP, the OpenSSH client must also be able to run a command using
+noninteractive authentication in the same directory as the SFTP session.
+
 Select regular files with **Ctrl** or **Shift** and choose **下载选中文件…** to
 copy them to one local directory. Downloads run across tab changes, with a cancel control in the
 window footer. Once the download finishes, **打开所在目录** opens its local

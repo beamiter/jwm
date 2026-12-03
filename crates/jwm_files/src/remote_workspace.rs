@@ -13,6 +13,7 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    ffi::OsString,
     rc::{Rc, Weak},
 };
 
@@ -25,16 +26,34 @@ struct ViewKey {
     location: RemoteLocation,
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) struct UploadDestination {
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct VerifiedDirectory {
     key: ViewKey,
     epoch: u64,
 }
 
-impl UploadDestination {
+impl VerifiedDirectory {
     pub(super) fn location(&self) -> &RemoteLocation {
         &self.key.location
     }
+}
+
+#[derive(Clone)]
+pub(super) struct RenameSelection {
+    directory: VerifiedDirectory,
+    pub(super) entry: RemoteEntry,
+}
+
+impl RenameSelection {
+    pub(super) fn parent(&self) -> &RemoteLocation {
+        self.directory.location()
+    }
+}
+
+#[derive(Clone)]
+struct LoadTarget {
+    location: RemoteLocation,
+    history: Option<usize>,
 }
 
 impl ViewKey {
@@ -99,6 +118,7 @@ pub(super) struct Workspace {
     downloader: Rc<crate::remote_download_ui::Downloader>,
     preview: RefCell<Option<Preview>>,
     displayed: RefCell<Option<ViewKey>>,
+    requested: RefCell<Option<LoadTarget>>,
     showing_cache: Cell<bool>,
     cache: RefCell<ViewCache>,
 }
@@ -182,6 +202,7 @@ impl Workspace {
             downloader: downloader.clone(),
             preview: RefCell::new(None),
             displayed: RefCell::new(None),
+            requested: RefCell::new(None),
             showing_cache: Cell::new(false),
             cache: RefCell::new(ViewCache::default()),
         });
@@ -261,10 +282,25 @@ impl Workspace {
         &self.view.widget
     }
 
-    pub(super) fn capture_upload(&self) -> Option<UploadDestination> {
+    pub(super) fn capture_directory(&self) -> Option<VerifiedDirectory> {
         let key = self.verified_key()?;
         let epoch = self.state.upgrade()?.borrow().comparison_scan_epoch;
-        Some(UploadDestination { key, epoch })
+        Some(VerifiedDirectory { key, epoch })
+    }
+
+    pub(super) fn rename_selection(&self) -> Option<RenameSelection> {
+        let (key, entry) = self.single_selection()?;
+        let epoch = self.state.upgrade()?.borrow().comparison_scan_epoch;
+        Some(RenameSelection {
+            directory: VerifiedDirectory { key, epoch },
+            entry,
+        })
+    }
+
+    pub(super) fn still_rename_selection(&self, selection: &RenameSelection) -> bool {
+        self.capture_directory().as_ref() == Some(&selection.directory)
+            && self.view.selected_count() == 1
+            && self.view.selected().as_ref() == Some(&selection.entry)
     }
 
     pub(super) fn copy_address(&self, clipboard: &gtk::gdk::Clipboard) {
@@ -326,8 +362,35 @@ impl Workspace {
     }
 
     pub(super) fn refresh_after_write(self: &Rc<Self>, parent: RemoteLocation) {
-        if self.verified_location().as_ref() == Some(&parent) {
-            self.visit(parent, None);
+        self.refresh_written_directory(parent, None);
+    }
+
+    pub(super) fn refresh_after_rename(
+        self: &Rc<Self>,
+        selection: RenameSelection,
+        name: OsString,
+    ) {
+        let reveal = self
+            .still_rename_selection(&selection)
+            .then_some((name, selection.entry.kind));
+        self.refresh_written_directory(selection.directory.key.location, reveal);
+    }
+
+    fn refresh_written_directory(
+        self: &Rc<Self>,
+        parent: RemoteLocation,
+        reveal: Option<(OsString, RemoteEntryKind)>,
+    ) {
+        let requested = self.state.upgrade().and_then(|state| {
+            state.borrow().remote_pending.as_ref()?;
+            self.requested.borrow().clone()
+        });
+        if let Some(requested) = requested {
+            if requested.location == parent {
+                self.visit_and_select(parent, requested.history, None);
+            }
+        } else if self.location().as_ref() == Some(&parent) {
+            self.visit_and_select(parent, None, reveal);
         }
     }
 
@@ -430,6 +493,7 @@ impl Workspace {
             return;
         }
         self.preview.take();
+        self.requested.take();
         self.remember_displayed();
         self.showing_cache.set(false);
         self.view.clear();
@@ -458,7 +522,6 @@ impl Workspace {
                 "comparison-pane",
                 "open-with",
                 "folder-terminal",
-                "rename",
                 "batch-rename",
                 "volume-trash",
                 "move-to-home-trash",
@@ -542,6 +605,15 @@ impl Workspace {
     }
 
     pub(super) fn visit(self: &Rc<Self>, location: RemoteLocation, history: Option<usize>) {
+        self.visit_and_select(location, history, None);
+    }
+
+    fn visit_and_select(
+        self: &Rc<Self>,
+        location: RemoteLocation,
+        history: Option<usize>,
+        reveal: Option<(OsString, RemoteEntryKind)>,
+    ) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -553,6 +625,10 @@ impl Workspace {
         let Some((tab, cancel)) = self.begin(message) else {
             return;
         };
+        self.requested.replace(Some(LoadTarget {
+            location: location.clone(),
+            history,
+        }));
         self.show_address();
         self.notice(&format!("{} {}", message, location.uri()));
         let weak = Rc::downgrade(self);
@@ -600,6 +676,9 @@ impl Workspace {
                     this.cache.borrow_mut().forget(&key);
                     this.displayed.replace(Some(key));
                     this.showing_cache.set(false);
+                    if let Some((name, kind)) = reveal {
+                        this.view.select_named(&name, kind);
+                    }
                     this.sync(&location);
                     this.notice(&format!("共 {count} 项"));
                 }
@@ -659,6 +738,7 @@ impl Workspace {
             }
             browser.remote_pending.take();
         }
+        self.requested.take();
         self.view.set_loading(false);
         Some(state)
     }
@@ -666,6 +746,7 @@ impl Workspace {
     fn cancel(&self) {
         if let Some(state) = self.state.upgrade() {
             state.borrow_mut().cancel_remote();
+            self.requested.take();
             if let Some(location) = self.location() {
                 self.sync(&location);
             }

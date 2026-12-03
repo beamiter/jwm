@@ -2,22 +2,31 @@
 
 use crate::{
     remote_download::{self, Target},
-    remote_location::{RemoteEntry, RemoteEntryKind},
+    remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_rename::{self, Outcome},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
 use futures_channel::oneshot;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
-    io::{Read, Write},
+    fs,
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
     path::Component,
-    time::Duration,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 const ATTRIBUTES: &str = "standard::name,standard::type,standard::size";
 const BATCH_SIZE: i32 = 128;
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
+const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
+const DIAGNOSTIC_LIMIT: usize = 4096;
+const WITNESS_ATTRIBUTES: &str = "standard::type,standard::size";
 
 async fn wait_for<T>(
     start: impl FnOnce(oneshot::Sender<Result<T, glib::Error>>),
@@ -453,6 +462,414 @@ pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Resu
     .await
 }
 
+struct RenameWitness {
+    file: gio::File,
+    name: String,
+    token: [u8; 32],
+}
+
+struct WitnessDeadline {
+    cancel: gio::Cancellable,
+    _stop: mpsc::Sender<()>,
+}
+
+impl WitnessDeadline {
+    fn new() -> io::Result<Self> {
+        let cancel = gio::Cancellable::new();
+        let (stop, stopped) = mpsc::channel();
+        let deadline = cancel.clone();
+        std::thread::Builder::new()
+            .name("jwm-files-sftp-witness".into())
+            .spawn(move || {
+                if stopped.recv_timeout(WITNESS_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    deadline.cancel();
+                }
+            })?;
+        Ok(Self {
+            cancel,
+            _stop: stop,
+        })
+    }
+}
+
+impl RenameWitness {
+    fn create(parent: &gio::File) -> Result<Self, String> {
+        let mut random = [0; 48];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut entropy| entropy.read_exact(&mut random))
+            .map_err(|error| format!("无法生成 SSH 目录验证标记。{error}"))?;
+        let name = format!(".jwm-rename-{}", remote_rename::hex(&random[..16]));
+        let witness = Self {
+            file: parent.child(&name),
+            name,
+            token: random[16..].try_into().expect("32-byte witness token"),
+        };
+        // Wait for exclusive creation to finish before taking responsibility
+        // for this name. An uncertain create is never followed by an unlink.
+        let deadline = WitnessDeadline::new().map_err(|error| error.to_string())?;
+        let cancel = Some(&deadline.cancel);
+        let stream = witness
+            .file
+            .create(gio::FileCreateFlags::PRIVATE, cancel)
+            .map_err(|error| {
+                let operation = if deadline.cancel.is_cancelled() {
+                    "创建 SSH 目录验证标记超时"
+                } else {
+                    "无法创建 SSH 目录验证标记"
+                };
+                format!("{operation} {}。{error}", witness.file.uri())
+            })?;
+        let write = stream.write_all(&witness.token, cancel);
+        let close = stream.close(cancel);
+        let timed_out = deadline.cancel.is_cancelled();
+        drop(deadline);
+        let written = match write {
+            Ok((count, None)) if count == witness.token.len() => Ok(()),
+            Ok((_, Some(error))) | Err(error) => Err(error.to_string()),
+            Ok(_) => Err("SSH 目录验证标记写入不完整。".into()),
+        };
+        if let Err(error) = written.and_then(|()| close.map_err(|error| error.to_string())) {
+            let error = if timed_out {
+                format!("写入 SSH 目录验证标记超时。{error}")
+            } else {
+                error
+            };
+            return Err(match witness.cleanup_error() {
+                Some(warning) => format!("{error} {warning}"),
+                None => error,
+            });
+        }
+        Ok(witness)
+    }
+
+    fn remove(&self, cancel: &gio::Cancellable) -> Result<(), glib::Error> {
+        let info = self.file.query_info(
+            WITNESS_ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )?;
+        let changed = || glib::Error::new(gio::IOErrorEnum::InvalidData, "验证标记内容已变化。");
+        if info.file_type() != gio::FileType::Regular || info.size() != self.token.len() as i64 {
+            return Err(changed());
+        }
+        let input = self.file.read(Some(cancel))?;
+        let mut observed = [0; 33];
+        let read = input.read_all(&mut observed, Some(cancel));
+        let close = input.close(Some(cancel));
+        let (count, error) = read?;
+        close?;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if count != self.token.len() || observed[..count] != self.token {
+            return Err(changed());
+        }
+        self.file.delete(Some(cancel))
+    }
+
+    fn cleanup_error(&self) -> Option<String> {
+        let error = match WitnessDeadline::new() {
+            Ok(deadline) => match self.remove(&deadline.cancel) {
+                Ok(()) => return None,
+                Err(error) if error.matches(gio::IOErrorEnum::NotFound) => return None,
+                Err(error) if deadline.cancel.is_cancelled() => format!("等待清理超时。{error}"),
+                Err(error) => error.to_string(),
+            },
+            Err(error) => error.to_string(),
+        };
+        Some(format!(
+            "无法清理 SSH 目录验证标记 {}。{error}",
+            self.file.uri()
+        ))
+    }
+}
+
+fn ssh_command(server: &str, arguments: &[String; 5]) -> Result<Command, String> {
+    // `server` comes from RemoteLocation, so user info is escaped, IPv6 is
+    // bracketed, and an optional port has already been validated.
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=8",
+        "-oClearAllForwardings=yes",
+        "-oStdinNull=no",
+    ]);
+    let host_port = if let Some((user, host_port)) = server.split_once('@') {
+        let bytes = glib::Uri::unescape_bytes(user, None).map_err(|error| error.to_string())?;
+        let user = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+        command.args(["-l", user]);
+        host_port
+    } else {
+        server
+    };
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(ip) => {
+            let (host, suffix) = ip.split_once(']').ok_or("SSH 主机地址无效。")?;
+            (host, suffix.strip_prefix(':'))
+        }
+        None => host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port))),
+    };
+    if let Some(port) = port {
+        command.args(["-p", port]);
+    }
+    command
+        .args(["--", host, "python3", "-I", "-"])
+        .args(arguments);
+    Ok(command)
+}
+
+struct RenameChild(Child);
+
+impl Drop for RenameChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SshReceipt {
+    output: Vec<u8>,
+    error: Vec<u8>,
+    output_closed: bool,
+}
+
+fn read_ssh_reply(
+    mut child: RenameChild,
+    mut script: &[u8],
+    cancel: &gio::Cancellable,
+    receipt: &mut SshReceipt,
+) -> Result<ExitStatus, String> {
+    let mut input = child.0.stdin.take();
+    let mut output = child.0.stdout.take().expect("SSH stdout pipe");
+    let mut error = child.0.stderr.take().expect("SSH stderr pipe");
+    let input_fd = input.as_ref().expect("SSH stdin pipe").as_raw_fd();
+    // SAFETY: input_fd belongs to the live, private child stdin pipe.
+    let flags = unsafe { libc::fcntl(input_fd, libc::F_GETFL) };
+    if flags == -1
+        || unsafe { libc::fcntl(input_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut descriptors = [
+        libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: error.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: input_fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        },
+    ];
+    let mut streams = [
+        (
+            &mut output as &mut dyn Read,
+            &mut receipt.output,
+            remote_rename::RECEIPT_LIMIT + 1,
+        ),
+        (
+            &mut error as &mut dyn Read,
+            &mut receipt.error,
+            DIAGNOSTIC_LIMIT,
+        ),
+    ];
+    let mut buffer = [0; 4096];
+    let deadline = Instant::now() + RENAME_TIMEOUT;
+    loop {
+        if descriptors.iter().all(|descriptor| descriptor.fd < 0)
+            && let Some(status) = child.0.try_wait().map_err(|error| error.to_string())?
+        {
+            return Ok(status);
+        }
+        check_cancel(cancel)?;
+        if Instant::now() >= deadline {
+            return Err("等待 SSH 重命名回执超时。".into());
+        }
+        // SAFETY: poll borrows the live pipe FDs (or -1) and all three records.
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, 50) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        for (index, (descriptor, (pipe, bytes, limit))) in
+            descriptors.iter_mut().zip(&mut streams).enumerate()
+        {
+            if descriptor.revents == 0 {
+                continue;
+            }
+            match pipe.read(&mut buffer) {
+                Ok(0) => {
+                    descriptor.fd = -1;
+                    receipt.output_closed |= index == 0;
+                }
+                Ok(count) => bytes.extend_from_slice(&buffer[..count.min(*limit - bytes.len())]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let writer = &mut descriptors[2];
+        if writer.revents & libc::POLLOUT != 0 {
+            match input.as_mut().expect("active SSH stdin").write(script) {
+                Ok(written) => script = &script[written..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => script = &[],
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        if script.is_empty()
+            || writer.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        {
+            input.take();
+            writer.fd = -1;
+        }
+    }
+}
+
+fn run_rename(mut command: Command, witness: &RenameWitness, cancel: &gio::Cancellable) -> Outcome {
+    let token = remote_rename::hex(&witness.token);
+    let script = format!(
+        "import sys\ncode = bytes.fromhex('{}')\nsys.argv.extend(['{}', '{token}'])\nexec(code)\n",
+        remote_rename::hex(remote_rename::SCRIPT.as_bytes()),
+        remote_rename::hex(witness.name.as_bytes()),
+    );
+    if let Err(error) = check_cancel(cancel) {
+        return Outcome::Rejected(error);
+    }
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let child = match child {
+        Ok(child) => RenameChild(child),
+        Err(error) => return Outcome::Rejected(format!("无法启动 OpenSSH 客户端。{error}")),
+    };
+    let mut receipt = SshReceipt::default();
+    let status = read_ssh_reply(child, script.as_bytes(), cancel, &mut receipt);
+    let diagnostic = String::from_utf8_lossy(&receipt.error).replace(&token, "[目录验证标记]");
+    let output = if receipt.output_closed {
+        &receipt.output
+    } else {
+        &[][..]
+    };
+    if let Ok(status) = &status {
+        if output == b"This service allows sftp connections only.\n" {
+            return Outcome::Rejected(
+                "此 SSH 服务器仅允许 SFTP。安全重命名需要 SSH 命令权限。".into(),
+            );
+        }
+        if output.is_empty() && status.code() == Some(127) && diagnostic.contains("python3") {
+            return Outcome::Rejected("安全重命名需要远程主机提供 Python 3。".into());
+        }
+        if output.is_empty()
+            && status.code() == Some(255)
+            && (diagnostic.contains("Permission denied (")
+                || diagnostic.contains("Host key verification failed."))
+        {
+            return Outcome::Rejected(format!(
+                "无法通过 OpenSSH 执行安全重命名。{}",
+                diagnostic.trim()
+            ));
+        }
+    }
+    let diagnostic = status.err().or_else(|| {
+        let diagnostic = diagnostic.trim();
+        (!diagnostic.is_empty()).then(|| diagnostic.to_owned())
+    });
+    remote_rename::interpret(output, diagnostic)
+}
+
+fn rename_on_worker(
+    source: &str,
+    target: &str,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Result<Outcome, String> {
+    let parse = |uri: &str| match RemoteLocation::parse(uri) {
+        Some(Ok(RemoteLocation::Sftp { server, path })) => Ok((server, path)),
+        _ => Err("SFTP 重命名地址无效。"),
+    };
+    let (server, source_path) = parse(source)?;
+    let (target_server, target_path) = parse(target)?;
+    if server != target_server {
+        return Err("只能在同一 SFTP 目录中重命名。".into());
+    }
+    let arguments = remote_rename::arguments(&source_path, &target_path, expected)?;
+    let command = ssh_command(&server, &arguments)?;
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(
+        &RemoteLocation::Sftp {
+            server,
+            path: source_path,
+        }
+        .uri(),
+    );
+    let parent = source.parent().ok_or("SFTP 重命名需要上级目录。")?;
+    let observed = source
+        .query_info(
+            ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )
+        .and_then(entry)
+        .map_err(error_message)?;
+    if observed.name != expected.name
+        || observed.kind != expected.kind
+        || expected
+            .size
+            .is_some_and(|size| observed.size != Some(size))
+    {
+        return Err("所选项目已变化，请刷新目录后重试。".into());
+    }
+    check_cancel(cancel)?;
+    let witness = RenameWitness::create(&parent)?;
+    let mut outcome = run_rename(command, &witness, cancel);
+    if let Some(warning) = witness.cleanup_error() {
+        match &mut outcome {
+            Outcome::RenamedWithWarning(message)
+            | Outcome::Rejected(message)
+            | Outcome::Uncertain(message) => {
+                message.push(' ');
+                message.push_str(&warning);
+            }
+            Outcome::Renamed => outcome = Outcome::RenamedWithWarning(warning),
+        }
+    }
+    Ok(outcome)
+}
+
+pub(super) async fn rename(
+    source: &str,
+    target: &str,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Outcome {
+    let (source, target, expected) = (source.to_owned(), target.to_owned(), expected.clone());
+    worker(cancel, move |cancel| {
+        Ok(rename_on_worker(&source, &target, &expected, cancel).unwrap_or_else(Outcome::Rejected))
+    })
+    .await
+    .unwrap_or_else(Outcome::Uncertain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +897,92 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ssh_rename_passes_exact_endpoint_and_literal_arguments() {
+        let arguments = ["2f70", "6162", "2d2063ff0a", "f", "25"].map(str::to_owned);
+        let command = ssh_command("alice%40realm@[::1]:2222", &arguments).unwrap();
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args[5..],
+            [
+                "-l",
+                "alice@realm",
+                "-p",
+                "2222",
+                "--",
+                "::1",
+                "python3",
+                "-I",
+                "-",
+                "2f70",
+                "6162",
+                "2d2063ff0a",
+                "f",
+                "25"
+            ]
+        );
+        let command = ssh_command("key-only-alias", &arguments).unwrap();
+        assert_eq!(
+            command.get_args().skip(5).collect::<Vec<_>>(),
+            [
+                "--",
+                "key-only-alias",
+                "python3",
+                "-I",
+                "-",
+                "2f70",
+                "6162",
+                "2d2063ff0a",
+                "f",
+                "25"
+            ]
+        );
+    }
+
+    #[test]
+    fn witness_cleanup_only_removes_the_owned_token() {
+        let fixture = Fixture::new();
+        let parent = gio::File::for_path(&fixture.0);
+        let witness = RenameWitness::create(&parent).unwrap();
+        let path = fixture.0.join(&witness.name);
+        assert_eq!(fs::read(&path).unwrap(), witness.token);
+        assert!(witness.cleanup_error().is_none());
+        assert!(!path.exists());
+
+        let witness = RenameWitness::create(&parent).unwrap();
+        let path = fixture.0.join(&witness.name);
+        let mut replacement = witness.token;
+        replacement[0] ^= 0xff;
+        fs::write(&path, replacement).unwrap();
+        assert!(witness.cleanup_error().is_some());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+    }
+
+    #[test]
+    fn ssh_reply_is_cancellable_with_a_full_stdin_pipe() {
+        let child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cancel = gio::Cancellable::new();
+        let request = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            request.cancel();
+        });
+        let mut receipt = SshReceipt::default();
+        let now = Instant::now();
+        let script = vec![b'x'; 1024 * 1024];
+        let result = read_ssh_reply(RenameChild(child), &script, &cancel, &mut receipt);
+        thread.join().unwrap();
+        assert!(result.is_err());
+        assert!(now.elapsed() < Duration::from_secs(3));
+        assert!(receipt.output.is_empty());
     }
 
     #[test]
