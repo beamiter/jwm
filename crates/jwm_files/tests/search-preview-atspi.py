@@ -58,7 +58,10 @@ def inspect(atspi, pid, mode, path, line):
             text = item.get_text_iface()
             if text is None:
                 continue
-            first = text.get_text(0, min(text.get_character_count(), 160)).split("\n", 1)[0]
+            # PyGObject returns an Accessible wrapper whose deprecated
+            # get_text() shadows the Text interface method of the same name.
+            end = min(atspi.Text.get_character_count(text), 160)
+            first = atspi.Text.get_text(text, 0, end).split("\n", 1)[0]
             if first != line:
                 continue
             description = item.get_description()
