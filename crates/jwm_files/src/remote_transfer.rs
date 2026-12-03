@@ -1,4 +1,5 @@
-use gtk4::{self as gtk, glib, prelude::*};
+use crate::transfer_progress::{Phase, byte_count, format_bytes, pending_fraction};
+use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     ffi::OsStr,
     sync::{
@@ -20,7 +21,9 @@ struct Bytes {
     sent: AtomicU64,
     total: AtomicU64,
     known: AtomicBool,
+    transferring: AtomicBool,
     confirming: AtomicBool,
+    publication_possible: AtomicBool,
 }
 
 impl Progress {
@@ -29,8 +32,14 @@ impl Progress {
             sent: AtomicU64::new(0),
             total: AtomicU64::new(total.unwrap_or_default()),
             known: AtomicBool::new(total.is_some()),
+            transferring: AtomicBool::new(false),
             confirming: AtomicBool::new(false),
+            publication_possible: AtomicBool::new(false),
         }))
+    }
+
+    pub(super) fn transferring(&self) {
+        self.0.transferring.store(true, Release);
     }
 
     pub(super) fn set_total(&self, total: u64) {
@@ -46,6 +55,36 @@ impl Progress {
         self.0.confirming.store(true, Release);
     }
 
+    /// Set before sending a commit, and clear only on definite refusal.
+    pub(super) fn publication_possible(&self, possible: bool) {
+        self.0.publication_possible.store(possible, Release);
+    }
+
+    pub(super) fn rejected_during_preparation(&self) {
+        self.publication_possible(false);
+        self.0.confirming.store(false, Release);
+        self.0.transferring.store(false, Release);
+    }
+
+    fn phase(&self) -> Phase {
+        if self.0.confirming.load(Acquire) {
+            Phase::Confirming
+        } else if self.0.transferring.load(Acquire) {
+            Phase::Transferring
+        } else {
+            Phase::Preparing
+        }
+    }
+
+    pub(super) fn finish(&self, result: Result<(), String>, cancel: &gio::Cancellable) -> Outcome {
+        match result {
+            Ok(()) => Outcome::Succeeded,
+            Err(error) if self.0.publication_possible.load(Acquire) => Outcome::Uncertain(error),
+            Err(error) if cancel.is_cancelled() => Outcome::Stopped(error),
+            Err(error) => Outcome::Failed(self.phase(), error),
+        }
+    }
+
     pub(super) fn snapshot(&self) -> (u64, Option<u64>) {
         let known = self.0.known.load(Acquire);
         (
@@ -54,17 +93,17 @@ impl Progress {
         )
     }
 
-    pub(super) fn monitor(&self, bar: &gtk::ProgressBar) -> Monitor {
+    pub(super) fn monitor(&self, bar: &gtk::ProgressBar, cancel: &gio::Cancellable) -> Monitor {
         let mut meter = Meter::new(Instant::now(), self.snapshot().0);
         bar.set_fraction(0.0);
-        meter.update(self, bar);
+        meter.update(self, bar, cancel);
         bar.set_visible(true);
         let bar = bar.downgrade();
         let timer = glib::timeout_add_local(Duration::from_millis(100), {
-            let (bar, progress) = (bar.clone(), self.clone());
+            let (bar, progress, cancel) = (bar.clone(), self.clone(), cancel.clone());
             move || {
                 if let Some(bar) = bar.upgrade() {
-                    meter.update(&progress, &bar);
+                    meter.update(&progress, &bar, &cancel);
                 }
                 glib::ControlFlow::Continue
             }
@@ -81,7 +120,7 @@ struct Reading {
     bytes: u64,
     total: Option<u64>,
     rate: u64,
-    confirming: bool,
+    phase: Phase,
 }
 
 struct Meter {
@@ -111,59 +150,54 @@ impl Meter {
         self.rate
     }
 
-    fn update(&mut self, progress: &Progress, bar: &gtk::ProgressBar) {
-        let confirming = progress.0.confirming.load(Acquire);
+    fn update(&mut self, progress: &Progress, bar: &gtk::ProgressBar, cancel: &gio::Cancellable) {
+        let mut phase = progress.phase();
+        if phase != Phase::Confirming && cancel.is_cancelled() {
+            phase = Phase::Cancelling;
+        }
         let (bytes, total) = progress.snapshot();
         let total = total.filter(|total| bytes <= *total);
         let rate = self.sample(Instant::now(), bytes);
         let reading = Reading {
             bytes,
             total,
-            rate: if confirming { 0 } else { rate },
-            confirming,
+            rate: if phase == Phase::Transferring {
+                rate
+            } else {
+                0
+            },
+            phase,
         };
-        if total.is_none() && !confirming {
+        if total.is_none() && phase == Phase::Transferring {
             bar.pulse();
         }
         if self.shown.as_ref() == Some(&reading) {
             return;
         }
-        let pretty = |size| glib::format_size_full(size, glib::FormatSizeFlags::IEC_UNITS);
-        let count = total.map_or_else(
-            || pretty(bytes).to_string(),
-            |total| format!("{} / {}", pretty(bytes), pretty(total)),
-        );
-        let (text, description) = if confirming {
-            bar.set_fraction(1.0);
-            ("正在核对写入…", format!("{count}，等待写入确认。"))
-        } else {
-            if let Some(total) = total {
-                bar.set_fraction(if total == 0 {
-                    0.0
-                } else {
-                    bytes as f64 / total as f64
-                });
-            }
-            let description = if rate == 0 {
-                count.clone()
-            } else {
-                format!("{count} · {}/s", pretty(rate))
-            };
-            (count.as_str(), description)
+        if let Some(total) = total {
+            bar.set_fraction(pending_fraction(bytes, total));
+        }
+        let count = byte_count(bytes, total);
+        let text = match phase {
+            Phase::Transferring => format!("{} {count}", phase.label()),
+            _ => phase.label().to_owned(),
         };
-        bar.set_text(Some(text));
+        let description = if reading.rate == 0 {
+            format!("{} {count}", phase.label())
+        } else {
+            format!("{text} · {}/s", format_bytes(reading.rate))
+        };
+        bar.set_text(Some(&text));
         bar.set_tooltip_text(Some(&description));
         if self
             .shown
             .as_ref()
-            .is_none_or(|shown| shown.confirming != confirming || shown.rate != reading.rate)
+            .is_none_or(|shown| shown.phase != phase || shown.rate != reading.rate)
         {
-            let accessible = if confirming {
-                "等待写入确认。".to_owned()
-            } else if rate == 0 {
-                "正在传输文件。".to_owned()
+            let accessible = if reading.rate == 0 {
+                phase.label().to_owned()
             } else {
-                format!("传输速度 {}/s", pretty(rate))
+                format!("传输速度 {}/s", format_bytes(reading.rate))
             };
             crate::browser_chrome::accessible_text(bar, "传输进度", Some(&accessible));
         }
@@ -187,11 +221,20 @@ impl Drop for Monitor {
     }
 }
 
+pub(super) enum Outcome {
+    Succeeded,
+    Failed(Phase, String),
+    Stopped(String),
+    Uncertain(String),
+}
+
 pub(super) struct Report {
     total: usize,
     completed: usize,
     failed: usize,
-    errors: Vec<String>,
+    stopped: usize,
+    uncertain: usize,
+    errors: Vec<(String, String)>,
 }
 
 impl Report {
@@ -200,57 +243,83 @@ impl Report {
             total,
             completed: 0,
             failed: 0,
+            stopped: 0,
+            uncertain: 0,
             errors: Vec::new(),
         }
     }
 
-    pub(super) fn record(&mut self, name: &OsStr, result: Result<(), String>) {
-        match result {
-            Ok(()) => self.completed += 1,
-            Err(error) => {
-                self.failed += 1;
-                if self.errors.len() < 16 {
-                    let name = jwm_file_core::display_native_name(name);
-                    self.errors.push(format!("{name}：{error}"));
-                }
+    pub(super) fn record(&mut self, name: &OsStr, route: String, outcome: Outcome) {
+        let (error, status) = match outcome {
+            Outcome::Succeeded => {
+                self.completed += 1;
+                return;
             }
+            Outcome::Failed(phase, error) => {
+                self.failed += 1;
+                (error, format!("{}阶段，目标未发布", phase.failure_stage()))
+            }
+            Outcome::Stopped(error) => {
+                self.stopped += 1;
+                (error, "已请求取消，目标未发布".to_owned())
+            }
+            Outcome::Uncertain(error) => {
+                self.uncertain += 1;
+                (error, "请先核对目标再决定是否重试".to_owned())
+            }
+        };
+        if self.errors.len() < 16 {
+            let name = jwm_file_core::display_native_name(name);
+            self.errors
+                .push((format!("{name}：{error}"), format!("{status} · {route}")));
         }
     }
 
-    pub(super) fn succeeded(&self) -> usize {
-        self.completed
+    pub(super) fn destination_may_have_changed(&self) -> bool {
+        self.completed != 0 || self.uncertain != 0
     }
 
-    pub(super) fn summary(&self, verb: &str) -> String {
+    pub(super) fn summary(&self, verb: &str, destination: &str) -> String {
         let mut status = self.counts(verb);
-        if let Some(error) = self.errors.first() {
-            status.push_str(" · ");
+        status.push_str(" · ");
+        if let Some((error, context)) = self.errors.first() {
             status.push_str(error);
+            status.push_str(" · ");
+            status.push_str(context);
+        } else {
+            status.push_str(destination);
         }
         status
     }
 
     pub(super) fn details(&self, verb: &str) -> String {
         let mut status = self.counts(verb);
-        for error in &self.errors {
+        for (error, context) in &self.errors {
             status.push('\n');
             status.push_str(error);
+            status.push('\n');
+            status.push_str(context);
         }
-        if let Some(extra) = self
-            .failed
+        if let Some(extra) = (self.failed + self.stopped + self.uncertain)
             .checked_sub(self.errors.len())
             .filter(|extra| *extra != 0)
         {
-            status.push_str(&format!("\n另有 {extra} 项失败"));
+            status.push_str(&format!("\n另有 {extra} 项需要查看"));
         }
         status
     }
 
     fn counts(&self, verb: &str) -> String {
-        let skipped = self.total - self.completed - self.failed;
+        let skipped = self.total - self.completed - self.failed - self.stopped - self.uncertain;
         let mut status = format!("{verb}成功 {} 项", self.completed);
         if self.failed != 0 {
             status.push_str(&format!(" · {} 项失败", self.failed));
+        }
+        if self.stopped != 0 {
+            status.push_str(&format!(" · {} 项取消期间停止", self.stopped));
+        }
+        if self.uncertain != 0 {
+            status.push_str(&format!(" · {} 项需核对", self.uncertain));
         }
         if skipped != 0 {
             status.push_str(&format!(" · {skipped} 项未执行"));
@@ -296,7 +365,7 @@ impl Details {
 
     pub(super) fn set_report(&self, report: &Report, verb: &str) {
         self.content.set_text(&report.details(verb));
-        self.button.set_visible(report.failed != 0);
+        self.button.set_visible(report.completed != report.total);
     }
 
     pub(super) fn clear(&self) {
@@ -311,16 +380,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_distinguishes_confirmed_failures_from_unstarted_files() {
-        let mut report = Report::new(4);
-        report.record(OsStr::new("done"), Ok(()));
-        report.record(OsStr::new("already there"), Err("同名文件".into()));
-        assert_eq!(report.succeeded(), 1);
-        assert_eq!(
-            report.summary("下载"),
-            "下载成功 1 项 · 1 项失败 · 2 项未执行 · already there：同名文件"
+    fn report_distinguishes_failures_cancellation_and_unconfirmed_publication() {
+        let route = "sftp://test/dir → /tmp/destination";
+        let mut report = Report::new(6);
+        report.record(OsStr::new("done"), route.into(), Outcome::Succeeded);
+        report.record(
+            OsStr::new("existing"),
+            route.into(),
+            Outcome::Failed(Phase::Preparing, "同名文件".into()),
         );
-        assert!(report.details("下载").contains("\nalready there：同名文件"));
+        report.record(
+            OsStr::new("stopped"),
+            route.into(),
+            Outcome::Stopped("已取消".into()),
+        );
+        report.record(
+            OsStr::new("unconfirmed"),
+            route.into(),
+            Outcome::Uncertain("连接已断开".into()),
+        );
+        assert!(report.destination_may_have_changed());
+        assert_eq!(
+            report.summary("下载", "/tmp"),
+            format!(
+                "下载成功 1 项 · 1 项失败 · 1 项取消期间停止 · 1 项需核对 · 2 项未执行 · existing：同名文件 · 准备阶段，目标未发布 · {route}"
+            )
+        );
+        assert!(report.details("下载").contains(&format!(
+            "\nunconfirmed：连接已断开\n请先核对目标再决定是否重试 · {route}"
+        )));
+    }
+
+    #[test]
+    fn possible_publication_takes_priority_over_cancellation() {
+        let progress = Progress::new(None);
+        let cancel = gio::Cancellable::new();
+        let failed = || Err("test error".into());
+        assert!(matches!(
+            progress.finish(failed(), &cancel),
+            Outcome::Failed(Phase::Preparing, _)
+        ));
+        progress.transferring();
+        assert!(matches!(
+            progress.finish(failed(), &cancel),
+            Outcome::Failed(Phase::Transferring, _)
+        ));
+        progress.confirming();
+        progress.publication_possible(true);
+        cancel.cancel();
+        assert!(matches!(
+            progress.finish(Ok(()), &cancel),
+            Outcome::Succeeded
+        ));
+        assert!(matches!(
+            progress.finish(failed(), &cancel),
+            Outcome::Uncertain(_)
+        ));
+        progress.publication_possible(false);
+        assert!(matches!(
+            progress.finish(failed(), &cancel),
+            Outcome::Stopped(_)
+        ));
     }
 
     #[test]

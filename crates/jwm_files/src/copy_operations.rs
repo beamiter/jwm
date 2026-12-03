@@ -77,8 +77,23 @@ impl Client {
         if let Some(open) = writer.as_ref() {
             return Ok(open.clone());
         }
-        let root = self.open_state(true).map_err(unavailable)?;
-        let store = OperationStore::open(&root).map_err(unavailable)?;
+        let root = self.open_state(true).map_err(|error| {
+            let path = self
+                .state_home
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.home.join(".local/state"));
+            CopyFailure::Unavailable(format!(
+                "准备阶段无法初始化操作记录目录 {}，尚未开始写入目标。请检查该目录后重试。{error}",
+                display_path(path.as_os_str()),
+            ))
+        })?;
+        let store = OperationStore::open(&root).map_err(|error| {
+            CopyFailure::Unavailable(format!(
+                "准备阶段无法打开操作记录，尚未开始写入目标。{error}"
+            ))
+        })?;
         let open = Arc::new(OperationService::new(store));
         *writer = Some(open.clone());
         Ok(open)

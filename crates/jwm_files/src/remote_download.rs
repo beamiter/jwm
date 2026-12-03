@@ -86,24 +86,35 @@ pub(super) fn staged_file(target: &Target) -> Result<(Stage, File), String> {
 }
 
 impl Stage {
-    pub(super) fn publish(self, file: &File, cancel: &gio::Cancellable) -> Result<(), String> {
+    pub(super) fn publish(
+        self,
+        file: &File,
+        cancel: &gio::Cancellable,
+        progress: &Progress,
+    ) -> Result<(), String> {
         let cancellation = Cancellation::default();
         let handler = cancel.connect_cancelled({
             let cancellation = cancellation.clone();
             move |_| cancellation.cancel()
         });
+        progress.confirming();
+        progress.publication_possible(true);
         let result = self.0.publish(file, &cancellation);
         if let Some(handler) = handler {
             cancel.disconnect_cancelled(handler);
         }
-        match result.map_err(|error| error.to_string())?.evidence {
-            DurableCopyEvidence::Synced(_) => Ok(()),
-            DurableCopyEvidence::PublishedUnconfirmed(error) => Err(format!(
+        match result.map(|receipt| receipt.evidence) {
+            Ok(DurableCopyEvidence::Synced(_)) => Ok(()),
+            Ok(DurableCopyEvidence::PublishedUnconfirmed(error)) => Err(format!(
                 "文件已写入，无法确认持久保存状态，请检查目标文件夹：{error}"
             )),
-            DurableCopyEvidence::PublicationUnconfirmed(error) => Err(format!(
+            Ok(DurableCopyEvidence::PublicationUnconfirmed(error)) => Err(format!(
                 "无法确认下载文件是否已写入，请检查目标文件夹：{error}"
             )),
+            Err(error) => {
+                progress.publication_possible(false);
+                Err(error.to_string())
+            }
         }
     }
 }

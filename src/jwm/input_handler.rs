@@ -1760,7 +1760,7 @@ impl Jwm {
             // digit past what the row offers names nothing and does nothing.
             let index = (keysym - keys::KEY_1) as usize;
             if let Some((id, action)) = self.features.system_ui.notification_action_at(index) {
-                self.invoke_agent_or_notification_action(backend, id, &action);
+                self.dispatch_notification_action(backend, id, &action);
             }
         } else if let Some((id, action)) = self.features.system_ui.selected_notification() {
             if keysym == keys::KEY_Return || keysym == keys::KEY_space {
@@ -1768,7 +1768,7 @@ impl Jwm {
                     // Without an action there is nothing to hand back to the
                     // sender, so Return just dismisses like `d`.
                     Some(action) => {
-                        self.invoke_agent_or_notification_action(backend, id, &action);
+                        self.dispatch_notification_action(backend, id, &action);
                     }
                     None => {
                         self.close_notification(id, CloseReason::Dismissed);
@@ -2147,7 +2147,7 @@ impl Jwm {
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.features.system_ui.notification_strip_visible_row() == Some(row) {
             if let Some((id, action, _)) = self.notification_strip_chip_at(row, text_x) {
-                self.invoke_agent_or_notification_action(backend, id, &action);
+                self.dispatch_notification_action(backend, id, &action);
                 self.sync_system_ui(backend);
             }
             return Ok(());
@@ -4229,11 +4229,7 @@ impl Jwm {
                     // ActionInvoked, then NotificationClosed); the compositor
                     // already dismissed the card itself.
                     if press == ToastPress::Activate {
-                        self.invoke_agent_or_notification_action(
-                            backend,
-                            notification_id,
-                            &action_key,
-                        );
+                        self.dispatch_notification_action(backend, notification_id, &action_key);
                     }
                     self.features.capture.swallow_next_button_release();
                     return Ok(PointerPressDisposition::Consumed);

@@ -41,7 +41,8 @@ DAILY_CASES = (
     ("mixed-scale", "physical", "wayland-udev", 2,
      "Two unequal effective Wayland output scales; verify interactive pointer and visual geometry across both."),
     ("ime", "physical", "wayland-udev", 1,
-     "Real IME: candidate choice and committed text across native apps and a focus change."),
+     "Real fcitx5 Chinese input across terminal, Alt+R dismissal, Files preview, and Alt+Tab; "
+     "observe candidate keys, committed text and restored focus."),
     ("portal", "physical", "wayland-udev", 1,
      "Real desktop portal client: share only the selected source, cancel and close."),
     ("basic-app", "physical", "wayland-udev", 1,

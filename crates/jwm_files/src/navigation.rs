@@ -112,6 +112,12 @@ pub(crate) enum Destination {
         show_hidden: bool,
         startup: String,
     },
+    IndexedRevealTab {
+        path: PathBuf,
+        origin: crate::tabs::TabId,
+        selection_epoch: u64,
+        show_hidden: bool,
+    },
 }
 
 impl Destination {
@@ -122,7 +128,8 @@ impl Destination {
             | Self::History { path, .. }
             | Self::Refresh { path, .. }
             | Self::RefreshReveal { path, .. }
-            | Self::VisitReveal { path, .. } => path,
+            | Self::VisitReveal { path, .. }
+            | Self::IndexedRevealTab { path, .. } => path,
             Self::Observed(directory) | Self::ObservedOutputs { directory, .. } => &directory.path,
             Self::NewTab { directory, .. } => &directory.path,
             Self::NewTabs { first, .. } => first.path(),
@@ -133,7 +140,9 @@ impl Destination {
 
     pub(crate) fn includes_hidden_outputs(&self) -> bool {
         match self {
-            Self::RevealTab { show_hidden, .. } => *show_hidden,
+            Self::RevealTab { show_hidden, .. } | Self::IndexedRevealTab { show_hidden, .. } => {
+                *show_hidden
+            }
             Self::ObservedOutputs { entries, .. } => entries
                 .iter()
                 .any(|entry| entry.name.as_encoded_bytes().first() == Some(&b'.')),
@@ -214,7 +223,8 @@ impl Navigation {
         match destination {
             Destination::NewTab { .. }
             | Destination::NewTabs { .. }
-            | Destination::RevealTab { .. } => return false,
+            | Destination::RevealTab { .. }
+            | Destination::IndexedRevealTab { .. } => return false,
             Destination::FirstOpen(directory) => {
                 return self.accept(Destination::Visit(directory.path().to_path_buf()));
             }

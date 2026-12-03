@@ -8,7 +8,7 @@ use crate::{
     remote_transfer::{Details, Progress, Report},
     remote_upload::SelectedSource,
     remote_workspace::{self, RenameSelection, VerifiedDirectory},
-    system_transfer,
+    system_transfer, transfer_progress,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -64,6 +64,8 @@ pub(super) struct Writer {
     meter: gtk::ProgressBar,
     details: Details,
     cancel: gtk::Button,
+    reveal: gtk::Button,
+    result_parent: RefCell<Option<RemoteLocation>>,
     dismiss: gtk::Button,
     pending: RefCell<Option<gio::Cancellable>>,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
@@ -82,7 +84,7 @@ impl Writer {
         let status = gtk::Label::builder()
             .hexpand(true)
             .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         status.set_widget_name("jwm-files-remote-write-status");
         let meter = gtk::ProgressBar::builder()
@@ -93,6 +95,8 @@ impl Writer {
         let details = Details::new();
         let cancel = gtk::Button::with_label("取消");
         cancel.set_widget_name("jwm-files-remote-write-cancel");
+        let reveal = gtk::Button::with_label("打开目标目录");
+        reveal.set_visible(false);
         let dismiss = gtk::Button::from_icon_name("window-close-symbolic");
         dismiss.add_css_class("flat");
         dismiss.set_tooltip_text(Some("关闭远程操作提示"));
@@ -100,6 +104,7 @@ impl Writer {
         banner.append(&status);
         banner.append(&meter);
         banner.append(&cancel);
+        banner.append(&reveal);
         banner.append(&details.button);
         banner.append(&dismiss);
         footer.append(&banner);
@@ -111,6 +116,8 @@ impl Writer {
             meter,
             details,
             cancel,
+            reveal,
+            result_parent: RefCell::new(None),
             dismiss,
             pending: RefCell::new(None),
             chooser: RefCell::new(None),
@@ -124,8 +131,21 @@ impl Writer {
                     && let Some(cancel) = writer.pending.borrow().as_ref()
                 {
                     button.set_sensitive(false);
-                    writer.notice("正在取消远程写入…");
+                    if !writer.meter.is_visible() {
+                        writer.notice("正在取消远程写入…");
+                    }
                     cancel.cancel();
+                }
+            }
+        });
+        writer.reveal.connect_clicked({
+            let weak = Rc::downgrade(&writer);
+            move |_| {
+                if let Some(writer) = weak.upgrade()
+                    && let Some(remote) = writer.remote.upgrade()
+                    && let Some(parent) = writer.result_parent.borrow().clone()
+                {
+                    remote.open(parent);
                 }
             }
         });
@@ -551,11 +571,13 @@ impl Writer {
         self.pending.replace(Some(cancel.clone()));
         self.cancel.set_sensitive(true);
         self.details.clear();
+        self.reveal.set_visible(false);
+        self.result_parent.take();
         let writer = self.clone();
         glib::spawn_future_local(async move {
             let (outcome, renamed) = match operation {
                 Write::Transfer(uploads, verb) => {
-                    (writer.transfer(uploads, verb, &cancel).await, None)
+                    (writer.transfer(uploads, verb, &parent, &cancel).await, None)
                 }
                 Write::CreateDirectory(target) => (writer.mkdir(&target, &cancel).await, None),
                 Write::Rename(rename) => writer.rename(rename, &cancel).await,
@@ -565,6 +587,10 @@ impl Writer {
             writer.notice(&outcome.message);
             if let Some((report, verb)) = outcome.report {
                 writer.details.set_report(&report, verb);
+                if report.destination_may_have_changed() {
+                    writer.result_parent.replace(Some(parent.clone()));
+                    writer.reveal.set_visible(true);
+                }
             }
             if outcome.changed
                 && let Some(remote) = writer.remote.upgrade()
@@ -584,6 +610,7 @@ impl Writer {
         &self,
         uploads: Vec<Upload>,
         verb: &'static str,
+        parent: &RemoteLocation,
         cancel: &gio::Cancellable,
     ) -> Outcome {
         let total = uploads.len();
@@ -594,23 +621,21 @@ impl Writer {
             }
             let name = source.name();
             let address = target.uri();
-            if total == 1 {
-                self.notice(&format!("正在{verb}文件… {address}"));
-            } else {
-                self.notice(&format!(
-                    "正在{verb} {}/{} · {}",
-                    index + 1,
-                    total,
-                    jwm_file_core::display_native_name(name)
-                ));
-            }
+            let source_address = match &source {
+                TransferSource::Local(source) => {
+                    jwm_file_core::display_native_name(source.path().as_os_str())
+                }
+                TransferSource::Remote((location, _, _)) => location.uri(),
+            };
+            let route = transfer_progress::route(&source_address, &address);
+            self.notice(&format!("{verb} {}/{total} · {route}", index + 1));
             let expected = match &source {
                 TransferSource::Local(_) => None,
                 TransferSource::Remote((_, _, size)) => *size,
             };
             let progress = Progress::new(expected);
             let result = {
-                let _monitor = progress.monitor(&self.meter);
+                let _monitor = progress.monitor(&self.meter, cancel);
                 match (&source, &target) {
                     (TransferSource::Local(source), RemoteLocation::Sftp { .. }) => {
                         remote_ssh::upload(source, &address, cancel, &progress).await
@@ -623,21 +648,11 @@ impl Writer {
                     }
                 }
             };
-            if total == 1 {
-                return Outcome {
-                    changed: result.is_ok(),
-                    message: match result {
-                        Ok(()) => format!("{verb}文件完成。{address}"),
-                        Err(error) => format!("{verb}文件：{error}"),
-                    },
-                    report: None,
-                };
-            }
-            report.record(name, result);
+            report.record(name, route, progress.finish(result, cancel));
         }
         Outcome {
-            message: report.summary(verb),
-            changed: report.succeeded() != 0,
+            message: report.summary(verb, &parent.uri()),
+            changed: report.destination_may_have_changed(),
             report: Some((report, verb)),
         }
     }

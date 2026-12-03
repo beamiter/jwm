@@ -316,6 +316,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     crate::open_window(&app, &root, &fixture.0, &[], &buffer);
     let browser = app.active_window().unwrap();
     let (list, selected, model) = primary(&browser);
+    let tabs = || {
+        descendants(browser.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .filter(|button| button.action_name().as_deref() == Some("win.activate-tab"))
+            .count()
+    };
     until(
         || model.native_name_at(0).as_deref() == Some(OsStr::new("sub")),
         "the recursive search root committed",
@@ -902,6 +909,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         browser.title().as_deref(),
         Some(crate::browser_title(sub.as_os_str()).as_str())
     );
+    assert_eq!(tabs(), 2, "the selected directory opened in a separate tab");
     let renamed_meta = fs::metadata(&renamed).unwrap();
     assert_eq!(
         (renamed_meta.dev(), renamed_meta.ino()),
@@ -915,6 +923,15 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "successful indexed Reveal returned keyboard focus to the primary list",
     );
+    action(&browser, "win.search-subdirectories");
+    until(|| second.is_mapped(), "the previous search panel returned");
+    assert_eq!(panel(&app).as_ref(), Some(&second));
+    assert_eq!(query.text().as_str(), r"\x81");
+    assert_eq!(results.selected_row(), results.row_at_index(0));
+    assert_eq!(row_text(&results).as_deref(), Some(r"sub/hit-\x81.txt"));
+    assert!(reveal.is_sensitive());
+    second.close();
+    list.grab_focus();
     action(&browser, "win.copy-file");
     let previous = app.windows();
     crate::open_window(&app, &destination, &fixture.0, &[], &buffer);
@@ -1083,6 +1100,10 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     assert_copy_destination(&destination, &[renamed_name, OsStr::new("hit-plain.txt")]);
     assert_eq!(fs::read(&hidden_child).unwrap(), b"hidden parent payload");
+    action(&browser, "win.search-subdirectories");
+    until(|| hidden_panel.is_mapped(), "the opted-in panel returned");
+    assert!(show_hidden.is_active());
+    hidden_panel.close();
     action(&browser, "win.location");
     address.set_text(&crate::native_path::path_text(&root).0);
     address.emit_activate();
@@ -1184,6 +1205,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         (original_directory.dev(), original_directory.ino())
     );
 
+    action(&browser, "win.search-subdirectories");
+    until(
+        || default_panel.is_mapped(),
+        "the directory-filtered panel returned",
+    );
+    assert_eq!(kind.selected(), 2);
+    default_panel.close();
     let regular_panel = open();
     let query: gtk::Entry = named(&regular_panel, "jwm-files-index-query");
     let results: gtk::ListBox = named(&regular_panel, "jwm-files-index-results");
@@ -1306,6 +1334,7 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
     let next: gtk::Button = named(&panel, "jwm-files-index-next-page");
     let previous: gtk::Button = named(&panel, "jwm-files-index-previous-page");
     let copy: gtk::Button = named(&panel, "jwm-files-index-copy-path");
+    let open: gtk::Button = named(&panel, "jwm-files-index-open");
     let reveal: gtk::Button = named(&panel, "jwm-files-index-reveal");
     let hidden: gtk::CheckButton = named(&panel, "jwm-files-index-show-hidden");
     let relevance: gtk::CheckButton = named(&panel, "jwm-files-index-relevance");
@@ -1393,7 +1422,17 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         fs::metadata(sub.join("page-005.txt")).unwrap().ino(),
         original.ino()
     );
-    wait_stale();
+    assert!(open.is_sensitive());
+    open.emit_clicked();
+    until(
+        || {
+            status.text() == crate::index_search_ui::CHANGED_ITEM
+                || status.text() == "目录已更新。按 Enter 或点击「查找」重新查找。"
+        },
+        "direct activation rejected the replaced selected inode",
+    );
+    assert!(!open.is_sensitive() && !reveal.is_sensitive());
+    assert!(panel.is_visible());
     search.emit_clicked();
     until(
         first_page,
@@ -1477,6 +1516,38 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         fs::read(sub.join("page-005.txt")).unwrap(),
         b"replacement must not be reselected"
     );
+    query.set_text("page-");
+    query.emit_activate();
+    until(first_page, "the multi-page results returned");
+    choose("sub/page-045.txt");
+    let scroll = descendants(panel.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
+        .find(|scroll| results.is_ancestor(scroll))
+        .unwrap()
+        .vadjustment();
+    until(
+        || scroll.page_size() > 0.0 && scroll.upper() > scroll.page_size(),
+        "the results have a scrollable allocation",
+    );
+    assert!(results.selected_row().unwrap().grab_focus());
+    scroll.set_value(scroll.upper() - scroll.page_size());
+    let position = scroll.value();
+    assert!(position > 0.0);
+    let rows = row_names(&results);
+    reveal.emit_clicked();
+    until(
+        || !panel.is_visible(),
+        "revealing the selected result hid the panel",
+    );
+    action(&browser, "win.search-subdirectories");
+    until(|| panel.is_mapped(), "the same paginated panel reopened");
+    assert_eq!(query.text().as_str(), "page-");
+    assert_eq!(selected_text().as_deref(), Some("sub/page-045.txt"));
+    assert_eq!(row_names(&results), rows);
+    assert_eq!(scroll.value(), position);
+    assert!(next.is_sensitive() && !previous.is_sensitive());
+    same_options();
     panel.close();
     browser.close();
     println!(

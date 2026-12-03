@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Geometry regressions reduced from run 46794398902; no GUI or timing data."""
+"""Exercise result geometry and retained search evidence without running a GUI."""
 
 import copy
 import importlib.util
@@ -12,9 +12,14 @@ MODULE = Path(__file__).with_name("search_benchmark_native.py")
 SPEC = importlib.util.spec_from_file_location("native_search_driver", MODULE)
 NATIVE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(NATIVE)
+AUDIT_SPEC = importlib.util.spec_from_file_location(
+    "native_search_audit", MODULE.with_name("audit-search-benchmark.py"))
+AUDIT = importlib.util.module_from_spec(AUDIT_SPEC)
+AUDIT_SPEC.loader.exec_module(AUDIT)
 
 ALPHA = "projects/alpha/records/机房交接.txt"
 BETA = "projects/beta/records/机房交接.txt"
+QUERY = "机房交接"
 
 
 def surface():
@@ -47,6 +52,8 @@ class NativeGeometryRegression(unittest.TestCase):
         self.driver.app = "jwm-files"
         self.driver.scope = Path("/tmp/geometry-fixture/search-root")
         self.driver.targets = [BETA, ALPHA]
+        self.driver.panel = "10"
+        self.driver.query = QUERY
         self.driver.trace = {}
         self.driver.handles = {}
         self.driver.pump = lambda: None
@@ -54,26 +61,15 @@ class NativeGeometryRegression(unittest.TestCase):
     def rows(self, tree):
         return self.driver.result_rows(tree)
 
-    def test_reveal_return_preserves_focus_on_sibling_in_the_same_list(self):
-        tree = surface()
-        tree["nodes"][1]["focused"] = True
-        self.assertTrue(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
-
-    def test_reveal_return_accepts_focus_on_the_selected_list_itself(self):
-        tree = surface()
-        tree["nodes"][0]["focused"] = True
-        self.assertTrue(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
-
-    def test_reveal_return_rejects_focus_on_another_list_or_toolbar(self):
-        for role in ("list", "button"):
-            with self.subTest(role=role):
-                tree = surface()
-                tree["nodes"].append({"id": 6, "parent": None, "role": role, "focused": True})
-                self.assertFalse(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
-
-    def test_reveal_return_requires_observed_focus(self):
-        tree = surface()
-        self.assertFalse(self.driver.focus_in_selected_view(tree, tree["nodes"][3]))
+    def test_return_to_search_requires_same_window_query_order_and_selection(self):
+        tree = restored_search()
+        self.assertTrue(self.driver.retained_search(tree, [ALPHA, BETA], BETA))
+        for change in ({"window": "11"}, {"title": "another window"}):
+            self.assertFalse(self.driver.retained_search({**tree, **change}, [ALPHA, BETA], BETA))
+        self.assertFalse(self.driver.retained_search(tree, [BETA, ALPHA], BETA))
+        self.assertFalse(self.driver.retained_search(tree, [ALPHA, BETA], ALPHA))
+        tree["nodes"][-1]["text"] = "unrelated query"
+        self.assertFalse(self.driver.retained_search(tree, [ALPHA, BETA], BETA))
 
     def test_real_four_pixel_rows_and_zero_pixel_labels_are_not_ready(self):
         tree = surface()
@@ -143,6 +139,42 @@ class NativeGeometryRegression(unittest.TestCase):
         self.assertEqual(1, len(basis))
         self.assertIs(good, basis[0]["observed_tree"])
         self.assertTrue(all(row["geometry"]["ready"] for row in rows))
+
+
+def restored_search():
+    tree = surface()
+    tree.update(window="10", title=NATIVE.SEARCH_TITLE, during_task_clock=False)
+    tree["nodes"][3]["selected"] = True
+    tree["nodes"].append({"id": 6, "editable": True, "showing": True, "visible": True,
+                          "text": QUERY, "bounds": [16, 30, 658, 20], "children": []})
+    return tree
+
+
+class IndependentReuseAudit(unittest.TestCase):
+    def test_reused_trial_proves_reset_and_return_on_the_original_xid(self):
+        before = restored_search()
+        before["monotonic_ns"] = 1
+        reset = copy.deepcopy(before)
+        reset["nodes"] = [{"id": 0, "showing": True, "role": "label", "text": "没有匹配的文件名。"},
+                          {"id": 1, "editable": True, "showing": True, "text": NATIVE.RESET_QUERY}]
+        reset["monotonic_ns"] = 2
+        basis, after = copy.deepcopy(before), copy.deepcopy(before)
+        after["monotonic_ns"] = 6
+        events = [{"event": "previous-query-input-observed", "observed_tree": before},
+                  {"event": "reset-query-cleared-results", "native_empty_state": reset},
+                  {"event": "result-selection-basis", "observed_tree": basis},
+                  {"event": "native-search-retained-after-open", "observed_tree": after,
+                   "monotonic_ns": 7, "validation_started_ns": 5, "outside_task_clock": True}]
+        row = {"surface": "reused", "query": QUERY, "result_paths": [ALPHA, BETA], "expected_target": BETA,
+               "post_validation_timeout_ms": 60_000}
+        actions = [{}, {}, {}, {"action": "select the instructed duplicate by its visible path"}, {}]
+        report = {"evidence_errors": []}
+        AUDIT.audit_jwm_direct_open(report, row, events, actions, 3, 4)
+        self.assertEqual([], report["evidence_errors"])
+
+        reset["window"] = "11"
+        AUDIT.audit_jwm_direct_open(report, row, events, actions, 3, 4)
+        self.assertEqual(["jwm-reused-search-state-invalid"], [error["code"] for error in report["evidence_errors"]])
 
 
 if __name__ == "__main__":

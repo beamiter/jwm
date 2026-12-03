@@ -22,14 +22,14 @@ from urllib.parse import unquote, urlparse
 
 TITLE = "JWM search benchmark viewer"
 SEARCH_TITLE = "JWM Files · 查找子目录文件名"
+RESET_QUERY = "jwm-benchmark-absent-reset"
 POLL_SECONDS = 0.025
 TIMING_METHOD = "xtest-to-atspi-visible-and-x11-capture-v3"
+OPEN_FLOW = "native-result-open"
 
 
 class Unsupported(RuntimeError):
-    def __init__(self, reason, evidence=None):
-        super().__init__(reason)
-        self.evidence = evidence
+    """The native UI cannot supply evidence required by this task."""
 
 
 class ObservationChanged(RuntimeError):
@@ -121,8 +121,7 @@ class Native:
             raise RuntimeError("GTK could not connect to the owned display")
         self.config = config
         self.app = config["app"]
-        self.open_flow = "native-reveal-then-open" if self.app == "jwm-files" else "native-result-open"
-        if config["metadata"].get("open_flow", self.open_flow) != self.open_flow:
+        if config["metadata"].get("open_flow", OPEN_FLOW) != OPEN_FLOW:
             raise ValueError("cohort open_flow differs from the actual native adapter")
         self.output = Path(config["output_dir"]).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
@@ -644,8 +643,9 @@ class Native:
                 continue
             strings = [s for child in children if child.get("showing") for s in self.strings(child)]
             if any(".txt" in s for s in strings):
-                selected = node if self.clickable(node) else next((n for n in children if self.clickable(n)), node)
-                rows.append({"strings": list(dict.fromkeys(strings)), "node": selected})
+                click_node = node if self.clickable(node) else next((n for n in children if self.clickable(n)), node)
+                rows.append({"strings": list(dict.fromkeys(strings)), "node": click_node,
+                             "selected": node.get("selected", False)})
         return rows
 
     def relative(self, path):
@@ -798,16 +798,21 @@ class Native:
         previous = self.query_input_observation(tree, self.query)
         if previous is None:
             raise Unsupported("the previous search field cannot be uniquely identified")
-        self.event("previous-query-input-observed", **previous)
+        self.event("previous-query-input-observed", observed_tree=tree, **previous)
         self.click(previous["entry"], "prepare: focus previous query")
         self.key("ctrl+a", "prepare: select previous query")
         # A distinct completed miss prevents a previous result set from
         # satisfying the new query's visibility check.
-        self.query_paste("jwm-benchmark-absent-reset")
+        self.query_paste(RESET_QUERY)
         if self.app != "nautilus":
             self.key("Return", "prepare: submit distinct reset query")
-        cleared = self.wait(lambda: (lambda t: t if not self.result_rows(t) and self.empty_search_complete(t) else None)(self.snapshot()),
-                            "the distinct reset query did not finish with an explicit empty result state")
+        def reset_complete():
+            tree = self.snapshot()
+            if self.app == "jwm-files" and not self.query_input_observation(tree, RESET_QUERY):
+                return None
+            return tree if not self.result_rows(tree) and self.empty_search_complete(tree) else None
+
+        cleared = self.wait(reset_complete, "the distinct reset query did not finish with an explicit empty result state")
         self.event("reset-query-cleared-results", native_empty_state=cleared)
 
     def observe_rows(self, trial, initial_tree=None):
@@ -870,7 +875,7 @@ class Native:
                     raise RuntimeError("duplicate accessible result rows")
                 if self.app == "jwm-files":
                     self.event("native-search-complete", evidence=complete_evidence,
-                               stage="before-native-reveal", outside_task_clock=False)
+                               stage="before-native-result-open", outside_task_clock=False)
                 else:
                     self.event("visible-results-ready-for-open", result_paths=paths,
                                native_completion_already_observed=complete,
@@ -1002,54 +1007,31 @@ class Native:
                        post_validation_ms=row["post_validation_ms"],
                        post_validation_actions=row["post_validation_actions"])
 
-    def focus_in_selected_view(self, tree, node):
-        """Return is captured by the containing ListView/GridView, not a row."""
-        container = node
-        parent = node.get("parent")
-        while parent is not None:
-            ancestor = tree["nodes"][parent]
-            if ancestor.get("role") in ("list", "list box", "table", "tree table", "grid"):
-                container = ancestor
-                break
-            parent = ancestor.get("parent")
-        candidates = {item["id"] for item in self.descendants(tree, container) if "id" in item}
-        return any(item.get("focused") and item.get("id") in candidates for item in tree["nodes"])
+    def retained_search(self, tree, paths, target):
+        if tree["window"] != self.panel or tree["title"] != SEARCH_TITLE:
+            return False
+        if not self.query_input_observation(tree, self.query):
+            return False
+        complete, evidence = self.search_complete(tree)
+        if not complete or evidence["first"] != 1 or evidence["last"] != len(paths):
+            return False
+        rows = self.result_rows(tree)
+        selected = [self.row_path(row) for row in rows if row.get("selected")]
+        return [self.row_path(row) for row in rows] == paths and selected == [target]
 
-    def reveal_to_main(self, observed_relative_path):
-        """Follow the app's own reveal action; never navigate by an oracle path."""
-        tree = self.snapshot()
-        button = next((node for node in tree["nodes"]
-                       if node.get("name") == "在所在目录中显示" and self.clickable(node)), None)
-        if button is None:
-            raise Unsupported("JWM's native reveal button is not accessible")
-        self.click(button, "reveal the selected result in its native folder")
-        self.wait(lambda: not self.windows(SEARCH_TITLE), "native reveal did not close the search panel")
-        self.panel = None
-        self.focus(self.window)
-        observed_path = self.scope / observed_relative_path
-        expected_title = "JWM Files · " + str(observed_path.parent)
+    def verify_retained_search(self, paths, target):
+        started_ns = time.monotonic_ns()
+        self.deadline = started_ns / 1e9 + self.config["post_validation_timeout_ms"] / 1000
+        self.close_viewers()
+        self.focus(self.panel)
 
-        def ready_selection():
-            visible = self.snapshot(self.window)
-            if visible["title"] != expected_title:
-                raise RuntimeError("native reveal closed in a different visible parent folder")
-            selected = [row for row in self.result_rows(visible) if row["node"].get("selected")]
-            if len(selected) != 1:
-                return None
-            if not any(value.rstrip().endswith(observed_path.name) for value in selected[0]["strings"]):
-                raise RuntimeError("native reveal selected a different visible filename")
-            return visible, selected[0]
+        def retained():
+            tree = self.snapshot()
+            return tree if self.retained_search(tree, paths, target) else None
 
-        visible, selected = self.wait(ready_selection, "the revealed native result was not uniquely selected")
-        self.event("native-reveal-selection", observed_relative_path=observed_relative_path,
-                   observed_parent_title=visible["title"], selected_row=selected,
-                   search_surface_closed=True, observed_tree=visible)
-        # Return is handled by JWM's native list/grid. Preserve the focus it
-        # supplies; if it is elsewhere, count the extra real focus click.
-        node = selected["node"]
-        if not self.focus_in_selected_view(visible, node):
-            self.click(node, "focus the already verified native selection for Return")
-        self.key("Return", "open the revealed selection through its text/plain handler")
+        tree = self.wait(retained, "the original search window did not retain the query, result order and selection")
+        self.event("native-search-retained-after-open", outside_task_clock=True,
+                   validation_started_ns=started_ns, observed_tree=tree)
 
     def trial(self, number, target, warmup=False):
         trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
@@ -1057,8 +1039,8 @@ class Native:
                       "settings": self.settings_evidence, "events": [],
                       "poll_seconds": POLL_SECONDS,
                       "timing_method": TIMING_METHOD,
-                      "open_flow": self.open_flow,
-                      "result_completion": ("positive-native-last-page-ordinal-before-native-reveal" if self.app == "jwm-files"
+                      "open_flow": OPEN_FLOW,
+                      "result_completion": ("positive-native-last-page-ordinal-before-native-result-open" if self.app == "jwm-files"
                                             else "positive-native-completion-and-full-set-after-verified-open"),
                       "post_validation_timeout_ms": self.config["post_validation_timeout_ms"],
                       "physical_presentation_measured": False}
@@ -1073,7 +1055,7 @@ class Native:
                "corpus_file_count": self.manifest["file_count"], "manifest_sha256": digest(self.manifest_path),
                "timing_method": TIMING_METHOD, "timeout_ms": self.config["timeout_ms"],
                "post_validation_timeout_ms": self.config["post_validation_timeout_ms"],
-               "open_flow": self.open_flow,
+               "open_flow": OPEN_FLOW,
                "index_prep_ms": None, "index_cost_status": "foreground-search-work-in-e2e"}
         if self.app == "jwm-files":
             row["index_cost_status"] = "not-blocked-for-readiness; separate-worker-attachment-profile-required"
@@ -1123,10 +1105,7 @@ class Native:
             selected = rows[paths.index(target)]
             self.click_result(selected, rows)
             offset = self.viewer_events.stat().st_size
-            if self.app == "jwm-files":
-                self.reveal_to_main(paths[paths.index(target)])
-            else:
-                self.key("Return", "open the selected result through its text/plain handler")
+            self.key("Return", "open the selected result through its text/plain handler")
             opened = self.wait(lambda: self.opened_receipt(offset), "text handler did not confirm reading and drawing the selected file")
             viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None), "opened text viewer is not visible")
             viewed = self.wait(lambda: (lambda t: t if any(opened["opened_content"].strip() == s.strip()
@@ -1149,7 +1128,11 @@ class Native:
                 raise TimeoutError("verified content arrived after the deadline")
             # Streaming search completion and full-set validation follow the
             # visible open endpoint, with their own independent timeout.
-            if self.app != "jwm-files":
+            if self.app == "jwm-files":
+                row["post_validation_stage"] = "verify-retained-search"
+                self.verify_retained_search(paths, target)
+                row["post_validation_stage"] = "completed"
+            else:
                 self.post_validate_results(trial, paths, row)
             row["outcome"] = "observed"
         except Unsupported as error:
@@ -1209,22 +1192,6 @@ def main():
         raise SystemExit("refusing to overwrite or append to an old trial run")
     native = None
     try:
-        if config["app"] == "jwm-files" and config["surface"] == "reused":
-            # This is a source-backed capability declaration, not a measured
-            # attempt. Fresh trials retain the actual native lifecycle trace.
-            source = Path(__file__).resolve().parents[1] / "src/index_search_ui.rs"
-            content = source.read_text(encoding="utf-8")
-            fragment = "Ok(()) => window.close()"
-            if "fn reveal_selected" not in content or fragment not in content:
-                raise RuntimeError("could not verify the current JWM reveal lifecycle source contract")
-            raise Unsupported(
-                "JWM native-reveal-then-open closes the search panel; a reopened panel is a fresh surface. "
-                "The same-surface reused state is unsupported under the required native open flow. "
-                "This declaration comes from source; runtime lifecycle evidence belongs to fresh trials.",
-                evidence={"kind": "source-contract", "source": "crates/jwm_files/src/index_search_ui.rs",
-                          "source_sha256": digest(source), "source_fragment": fragment,
-                          "function": "SearchPanel::reveal_selected completion callback",
-                          "runtime_observation_claimed": False})
         native = Native(config)
         counts = Counter()
         failures = 0
@@ -1258,20 +1225,16 @@ def main():
     except Exception as error:
         reason = f"{type(error).__name__}: {error}"
         trace = output / "native-preflight.json"
-        capability_evidence = getattr(error, "evidence", None)
         write_json(trace, {"schema": "jwm-search-native-preflight-1", "reason": reason,
-                           "monotonic_ns": time.monotonic_ns(), "application": config["app"],
-                           "capability_evidence": capability_evidence})
+                           "monotonic_ns": time.monotonic_ns(), "application": config["app"]})
         manifest_path = Path(config["manifest"])
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         row = {**config["metadata"], "trial": f"{config['app']}-{config['surface']}-preflight",
-               "evidence": "observed", "outcome": "unsupported" if capability_evidence and capability_evidence.get("kind") == "source-contract" else "not_run",
+               "evidence": "observed", "outcome": "not_run",
                "reason": reason, "receipt": trace.name, "receipt_sha256": digest(trace),
                "corpus_file_count": manifest["file_count"], "manifest_sha256": digest(manifest_path),
                "timing_method": TIMING_METHOD, "timeout_ms": config["timeout_ms"],
                "post_validation_timeout_ms": config["post_validation_timeout_ms"]}
-        if capability_evidence:
-            row["capability_evidence"] = capability_evidence
         with (output / "trials.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(reason, file=sys.stderr)

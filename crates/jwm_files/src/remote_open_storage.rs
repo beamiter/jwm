@@ -208,6 +208,7 @@ fn storage_error(error: io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_transfer::Progress;
     use gtk4::{gio, glib, prelude::*};
     use std::{io::Write, os::unix::fs::symlink};
 
@@ -236,7 +237,10 @@ mod tests {
         let (stage, mut file) =
             crate::remote_download::staged_file(&snapshot.target(1024)).unwrap();
         file.write_all(b"document").unwrap();
-        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        let progress = crate::remote_transfer::Progress::new(None);
+        stage
+            .publish(&file, &gio::Cancellable::new(), &progress)
+            .unwrap();
         drop(file);
         snapshot.seal().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o400);
@@ -260,7 +264,7 @@ mod tests {
                 // after bytes have reached the private staging inode.
                 let cancel = gio::Cancellable::new();
                 cancel.cancel();
-                assert!(stage.publish(&file, &cancel).is_err());
+                assert!(stage.publish(&file, &cancel, &Progress::new(None)).is_err());
             } else {
                 // A read/disconnect failure drops staging before prepare()
                 // unwinds and releases the outer runtime slot.
@@ -282,7 +286,9 @@ mod tests {
         let (stage, mut file) =
             crate::remote_download::staged_file(&accepted.target(1024)).unwrap();
         file.write_all(b"accepted document").unwrap();
-        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        stage
+            .publish(&file, &gio::Cancellable::new(), &Progress::new(None))
+            .unwrap();
         drop(file);
         accepted.seal().unwrap();
         accepted.keep();
@@ -292,7 +298,9 @@ mod tests {
         let (stage, mut file) =
             crate::remote_download::staged_file(&rejected.target(1024)).unwrap();
         file.write_all(b"rejected document").unwrap();
-        stage.publish(&file, &gio::Cancellable::new()).unwrap();
+        stage
+            .publish(&file, &gio::Cancellable::new(), &Progress::new(None))
+            .unwrap();
         drop(file);
         rejected.seal().unwrap();
         assert_eq!(fs::metadata(&rejected_path).unwrap().mode() & 0o7777, 0o400);

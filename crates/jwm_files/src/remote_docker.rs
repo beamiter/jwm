@@ -300,6 +300,9 @@ impl<'a> Upload<'a> {
                     self.progress.advance(written as u64);
                 }
                 self.position += written;
+                if self.trailer_sent() {
+                    self.progress.publication_possible(true);
+                }
                 Ok(self.trailer_sent())
             }
             Err(error)
@@ -764,6 +767,7 @@ fn download_to(
                 ReadFrame::Length(length) => {
                     destination.check_length(length)?;
                     progress.set_total(length);
+                    progress.transferring();
                 }
                 ReadFrame::Bytes(bytes) => {
                     let written = transferred + bytes.len() as u64;
@@ -777,8 +781,7 @@ fn download_to(
         },
     )?;
     progress.set_total(transferred);
-    progress.confirming();
-    stage.publish(&file, cancel)
+    stage.publish(&file, cancel, progress)
 }
 
 pub(super) async fn download(
@@ -935,6 +938,7 @@ fn upload_from(
     progress.set_total(length);
 
     let child = RunningChild::spawn(command, true, cancel)?;
+    progress.transferring();
     let mut upload = Upload::new(source, length, progress.clone());
     let mut receipt = Vec::new();
     let status = run_pipes(
@@ -950,9 +954,11 @@ fn upload_from(
     // This receipt is emitted only before writing a staging file. Do not
     // infer a conflict from CLI diagnostics or an uncertain commit outcome.
     if receipt == UPLOAD_CONFLICT {
+        progress.rejected_during_preparation();
         return Err(UPLOAD_CONFLICT_MESSAGE.into());
     }
     if receipt == REJECTED {
+        progress.publication_possible(false);
         return Err(status.err().unwrap_or_else(|| "容器拒绝了上传".into()));
     }
     let error = status
@@ -1898,28 +1904,38 @@ stat() {{
         assert!(!destination.exists());
 
         let missing_receipt = UPLOAD_SCRIPT.replace("printf 'published\\n'", "exit 9");
+        let progress = Progress::new(None);
         let result = upload_from(
             shell_script(&missing_receipt, &destination),
             &mut open_source(&source),
             &cancel,
-            &Progress::new(None),
+            &progress,
         );
         let error = result.unwrap_err();
         assert!(error.contains("无法确认"), "{error}");
+        assert!(matches!(
+            progress.finish(Err(error), &cancel),
+            crate::remote_transfer::Outcome::Uncertain(_)
+        ));
         assert_eq!(fs::read(&destination).unwrap(), fs::read(&source).unwrap());
 
         let collision = fixture.0.join("collision");
         let late_collision =
             UPLOAD_SCRIPT.replace("if ! ln -T", "printf 'existing' > \"./$name\"\nif ! ln -T");
+        let progress = Progress::new(None);
         let result = upload_from(
             shell_script(&late_collision, &collision),
             &mut open_source(&source),
             &cancel,
-            &Progress::new(None),
+            &progress,
         );
         let error = result.unwrap_err();
         assert!(!error.contains("无法确认"), "{error}");
         assert_ne!(error, UPLOAD_CONFLICT_MESSAGE);
+        assert!(matches!(
+            progress.finish(Err(error), &cancel),
+            crate::remote_transfer::Outcome::Failed(_, _)
+        ));
         assert_eq!(fs::read(&collision).unwrap(), b"existing");
 
         let cli_failure = shell_script(

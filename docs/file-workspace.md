@@ -95,17 +95,18 @@ back. Remote-to-remote copies stream through a bounded memory buffer and
 stage data at the destination. You can also paste files copied by another
 file manager into a remote tab, or drag local files onto its file pane.
 These transfers keep the originals. Use **复制地址** to copy addresses as text.
-The footer shows each file's byte progress and indicates when the write is
-being confirmed. The progress tooltip shows the current transfer rate.
-A batch continues past individual failures and shows their names and reasons
-under **详情**. Cancel stops the remaining transfers and keeps files whose
-transfers have completed.
+The footer shows the source, destination, transfer phase and available byte
+progress. The progress tooltip shows the current transfer rate. A batch
+continues past individual failures. Use **详情** to see the failed stage, the
+items stopped during cancellation, the items still unstarted and any writes
+that need checking. Cancel stops the remaining transfers and keeps completed
+files.
 
 Uploads and downloads protect existing destinations. Uploads stage each file
 privately before publication. Docker publishes using a hard link in the same
 directory. SFTP uses the server's native no-overwrite move. If the connection
-breaks during publication and the result is uncertain, refresh the remote
-directory to check the final name.
+breaks during publication and the result is uncertain, use **打开目标目录**
+to check the final name before deciding whether to retry.
 
 Remote directory sorting and hidden-name indexing run off the GTK thread.
 The list creates row objects as needed, so opening a large folder avoids
@@ -1134,8 +1135,8 @@ stays on the selected mount and does not follow symlinks. The traversal budget
 is 160,000 observed names (including directory and hidden names), 8,192
 directories, and depth 48. A failed or over-budget scan is reported explicitly.
 
-Press Enter or **查找** to start at the first page. Path order compares the
-original relative path bytes. The optional relevance order puts exact names
+Press Enter in the query field or click **查找** to start at the first page.
+Path order compares the original relative path bytes. Relevance puts exact names
 first, followed by prefixes and other substrings, with depth and raw path
 as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
 the query or order starts a new search. Choose **普通文件** or **文件夹** to
@@ -1156,12 +1157,19 @@ it. Mounting an unrelated volume leaves the active search usable. In a
 local test with repeated unrelated tmpfs mounts, the previous implementation
 passed 8 of 16 runs and the root-scoped implementation passed all 16.
 
+With a regular result focused, press **Enter** or click **打开文件** to open
+it in the default application. Press **Space** to preview it in the search panel.
+Returning from the external application keeps the query, page, selection and
+scroll position.
+
 Select **复制完整路径** to copy the path as text, or as a lossless local
 file URI for names unsuitable for single-line UTF-8. For a regular file or
-folder, **在所在目录中显示** opens its containing folder and selects the
-original entry. Files checks the root, parent, entry type and identity against
-the selected search generation. If the item was replaced, search again and
-select the current result.
+folder, **在所在目录中显示** or **Ctrl+Enter** opens its containing folder
+in a new Files tab and selects the original entry. Use **Ctrl+Shift+F** to
+return to the retained search panel. Files checks the root, parent, entry type
+and identity against the selected search generation before opening or revealing
+the result. If the item was removed or replaced, refresh the search and select
+the current result.
 
 The [filename-search benchmark](file-workspace-search-benchmark.md) includes
 both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.

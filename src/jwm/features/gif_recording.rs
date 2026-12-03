@@ -2,12 +2,14 @@
 //! only after that exact writer finishes do we run a bounded two-pass export.
 
 use super::connectivity::BackgroundJob;
+use super::notifications::{NotificationAction, NotificationRequest};
+use super::recording::RecordingFileIdentity;
 use crate::backend::api::{Backend, ToastNotification};
 use crate::backend::compositor_common::screenshot_toolbar::{
     self, ScreenshotToolbar, ToolbarButton,
 };
 use crate::backend::recording_completion::{RecordingStopReceipt, WriterOutcome};
-use crate::jwm::Jwm;
+use crate::jwm::{Jwm, WMArgEnum};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -227,9 +229,9 @@ fn run_encoder(args: &[&str], deadline: Instant) -> Result<(), String> {
     Ok(())
 }
 
-fn export_gif(source: &str, output: &str) -> Result<(), String> {
-    let identity = super::recording::RecordingFileIdentity::of(source)
-        .ok_or("The recorded video is missing or empty")?;
+fn export_gif(source: &str, output: &str) -> Result<Option<RecordingArtifact>, String> {
+    let identity =
+        RecordingFileIdentity::of(source).ok_or("The recorded video is missing or empty")?;
     if Path::new(output).exists() {
         return Err("GIF output already exists".into());
     }
@@ -323,21 +325,90 @@ fn export_gif(source: &str, output: &str) -> Result<(), String> {
     if !valid {
         return Err("The GIF encoder produced an invalid animation".into());
     }
-    if super::recording::RecordingFileIdentity::of(source).as_ref() != Some(&identity) {
+    if RecordingFileIdentity::of(source).as_ref() != Some(&identity) {
         return Err("The source video changed during GIF export".into());
     }
-    std::fs::File::open(staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(staging).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    let artifact =
+        RecordingArtifact::from_metadata(output, &file.metadata().map_err(|e| e.to_string())?);
     std::fs::hard_link(staging, output).map_err(|e| format!("Could not publish GIF: {e}"))?;
     // Remove only our completed source, after the GIF is safely published.
-    if super::recording::RecordingFileIdentity::of(source).as_ref() == Some(&identity) {
+    if RecordingFileIdentity::of(source).as_ref() == Some(&identity) {
         if let Err(error) = std::fs::remove_file(source) {
             log::warn!("GIF saved; could not remove {source}: {error}");
         }
     }
-    Ok(())
+    Ok(artifact)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecordingArtifact {
+    path: String,
+    identity: RecordingFileIdentity,
+}
+
+impl RecordingArtifact {
+    fn inspect(path: &str) -> Option<Self> {
+        Self::from_metadata(path, &std::fs::symlink_metadata(path).ok()?)
+    }
+
+    fn from_metadata(path: &str, metadata: &std::fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
+        let path = std::path::absolute(path)
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        let identity = RecordingFileIdentity::from_metadata(&path, metadata)?;
+        identity
+            .has_modified_time()
+            .then_some(Self { path, identity })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::inspect(&self.path).as_ref() == Some(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GifNotificationAction {
+    Open,
+    Reveal,
+    CopyPath,
+}
+
+impl GifNotificationAction {
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "recording_open" => Some(Self::Open),
+            "recording_reveal" => Some(Self::Reveal),
+            "recording_copy_path" => Some(Self::CopyPath),
+            _ => None,
+        }
+    }
+
+    fn buttons(source: bool) -> Vec<NotificationAction> {
+        [
+            (
+                "recording_open",
+                if source { "Open source video" } else { "Open" },
+            ),
+            ("recording_reveal", "Show in Files"),
+            ("recording_copy_path", "Copy path"),
+        ]
+        .into_iter()
+        .map(|(key, label)| NotificationAction {
+            key: key.into(),
+            label: label.into(),
+        })
+        .collect()
+    }
+}
+
+type GifExportResult = (Result<(), String>, Option<RecordingArtifact>);
 
 #[derive(Debug)]
 pub(crate) struct GifExport {
@@ -345,7 +416,7 @@ pub(crate) struct GifExport {
     source: String,
     receipt: Option<RecordingStopReceipt>,
     deadline: Instant,
-    job: Option<BackgroundJob<Result<(), String>>>,
+    job: Option<BackgroundJob<GifExportResult>>,
 }
 
 impl Jwm {
@@ -531,7 +602,9 @@ impl Jwm {
             let result = if let Some(job) = &export.job {
                 match job.take() {
                     Some(result) => Some(result),
-                    None if !job.started() => Some(Err("Could not start GIF export worker".into())),
+                    None if !job.started() => {
+                        Some((Err("Could not start GIF export worker".into()), None))
+                    }
                     None => None,
                 }
             } else {
@@ -542,25 +615,34 @@ impl Jwm {
                         export.receipt = None;
                         export.job =
                             Some(self.track_background_job(BackgroundJob::spawn(move || {
-                                export_gif(&source, &output)
+                                let retained = RecordingArtifact::inspect(&source);
+                                match export_gif(&source, &output) {
+                                    Ok(artifact) => (Ok(()), artifact),
+                                    Err(error) => {
+                                        (Err(error), retained.filter(RecordingArtifact::is_current))
+                                    }
+                                }
                             })));
                         None
                     }
                     Some(None) if Instant::now() < export.deadline => None,
-                    Some(None) => Some(Err(
-                        "Timed out waiting for the recording encoder to finish".into(),
+                    Some(None) => Some((
+                        Err("Timed out waiting for the recording encoder to finish".into()),
+                        None,
                     )),
-                    _ => Some(Err(
-                        "The recording encoder did not confirm a successful capture".into(),
+                    _ => Some((
+                        Err("The recording encoder did not confirm a successful capture".into()),
+                        None,
                     )),
                 }
             };
-            let Some(result) = result else {
+            let Some((result, artifact)) = result else {
                 pending.push(export);
                 continue;
             };
             let current = !self.features.recording.active
                 && self.features.recording.output_path.as_deref() == Some(&export.output);
+            let source = result.is_err();
             let (title, body, urgency) = match result {
                 Ok(()) => {
                     if current {
@@ -578,25 +660,72 @@ impl Jwm {
                         self.features.recording.note_error(error.clone());
                     }
                     self.broadcast_ipc_event("recording/error", serde_json::json!({"operation": "gif_export", "output_path": export.output, "error": error}));
-                    (
-                        "\u{f03d}  GIF export failed",
-                        format!("{error}. Source video: {}", export.source),
-                        2,
-                    )
+                    let body = match &artifact {
+                        Some(artifact) => format!("{error}. Source video: {}", artifact.path),
+                        None => error,
+                    };
+                    ("\u{f03d}  GIF export failed", body, 2)
                 }
             };
+            self.post_recording_notification(
+                backend,
+                &NotificationRequest {
+                    app: "JWM Recording".into(),
+                    summary: title.into(),
+                    body,
+                    urgency,
+                    actions: artifact
+                        .as_ref()
+                        .map_or_else(Vec::new, |_| GifNotificationAction::buttons(source)),
+                    ..Default::default()
+                },
+                8000,
+                artifact,
+            );
+        }
+        self.features.gif_exports = pending;
+    }
+
+    pub(super) fn invoke_gif_notification_action(
+        &mut self,
+        backend: &mut dyn Backend,
+        action: GifNotificationAction,
+        artifact: RecordingArtifact,
+    ) {
+        let path = artifact.path.clone();
+        let result = match action {
+            GifNotificationAction::CopyPath => {
+                if backend.set_clipboard_text(&path) {
+                    self.record_clipboard(&path);
+                    Ok(())
+                } else {
+                    Err("This backend cannot set the clipboard".into())
+                }
+            }
+            GifNotificationAction::Open | GifNotificationAction::Reveal => {
+                if artifact.is_current() {
+                    let arguments = match action {
+                        GifNotificationAction::Open => vec!["xdg-open".into(), path],
+                        _ => vec!["jwm-files".into(), "--reveal".into(), path],
+                    };
+                    self.close_system_ui(backend);
+                    self.spawn(backend, &WMArgEnum::StringVec(arguments))
+                } else {
+                    Err("The recording was moved, removed, or changed".into())
+                }
+            }
+        };
+        if let Err(error) = result {
             self.push_system_toast(
                 backend,
                 ToastNotification {
-                    title: title.into(),
-                    body,
-                    urgency,
-                    timeout_ms: 8000,
+                    title: "Recording action unavailable".into(),
+                    body: error.to_string(),
+                    urgency: 2,
                     ..Default::default()
                 },
             );
         }
-        self.features.gif_exports = pending;
     }
 
     pub(crate) fn record_gif_from_screenshot(&mut self, backend: &mut dyn Backend) {
@@ -832,12 +961,77 @@ pub(super) mod tests {
             assert!(!jwm.features.recording.finalized);
             assert!(
                 jwm.features
+                    .notifications
+                    .recent()
+                    .next()
+                    .unwrap()
+                    .actions
+                    .is_empty()
+            );
+            assert!(
+                jwm.features
                     .recording
                     .last_error
                     .as_deref()
                     .unwrap()
                     .contains("encoder")
             );
+        }
+    }
+
+    #[test]
+    fn gif_history_actions_target_the_completed_artifact_for_this_session() {
+        use super::super::notifications::{parse_history, serialize_history};
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let directory = Scratch::new();
+        let output = directory.path("a's clip.gif");
+        let source = capture_path(&output);
+        jwm.do_not_disturb = true;
+        for failed in [false, true] {
+            let path = if failed { &source } else { &output };
+            std::fs::write(path, b"artifact").unwrap();
+            let artifact = RecordingArtifact::inspect(path).unwrap();
+            let result = if failed {
+                Err("encoder error".into())
+            } else {
+                Ok(())
+            };
+            jwm.features.gif_exports.push(GifExport {
+                output: output.clone(),
+                source: source.clone(),
+                receipt: None,
+                deadline: Instant::now(),
+                job: Some(BackgroundJob::completed_for_test((
+                    result,
+                    Some(artifact.clone()),
+                ))),
+            });
+            jwm.poll_gif_exports(&mut backend);
+
+            let record = jwm.features.notifications.recent().next().unwrap();
+            let activate = if failed { "Open source video" } else { "Open" };
+            assert_eq!(
+                record
+                    .actions
+                    .iter()
+                    .map(|action| action.label.as_str())
+                    .collect::<Vec<_>>(),
+                [activate, "Show in Files", "Copy path"]
+            );
+            assert!(record.body.contains(path));
+            assert_eq!(record.suppressed, !failed);
+            let id = record.id;
+            let restored = parse_history(&serialize_history([record], id)).unwrap();
+            assert!(restored.get(id).unwrap().actions.is_empty());
+            assert!(!jwm.dispatch_notification_action(&mut backend, id, "unknown"));
+
+            std::fs::rename(path, directory.path(&format!("original-{id}"))).unwrap();
+            std::fs::write(path, b"artifact").unwrap();
+            assert!(!artifact.is_current());
+            assert!(jwm.dispatch_notification_action(&mut backend, id, "recording_open"));
+            assert!(!jwm.dispatch_notification_action(&mut backend, id, "recording_open"));
         }
     }
 
@@ -852,7 +1046,7 @@ pub(super) mod tests {
                 source: "/unused/old.source.mp4".into(),
                 receipt: None,
                 deadline: Instant::now(),
-                job: Some(BackgroundJob::completed_for_test(result)),
+                job: Some(BackgroundJob::completed_for_test((result, None))),
             });
             jwm.poll_gif_exports(&mut backend);
             assert!(jwm.features.recording.active);
@@ -875,7 +1069,8 @@ pub(super) mod tests {
         let output = directory.path("a's short clip.gif");
         let source = capture_path(&output);
         make_video(&source);
-        export_gif(&source, &output).unwrap();
+        let artifact = export_gif(&source, &output).unwrap().unwrap();
+        assert!(artifact.is_current());
         assert!(!Path::new(&source).exists());
         let bytes = std::fs::read(&output).unwrap();
         assert!(bytes.starts_with(b"GIF89a"));
