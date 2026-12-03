@@ -34,9 +34,9 @@ context name uses that context for browsing and file operations. An address
 without a context name follows the current Docker CLI settings. The user
 needs access to the selected Docker daemon. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/)
 
-Linux containers need `sh` for
-browsing, `cat` for transfers, and `mktemp`, `wc`, `tail`, `truncate`, and
-`ln -T` for uploads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
+Linux containers need `sh` for browsing, `head` for previews, `cat` for
+transfers, and `mktemp`, `wc`, `tail`, `truncate`, and `ln -T` for uploads.
+[GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
 
 Remote directories open in the tab strip alongside local folders. Back,
 Forward, Up, directory history, refresh, hidden items, pinning, reopening
@@ -48,6 +48,25 @@ Returning to a recently viewed remote tab can show its previous listing while
 the remote directory refreshes. File actions become available after the refresh
 succeeds. The tab restores its name filter, selection, and scroll position.
 
+Press **Space** on a regular file for a quick preview of UTF‑8 text, static
+PNG, or JPEG. Text previews show the first 128 KiB and indicate when more
+content is available. Long lines scroll horizontally. Preview data stays in
+memory. Close the preview or change directories to cancel a read in progress.
+The preview also offers a direct download of the selected file.
+
+Right-click a row or press **Shift+F10** to open its actions. Properties
+(**Alt+Enter**) shows the selected item's name, remote address, type, and
+file size when available. Right-click the empty area to upload files, make a
+folder, or refresh the remote directory.
+
+Select one entry and press **F2** or choose **重命名…** to rename it within its
+remote directory. The filesystem atomically refuses existing names. After a
+confirmed rename, the refreshed list selects the new name if the current view
+shows it. Rename needs Python 3 with `ctypes` and a Linux filesystem supporting
+`renameat2(RENAME_NOREPLACE)` on the remote host or inside the container.
+For SSH/SFTP, the OpenSSH client must also be able to run a command using
+noninteractive authentication in the same directory as the SFTP session.
+
 Select regular files with **Ctrl** or **Shift** and choose **下载选中文件…** to
 copy them to one local directory. Downloads run across tab changes, with a cancel control in the
 window footer. Once the download finishes, **打开所在目录** opens its local
@@ -57,10 +76,14 @@ filesystem before publishing the completed file.
 Use **上传文件…** to select one or more regular local files for upload to the
 current remote directory, or **新建文件夹…** to create a remote directory there.
 In Files, press **Ctrl+C** on selected regular files and **Ctrl+V** in the
-destination tab or window to transfer them between a local and a remote
-directory. You can also paste files copied by another file manager into a
-remote tab, or drag local files onto its file pane. These transfers copy the
-files and keep the originals. Use **复制地址** to copy addresses as text.
+destination tab or window to copy them between local and remote directories
+or between two remote directories, including from SSH/SFTP to Docker and
+back. Remote-to-remote copies stream through a bounded memory buffer and
+stage data at the destination. Copying from a Docker container uses `stat`
+and its Linux `/proc` filesystem to check the source. You can also paste
+files copied by another file manager into a remote tab, or drag local files
+onto its file pane. These transfers keep the originals. Use **复制地址** to
+copy addresses as text.
 The footer shows each file's byte progress. A batch continues past individual
 failures and shows their names and reasons under **详情**. Cancel stops the
 remaining transfers and keeps files whose transfers have completed.

@@ -1,7 +1,11 @@
 //! Read-only metadata for native items. Never follows the last symlink.
 use crate::{
     browser_chrome, checksum_ui, copy_operations, device_release, directory_usage_ui, native_path,
-    permissions_ui, row_model::FileRowModel, selection,
+    permissions_ui,
+    remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_workspace::Workspace,
+    row_model::FileRowModel,
+    selection,
 };
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -64,14 +68,7 @@ fn render(info: &gio::FileInfo) -> String {
     let mut text = vec![format!("类型：{kind}")];
     if info.file_type() == gio::FileType::Regular && info.has_attribute("standard::size") {
         let size = info.size();
-        if let Ok(bytes) = u64::try_from(size)
-            && bytes >= 1024
-        {
-            let human = glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS);
-            text.push(format!("大小：{size} 字节（{human}）"));
-        } else {
-            text.push(format!("大小：{size} 字节"));
-        }
+        text.push(u64::try_from(size).map_or_else(|_| format!("大小：{size} 字节"), size_text));
     }
     if info.has_attribute("standard::symlink-target")
         && let Some(target) = info.symlink_target()
@@ -102,6 +99,15 @@ fn render(info: &gio::FileInfo) -> String {
         ));
     }
     text.join("\n")
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1024 {
+        let human = glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS);
+        format!("大小：{bytes} 字节（{human}）")
+    } else {
+        format!("大小：{bytes} 字节")
+    }
 }
 
 pub(super) fn has_room(app: &gtk::Application, new_panels: usize) -> bool {
@@ -188,24 +194,47 @@ fn append_item(
     if !grouped {
         add_heading("路径");
     }
-    let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let name = gtk::Label::new(Some(&crate::trash_ui::display_path(path.as_os_str())));
+    card.append(&display_address(
+        &crate::trash_ui::display_path(path.as_os_str()),
+        native_path::path_text(path).0,
+        "复制完整路径",
+        grouped,
+    ));
+    if !grouped {
+        add_heading("文件属性");
+    }
+    let detail = property_details("正在读取属性…");
+    card.append(&detail);
+    let usage = directory_usage_ui::Section::attach(panel, &card, path);
+    let checksum = checksum_ui::Section::attach(panel, &card, path);
+    let permissions = permissions_ui::Section::attach(panel, &card, path, &detail, operations);
+    layout.append(&card);
+    (detail, usage, checksum, permissions)
+}
+
+fn display_address(
+    display: &str,
+    copied_text: String,
+    copy_label: &str,
+    heading: bool,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let name = gtk::Label::new(Some(display));
     name.set_widget_name("jwm-files-property-path");
     name.set_xalign(0.0);
     name.set_hexpand(true);
     name.set_wrap(true);
     name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     name.set_selectable(true);
-    if grouped {
+    if heading {
         name.add_css_class("heading");
     }
-    path_row.append(&name);
+    row.append(&name);
     let copy_path = gtk::Button::from_icon_name("edit-copy-symbolic");
     copy_path.add_css_class("flat");
     copy_path.set_valign(gtk::Align::Start);
-    copy_path.set_tooltip_text(Some("复制完整路径"));
-    browser_chrome::accessible_text(&copy_path, "复制完整路径", None);
-    let copied_text = native_path::path_text(path).0;
+    copy_path.set_tooltip_text(Some(copy_label));
+    browser_chrome::accessible_text(&copy_path, copy_label, None);
     copy_path.connect_clicked(move |button| {
         gtk::prelude::WidgetExt::display(button)
             .clipboard()
@@ -218,22 +247,17 @@ fn append_item(
             }
         });
     });
-    path_row.append(&copy_path);
-    card.append(&path_row);
-    if !grouped {
-        add_heading("文件属性");
-    }
-    let detail = gtk::Label::new(Some("正在读取属性…"));
+    row.append(&copy_path);
+    row
+}
+
+fn property_details(text: &str) -> gtk::Label {
+    let detail = gtk::Label::new(Some(text));
     detail.set_xalign(0.0);
     detail.set_wrap(true);
     detail.set_selectable(true);
     detail.set_widget_name("jwm-files-property-detail");
-    card.append(&detail);
-    let usage = directory_usage_ui::Section::attach(panel, &card, path);
-    let checksum = checksum_ui::Section::attach(panel, &card, path);
-    let permissions = permissions_ui::Section::attach(panel, &card, path, &detail, operations);
-    layout.append(&card);
-    (detail, usage, checksum, permissions)
+    detail
 }
 
 fn enable_sections(
@@ -321,6 +345,50 @@ pub(super) fn show_resolved(
         detail.set_text(&render(&info));
         enable_sections(&info, &usage, &checksum, &permissions);
     }
+    finish_panel(&panel, &layout);
+    panel.present();
+    true
+}
+
+pub(super) fn show_remote(
+    parent: &gtk::ApplicationWindow,
+    location: &RemoteLocation,
+    entry: &RemoteEntry,
+) -> bool {
+    let Some(app) = parent.application().filter(|app| has_room(app, 1)) else {
+        return false;
+    };
+    let (panel, layout) = panel(&app, Some(parent.upcast_ref()));
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("jwm-property-card");
+    let name = gtk::Label::builder()
+        .label(jwm_file_core::display_native_name(&entry.name))
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    name.add_css_class("heading");
+    card.append(&name);
+    let address = location.uri();
+    card.append(&display_address(
+        &address,
+        address.clone(),
+        "复制远程地址",
+        false,
+    ));
+    let kind = match entry.kind {
+        RemoteEntryKind::Directory => "目录",
+        RemoteEntryKind::File => "普通文件",
+        RemoteEntryKind::Symlink => "符号链接",
+        RemoteEntryKind::Other => "其他",
+    };
+    let mut details = format!("类型：{kind}");
+    if let Some(bytes) = entry.size {
+        details.push('\n');
+        details.push_str(&size_text(bytes));
+    }
+    card.append(&property_details(&details));
+    layout.append(&card);
     finish_panel(&panel, &layout);
     panel.present();
     true
@@ -418,6 +486,7 @@ pub(super) fn install(
     state: &crate::Shared,
     selection: &gtk::MultiSelection,
     status: &gtk::Label,
+    remote: &Rc<Workspace>,
 ) {
     let action = gio::SimpleAction::new("item-properties", None);
     let read = Rc::new(RefCell::new(None));
@@ -435,6 +504,7 @@ pub(super) fn install(
         selection.clone(),
         status.clone(),
     );
+    let remote = Rc::downgrade(remote);
     action.connect_activate(move |_, _| {
         let Some(window) = weak.upgrade() else { return };
         let Some(app) = window.application() else {
@@ -444,6 +514,12 @@ pub(super) fn install(
             return;
         }
         cancel_read(&read);
+        if let Some(remote) = remote.upgrade()
+            && remote.location().is_some()
+        {
+            remote.selected_properties();
+            return;
+        }
         let selected = selection.selection();
         if selected.is_empty() {
             status.set_text("请选择要查看属性的项目。");

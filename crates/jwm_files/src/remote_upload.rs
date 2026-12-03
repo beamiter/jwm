@@ -1,8 +1,11 @@
 //! Read an ordinary local file through the Files identity-checked input path.
 
+use crate::remote_copy::Input;
+use gtk4::{gio, prelude::*};
 use jwm_file_core::{Cancellation, DirectoryHandle, FileIdentity, PreviewSource};
 use std::{
     fs::{self, File},
+    io::{ErrorKind, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -80,10 +83,34 @@ impl Source {
     }
 }
 
+impl Input for Source {
+    fn length(&self) -> u64 {
+        Source::length(self)
+    }
+
+    fn read(&mut self, buffer: &mut [u8], cancel: &gio::Cancellable) -> Result<usize, String> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err("已取消上传。".into());
+            }
+            match self.input.read(buffer) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+    }
+
+    fn verify(&mut self, cancel: &gio::Cancellable) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("已取消上传。".into());
+        }
+        Source::verify(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     #[test]
     fn observed_source_rejects_replaced_files_and_rebound_parents() {

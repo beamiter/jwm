@@ -5,6 +5,8 @@ use crate::remote_location::{
     DockerLocation, RemoteEntry, RemoteEntryKind, valid_container, valid_docker_context,
 };
 use crate::{
+    remote_copy::{Input, RelayWriter},
+    remote_rename::{self, Outcome},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
@@ -23,6 +25,7 @@ use std::{
 };
 
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
+const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,6 +34,7 @@ const UPLOAD_TRAILER: &str = "jwm-files-upload-ready";
 const PUBLISHED: &[u8] = b"published\n";
 const CREATED: &[u8] = b"created\n";
 const REJECTED: &[u8] = b"rejected\n";
+const COPY_LENGTH_DIGITS: usize = 20;
 
 // Docker serializes argv as JSON. Encode the path before crossing that boundary
 // so native bytes survive. The dot prevents command substitution from removing
@@ -76,6 +80,53 @@ fi
 exec cat "$path"
 "#;
 
+const COPY_SOURCE_SCRIPT: &str = r#"
+reject() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+parent=${path%/*}
+parent=${parent:-/}
+name=${path##*/}
+[ -n "$name" ] || reject 'Only regular files can be copied'
+cd -P "$parent" || exit 1
+file=./$name
+directory=$(stat -Lc '%d:%i' -- .) || exit 1
+format='%s:%f:%d:%i:%y:%z'
+before=$(stat -c "$format" -- "$file") || exit 1
+size=${before%%:*}
+mode=${before#*:}
+mode=${mode%%:*}
+case "$size" in
+    ''|*[!0-9]*) reject 'Invalid source file size' ;;
+esac
+case "$mode" in
+    8[0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) reject 'Only regular files can be copied' ;;
+esac
+
+unchanged() {
+    [ "$before" = "$(stat -Lc "$format" -- /proc/self/fd/3)" ] &&
+    [ "$before" = "$(stat -c "$format" -- "$file")" ] &&
+    [ "$directory" = "$(stat -Lc '%d:%i' -- "$parent")" ]
+}
+# Compare the actual open file before sending any bytes. In particular, a
+# symlink substituted at the leaf must not send data from its target.
+exec 3< "$file" || exit 1
+unchanged || reject 'The source file changed before copying'
+printf '%s\n' "$size" || exit 1
+cat <&3 || exit 1
+unchanged || reject 'The source file changed during copying'
+"#;
+
+const PREVIEW_SCRIPT: &str = r#"
+if [ -L "$path" ] || [ ! -f "$path" ]; then
+    printf '%s\n' 'Only regular files can be previewed' >&2
+    exit 1
+fi
+exec head -c "$2" -- "$path"
+"#;
+
 const UPLOAD_SCRIPT: &str = r#"
 reject() {
     printf 'rejected\n'
@@ -119,6 +170,15 @@ else
 fi
 "#;
 
+const RENAME_LAUNCH: &str = r#"
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' 'Python 3 is unavailable in this container' >&2
+    printf 'rejected:unsupported\n'
+    exit 1
+fi
+exec python3 -I -c "$@"
+"#;
+
 fn shell_path(path: &Path) -> Result<String, String> {
     let bytes = path.as_os_str().as_bytes();
     if !path.is_absolute() || bytes.contains(&0) {
@@ -132,6 +192,15 @@ fn shell_path(path: &Path) -> Result<String, String> {
 }
 
 fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Command, String> {
+    let mut command = container_shell(location, interactive)?;
+    command
+        .arg(format!("{DECODE_PATH}{script}"))
+        .arg("jwm-files")
+        .arg(shell_path(&location.path)?);
+    Ok(command)
+}
+
+fn container_shell(location: &DockerLocation, interactive: bool) -> Result<Command, String> {
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
     }
@@ -140,11 +209,7 @@ fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Co
     if interactive {
         command.arg("--interactive");
     }
-    command
-        .args(["--workdir", "/", "--", &location.container, "sh", "-c"])
-        .arg(format!("{DECODE_PATH}{script}"))
-        .arg("jwm-files")
-        .arg(shell_path(&location.path)?);
+    command.args(["--workdir", "/", "--", &location.container, "sh", "-c"]);
     Ok(command)
 }
 
@@ -170,8 +235,8 @@ fn docker_command(context: Option<&str>) -> Result<Command, String> {
     Ok(command)
 }
 
-struct Upload {
-    source: Source,
+struct Upload<'a> {
+    source: &'a mut dyn Input,
     progress: Progress,
     remaining: u64,
     buffer: [u8; 32 * 1024],
@@ -180,10 +245,10 @@ struct Upload {
     trailer: bool,
 }
 
-impl Upload {
-    fn new(source: Source, progress: Progress) -> Self {
+impl<'a> Upload<'a> {
+    fn new(source: &'a mut dyn Input, length: u64, progress: Progress) -> Self {
         Self {
-            remaining: source.length(),
+            remaining: length,
             source,
             progress,
             buffer: [0; 32 * 1024],
@@ -202,27 +267,17 @@ impl Upload {
             self.position = 0;
             let limit = self.remaining.min(self.buffer.len() as u64) as usize;
             if limit == 0 {
-                if self
-                    .source
-                    .input
-                    .read(&mut self.buffer[..1])
-                    .map_err(|error| error.to_string())?
-                    != 0
-                {
-                    return Err("上传期间本地文件大小发生变化".into());
+                if self.source.read(&mut self.buffer[..1], cancel)? != 0 {
+                    return Err("上传期间源文件大小发生变化".into());
                 }
-                self.source.verify()?;
+                self.source.verify(cancel)?;
                 self.length = UPLOAD_TRAILER.len();
                 self.buffer[..self.length].copy_from_slice(UPLOAD_TRAILER.as_bytes());
                 self.trailer = true;
             } else {
-                self.length = self
-                    .source
-                    .input
-                    .read(&mut self.buffer[..limit])
-                    .map_err(|error| error.to_string())?;
-                if self.length == 0 {
-                    return Err("上传期间本地文件大小发生变化".into());
+                self.length = self.source.read(&mut self.buffer[..limit], cancel)?;
+                if self.length == 0 || self.length > limit {
+                    return Err("上传期间源文件大小发生变化".into());
                 }
                 self.remaining -= self.length as u64;
             }
@@ -312,7 +367,7 @@ fn run_pipes(
     mut child: RunningChild,
     cancel: &gio::Cancellable,
     timeout: Duration,
-    mut upload: Option<&mut Upload>,
+    mut upload: Option<&mut Upload<'_>>,
     mut output: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut stdout = child.0.stdout.take().expect("stdout pipe");
@@ -451,15 +506,40 @@ async fn worker<T: Send + 'static>(
 }
 
 fn capture(command: Command, cancel: &gio::Cancellable) -> Result<Vec<u8>, String> {
+    capture_bounded(command, cancel, LIST_LIMIT, "Docker 目录列表过大")
+}
+
+fn capture_bounded(
+    command: Command,
+    cancel: &gio::Cancellable,
+    limit: usize,
+    overflow: &str,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     run(command, cancel, COMMAND_TIMEOUT, |chunk| {
-        if bytes.len() + chunk.len() > LIST_LIMIT {
-            return Err("Docker 目录列表过大".into());
+        if chunk.len() > limit - bytes.len() {
+            return Err(overflow.into());
         }
         bytes.extend_from_slice(chunk);
         Ok(())
     })?;
     Ok(bytes)
+}
+
+pub(super) async fn read_preview(
+    location: &DockerLocation,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if byte_limit > PREVIEW_LIMIT {
+        return Err("Docker 预览请求超出字节限制".into());
+    }
+    let mut command = exec(location, PREVIEW_SCRIPT, false)?;
+    command.arg(byte_limit.to_string());
+    worker(cancel, move |cancel| {
+        capture_bounded(command, cancel, byte_limit, "Docker 预览响应超出字节限制")
+    })
+    .await
 }
 
 fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
@@ -589,9 +669,56 @@ pub(super) async fn download(
     .await
 }
 
+pub(super) fn copy_source(
+    location: &DockerLocation,
+    writer: &mut RelayWriter,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let command = exec(location, COPY_SOURCE_SCRIPT, false)?;
+    let invalid_header = || "Docker 返回了无效的源文件大小".to_owned();
+    let mut header = Vec::with_capacity(COPY_LENGTH_DIGITS);
+    let mut remaining = None;
+    run(command, cancel, TRANSFER_TIMEOUT, |mut bytes| {
+        if remaining.is_none() {
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let digits = &bytes[..newline.unwrap_or(bytes.len())];
+            if digits.len() > COPY_LENGTH_DIGITS - header.len()
+                || !digits.iter().all(u8::is_ascii_digit)
+            {
+                return Err(invalid_header());
+            }
+            header.extend_from_slice(digits);
+            let Some(newline) = newline else {
+                return Ok(());
+            };
+            let length = std::str::from_utf8(&header)
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .ok_or_else(invalid_header)?;
+            writer.begin(length)?;
+            remaining = Some(length);
+            bytes = &bytes[newline + 1..];
+        }
+        let remaining = remaining.as_mut().expect("source length initialized");
+        if bytes.len() as u64 > *remaining {
+            return Err("复制期间 Docker 源文件大小发生变化".into());
+        }
+        if !bytes.is_empty() {
+            writer.write(bytes)?;
+            *remaining -= bytes.len() as u64;
+        }
+        Ok(())
+    })?;
+    match remaining {
+        Some(0) => Ok(()),
+        Some(_) => Err("复制期间 Docker 源文件大小发生变化".into()),
+        None => Err(invalid_header()),
+    }
+}
+
 fn upload_from(
     mut command: Command,
-    source: Source,
+    source: &mut dyn Input,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
@@ -604,7 +731,7 @@ fn upload_from(
     progress.set_total(length);
 
     let child = RunningChild::spawn(command, true, cancel)?;
-    let mut upload = Upload::new(source, progress.clone());
+    let mut upload = Upload::new(source, length, progress.clone());
     let mut receipt = Vec::new();
     let status = run_pipes(
         child,
@@ -641,7 +768,21 @@ pub(super) async fn upload(
     let source = source.clone();
     let progress = progress.clone();
     worker(cancel, move |cancel| {
-        upload_from(command, Source::open(&source)?, cancel, &progress)
+        upload_from(command, &mut Source::open(&source)?, cancel, &progress)
+    })
+    .await
+}
+
+pub(super) async fn upload_stream(
+    mut input: Box<dyn Input>,
+    target: &DockerLocation,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    let command = exec(target, UPLOAD_SCRIPT, true)?;
+    let progress = progress.clone();
+    worker(cancel, move |cancel| {
+        upload_from(command, input.as_mut(), cancel, &progress)
     })
     .await
 }
@@ -652,6 +793,54 @@ pub(super) async fn make_directory(
 ) -> Result<(), String> {
     let command = exec(target, MKDIR_SCRIPT, false)?;
     worker(cancel, move |cancel| mkdir(command, cancel)).await
+}
+
+pub(super) async fn rename(
+    source: &DockerLocation,
+    target: &DockerLocation,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Outcome {
+    let command = match rename_command(source, target, expected) {
+        Ok(command) => command,
+        Err(error) => return Outcome::Rejected(error),
+    };
+    worker(cancel, move |cancel| Ok(rename_on_worker(command, cancel)))
+        .await
+        .unwrap_or_else(Outcome::Uncertain)
+}
+
+fn rename_command(
+    source: &DockerLocation,
+    target: &DockerLocation,
+    expected: &RemoteEntry,
+) -> Result<Command, String> {
+    if source.context != target.context || source.container != target.container {
+        return Err("Docker 重命名要求原项目和目标位于同一个上下文及容器。".into());
+    }
+    let args = remote_rename::arguments(&source.path, &target.path, expected)?;
+    let mut command = container_shell(source, false)?;
+    command
+        .args([RENAME_LAUNCH, "jwm-files", remote_rename::SCRIPT])
+        .args(args);
+    Ok(command)
+}
+
+fn rename_on_worker(command: Command, cancel: &gio::Cancellable) -> Outcome {
+    let child = match RunningChild::spawn(command, false, cancel) {
+        Ok(child) => child,
+        Err(error) => return Outcome::Rejected(error),
+    };
+    let mut receipt = Vec::new();
+    let status = run_pipes(child, cancel, COMMAND_TIMEOUT, None, |chunk| {
+        if chunk.len() > remote_rename::RECEIPT_LIMIT - receipt.len() {
+            receipt.clear();
+            return Err("Docker 返回了无效的重命名回执".into());
+        }
+        receipt.extend_from_slice(chunk);
+        Ok(())
+    });
+    remote_rename::interpret(&receipt, status.err())
 }
 
 fn mkdir(command: Command, cancel: &gio::Cancellable) -> Result<(), String> {
@@ -744,6 +933,163 @@ mod tests {
         assert!(docker_command(Some("--host=wrong")).is_err());
     }
 
+    fn listed(path: &Path, kind: RemoteEntryKind, size: Option<u64>) -> RemoteEntry {
+        RemoteEntry {
+            name: path.file_name().unwrap().to_owned(),
+            kind,
+            size,
+        }
+    }
+
+    fn local_rename(source: &Path, target: &Path, entry: &RemoteEntry) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", RENAME_LAUNCH, "jwm-files", remote_rename::SCRIPT])
+            .args(remote_rename::arguments(source, target, entry).unwrap());
+        command
+    }
+
+    #[test]
+    fn rename_preserves_native_names_symlinks_and_existing_targets() {
+        let fixture = Fixture::new();
+        let source = fixture
+            .0
+            .join(OsString::from_vec(b"-source %\xff\n".to_vec()));
+        let target = fixture
+            .0
+            .join(OsString::from_vec(b"-target '$(literal)\x80\n".to_vec()));
+        fs::write(&source, b"payload").unwrap();
+        let entry = listed(&source, RemoteEntryKind::File, Some(7));
+        let cancel = gio::Cancellable::new();
+        assert_eq!(
+            rename_on_worker(local_rename(&source, &target, &entry), &cancel),
+            Outcome::Renamed
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+
+        let link = fixture.0.join("dangling-link");
+        symlink("missing", &link).unwrap();
+        let entry = listed(&link, RemoteEntryKind::Symlink, None);
+        assert!(matches!(
+            rename_on_worker(local_rename(&link, &target, &entry), &cancel),
+            Outcome::Rejected(_)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing"));
+        let renamed = fixture.0.join("renamed-link");
+        assert_eq!(
+            rename_on_worker(local_rename(&link, &renamed, &entry), &cancel),
+            Outcome::Renamed
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_link(&renamed).unwrap(), Path::new("missing"));
+    }
+
+    #[test]
+    fn rename_rejects_changed_metadata_and_missing_capability() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let target = fixture.0.join("target");
+        fs::write(&source, b"different bytes").unwrap();
+        let old_size = listed(&source, RemoteEntryKind::File, Some(6));
+        let wrong_kind = listed(&source, RemoteEntryKind::Directory, None);
+        let cancel = gio::Cancellable::new();
+        for entry in [old_size, wrong_kind] {
+            let result = rename_on_worker(local_rename(&source, &target, &entry), &cancel);
+            assert!(matches!(result, Outcome::Rejected(message) if message.contains("已变化")));
+        }
+
+        let entry = listed(&source, RemoteEntryKind::File, Some(15));
+        let mut command = local_rename(&source, &target, &entry);
+        command.env("PATH", fixture.0.join("missing-bin"));
+        let result = rename_on_worker(command, &cancel);
+        assert!(matches!(result, Outcome::Rejected(message) if message.contains("Python 3")));
+        assert_eq!(fs::read(source).unwrap(), b"different bytes");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn rename_checks_namespace_witness_without_following_its_name() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let target = fixture.0.join("target");
+        let token_path = fixture.0.join("token");
+        let witness = fixture.0.join("witness");
+        let token = b"receipt\0\xff";
+        fs::write(&source, b"payload").unwrap();
+        fs::write(&token_path, token).unwrap();
+        symlink(&token_path, &witness).unwrap();
+        let entry = listed(&source, RemoteEntryKind::File, Some(7));
+        let cancel = gio::Cancellable::new();
+        let invoke = |bytes: &[u8]| {
+            let mut command = local_rename(&source, &target, &entry);
+            command.args([remote_rename::hex(b"witness"), remote_rename::hex(bytes)]);
+            rename_on_worker(command, &cancel)
+        };
+        assert!(matches!(invoke(token), Outcome::Rejected(_)));
+        assert!(!target.exists());
+        fs::remove_file(&witness).unwrap();
+        fs::write(&witness, token).unwrap();
+        assert!(matches!(invoke(b"incorrect"), Outcome::Rejected(_)));
+        assert!(!target.exists());
+        assert_eq!(invoke(token), Outcome::Renamed);
+        assert_eq!(fs::read(&witness).unwrap(), token);
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn rename_rejects_context_changes_and_discarded_receipts_are_uncertain() {
+        let fixture = Fixture::new();
+        let source = DockerLocation {
+            context: Some("west".into()),
+            container: "box".into(),
+            path: "/folder/source".into(),
+        };
+        let mut target = DockerLocation {
+            context: Some("east".into()),
+            container: "box".into(),
+            path: "/folder/target".into(),
+        };
+        let entry = listed(&source.path, RemoteEntryKind::File, None);
+        assert!(rename_command(&source, &target, &entry).is_err());
+        target.context = source.context.clone();
+        target.container = "other".into();
+        assert!(rename_command(&source, &target, &entry).is_err());
+
+        let cancel = gio::Cancellable::new();
+        let command = || {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", r#"touch "$1"; exec sleep 10"#, "jwm-test"])
+                .arg(fixture.0.join("started"));
+            command
+        };
+        cancel.cancel();
+        assert!(matches!(
+            rename_on_worker(command(), &cancel),
+            Outcome::Rejected(_)
+        ));
+        assert!(!fixture.0.join("started").exists());
+
+        let cancel = gio::Cancellable::new();
+        let stop = cancel.clone();
+        let entered = fixture.0.join("started");
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !entered.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.cancel();
+        });
+        assert!(matches!(
+            rename_on_worker(command(), &cancel),
+            Outcome::Uncertain(_)
+        ));
+        canceller.join().unwrap();
+        assert!(fixture.0.join("started").exists());
+    }
+
     #[test]
     fn context_discovery_accepts_only_valid_unique_profile_names() {
         let parse = |bytes: &[u8]| names(bytes, valid_docker_context, "invalid context");
@@ -814,6 +1160,110 @@ mod tests {
             assert!(parse_listing(bytes).is_err(), "{bytes:?}");
         }
         assert!(parse_listing(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_reads_exact_native_prefix_and_refuses_links_and_overflow() {
+        let fixture = Fixture::new();
+        let source = fixture
+            .0
+            .join(OsString::from_vec(b"-preview-'\xff\n".to_vec()));
+        let bytes = (0..=255).collect::<Vec<u8>>().repeat(513);
+        fs::write(&source, &bytes).unwrap();
+        let link = fixture.0.join("link");
+        symlink(&source, &link).unwrap();
+        let cancel = gio::Cancellable::new();
+        let preview = |path: &Path, limit: usize| {
+            let mut command = shell_script(PREVIEW_SCRIPT, path);
+            command.arg(limit.to_string());
+            capture_bounded(command, &cancel, limit, "preview overflow")
+        };
+
+        let limit = 64 * 1024 + 1;
+        assert_eq!(preview(&source, limit).unwrap(), bytes[..limit]);
+        assert_eq!(preview(&source, bytes.len() + 1).unwrap(), bytes);
+        assert!(preview(&source, 0).unwrap().is_empty());
+        assert!(preview(&link, limit).is_err());
+        assert!(preview(&fixture.0, limit).is_err());
+
+        let mut overproduces = Command::new("sh");
+        overproduces.args(["-c", "printf too-much"]);
+        assert_eq!(
+            capture_bounded(overproduces, &cancel, 2, "preview overflow").unwrap_err(),
+            "preview overflow"
+        );
+        cancel.cancel();
+        assert!(preview(&source, limit).is_err());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn copy_source_frames_literal_names_and_refuses_non_regular_entries() {
+        let fixture = Fixture::new();
+        let source = fixture
+            .0
+            .join(OsString::from_vec(b"-source %\xff\n".to_vec()));
+        let link = fixture.0.join("link");
+        fs::write(&source, b"content\0\xff").unwrap();
+        symlink(&source, &link).unwrap();
+        let cancel = gio::Cancellable::new();
+        let copy = |path: &Path| capture(shell_script(COPY_SOURCE_SCRIPT, path), &cancel);
+        assert_eq!(copy(&source).unwrap(), b"9\ncontent\0\xff");
+        assert!(copy(&link).is_err());
+        assert!(copy(&fixture.0).is_err());
+        fs::write(&source, b"").unwrap();
+        assert_eq!(copy(&source).unwrap(), b"0\n");
+    }
+
+    #[test]
+    fn copy_source_verifies_the_actual_file_before_and_after_reading() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let replacement = fixture.0.join("replacement");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&replacement, b"replaced").unwrap();
+        let cancel = gio::Cancellable::new();
+        let swap_before_open = format!(
+            r#"
+stat() {{
+    command stat "$@" || return
+    if [ "$1" = -c ] && [ -f ./replacement ]; then
+        mv -- ./replacement "$4"
+    fi
+}}
+{COPY_SOURCE_SCRIPT}
+"#
+        );
+        let copy = |script: &str| {
+            let mut bytes = Vec::new();
+            let result = run(
+                shell_script(script, &source),
+                &cancel,
+                COMMAND_TIMEOUT,
+                |chunk| {
+                    bytes.extend_from_slice(chunk);
+                    Ok(())
+                },
+            );
+            (bytes, result.unwrap_err())
+        };
+        let (bytes, error) = copy(&swap_before_open);
+        assert!(bytes.is_empty());
+        assert!(error.contains("changed before"), "{error}");
+
+        let mutate_after_read = format!(
+            r#"
+cat() {{
+    command cat "$@" || return
+    printf modified > "$file"
+}}
+{COPY_SOURCE_SCRIPT}
+"#
+        );
+        let (bytes, error) = copy(&mutate_after_read);
+        assert_eq!(bytes, b"8\nreplaced");
+        assert!(error.contains("changed during"), "{error}");
     }
 
     #[test]
@@ -931,7 +1381,7 @@ mod tests {
         let upload = |destination: &Path, progress: &Progress| {
             upload_from(
                 shell_script(UPLOAD_SCRIPT, destination),
-                open_source(&source),
+                &mut open_source(&source),
                 &cancel,
                 progress,
             )
@@ -974,11 +1424,11 @@ mod tests {
         let barrier = std::sync::Barrier::new(2);
         let upload = |source: &Path| {
             let command = shell_script(UPLOAD_SCRIPT, &destination);
-            let source = open_source(source);
+            let mut source = open_source(source);
             barrier.wait();
             upload_from(
                 command,
-                source,
+                &mut source,
                 &gio::Cancellable::new(),
                 &Progress::new(None),
             )
@@ -1021,7 +1471,7 @@ mod tests {
         let progress = Progress::new(None);
         let result = upload_from(
             shell_script(&slow_script, &destination),
-            open_source(&source),
+            &mut open_source(&source),
             &cancel,
             &progress,
         );
@@ -1042,12 +1492,12 @@ mod tests {
         let destination = fixture.0.join("destination");
         let cancel = gio::Cancellable::new();
         fs::write(&source, b"initial").unwrap();
-        let input = open_source(&source);
+        let mut input = open_source(&source);
         fs::write(&source, format!("initial{UPLOAD_TRAILER}")).unwrap();
         assert!(
             upload_from(
                 shell_script(UPLOAD_SCRIPT, &destination),
-                input,
+                &mut input,
                 &cancel,
                 &Progress::new(None)
             )
@@ -1058,7 +1508,7 @@ mod tests {
         let missing_receipt = UPLOAD_SCRIPT.replace("printf 'published\\n'", "exit 9");
         let result = upload_from(
             shell_script(&missing_receipt, &destination),
-            open_source(&source),
+            &mut open_source(&source),
             &cancel,
             &Progress::new(None),
         );
@@ -1071,13 +1521,48 @@ mod tests {
             UPLOAD_SCRIPT.replace("if ! ln -T", "printf 'existing' > \"./$name\"\nif ! ln -T");
         let result = upload_from(
             shell_script(&late_collision, &collision),
-            open_source(&source),
+            &mut open_source(&source),
             &cancel,
             &Progress::new(None),
         );
         let error = result.unwrap_err();
         assert!(!error.contains("无法确认"), "{error}");
         assert_eq!(fs::read(&collision).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn stream_upload_needs_source_verification_after_the_last_byte() {
+        struct FailedReceipt(io::Cursor<&'static [u8]>);
+
+        impl Input for FailedReceipt {
+            fn length(&self) -> u64 {
+                self.0.get_ref().len() as u64
+            }
+
+            fn read(&mut self, buffer: &mut [u8], _: &gio::Cancellable) -> Result<usize, String> {
+                self.0.read(buffer).map_err(|error| error.to_string())
+            }
+
+            fn verify(&mut self, _: &gio::Cancellable) -> Result<(), String> {
+                Err("source verification failed".into())
+            }
+        }
+
+        let fixture = Fixture::new();
+        let destination = fixture.0.join("destination");
+        for bytes in [b"complete payload".as_slice(), b""] {
+            let progress = Progress::new(None);
+            let result = upload_from(
+                shell_script(UPLOAD_SCRIPT, &destination),
+                &mut FailedReceipt(io::Cursor::new(bytes)),
+                &gio::Cancellable::new(),
+                &progress,
+            );
+            assert_eq!(result.unwrap_err(), "source verification failed");
+            let length = bytes.len() as u64;
+            assert_eq!(progress.snapshot(), (length, Some(length)));
+            assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
+        }
     }
 
     #[test]

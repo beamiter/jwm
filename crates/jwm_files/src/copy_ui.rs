@@ -467,8 +467,8 @@ fn paste_files(
     let clipboard = window.clipboard();
     let remote_sources = remote_clipboard::sources(&clipboard);
     if remote.location().is_some() {
-        if remote_sources.is_some() {
-            notice(status, "请切换到要保存文件的本地目录。");
+        if let Some(sources) = remote_sources {
+            writer.paste_remote(&sources);
         } else {
             let native = system_transfer::owns(&clipboard)
                 .then(|| observed_uploads(buffer))

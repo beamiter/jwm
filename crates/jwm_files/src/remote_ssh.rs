@@ -1,20 +1,47 @@
 //! SFTP access through the desktop's GIO backend.
 
 use crate::{
+    remote_copy::{Input, RelayWriter},
     remote_download::{self, Target},
-    remote_location::{RemoteEntry, RemoteEntryKind},
+    remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_rename::{self, Outcome},
     remote_transfer::Progress,
     remote_upload::{SelectedSource, Source},
 };
 use futures_channel::oneshot;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
-    io::{Read, Write},
+    fs,
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
     path::Component,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 const ATTRIBUTES: &str = "standard::name,standard::type,standard::size";
 const BATCH_SIZE: i32 = 128;
+const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
+const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
+const UPLOAD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAGNOSTIC_LIMIT: usize = 4096;
+const WITNESS_ATTRIBUTES: &str = "standard::type,standard::size";
+const COPY_FILE_CHANGED: &str = "复制期间 SFTP 源文件已变化。";
+const COPY_VERSION_ATTRIBUTES: [&str; 10] = [
+    "time::modified",
+    "time::modified-usec",
+    "time::modified-nsec",
+    "time::changed",
+    "time::changed-usec",
+    "time::changed-nsec",
+    "id::file",
+    "unix::device",
+    "unix::inode",
+    "etag::value",
+];
 
 async fn wait_for<T>(
     start: impl FnOnce(oneshot::Sender<Result<T, glib::Error>>),
@@ -147,6 +174,90 @@ pub(super) async fn list(
     result.map_err(error_message)
 }
 
+fn read_preview_on_worker(
+    uri: &str,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(uri);
+    let info = source
+        .query_info(
+            "standard::type",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )
+        .map_err(error_message)?;
+    if info.file_type() != gio::FileType::Regular {
+        return Err("只能预览普通文件。".into());
+    }
+
+    let stream = source.read(Some(cancel)).map_err(error_message)?;
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 64 * 1024];
+        while bytes.len() < byte_limit {
+            let count = (byte_limit - bytes.len()).min(buffer.len());
+            let read = stream
+                .read(&mut buffer[..count], Some(cancel))
+                .map_err(error_message)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        Ok::<_, String>(bytes)
+    })();
+    let closed = stream.close(Some(cancel));
+    let bytes = result?;
+    closed.map_err(error_message)?;
+    check_cancel(cancel)?;
+    Ok(bytes)
+}
+
+struct PreviewRequest<'a> {
+    caller: &'a gio::Cancellable,
+    handler: Option<gio::CancelledHandlerId>,
+    cancellable: gio::Cancellable,
+}
+
+impl Drop for PreviewRequest<'_> {
+    fn drop(&mut self) {
+        self.cancellable.cancel();
+        if let Some(handler) = self.handler.take() {
+            self.caller.disconnect_cancelled(handler);
+        }
+    }
+}
+
+pub(super) async fn read_preview(
+    uri: &str,
+    byte_limit: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if byte_limit > PREVIEW_LIMIT {
+        return Err("SFTP 预览请求超出字节限制".into());
+    }
+    let cancellable = gio::Cancellable::new();
+    let request = PreviewRequest {
+        caller: cancel,
+        handler: cancel.connect_cancelled({
+            let cancellable = cancellable.clone();
+            move |_| cancellable.cancel()
+        }),
+        cancellable,
+    };
+    let uri = uri.to_owned();
+    glib::future_with_timeout(
+        PREVIEW_TIMEOUT,
+        worker(&request.cancellable, move |cancel| {
+            read_preview_on_worker(&uri, byte_limit, cancel)
+        }),
+    )
+    .await
+    .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
+}
+
 fn download_on_worker(
     uri: &str,
     destination: &Target,
@@ -208,10 +319,110 @@ pub(super) async fn download(
     .await
 }
 
-async fn worker(
+#[derive(PartialEq, Eq)]
+struct CopyWitness {
+    size: u64,
+    version: [Option<glib::GString>; COPY_VERSION_ATTRIBUTES.len()],
+}
+
+impl CopyWitness {
+    fn new(info: gio::FileInfo) -> Result<Self, String> {
+        if info.file_type() != gio::FileType::Regular || info.is_symlink() {
+            return Err("只能复制 SFTP 普通文件。".into());
+        }
+        let size = info
+            .has_attribute("standard::size")
+            .then(|| u64::try_from(info.size()).ok())
+            .flatten()
+            .ok_or("SFTP 未提供有效的源文件大小。")?;
+        let version = COPY_VERSION_ATTRIBUTES.map(|attribute| info.attribute_as_string(attribute));
+        Ok(Self { size, version })
+    }
+
+    fn agrees(&self, opened: &Self) -> bool {
+        self.size == opened.size
+            && self.version.iter().zip(&opened.version).all(|(path, handle)| {
+                !matches!((path, handle), (Some(path), Some(handle)) if path != handle)
+            })
+    }
+}
+
+pub(super) fn copy_source(
+    uri: &str,
+    writer: &mut RelayWriter,
     cancel: &gio::Cancellable,
-    work: impl FnOnce(&gio::Cancellable) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(uri);
+    let attributes = format!(
+        "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
+        COPY_VERSION_ATTRIBUTES.join(",")
+    );
+    let path_witness = || {
+        CopyWitness::new(
+            source
+                .query_info(
+                    &attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(cancel),
+                )
+                .map_err(error_message)?,
+        )
+    };
+    let before = path_witness()?;
+    let stream = source.read(Some(cancel)).map_err(error_message)?;
+    let handle_witness = || {
+        CopyWitness::new(
+            stream
+                .query_info(&attributes, Some(cancel))
+                .map_err(error_message)?,
+        )
+    };
+    let transfer = (|| {
+        // GVfs SFTP uses LSTAT for path queries and FSTAT for the open handle.
+        // Compare both before relaying any data and again around close.
+        let opened = handle_witness()?;
+        if !before.agrees(&opened) || path_witness()? != before {
+            return Err(COPY_FILE_CHANGED.into());
+        }
+        writer.begin(opened.size)?;
+        let mut buffer = [0; 64 * 1024];
+        let mut remaining = opened.size;
+        while remaining != 0 {
+            check_cancel(cancel)?;
+            let limit = remaining.min(buffer.len() as u64) as usize;
+            let read = stream
+                .read(&mut buffer[..limit], Some(cancel))
+                .map_err(error_message)?;
+            if read == 0 {
+                return Err(COPY_FILE_CHANGED.into());
+            }
+            writer.write(&buffer[..read])?;
+            remaining -= read as u64;
+        }
+        if stream
+            .read(&mut buffer[..1], Some(cancel))
+            .map_err(error_message)?
+            != 0
+            || handle_witness()? != opened
+        {
+            return Err(COPY_FILE_CHANGED.into());
+        }
+        Ok::<_, String>(())
+    })();
+    let closed = stream.close(Some(cancel));
+    transfer?;
+    closed.map_err(error_message)?;
+    if path_witness()? != before {
+        return Err(COPY_FILE_CHANGED.into());
+    }
+    check_cancel(cancel)
+}
+
+async fn worker<T: Send + 'static>(
+    cancel: &gio::Cancellable,
+    work: impl FnOnce(&gio::Cancellable) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (send, receive) = oneshot::channel();
     let cancel = cancel.clone();
     std::thread::Builder::new()
@@ -230,22 +441,21 @@ fn check_cancel(cancel: &gio::Cancellable) -> Result<(), String> {
 }
 
 fn write_upload(
-    source: &mut Source,
+    input: &mut dyn Input,
+    length: u64,
     stream: &gio::FileOutputStream,
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
     let mut buffer = [0; 64 * 1024];
-    let mut remaining = source.length();
+    let mut remaining = length;
     while remaining != 0 {
         check_cancel(cancel)?;
         let limit = remaining.min(buffer.len() as u64) as usize;
-        let count = match source.input.read(&mut buffer[..limit]) {
-            Ok(0) => return Err("上传期间本地文件已变化。".into()),
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.to_string()),
-        };
+        let count = input.read(&mut buffer[..limit], cancel)?;
+        if count == 0 || count > limit {
+            return Err("源文件的实际字节数与预期不符。".into());
+        }
         let (written, error) = stream
             .write_all(&buffer[..count], Some(cancel))
             .map_err(|error| error.to_string())?;
@@ -258,7 +468,10 @@ fn write_upload(
         }
         remaining -= count as u64;
     }
-    source.verify()
+    if input.read(&mut buffer[..1], cancel)? != 0 {
+        return Err("源文件的实际字节数与预期不符。".into());
+    }
+    input.verify(cancel)
 }
 
 fn rejected_mutation(error: &glib::Error) -> bool {
@@ -284,12 +497,26 @@ fn rejected_mutation(error: &glib::Error) -> bool {
 }
 
 fn discard_upload(stage: &gio::File, error: String) -> String {
-    match stage.delete(gio::Cancellable::NONE) {
+    match upload_control(|deadline| stage.delete(Some(deadline))) {
         Err(cleanup) if !cleanup.matches(gio::IOErrorEnum::NotFound) => {
             format!("{error} 无法清理远程暂存文件 {}。{cleanup}", stage.uri())
         }
         _ => error,
     }
+}
+
+fn upload_control<T>(
+    request: impl FnOnce(&gio::Cancellable) -> Result<T, glib::Error>,
+) -> Result<T, glib::Error> {
+    let deadline = IoDeadline::new(UPLOAD_CONTROL_TIMEOUT)
+        .map_err(|error| glib::Error::new(gio::IOErrorEnum::Failed, &error.to_string()))?;
+    request(&deadline.cancel).map_err(|error| {
+        if deadline.cancel.is_cancelled() && error.matches(gio::IOErrorEnum::Cancelled) {
+            glib::Error::new(gio::IOErrorEnum::TimedOut, "等待 SFTP 服务器确认超时。")
+        } else {
+            error
+        }
+    })
 }
 
 fn upload_on_worker(
@@ -300,18 +527,43 @@ fn upload_on_worker(
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     let mut source = Source::open(source)?;
-    progress.set_total(source.length());
+    upload_input_on_worker(&mut source, destination_uri, cancel, progress)
+}
+
+fn upload_input_on_worker(
+    input: &mut dyn Input,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let length = input.length();
+    progress.set_total(length);
     let destination = gio::File::for_uri(destination_uri);
     let parent = destination.parent().ok_or("上传目标必须是远程文件。")?;
+    match destination.query_info(
+        "standard::type",
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        Some(cancel),
+    ) {
+        Ok(_) => return Err("目标名称已被占用，现有项目已保留。".into()),
+        Err(error) if error.matches(gio::IOErrorEnum::NotFound) => {}
+        Err(error) => return Err(error_message(error)),
+    }
     let stage = parent.child(format!(".jwm-upload-{}", glib::uuid_string_random()));
     check_cancel(cancel)?;
-    // Once the server confirms exclusive creation, we can clean up on failure.
-    // Keep the operation uncancellable until the creation outcome is known.
-    let stream = stage
-        .create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE)
-        .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
-    let transfer = write_upload(&mut source, &stream, cancel, progress);
-    let closed = stream.close(gio::Cancellable::NONE);
+    // Do not clean up until the server has confirmed exclusive creation.
+    let stream =
+        upload_control(|deadline| stage.create(gio::FileCreateFlags::PRIVATE, Some(deadline)))
+            .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
+    let transfer = write_upload(input, length, &stream, cancel, progress);
+    let closed = upload_control(|deadline| stream.close(Some(deadline)));
+    if !stream.is_closed() {
+        // Avoid an implicit uncancellable close if starting the deadline failed.
+        let abort = gio::Cancellable::new();
+        abort.cancel();
+        let _ = stream.close(Some(&abort));
+    }
     let ready = transfer
         .and_then(|()| closed.map_err(|error| error.to_string()))
         .and_then(|()| check_cancel(cancel));
@@ -319,14 +571,16 @@ fn upload_on_worker(
         return Err(discard_upload(&stage, error));
     }
 
-    // Only the backend's native no-overwrite move may publish the completed
-    // file. After that request is in flight we wait for the server's verdict.
-    match stage.move_(
-        &destination,
-        gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-        gio::Cancellable::NONE,
-        None,
-    ) {
+    // Once the native no-overwrite request is in flight, caller cancellation
+    // must not discard the stage until the server returns a definite refusal.
+    match upload_control(|deadline| {
+        stage.move_(
+            &destination,
+            gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            Some(deadline),
+            None,
+        )
+    }) {
         Ok(()) => Ok(()),
         Err(error) if rejected_mutation(&error) => Err(discard_upload(&stage, error.to_string())),
         Err(error) => Err(format!(
@@ -350,6 +604,20 @@ pub(super) async fn upload(
     .await
 }
 
+pub(super) async fn upload_stream(
+    mut input: Box<dyn Input>,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    let destination = destination_uri.to_owned();
+    let progress = progress.clone();
+    worker(cancel, move |cancel| {
+        upload_input_on_worker(input.as_mut(), &destination, cancel, &progress)
+    })
+    .await
+}
+
 pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Result<(), String> {
     let uri = uri.to_owned();
     worker(cancel, move |cancel| {
@@ -366,6 +634,414 @@ pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Resu
     .await
 }
 
+struct RenameWitness {
+    file: gio::File,
+    name: String,
+    token: [u8; 32],
+}
+
+struct IoDeadline {
+    cancel: gio::Cancellable,
+    _stop: mpsc::Sender<()>,
+}
+
+impl IoDeadline {
+    fn new(timeout: Duration) -> io::Result<Self> {
+        let cancel = gio::Cancellable::new();
+        let (stop, stopped) = mpsc::channel();
+        let deadline = cancel.clone();
+        std::thread::Builder::new()
+            .name("jwm-files-sftp-deadline".into())
+            .spawn(move || {
+                if stopped.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    deadline.cancel();
+                }
+            })?;
+        Ok(Self {
+            cancel,
+            _stop: stop,
+        })
+    }
+}
+
+impl RenameWitness {
+    fn create(parent: &gio::File) -> Result<Self, String> {
+        let mut random = [0; 48];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut entropy| entropy.read_exact(&mut random))
+            .map_err(|error| format!("无法生成 SSH 目录验证标记。{error}"))?;
+        let name = format!(".jwm-rename-{}", remote_rename::hex(&random[..16]));
+        let witness = Self {
+            file: parent.child(&name),
+            name,
+            token: random[16..].try_into().expect("32-byte witness token"),
+        };
+        // Wait for exclusive creation to finish before taking responsibility
+        // for this name. An uncertain create is never followed by an unlink.
+        let deadline = IoDeadline::new(WITNESS_TIMEOUT).map_err(|error| error.to_string())?;
+        let cancel = Some(&deadline.cancel);
+        let stream = witness
+            .file
+            .create(gio::FileCreateFlags::PRIVATE, cancel)
+            .map_err(|error| {
+                let operation = if deadline.cancel.is_cancelled() {
+                    "创建 SSH 目录验证标记超时"
+                } else {
+                    "无法创建 SSH 目录验证标记"
+                };
+                format!("{operation} {}。{error}", witness.file.uri())
+            })?;
+        let write = stream.write_all(&witness.token, cancel);
+        let close = stream.close(cancel);
+        let timed_out = deadline.cancel.is_cancelled();
+        drop(deadline);
+        let written = match write {
+            Ok((count, None)) if count == witness.token.len() => Ok(()),
+            Ok((_, Some(error))) | Err(error) => Err(error.to_string()),
+            Ok(_) => Err("SSH 目录验证标记写入不完整。".into()),
+        };
+        if let Err(error) = written.and_then(|()| close.map_err(|error| error.to_string())) {
+            let error = if timed_out {
+                format!("写入 SSH 目录验证标记超时。{error}")
+            } else {
+                error
+            };
+            return Err(match witness.cleanup_error() {
+                Some(warning) => format!("{error} {warning}"),
+                None => error,
+            });
+        }
+        Ok(witness)
+    }
+
+    fn remove(&self, cancel: &gio::Cancellable) -> Result<(), glib::Error> {
+        let info = self.file.query_info(
+            WITNESS_ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )?;
+        let changed = || glib::Error::new(gio::IOErrorEnum::InvalidData, "验证标记内容已变化。");
+        if info.file_type() != gio::FileType::Regular || info.size() != self.token.len() as i64 {
+            return Err(changed());
+        }
+        let input = self.file.read(Some(cancel))?;
+        let mut observed = [0; 33];
+        let read = input.read_all(&mut observed, Some(cancel));
+        let close = input.close(Some(cancel));
+        let (count, error) = read?;
+        close?;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if count != self.token.len() || observed[..count] != self.token {
+            return Err(changed());
+        }
+        self.file.delete(Some(cancel))
+    }
+
+    fn cleanup_error(&self) -> Option<String> {
+        let error = match IoDeadline::new(WITNESS_TIMEOUT) {
+            Ok(deadline) => match self.remove(&deadline.cancel) {
+                Ok(()) => return None,
+                Err(error) if error.matches(gio::IOErrorEnum::NotFound) => return None,
+                Err(error) if deadline.cancel.is_cancelled() => format!("等待清理超时。{error}"),
+                Err(error) => error.to_string(),
+            },
+            Err(error) => error.to_string(),
+        };
+        Some(format!(
+            "无法清理 SSH 目录验证标记 {}。{error}",
+            self.file.uri()
+        ))
+    }
+}
+
+fn ssh_command(server: &str, arguments: &[String; 5]) -> Result<Command, String> {
+    // `server` comes from RemoteLocation, so user info is escaped, IPv6 is
+    // bracketed, and an optional port has already been validated.
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=8",
+        "-oClearAllForwardings=yes",
+        "-oStdinNull=no",
+    ]);
+    let host_port = if let Some((user, host_port)) = server.split_once('@') {
+        let bytes = glib::Uri::unescape_bytes(user, None).map_err(|error| error.to_string())?;
+        let user = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+        command.args(["-l", user]);
+        host_port
+    } else {
+        server
+    };
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(ip) => {
+            let (host, suffix) = ip.split_once(']').ok_or("SSH 主机地址无效。")?;
+            (host, suffix.strip_prefix(':'))
+        }
+        None => host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port))),
+    };
+    if let Some(port) = port {
+        command.args(["-p", port]);
+    }
+    command
+        .args(["--", host, "python3", "-I", "-"])
+        .args(arguments);
+    Ok(command)
+}
+
+struct RenameChild(Child);
+
+impl Drop for RenameChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SshReceipt {
+    output: Vec<u8>,
+    error: Vec<u8>,
+    output_closed: bool,
+}
+
+fn read_ssh_reply(
+    mut child: RenameChild,
+    mut script: &[u8],
+    cancel: &gio::Cancellable,
+    receipt: &mut SshReceipt,
+) -> Result<ExitStatus, String> {
+    let mut input = child.0.stdin.take();
+    let mut output = child.0.stdout.take().expect("SSH stdout pipe");
+    let mut error = child.0.stderr.take().expect("SSH stderr pipe");
+    let input_fd = input.as_ref().expect("SSH stdin pipe").as_raw_fd();
+    // SAFETY: input_fd belongs to the live, private child stdin pipe.
+    let flags = unsafe { libc::fcntl(input_fd, libc::F_GETFL) };
+    if flags == -1
+        || unsafe { libc::fcntl(input_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut descriptors = [
+        libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: error.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: input_fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        },
+    ];
+    let mut streams = [
+        (
+            &mut output as &mut dyn Read,
+            &mut receipt.output,
+            remote_rename::RECEIPT_LIMIT + 1,
+        ),
+        (
+            &mut error as &mut dyn Read,
+            &mut receipt.error,
+            DIAGNOSTIC_LIMIT,
+        ),
+    ];
+    let mut buffer = [0; 4096];
+    let deadline = Instant::now() + RENAME_TIMEOUT;
+    loop {
+        if descriptors.iter().all(|descriptor| descriptor.fd < 0)
+            && let Some(status) = child.0.try_wait().map_err(|error| error.to_string())?
+        {
+            return Ok(status);
+        }
+        check_cancel(cancel)?;
+        if Instant::now() >= deadline {
+            return Err("等待 SSH 重命名回执超时。".into());
+        }
+        // SAFETY: poll borrows the live pipe FDs (or -1) and all three records.
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, 50) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        for (index, (descriptor, (pipe, bytes, limit))) in
+            descriptors.iter_mut().zip(&mut streams).enumerate()
+        {
+            if descriptor.revents == 0 {
+                continue;
+            }
+            match pipe.read(&mut buffer) {
+                Ok(0) => {
+                    descriptor.fd = -1;
+                    receipt.output_closed |= index == 0;
+                }
+                Ok(count) => bytes.extend_from_slice(&buffer[..count.min(*limit - bytes.len())]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let writer = &mut descriptors[2];
+        if writer.revents & libc::POLLOUT != 0 {
+            match input.as_mut().expect("active SSH stdin").write(script) {
+                Ok(written) => script = &script[written..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => script = &[],
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        if script.is_empty()
+            || writer.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        {
+            input.take();
+            writer.fd = -1;
+        }
+    }
+}
+
+fn run_rename(mut command: Command, witness: &RenameWitness, cancel: &gio::Cancellable) -> Outcome {
+    let token = remote_rename::hex(&witness.token);
+    let script = format!(
+        "import sys\ncode = bytes.fromhex('{}')\nsys.argv.extend(['{}', '{token}'])\nexec(code)\n",
+        remote_rename::hex(remote_rename::SCRIPT.as_bytes()),
+        remote_rename::hex(witness.name.as_bytes()),
+    );
+    if let Err(error) = check_cancel(cancel) {
+        return Outcome::Rejected(error);
+    }
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let child = match child {
+        Ok(child) => RenameChild(child),
+        Err(error) => return Outcome::Rejected(format!("无法启动 OpenSSH 客户端。{error}")),
+    };
+    let mut receipt = SshReceipt::default();
+    let status = read_ssh_reply(child, script.as_bytes(), cancel, &mut receipt);
+    let diagnostic = String::from_utf8_lossy(&receipt.error).replace(&token, "[目录验证标记]");
+    let output = if receipt.output_closed {
+        &receipt.output
+    } else {
+        &[][..]
+    };
+    if let Ok(status) = &status {
+        if output == b"This service allows sftp connections only.\n" {
+            return Outcome::Rejected(
+                "此 SSH 服务器仅允许 SFTP。安全重命名需要 SSH 命令权限。".into(),
+            );
+        }
+        if output.is_empty() && status.code() == Some(127) && diagnostic.contains("python3") {
+            return Outcome::Rejected("安全重命名需要远程主机提供 Python 3。".into());
+        }
+        if output.is_empty()
+            && status.code() == Some(255)
+            && (diagnostic.contains("Permission denied (")
+                || diagnostic.contains("Host key verification failed."))
+        {
+            return Outcome::Rejected(format!(
+                "无法通过 OpenSSH 执行安全重命名。{}",
+                diagnostic.trim()
+            ));
+        }
+    }
+    let diagnostic = status.err().or_else(|| {
+        let diagnostic = diagnostic.trim();
+        (!diagnostic.is_empty()).then(|| diagnostic.to_owned())
+    });
+    remote_rename::interpret(output, diagnostic)
+}
+
+fn rename_on_worker(
+    source: &str,
+    target: &str,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Result<Outcome, String> {
+    let parse = |uri: &str| match RemoteLocation::parse(uri) {
+        Some(Ok(RemoteLocation::Sftp { server, path })) => Ok((server, path)),
+        _ => Err("SFTP 重命名地址无效。"),
+    };
+    let (server, source_path) = parse(source)?;
+    let (target_server, target_path) = parse(target)?;
+    if server != target_server {
+        return Err("只能在同一 SFTP 目录中重命名。".into());
+    }
+    let arguments = remote_rename::arguments(&source_path, &target_path, expected)?;
+    let command = ssh_command(&server, &arguments)?;
+    check_cancel(cancel)?;
+    let source = gio::File::for_uri(
+        &RemoteLocation::Sftp {
+            server,
+            path: source_path,
+        }
+        .uri(),
+    );
+    let parent = source.parent().ok_or("SFTP 重命名需要上级目录。")?;
+    let observed = source
+        .query_info(
+            ATTRIBUTES,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        )
+        .and_then(entry)
+        .map_err(error_message)?;
+    if observed.name != expected.name
+        || observed.kind != expected.kind
+        || expected
+            .size
+            .is_some_and(|size| observed.size != Some(size))
+    {
+        return Err("所选项目已变化，请刷新目录后重试。".into());
+    }
+    check_cancel(cancel)?;
+    let witness = RenameWitness::create(&parent)?;
+    let mut outcome = run_rename(command, &witness, cancel);
+    if let Some(warning) = witness.cleanup_error() {
+        match &mut outcome {
+            Outcome::RenamedWithWarning(message)
+            | Outcome::Rejected(message)
+            | Outcome::Uncertain(message) => {
+                message.push(' ');
+                message.push_str(&warning);
+            }
+            Outcome::Renamed => outcome = Outcome::RenamedWithWarning(warning),
+        }
+    }
+    Ok(outcome)
+}
+
+pub(super) async fn rename(
+    source: &str,
+    target: &str,
+    expected: &RemoteEntry,
+    cancel: &gio::Cancellable,
+) -> Outcome {
+    let (source, target, expected) = (source.to_owned(), target.to_owned(), expected.clone());
+    worker(cancel, move |cancel| {
+        Ok(rename_on_worker(&source, &target, &expected, cancel).unwrap_or_else(Outcome::Rejected))
+    })
+    .await
+    .unwrap_or_else(Outcome::Uncertain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +1051,111 @@ mod tests {
         os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
     };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "jwm-files-sftp-test-{}",
+                glib::uuid_string_random()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ssh_rename_passes_exact_endpoint_and_literal_arguments() {
+        let arguments = ["2f70", "6162", "2d2063ff0a", "f", "25"].map(str::to_owned);
+        let command = ssh_command("alice%40realm@[::1]:2222", &arguments).unwrap();
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args[5..],
+            [
+                "-l",
+                "alice@realm",
+                "-p",
+                "2222",
+                "--",
+                "::1",
+                "python3",
+                "-I",
+                "-",
+                "2f70",
+                "6162",
+                "2d2063ff0a",
+                "f",
+                "25"
+            ]
+        );
+        let command = ssh_command("key-only-alias", &arguments).unwrap();
+        assert_eq!(
+            command.get_args().skip(5).collect::<Vec<_>>(),
+            [
+                "--",
+                "key-only-alias",
+                "python3",
+                "-I",
+                "-",
+                "2f70",
+                "6162",
+                "2d2063ff0a",
+                "f",
+                "25"
+            ]
+        );
+    }
+
+    #[test]
+    fn witness_cleanup_only_removes_the_owned_token() {
+        let fixture = Fixture::new();
+        let parent = gio::File::for_path(&fixture.0);
+        let witness = RenameWitness::create(&parent).unwrap();
+        let path = fixture.0.join(&witness.name);
+        assert_eq!(fs::read(&path).unwrap(), witness.token);
+        assert!(witness.cleanup_error().is_none());
+        assert!(!path.exists());
+
+        let witness = RenameWitness::create(&parent).unwrap();
+        let path = fixture.0.join(&witness.name);
+        let mut replacement = witness.token;
+        replacement[0] ^= 0xff;
+        fs::write(&path, replacement).unwrap();
+        assert!(witness.cleanup_error().is_some());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+    }
+
+    #[test]
+    fn ssh_reply_is_cancellable_with_a_full_stdin_pipe() {
+        let child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cancel = gio::Cancellable::new();
+        let request = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            request.cancel();
+        });
+        let mut receipt = SshReceipt::default();
+        let now = Instant::now();
+        let script = vec![b'x'; 1024 * 1024];
+        let result = read_ssh_reply(RenameChild(child), &script, &cancel, &mut receipt);
+        thread.join().unwrap();
+        assert!(result.is_err());
+        assert!(now.elapsed() < Duration::from_secs(3));
+        assert!(receipt.output.is_empty());
+    }
 
     #[test]
     fn entry_preserves_names_and_classifies_sizes() {
@@ -402,18 +1183,7 @@ mod tests {
 
     #[test]
     fn transfer_progress_counts_payload_and_refines_its_total() {
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let fixture = Fixture(std::env::temp_dir().join(format!(
-            "jwm-files-sftp-test-{}",
-            glib::uuid_string_random()
-        )));
-        fs::create_dir(&fixture.0).unwrap();
+        let fixture = Fixture::new();
         let upload_path = fixture.0.join("local % source");
         let remote_path = fixture.0.join("remote % destination");
         let download_path = fixture.0.join("downloaded bytes");
@@ -439,5 +1209,116 @@ mod tests {
         assert!(download_on_worker(uri.as_str(), &target, &cancel, &collision).is_err());
         assert_eq!(collision.snapshot(), (0, Some(amount)));
         assert_eq!(fs::read(&download_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn streaming_upload_publishes_only_exact_verified_bytes() {
+        struct TestInput {
+            bytes: io::Cursor<&'static [u8]>,
+            announced: u64,
+            trusted: bool,
+        }
+
+        impl Input for TestInput {
+            fn length(&self) -> u64 {
+                self.announced
+            }
+
+            fn read(
+                &mut self,
+                output: &mut [u8],
+                _cancel: &gio::Cancellable,
+            ) -> Result<usize, String> {
+                self.bytes.read(output).map_err(|error| error.to_string())
+            }
+
+            fn verify(&mut self, _cancel: &gio::Cancellable) -> Result<(), String> {
+                self.trusted
+                    .then_some(())
+                    .ok_or_else(|| "source failed to verify".into())
+            }
+        }
+
+        let fixture = Fixture::new();
+        let target = fixture.0.join("remote target");
+        let uri = gio::File::for_path(&target).uri();
+        let cancel = gio::Cancellable::new();
+        let upload = |announced, trusted| {
+            let mut input = TestInput {
+                bytes: io::Cursor::new(b"abc"),
+                announced,
+                trusted,
+            };
+            upload_input_on_worker(&mut input, &uri, &cancel, &Progress::new(None))
+        };
+        for (announced, trusted) in [(2, true), (4, true), (3, false)] {
+            assert!(upload(announced, trusted).is_err());
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+        }
+
+        let mut unconsumed = TestInput {
+            bytes: io::Cursor::new(b"abc"),
+            announced: 3,
+            trusted: true,
+        };
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        assert!(
+            upload_input_on_worker(&mut unconsumed, &uri, &cancel, &Progress::new(None)).is_err()
+        );
+        assert_eq!(unconsumed.bytes.position(), 0);
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        fs::remove_file(&target).unwrap();
+
+        upload(3, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn preview_reads_a_bounded_regular_prefix_and_honors_cancellation() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join(OsStr::from_bytes(b"-preview-\xff\n"));
+        let bytes = (0..=255).collect::<Vec<u8>>().repeat(513);
+        fs::write(&source, &bytes).unwrap();
+        let link = fixture.0.join("link");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let uri = |path: &Path| gio::File::for_path(path).uri();
+        let cancel = gio::Cancellable::new();
+        let limit = 64 * 1024 + 1;
+
+        glib::MainContext::new().block_on(async {
+            assert_eq!(
+                read_preview(&uri(&source), limit, &cancel).await.unwrap(),
+                bytes[..limit]
+            );
+            assert_eq!(
+                read_preview(&uri(&source), bytes.len() + 1, &cancel)
+                    .await
+                    .unwrap(),
+                bytes
+            );
+            assert!(
+                read_preview(&uri(&source), 0, &cancel)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                read_preview(&uri(&source), PREVIEW_LIMIT + 1, &cancel)
+                    .await
+                    .is_err()
+            );
+            assert!(read_preview(&uri(&link), limit, &cancel).await.is_err());
+            assert!(
+                read_preview(&uri(&fixture.0), limit, &cancel)
+                    .await
+                    .is_err()
+            );
+            cancel.cancel();
+            assert!(read_preview(&uri(&source), limit, &cancel).await.is_err());
+        });
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
 }

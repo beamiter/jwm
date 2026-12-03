@@ -2060,6 +2060,7 @@ pub(super) fn install(
     selection: &gtk::MultiSelection,
     primary_views: &gtk::Stack,
     status: &gtk::Label,
+    remote: &Rc<crate::remote_workspace::Workspace>,
 ) {
     race::observe_window(parent.upcast_ref(), race::window_cookie(), 1);
     let action = gio::SimpleAction::new("quick-preview", None);
@@ -2097,11 +2098,18 @@ pub(super) fn install(
         let preview = preview.clone();
         move |_| preview.reset()
     });
+    let remote = Rc::downgrade(remote);
     action.connect_activate(move |_, _| {
         let Some(parent) = weak_parent.upgrade() else {
             record(Event::ParentGone, || []);
             return;
         };
+        if let Some(remote) = remote.upgrade()
+            && remote.location().is_some()
+        {
+            remote.preview_selection();
+            return;
+        }
         let cursor = {
             let browser = state.borrow();
             let committed = committed(&selection, &browser);

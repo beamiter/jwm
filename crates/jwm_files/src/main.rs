@@ -79,10 +79,13 @@ mod recent_tabs_acceptance;
 mod recently_closed_menu;
 mod remote_clipboard;
 mod remote_connect_ui;
+mod remote_copy;
 mod remote_docker;
 mod remote_download;
 mod remote_download_ui;
 mod remote_location;
+mod remote_preview_ui;
+mod remote_rename;
 mod remote_row_model;
 mod remote_ssh;
 mod remote_transfer;
@@ -2107,7 +2110,6 @@ fn open_window_for_tabs(
         &copy_status,
     );
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
-    preview_ui::install(&window, &state, &selection, &views, &status);
     device_release::register(
         &window,
         &state,
@@ -2121,7 +2123,6 @@ fn open_window_for_tabs(
             copy_buffer,
         },
     );
-    properties_ui::install(&window, &state, &selection, &status);
     let reveal_pending = Rc::new(RefCell::new(None::<(ScanId, RevealRequest)>));
     let reveal_in_flight = Rc::new(Cell::new(0usize));
     let submit_reveal = {
@@ -2273,6 +2274,8 @@ fn open_window_for_tabs(
         },
     );
     let remote_writer = remote_write_ui::Writer::install(&window, &footer, &remote);
+    preview_ui::install(&window, &state, &selection, &views, &status, &remote);
+    properties_ui::install(&window, &state, &selection, &status, &remote);
     copy_ui::install(
         &window,
         &file_actions,
@@ -2652,9 +2655,10 @@ fn open_window_for_tabs(
     let weak_window = window.downgrade();
     let (mkdir_state, mkdir_status) = (state.clone(), status.clone());
     let remote_for_mkdir = remote.clone();
+    let remote_mkdir_writer = remote_writer.clone();
     mkdir_action.connect_activate(move |_, _| {
         if remote_for_mkdir.location().is_some() {
-            remote_writer.create_directory();
+            remote_mkdir_writer.create_directory();
             return;
         }
         if let Some(window) = weak_window.upgrade()
@@ -2801,11 +2805,20 @@ fn open_window_for_tabs(
     let (rename_state, rename_status) = (state.clone(), status.clone());
     let rename_selection = selection.clone();
     let rename_batch_status = copy_status.clone();
+    let (rename_remote, rename_writer) = (remote.clone(), remote_writer.clone());
     rename.connect_activate(move |_, _| {
         let Some(window) = weak_window.upgrade() else {
             return;
         };
         if comparison::has_focus(&window) {
+            return;
+        }
+        if rename_remote.location().is_some() {
+            if !gtk::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|focus| focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>())
+            {
+                rename_writer.rename_selection();
+            }
             return;
         }
         if rename_selection.selection().size() > 1 {
