@@ -114,8 +114,16 @@ def main(root):
                      "--name", f"^{TITLE}$")
         assert window.isdecimal() and run("xdotool", "getwindowpid", window) == str(proc.pid)
         run("xdotool", "windowfocus", "--sync", window)
-        time.sleep(5)
-        quiet = record(root, "quiet", 1.2)
+        # Orca can still be reading the initial window even several seconds
+        # after focus. Observe a complete quiet window before injecting Tab.
+        quiet_trials = []
+        for i in range(1, 9):
+            quiet = record(root, f"quiet-{i}", 1.2)
+            quiet_trials.append(quiet)
+            if quiet["frames"] >= 16000 and quiet["above_threshold"] < 64:
+                break
+        else:
+            raise RuntimeError(f"stock desktop never reached audible quiet: {quiet_trials}")
         offset = debug.stat().st_size
         active = record(root, "active", 3.5, lambda: run("xdotool", "key", "--clearmodifiers", "Tab"))
         with debug.open("rb") as stream:
@@ -123,7 +131,8 @@ def main(root):
             observed = stream.read().decode(errors="replace").splitlines()
         spoken_request = any("speaking" in line.lower() and PHRASE in line.lower() for line in observed)
         receipt = {"versions": versions, "x11": True, "stock_only": True, "phrase": PHRASE,
-                   "speech_request_logged": spoken_request, "quiet": quiet, "active": active,
+                   "speech_request_logged": spoken_request, "quiet": quiet, "quiet_trials": quiet_trials,
+                   "active": active,
                    "utterance_audio_correlation": "not established"}
         (root / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt), flush=True)
