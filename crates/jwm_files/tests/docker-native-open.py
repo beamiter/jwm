@@ -18,6 +18,10 @@ import time
 IMAGE = "alpine:3.22.8"
 NAME = "JWM Docker 文档.txt"
 PAYLOAD = b"JWM isolated real Docker remote document; full transfer\n" * 4096
+UPLOAD_NAME = "完整上传 % 样本.txt"
+UPLOAD_PAYLOAD = b"JWM real Docker clipboard upload acceptance\n" * 8192
+PROTECTED = b"Existing remote document: must not change\n"
+COLLISION = b"Local document with a colliding name: never publish\n"
 SCRIPT = Path(__file__).resolve()
 
 
@@ -187,6 +191,91 @@ def inside(binary, root, backend, location):
                     proc.wait(timeout=3)
 
 
+def inside_upload(binary, root, location):
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path",
+        "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress")
+    assert Atspi.init() == 0, "private AT-SPI unavailable"
+    Atspi.set_timeout(750, 1000)
+    source = root / "uploads"
+    target = root / "destination"
+    uri_list = "\r\n".join((source / name).as_uri() for name in (NAME, UPLOAD_NAME)) + "\r\n"
+    log = root / "files.log"
+    with log.open("w", encoding="utf-8") as output:
+        proc = subprocess.Popen([binary, location], stdout=output, stderr=output)
+        clipboard = None
+        try:
+            def ready():
+                assert proc.poll() is None, "Files exited before opening the writable Docker tab"
+                try:
+                    return document_row(Atspi, proc.pid)
+                except GLib.Error:
+                    return None
+            wait_for(ready, "Docker tab did not show the existing remote conflict file")
+            windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
+                          "^JWM Files · ").splitlines()
+            assert len(windows) == 1, windows
+            run("xdotool", "windowfocus", "--sync", windows[0])
+            run("xdotool", "key", "--clearmodifiers", "ctrl+f")
+            wait_for(lambda: filter_focused(Atspi, proc.pid), "Ctrl+F did not focus the remote file filter")
+            run("xdotool", "key", "--clearmodifiers", "Escape")
+
+            # Real X11 selection with the standard cross-file-manager MIME.
+            # The process stays alive and owns only this fixture's clipboard.
+            clipboard = subprocess.Popen(["xclip", "-quiet", "-selection", "clipboard", "-in",
+                                          "-target", "text/uri-list"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            clipboard.stdin.write(uri_list.encode("ascii"))
+            clipboard.stdin.close()
+
+            def clipboard_ready():
+                assert clipboard.poll() is None, "fixture clipboard owner exited"
+                result = subprocess.run(["xclip", "-selection", "clipboard", "-out", "-target", "text/uri-list"],
+                                        capture_output=True, timeout=3)
+                return result.returncode == 0 and result.stdout.decode("ascii").splitlines() == uri_list.splitlines()
+            wait_for(clipboard_ready, "the fixture clipboard does not contain the exact two source URIs")
+            run("xdotool", "key", "--clearmodifiers", "ctrl+v")
+
+            def completed():
+                try:
+                    return next((label for label in report_visible(Atspi, proc.pid)
+                                 if "上传成功 1 项" in label and "1 项失败" in label), None)
+                except GLib.Error:
+                    return None
+            status = wait_for(completed, "no visible one-success/one-failure upload receipt", seconds=25)
+            assert {x.name for x in target.iterdir()} == {NAME, UPLOAD_NAME}, sorted(os.listdir(target))
+            assert (target / NAME).read_bytes() == PROTECTED, "pre-existing remote destination changed"
+            assert (target / UPLOAD_NAME).read_bytes() == UPLOAD_PAYLOAD, "committed destination differs"
+            assert (source / NAME).read_bytes() == COLLISION, "colliding local source changed"
+            assert (source / UPLOAD_NAME).read_bytes() == UPLOAD_PAYLOAD, "successful local source changed"
+            print(json.dumps({"backend": "Docker", "display": "X11", "input": "external URI clipboard + Ctrl+V",
+                              "status": status, "bytes": len(UPLOAD_PAYLOAD),
+                              "sha256": hashlib.sha256(UPLOAD_PAYLOAD).hexdigest(),
+                              "collision_preserved": True, "sources_preserved": True}, ensure_ascii=False))
+        except Exception:
+            try:
+                print("Visible GTK labels:", json.dumps(report_visible(Atspi, proc.pid), ensure_ascii=False),
+                      file=sys.stderr)
+            except GLib.Error as error:
+                print(f"Could not read diagnostic GTK labels: {error}", file=sys.stderr)
+            print("Destination entries:", sorted(os.listdir(target)), file=sys.stderr)
+            print(log.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
+            raise
+        finally:
+            for child in (clipboard, proc):
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=3)
+
+
 def setup(root):
     for name in ("home", "config", "data", "state", "cache", "run"):
         (root / name).mkdir(mode=0o700)
@@ -242,6 +331,32 @@ def docker_open(binary):
         try:
             assert len(container) == 64 and bytes.fromhex(container)
             native(binary, root, "Docker", f"docker://{container}/documents")
+        finally:
+            subprocess.run([*docker, "rm", "-f", container], check=True, timeout=10)
+
+
+def docker_upload(binary):
+    docker = ("docker", "--context", "default")
+    run(*docker, "pull", IMAGE, timeout=90)
+    with tempfile.TemporaryDirectory(prefix="jwm-files-docker-upload-") as tmp:
+        root = Path(tmp)
+        setup(root)
+        uploads = root / "uploads"
+        destination = root / "destination"
+        uploads.mkdir(mode=0o700)
+        destination.mkdir(mode=0o700)
+        (uploads / NAME).write_bytes(COLLISION)
+        (uploads / UPLOAD_NAME).write_bytes(UPLOAD_PAYLOAD)
+        (destination / NAME).write_bytes(PROTECTED)
+        me = f"{os.getuid()}:{os.getgid()}"
+        assert os.getuid() != 0, "run the test as an unprivileged user"
+        container = run(*docker, "run", "--pull=never", "--rm", "-d", "--read-only", "--network", "none",
+                        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", me,
+                        "--mount", f"type=bind,src={destination},dst=/documents", IMAGE, "sleep", "120",
+                        timeout=20)
+        try:
+            assert len(container) == 64 and bytes.fromhex(container)
+            native(binary, root, "Docker upload", f"docker://{container}/documents")
         finally:
             subprocess.run([*docker, "rm", "-f", container], check=True, timeout=10)
 
@@ -315,7 +430,12 @@ if __name__ == "__main__":
     if sys.argv[1] == "--receipt":
         write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "--inside":
-        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+        if sys.argv[4] == "Docker upload":
+            inside_upload(sys.argv[2], Path(sys.argv[3]), sys.argv[5])
+        else:
+            inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+    elif sys.argv[1] == "--docker-upload":
+        docker_upload(str(Path(sys.argv[2]).resolve(strict=True)))
     elif sys.argv[1] == "--sftp":
         sftp_open(str(Path(sys.argv[2]).resolve(strict=True)))
     else:
