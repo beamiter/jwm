@@ -921,7 +921,7 @@ fn show_panel(
     next.set_sensitive(false);
     toolbar.append(&next);
     let refresh = gtk::Button::with_label("刷新");
-    refresh.set_tooltip_text(Some("从第一批重新读取"));
+    refresh.set_tooltip_text(Some("从第一批重新读取（F5）"));
     toolbar.append(&refresh);
     layout.append(&toolbar);
 
@@ -1059,6 +1059,22 @@ fn show_panel(
             }
         }
     });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let view = view.clone();
+        move |_, key, _, modifiers| {
+            if key == gtk::gdk::Key::F5
+                && (modifiers & gtk::accelerator_get_default_mod_mask()).is_empty()
+            {
+                view.read_page(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    });
+    window.add_controller(keys);
     refresh.connect_clicked({
         let view = view.clone();
         move |_| view.read_page(false)

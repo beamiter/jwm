@@ -729,6 +729,15 @@ mkdir -m700 "$root/dnd"
   ' files-dnd "$root/dnd"
 )
 
+# Exercise the normal Home Trash keyboard refresh on an authenticated private display.
+(
+  cd "$(dirname "$0")/.."
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -c '
+    GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none JWM_FILE_TRASH_PRIVATE_DISPLAY="$DISPLAY" \
+    timeout 65s cargo test --locked trash_restore_acceptance::native_trash_undo_locates_verified_restored_originals -- --exact --ignored --nocapture
+  '
+)
+
 # Exercise the shipped opt-in helper, real GIO dispatch and rollback in a
 # disposable XDG profile.
 default_helper="$(dirname "$0")/../scripts/jwm-files-default"

@@ -236,6 +236,92 @@ fn native_trash_undo_locates_verified_restored_originals() {
             .collect()
     );
 
+    if let Some(display) = std::env::var_os("JWM_FILE_TRASH_PRIVATE_DISPLAY") {
+        assert_eq!(std::env::var_os("DISPLAY"), Some(display));
+        assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+        action("win.home-trash");
+        let mut panel = None;
+        until(
+            || {
+                panel = app.windows().into_iter().find(|w| {
+                    w.is_visible() && w.title().as_deref() == Some("JWM Files · Home Trash")
+                });
+                panel.is_some()
+            },
+            "the actual Home Trash panel maps",
+        );
+        let panel = panel.unwrap();
+        let rows = descendants(&panel.clone().upcast())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::ListView>().ok())
+            .find_map(|v| v.model().and_downcast::<gtk::SingleSelection>())
+            .and_then(|model| model.model().and_downcast::<gtk::StringList>())
+            .unwrap();
+        until(
+            || rows.n_items() == 4,
+            "initial Home Trash snapshot appears",
+        );
+        let marker = "external-refresh-marker.txt";
+        let trash = root.join("data/Trash");
+        let payload = trash.join("files").join(marker);
+        let metadata = trash.join("info").join(format!("{marker}.trashinfo"));
+        fs::write(&payload, b"external Trash payload").unwrap();
+        fs::write(
+            &metadata,
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-01-01T00:00:00\n",
+                source.join(marker).display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(rows.n_items(), 4, "the new item is not in the old snapshot");
+        let xdo = |args: &[&str]| {
+            let result = Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let pid = std::process::id().to_string();
+        let xid = xdo(&[
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &pid,
+            "--name",
+            "^JWM Files · Home Trash$",
+        ]);
+        assert!(xid.parse::<u64>().is_ok());
+        assert_eq!(xdo(&["getwindowpid", &xid]), pid);
+        xdo(&["windowfocus", "--sync", &xid]);
+        assert_eq!(xdo(&["getwindowfocus"]), xid);
+        xdo(&["key", "--clearmodifiers", "F5"]);
+        until(
+            || {
+                rows.n_items() == 5
+                    && (0..rows.n_items())
+                        .any(|i| rows.string(i).is_some_and(|s| s.contains(marker)))
+            },
+            "native F5 refreshes the open Home Trash and shows the exact external item",
+        );
+        assert_eq!(fs::read(&payload).unwrap(), b"external Trash payload");
+        assert!(!source.join(marker).exists());
+        assert_eq!(
+            records().len(),
+            4,
+            "refresh must not write operation records"
+        );
+        fs::remove_file(metadata).unwrap();
+        fs::remove_file(payload).unwrap();
+        panel.close();
+        println!(
+            "files-trash-refresh-x11-v1 native_f5=true exact_external_item=true read_only=true"
+        );
+    }
+
     fs::write(source.join(conflict), b"occupied original sentinel").unwrap();
     let sentinel = identity(&source.join(conflict));
     action("win.undo-trash");
