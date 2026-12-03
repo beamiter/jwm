@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Native Docker tab → default application acceptance on a disposable runner."""
+"""Native remote tab → default application acceptance on a disposable runner."""
 
 from collections import deque
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
+import re
+import socket
 import stat
 import subprocess
 import sys
@@ -111,7 +114,7 @@ def write_receipt(receipt, document):
     staging.replace(receipt)
 
 
-def inside(binary, root, container):
+def inside(binary, root, backend, location):
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, GLib
@@ -129,7 +132,7 @@ def inside(binary, root, container):
     receipt.rename(root / "launcher-control.json")
     log = root / "files.log"
     with log.open("w", encoding="utf-8") as output:
-        proc = subprocess.Popen([binary, f"docker://{container}/documents"], stdout=output, stderr=output)
+        proc = subprocess.Popen([binary, location], stdout=output, stderr=output)
         try:
             def locate():
                 assert proc.poll() is None, "Files exited before opening the Docker tab"
@@ -138,7 +141,7 @@ def inside(binary, root, container):
                 except GLib.Error:
                     return None
 
-            wait_for(locate, "real Docker tab did not expose the exact remote document")
+            wait_for(locate, f"real {backend} tab did not expose the exact remote document")
             windows = run("xdotool", "search", "--onlyvisible", "--pid", str(proc.pid), "--name",
                           "^JWM Files · ").splitlines()
             assert len(windows) == 1, windows
@@ -150,7 +153,7 @@ def inside(binary, root, container):
             wait_for(lambda: filter_focused(Atspi, proc.pid), "Ctrl+F did not focus the remote file filter")
             run("xdotool", "key", "--clearmodifiers", "--delay", "120", "Escape", "Home")
             wait_for(lambda: exact_focused(Atspi, proc.pid),
-                     "keyboard navigation did not focus the exact Docker row")
+                     f"keyboard navigation did not focus the exact {backend} row")
             run("xdotool", "key", "--clearmodifiers", "Return")
 
             wait_for(receipt.is_file, "default text handler never received the selected remote document", seconds=25)
@@ -162,7 +165,7 @@ def inside(binary, root, container):
             assert evidence["bytes"] == len(PAYLOAD), evidence
             assert evidence["sha256"] == hashlib.sha256(PAYLOAD).hexdigest(), evidence
             assert (root / "source" / NAME).read_bytes() == PAYLOAD
-            print(json.dumps({"backend": "Docker", "display": "X11",
+            print(json.dumps({"backend": backend, "display": "X11",
                               "input": "native Ctrl+F → Escape → Home → Return", "receipt": evidence}, ensure_ascii=False))
         except Exception:
             try:
@@ -184,58 +187,136 @@ def inside(binary, root, container):
                     proc.wait(timeout=3)
 
 
-def main(binary):
-    run("docker", "--context", "default", "pull", IMAGE, timeout=90)
-    print("Docker fixture image:", run("docker", "--context", "default", "image", "inspect",
+def setup(root):
+    for name in ("home", "config", "data", "state", "cache", "run"):
+        (root / name).mkdir(mode=0o700)
+    source = root / "source"
+    source.mkdir(mode=0o755)
+    (source / NAME).write_bytes(PAYLOAD)
+    (source / NAME).chmod(0o644)
+    (source / "unrelated.txt").write_text("incorrect document\n", encoding="utf-8")
+    desktop = root / "data" / "applications"
+    desktop.mkdir()
+    (desktop / "org.jwm.Files.RemoteReceipt.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Private document receipt\n"
+        f'Exec=/usr/bin/python3 "{SCRIPT}" --receipt "{root / "handoff.json"}" %f\n'
+        "MimeType=text/plain;\nNoDisplay=true\n", encoding="utf-8")
+    (root / "config" / "mimeapps.list").write_text(
+        "[Default Applications]\ntext/plain=org.jwm.Files.RemoteReceipt.desktop;\n", encoding="utf-8")
+    run("update-desktop-database", str(desktop))
+    return source
+
+
+def native(binary, root, backend, location, **extra):
+    env = os.environ.copy()
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_MODULES", "NO_AT_BRIDGE",
+                "WAYLAND_DISPLAY", "DOCKER_HOST", "DOCKER_CONTEXT", "SSH_AUTH_SOCK", "SSH_ASKPASS",
+                "GVFS_DISABLE_FUSE", "GVFS_REMOTE_VOLUME_MONITOR_IGNORE"):
+        env.pop(key, None)
+    env.update(
+        HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
+        XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"),
+        XDG_RUNTIME_DIR=str(root / "run"), GDK_BACKEND="x11", GSK_RENDERER="cairo",
+        GTK_A11Y="atspi", GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix",
+        XDG_CURRENT_DESKTOP="jwm", LC_ALL="C.UTF-8",
+        DOCKER_CONFIG=str(root / "config" / "docker"),
+    )
+    env.update(extra)
+    subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
+                    "-screen 0 1280x800x24 -nolisten tcp -noreset", "/usr/bin/python3", str(SCRIPT),
+                    "--inside", binary, str(root), backend, location], env=env, check=True, timeout=60)
+
+
+def docker_open(binary):
+    docker = ("docker", "--context", "default")
+    run(*docker, "pull", IMAGE, timeout=90)
+    print("Docker fixture image:", run(*docker, "image", "inspect",
                                       "--format", "{{json .RepoDigests}}", IMAGE), flush=True)
     with tempfile.TemporaryDirectory(prefix="jwm-files-docker-") as tmp:
         root = Path(tmp)
-        for name in ("home", "config", "data", "state", "cache", "run"):
-            (root / name).mkdir(mode=0o700)
-        source = root / "source"
-        source.mkdir(mode=0o755)
-        (source / NAME).write_bytes(PAYLOAD)
-        (source / NAME).chmod(0o644)
-        (source / "unrelated.txt").write_text("incorrect document\n", encoding="utf-8")
-        desktop = root / "data" / "applications"
-        desktop.mkdir()
-        (desktop / "org.jwm.Files.RemoteReceipt.desktop").write_text(
-            "[Desktop Entry]\nType=Application\nName=Private document receipt\n"
-            f'Exec=/usr/bin/python3 "{SCRIPT}" --receipt "{root / "handoff.json"}" %f\n'
-            "MimeType=text/plain;\nNoDisplay=true\n", encoding="utf-8")
-        (root / "config" / "mimeapps.list").write_text(
-            "[Default Applications]\ntext/plain=org.jwm.Files.RemoteReceipt.desktop;\n", encoding="utf-8")
-        run("update-desktop-database", str(desktop))
-        docker = ("docker", "--context", "default")
+        source = setup(root)
         container = run(*docker, "run", "--pull=never", "--rm", "-d", "--read-only", "--network", "none",
                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
                         "--mount", f"type=bind,src={source},dst=/documents,readonly", IMAGE, "sleep", "120",
                         timeout=20)
         try:
             assert len(container) == 64 and bytes.fromhex(container)
-            env = os.environ.copy()
-            for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_MODULES", "NO_AT_BRIDGE",
-                        "WAYLAND_DISPLAY", "DOCKER_HOST", "DOCKER_CONTEXT"):
-                env.pop(key, None)
-            env.update(
-                HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
-                XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"),
-                XDG_RUNTIME_DIR=str(root / "run"), GDK_BACKEND="x11", GSK_RENDERER="cairo",
-                GTK_A11Y="atspi", GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix",
-                XDG_CURRENT_DESKTOP="jwm", LC_ALL="C.UTF-8",
-                DOCKER_CONFIG=str(root / "config" / "docker"),
-            )
-            subprocess.run(["dbus-run-session", "--", "xvfb-run", "-a", "-s",
-                            "-screen 0 1280x800x24 -nolisten tcp -noreset", "/usr/bin/python3", str(SCRIPT),
-                            "--inside", binary, str(root), container], env=env, check=True, timeout=55)
+            native(binary, root, "Docker", f"docker://{container}/documents")
         finally:
             subprocess.run([*docker, "rm", "-f", container], check=True, timeout=10)
+
+
+def sftp_open(binary):
+    # This provisions a disposable daemon and never reads the account's SSH
+    # keys, known-hosts file or SSH config. Never run on a user's desktop.
+    assert os.environ.get("GITHUB_ACTIONS") == "true", "SFTP fixture requires an isolated Actions runner"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert os.getuid() != 0 and re.fullmatch(r"[a-zA-Z0-9_-]+", user)
+    with tempfile.TemporaryDirectory(prefix="jwm-files-sftp-") as tmp:
+        root = Path(tmp)
+        source = setup(root)
+        for key in ("host", "client"):
+            run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / key))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        identity = (root / "host.pub").read_text(encoding="utf-8").split()[:2]
+        known = root / "known_hosts"
+        known.write_text(f"[127.0.0.1]:{port} {' '.join(identity)}\n", encoding="utf-8")
+        client = root / "ssh_config"
+        client.write_text(
+            f"Host 127.0.0.1\n  IdentityFile {root / 'client'}\n"
+            f"  UserKnownHostsFile {known}\n  GlobalKnownHostsFile /dev/null\n"
+            "  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  BatchMode yes\n"
+            "  IdentitiesOnly yes\n  IdentityAgent none\n  ConnectTimeout 3\n", encoding="utf-8")
+        server = root / "sshd_config"
+        server.write_text(
+            f"Port {port}\nListenAddress 127.0.0.1\nHostKey {root / 'host'}\n"
+            f"AuthorizedKeysFile {root / 'client.pub'}\nPidFile {root / 'sshd.pid'}\n"
+            f"AllowUsers {user}\nStrictModes no\nUsePAM yes\n"
+            "PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+            "AuthenticationMethods publickey\nDisableForwarding yes\nPermitTTY no\n"
+            "Subsystem sftp internal-sftp\nForceCommand internal-sftp -R\n", encoding="utf-8")
+        wrappers = root / "fixture-bin"
+        wrappers.mkdir(mode=0o700)
+        shim = wrappers / "ssh"
+        shim.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$JWM_FIXTURE_SSH_CONFIG" "$@"\n',
+                        encoding="utf-8")
+        shim.chmod(0o700)
+        log = root / "sshd.log"
+        with log.open("w", encoding="utf-8") as output:
+            daemon = subprocess.Popen(["sudo", "-n", "/usr/sbin/sshd", "-D", "-e", "-f", str(server)],
+                                      stdout=output, stderr=output)
+            try:
+                def ready():
+                    assert daemon.poll() is None, "fixture OpenSSH exited"
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                            return True
+                    except OSError:
+                        return False
+                wait_for(ready, "fixture OpenSSH did not start")
+                root_listing = run("/usr/bin/sftp", "-F", str(client), "-P", str(port), "-b", "-",
+                                   f"{user}@127.0.0.1", input=f"ls {source}\n", timeout=7)
+                assert NAME in root_listing and "unrelated.txt" in root_listing, "real SFTP positive control failed"
+                native(binary, root, "SFTP", f"sftp://{user}@127.0.0.1:{port}{source}",
+                       GIO_USE_VFS="gvfs", PATH=str(wrappers) + os.pathsep + os.environ["PATH"],
+                       JWM_FIXTURE_SSH_CONFIG=str(client))
+            except Exception:
+                print(log.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
+                raise
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    daemon.wait(timeout=7)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--receipt":
         write_receipt(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "--inside":
-        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4])
+        inside(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5])
+    elif sys.argv[1] == "--sftp":
+        sftp_open(str(Path(sys.argv[2]).resolve(strict=True)))
     else:
-        main(str(Path(sys.argv[1]).resolve(strict=True)))
+        docker_open(str(Path(sys.argv[1]).resolve(strict=True)))
