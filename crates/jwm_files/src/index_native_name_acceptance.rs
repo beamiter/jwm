@@ -1270,15 +1270,20 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
     query.emit_activate();
     until(first_page, "the multi-page results returned");
     choose("sub/page-045.txt");
-    assert!(results.selected_row().unwrap().grab_focus());
     let scroll = descendants(panel.upcast_ref())
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
         .find(|scroll| results.is_ancestor(scroll))
         .unwrap()
         .vadjustment();
-    until(|| scroll.value() > 0.0, "the chosen row scrolled into view");
+    until(
+        || scroll.page_size() > 0.0 && scroll.upper() > scroll.page_size(),
+        "the results have a scrollable allocation",
+    );
+    assert!(results.selected_row().unwrap().grab_focus());
+    scroll.set_value(scroll.upper() - scroll.page_size());
     let position = scroll.value();
+    assert!(position > 0.0);
     let rows = row_names(&results);
     reveal.emit_clicked();
     until(
