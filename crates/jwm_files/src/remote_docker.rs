@@ -1,7 +1,9 @@
-//! Docker filesystem access through the context selected by the Docker CLI.
+//! Docker filesystem access through an explicit or inherited CLI context.
 
 use crate::remote_download::staged_file;
-use crate::remote_location::{DockerLocation, RemoteEntry, RemoteEntryKind, valid_container};
+use crate::remote_location::{
+    DockerLocation, RemoteEntry, RemoteEntryKind, valid_container, valid_docker_context,
+};
 use crate::remote_upload::Source;
 use gtk4::{gio, prelude::*};
 use std::{
@@ -130,7 +132,7 @@ fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Co
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
     }
-    let mut command = Command::new("docker");
+    let mut command = docker_command(location.context.as_deref())?;
     command.arg("exec");
     if interactive {
         command.arg("--interactive");
@@ -140,6 +142,28 @@ fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Co
         .arg(format!("{DECODE_PATH}{script}"))
         .arg("jwm-files")
         .arg(shell_path(&location.path)?);
+    Ok(command)
+}
+
+fn docker_command(context: Option<&str>) -> Result<Command, String> {
+    let mut command = Command::new("docker");
+    if let Some(context) = context {
+        if !valid_docker_context(context) {
+            return Err("Docker 上下文名称无效".into());
+        }
+        command.args(["--context", context]);
+        // Docker synthesizes its "default" endpoint from these variables even
+        // with an explicit --context. Keep named context settings in DOCKER_CONFIG.
+        for variable in [
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+        ] {
+            command.env_remove(variable);
+        }
+    }
     Ok(command)
 }
 
@@ -483,19 +507,43 @@ pub(super) async fn list(
     .await
 }
 
-pub(super) async fn containers(cancel: &gio::Cancellable) -> Result<Vec<String>, String> {
-    let mut command = Command::new("docker");
+fn names(bytes: &[u8], valid: impl Fn(&str) -> bool, invalid: &str) -> Result<Vec<String>, String> {
+    let output = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let mut names: Vec<_> = output.lines().collect();
+    if names.iter().any(|name| !valid(name)) {
+        return Err(invalid.into());
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
+pub(super) async fn contexts(cancel: &gio::Cancellable) -> Result<Vec<String>, String> {
+    // Context discovery is local configuration and does not require a daemon.
+    let mut command = docker_command(Some("default"))?;
+    command.args(["context", "ls", "--format", "{{.Name}}"]);
+    worker(cancel, move |cancel| {
+        names(
+            &capture(command, cancel)?,
+            valid_docker_context,
+            "Docker 返回了无效的上下文名称",
+        )
+    })
+    .await
+}
+
+pub(super) async fn containers(
+    context: Option<&str>,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<String>, String> {
+    let mut command = docker_command(context)?;
     command.args(["ps", "--format", "{{.Names}}"]);
     worker(cancel, move |cancel| {
-        let bytes = capture(command, cancel)?;
-        let names = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-        let mut containers: Vec<_> = names.lines().map(str::to_owned).collect();
-        if containers.iter().any(|name| !valid_container(name)) {
-            return Err("Docker 返回了无效的容器名".into());
-        }
-        containers.sort_unstable();
-        containers.dedup();
-        Ok(containers)
+        names(
+            &capture(command, cancel)?,
+            valid_container,
+            "Docker 返回了无效的容器名",
+        )
     })
     .await
 }
@@ -637,6 +685,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn docker_commands_put_explicit_context_ahead_of_subcommands() {
+        let mut location = DockerLocation {
+            context: Some("stage+east".into()),
+            container: "build-agent".into(),
+            path: "/work".into(),
+        };
+        let command = exec(&location, LIST_SCRIPT, false).unwrap();
+        assert_eq!(
+            command.get_args().take(8).collect::<Vec<_>>(),
+            [
+                "--context",
+                "stage+east",
+                "exec",
+                "--workdir",
+                "/",
+                "--",
+                "build-agent",
+                "sh",
+            ]
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "DOCKER_HOST" && value.is_none())
+        );
+        assert!(command.get_envs().all(|(name, _)| name != "DOCKER_CONFIG"));
+        location.context = None;
+        let inherited = exec(&location, UPLOAD_SCRIPT, true).unwrap();
+        assert_eq!(
+            inherited.get_args().take(2).collect::<Vec<_>>(),
+            ["exec", "--interactive"]
+        );
+        assert_eq!(inherited.get_envs().count(), 0);
+        assert!(docker_command(Some("--host=wrong")).is_err());
+    }
+
+    #[test]
+    fn context_discovery_accepts_only_valid_unique_profile_names() {
+        let parse = |bytes: &[u8]| names(bytes, valid_docker_context, "invalid context");
+        assert_eq!(
+            parse(b"stage+east\ndefault\nname_3\nstage+east\n").unwrap(),
+            ["default", "name_3", "stage+east"]
+        );
+        assert!(parse(b"default\nunsafe@context\n").is_err());
     }
 
     fn shell_script(script: &str, path: &Path) -> Command {

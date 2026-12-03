@@ -94,7 +94,8 @@ pub use content_verify::{
 pub use copy::{
     CopyDestination, CopyError, CopyEvidence, CopyProgress, CopyReceipt, CopySiblingReceipt,
     CopySource, DurableCopyEvidence, DurableCopyReceipt, REGULAR_COPY_SYNC_BYTES,
-    RegularCopyCallbacks, RegularCopyCheckpoint, TrackedCopyError, TrackedCopyReceipt,
+    RegularCopyCallbacks, RegularCopyCheckpoint, StagedRegularFile, TrackedCopyError,
+    TrackedCopyReceipt,
 };
 #[cfg(target_os = "linux")]
 pub use copy_batch::{COPY_BATCH_LIMIT, CopyBatchInputError, CopyBatchItem};

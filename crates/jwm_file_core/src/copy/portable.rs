@@ -6,6 +6,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    borrow::Borrow,
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -15,10 +16,17 @@ use std::{
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) struct Staging<'a> {
-    parent: &'a DirectoryHandle,
+pub(crate) type Staging<'a> = FileStaging<&'a DirectoryHandle>;
+pub(crate) type Namespace<'a> = StageNamespace<&'a DirectoryHandle>;
+
+pub(crate) struct FileStaging<P: Borrow<DirectoryHandle>> {
     pub(crate) file: File,
-    name: Option<Namespace<'a>>,
+    target: StageTarget<P>,
+}
+
+enum StageTarget<P: Borrow<DirectoryHandle>> {
+    Anonymous(P),
+    Named(StageNamespace<P>),
 }
 
 pub(super) fn temporary_name() -> OsString {
@@ -41,24 +49,25 @@ fn identity(stat: &Stat) -> FileIdentity {
     }
 }
 
-pub(crate) struct Namespace<'a> {
-    parent: &'a DirectoryHandle,
+pub(crate) struct StageNamespace<P: Borrow<DirectoryHandle>> {
+    parent: P,
     pub(crate) directory: DirectoryHandle,
     name: OsString,
     cleanup: bool,
 }
 
-impl<'a> Namespace<'a> {
-    pub(crate) fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
+impl<P: Borrow<DirectoryHandle>> StageNamespace<P> {
+    pub(crate) fn create(parent: P) -> Result<Self, CopyError> {
+        let directory_fd = &parent.borrow().fd;
         for _ in 0..32 {
             let name = temporary_name();
-            match fs::mkdirat(&parent.fd, &name, Mode::RWXU) {
+            match fs::mkdirat(directory_fd, &name, Mode::RWXU) {
                 Ok(()) => {}
                 Err(Errno::EXIST) => continue,
                 Err(error) => return Err(CopyError::StagingUnavailable(error.into())),
             }
             let fd = fs::openat(
-                &parent.fd,
+                directory_fd,
                 &name,
                 OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
@@ -99,7 +108,7 @@ impl<'a> Namespace<'a> {
     }
 
     pub(crate) fn open_retained(
-        parent: &'a DirectoryHandle,
+        parent: P,
         name: &OsStr,
         expected: FileIdentity,
     ) -> Result<Self, CopyError> {
@@ -111,7 +120,7 @@ impl<'a> Namespace<'a> {
             return Err(CopyError::InvalidName);
         }
         let fd = fs::openat(
-            &parent.fd,
+            &parent.borrow().fd,
             name,
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -137,7 +146,11 @@ impl<'a> Namespace<'a> {
 
     pub(crate) fn verify_name(&self) -> io::Result<()> {
         let held = fs::fstat(&self.directory.fd)?;
-        let named = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let named = fs::statat(
+            &self.parent.borrow().fd,
+            &self.name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
         if identity(&named) != self.directory.identity()
             || identity(&held) != self.directory.identity()
             || FileType::from_raw_mode(named.st_mode) != FileType::Directory
@@ -151,7 +164,7 @@ impl<'a> Namespace<'a> {
 
     pub(crate) fn remove_empty(&self) -> io::Result<()> {
         self.verify_name()?;
-        fs::unlinkat(&self.parent.fd, &self.name, AtFlags::REMOVEDIR)?;
+        fs::unlinkat(&self.parent.borrow().fd, &self.name, AtFlags::REMOVEDIR)?;
         Ok(())
     }
 
@@ -166,36 +179,39 @@ impl<'a> Namespace<'a> {
         fs::renameat_with(
             &self.directory.fd,
             "payload",
-            &self.parent.fd,
+            &self.parent.borrow().fd,
             name,
             RenameFlags::NOREPLACE,
         )
     }
 }
 
-impl Drop for Namespace<'_> {
+impl<P: Borrow<DirectoryHandle>> Drop for StageNamespace<P> {
     fn drop(&mut self) {
         if self.cleanup
-            && let Ok(current) = fs::statat(&self.parent.fd, &self.name, AtFlags::SYMLINK_NOFOLLOW)
+            && let Ok(current) = fs::statat(
+                &self.parent.borrow().fd,
+                &self.name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
             && identity(&current) == self.directory.identity()
         {
-            let _ = fs::unlinkat(&self.parent.fd, &self.name, AtFlags::REMOVEDIR);
+            let _ = fs::unlinkat(&self.parent.borrow().fd, &self.name, AtFlags::REMOVEDIR);
         }
     }
 }
 
-impl<'a> Staging<'a> {
-    pub(crate) fn create(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
+impl<P: Borrow<DirectoryHandle>> FileStaging<P> {
+    pub(crate) fn create(parent: P) -> Result<Self, CopyError> {
         match fs::openat(
-            &parent.fd,
+            &parent.borrow().fd,
             ".",
             OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         ) {
             Ok(fd) => Ok(Self {
-                parent,
                 file: File::from(fd),
-                name: None,
+                target: StageTarget::Anonymous(parent),
             }),
             Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL | Errno::NOSYS) => {
                 Self::create_named(parent)
@@ -204,8 +220,8 @@ impl<'a> Staging<'a> {
         }
     }
 
-    pub(super) fn create_named(parent: &'a DirectoryHandle) -> Result<Self, CopyError> {
-        let namespace = Namespace::create(parent)?;
+    pub(super) fn create_named(parent: P) -> Result<Self, CopyError> {
+        let namespace = StageNamespace::create(parent)?;
         let file = fs::openat(
             &namespace.directory.fd,
             "payload",
@@ -214,29 +230,56 @@ impl<'a> Staging<'a> {
         )
         .map_err(|error| CopyError::StagingUnavailable(error.into()))?;
         Ok(Self {
-            parent,
             file: File::from(file),
-            name: Some(namespace),
+            target: StageTarget::Named(namespace),
         })
     }
 
+    pub(super) fn parent(&self) -> &DirectoryHandle {
+        match &self.target {
+            StageTarget::Anonymous(parent) => parent.borrow(),
+            StageTarget::Named(stage) => stage.parent.borrow(),
+        }
+    }
+
+    pub(super) fn verify_private(&self) -> Result<Stat, CopyError> {
+        let current = fs::fstat(&self.file).map_err(super::io_error)?;
+        if let StageTarget::Named(stage) = &self.target {
+            stage.verify_name().map_err(CopyError::StagingUnavailable)?;
+            let payload = fs::statat(&stage.directory.fd, "payload", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| CopyError::StagingUnavailable(error.into()))?;
+            if identity(&current) != identity(&payload)
+                || FileType::from_raw_mode(payload.st_mode) != FileType::RegularFile
+            {
+                return Err(CopyError::SourceChanged);
+            }
+        }
+        if current.st_uid != rustix::process::geteuid().as_raw() || current.st_mode & 0o077 != 0 {
+            return Err(CopyError::StagingUnavailable(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file staging is visible to another user",
+            )));
+        }
+        Ok(current)
+    }
+
     pub(crate) fn publish(&self, name: &OsStr) -> Result<(), Errno> {
-        match &self.name {
-            None => fs::linkat(
+        match &self.target {
+            StageTarget::Anonymous(parent) => fs::linkat(
                 CWD,
                 fd_path(&self.file),
-                &self.parent.fd,
+                &parent.borrow().fd,
                 name,
                 AtFlags::SYMLINK_FOLLOW,
             ),
-            Some(staged) => staged.publish_payload(&self.file, name),
+            StageTarget::Named(staged) => staged.publish_payload(&self.file, name),
         }
     }
 }
 
-impl Drop for Staging<'_> {
+impl<P: Borrow<DirectoryHandle>> Drop for FileStaging<P> {
     fn drop(&mut self) {
-        if let Some(name) = &self.name
+        if let StageTarget::Named(name) = &self.target
             && let (Ok(named), Ok(pinned)) = (
                 fs::statat(&name.directory.fd, "payload", AtFlags::SYMLINK_NOFOLLOW),
                 fs::fstat(&self.file),
@@ -351,7 +394,8 @@ mod tests {
     #[ignore = "requires a disposable mounted non-O_TMPFILE filesystem"]
     fn portable_volume_copies_files_and_folders_without_overwrite() {
         use crate::{
-            Cancellation, CopyDestination, CopySource, copy_tree_no_replace, plan_tree_copy,
+            Cancellation, CopyDestination, CopySource, DurableCopyEvidence, StagedRegularFile,
+            copy_tree_no_replace, plan_tree_copy,
         };
         let root = std::env::var_os("JWM_FILE_PORTABLE_DESTINATION")
             .map(std::path::PathBuf::from)
@@ -395,6 +439,27 @@ mod tests {
         );
         assert!(matches!(
             destination.copy_regular_no_replace(input(), output(), &Cancellation::default()),
+            Err(CopyError::DestinationExists)
+        ));
+        let stream_name = OsStr::new("streamed 资料.bin");
+        let streamed = CopyDestination {
+            displayed_parent: &root,
+            name: stream_name,
+        };
+        let (stage, mut writer) = StagedRegularFile::create(streamed).unwrap();
+        writer.write_all(b"streamed\0bytes").unwrap();
+        let staged_identity = identity(&fs::fstat(&writer).unwrap());
+        let receipt = stage.publish(&writer, &Cancellation::default()).unwrap();
+        assert!(
+            matches!(receipt.evidence, DurableCopyEvidence::Synced(observation) if observation.file == staged_identity)
+        );
+        drop(writer);
+        assert_eq!(
+            std::fs::read(root.join(stream_name)).unwrap(),
+            b"streamed\0bytes"
+        );
+        assert!(matches!(
+            StagedRegularFile::create(streamed),
             Err(CopyError::DestinationExists)
         ));
         let folder = source_path.join("folder");
@@ -491,11 +556,11 @@ mod tests {
                 .filter_map(Result::ok)
                 .filter(|entry| entry.file_name() != OsStr::new("lost+found"))
                 .count(),
-            4
+            5
         );
         std::fs::remove_dir_all(&source_path).unwrap();
         println!(
-            "Portable filesystem: file and folder copied and moved with verified bytes; conflicts and unsupported symlinks preserve source; temporary names cleaned"
+            "Portable filesystem: files streamed, copied and moved with verified bytes; conflicts and unsupported symlinks preserve source; temporary names cleaned"
         );
     }
 

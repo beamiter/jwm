@@ -77,8 +77,10 @@ mod recent_content_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod recent_tabs_acceptance;
 mod recently_closed_menu;
+mod remote_connect_ui;
 mod remote_docker;
 mod remote_download;
+mod remote_download_ui;
 mod remote_location;
 mod remote_row_model;
 mod remote_ssh;
@@ -2260,6 +2262,7 @@ fn open_window_for_tabs(
     );
     location_bar.add_named(&breadcrumb.container, Some("path"));
     location_bar.set_visible_child_name("path");
+    let remote_downloader = remote_download_ui::Downloader::install(&window, &footer);
     let remote = remote_workspace::Workspace::install(
         &state,
         &window,
@@ -2273,6 +2276,7 @@ fn open_window_for_tabs(
             local_model: &model,
             finder: &find_bar,
             drop_strip: &drop_strip,
+            downloader: &remote_downloader,
         },
     );
     let remote_writer = remote_write_ui::Writer::install(&window, &footer, &remote);

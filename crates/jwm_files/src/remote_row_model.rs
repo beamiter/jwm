@@ -4,35 +4,47 @@ use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind},
 };
 use gtk4::{gio, glib, glib::subclass::prelude::ObjectSubclassIsExt, prelude::*};
-use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, ffi::OsStr, ops::Range, sync::Arc};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Snapshot {
     entries: Arc<Vec<RemoteEntry>>,
-    indices: Projection,
+    indices: Arc<Projection>,
+    weight_bytes: usize,
 }
 
 impl Snapshot {
     pub(super) fn new(mut entries: Vec<RemoteEntry>) -> Self {
-        entries.sort_unstable_by(|left, right| {
-            (left.kind != RemoteEntryKind::Directory)
-                .cmp(&(right.kind != RemoteEntryKind::Directory))
-                .then_with(|| {
-                    left.name
-                        .as_encoded_bytes()
-                        .cmp(right.name.as_encoded_bytes())
-                })
-        });
+        entries.sort_unstable_by(|left, right| compare_name(left, &right.name, right.kind));
         let indices = Projection::new(&entries, None);
+        // Estimate owned row and index allocations once on the scan worker.
+        let weight_bytes = entries.iter().fold(
+            entries
+                .capacity()
+                .saturating_mul(size_of::<RemoteEntry>())
+                .saturating_add(indices.weight_bytes()),
+            |weight, entry| weight.saturating_add(entry.name.capacity()),
+        );
         Self {
             entries: Arc::new(entries),
-            indices,
+            indices: Arc::new(indices),
+            weight_bytes,
         }
     }
 
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+}
+
+fn compare_name(left: &RemoteEntry, name: &OsStr, kind: RemoteEntryKind) -> std::cmp::Ordering {
+    (left.kind != RemoteEntryKind::Directory)
+        .cmp(&(kind != RemoteEntryKind::Directory))
+        .then_with(|| left.name.as_encoded_bytes().cmp(name.as_encoded_bytes()))
 }
 
 #[derive(Default)]
@@ -81,6 +93,14 @@ impl Projection {
         }
         (!cancel.is_cancelled()).then(|| Self::new(entries, Some(matching)))
     }
+
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.visible
+            .capacity()
+            .saturating_add(self.matching.as_ref().map_or(0, Vec::capacity))
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(size_of::<Self>())
+    }
 }
 
 fn row_count(len: usize) -> u32 {
@@ -94,7 +114,7 @@ pub(super) fn is_hidden(entry: &RemoteEntry) -> bool {
 #[derive(Default)]
 struct Rows {
     snapshot: Snapshot,
-    filter: Option<Projection>,
+    filter: Option<Arc<Projection>>,
     show_hidden: bool,
     live: HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>,
     sweep_at: usize,
@@ -102,7 +122,7 @@ struct Rows {
 
 impl Rows {
     fn projection(&self) -> &Projection {
-        self.filter.as_ref().unwrap_or(&self.snapshot.indices)
+        self.filter.as_deref().unwrap_or(&self.snapshot.indices)
     }
 
     fn display_count(&self) -> u32 {
@@ -186,12 +206,17 @@ impl RemoteRowModel {
         glib::Object::new()
     }
 
-    pub(super) fn replace(&self, snapshot: Snapshot, show_hidden: bool) {
+    pub(super) fn replace(
+        &self,
+        snapshot: Snapshot,
+        show_hidden: bool,
+        filter: Option<Arc<Projection>>,
+    ) {
         let before = self.n_items();
         let after = {
             let mut rows = self.imp().rows.borrow_mut();
             rows.snapshot = snapshot;
-            rows.filter = None;
+            rows.filter = filter;
             rows.show_hidden = show_hidden;
             rows.live.clear();
             rows.sweep_at = 512;
@@ -240,11 +265,19 @@ impl RemoteRowModel {
         self.imp().rows.borrow().snapshot.entries.clone()
     }
 
+    pub(super) fn snapshot(&self) -> Snapshot {
+        self.imp().rows.borrow().snapshot.clone()
+    }
+
+    pub(super) fn projection(&self) -> Option<Arc<Projection>> {
+        self.imp().rows.borrow().filter.clone()
+    }
+
     pub(super) fn is_filtered(&self) -> bool {
         self.imp().rows.borrow().filter.is_some()
     }
 
-    pub(super) fn set_filter(&self, filter: Option<Projection>) {
+    pub(super) fn set_filter(&self, filter: Option<Arc<Projection>>) {
         let before = self.n_items();
         let after = {
             let mut rows = self.imp().rows.borrow_mut();
@@ -266,6 +299,25 @@ impl RemoteRowModel {
 
     pub(super) fn source_position(&self, position: u32) -> Option<u32> {
         self.imp().rows.borrow().source_position(position)
+    }
+
+    pub(super) fn matching_position(&self, name: &OsStr, kind: RemoteEntryKind) -> Option<u32> {
+        let source = {
+            let rows = self.imp().rows.borrow();
+            let entries = &rows.snapshot.entries;
+            let start = entries.partition_point(|entry| compare_name(entry, name, kind).is_lt());
+            let mut matching = entries[start..]
+                .iter()
+                .take_while(|entry| compare_name(entry, name, kind).is_eq())
+                .enumerate()
+                .filter(|(_, entry)| entry.kind == kind);
+            let (offset, _) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            u32::try_from(start + offset).ok()?
+        };
+        self.display_position(source)
     }
 
     pub(super) fn display_position(&self, source: u32) -> Option<u32> {
@@ -310,7 +362,11 @@ mod tests {
         entries.push(entry(raw.clone(), RemoteEntryKind::File));
         let snapshot = Snapshot::new(entries);
         assert_eq!(snapshot.len(), 100_000);
-        model.replace(snapshot, false);
+        let retained = snapshot.clone();
+        assert!(Arc::ptr_eq(&retained.entries, &snapshot.entries));
+        assert!(Arc::ptr_eq(&retained.indices, &snapshot.indices));
+        assert!(snapshot.weight_bytes() > snapshot.len() * size_of::<RemoteEntry>());
+        model.replace(snapshot, false, None);
         assert_eq!(model.n_items(), 100_000);
         assert!(model.imp().rows.borrow().live.is_empty());
         assert!(model.item(100_000).is_none());
@@ -339,6 +395,7 @@ mod tests {
                 entry("-a-dir", RemoteEntryKind::Directory),
             ]),
             false,
+            None,
         );
         let changed = Rc::new(Cell::new(None));
         model.connect_items_changed({
@@ -375,6 +432,7 @@ mod tests {
                 entry("different", RemoteEntryKind::File),
             ]),
             false,
+            None,
         );
         let source = model.search_source();
         let cancel = gio::Cancellable::new();
@@ -383,7 +441,7 @@ mod tests {
             .find(|&position| model.entry(position).unwrap().name == raw)
             .unwrap();
         let original = model.item(expected_entry).unwrap();
-        model.set_filter(Some(filter));
+        model.set_filter(Some(Arc::new(filter)));
         assert_eq!(model.n_items(), 1);
         assert_eq!(model.entry(0).unwrap().name, raw);
         assert_eq!(model.item(0), Some(original.clone()));
@@ -396,5 +454,41 @@ mod tests {
         assert!(!model.is_filtered());
         cancel.cancel();
         assert!(Projection::matching(&source, "raw", &cancel).is_none());
+    }
+
+    #[test]
+    fn selection_lookup_requires_exact_native_name_and_kind() {
+        let model = RemoteRowModel::new();
+        let raw = OsString::from_vec(b"raw-\xff\n".to_vec());
+        model.replace(
+            Snapshot::new(vec![
+                entry("raw-�\n", RemoteEntryKind::File),
+                entry(raw.clone(), RemoteEntryKind::Directory),
+                entry(raw.clone(), RemoteEntryKind::File),
+            ]),
+            false,
+            None,
+        );
+        assert_eq!(
+            model.matching_position(&raw, RemoteEntryKind::Directory),
+            Some(0)
+        );
+        assert_eq!(
+            model.matching_position(&raw, RemoteEntryKind::Symlink),
+            None
+        );
+        let file = model
+            .matching_position(&raw, RemoteEntryKind::File)
+            .unwrap();
+        assert_eq!(model.entry(file).unwrap().name, raw);
+        model.replace(
+            Snapshot::new(vec![
+                entry(raw.clone(), RemoteEntryKind::File),
+                entry(raw.clone(), RemoteEntryKind::File),
+            ]),
+            true,
+            None,
+        );
+        assert_eq!(model.matching_position(&raw, RemoteEntryKind::File), None);
     }
 }

@@ -1,11 +1,15 @@
 """Drive a real browser download row against private desktop interfaces."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import errno
 import json
 import re
+import os
+import signal
 import subprocess
 import threading
 import time
-from urllib.request import urlopen
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
 
 from websocket import create_connection
 
@@ -143,17 +147,29 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
                 "--disable-background-networking", "--ozone-platform=x11",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                 f"--user-data-dir={profile}", url,
-            ], stdout=output, stderr=output)
+            ], stdout=output, stderr=output, start_new_session=True)
             port_path = profile / "DevToolsActivePort"
             def ready():
                 assert process.poll() is None, "isolated Chrome exited; sandbox remains enabled"
                 return port_path.is_file() and port_path.read_text().splitlines()
             port = int(wait_for(ready, "Chrome DevTools did not start")[0])
+            loopback = build_opener(ProxyHandler({}))
             def target():
-                with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
-                    tabs = json.load(response)
+                assert process.poll() is None, "isolated Chrome exited before exposing its fixture tab"
+                try:
+                    with loopback.open(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
+                        tabs = json.load(response)
+                except (TimeoutError, ConnectionError):
+                    # The port file can exist before DevTools serves the list.
+                    return None
+                except URLError as exc:
+                    if isinstance(exc.reason, TimeoutError) or getattr(exc.reason, "errno", None) in (
+                        errno.ECONNREFUSED, errno.ECONNRESET,
+                    ):
+                        return None
+                    raise
                 return next((tab["webSocketDebuggerUrl"] for tab in tabs if tab.get("url") == url), None)
-            browser = Browser(wait_for(target, "fixture tab did not load"))
+            browser = Browser(wait_for(target, "fixture tab did not load", seconds=18))
             browser.click("document.querySelector('#download')", "download fixture")
             wait_for(lambda: item.is_file() and item.read_bytes() == PAYLOAD,
                      "the browser did not save the requested fixture bytes")
@@ -192,7 +208,18 @@ def reveal_download(binary, fixture, item, *, portal_owner=None):
     finally:
         if browser is not None:
             browser.socket.close()
-        stop(process)
+        if process is not None:
+            # Chrome has its own fixture-only process group. Reap workers too
+            # so none can recreate profile files while the parent removes it.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            stop(process)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         stop(monitor)
         server.shutdown()
         server.server_close()
