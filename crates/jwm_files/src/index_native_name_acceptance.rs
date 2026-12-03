@@ -216,6 +216,38 @@ fn private_weston_search_key(window: &gtk::Window, key: &str) {
     xdo(&["key", "--clearmodifiers", key]);
 }
 
+fn external_preview_accessibility(mode: &str, path: &str, first_line: &str) {
+    assert_eq!(std::env::var("GTK_A11Y").as_deref(), Ok("atspi"));
+    let mut observer = std::process::Command::new("timeout")
+        .args([
+            "7s",
+            "/usr/bin/python3",
+            "tests/search-preview-atspi.py",
+            mode,
+            &std::process::id().to_string(),
+            path,
+            first_line,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The AT-SPI client is a different process and calls back into GTK via
+    // D-Bus. Let GTK dispatch events while waiting for the observer.
+    until(
+        || observer.try_wait().unwrap().is_some(),
+        "the external AT-SPI observer finished",
+    );
+    let receipt = observer.wait_with_output().unwrap();
+    assert!(
+        receipt.status.success(),
+        "AT-SPI focus/text receipt failed: {}{}",
+        String::from_utf8_lossy(&receipt.stdout),
+        String::from_utf8_lossy(&receipt.stderr),
+    );
+    print!("{}", String::from_utf8(receipt.stdout).unwrap());
+}
+
 #[test]
 #[ignore = "requires private X11 (JWM_FILE_SEARCH_PRIVATE_DISPLAY, XTEST) or Wayland and a session bus"]
 fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode() {
@@ -427,6 +459,33 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             || read_preview().is_empty(),
             "the button also closes the preview",
         );
+        if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_ATSPI").is_some() {
+            assert_eq!(backend, "x11");
+            for (row, path, first_line) in [
+                (&alpha, "sub/alpha/same-preview.txt", "alpha preview"),
+                (&beta, "sub/beta/same-preview.txt", "beta preview"),
+            ] {
+                results.select_row(Some(row));
+                assert!(row.grab_focus());
+                send_key("space");
+                until(
+                    || read_preview().as_str() == first_line,
+                    "the expected preview loaded before the external AT-SPI check",
+                );
+                send_key("Tab");
+                until(
+                    || preview_text.has_focus(),
+                    "the preview text has GTK focus",
+                );
+                external_preview_accessibility("preview", path, first_line);
+                send_key("Escape");
+                until(
+                    || read_preview().is_empty() && row.has_focus(),
+                    "Escape restores GTK focus to the exact row",
+                );
+                external_preview_accessibility("row", path, "");
+            }
+        }
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_WARM_RECEIPTS").is_some() {
             let mut samples_us = Vec::new();
             for trial in 0..30 {
