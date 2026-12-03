@@ -658,10 +658,15 @@ fn download_to(
         TRANSFER_TIMEOUT,
         |frame| {
             match frame {
-                ReadFrame::Length(length) => progress.set_total(length),
+                ReadFrame::Length(length) => {
+                    destination.check_length(length)?;
+                    progress.set_total(length);
+                }
                 ReadFrame::Bytes(bytes) => {
+                    let written = transferred + bytes.len() as u64;
+                    destination.check_length(written)?;
                     file.write_all(bytes).map_err(|error| error.to_string())?;
-                    transferred += bytes.len() as u64;
+                    transferred = written;
                     progress.advance(bytes.len() as u64);
                 }
             }
@@ -1499,6 +1504,29 @@ stat() {{
         download_to(shell_reader(&source, None), &target, &cancel, &progress).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"bytes\0\xff");
         assert_eq!(progress.snapshot(), (7, Some(7)));
+
+        let bounded = fixture.0.join("bounded");
+        let target_with_limit = Target::new(bounded.clone()).with_limit(6);
+        let progress = Progress::new(None);
+        assert!(
+            download_to(
+                shell_reader(&source, None),
+                &target_with_limit,
+                &cancel,
+                &progress
+            )
+            .unwrap_err()
+            .contains("大小上限")
+        );
+        assert_eq!(progress.snapshot(), (0, None));
+        let mut virtual_file = Command::new("sh");
+        virtual_file.args(["-c", "printf '0\n0123456verified\n'"]);
+        assert!(
+            download_to(virtual_file, &target_with_limit, &cancel, &progress)
+                .unwrap_err()
+                .contains("大小上限")
+        );
+        assert!(!bounded.exists());
 
         fs::write(&source, b"replacement").unwrap();
         let conflict = Progress::new(None);

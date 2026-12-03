@@ -2,6 +2,7 @@ use crate::{
     Shared, TabId, remote_docker,
     remote_download_ui::DownloadSource,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_open::Opener,
     remote_preview_ui::Preview,
     remote_row_model::Snapshot,
     remote_ssh,
@@ -86,6 +87,7 @@ pub(super) struct Workspace {
     view: Rc<RemoteView>,
     commands: gtk::Box,
     downloader: Rc<crate::remote_download_ui::Downloader>,
+    opener: Rc<Opener>,
     preview: RefCell<Option<Preview>>,
     displayed: RefCell<Option<ViewKey>>,
     requested: RefCell<Option<LoadTarget>>,
@@ -225,6 +227,7 @@ impl Workspace {
             view,
             commands,
             downloader: downloader.clone(),
+            opener: state.borrow().remote_opener.clone(),
             preview: RefCell::new(None),
             displayed: RefCell::new(None),
             requested: RefCell::new(None),
@@ -896,6 +899,7 @@ impl Workspace {
         let cancel = gio::Cancellable::new();
         browser.remote_pending = Some(cancel.clone());
         drop(browser);
+        self.opener.cancel();
         self.preview.take();
         self.view.set_loading(true);
         Some((key, cancel))
@@ -935,16 +939,24 @@ impl Workspace {
     }
 
     pub(super) fn activate(self: &Rc<Self>, entry: RemoteEntry) {
+        let Some(directory) = self.capture_directory() else {
+            return;
+        };
+        let Some(location) = directory.location().child(&entry.name) else {
+            self.notice("无法表示所选项目的远程地址。");
+            return;
+        };
         match entry.kind {
-            RemoteEntryKind::Directory | RemoteEntryKind::Symlink => {
-                if let Some(child) = self
-                    .location()
-                    .and_then(|location| location.child(&entry.name))
-                {
-                    self.visit(child, None);
-                }
+            RemoteEntryKind::Directory | RemoteEntryKind::Symlink => self.visit(location, None),
+            RemoteEntryKind::File => {
+                let weak = Rc::downgrade(self);
+                self.opener
+                    .start((location, entry.name, entry.size), move || {
+                        weak.upgrade().is_some_and(|this| {
+                            this.capture_directory().as_ref() == Some(&directory)
+                        })
+                    });
             }
-            RemoteEntryKind::File => self.choose_download(vec![entry]),
             RemoteEntryKind::Other => self.notice("此类型的远程项目无法打开。"),
         }
     }

@@ -53,6 +53,13 @@ History and file actions update after the server confirms the listing.
 If that check fails or is cancelled, Files restores the previous directory and
 view. The recent-view cache holds up to six views and 24 MiB per window.
 
+Double-click a regular document, press **Enter**, or choose **打开** to open
+it in the desktop's default application. Files verifies the download and
+hands the application a private read-only copy with the original filename.
+Use **取消打开** in the footer to stop preparing the copy. The session runtime
+directory retains up to 128 opened copies, each at most 64 MiB, for the
+desktop login. Use **下载选中文件…** to keep a file in a local folder.
+
 Select a regular file and press **Space** or choose **预览** for a quick
 preview of UTF‑8 text, static PNG, or JPEG. Text previews show the first
 128 KiB and indicate when more content is available. Long lines scroll

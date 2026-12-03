@@ -1031,12 +1031,14 @@ fn row_commands(
 ) -> Vec<Vec<ContextCommand>> {
     let mut sections = Vec::new();
     let mut transfer = Vec::new();
-    match single {
-        Some(RemoteEntryKind::Directory | RemoteEntryKind::Symlink) => {
-            transfer.push(("open-selection", "打开"));
-        }
-        Some(RemoteEntryKind::File) => transfer.push(("quick-preview", "快速预览")),
-        _ => {}
+    if matches!(
+        single,
+        Some(RemoteEntryKind::Directory | RemoteEntryKind::File | RemoteEntryKind::Symlink)
+    ) {
+        transfer.push(("open-selection", "打开"));
+    }
+    if single == Some(RemoteEntryKind::File) {
+        transfer.push(("quick-preview", "快速预览"));
     }
     if download {
         transfer.push(("remote-download-selection", "下载到…"));
@@ -1225,6 +1227,7 @@ mod tests {
         assert_eq!(
             names(row_commands(Some(RemoteEntryKind::File), true, true)),
             [
+                "open-selection",
                 "quick-preview",
                 "remote-download-selection",
                 "copy-file",
@@ -1379,12 +1382,24 @@ mod tests {
             let previewed = previewed.clone();
             move |_, _| previewed.set(previewed.get() + 1)
         });
+        let opened = Rc::new(RefCell::new(None));
+        let open = gio::SimpleAction::new("open-selection", None);
+        open.connect_activate({
+            let (view, opened) = (Rc::downgrade(&view), opened.clone());
+            move |_, _| {
+                opened.replace(
+                    view.upgrade()
+                        .and_then(|view| view.selected().map(|entry| entry.name)),
+                );
+            }
+        });
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&copy);
         actions.add_action(&rename);
         actions.add_action(&preview);
+        actions.add_action(&open);
         window.insert_action_group("win", Some(&actions));
-        let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
+        let wanted = OsString::from_vec(b"first-row-\xff\n".to_vec());
         view.set_entries(listing(&wanted, false), false);
         window.present();
         view.focus();
@@ -1434,6 +1449,12 @@ mod tests {
         assert_eq!(renamed.get(), 1);
         assert!(!popup.is_visible());
         let popup = show();
+        popup
+            .activate_action("remote-menu.open-selection", None)
+            .unwrap();
+        assert_eq!(opened.borrow().as_deref(), Some(wanted.as_os_str()));
+        assert!(!popup.is_visible());
+        let popup = show();
         view.set_show_hidden(true);
         assert!(!popup.is_visible());
         assert!(popup.menu_model().is_none());
@@ -1444,6 +1465,11 @@ mod tests {
         );
         assert_eq!(copied.get(), 1);
         assert!(popup.activate_action("remote-menu.rename", None).is_err());
+        assert!(
+            popup
+                .activate_action("remote-menu.open-selection", None)
+                .is_err()
+        );
         assert_eq!(renamed.get(), 1);
 
         until(|| item().and_then(|item| view.context_row(&item)).is_some());

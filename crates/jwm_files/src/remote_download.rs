@@ -1,5 +1,6 @@
 //! Private staging and no-replace local publication shared by remote providers.
 
+use crate::{remote_location::RemoteLocation, remote_transfer::Progress};
 use gtk4::{gio, prelude::*};
 use jwm_file_core::{
     Cancellation, CopyDestination, DurableCopyEvidence, FileIdentity, StagedRegularFile,
@@ -13,22 +14,55 @@ use std::{
 pub(super) struct Target {
     path: PathBuf,
     parent: Option<FileIdentity>,
+    limit: Option<u64>,
 }
 
 impl Target {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { path, parent: None }
+        Self {
+            path,
+            parent: None,
+            limit: None,
+        }
     }
 
     pub(super) fn observed(path: PathBuf, parent: FileIdentity) -> Self {
         Self {
-            path,
             parent: Some(parent),
+            ..Self::new(path)
         }
+    }
+
+    pub(super) fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub(super) fn check_length(&self, bytes: u64) -> Result<(), String> {
+        if self.limit.is_some_and(|limit| bytes > limit) {
+            return Err("文件超出直接打开的大小上限，请使用下载。".into());
+        }
+        Ok(())
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+pub(super) async fn download(
+    source: &RemoteLocation,
+    target: &Target,
+    cancel: &gio::Cancellable,
+    progress: &Progress,
+) -> Result<(), String> {
+    match source {
+        RemoteLocation::Sftp { .. } => {
+            crate::remote_ssh::download(&source.uri(), target, cancel, progress).await
+        }
+        RemoteLocation::Docker(location) => {
+            crate::remote_docker::download(location, target, cancel, progress).await
+        }
     }
 }
 

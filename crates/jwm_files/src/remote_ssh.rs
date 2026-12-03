@@ -243,10 +243,14 @@ fn download_on_worker(
     let (stage, file, transferred) = with_regular_reader(uri, cancel, |reader| {
         let reader = reader.with_unknown_zero_size();
         if let Some(size) = reader.size {
+            destination.check_length(size)?;
             progress.set_total(size);
         }
         let (stage, mut file) = remote_download::staged_file(destination)?;
+        let mut written = 0;
         let transferred = reader.transfer(None, |chunk| {
+            written += chunk.len() as u64;
+            destination.check_length(written)?;
             file.write_all(chunk).map_err(|error| error.to_string())?;
             progress.advance(chunk.len() as u64);
             Ok(())
@@ -1331,6 +1335,17 @@ mod tests {
         });
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+
+        let destination = fixture.0.join("bounded");
+        let target = Target::new(destination.clone()).with_limit(bytes.len() as u64 - 1);
+        let progress = Progress::new(None);
+        assert!(
+            download_on_worker(&uri(&source), &target, &gio::Cancellable::new(), &progress)
+                .unwrap_err()
+                .contains("大小上限")
+        );
+        assert_eq!(progress.snapshot(), (0, None));
+        assert!(!destination.exists());
     }
 
     #[test]

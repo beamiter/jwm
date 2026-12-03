@@ -84,6 +84,8 @@ mod remote_docker;
 mod remote_download;
 mod remote_download_ui;
 mod remote_location;
+mod remote_open;
+mod remote_open_storage;
 mod remote_preview_ui;
 mod remote_rename;
 mod remote_row_model;
@@ -191,6 +193,7 @@ struct Browser {
     pending: Option<(ScanId, Destination)>,
     remote_pending: Option<gio::Cancellable>,
     remote_view: Rc<remote_view::RemoteView>,
+    remote_opener: Rc<remote_open::Opener>,
     show_hidden: bool,
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
@@ -215,6 +218,7 @@ struct Browser {
 
 impl Browser {
     fn cancel_remote(&mut self) {
+        self.remote_opener.cancel();
         if let Some(cancel) = self.remote_pending.take() {
             cancel.cancel();
             self.remote_view.set_loading(false);
@@ -1987,6 +1991,7 @@ fn open_window_for_tabs(
         tabs: initial_tabs,
         pending: initial_scan.map(|id| (id, initial_destination)),
         remote_pending: None,
+        remote_opener: remote_open::Opener::install(&window, &footer, &status),
         remote_view,
         show_hidden: initial_show_hidden,
         order: initial_view.order,
