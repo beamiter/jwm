@@ -1,0 +1,7 @@
+Server listening on 127.0.0.1 port 38463.
+Connection closed by 127.0.0.1 port 58166
+Accepted publickey for runner from 127.0.0.1 port 58180 ssh2: ED25519 SHA256:5l0XHk5tJnZ3vpQkpWmJijsj8TfjgXLEuOEmNsPrI6g
+Received disconnect from 127.0.0.1 port 58180:11: disconnected by user
+Disconnected from user runner 127.0.0.1 port 58180
+Accepted publickey for runner from 127.0.0.1 port 58182 ssh2: ED25519 SHA256:5l0XHk5tJnZ3vpQkpWmJijsj8TfjgXLEuOEmNsPrI6g
+Received signal 15; terminating.

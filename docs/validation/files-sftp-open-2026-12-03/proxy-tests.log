@@ -1,0 +1,13 @@
+test_blocked_send_has_one_chunk_and_cancels (__main__.PolicyTests.test_blocked_send_has_one_chunk_and_cancels) ... ok
+test_disconnect_exact_boundary (__main__.PolicyTests.test_disconnect_exact_boundary) ... ok
+test_exact_forward_and_delay_accounting (__main__.PolicyTests.test_exact_forward_and_delay_accounting) ... ok
+test_pause_occurs_at_exact_boundary_once (__main__.PolicyTests.test_pause_occurs_at_exact_boundary_once) ... ok
+test_stopped_reader_cancels_without_read_ahead (__main__.PolicyTests.test_stopped_reader_cancels_without_read_ahead) ... ok
+test_validation (__main__.PolicyTests.test_validation) ... ok
+test_bidirectional_byte_exact_and_half_close (__main__.TransportTests.test_bidirectional_byte_exact_and_half_close) ... ok
+test_shutdown_stopped_reader (__main__.TransportTests.test_shutdown_stopped_reader) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.029s
+
+OK

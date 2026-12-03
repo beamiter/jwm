@@ -1,0 +1,15 @@
+{
+  "path": "/tmp/jwmsftp-7o7m1trf/launcher-control.txt",
+  "name": "launcher-control.txt",
+  "bytes": 41,
+  "sha256": "ece0ef1bfca4d71d033b499aa6848cb8e2d30f179753b38b68fcda0e01ddf28c",
+  "mode": 420,
+  "uid": 1001,
+  "nlink": 1,
+  "regular": true,
+  "symlink": false,
+  "parent_mode": 448,
+  "parent_uid": 1001,
+  "event_id": "25q2lvzw",
+  "handler_pid": 9010
+}

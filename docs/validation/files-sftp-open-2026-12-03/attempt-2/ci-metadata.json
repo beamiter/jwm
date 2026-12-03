@@ -1,0 +1,14 @@
+{
+  "source_commit": "0fa5d9e2c8886c264af334c1f33ba9d3e1db697d",
+  "run_id": 47105352394,
+  "job_id": 144249586732,
+  "conclusion": "failure",
+  "artifact_id": 15718479408,
+  "artifact_sha256": "e1ded20fcd3422ff502d0041660f4c0bb8fbf742a030f23f5909e3dd98405a70",
+  "run_url": "https://github.com/beamiter/jwm/actions/runs/47105352394",
+  "observed_cases": {
+    "open": "passed",
+    "cancel": "failed before native cancellation action: AT-SPI GrabFocus error",
+    "disconnect": "passed"
+  }
+}

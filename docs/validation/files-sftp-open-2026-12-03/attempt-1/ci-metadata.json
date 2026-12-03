@@ -1,0 +1,19 @@
+{
+  "source_commit": "1e44b5b903ebebc215f5150b5566a238e74862b3",
+  "run_id": 47100868452,
+  "job_id": 144233957406,
+  "run_url": "https://github.com/beamiter/jwm/actions/runs/47100868452",
+  "conclusion": "failure",
+  "artifact_id": 15718070812,
+  "artifact_url": "https://github.com/beamiter/jwm/actions/runs/47100868452/artifacts/15718070812",
+  "artifact_sha256": "acd4132e3d5205d3ef718cae503e98b30e1e9da1588fd495123f885d58f3558d",
+  "observed_passes": [
+    "Rust1.92 rustfmt/clippy",
+    "19 oracle tests",
+    "8 TCP proxy tests",
+    "7 remote_open_storage Rust tests",
+    "existing native SFTP document open",
+    "existing native SFTP no-overwrite upload"
+  ],
+  "new_native_cases": "all failed before document activation; no cancellation/disconnect pass claimed"
+}

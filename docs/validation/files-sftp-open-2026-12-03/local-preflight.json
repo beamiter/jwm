@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "sftp-native-preflight",
+  "result": "blocked",
+  "missing": [
+    "sudo",
+    "xvfb-run",
+    "Xvfb",
+    "xdotool",
+    "executable Files binary (--binary)",
+    "system Python GI / AT-SPI 2.0",
+    "disposable GitHub Actions runner (GITHUB_ACTIONS=true)"
+  ],
+  "native_cases_executed": 0
+}
