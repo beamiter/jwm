@@ -1610,6 +1610,15 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     assert!(query.grab_focus());
     assert!(query.text().is_empty());
     assert!(results.row_at_index(0).is_none());
+    let preedit = Rc::new(RefCell::new(Vec::new()));
+    if shortcut_flow {
+        let text = descendants(query.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Text>().ok())
+            .expect("GTK entry's editable text widget");
+        let observed = preedit.clone();
+        text.connect_preedit_changed(move |_, value| observed.borrow_mut().push(value.to_owned()));
+    }
     fs::write(receipt.join("ready"), b"").unwrap();
 
     let count = crate::index_search_ui::test_submitted_query_count;
@@ -1626,13 +1635,18 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
                 assert!(query.text().is_empty());
                 assert!(results.row_at_index(0).is_none());
                 assert_eq!(count(), 0);
+                let preedit = preedit.borrow();
                 receipt.join("escape-delivered").is_file()
+                    && preedit.iter().any(|value| value == "ni hao")
+                    && preedit.last().is_some_and(String::is_empty)
             },
-            "real Escape cleared Fcitx preedit without searching or closing the panel",
+            "real Escape cleared GTK preedit without searching or closing the panel",
         );
-        assert!(gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
-            focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
-        }));
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+                focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+            })
+        );
         assert!(read_preview().is_empty());
         fs::write(receipt.join("escape-checked"), b"").unwrap();
     }

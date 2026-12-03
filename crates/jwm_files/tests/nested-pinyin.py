@@ -308,35 +308,42 @@ def run(args, out, report):
                 require(cmd("xdotool", "getwindowfocus", "-f") == xid, "outer input focus changed")
                 cmd("xdotool", "key", "--delay", "80", *keys)
 
-            def preedit_done(trace, predicate):
-                pending = None
+            def preedit_done(trace, predicate, *, exact_object=None, allow_initial_empty=False):
+                pending = {}
                 for oid, name, params in re.findall(
                         r"zwp_text_input_v3@(\d+)\.(preedit_string|done)\(([^\n]*)\)", trace):
+                    if exact_object is not None and oid != exact_object:
+                        continue
                     if name == "preedit_string":
-                        pending = oid if predicate(params.split(",", 1)[0]) else None
-                    elif pending == oid:
-                        return True
-                return False
+                        pending[oid] = params.split(",", 1)[0]
+                    else:
+                        # text-input-v3 resets pending preedit after each done,
+                        # so a new done with no preedit event clears the text.
+                        field = pending.pop(oid, '""' if allow_initial_empty else None)
+                        if predicate(field):
+                            return oid
+                return None
 
             def compose_pinyin():
                 fl, nl = len(read(fcitx_log)), len(read(files_log))
                 key("n", "i", "h", "a", "o")
                 wait(lambda: grabbed_presses(read(fcitx_log)[fl:]) == KEYS,
                      "real outer keys did not reach Fcitx grab exactly once")
-                wait(lambda: preedit_done(read(files_log)[nl:], lambda value: value == '"ni hao"'),
-                     "GTK did not receive complete 'ni hao' preedit")
+                active = wait(lambda: preedit_done(read(files_log)[nl:], lambda value: value == '"ni hao"'),
+                              "GTK did not receive complete 'ni hao' preedit")
                 require(not events(read(files_log)[nl:], "zwp_text_input_v3", "commit_string"),
                         "text committed without candidate selection")
-                return fl, nl
+                return fl, nl, active
 
-            fl, nl = compose_pinyin()
+            fl, nl, active = compose_pinyin()
             if args.shortcuts:
                 report["phase"] = "escape-cancels-preedit"
                 save()
                 preedit_end = len(read(files_log))
                 key("Escape")
                 wait(lambda: preedit_done(read(files_log)[preedit_end:],
-                                          lambda value: value in ('""', "nil", "null", "(null)")),
+                                          lambda value: value in ('""', "nil", "null", "(null)"),
+                                          exact_object=active, allow_initial_empty=True),
                      "GTK did not receive a cleared preedit after Escape")
                 require(grabbed_presses(read(fcitx_log)[fl:]) == KEYS + [1],
                         "one real Escape must reach Fcitx's keyboard grab")
@@ -347,7 +354,7 @@ def run(args, out, report):
                 (receipt / "escape-delivered").touch(exist_ok=False)
                 wait(lambda: (receipt / "escape-checked").is_file() and files.poll() is None,
                      "Files did not retain entry focus and remain query-free after Escape")
-                fl, nl = compose_pinyin()
+                fl, nl, _ = compose_pinyin()
 
             report["phase"] = "candidate-commit-no-query"
             save()
