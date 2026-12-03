@@ -415,9 +415,12 @@ pilot passes.
 `audit-search-benchmark.py` independently checks original receipts, manifest
 bindings, timing arithmetic, task actions, actual opened content, and referenced
 PNG/accessibility-tree hashes. Optional `--ocr` checks the saved pixels with
-Tesseract English; it does not run inside the task clock. OCR ambiguities
-require inspection of the original image or lossless cropped region and do
-not silently change application outcomes. Zero successful observations is an
+Tesseract English outside the task clock. If whole-frame OCR misses a Nautilus
+result path, Pillow and Tesseract retry on the pixels within each result row.
+The retry requires the complete expected directory for each required row and
+records the source hashes, crop coordinates and the derived PNG and OCR text.
+Unresolved ambiguities require inspection of the original image. Application
+outcomes remain as recorded. Zero successful observations is an
 explicit non-successful audit result. A formal comparison needs both the
 statistical qualification and reviewed visual evidence.
 

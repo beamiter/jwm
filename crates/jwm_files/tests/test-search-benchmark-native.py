@@ -177,5 +177,90 @@ class IndependentReuseAudit(unittest.TestCase):
         self.assertEqual(["jwm-reused-search-state-invalid"], [error["code"] for error in report["evidence_errors"]])
 
 
+class IndependentResultCropAudit(unittest.TestCase):
+    def setUp(self):
+        self.tree = surface()
+        for row_id, target in ((1, ALPHA), (3, BETA)):
+            row, label = self.tree["nodes"][row_id:row_id + 2]
+            row.update(role="table row", name=target.rsplit("/", 1)[1])
+            directory = target.rsplit("/", 1)[0] + "/"
+            label.update(name=directory, text=directory)
+
+    def crops(self, kind="first-and-both"):
+        return AUDIT.nautilus_result_crops(self.tree, (1600, 1000), (ALPHA, BETA), kind)
+
+    def test_crop_stays_inside_its_accessible_result_row(self):
+        crops = self.crops()
+        self.assertEqual([1, 3], [crop["row_id"] for crop in crops])
+        self.assertEqual([[18, 116, 672, 138], [18, 148, 672, 170]],
+                         [crop["source_crop_ltrb"] for crop in crops])
+        self.tree["nodes"][2]["bounds"][1] += 6
+        self.assertEqual(141, self.crops()[0]["source_crop_ltrb"][3])
+
+    def test_crop_rejects_invalid_overlapping_or_ambiguous_geometry(self):
+        original = copy.deepcopy(self.tree)
+        for node_id, changes in (
+            (2, {"bounds": [18, 113, 0, 0]}),
+            (2, {"bounds": [18, 113, 1800, 20]}),
+            (2, {"visible": False}),
+            (2, {"parent": 2}),
+            (3, {"bounds": [18, 135, 658, 38]}),
+            (3, {"name": "unrelated.txt"}),
+            (5, {"name": "projects/alpha/records/", "text": "projects/alpha/records/"}),
+        ):
+            with self.subTest(node=node_id, changes=changes):
+                self.tree = copy.deepcopy(original)
+                self.tree["nodes"][node_id].update(changes)
+                self.assertEqual([], self.crops())
+        self.tree = original
+        self.tree["coordinate_context"]["screen_bounds"][2] = 800
+        self.assertEqual([], self.crops())
+
+    def test_first_can_crop_one_result_but_both_requires_two(self):
+        self.tree["nodes"][4]["showing"] = False
+        self.assertEqual(1, len(self.crops("first")))
+        self.assertEqual([], self.crops())
+
+    def test_fallback_requires_exact_pixel_text_from_each_cropped_row(self):
+        crops = self.crops()
+        frame = {"kind": "first-and-both", "ocr_key": "source", "tree_sha256": "original-tree",
+                 "result_path_ocr_crops": crops}
+        raw = {"source": {"returncode": 0, "text": "projects/beta/records/",
+                          "ocr_text_file": "ocr/source.txt"}}
+        report = {"frames": [frame], "ocr_checks": [], "evidence_errors": []}
+        jobs = AUDIT.crop_jobs_for_result_misses([report], raw, {"source": Path("image.png")})
+        self.assertEqual(2, len(jobs))
+        for alpha_text, beta_text, expected in (
+            ("projects/alpha/records/", "projects/beta/records/", "ocr_supported"),
+            ("", "projects/beta/records/", "needs_manual_review"),
+            ("alpha", "projects/beta/records/", "needs_manual_review"),
+            ("projects/alpha/records", "projects/beta/records/", "needs_manual_review"),
+            ("projects/beta/records/", "projects/alpha/records/", "needs_manual_review"),
+        ):
+            with self.subTest(alpha=alpha_text, beta=beta_text):
+                report["ocr_checks"] = []
+                results = {crop["ocr_key"]: {"returncode": 0, "text": value}
+                           for crop, value in zip(crops, (alpha_text, beta_text))}
+                AUDIT.apply_ocr(report, raw, results)
+                self.assertEqual(expected, report["visual_review"])
+                check = report["ocr_checks"][0]
+                self.assertEqual("ocr/source.txt", check["ocr_text_file"])
+                self.assertFalse(check["checks"]["contains_alpha"])
+                self.assertEqual("original-tree", check["result_path_crop_ocr"]["tree_sha256"])
+
+    def test_raw_crops_never_replace_opened_payload_check(self):
+        crops = [{**crop, "ocr_key": str(index)} for index, crop in enumerate(self.crops())]
+        frame = {"kind": "opened", "ocr_key": "source", "tree_sha256": "original-tree",
+                 "result_path_ocr_crops": crops}
+        raw = {"source": {"returncode": 0, "text": "alpha-proof-470", "ocr_text_file": "ocr/source.txt"}}
+        report = {"frames": [frame], "ocr_checks": [], "evidence_errors": [],
+                  "expected_content": "alpha-proof-4701"}
+        self.assertEqual({}, AUDIT.crop_jobs_for_result_misses([report], raw, {"source": Path("image.png")}))
+        results = {crop["ocr_key"]: {"returncode": 0, "text": crop["target_directory"]} for crop in crops}
+        AUDIT.apply_ocr(report, raw, results)
+        self.assertEqual("needs_manual_review", report["visual_review"])
+        self.assertNotIn("result_path_crop_ocr", report["ocr_checks"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,14 +23,18 @@ error-rate or percentile calculations.
 Use --ocr to additionally run local Tesseract English OCR on each unique PNG.
 The first frame must contain alpha or beta, the both-results frame both, and
 the opened frame its complete manifest payload (alpha-proof-4701 or
-beta-proof-7193). Raw OCR text is preserved. An OCR miss means
+beta-proof-7193). If whole-frame OCR misses a Nautilus result path, try OCR on
+row-bounded crops from its original PNG using the verified accessibility
+geometry. Each required crop must yield the complete expected directory.
+Raw OCR text, processed crops and their provenance are preserved. An OCR miss means
 needs_manual_review, never an application failure; inspect the original PNG.
 OCR is a post-hoc evidence check, not physical monitor presentation timing or
 proof that every path was unclipped. Without --ocr, visual review is explicitly
 not_performed even when structural checks pass. No GUI or network is used.
 
 Requires Python 3.9+ and the adjacent summarize-search-trials.py. With --ocr,
-Tesseract and its eng trained data are also needed. All native records and their
+Tesseract and its eng trained data are needed, plus Pillow for the Nautilus
+cropped retry. All native records and their
 available capture chains are checked; successful observations additionally need
 all three endpoints and a verified open. Other outcomes retain their original
 classification. Warmups are checked but excluded from successful-observation
@@ -58,6 +62,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+from io import BytesIO
 import json
 import math
 import os
@@ -83,6 +88,7 @@ RESET_QUERY = 'jwm-benchmark-absent-reset'
 ACTION_EVENTS = ('xtest-action', 'launch-controlled-viewer')
 METRIC_FRAMES = (('first_correct_ms', 'first'), ('both_correct_ms', 'both'),
                  ('verified_open_ms', 'opened'))
+RESULT_FRAME_KINDS = ('first', 'both', 'first-and-both')
 
 
 class AuditArgumentParser(argparse.ArgumentParser):
@@ -197,6 +203,8 @@ def validate_original_row(report, row, directory, manifests, validator):
             raise ValueError('canonical validator result is ' + str(result))
         if report['claimed_success']:
             report['expected_content'] = manifest['target_paths'][row['expected_target']]['content']
+            if row.get('app') == 'Nautilus':
+                report['expected_result_paths'] = sorted(targets)
             config_path = contained_file(directory, 'worker-config.json')
             config = parse_json(config_path.read_text(encoding='utf-8'))
             scope = config.get('scope_root')
@@ -770,6 +778,11 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
                 if list(dimensions) != [event.get('width'), event.get('height')]:
                     problem(report, 'capture-dimensions-mismatch', {'screenshot': name, 'png': dimensions,
                                                                     'receipt': [event.get('width'), event.get('height')]})
+                elif tree is not None and report.get('expected_result_paths') and not warmup \
+                        and kind in RESULT_FRAME_KINDS:
+                    crops = nautilus_result_crops(tree, dimensions, report['expected_result_paths'], kind)
+                    if crops:
+                        frame.update(result_path_ocr_crops=crops, tree_sha256=event['tree_sha256'])
             except (OSError, ValueError) as error:
                 problem(report, 'invalid-png', {'screenshot': name, 'reason': str(error)})
             if kind:
@@ -903,18 +916,80 @@ def audit_trial(row, directory, artifact_root, viewer_cache, ocr_jobs, manifests
     return report
 
 
-def ocr_one(image_hash, image_path, output, tesseract, timeout):
-    stem = output / image_hash
-    argv = [str(tesseract), str(image_path), str(stem), '-l', 'eng', '--psm', '11']
+def nautilus_result_crops(tree, dimensions, targets, kind):
+    """Locate each exact target directory inside its own visible result row."""
+    context = tree.get('coordinate_context', {})
+    if not isinstance(context, dict) or context.get('screen_bounds') != [0, 0, *dimensions]:
+        return []
+    nodes = tree.get('nodes', [])
+    if not isinstance(nodes, list):
+        return []
+    by_id = {node['id']: node for node in nodes if isinstance(node, dict) and integer(node.get('id'))}
+    if len(by_id) != len(nodes):
+        return []
+    width, height = dimensions
+
+    def visible_bounds(node):
+        box = node.get('bounds')
+        if node.get('showing') is not True or node.get('visible') is not True \
+                or not isinstance(box, list) or len(box) != 4 or not all(integer(v) for v in box):
+            return None
+        x, y, w, h = box
+        return box if w > 4 and h > 4 and x + w <= width and y + h <= height else None
+
+    crops = []
+    for target in targets:
+        parent_path, basename = target.rsplit('/', 1)
+        directory = parent_path + '/'
+        labels = [node for node in by_id.values() if node.get('role') == 'label'
+                  and node.get('showing') is True and node.get('name') == node.get('text') == directory]
+        if not labels and kind == 'first':
+            continue
+        if len(labels) != 1:
+            return []
+        label = labels[0]
+        ancestor, visited = label, set()
+        while ancestor.get('role') != 'table row':
+            parent = ancestor.get('parent')
+            if not integer(parent) or parent in visited or parent not in by_id:
+                return []
+            visited.add(parent)
+            ancestor = by_id[parent]
+        label_box, row_box = visible_bounds(label), visible_bounds(ancestor)
+        if not label_box or not row_box or ancestor.get('name') != basename:
+            return []
+        x, y, w, h = label_box
+        rx, ry, rw, rh = row_box
+        if not (rx <= x < x + w <= rx + rw and ry <= y < y + h <= ry + rh):
+            return []
+        # GTK draws the sublabel a few pixels below its accessibility box.
+        # Exclude the preceding filename's descenders and keep this crop in its own row.
+        box = [x, y + 3, x + w, min(y + h + 5, ry + rh)]
+        crops.append({'target_directory': directory, 'path_label_id': label['id'],
+                      'path_label_bounds': label_box, 'row_id': ancestor['id'],
+                      'row_bounds': row_box, 'source_crop_ltrb': box})
+    if len(crops) == 2:
+        a, b = (item['row_bounds'] for item in crops)
+        if max(a[0], b[0]) < min(a[0] + a[2], b[0] + b[2]) \
+                and max(a[1], b[1]) < min(a[1] + a[3], b[1] + b[3]):
+            return []
+    return crops
+
+
+def ocr_one(key, image_path, output, tesseract, timeout, *, psm=11, provenance=None):
+    stem = output / key
+    argv = [str(tesseract), str(image_path), str(stem), '-l', 'eng', '--psm', str(psm)]
     environment = dict(os.environ)
     environment['OMP_THREAD_LIMIT'] = '1'
     started = time.monotonic()
-    result = {'image_sha256': image_hash, 'source': str(image_path), 'argv': argv,
-              'ocr_text_file': 'ocr/' + image_hash + '.txt'}
+    result = {'image_sha256': provenance['processed_png_sha256'] if provenance else key,
+              'source': str(image_path), 'argv': argv, 'ocr_text_file': 'ocr/' + key + '.txt'}
+    if provenance:
+        result['provenance'] = provenance
     try:
         process = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=environment)
-        result.update(returncode=process.returncode, stderr_file='ocr/' + image_hash + '.stderr.txt')
-        (output / (image_hash + '.stderr.txt')).write_text(process.stderr, encoding='utf-8')
+        result.update(returncode=process.returncode, stderr_file='ocr/' + key + '.stderr.txt')
+        (output / (key + '.stderr.txt')).write_text(process.stderr, encoding='utf-8')
     except (OSError, subprocess.TimeoutExpired) as error:
         result.update(returncode=None, error=str(error))
     text_path = stem.with_suffix('.txt')
@@ -926,7 +1001,68 @@ def ocr_one(image_hash, image_path, output, tesseract, timeout):
     return result
 
 
-def apply_ocr(report, results):
+def result_token_checks(text, kind):
+    alpha = re.search(r'\balpha\b', text, re.IGNORECASE) is not None
+    beta = re.search(r'\bbeta\b', text, re.IGNORECASE) is not None
+    checks = dict(contains_alpha=alpha, contains_beta=beta)
+    if kind in ('first', 'first-and-both'):
+        checks['first_target_token_visible'] = alpha or beta
+    if kind in ('both', 'first-and-both'):
+        checks['both_target_tokens_visible'] = alpha and beta
+    return checks
+
+
+def nautilus_crop_ocr(key, image_hash, image_path, box, output, tesseract, timeout):
+    from PIL import Image, ImageChops, ImageOps
+
+    source = image_path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != image_hash:
+        raise ValueError('original PNG changed after structural verification')
+    with Image.open(BytesIO(source)) as image:
+        gray = image.crop(tuple(box)).convert('L')
+    counts = gray.histogram()
+    background = counts.index(max(counts))
+    difference = ImageChops.difference(gray, Image.new('L', gray.size, background))
+    ink = difference.point(lambda value: 255 if value >= 12 else 0).getbbox()
+    if ink is None:
+        raise ValueError('result crop has no text contrast')
+    # Trim blank sides without overriding any glyph pixels or selecting expected text.
+    left, right = max(0, ink[0] - 4), min(gray.width, ink[2] + 4)
+    contrast = ImageOps.autocontrast(gray.crop((left, 0, right, gray.height)))
+    enlarged = contrast.resize((contrast.width * 3, contrast.height * 3), Image.Resampling.LANCZOS)
+    derived = output / (key + '.png')
+    ImageOps.expand(enlarged, border=16, fill=255).save(derived)
+    provenance = {'original_png': str(image_path), 'original_png_sha256': image_hash,
+                  'source_crop_ltrb': box, 'grayscale_trimmed_x_range': [left, right],
+                  'preprocessing': 'grayscale, horizontal blank trim, autocontrast, Lanczos 3x, white border 16px',
+                  'processed_png': 'ocr/' + derived.name, 'processed_png_sha256': file_sha(derived)}
+    return ocr_one(key, derived, output, tesseract, timeout, psm=7, provenance=provenance)
+
+
+def crop_jobs_for_result_misses(reports, results, original_jobs):
+    jobs = {}
+    for report in reports:
+        if report['evidence_errors']:
+            continue
+        for frame in report['frames']:
+            crops = frame.get('result_path_ocr_crops')
+            image_hash = frame.get('ocr_key')
+            raw = results.get(image_hash, {})
+            if frame['kind'] not in RESULT_FRAME_KINDS or not crops or raw.get('returncode') != 0:
+                continue
+            checks = result_token_checks(raw['text'], frame['kind'])
+            if all(value for key, value in checks.items() if key.endswith('_visible')):
+                continue
+            for crop in crops:
+                box = crop['source_crop_ltrb']
+                key = hashlib.sha256(json.dumps([image_hash, box]).encode()).hexdigest()
+                jobs.setdefault(key, (image_hash, original_jobs[image_hash], box))
+                crop['ocr_key'] = key
+    return jobs
+
+
+def apply_ocr(report, results, crop_results=None):
+    crop_results = crop_results or {}
     expected_payload = str(report.get('expected_content', '')).strip() or None
     for frame in report['frames']:
         kind = frame['kind']
@@ -940,13 +1076,7 @@ def apply_ocr(report, results):
             check['reason'] = 'OCR unavailable, image missing, or OCR command failed'
         else:
             text = result['text']
-            alpha = re.search(r'\balpha\b', text, re.IGNORECASE) is not None
-            beta = re.search(r'\bbeta\b', text, re.IGNORECASE) is not None
-            check['checks'].update(contains_alpha=alpha, contains_beta=beta)
-            if kind in ('first', 'first-and-both'):
-                check['checks']['first_target_token_visible'] = alpha or beta
-            if kind in ('both', 'first-and-both'):
-                check['checks']['both_target_tokens_visible'] = alpha and beta
+            check['checks'].update(result_token_checks(text, kind))
             if kind == 'opened':
                 check['expected_payload'] = expected_payload
                 pattern = None
@@ -959,7 +1089,21 @@ def apply_ocr(report, results):
             if required and all(required):
                 check['status'] = 'ocr_supported'
             else:
-                check['reason'] = 'Expected text was not recovered exactly enough by English OCR; inspect the original screenshot'
+                attempts = []
+                if kind in RESULT_FRAME_KINDS:
+                    for crop in frame.get('result_path_ocr_crops', []):
+                        result = crop_results.get(crop.get('ocr_key'))
+                        if result:
+                            exact = result.get('returncode') == 0 and result['text'].strip() == crop['target_directory']
+                            attempts.append({**crop, **{k: v for k, v in result.items() if k != 'text'},
+                                             'complete_expected_directory_visible': exact})
+                if attempts:
+                    check['result_path_crop_ocr'] = {'tree_sha256': frame['tree_sha256'], 'attempts': attempts}
+                exact_count = sum(attempt['complete_expected_directory_visible'] for attempt in attempts)
+                if (kind == 'first' and exact_count >= 1) or (kind in ('both', 'first-and-both') and exact_count == 2):
+                    check.update(status='ocr_supported', ocr_support='exact-directory-crops')
+                else:
+                    check['reason'] = 'Expected text was not recovered exactly enough by English OCR; inspect the original screenshot'
             if '…' in text or re.search(r'\.{3,}', text):
                 check['ellipsis_suspected'] = True
         report['ocr_checks'].append(check)
@@ -968,11 +1112,11 @@ def apply_ocr(report, results):
                               else 'needs_manual_review')
 
 
-def finalize_report(report, ocr_requested, results):
+def finalize_report(report, ocr_requested, results, crop_results=None):
     report['structural_evidence_consistent'] = not report['evidence_errors']
     report['visual_review'] = 'not_performed'
     if report.get('claimed_success') and not report.get('warmup_excluded') and ocr_requested:
-        apply_ocr(report, results)
+        apply_ocr(report, results, crop_results)
     if report['evidence_errors']:
         report['status'] = 'evidence_inconsistent'
     elif report.get('warmup_excluded'):
@@ -1040,7 +1184,8 @@ def main():
                  'Structural checks do not prove isolation, authentic input generation, physical monitor presentation, or every pixel.',
                  'OCR is optional. An OCR miss requires manual inspection and never changes an application outcome.',
                  'Positive OCR tokens do not certify unclipped paths, the absence of occlusion, or a performance ranking.',
-                 'Shared first-and-both frames and identical PNG bytes are OCRed once; references are checked independently.',
+                 'Whole-frame OCR is shared by identical PNG bytes; references are checked independently.',
+                 'A Nautilus result token miss can retry using nonoverlapping, SHA-verified result geometry and exact directory OCR.',
                  'Failed/unsupported/not-run records retain their original classification; their available hashes are checked.',
                  'Warmups and non-native worker profiles never count as successful native observations.',
                  'Formal counts require current timing v3 and formal source phase; legacy methods, pilot, diagnostic and warmup records cannot increase them.',
@@ -1124,7 +1269,7 @@ def main():
                       'formal_successful_observations_reported': len(successes),
                       'successes_by_source_phase': dict(Counter(item['source_phase'] for item in all_successes)),
                       'unique_pngs_for_optional_ocr': len(ocr_jobs)}), flush=True)
-    results = {}
+    results, crop_results = {}, {}
     if args.ocr:
         with ThreadPoolExecutor(max_workers=args.workers) as executor:
             futures = {executor.submit(ocr_one, key, source, ocr_output, args.tesseract, args.ocr_timeout): key
@@ -1137,8 +1282,17 @@ def main():
                     results[key] = {'returncode': None, 'error': str(error), 'text': ''}
                 if len(results) % 25 == 0 or len(results) == len(futures):
                     print(json.dumps({'stage': 'ocr', 'completed': len(results), 'total': len(futures)}), flush=True)
+            jobs = crop_jobs_for_result_misses(audit['trials'], results, ocr_jobs)
+            futures = {executor.submit(nautilus_crop_ocr, key, *source, ocr_output,
+                                       args.tesseract, args.ocr_timeout): key for key, source in jobs.items()}
+            for future in as_completed(futures):
+                key = futures[future]
+                try:
+                    crop_results[key] = future.result()
+                except Exception as error:
+                    crop_results[key] = {'returncode': None, 'error': str(error), 'text': ''}
     for report in audit['trials']:
-        finalize_report(report, args.ocr, results)
+        finalize_report(report, args.ocr, results, crop_results)
     counts = Counter(report['status'] for report in audit['trials'])
     success_counts = Counter(report['status'] for report in successes)
     audit['successful_observations_reported'] = len(successes)
@@ -1176,6 +1330,7 @@ def main():
     audit['audit_status_counts'] = dict(counts)
     audit['successful_observation_audit_counts'] = dict(success_counts)
     audit['unique_images_ocr_attempted'] = len(results)
+    audit['unique_result_crops_ocr_attempted'] = len(crop_results)
     audit['evidence_error_count'] = sum(len(item['evidence_errors']) for item in audit['trials'])
     audit['needs_manual_review_frames'] = [dict(trial=item['trial'], state=item['state'], **check)
                                            for item in audit['trials'] for check in item['ocr_checks']
