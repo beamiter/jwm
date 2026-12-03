@@ -1,4 +1,5 @@
 //! Exact-line edits of GTK's shared bookmark file.
+use super::BookmarkTarget;
 use gtk4::{gio, glib, prelude::*};
 use std::{
     fs::{self, File, OpenOptions},
@@ -120,23 +121,23 @@ fn read(parent: &File) -> io::Result<Option<(Vec<u8>, String)>> {
     Ok(Some((bytes, etag.to_string())))
 }
 
-fn line_path(line: &[u8]) -> Option<PathBuf> {
+fn line_target(line: &[u8]) -> Option<BookmarkTarget> {
     let uri = line.split(|byte| *byte == b' ').next()?;
     let uri = uri.strip_suffix(b"\r").unwrap_or(uri);
-    crate::native_path::local_file_uri(std::str::from_utf8(uri).ok()?, super::URI_LIMIT).ok()
+    BookmarkTarget::parse(std::str::from_utf8(uri).ok()?)
 }
 
-pub(super) fn selected(config: &Path, path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn selected(config: &Path, target: &BookmarkTarget) -> io::Result<Vec<u8>> {
     let parent = pinned_parent(config, false)?;
     let (bytes, _) = read(&parent)?.ok_or_else(|| refused("书签已移除，请刷新后重试。"))?;
     let mut matches = bytes
         .split(|byte| *byte == b'\n')
-        .filter(|line| line_path(line).as_deref() == Some(path));
+        .filter(|line| line_target(line).as_ref() == Some(target));
     let line = matches
         .next()
         .ok_or_else(|| refused("书签已移除，请刷新后重试。"))?;
     if matches.next().is_some() {
-        return Err(refused("此路径有重复书签，请先在原应用中整理。"));
+        return Err(refused("此位置有重复书签，请先在原应用中整理。"));
     }
     Ok(line.to_vec())
 }
@@ -147,8 +148,12 @@ pub(super) enum Change<'a> {
     Remove { line: &'a [u8] },
 }
 
-pub(super) fn apply(config: &Path, path: &Path, change: Change<'_>) -> io::Result<bool> {
-    if !path.is_absolute() {
+pub(super) fn apply(
+    config: &Path,
+    target: &BookmarkTarget,
+    change: Change<'_>,
+) -> io::Result<bool> {
+    if matches!(target, BookmarkTarget::Native(path) if !path.is_absolute()) {
         return Err(refused("请选择本地文件夹。"));
     }
     if let Change::Rename { label, .. } = &change
@@ -161,7 +166,7 @@ pub(super) fn apply(config: &Path, path: &Path, change: Change<'_>) -> io::Resul
     let bytes = current
         .as_ref()
         .map_or(&[][..], |(bytes, _)| bytes.as_slice());
-    let desired = transform(bytes, path, change)?;
+    let desired = transform(bytes, target, change)?;
     let Some(desired) = desired else {
         return Ok(false);
     };
@@ -259,19 +264,35 @@ fn output_file(output: &gio::FileOutputStream) -> io::Result<File> {
         .open(format!("/proc/self/fd/{fd}"))
 }
 
-fn transform(bytes: &[u8], path: &Path, change: Change<'_>) -> io::Result<Option<Vec<u8>>> {
+fn transform(
+    bytes: &[u8],
+    target: &BookmarkTarget,
+    change: Change<'_>,
+) -> io::Result<Option<Vec<u8>>> {
     let matches = bytes
         .split_inclusive(|byte| *byte == b'\n')
-        .filter(|line| line_path(line.strip_suffix(b"\n").unwrap_or(line)).as_deref() == Some(path))
+        .filter(|line| {
+            line_target(line.strip_suffix(b"\n").unwrap_or(line)).as_ref() == Some(target)
+        })
         .collect::<Vec<_>>();
     match change {
         Change::Add if !matches.is_empty() => Ok(None),
         Change::Add => {
+            let uri = match target {
+                BookmarkTarget::Native(path) => gio::File::for_path(path).uri().to_string(),
+                BookmarkTarget::Remote(location) => {
+                    let uri = location.uri();
+                    if BookmarkTarget::parse(&uri).as_ref() != Some(target) {
+                        return Err(refused("此远程地址无效或过长，无法添加到 GTK 书签。"));
+                    }
+                    uri
+                }
+            };
             let mut result = bytes.to_vec();
             if !result.is_empty() && !result.ends_with(b"\n") {
                 result.push(b'\n');
             }
-            result.extend_from_slice(gio::File::for_path(path).uri().as_bytes());
+            result.extend_from_slice(uri.as_bytes());
             result.push(b'\n');
             Ok(Some(result))
         }
@@ -314,6 +335,7 @@ fn replace_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_location::RemoteLocation;
     use std::os::unix::{
         ffi::OsStringExt,
         fs::{PermissionsExt, symlink},
@@ -341,22 +363,31 @@ mod tests {
         }
     }
 
+    fn native(path: &str) -> BookmarkTarget {
+        BookmarkTarget::Native(path.into())
+    }
+
+    fn remote(uri: &str) -> BookmarkTarget {
+        BookmarkTarget::parse(uri).unwrap()
+    }
+
     #[test]
     fn atomic_add_rename_remove_preserves_remote_and_unrelated_bytes() {
         let fixture = Fixture::new();
         let path = PathBuf::from(std::ffi::OsString::from_vec(b"/folder space%\x80".to_vec()));
-        assert!(apply(&fixture.0, &path, Change::Add).unwrap());
+        let target = BookmarkTarget::Native(path.clone());
+        assert!(apply(&fixture.0, &target, Change::Add).unwrap());
         let file = fixture.file();
         let first = fs::read(&file).unwrap();
         let tail = b"smb://nas/share Remote\r\n\xff original bytes\nfile:///untouched Other";
         fs::write(&file, [first.as_slice(), tail].concat()).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(!apply(&fixture.0, &path, Change::Add).unwrap());
-        let line = selected(&fixture.0, &path).unwrap();
+        assert!(!apply(&fixture.0, &target, Change::Add).unwrap());
+        let line = selected(&fixture.0, &target).unwrap();
         assert!(
             apply(
                 &fixture.0,
-                &path,
+                &target,
                 Change::Rename {
                     line: &line,
                     label: "新书签"
@@ -370,24 +401,24 @@ mod tests {
             bytes.starts_with(format!("{} 新书签\n", gio::File::for_path(&path).uri()).as_bytes())
         );
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
-        let line = selected(&fixture.0, &path).unwrap();
-        assert!(apply(&fixture.0, &path, Change::Remove { line: &line }).unwrap());
+        let line = selected(&fixture.0, &target).unwrap();
+        assert!(apply(&fixture.0, &target, Change::Remove { line: &line }).unwrap());
         assert_eq!(fs::read(file).unwrap(), tail);
     }
 
     #[test]
     fn rename_refuses_changed_selection_but_keeps_unrelated_later_edits() {
         let fixture = Fixture::new();
-        let path = Path::new("/chosen");
-        apply(&fixture.0, path, Change::Add).unwrap();
-        let line = selected(&fixture.0, path).unwrap();
+        let target = native("/chosen");
+        apply(&fixture.0, &target, Change::Add).unwrap();
+        let line = selected(&fixture.0, &target).unwrap();
         fs::write(
             fixture.file(),
             b"file:///chosen External rename\nfile:///elsewhere Later\n",
         )
         .unwrap();
-        assert!(apply(&fixture.0, path, Change::Remove { line: &line }).is_err());
-        let line = selected(&fixture.0, path).unwrap();
+        assert!(apply(&fixture.0, &target, Change::Remove { line: &line }).is_err());
+        let line = selected(&fixture.0, &target).unwrap();
         fs::write(
             fixture.file(),
             b"file:///chosen External rename\nfile:///elsewhere Updated\n",
@@ -395,7 +426,7 @@ mod tests {
         .unwrap();
         apply(
             &fixture.0,
-            path,
+            &target,
             Change::Rename {
                 line: &line,
                 label: "Chosen",
@@ -418,7 +449,7 @@ mod tests {
             .create(fixture.0.join("gtk-3.0"))
             .unwrap();
         symlink(&target, fixture.file()).unwrap();
-        assert!(apply(&fixture.0, Path::new("/new"), Change::Add).is_err());
+        assert!(apply(&fixture.0, &native("/new"), Change::Add).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"file:///chosen Outside\n");
         fs::remove_file(fixture.file()).unwrap();
         fs::write(
@@ -426,11 +457,11 @@ mod tests {
             b"file:///chosen First\nfile:///chosen Second\n",
         )
         .unwrap();
-        assert!(selected(&fixture.0, Path::new("/chosen")).is_err());
+        assert!(selected(&fixture.0, &native("/chosen")).is_err());
         assert!(
             apply(
                 &fixture.0,
-                Path::new("/chosen"),
+                &native("/chosen"),
                 Change::Rename {
                     line: b"file:///chosen First",
                     label: "bad\nlabel"
@@ -450,7 +481,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(apply(&fixture.0, Path::new("/new"), Change::Add).is_err());
+        assert!(apply(&fixture.0, &native("/new"), Change::Add).is_err());
     }
 
     #[test]
@@ -458,7 +489,7 @@ mod tests {
         let bytes = b"sftp://remote/keep Name\r\nfile:///chosen Old\r\nfile:///last";
         let result = transform(
             bytes,
-            Path::new("/chosen"),
+            &native("/chosen"),
             Change::Rename {
                 line: b"file:///chosen Old\r",
                 label: "New",
@@ -470,6 +501,94 @@ mod tests {
             result,
             b"sftp://remote/keep Name\r\nfile:///chosen New\r\nfile:///last"
         );
+    }
+
+    #[test]
+    fn remote_edits_preserve_bytes_and_use_typed_target_aliases() {
+        let fixture = Fixture::new();
+        let ssh = remote("sftp://alice@host/work%20tree/raw%FF%0A");
+        let docker = remote("docker://devbox/path%FF%20name");
+        assert!(apply(&fixture.0, &ssh, Change::Add).unwrap());
+        assert_eq!(
+            fs::read(fixture.file()).unwrap(),
+            b"sftp://alice@host/work%20tree/raw%FF%0A\n"
+        );
+
+        let head = b"file:///native%80 Keep\r\n\xff external bytes\n";
+        let old = b"ssh://alice@host/work%20tree/raw%ff%0A Old\r\n";
+        let tail = b"smb://nas/share Untouched";
+        fs::write(fixture.file(), [head.as_slice(), old, tail].concat()).unwrap();
+        assert!(!apply(&fixture.0, &ssh, Change::Add).unwrap());
+        let line = selected(&fixture.0, &ssh).unwrap();
+        assert_eq!(line, old.strip_suffix(b"\n").unwrap());
+        assert!(
+            apply(
+                &fixture.0,
+                &ssh,
+                Change::Rename {
+                    line: &line,
+                    label: "远程 目录"
+                }
+            )
+            .unwrap()
+        );
+        let renamed = "ssh://alice@host/work%20tree/raw%ff%0A 远程 目录\r\n";
+        assert_eq!(
+            fs::read(fixture.file()).unwrap(),
+            [head.as_slice(), renamed.as_bytes(), tail].concat()
+        );
+        let line = selected(&fixture.0, &ssh).unwrap();
+        assert!(apply(&fixture.0, &ssh, Change::Remove { line: &line }).unwrap());
+        assert_eq!(
+            fs::read(fixture.file()).unwrap(),
+            [head.as_slice(), tail].concat()
+        );
+        assert!(apply(&fixture.0, &docker, Change::Add).unwrap());
+        assert_eq!(
+            fs::read(fixture.file()).unwrap(),
+            [head.as_slice(), tail, b"\ndocker://devbox/path%FF%20name\n"].concat()
+        );
+    }
+
+    #[test]
+    fn remote_witness_refuses_external_replacements_and_duplicate_aliases() {
+        let fixture = Fixture::new();
+        let target = remote("sftp://host/chosen");
+        apply(&fixture.0, &target, Change::Add).unwrap();
+        let first = selected(&fixture.0, &target).unwrap();
+        let alias = b"ssh://host/chosen\n";
+        fs::write(fixture.file(), alias).unwrap();
+        assert!(apply(&fixture.0, &target, Change::Remove { line: &first }).is_err());
+        assert_eq!(fs::read(fixture.file()).unwrap(), alias);
+        let witness = selected(&fixture.0, &target).unwrap();
+        let ambiguous = b"ssh://host/chosen\nsftp://host/chosen Second\n";
+        fs::write(fixture.file(), ambiguous).unwrap();
+        assert!(selected(&fixture.0, &target).is_err());
+        assert!(apply(&fixture.0, &target, Change::Remove { line: &witness }).is_err());
+        assert!(!apply(&fixture.0, &target, Change::Add).unwrap());
+        assert_eq!(fs::read(fixture.file()).unwrap(), ambiguous);
+    }
+
+    #[test]
+    fn invalid_or_oversized_remote_targets_are_never_published() {
+        let fixture = Fixture::new();
+        let native = native("/unchanged");
+        apply(&fixture.0, &native, Change::Add).unwrap();
+        for location in [
+            RemoteLocation::Sftp {
+                server: "alice:password@host".into(),
+                path: "/".into(),
+            },
+            RemoteLocation::parse(&format!(
+                "sftp://host/{}",
+                "x".repeat(super::super::URI_LIMIT)
+            ))
+            .unwrap()
+            .unwrap(),
+        ] {
+            assert!(apply(&fixture.0, &BookmarkTarget::Remote(location), Change::Add).is_err());
+            assert_eq!(fs::read(fixture.file()).unwrap(), b"file:///unchanged\n");
+        }
     }
 }
 
@@ -489,8 +608,8 @@ mod concurrent_tests {
             .mode(0o700)
             .create(&directory)
             .unwrap();
-        let path = Path::new("/chosen");
-        apply(&directory, path, Change::Add).unwrap();
+        let target = BookmarkTarget::Native("/chosen".into());
+        apply(&directory, &target, Change::Add).unwrap();
         let parent = pinned_parent(&directory, false).unwrap();
         let (_, etag) = read(&parent).unwrap().unwrap();
         let file = leaf(&parent);
@@ -525,7 +644,11 @@ mod concurrent_tests {
             let (directory, ready) = (directory.clone(), ready.clone());
             thread::spawn(move || {
                 ready.wait();
-                apply(&directory, Path::new(path), Change::Add)
+                apply(
+                    &directory,
+                    &BookmarkTarget::Native(path.into()),
+                    Change::Add,
+                )
             })
         });
         ready.wait();

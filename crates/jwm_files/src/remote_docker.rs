@@ -2,6 +2,7 @@
 
 use crate::remote_download::staged_file;
 use crate::remote_location::{DockerLocation, RemoteEntry, RemoteEntryKind, valid_container};
+use crate::remote_upload::Source;
 use gtk4::{gio, prelude::*};
 use std::{
     ffi::OsString,
@@ -12,14 +13,19 @@ use std::{
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant},
 };
 
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 4096;
+const UPLOAD_TRAILER: &str = "jwm-files-upload-ready";
+const PUBLISHED: &[u8] = b"published\n";
+const CREATED: &[u8] = b"created\n";
+const REJECTED: &[u8] = b"rejected\n";
 
 // Docker serializes argv as JSON. Encode the path before crossing that boundary
 // so native bytes survive. The dot prevents command substitution from removing
@@ -65,6 +71,49 @@ fi
 exec cat "$path"
 "#;
 
+const UPLOAD_SCRIPT: &str = r#"
+reject() {
+    printf 'rejected\n'
+    exit 1
+}
+parent=${path%/*}
+name=${path##*/}
+[ -n "$name" ] || reject
+cd -P "${parent:-/}" || reject
+if [ -e "./$name" ] || [ -L "./$name" ]; then
+    printf '%s\n' 'The upload destination already exists' >&2
+    reject
+fi
+umask 077
+stage=$(mktemp -d ./.jwm-files-upload.XXXXXXXXXX) || reject
+trap 'rm -f -- "$stage/payload"; rmdir -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$stage/payload" || reject
+if [ "$(wc -c < "$stage/payload")" -ne "$3" ] ||
+    [ "$(tail -c "${#4}" "$stage/payload")" != "$4" ]; then
+    printf '%s\n' 'The upload ended before commit' >&2
+    reject
+fi
+truncate -s "$2" "$stage/payload" || reject
+if ! ln -T -- "$stage/payload" "./$name"; then
+    if { [ -e "./$name" ] || [ -L "./$name" ]; } &&
+        [ ! "$stage/payload" -ef "./$name" ]; then
+        reject
+    fi
+    exit 1
+fi
+printf 'published\n'
+"#;
+
+const MKDIR_SCRIPT: &str = r#"
+if mkdir -- "$path"; then
+    printf 'created\n'
+else
+    printf 'rejected\n'
+    exit 1
+fi
+"#;
+
 fn shell_path(path: &Path) -> Result<String, String> {
     let bytes = path.as_os_str().as_bytes();
     if !path.is_absolute() || bytes.contains(&0) {
@@ -77,28 +126,134 @@ fn shell_path(path: &Path) -> Result<String, String> {
     Ok(encoded)
 }
 
-fn exec(location: &DockerLocation, script: &str) -> Result<Command, String> {
+fn exec(location: &DockerLocation, script: &str, interactive: bool) -> Result<Command, String> {
     if !valid_container(&location.container) {
         return Err("容器名称或 ID 无效".into());
     }
     let mut command = Command::new("docker");
+    command.arg("exec");
+    if interactive {
+        command.arg("--interactive");
+    }
     command
-        .args([
-            "exec",
-            "--workdir",
-            "/",
-            "--",
-            &location.container,
-            "sh",
-            "-c",
-        ])
+        .args(["--workdir", "/", "--", &location.container, "sh", "-c"])
         .arg(format!("{DECODE_PATH}{script}"))
         .arg("jwm-files")
         .arg(shell_path(&location.path)?);
     Ok(command)
 }
 
+struct Upload {
+    source: Source,
+    remaining: u64,
+    buffer: [u8; 32 * 1024],
+    position: usize,
+    length: usize,
+    trailer: bool,
+}
+
+impl Upload {
+    fn new(source: Source) -> Self {
+        Self {
+            remaining: source.length(),
+            source,
+            buffer: [0; 32 * 1024],
+            position: 0,
+            length: 0,
+            trailer: false,
+        }
+    }
+
+    fn trailer_sent(&self) -> bool {
+        self.trailer && self.position == self.length
+    }
+
+    fn send(&mut self, stdin: &mut ChildStdin, cancel: &gio::Cancellable) -> Result<bool, String> {
+        if self.position == self.length {
+            self.position = 0;
+            let limit = self.remaining.min(self.buffer.len() as u64) as usize;
+            if limit == 0 {
+                if self
+                    .source
+                    .input
+                    .read(&mut self.buffer[..1])
+                    .map_err(|error| error.to_string())?
+                    != 0
+                {
+                    return Err("上传期间本地文件大小发生变化".into());
+                }
+                self.source.verify()?;
+                self.length = UPLOAD_TRAILER.len();
+                self.buffer[..self.length].copy_from_slice(UPLOAD_TRAILER.as_bytes());
+                self.trailer = true;
+            } else {
+                self.length = self
+                    .source
+                    .input
+                    .read(&mut self.buffer[..limit])
+                    .map_err(|error| error.to_string())?;
+                if self.length == 0 {
+                    return Err("上传期间本地文件大小发生变化".into());
+                }
+                self.remaining -= self.length as u64;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err("Docker 操作已取消".into());
+        }
+        match stdin.write(&self.buffer[self.position..self.length]) {
+            Ok(0) => Err("无法向 Docker 写入上传数据".into()),
+            Ok(written) => {
+                self.position += written;
+                Ok(self.trailer_sent())
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(format!("无法向 Docker 写入上传数据：{error}")),
+        }
+    }
+}
+
+fn nonblocking(stdin: &ChildStdin) -> io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    // SAFETY: stdin owns the descriptor throughout both fcntl calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 struct RunningChild(Child);
+
+impl RunningChild {
+    fn spawn(
+        mut command: Command,
+        interactive: bool,
+        cancel: &gio::Cancellable,
+    ) -> Result<Self, String> {
+        if cancel.is_cancelled() {
+            return Err("Docker 操作已取消".into());
+        }
+        command
+            .stdin(if interactive {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map(Self)
+            .map_err(|error| format!("无法启动 Docker 命令：{error}"))
+    }
+}
 
 impl Drop for RunningChild {
     fn drop(&mut self) {
@@ -109,32 +264,31 @@ impl Drop for RunningChild {
     }
 }
 
-// Both pipes are drained together. A bounded buffer limits listing memory, and
-// synchronous readiness waits run on a short-lived worker, never on GTK.
 fn run(
-    mut command: Command,
+    command: Command,
     cancel: &gio::Cancellable,
     timeout: Duration,
+    output: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let child = RunningChild::spawn(command, false, cancel)?;
+    run_pipes(child, cancel, timeout, None, output)
+}
+
+// Poll all active pipes on the worker so backpressure on Docker's stdin does
+// not block cancellation or prevent draining its stdout and stderr.
+fn run_pipes(
+    mut child: RunningChild,
+    cancel: &gio::Cancellable,
+    timeout: Duration,
+    mut upload: Option<&mut Upload>,
     mut output: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let check_cancel = || {
-        if cancel.is_cancelled() {
-            Err("Docker 操作已取消".to_owned())
-        } else {
-            Ok(())
-        }
-    };
-    check_cancel()?;
-    let mut child = RunningChild(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("无法启动 Docker 命令：{error}"))?,
-    );
     let mut stdout = child.0.stdout.take().expect("stdout pipe");
     let mut stderr = child.0.stderr.take().expect("stderr pipe");
+    let mut stdin = child.0.stdin.take();
+    if let Some(stdin) = &stdin {
+        nonblocking(stdin).map_err(|error| error.to_string())?;
+    }
     let mut descriptors = [
         libc::pollfd {
             fd: stdout.as_raw_fd(),
@@ -146,19 +300,45 @@ fn run(
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLOUT,
+            revents: 0,
+        },
     ];
     let mut pipes = [&mut stdout as &mut dyn Read, &mut stderr as &mut dyn Read];
     let mut error_output = Vec::new();
     let mut buffer = [0; 32 * 1024];
     let deadline = Instant::now() + timeout;
+    let mut abort = None::<(String, Instant)>;
     loop {
-        check_cancel()?;
-        if Instant::now() >= deadline {
-            return Err("Docker 命令超时".into());
+        let now = Instant::now();
+        if let Some((error, cleanup_deadline)) = &abort {
+            if now >= *cleanup_deadline {
+                return Err(error.clone());
+            }
+        } else if cancel.is_cancelled() || now >= deadline {
+            let error = if cancel.is_cancelled() {
+                "Docker 操作已取消"
+            } else {
+                "Docker 命令超时"
+            };
+            if upload.is_none() {
+                return Err(error.into());
+            }
+            // EOF lets the remote script remove its private stage. A stalled
+            // Docker context may never deliver EOF, so still reap the CLI
+            // after a bounded grace period.
+            stdin.take();
+            descriptors[2].fd = -1;
+            abort = Some((error.into(), now + CLEANUP_TIMEOUT));
         }
         if descriptors.iter().all(|descriptor| descriptor.fd == -1)
             && let Some(status) = child.0.try_wait().map_err(|error| error.to_string())?
         {
+            if let Some((error, _)) = abort {
+                return Err(error);
+            }
             if status.success() {
                 return Ok(());
             }
@@ -172,8 +352,8 @@ fn run(
                 }
             ));
         }
-        // SAFETY: descriptors contains valid pipe descriptors owned by stdout
-        // and stderr, or -1, which poll ignores. It is valid for both records.
+        // SAFETY: descriptors contains live pipe descriptors, or -1, which
+        // poll ignores. The buffer is valid for all of those records.
         let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, 50) };
         if ready < 0 {
             let error = io::Error::last_os_error();
@@ -195,7 +375,32 @@ fn run(
                 Err(error) => return Err(error.to_string()),
             }
         }
+        let stdin_events = descriptors[2].revents;
+        if stdin_events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            stdin.take();
+            descriptors[2].fd = -1;
+        } else if stdin_events & libc::POLLOUT != 0 {
+            let result = upload
+                .as_mut()
+                .expect("upload pipe is active")
+                .send(stdin.as_mut().expect("stdin pipe is active"), cancel);
+            if !matches!(result, Ok(false)) {
+                stdin.take();
+                descriptors[2].fd = -1;
+            }
+            if let Err(error) = result {
+                abort = Some((error, Instant::now() + CLEANUP_TIMEOUT));
+            }
+        }
     }
+}
+
+fn record_receipt(receipt: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    if receipt.len() + bytes.len() > PUBLISHED.len() {
+        return Err("Docker 返回了无效的操作回执".into());
+    }
+    receipt.extend_from_slice(bytes);
+    Ok(())
 }
 
 async fn worker<T: Send + 'static>(
@@ -230,9 +435,6 @@ fn parse_listing(bytes: &[u8]) -> Result<Vec<RemoteEntry>, String> {
     let mut entries = Vec::new();
     let mut fields = bytes.split_inclusive(|byte| *byte == 0);
     while let Some(kind) = fields.next() {
-        if entries.len() >= 100_000 {
-            return Err("Docker 目录列表过大".into());
-        }
         let size = fields
             .next()
             .and_then(|part| part.strip_suffix(&[0]))
@@ -274,7 +476,7 @@ pub(super) async fn list(
     location: &DockerLocation,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<RemoteEntry>, String> {
-    let command = exec(location, LIST_SCRIPT)?;
+    let command = exec(location, LIST_SCRIPT, false)?;
     worker(cancel, move |cancel| {
         parse_listing(&capture(command, cancel)?)
     })
@@ -304,7 +506,7 @@ fn download_to(
     cancel: &gio::Cancellable,
 ) -> Result<(), String> {
     let (stage, mut file) = staged_file(destination)?;
-    run(command, cancel, DOWNLOAD_TIMEOUT, |bytes| {
+    run(command, cancel, TRANSFER_TIMEOUT, |bytes| {
         file.write_all(bytes).map_err(|error| error.to_string())
     })?;
     stage.publish(&file, cancel)
@@ -315,12 +517,99 @@ pub(super) async fn download(
     destination: &Path,
     cancel: &gio::Cancellable,
 ) -> Result<(), String> {
-    let command = exec(location, DOWNLOAD_SCRIPT)?;
+    let command = exec(location, DOWNLOAD_SCRIPT, false)?;
     let destination = destination.to_owned();
     worker(cancel, move |cancel| {
         download_to(command, &destination, cancel)
     })
     .await
+}
+
+fn upload_from(
+    mut command: Command,
+    source: Source,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let length = source.length();
+    let total = length
+        .checked_add(UPLOAD_TRAILER.len() as u64)
+        .filter(|total| *total <= i64::MAX as u64)
+        .ok_or_else(|| "文件超出 Docker 上传支持的大小".to_owned())?;
+    command.args([length.to_string(), total.to_string(), UPLOAD_TRAILER.into()]);
+
+    let child = RunningChild::spawn(command, true, cancel)?;
+    let mut upload = Upload::new(source);
+    let mut receipt = Vec::new();
+    let status = run_pipes(
+        child,
+        cancel,
+        TRANSFER_TIMEOUT,
+        Some(&mut upload),
+        |output| record_receipt(&mut receipt, output),
+    );
+    if upload.trailer_sent() && receipt == PUBLISHED {
+        return Ok(());
+    }
+    if receipt == REJECTED {
+        return Err(status.err().unwrap_or_else(|| "容器拒绝了上传".into()));
+    }
+    let error = status
+        .err()
+        .unwrap_or_else(|| "Docker 没有返回上传回执".into());
+    if upload.trailer_sent() {
+        Err(format!(
+            "无法确认 Docker 上传是否已提交，请刷新目录：{error}"
+        ))
+    } else {
+        Err(error)
+    }
+}
+
+pub(super) async fn upload(
+    source: &Path,
+    target: &DockerLocation,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let command = exec(target, UPLOAD_SCRIPT, true)?;
+    let source = source.to_owned();
+    worker(cancel, move |cancel| {
+        upload_from(command, Source::open(&source)?, cancel)
+    })
+    .await
+}
+
+pub(super) async fn make_directory(
+    target: &DockerLocation,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let command = exec(target, MKDIR_SCRIPT, false)?;
+    worker(cancel, move |cancel| mkdir(command, cancel)).await
+}
+
+fn mkdir(command: Command, cancel: &gio::Cancellable) -> Result<(), String> {
+    let child = RunningChild::spawn(command, false, cancel)?;
+    // mkdir can publish as soon as the command starts. A later cancellation
+    // cannot reverse that publication, so only the receipt deadline applies.
+    let mut receipt = Vec::new();
+    let status = run_pipes(
+        child,
+        &gio::Cancellable::new(),
+        COMMAND_TIMEOUT,
+        None,
+        |output| record_receipt(&mut receipt, output),
+    );
+    match receipt.as_slice() {
+        CREATED => Ok(()),
+        REJECTED => Err(status.err().unwrap_or_else(|| "容器拒绝了创建目录".into())),
+        _ => {
+            let error = status
+                .err()
+                .unwrap_or_else(|| "Docker 没有返回创建目录回执".into());
+            Err(format!(
+                "无法确认 Docker 目录是否已创建，请刷新目录：{error}"
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -464,5 +753,191 @@ mod tests {
         command.args(["-c", "printf partial; exit 1"]);
         assert!(download_to(command, &destination, &cancel).is_err());
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn upload_publishes_literal_regular_files_and_keeps_existing_destinations() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let raw = OsString::from_vec(b"-raw-\xff\n".to_vec());
+        let destination = fixture.0.join(raw);
+        let cancel = gio::Cancellable::new();
+        let upload = |destination: &Path| {
+            upload_from(
+                shell_script(UPLOAD_SCRIPT, destination),
+                Source::open(&source).unwrap(),
+                &cancel,
+            )
+        };
+        fs::write(&source, b"test\0\xff").unwrap();
+        upload(&destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"test\0\xff");
+
+        fs::write(&source, b"").unwrap();
+        let empty = fixture.0.join("empty");
+        upload(&empty).unwrap();
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        assert!(upload(&destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"test\0\xff");
+
+        let directory = fixture.0.join("directory");
+        fs::create_dir(&directory).unwrap();
+        let link = fixture.0.join("link");
+        symlink(&directory, &link).unwrap();
+        assert!(upload(&directory).is_err());
+        assert!(upload(&link).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), directory);
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn concurrent_uploads_publish_once_and_do_not_cross_target_directory() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("remote");
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("same");
+        let first = fixture.0.join("first");
+        let second = fixture.0.join("second");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let upload = |source: &Path| {
+            let command = shell_script(UPLOAD_SCRIPT, &destination);
+            let source = Source::open(source).unwrap();
+            barrier.wait();
+            upload_from(command, source, &gio::Cancellable::new())
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| upload(&first));
+            let second = upload(&second);
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(first.is_ok(), second.is_ok());
+        let winner = if first.is_ok() {
+            b"first".as_slice()
+        } else {
+            b"second"
+        };
+        assert_eq!(fs::read(&destination).unwrap(), winner);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn upload_cancellation_cleans_stage_without_a_commit_trailer() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("remote");
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("cancelled");
+        let source = fixture.0.join("source");
+        fs::write(&source, vec![b'x'; 4 * 1024 * 1024]).unwrap();
+        let slow_script = format!("cat() {{ sleep 0.5; command cat; }}\n{UPLOAD_SCRIPT}");
+        let start = Instant::now();
+        let cancel = gio::Cancellable::new();
+        let stop = cancel.clone();
+        let remote = directory.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fs::read_dir(&remote).unwrap().next().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.cancel();
+        });
+        let result = upload_from(
+            shell_script(&slow_script, &destination),
+            Source::open(&source).unwrap(),
+            &cancel,
+        );
+        canceller.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn upload_rejects_a_changed_source_and_reports_a_lost_publication_receipt() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let destination = fixture.0.join("destination");
+        let cancel = gio::Cancellable::new();
+        fs::write(&source, b"initial").unwrap();
+        let input = Source::open(&source).unwrap();
+        fs::write(&source, format!("initial{UPLOAD_TRAILER}")).unwrap();
+        assert!(upload_from(shell_script(UPLOAD_SCRIPT, &destination), input, &cancel).is_err());
+        assert!(!destination.exists());
+
+        let missing_receipt = UPLOAD_SCRIPT.replace("printf 'published\\n'", "exit 9");
+        let result = upload_from(
+            shell_script(&missing_receipt, &destination),
+            Source::open(&source).unwrap(),
+            &cancel,
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("无法确认"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), fs::read(&source).unwrap());
+
+        let collision = fixture.0.join("collision");
+        let late_collision =
+            UPLOAD_SCRIPT.replace("if ! ln -T", "printf 'existing' > \"./$name\"\nif ! ln -T");
+        let result = upload_from(
+            shell_script(&late_collision, &collision),
+            Source::open(&source).unwrap(),
+            &cancel,
+        );
+        let error = result.unwrap_err();
+        assert!(!error.contains("无法确认"), "{error}");
+        assert_eq!(fs::read(&collision).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn make_directory_keeps_exact_names_and_does_not_replace_or_enter_existing_paths() {
+        let fixture = Fixture::new();
+        let raw = OsString::from_vec(b"-directory-\xff\n".to_vec());
+        let directory = fixture.0.join(raw);
+        let cancel = gio::Cancellable::new();
+        let create = |path: &Path| mkdir(shell_script(MKDIR_SCRIPT, path), &cancel);
+        create(&directory).unwrap();
+        assert!(directory.is_dir());
+        assert!(!create(&directory).unwrap_err().contains("无法确认"));
+        let link = fixture.0.join("link");
+        symlink(&directory, &link).unwrap();
+        assert!(create(&link).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), directory);
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn mkdir_distinguishes_cancellation_before_dispatch_and_lost_receipts() {
+        let fixture = Fixture::new();
+        let destination = fixture.0.join("cancelled");
+        let cancel = gio::Cancellable::new();
+        cancel.cancel();
+        let error = mkdir(shell_script(MKDIR_SCRIPT, &destination), &cancel).unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        assert!(!destination.exists());
+
+        let destination = fixture.0.join("created");
+        let dispatched = fixture.0.join("created.started");
+        let cancel = gio::Cancellable::new();
+        let stop = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !dispatched.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.cancel();
+        });
+        let slow_mkdir = format!(
+            "mkdir() {{ : > \"$path.started\"; sleep 0.25; command mkdir \"$@\"; }}\n{MKDIR_SCRIPT}"
+        );
+        mkdir(shell_script(&slow_mkdir, &destination), &cancel).unwrap();
+        canceller.join().unwrap();
+        assert!(cancel.is_cancelled() && destination.is_dir());
+
+        let destination = fixture.0.join("no-receipt");
+        let missing = shell_script("mkdir -- \"$path\" && exit 9", &destination);
+        let error = mkdir(missing, &gio::Cancellable::new()).unwrap_err();
+        assert!(error.contains("无法确认"), "{error}");
+        assert!(destination.is_dir());
     }
 }

@@ -494,9 +494,7 @@ fn render(
             let button = gtk::Button::new();
             button.set_widget_name("jwm-files-gtk-bookmark-row");
             update_row(&button, &target, &label, show_location);
-            if let BookmarkTarget::Native(path) = &target {
-                manage::install_row(&button, config.to_path_buf(), path.clone());
-            }
+            manage::install_row(&button, config.to_path_buf(), target.clone());
             let (open, destination) = (open.clone(), target.clone());
             let pane = pane.downgrade();
             button.connect_clicked(move |button| {

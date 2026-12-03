@@ -80,9 +80,12 @@ mod recently_closed_menu;
 mod remote_docker;
 mod remote_download;
 mod remote_location;
+mod remote_row_model;
 mod remote_ssh;
+mod remote_upload;
 mod remote_view;
 mod remote_workspace;
+mod remote_write_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod rename_batch_acceptance;
 mod rename_batch_ui;
@@ -2272,6 +2275,7 @@ fn open_window_for_tabs(
             drop_strip: &drop_strip,
         },
     );
+    let remote_writer = remote_write_ui::Writer::install(&window, &footer, &remote);
     sidebar.insert_child_after(&remote.connection_button(), sidebar.first_child().as_ref());
     let bookmarks = gtk_bookmarks::install_with_remote(
         glib::user_config_dir(),
@@ -2636,7 +2640,12 @@ fn open_window_for_tabs(
     let mkdir_action = gtk::gio::SimpleAction::new("new-folder", None);
     let weak_window = window.downgrade();
     let (mkdir_state, mkdir_status) = (state.clone(), status.clone());
+    let remote_for_mkdir = remote.clone();
     mkdir_action.connect_activate(move |_, _| {
+        if remote_for_mkdir.location().is_some() {
+            remote_writer.create_directory();
+            return;
+        }
         if let Some(window) = weak_window.upgrade()
             && !comparison::has_focus(&window)
         {

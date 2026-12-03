@@ -30,7 +30,8 @@ which handles authentication and host-key prompts on the user session bus.
 Install the GVfs SFTP backend if the desktop lacks it. For Docker, the
 connection dialog can list running containers from the active Docker context.
 The user needs access to that Docker daemon. Linux containers need `sh` for
-browsing and `cat` for downloads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
+browsing, `cat` for transfers, and `mktemp`, `wc`, `tail`, `truncate`, and
+`ln -T` for uploads. [GIO file operations](https://docs.gtk.org/gio/iface.File.html) · [Docker exec](https://docs.docker.com/reference/cli/docker/container/exec/)
 
 Remote directories open in the tab strip alongside local folders. Back,
 Forward, Up, directory history, refresh, hidden items, pinning, reopening
@@ -40,9 +41,18 @@ remote tab, enter a relative path or an absolute path on the same server or
 container. To open a local folder there, use the sidebar or `file:///path`.
 
 Select a regular file and choose **下载选中文件…** to copy it to a local
-directory. Existing names are protected from overwrite. The remote view
-supports browsing and downloading regular files. Creating, uploading,
-renaming, moving, and deleting remote files are outside this workflow.
+directory. Use **上传文件…** to copy a regular local file into the current
+remote directory, or **新建文件夹…** to create a remote directory there.
+Uploads and downloads protect existing destinations. Uploads stage the file
+privately before publication. Docker publishes using a hard link in the same
+directory. SFTP uses the server's native no-overwrite move. If the connection
+breaks during publication and the result is uncertain, refresh the remote
+directory to check the final name.
+
+Remote directory sorting and hidden-name indexing run off the GTK thread.
+The list creates row objects as needed, so opening a large folder avoids
+allocating a GTK object for every entry at once. Press **Ctrl+F** to filter the
+current remote folder by name without rereading the server or container.
 
 ## Milestones and ship gates
 
@@ -545,9 +555,9 @@ to the caller. Up to four properties panels can be open per process.
 Expand **GTK 书签** to read folder bookmarks from the shared
 `gtk-3.0/bookmarks` file under the active XDG configuration directory.
 Select a bookmark to open its native path or remote address. **Ctrl+D** adds
-the current local folder to the shared list. Right-click a local bookmark or
-use **Shift+F10** to change its label or remove it. Edits preserve unrelated
-entries, including remote bookmarks from other apps. If the target bookmark
+the current folder to the shared list. Right-click a bookmark or use
+**Shift+F10** to change its label or remove it. Edits preserve unrelated
+entries and the target's URI spelling. If the target bookmark
 changes while its dialog is open, refresh the panel before retrying. The panel
 shows up to 64 distinct local and 64 distinct remote locations in source order.
 If multiple bookmarks have the same label, their paths appear below the label

@@ -587,6 +587,19 @@ pub(super) fn install(
     action.connect_activate({
         let finder = finder.clone();
         move |_, _| {
+            let remote_view = finder.browser.upgrade().and_then(|state| {
+                let browser = state.borrow();
+                browser
+                    .tabs
+                    .active()
+                    .remote
+                    .as_ref()
+                    .map(|_| browser.remote_view.clone())
+            });
+            if let Some(view) = remote_view {
+                view.open_search();
+                return;
+            }
             finder.bar.set_reveal_child(true);
             if !finder.entry.grab_focus() {
                 let weak = Rc::downgrade(&finder);

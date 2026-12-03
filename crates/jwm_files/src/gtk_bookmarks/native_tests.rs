@@ -260,8 +260,7 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
     let remote_row = remote().unwrap();
     assert!(opened.borrow().is_empty());
     super::assert_accessible(&remote_row, "Remote", "sftp://server/keep%20raw");
-    for rename in [true, false] {
-        let row = row().unwrap();
+    let edit = |row: &gtk::Button, rename: bool, expected: &str| {
         let actions = widgets(row.upcast_ref());
         let popover = actions
             .iter()
@@ -307,11 +306,6 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
             entry.set_text("Updated 资料");
         }
         dialog.response(gtk::ResponseType::Accept);
-        let expected = if rename {
-            format!("file:///chosen Updated 资料\n{remote_source}")
-        } else {
-            remote_source.into()
-        };
         until(
             || fs::read(&file).is_ok_and(|bytes| bytes == expected.as_bytes()),
             "bookmark bytes committed",
@@ -328,13 +322,28 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
                 "watcher refreshed renamed label",
             );
         }
-    }
+    };
+    edit(
+        &row().unwrap(),
+        true,
+        &format!("file:///chosen Updated 资料\n{remote_source}"),
+    );
+    edit(&row().unwrap(), false, remote_source);
     until(|| row().is_none(), "watcher removed exact local row");
     assert_eq!(remote().unwrap(), remote_row);
     assert!(opened.borrow().is_empty());
     remote_row.emit_clicked();
     assert_eq!(*opened.borrow(), ["sftp://server/keep%20raw"]);
     assert_eq!(fs::read_to_string(&file).unwrap(), remote_source);
+    edit(
+        &remote_row,
+        true,
+        "ssh://server/keep%20raw Updated 资料\nsmb://server/keep Unsupported\n",
+    );
+    assert_eq!(remote().unwrap(), remote_row);
+    edit(&remote_row, false, "smb://server/keep Unsupported\n");
+    until(|| remote().is_none(), "watcher removed exact remote row");
+    assert_eq!(*opened.borrow(), ["sftp://server/keep%20raw"]);
     pane.set_expanded(false);
     window.destroy();
     until(

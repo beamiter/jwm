@@ -1,13 +1,14 @@
-//! SFTP listings through the desktop's GIO backend.
+//! SFTP access through the desktop's GIO backend.
 
 use crate::{
     remote_download,
     remote_location::{RemoteEntry, RemoteEntryKind},
+    remote_upload::Source,
 };
 use futures_channel::oneshot;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path},
 };
 
@@ -187,15 +188,163 @@ pub(super) async fn download(
     destination: &Path,
     cancel: &gio::Cancellable,
 ) -> Result<(), String> {
+    let (uri, destination) = (uri.to_owned(), destination.to_owned());
+    worker(cancel, move |cancel| {
+        download_on_worker(&uri, &destination, cancel)
+    })
+    .await
+}
+
+async fn worker(
+    cancel: &gio::Cancellable,
+    work: impl FnOnce(&gio::Cancellable) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let (send, receive) = oneshot::channel();
-    let (uri, destination, cancel) = (uri.to_owned(), destination.to_owned(), cancel.clone());
+    let cancel = cancel.clone();
     std::thread::Builder::new()
         .name("jwm-files-sftp".into())
         .spawn(move || {
-            let _ = send.send(download_on_worker(&uri, &destination, &cancel));
+            let _ = send.send(work(&cancel));
         })
         .map_err(|error| error.to_string())?;
     receive.await.map_err(|error| error.to_string())?
+}
+
+fn check_cancel(cancel: &gio::Cancellable) -> Result<(), String> {
+    cancel
+        .set_error_if_cancelled()
+        .map_err(|_| "已取消 SFTP 操作。".into())
+}
+
+fn write_upload(
+    source: &mut Source,
+    stream: &gio::FileOutputStream,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let mut buffer = [0; 64 * 1024];
+    let mut remaining = source.length();
+    while remaining != 0 {
+        check_cancel(cancel)?;
+        let limit = remaining.min(buffer.len() as u64) as usize;
+        let count = match source.input.read(&mut buffer[..limit]) {
+            Ok(0) => return Err("上传期间本地文件已变化。".into()),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let (written, error) = stream
+            .write_all(&buffer[..count], Some(cancel))
+            .map_err(|error| error.to_string())?;
+        if let Some(error) = error {
+            return Err(error.to_string());
+        }
+        if written != count {
+            return Err("远程暂存文件写入不完整。".into());
+        }
+        remaining -= count as u64;
+    }
+    source.verify()
+}
+
+fn rejected_mutation(error: &glib::Error) -> bool {
+    use gio::IOErrorEnum::*;
+    matches!(
+        error.kind::<gio::IOErrorEnum>(),
+        Some(
+            Exists
+                | IsDirectory
+                | WouldMerge
+                | NotFound
+                | NotDirectory
+                | PermissionDenied
+                | ReadOnly
+                | NoSpace
+                | NotSupported
+                | NotMounted
+                | InvalidFilename
+                | FilenameTooLong
+                | InvalidArgument
+        )
+    )
+}
+
+fn discard_upload(stage: &gio::File, error: String) -> String {
+    match stage.delete(gio::Cancellable::NONE) {
+        Err(cleanup) if !cleanup.matches(gio::IOErrorEnum::NotFound) => {
+            format!("{error} 无法清理远程暂存文件 {}。{cleanup}", stage.uri())
+        }
+        _ => error,
+    }
+}
+
+fn upload_on_worker(
+    source: &Path,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let mut source = Source::open(source)?;
+    let destination = gio::File::for_uri(destination_uri);
+    let parent = destination.parent().ok_or("上传目标必须是远程文件。")?;
+    let stage = parent.child(format!(".jwm-upload-{}", glib::uuid_string_random()));
+    check_cancel(cancel)?;
+    // Once the server confirms exclusive creation, we can clean up on failure.
+    // Keep the operation uncancellable until the creation outcome is known.
+    let stream = stage
+        .create(gio::FileCreateFlags::PRIVATE, gio::Cancellable::NONE)
+        .map_err(|error| format!("无法创建远程暂存文件 {}。{error}", stage.uri()))?;
+    let transfer = write_upload(&mut source, &stream, cancel);
+    let closed = stream.close(gio::Cancellable::NONE);
+    let ready = transfer
+        .and_then(|()| closed.map_err(|error| error.to_string()))
+        .and_then(|()| check_cancel(cancel));
+    if let Err(error) = ready {
+        return Err(discard_upload(&stage, error));
+    }
+
+    // Only the backend's native no-overwrite move may publish the completed
+    // file. After that request is in flight we wait for the server's verdict.
+    match stage.move_(
+        &destination,
+        gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+        gio::Cancellable::NONE,
+        None,
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if rejected_mutation(&error) => Err(discard_upload(&stage, error.to_string())),
+        Err(error) => Err(format!(
+            "无法确认远程文件是否已发布，请刷新目录后核对。暂存地址为 {}。{error}",
+            stage.uri()
+        )),
+    }
+}
+
+pub(super) async fn upload(
+    source: &Path,
+    destination_uri: &str,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    let (source, destination) = (source.to_owned(), destination_uri.to_owned());
+    worker(cancel, move |cancel| {
+        upload_on_worker(&source, &destination, cancel)
+    })
+    .await
+}
+
+pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Result<(), String> {
+    let uri = uri.to_owned();
+    worker(cancel, move |cancel| {
+        check_cancel(cancel)?;
+        let directory = gio::File::for_uri(&uri);
+        match directory.make_directory(gio::Cancellable::NONE) {
+            Ok(()) => Ok(()),
+            Err(error) if rejected_mutation(&error) => Err(error.to_string()),
+            Err(error) => Err(format!(
+                "无法确认远程文件夹是否已创建，请刷新目录后核对。{error}"
+            )),
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

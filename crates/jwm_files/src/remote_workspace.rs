@@ -1,6 +1,7 @@
 use crate::{
     Shared, TabId, remote_docker,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
+    remote_row_model::Snapshot,
     remote_ssh,
     remote_view::RemoteView,
     selection::PrimarySelectionExt,
@@ -77,8 +78,14 @@ impl Workspace {
         commands.set_margin_top(6);
         let copy = gtk::Button::with_label("复制地址");
         let download = gtk::Button::with_label("下载选中文件…");
+        let upload = gtk::Button::with_label("上传文件…");
+        upload.set_action_name(Some("win.remote-upload"));
+        let create = gtk::Button::with_label("新建文件夹…");
+        create.set_action_name(Some("win.new-folder"));
         commands.append(&copy);
         commands.append(&download);
+        commands.append(&upload);
+        commands.append(&create);
         let view = state.borrow().remote_view.clone();
         view.widget.prepend(&commands);
         let this = Rc::new(Self {
@@ -174,6 +181,25 @@ impl Workspace {
         )
     }
 
+    pub(super) fn write_target(&self) -> Option<RemoteLocation> {
+        let state = self.state.upgrade()?;
+        let browser = state.borrow();
+        if browser.dialog_open
+            || browser.pending.is_some()
+            || browser.remote_pending.is_some()
+            || !self.view.has_listing()
+        {
+            return None;
+        }
+        Some(browser.tabs.active().remote.as_ref()?.location().clone())
+    }
+
+    pub(super) fn refresh_after_write(self: &Rc<Self>, parent: RemoteLocation) {
+        if self.write_target().as_ref() == Some(&parent) {
+            self.visit(parent, None);
+        }
+    }
+
     pub(super) fn open(self: &Rc<Self>, location: RemoteLocation) {
         let Some(state) = self.state.upgrade() else {
             return;
@@ -259,16 +285,13 @@ impl Workspace {
     fn set_local_actions(&self, enabled: bool) {
         if let Some(window) = self.window.upgrade() {
             for action in [
-                "new-folder",
                 "new-file",
                 "new-symlink",
-                "find-in-folder",
                 "search-subdirectories",
                 "show-list",
                 "show-grid",
                 "comparison-pane",
                 "open-with",
-                "bookmark-current-folder",
                 "folder-terminal",
                 "rename",
                 "batch-rename",
@@ -371,6 +394,15 @@ impl Workspace {
                 }
                 RemoteLocation::Docker(location) => remote_docker::list(location, &cancel).await,
             };
+            let result = match result {
+                Ok(entries) if !cancel.is_cancelled() => {
+                    gio::spawn_blocking(move || Snapshot::new(entries))
+                        .await
+                        .map_err(|_| "无法处理远程目录列表。".to_owned())
+                }
+                Ok(_) => return,
+                Err(error) => Err(error),
+            };
             let Some(this) = weak.upgrade() else {
                 return;
             };
@@ -378,7 +410,7 @@ impl Workspace {
                 return;
             };
             match result {
-                Ok(entries) => {
+                Ok(listing) => {
                     let show_hidden = {
                         let mut browser = state.borrow_mut();
                         if let Some(remote) = &mut browser.tabs.active_mut().remote {
@@ -386,8 +418,8 @@ impl Workspace {
                         }
                         browser.show_hidden
                     };
-                    let count = entries.len();
-                    this.view.set_entries(entries, show_hidden);
+                    let count = listing.len();
+                    this.view.set_entries(listing, show_hidden);
                     this.sync(&location);
                     this.notice(&format!("共 {count} 项"));
                 }
@@ -505,12 +537,20 @@ impl Workspace {
     }
 
     fn download(self: &Rc<Self>, source: RemoteLocation, path: PathBuf) {
+        let lease = match crate::device_release::hold_transfer(&[&path]) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.notice(error);
+                return;
+            }
+        };
         let Some((tab, cancel)) = self.begin("正在下载远程文件…") else {
             return;
         };
         self.notice("正在下载远程文件…");
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            let _lease = lease;
             let result = match &source {
                 RemoteLocation::Sftp { .. } => {
                     remote_ssh::download(&source.uri(), &path, &cancel).await

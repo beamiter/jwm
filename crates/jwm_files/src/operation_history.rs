@@ -960,7 +960,7 @@ impl Panel {
         let operation = plan.operation();
         let resume_guard = match plan
             .resume_paths()
-            .map(|(source, target)| device_release::hold_resume(source, target))
+            .map(|(source, target)| device_release::hold_transfer(&[source, target]))
             .transpose()
         {
             Ok(guard) => guard,
