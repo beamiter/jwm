@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import wave
+import xml.etree.ElementTree as ET
 
 TITLE = "Private Orca GTK control"
 PHRASE = "violet meadow"
@@ -188,13 +189,19 @@ def correlate_speech(events, phrase, start_ns):
                 replies.clear()
                 if code in (701, 702, 703) and fields and fields[0].isdigit():
                     notifications[int(fields[0])].append((code, timestamp))
-                elif waiting and 200 <= code < 300 and fields and fields[0].isdigit():
+                elif waiting and code == 225 and fields and fields[0].isdigit():
                     utterances[int(fields[0])] = waiting
                     waiting = None
                 elif waiting and 300 <= code < 700:
                     waiting = None
         for message_id, (queued_after, body) in utterances.items():
-            if queued_after >= start_ns and phrase.casefold() in body.casefold():
+            if body.startswith("<speak>"):
+                try:
+                    body = "".join(ET.fromstring(body).itertext())
+                except ET.ParseError:
+                    continue
+            folded = " ".join(body.casefold().split())
+            if queued_after >= start_ns and phrase.casefold() in folded:
                 received = notifications[message_id]
                 matches.append({"connection": connection, "id": message_id, "text": body,
                                 "events": [code for code, _ in received],
