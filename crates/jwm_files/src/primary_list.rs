@@ -91,7 +91,7 @@ pub(crate) fn install_details(
     detailed: gtk::SignalListItemFactory,
     icons: &gtk::ToggleButton,
     initial_details: bool,
-) {
+) -> gio::SimpleAction {
     headings.set_visible(initial_details);
     let action =
         gio::SimpleAction::new_stateful(DETAILS_ACTION, None, &initial_details.to_variant());
@@ -125,6 +125,7 @@ pub(crate) fn install_details(
         }
     });
     window.add_action(&action);
+    action
 }
 
 fn column(width: i32, align: f32) -> gtk::Label {
@@ -146,7 +147,7 @@ fn columns(name: &gtk::Widget, size: &gtk::Widget, time: &gtk::Widget) -> gtk::B
     columns
 }
 
-fn detail_row(name: &gtk::Label) -> gtk::Box {
+pub(super) fn detail_row(name: &gtk::Label) -> gtk::Box {
     let size = column(SIZE_CHARS, 1.0);
     let time = column(TIME_CHARS, 0.0);
     size.add_css_class("dim-label");
@@ -466,27 +467,34 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     row.icon.apply(&icon);
     name.set_text(&row.list_label());
     name.set_tooltip_text(Some(&row.name));
+    bind_details(
+        &name,
+        row.bytes.filter(|_| row.kind == FileKind::Regular),
+        row.modified,
+    );
+}
+
+pub(super) fn bind_details(
+    name: &gtk::Label,
+    regular_bytes: Option<u64>,
+    modified: Option<SystemTime>,
+) {
     if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>() {
-        let regular_bytes = row.bytes.filter(|_| row.kind == FileKind::Regular);
         let display_size = regular_bytes
             .map(|bytes| glib::format_size_full(bytes, glib::FormatSizeFlags::IEC_UNITS));
         size.set_text(display_size.as_deref().unwrap_or("—"));
         let size_tip = regular_bytes.map(|bytes| format!("{bytes} 字节"));
         size.set_tooltip_text(size_tip.as_deref());
         if let Some(time) = size.next_sibling().and_downcast::<gtk::Label>() {
-            let modified = row
-                .modified
-                .and_then(|t| format_modified(t, "%Y-%m-%d %H:%M"));
-            let full_modified = row
-                .modified
-                .and_then(|t| format_modified(t, "%Y-%m-%d %H:%M:%S"));
-            time.set_text(modified.as_deref().unwrap_or("—"));
+            let compact = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M"));
+            let full_modified = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M:%S"));
+            time.set_text(compact.as_deref().unwrap_or("—"));
             time.set_tooltip_text(full_modified.as_deref());
         }
     }
 }
 
-fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
+pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
         Err(error) => {

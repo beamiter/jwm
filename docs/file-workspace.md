@@ -111,6 +111,10 @@ Remote directory sorting and hidden-name indexing run off the GTK thread.
 The list creates row objects as needed, so opening a large folder avoids
 allocating a GTK object for every entry at once. Press **Ctrl+F** to filter the
 current remote folder by name without rereading the server or container.
+Use **视图 → 排序方式** or turn on **显示大小和修改时间** and select a column
+heading to sort by name, size, or modification time. Changing the order reuses
+the loaded listing and keeps the current name filter and selected filenames.
+Folders stay first and missing values sort after known values in each group.
 
 ## Milestones and ship gates
 

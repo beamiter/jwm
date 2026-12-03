@@ -1786,7 +1786,7 @@ fn open_window_for_tabs(
             .build(),
         Some("grid"),
     );
-    primary_list::install_details(
+    let details_action = primary_list::install_details(
         &window,
         &list,
         &headings.widget,
@@ -1874,6 +1874,17 @@ fn open_window_for_tabs(
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
     let remote_view = remote_view::RemoteView::new();
+    remote_view.set_details(initial_view.details);
+    details_action.connect_state_notify({
+        let view = Rc::downgrade(&remote_view);
+        move |action| {
+            if let Some(view) = view.upgrade()
+                && let Some(details) = action.state().and_then(|value| value.get::<bool>())
+            {
+                view.set_details(details);
+            }
+        }
+    });
     let workspace_stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
@@ -2070,18 +2081,30 @@ fn open_window_for_tabs(
                 let mut browser = state.borrow_mut();
                 if browser.order == order
                     || browser.dialog_open
-                    || device_release::is_preparing(browser.path())
                     || (browser.pending.is_some() && browser.automatic_scan.is_none())
                 {
                     return false;
                 }
-                let Some(target) = browser.refresh_destination() else {
-                    return false;
-                };
-                browser.order = order;
-                target
+                if browser.tabs.active().remote.is_some() {
+                    let view = browser.remote_view.clone();
+                    browser.order = order;
+                    drop(browser);
+                    view.set_order(order);
+                    None
+                } else {
+                    if device_release::is_preparing(browser.path()) {
+                        return false;
+                    }
+                    let Some(target) = browser.refresh_destination() else {
+                        return false;
+                    };
+                    browser.order = order;
+                    Some(target)
+                }
             };
-            let submitted = request_directory_scan(&state, target, &address, &status, None, true);
+            let submitted = target.is_none_or(|target| {
+                request_directory_scan(&state, target, &address, &status, None, true)
+            });
             if submitted && let Some(app) = app.upgrade() {
                 view_preferences::remember(
                     &app,
@@ -2096,6 +2119,7 @@ fn open_window_for_tabs(
     });
     primary_list::sync_order(&order_action, initial_view.order);
     headings.bind_order(&order_action);
+    state.borrow().remote_view.bind_order(&order_action);
     let finder = find_in_folder::install(
         app,
         &window,
@@ -3674,9 +3698,11 @@ fn open_window_for_tabs(
                         }
                         _ => status.set_text(&format!("无法读取目录：{error}")),
                     }
-                    let order = browser.committed_order;
-                    browser.order = order;
                     let restore_remote = browser.tabs.active().remote.is_some();
+                    if !restore_remote {
+                        browser.order = browser.committed_order;
+                    }
+                    let order = browser.order;
                     if !restore_remote {
                         window.set_title(Some(&crate::browser_title(browser.path().as_os_str())));
                     }

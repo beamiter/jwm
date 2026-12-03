@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::net::Ipv6Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 const INVALID: &str = "请输入有效的 SSH/SFTP 或 Docker 目录地址。";
 const LIMIT: usize = crate::native_path::ADDRESS_URI_LIMIT;
@@ -43,6 +44,7 @@ pub(super) struct RemoteEntry {
     pub(super) name: OsString,
     pub(super) kind: RemoteEntryKind,
     pub(super) size: Option<u64>,
+    pub(super) modified: Option<SystemTime>,
 }
 
 const MAX_VISITS: usize = 128;

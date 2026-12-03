@@ -17,10 +17,10 @@ use std::{
     path::Component,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const ATTRIBUTES: &str = "standard::name,standard::type,standard::size";
+const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,time::modified,time::modified-usec,time::modified-nsec";
 const BATCH_SIZE: i32 = 128;
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,7 +116,30 @@ fn entry(info: gio::FileInfo) -> Result<RemoteEntry, glib::Error> {
     let size = (kind == RemoteEntryKind::File && info.has_attribute("standard::size"))
         .then(|| u64::try_from(info.size()).ok())
         .flatten();
-    Ok(RemoteEntry { name, kind, size })
+    Ok(RemoteEntry {
+        name,
+        kind,
+        size,
+        modified: modified(&info),
+    })
+}
+
+fn modified(info: &gio::FileInfo) -> Option<SystemTime> {
+    if info.attribute_type("time::modified") != gio::FileAttributeType::Uint64 {
+        return None;
+    }
+    let subseconds = |attribute: &str, units_per_second| {
+        (info.attribute_type(attribute) == gio::FileAttributeType::Uint32)
+            .then(|| info.attribute_uint32(attribute))
+            .filter(|value| *value < units_per_second)
+    };
+    let nanos = subseconds("time::modified-nsec", 1_000_000_000)
+        .or_else(|| subseconds("time::modified-usec", 1_000_000).map(|micros| micros * 1000))
+        .unwrap_or_default();
+    UNIX_EPOCH.checked_add(Duration::new(
+        info.attribute_uint64("time::modified"),
+        nanos,
+    ))
 }
 
 async fn read_entries(
@@ -1183,17 +1206,43 @@ mod tests {
         assert_eq!(regular.name, name);
         assert!(regular.kind == RemoteEntryKind::File);
         assert_eq!(regular.size, Some(240));
+        assert_eq!(regular.modified, None);
 
         info.set_file_type(gio::FileType::SymbolicLink);
+        info.set_attribute_uint64("time::modified", 95);
         let link = entry(info.clone()).unwrap();
         assert!(link.kind == RemoteEntryKind::Symlink);
         assert_eq!(link.size, None);
+        assert_eq!(link.modified, Some(UNIX_EPOCH + Duration::from_secs(95)));
 
         for bad in ["", ".", "..", "child/subchild", "child/", "/etc"] {
             info.set_name(Path::new(bad));
             assert!(entry(info.clone()).is_err(), "accepted {bad:?}");
         }
         assert!(entry(gio::FileInfo::new()).is_err());
+    }
+
+    #[test]
+    fn sftp_modified_requires_seconds_and_uses_available_precision() {
+        let info = gio::FileInfo::new();
+        info.set_attribute_uint32("time::modified-usec", 246);
+        assert_eq!(modified(&info), None);
+        info.set_attribute_uint64("time::modified", 0);
+        assert_eq!(
+            modified(&info),
+            Some(UNIX_EPOCH + Duration::from_micros(246))
+        );
+        info.set_attribute_uint32("time::modified-nsec", 42);
+        assert_eq!(modified(&info), Some(UNIX_EPOCH + Duration::from_nanos(42)));
+        info.set_attribute_uint32("time::modified-nsec", 1_000_000_000);
+        assert_eq!(
+            modified(&info),
+            Some(UNIX_EPOCH + Duration::from_micros(246))
+        );
+        info.set_attribute_uint32("time::modified-usec", 1_000_000);
+        assert_eq!(modified(&info), Some(UNIX_EPOCH));
+        info.set_attribute_uint64("time::modified", u64::MAX);
+        assert_eq!(modified(&info), None);
     }
 
     #[test]

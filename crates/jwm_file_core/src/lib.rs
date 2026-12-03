@@ -118,7 +118,7 @@ pub use create_archive::{
     create_tar_gz, create_tar_gz_checkpointed, create_tar_gz_durable, create_zip,
     create_zip_checkpointed, create_zip_durable,
 };
-pub use directory_order::DirectoryOrder;
+pub use directory_order::{DirectoryOrder, DirectorySortKey};
 #[cfg(target_os = "linux")]
 pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
 #[cfg(target_os = "linux")]

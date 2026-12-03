@@ -482,6 +482,9 @@ impl Workspace {
                 model.replace(Default::default());
             }
             self.view.clear();
+            if let Some(state) = self.state.upgrade() {
+                self.view.set_order(state.borrow().order);
+            }
             self.show_address();
             self.sync(&key.location);
             if let Some(content) = self.content.upgrade() {
@@ -807,9 +810,21 @@ impl Workspace {
             };
             let result = match result {
                 Ok(entries) if !cancel.is_cancelled() => {
-                    gio::spawn_blocking(move || Snapshot::new(entries))
-                        .await
-                        .map_err(|_| "无法处理远程目录列表。".to_owned())
+                    let Some(order) = weak.upgrade().map(|this| this.view.order()) else {
+                        return;
+                    };
+                    let worker_cancel = cancel.clone();
+                    match gio::spawn_blocking(move || {
+                        let snapshot = Snapshot::new(entries);
+                        let order = snapshot.prepare_order(order, &worker_cancel)?;
+                        Some((snapshot, order))
+                    })
+                    .await
+                    {
+                        Ok(Some(rows)) => Ok(rows),
+                        Ok(None) => return,
+                        Err(_) => Err("无法处理远程目录列表。".to_owned()),
+                    }
                 }
                 Ok(_) => return,
                 Err(error) => Err(error),
@@ -821,7 +836,7 @@ impl Workspace {
                 return;
             };
             match result {
-                Ok(listing) => {
+                Ok((listing, order)) => {
                     let key = ViewKey {
                         tab,
                         location: location.clone(),
@@ -836,9 +851,9 @@ impl Workspace {
                     };
                     let count = listing.len();
                     if this.displayed.borrow().as_ref() == Some(&key) {
-                        this.view.refresh_entries(listing, show_hidden);
+                        this.view.refresh_entries(listing, order, show_hidden);
                     } else {
-                        this.view.set_entries(listing, show_hidden);
+                        this.view.set_entries(listing, order, show_hidden);
                     }
                     this.cache.borrow_mut().forget(&key);
                     this.displayed.replace(Some(key));

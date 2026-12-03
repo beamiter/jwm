@@ -94,6 +94,7 @@ mod tests {
             name: name.clone(),
             kind: RemoteEntryKind::File,
             size: Some(5),
+            modified: None,
         };
         let parent = Path::new("/p");
         let source = parent.join(name);
