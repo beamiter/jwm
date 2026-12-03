@@ -1,5 +1,21 @@
 # SFTP document lifecycle validation — 2026-12-03
 
+## Verified result
+
+All three lifecycle cases passed at implementation commit
+[`18b5b0e1cae74608c0fd8388746e79cffb66ab36`](https://github.com/beamiter/jwm/commit/18b5b0e1cae74608c0fd8388746e79cffb66ab36)
+in [run 47109952136](https://github.com/beamiter/jwm/actions/runs/47109952136),
+job `144265736209`. This commit includes master
+`a007d17d80bd59048ea73c38eed19c09ce5ad22e`. The final evidence commit changes only
+documentation and captured receipts; it leaves the tested implementation,
+workflow and test programs unchanged.
+
+The original successful artifact is retained under [`attempt-3/`](attempt-3/).
+Its [`summary.json`](attempt-3/summary.json), individual case receipts,
+[`ci-job.json`](attempt-3/ci-job.json) and
+[`build-test.log`](attempt-3/build-test.log) distinguish the native observations
+from build and contract-test results. Earlier failures remain recorded below.
+
 ## Baseline
 
 - Repository: `beamiter/jwm`.
@@ -41,7 +57,7 @@ failures, not cancellation/disconnect passes.
 
 The ordinary open case listed the target correctly. The test expected a literal
 combining U+0301 character in its AT-SPI label, but JWM intentionally displays
-that character as `\\u{301}`. The corrected oracle keeps the displayed label
+that character as `\u{301}`. The corrected oracle keeps the displayed label
 separate from the raw filename required in the default-app receipt. A literal
 backslash filename is now also present as a decoy, and must remain distinct.
 
@@ -98,8 +114,57 @@ mount failure while the original TCP throttling remained in use.
   cancellation key was sent. This is a failed test-input step, not evidence that
   the product rejected cancellation. Fixture teardown still completed.
 
-The next correction uses real Tab navigation, bounded by 40 keys and six seconds.
+The third candidate uses real Tab navigation, bounded by 40 keys and six seconds.
 AT-SPI still independently requires the exact visible cancel button to be focused
 before Space is sent. Lookup failures, wrong controls and exhausted bounds fail
-closed. The offline suite now has 26 passing tests. Native cancellation and the
-same-session retry remain **not yet verified** until the third candidate runs.
+closed. The offline suite has 26 passing tests. The successful native cancellation
+and same-session retry are recorded in the third attempt below.
+
+## Third candidate: all native cases passed
+
+The hosted Ubuntu 24.04 runner executed the real GTK4 X11 / GVfs / OpenSSH path
+with Rust 1.92.0. Rustfmt, Clippy (`--all-targets -- -D warnings`), 26 Python
+oracle tests, 8 TCP proxy tests, 7 targeted `remote_open_storage` Rust tests and
+the locked Files build passed. The pre-existing native SFTP open and
+no-overwrite upload cases also passed. These are targeted acceptance results,
+not a claim that every repository test or every display backend was exercised.
+
+| Case | Observed result |
+| --- | --- |
+| Exact Unicode open | Two native Down keys reached the exact independently focused row among four decoys; the default handler received all 241,664 bytes and the unchanged raw basename. One launch matched one receipt. |
+| Cancel during download | A real anonymous staging inode contained 65,536 bytes before input. Three native Tab keys focused the visible cancel button; Space produced `已取消打开远程文件。`. The cancelled operation had zero launches/receipts, no remaining slot and no open staging descriptor. A 1,000 ms quiet period preceded retry. |
+| Retry after cancel | The same Files/GVfs session reopened the same exact row and handed off all 8,388,608 bytes exactly once, with the complete expected SHA-256. |
+| Disconnect during download | After observing 65,536 real staging bytes, the relay closed the live TCP connection. The UI reported the underlying SSH process exited. Zero launches/receipts appeared, including a 2,000 ms quiet period; no slot or staging descriptor remained. |
+| Permissions and lifetime | Both successful handoffs were owned regular non-symlink files, with one hardlink, file mode `0400` and parent mode `0700`. Each remained readable after normal Files exit 0. |
+| Fixture cleanup | All three cases preserved the remote source, removed the private runtime, closed both listeners and left no tracked native, proxy, SSH or adopted fixture processes. |
+
+The target name is `JWM SFTP 文档 % café.txt`, with an original decomposed U+0301.
+The GTK display escape and a literal-backslash decoy remained distinct; the
+handler's raw basename was checked separately. The observed staging inode had
+`nlink = 0` and mode `0600`; it was not mistaken for a published `0400` copy.
+
+| Complete payload | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Ordinary open | 241,664 | `16fe30bcea1b62c7d252ed9911bce49855e95a28f95b16ef1d75aa8080dd5534` |
+| Cancel/retry and disconnect fixture | 8,388,608 | `3c120d9b15e8d3f43ff02429452da64abcf985cbc6a8d46e78518b56f62b7183` |
+
+The large-file hash was verified by a completed handler read only in the
+cancel/retry case. The disconnect case deliberately never produced a complete
+copy or a default-application handoff.
+
+Provenance recorded in the original summary and
+[`ci-metadata.json`](attempt-3/ci-metadata.json):
+
+- Test-tool SHA-256:
+  `470cdbfb8290a868a328eac4a934c7924c41a82c9d5733184f7fec3cd18cc981`.
+- Built Files binary SHA-256:
+  `40ac83f9d2cf64ee4ce703d12221b05aa339eecbf4b5c0e6b1683f4ede5253ae`.
+- Artifact `15724240257`, 17,040 bytes, downloaded and verified against SHA-256
+  `293430e8106fa0f7e3cee015fa636113fe5931522c02b6fd224514ca016828df`.
+
+The sub-millisecond/millisecond cleanup fields time only the observer after the
+terminal status has appeared; they are not end-to-end cancellation or disconnect
+latency measurements. Successful copies intentionally survived normal Files
+shutdown and were removed only by the isolated session's final teardown. No
+working-desktop process, MIME association or account SSH configuration was used
+or modified.

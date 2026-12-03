@@ -1,0 +1,26 @@
+{
+  "source_commit": "18b5b0e1cae74608c0fd8388746e79cffb66ab36",
+  "run_id": 47109952136,
+  "job_id": 144265736209,
+  "conclusion": "success",
+  "artifact_id": 15724240257,
+  "artifact_sha256": "293430e8106fa0f7e3cee015fa636113fe5931522c02b6fd224514ca016828df",
+  "artifact_size_bytes": 17040,
+  "artifact_created_at": "2026-12-03T13:10:54Z",
+  "run_url": "https://github.com/beamiter/jwm/actions/runs/47109952136",
+  "observed_cases": {
+    "open": "passed",
+    "cancel": "passed, including same-session retry",
+    "disconnect": "passed"
+  },
+  "build_checks": {
+    "rust_toolchain": "1.92.0",
+    "python_oracle_tests": 26,
+    "tcp_proxy_tests": 8,
+    "remote_open_storage_tests": 7,
+    "rustfmt": "passed",
+    "clippy_all_targets_deny_warnings": "passed",
+    "locked_build": "passed"
+  },
+  "build_log_scope": "Unmodified complete Build Files step extracted from the hosted job log; surrounding runner/install/native steps are available at run_url."
+}

@@ -55,9 +55,11 @@ that variable to bypass the guard on a working desktop.
 Each case uses separate temporary HOME and XDG config/data/cache/state/runtime
 directories, a fresh D-Bus session and Xvfb display. The text/plain association is
 written only inside that private configuration. The fixture generates fresh SSH
-host and client keys, pins its known-host entry, disables interactive credentials
-and forwarding, and binds only loopback. It never uses account SSH identities or
-an installed desktop's MIME settings. The existing SFTP upload fixture remains a
+host and client keys, writes an isolated known-hosts file for that host key,
+disables interactive credentials and forwarding, and binds only loopback. GVfs
+supplies its own localhost host-authentication option; rejection of an incorrect
+host key is outside this suite. It never uses account SSH identities or an
+installed desktop's MIME settings. The existing SFTP upload fixture remains a
 separate test with its own writable chroot.
 
 The fixture roots are deliberately short and fixed under `/tmp`. GVfs supplies
@@ -131,9 +133,15 @@ without adding speculative cancellation hooks or weakening file-identity checks.
 ## Evidence and limits
 
 The dated validation record is in
-`docs/validation/files-sftp-open-2026-12-03/`. It distinguishes local Python
-checks, hosted Rust checks, and actual native SFTP outcomes. An absent prerequisite
-or an unexecuted native case is never counted as a pass.
+[`docs/validation/files-sftp-open-2026-12-03/`](validation/files-sftp-open-2026-12-03/).
+All three cases passed at implementation commit
+`18b5b0e1cae74608c0fd8388746e79cffb66ab36` in
+[run 47109952136](https://github.com/beamiter/jwm/actions/runs/47109952136).
+The record preserves the two earlier failures and the successful artifact,
+including exact byte counts, complete hashes, launch/receipt correlation,
+positive partial-stage observations and teardown results. It distinguishes local
+Python checks, hosted Rust checks, and actual native SFTP outcomes. An absent
+prerequisite or an unexecuted native case is never counted as a pass.
 
 These cases validate the actual GTK4 X11/GVfs/OpenSSH path on the named CI runner.
 They do not establish Wayland behavior, interoperability with every SFTP server,

@@ -1,0 +1,108 @@
+{
+  "case": "cancel",
+  "backend": "SFTP",
+  "display": "X11",
+  "result": "passed",
+  "expected": {
+    "name": "JWM SFTP 文档 % café.txt",
+    "bytes": 8388608,
+    "sha256": "3c120d9b15e8d3f43ff02429452da64abcf985cbc6a8d46e78518b56f62b7183"
+  },
+  "local_control": {
+    "path": "/tmp/jwmsftp-ip9j2cfw/launcher-control.txt",
+    "name": "launcher-control.txt",
+    "bytes": 41,
+    "sha256": "ece0ef1bfca4d71d033b499aa6848cb8e2d30f179753b38b68fcda0e01ddf28c",
+    "mode": 420,
+    "uid": 1001,
+    "nlink": 1,
+    "regular": true,
+    "symlink": false,
+    "parent_mode": 448,
+    "parent_uid": 1001,
+    "event_id": "g6gzolmn",
+    "handler_pid": 8801
+  },
+  "local_control_launch": {
+    "event_id": "g6gzolmn",
+    "handler_pid": 8801,
+    "path": "/tmp/jwmsftp-ip9j2cfw/launcher-control.txt"
+  },
+  "selection": {
+    "name": "JWM SFTP 文档 % café.txt",
+    "display_name": "JWM SFTP 文档 % cafe\\u{301}.txt",
+    "exact_focused": true,
+    "down_keys": 2,
+    "input": "Ctrl+F → Escape → Home → Down as needed"
+  },
+  "partial_stage": {
+    "fd": 16,
+    "slot": "jwm-files-remote-open-000",
+    "bytes": 65536,
+    "regular": true,
+    "mode": 384,
+    "nlink": 0
+  },
+  "cancel_input": {
+    "route": "native Tab → focused Cancel Open → Space",
+    "tab_keys": 3,
+    "max_tab_keys": 40,
+    "focus_deadline_ms": 6000,
+    "focus_elapsed_ms": 187.655
+  },
+  "terminal_status": "已取消打开远程文件。",
+  "failure_cleanup": {
+    "slots": [],
+    "open_fds": [],
+    "elapsed_ms": 0.739
+  },
+  "late_handoff_quiet_ms": 1000,
+  "failed_operation_handoffs": 0,
+  "recovery_selection": {
+    "name": "JWM SFTP 文档 % café.txt",
+    "display_name": "JWM SFTP 文档 % cafe\\u{301}.txt",
+    "exact_focused": true,
+    "down_keys": 2,
+    "input": "Ctrl+F → Escape → Home → Down as needed"
+  },
+  "receipt": {
+    "path": "/tmp/jwmsftp-ip9j2cfw/run/jwm-files-remote-open-000/JWM SFTP 文档 % café.txt",
+    "name": "JWM SFTP 文档 % café.txt",
+    "bytes": 8388608,
+    "sha256": "3c120d9b15e8d3f43ff02429452da64abcf985cbc6a8d46e78518b56f62b7183",
+    "mode": 256,
+    "uid": 1001,
+    "nlink": 1,
+    "regular": true,
+    "symlink": false,
+    "parent_mode": 448,
+    "parent_uid": 1001,
+    "event_id": "50leq0hc",
+    "handler_pid": 8907
+  },
+  "launch": {
+    "event_id": "50leq0hc",
+    "handler_pid": 8907,
+    "path": "/tmp/jwmsftp-ip9j2cfw/run/jwm-files-remote-open-000/JWM SFTP 文档 % café.txt"
+  },
+  "accepted_status": "已将本地只读副本交给默认应用。",
+  "close_route": "WM_DELETE_WINDOW → normal Files exit 0",
+  "accepted_copy_retained_after_close": true,
+  "total_handoffs": 1,
+  "source_unchanged": true,
+  "native_exit_code": 0,
+  "control_socket_path_bytes_with_suffix": 94,
+  "fixture_cleanup": {
+    "native_remaining_processes": [],
+    "native_observed_processes": 11,
+    "proxy_remaining_processes": [],
+    "proxy_observed_processes": 1,
+    "sshd_remaining_processes": [],
+    "sshd_observed_processes": 7,
+    "adopted_descendant_count": 16,
+    "fixture_remaining_processes": [],
+    "proxy_port_closed": true,
+    "sshd_port_closed": true,
+    "private_runtime_removed": true
+  }
+}
