@@ -39,6 +39,12 @@ observable without changing production code. The test requires positive partial
 transfer evidence before injecting a failure. Merely clicking Cancel immediately
 after Return, or stopping an unused server, does not satisfy the contract.
 
+Cancellation uses native Tab navigation (at most 40 keys and six seconds),
+independent AT-SPI observation of the exact visible cancel button's focus, and
+then native Space. It does not depend on the runner implementing AT-SPI's
+programmatic GrabFocus method. Wrong controls, stale objects and navigation
+timeouts cannot count as a cancellation.
+
 ## Isolation and prerequisites
 
 Run the native command only on a disposable GitHub Actions runner. It deliberately

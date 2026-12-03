@@ -300,5 +300,87 @@ class NativeFixtureContractTests(unittest.TestCase):
             native.control_socket_budget(Path(str(root) + "é"))
 
 
+class CancelFocusTests(unittest.TestCase):
+    class Button:
+        def __init__(self, name="取消打开", role="button", showing=True, focused=False):
+            self.name, self.role = name, role
+            self.showing, self.focused = showing, focused
+
+        def get_name(self):
+            return self.name
+
+        def get_role(self):
+            return self.role
+
+        def get_state_set(self):
+            states = {"showing": self.showing, "focused": self.focused}
+            return SimpleNamespace(contains=lambda state: states.get(state, False))
+
+    def setUp(self):
+        self.now = 0.0
+        self.keys = []
+        self.atspi = SimpleNamespace(Role=SimpleNamespace(PUSH_BUTTON="button"),
+                                     StateType=SimpleNamespace(SHOWING="showing", FOCUSED="focused"))
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def focus(self, nodes, **kwargs):
+        options = dict(press_key=self.keys.append, sleep=self.sleep, clock=lambda: self.now)
+        options.update(kwargs)
+        with patch.object(native.shared, "application", return_value=object()), \
+                patch.object(native.shared, "descendants", side_effect=lambda _: iter(nodes)):
+            return native.focus_cancel_button(self.atspi, 123, **options)
+
+    def test_native_tab_ignores_wrong_and_hidden_controls_until_exact_button_focused(self):
+        target = self.Button()
+        nodes = [self.Button(name="取消", focused=True),
+                 self.Button(role="label", focused=True),
+                 self.Button(showing=False, focused=True), target]
+
+        def keypress(key):
+            self.keys.append(key)
+            target.focused = len(self.keys) == 3
+
+        evidence = self.focus(nodes, press_key=keypress, max_tabs=3)
+        self.assertEqual(self.keys, ["Tab"] * 3)
+        self.assertEqual(evidence["tab_keys"], 3)
+        self.assertTrue(target.focused)
+
+    def test_native_tab_stops_at_key_budget_without_activating_any_control(self):
+        with self.assertRaises(AssertionError):
+            self.focus([self.Button()], max_tabs=3)
+        self.assertEqual(self.keys, ["Tab"] * 3)
+
+    def test_missing_exact_button_stops_at_deadline_without_sending_keys(self):
+        with self.assertRaises(AssertionError):
+            self.focus([self.Button(name="取消", focused=True)], seconds=0.1)
+        self.assertEqual(self.keys, [])
+        self.assertGreaterEqual(self.now, 0.1)
+
+    def test_only_transient_accessibility_errors_are_retried(self):
+        class TransientAccessibilityError(Exception):
+            pass
+
+        with self.subTest("transient accessibility lookup is retried"):
+            with patch.object(native, "cancel_button",
+                              side_effect=[TransientAccessibilityError("stale"), self.Button(focused=True)]):
+                evidence = self.focus([], transient_errors=(TransientAccessibilityError,))
+            self.assertEqual(evidence["tab_keys"], 0)
+
+        with self.subTest("programming errors propagate"):
+            with patch.object(native, "cancel_button", side_effect=ValueError("bad observer")):
+                with self.assertRaises(ValueError):
+                    self.focus([], transient_errors=(TransientAccessibilityError,))
+
+        with self.subTest("keyboard errors propagate even if their type matches"):
+            def broken_keypress(key):
+                raise TransientAccessibilityError("input failure")
+
+            with self.assertRaises(TransientAccessibilityError):
+                self.focus([self.Button()], press_key=broken_keypress,
+                           transient_errors=(TransientAccessibilityError,))
+
+
 if __name__ == "__main__":
     unittest.main()

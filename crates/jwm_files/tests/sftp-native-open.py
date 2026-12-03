@@ -228,6 +228,44 @@ def cancel_button(atspi, pid):
     return None
 
 
+def focus_cancel_button(atspi, pid, *, press_key=None, max_tabs=40, seconds=6,
+                        sleep=time.sleep, clock=time.monotonic, transient_errors=()):
+    """Navigate the real GTK focus chain; AT-SPI only observes the exact button.
+
+    Some GTK4 versions expose the component interface but do not implement
+    AT-SPI GrabFocus. Native Tab input exercises the ordinary UI route and is
+    bounded by both a key count and a wall-clock deadline.
+    """
+    if press_key is None:
+        press_key = lambda key: run("xdotool", "key", "--clearmodifiers", key)
+    started, tabs, button = clock(), 0, None
+    while True:
+        focused = False
+        try:
+            if button is None:
+                button = cancel_button(atspi, pid)
+            if button is not None:
+                state = button.get_state_set()
+                focused = state.contains(atspi.StateType.SHOWING) and state.contains(atspi.StateType.FOCUSED)
+        except transient_errors:
+            # A stale accessibility object may be replaced. Never swallow a
+            # keyboard failure or a non-accessibility programming error.
+            button = None
+        elapsed = clock() - started
+        if elapsed > seconds:
+            raise AssertionError(f"native Tab did not focus Cancel Open within {max_tabs} keys / {seconds}s")
+        if focused:
+            return {"route": "native Tab → focused Cancel Open → Space", "tab_keys": tabs,
+                    "max_tab_keys": max_tabs, "focus_deadline_ms": int(seconds * 1000),
+                    "focus_elapsed_ms": round(elapsed * 1000, 3)}
+        if tabs >= max_tabs or elapsed >= seconds:
+            raise AssertionError(f"native Tab did not focus Cancel Open within {max_tabs} keys / {seconds}s")
+        if button is not None:
+            press_key("Tab")
+            tabs += 1
+        sleep(0.04)
+
+
 def inside(binary, root, case, location):
     import gi
     gi.require_version("Atspi", "2.0")
@@ -291,10 +329,7 @@ def inside(binary, root, case, location):
                 outcome["partial_stage"] = wait_for(partial, "no nonzero incomplete local stage observed", seconds=15)
                 assert cancel_button(Atspi, proc.pid), "no native cancel button during partial read"
                 if case == "cancel":
-                    button = cancel_button(Atspi, proc.pid)
-                    assert button.get_component_iface().grab_focus(), "could not focus native Cancel Open"
-                    wait_for(lambda: button.get_state_set().contains(Atspi.StateType.FOCUSED),
-                             "Cancel Open button did not acquire native focus")
+                    outcome["cancel_input"] = focus_cancel_button(Atspi, proc.pid, transient_errors=(GLib.Error,))
                     run("xdotool", "key", "--clearmodifiers", "space")
                     outcome["terminal_status"] = wait_for(lambda: status(CANCELLED), "native cancellation not acknowledged")
                 else:

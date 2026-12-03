@@ -1,0 +1,72 @@
+{
+  "case": "disconnect",
+  "backend": "SFTP",
+  "display": "X11",
+  "result": "passed",
+  "expected": {
+    "name": "JWM SFTP 文档 % café.txt",
+    "bytes": 8388608,
+    "sha256": "3c120d9b15e8d3f43ff02429452da64abcf985cbc6a8d46e78518b56f62b7183"
+  },
+  "local_control": {
+    "path": "/tmp/jwmsftp-f7j4chu4/launcher-control.txt",
+    "name": "launcher-control.txt",
+    "bytes": 41,
+    "sha256": "ece0ef1bfca4d71d033b499aa6848cb8e2d30f179753b38b68fcda0e01ddf28c",
+    "mode": 420,
+    "uid": 1001,
+    "nlink": 1,
+    "regular": true,
+    "symlink": false,
+    "parent_mode": 448,
+    "parent_uid": 1001,
+    "event_id": "jhsnhqe4",
+    "handler_pid": 8999
+  },
+  "local_control_launch": {
+    "event_id": "jhsnhqe4",
+    "handler_pid": 8999,
+    "path": "/tmp/jwmsftp-f7j4chu4/launcher-control.txt"
+  },
+  "selection": {
+    "name": "JWM SFTP 文档 % café.txt",
+    "display_name": "JWM SFTP 文档 % cafe\\u{301}.txt",
+    "exact_focused": true,
+    "down_keys": 2,
+    "input": "Ctrl+F → Escape → Home → Down as needed"
+  },
+  "partial_stage": {
+    "fd": 16,
+    "slot": "jwm-files-remote-open-000",
+    "bytes": 65536,
+    "regular": true,
+    "mode": 384,
+    "nlink": 0
+  },
+  "terminal_status": "无法打开远程文件：The connection is closed (the underlying SSH process exited)",
+  "failure_cleanup": {
+    "slots": [],
+    "open_fds": [],
+    "elapsed_ms": 0.7
+  },
+  "late_handoff_quiet_ms": 2000,
+  "failed_operation_handoffs": 0,
+  "close_route": "WM_DELETE_WINDOW → normal Files exit 0",
+  "total_handoffs": 0,
+  "source_unchanged": true,
+  "native_exit_code": 0,
+  "control_socket_path_bytes_with_suffix": 94,
+  "fixture_cleanup": {
+    "native_remaining_processes": [],
+    "native_observed_processes": 7,
+    "proxy_remaining_processes": [],
+    "proxy_observed_processes": 1,
+    "sshd_remaining_processes": [],
+    "sshd_observed_processes": 9,
+    "adopted_descendant_count": 14,
+    "fixture_remaining_processes": [],
+    "proxy_port_closed": true,
+    "sshd_port_closed": true,
+    "private_runtime_removed": true
+  }
+}

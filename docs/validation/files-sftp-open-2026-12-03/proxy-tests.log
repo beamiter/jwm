@@ -8,6 +8,6 @@ test_bidirectional_byte_exact_and_half_close (__main__.TransportTests.test_bidir
 test_shutdown_stopped_reader (__main__.TransportTests.test_shutdown_stopped_reader) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 0.030s
+Ran 8 tests in 0.029s
 
 OK

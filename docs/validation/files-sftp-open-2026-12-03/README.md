@@ -70,7 +70,36 @@ preserves the inner native error instead of replacing it with a generic runner
 exit message. The original 512 KiB/s TCP rate limit remains unchanged, isolating
 the path/display corrections from an unproven transport-policy change.
 
-The next candidate incorporates master
+## Second candidate: open/disconnect pass; cancel input blocked
+
+Candidate `0fa5d9e2c8886c264af334c1f33ba9d3e1db697d` incorporates master
 `a007d17d80bd59048ea73c38eed19c09ce5ad22e`, including the concurrently completed
-search-preview update. The new lifecycle cases remain **not yet verified** until
-the corrected candidate earns its own native receipt.
+search-preview update. It ran in
+[run 47105352394](https://github.com/beamiter/jwm/actions/runs/47105352394), job
+`144249586732`. Its original receipts are retained under `attempt-2/`.
+
+All three cases now authenticated and selected the exact row. The control-socket
+budget was 94 bytes, confirming that the short runtime paths removed the earlier
+mount failure while the original TCP throttling remained in use.
+
+- **Open passed:** native selection took two Down keys among the decoys. The
+  handler received 241,664 bytes with SHA-256
+  `16fe30bcea1b62c7d252ed9911bce49855e95a28f95b16ef1d75aa8080dd5534`, raw Unicode
+  basename, file mode `0400`, owner-only `0700` slot and a single regular inode.
+  One application invocation matched one complete content receipt. Files exited
+  normally after WM_DELETE_WINDOW, and the accepted copy remained readable.
+- **Disconnect passed:** 65,536 real partial bytes were observed before the TCP
+  connection was closed. The native UI reported that the underlying SSH process
+  exited. No application was invoked, no completed handoff appeared, and the
+  failed slot and open staging descriptors were gone. Both ports and all tracked
+  fixture processes were cleaned up.
+- **Cancel did not pass:** 65,536 partial bytes and the visible cancel button were
+  observed, but AT-SPI `Component.GrabFocus` returned an error before the native
+  cancellation key was sent. This is a failed test-input step, not evidence that
+  the product rejected cancellation. Fixture teardown still completed.
+
+The next correction uses real Tab navigation, bounded by 40 keys and six seconds.
+AT-SPI still independently requires the exact visible cancel button to be focused
+before Space is sent. Lookup failures, wrong controls and exhausted bounds fail
+closed. The offline suite now has 26 passing tests. Native cancellation and the
+same-session retry remain **not yet verified** until the third candidate runs.

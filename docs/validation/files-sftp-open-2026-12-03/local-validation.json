@@ -1,5 +1,5 @@
 {
-  "recorded_at_utc": "2026-12-03T12:24:18.202261+00:00",
+  "recorded_at_utc": "2026-12-03T12:51:54.349318+00:00",
   "scope": "local Python controls only; native GTK/SFTP evaluated separately in hosted CI",
   "checks": [
     {
@@ -62,8 +62,8 @@
     "native_cases_executed": 0
   },
   "source_files": {
-    "crates/jwm_files/tests/sftp-native-open.py": "9db273ed51fd7c0bada5b2eb8f02790d2edbc9eb1512d639e4bd5932ebb971ed",
-    "crates/jwm_files/tests/test-sftp-native-open.py": "c9df3ba66d950c864c6e7f59197a45aea06bcd4435834573ad3a2d909fbf6adb",
+    "crates/jwm_files/tests/sftp-native-open.py": "470cdbfb8290a868a328eac4a934c7924c41a82c9d5733184f7fec3cd18cc981",
+    "crates/jwm_files/tests/test-sftp-native-open.py": "eb1e4db8250fe636f3b558519861f74ec8c43cb2fbf59c76a70f2e44b5073e2b",
     "crates/jwm_files/src/remote_open_storage.rs": "4578ea41e24dae500a9c3dc4747302953300f7cd5b7d84a36502fd2168bb08cf"
   }
 }

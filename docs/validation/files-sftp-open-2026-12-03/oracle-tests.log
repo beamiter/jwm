@@ -1,3 +1,7 @@
+test_missing_exact_button_stops_at_deadline_without_sending_keys (__main__.CancelFocusTests.test_missing_exact_button_stops_at_deadline_without_sending_keys) ... ok
+test_native_tab_ignores_wrong_and_hidden_controls_until_exact_button_focused (__main__.CancelFocusTests.test_native_tab_ignores_wrong_and_hidden_controls_until_exact_button_focused) ... ok
+test_native_tab_stops_at_key_budget_without_activating_any_control (__main__.CancelFocusTests.test_native_tab_stops_at_key_budget_without_activating_any_control) ... ok
+test_only_transient_accessibility_errors_are_retried (__main__.CancelFocusTests.test_only_transient_accessibility_errors_are_retried) ... ok
 test_control_socket_budget_accepts_107_bytes_and_rejects_108 (__main__.NativeFixtureContractTests.test_control_socket_budget_accepts_107_bytes_and_rejects_108) ... ok
 test_control_socket_budget_counts_native_bytes_instead_of_characters (__main__.NativeFixtureContractTests.test_control_socket_budget_counts_native_bytes_instead_of_characters) ... ok
 test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy (__main__.NativeFixtureContractTests.test_display_oracle_distinguishes_unicode_row_from_literal_escape_decoy) ... ok
@@ -22,6 +26,6 @@ test_symlink_leaf_is_rejected (__main__.ReceiptTests.test_symlink_leaf_is_reject
 test_unrelated_runtime_is_rejected (__main__.ReceiptTests.test_unrelated_runtime_is_rejected) ... ok
 
 ----------------------------------------------------------------------
-Ran 22 tests in 0.053s
+Ran 26 tests in 0.061s
 
 OK
