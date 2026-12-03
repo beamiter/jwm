@@ -38,6 +38,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 4096;
 const UPLOAD_TRAILER: &str = "jwm-files-upload-ready";
 const PUBLISHED: &[u8] = b"published\n";
+const UPLOAD_CONFLICT: &[u8] = b"conflict\n";
+const UPLOAD_CONFLICT_MESSAGE: &str = "同名文件或文件夹已存在，未覆盖";
 const CREATED: &[u8] = b"created\n";
 const REJECTED: &[u8] = b"rejected\n";
 const LENGTH_DIGITS: usize = 20;
@@ -112,8 +114,8 @@ name=${path##*/}
 [ -n "$name" ] || reject
 cd -P "${parent:-/}" || reject
 if [ -e "./$name" ] || [ -L "./$name" ]; then
-    printf '%s\n' 'The upload destination already exists' >&2
-    reject
+    printf 'conflict\n'
+    exit 1
 fi
 umask 077
 stage=$(mktemp -d ./.jwm-files-upload.XXXXXXXXXX) || reject
@@ -944,6 +946,11 @@ fn upload_from(
     );
     if upload.trailer_sent() && receipt == PUBLISHED {
         return Ok(());
+    }
+    // This receipt is emitted only before writing a staging file. Do not
+    // infer a conflict from CLI diagnostics or an uncertain commit outcome.
+    if receipt == UPLOAD_CONFLICT {
+        return Err(UPLOAD_CONFLICT_MESSAGE.into());
     }
     if receipt == REJECTED {
         return Err(status.err().unwrap_or_else(|| "容器拒绝了上传".into()));
@@ -1778,7 +1785,12 @@ stat() {{
         upload(&empty, &progress).unwrap();
         assert_eq!(progress.snapshot(), (0, Some(0)));
         assert_eq!(fs::read(&empty).unwrap(), b"");
-        assert!(upload(&destination, &Progress::new(None)).is_err());
+        let progress = Progress::new(None);
+        assert_eq!(
+            upload(&destination, &progress).unwrap_err(),
+            UPLOAD_CONFLICT_MESSAGE
+        );
+        assert_eq!(progress.snapshot(), (0, Some(0)));
         assert_eq!(fs::read(&destination).unwrap(), b"test\0\xff");
 
         let directory = fixture.0.join("directory");
@@ -1907,7 +1919,22 @@ stat() {{
         );
         let error = result.unwrap_err();
         assert!(!error.contains("无法确认"), "{error}");
+        assert_ne!(error, UPLOAD_CONFLICT_MESSAGE);
         assert_eq!(fs::read(&collision).unwrap(), b"existing");
+
+        let cli_failure = shell_script(
+            "printf '%s\\n' 'The upload destination already exists' >&2; exit 1",
+            &collision,
+        );
+        let error = upload_from(
+            cli_failure,
+            &mut open_source(&source),
+            &cancel,
+            &Progress::new(None),
+        )
+        .unwrap_err();
+        assert_ne!(error, UPLOAD_CONFLICT_MESSAGE);
+        assert!(error.contains("Docker 命令失败"), "{error}");
     }
 
     #[test]

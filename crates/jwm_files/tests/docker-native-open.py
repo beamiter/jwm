@@ -247,6 +247,7 @@ def inside_upload(binary, root, location):
                 except GLib.Error:
                     return None
             status = wait_for(completed, "no visible one-success/one-failure upload receipt", seconds=25)
+            assert f"{NAME}：同名文件或文件夹已存在，未覆盖" in status, status
             assert {x.name for x in target.iterdir()} == {NAME, UPLOAD_NAME}, sorted(os.listdir(target))
             assert (target / NAME).read_bytes() == PROTECTED, "pre-existing remote destination changed"
             assert (target / UPLOAD_NAME).read_bytes() == UPLOAD_PAYLOAD, "committed destination differs"
