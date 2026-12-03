@@ -551,25 +551,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 samples_us[14], samples_us[28],
             );
         }
-        assert!(query.grab_focus());
-        send_key("space");
-        until(
-            || query.text().contains(' '),
-            "Space in the query remains literal input",
-        );
-        assert!(read_preview().is_empty());
-        assert_eq!(panel(&app).as_ref(), Some(&first));
-        println!("GTK4 {backend} search preview: Space and Escape verified via native keyboard");
-
         assert!(alpha.grab_focus());
         send_key("ctrl+f");
         until(
             || {
-                gtk::prelude::GtkWindowExt::focus(&first)
-                    .is_some_and(|focus| {
-                        focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
-                    })
-                    && query.selection_bounds() == Some((0, query.text_length().into()))
+                gtk::prelude::GtkWindowExt::focus(&first).is_some_and(|focus| {
+                    focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+                }) && query.selection_bounds() == Some((0, query.text_length().into()))
             },
             "Ctrl+F focuses the same search and selects the entire previous query",
         );
@@ -588,6 +576,16 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         );
         assert_eq!(panel(&app).as_ref(), Some(&first));
         println!("GTK4 {backend} search: Ctrl+F reused the panel for a different query");
+
+        assert!(query.grab_focus());
+        send_key("space");
+        until(
+            || query.text().contains(' '),
+            "Space in the query remains literal input",
+        );
+        assert!(read_preview().is_empty());
+        assert_eq!(panel(&app).as_ref(), Some(&first));
+        println!("GTK4 {backend} search preview: Space and Escape verified via native keyboard");
     }
 
     let overlong = "\u{fffd}".repeat(jwm_file_core::NameQuery::MAX_BYTES / 3 + 1);
