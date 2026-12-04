@@ -664,7 +664,7 @@ impl View {
         }
     }
 
-    fn submit_search(self: &Rc<Self>) {
+    pub(super) fn submit_search(self: &Rc<Self>) {
         if self.pending.borrow().is_some() {
             return;
         }

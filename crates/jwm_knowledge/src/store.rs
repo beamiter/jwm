@@ -676,6 +676,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn is_collection_member(
+        &self,
+        space: SpaceId,
+        collection: CollectionId,
+        document: &str,
+    ) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE space_id=? AND collection_id=? AND document_id=?)",
+            params![space.0, collection.0, document],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn remove_document(&self, space: SpaceId, document: &str) -> Result<()> {
         self.0.execute(
             "DELETE FROM space_documents WHERE space_id = ? AND document_id = ?",
@@ -882,6 +896,28 @@ impl Store {
 
     pub fn excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<Excerpt>> {
         self.excerpt_records(space, document, "text")
+    }
+
+    /// Delete one captured version's excerpt while its owning document is
+    /// currently a member of this space. Existing excerpt links then stop
+    /// resolving. No source path is opened by this operation.
+    pub fn delete_excerpt(
+        &self,
+        space: SpaceId,
+        document: &str,
+        id: &str,
+        version: VersionId,
+    ) -> Result<bool> {
+        if !valid_id(id) {
+            return Err(StoreError::Invalid("Invalid excerpt ID"));
+        }
+        Ok(self.0.execute(
+            "DELETE FROM excerpts WHERE id=?1 AND space_id=?2 AND version_id=?3
+             AND EXISTS (SELECT 1 FROM versions v JOIN space_documents sd
+                         ON sd.document_id=v.document_id
+                         WHERE v.id=?3 AND sd.space_id=?2 AND sd.document_id=?4)",
+            params![id, space.0, version.0, document],
+        )? == 1)
     }
 
     pub fn pdf_excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<PdfExcerpt>> {

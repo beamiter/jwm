@@ -32,6 +32,7 @@ mod media;
 mod media_tests;
 mod metadata;
 mod notes;
+mod organize;
 mod pdf;
 mod search;
 mod smart_collections;

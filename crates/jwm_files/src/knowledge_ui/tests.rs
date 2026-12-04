@@ -1,4 +1,6 @@
 use super::*;
+#[path = "organize_tests.rs"]
+mod organize_tests;
 use std::{
     fs,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},

@@ -442,6 +442,93 @@ fn locates_excerpts_in_the_exact_owning_membership_and_captured_version() {
 }
 
 #[test]
+fn excerpt_deletion_requires_the_current_membership_and_exact_captured_version() {
+    let data = DataDirectory::new();
+    let mut store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Research").unwrap();
+    let other = store.create_space("Other project").unwrap();
+    for owner in [space, other] {
+        store
+            .allow_root(owner, Path::new("/research"), b"authorized root")
+            .unwrap();
+    }
+    let source = Path::new("source.md");
+    let (document, captured) = store
+        .register_file(space, observation(source, b"captured"))
+        .unwrap();
+    let (_, current) = store
+        .register_file(other, observation(source, b"current"))
+        .unwrap();
+    let saved = Excerpt {
+        id: crate::markdown::new_id().unwrap(),
+        version: captured,
+        anchor: TextAnchor::capture("Pinned evidence", 0..6).unwrap(),
+        comment: "Record the original".into(),
+    };
+    let independent = Excerpt {
+        id: crate::markdown::new_id().unwrap(),
+        ..saved.clone()
+    };
+    store.capture(space, &saved).unwrap();
+    store.capture(other, &independent).unwrap();
+    let revision = store.search_metadata_revision(space).unwrap();
+    let other_revision = store.search_metadata_revision(other).unwrap();
+    assert!(
+        !store
+            .delete_excerpt(other, &document, &saved.id, captured)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_excerpt(space, "different-document", &saved.id, captured)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_excerpt(space, &document, &saved.id, current)
+            .unwrap()
+    );
+    assert_eq!(store.search_metadata_revision(space).unwrap(), revision);
+
+    store.remove_document(space, &document).unwrap();
+    assert!(store.locate_excerpt(&saved.id).unwrap().is_none());
+    assert!(
+        !store
+            .delete_excerpt(space, &document, &saved.id, captured)
+            .unwrap()
+    );
+    store
+        .register_file(space, observation(source, b"current"))
+        .unwrap();
+    assert!(store.locate_excerpt(&saved.id).unwrap().is_some());
+    let revision = store.search_metadata_revision(space).unwrap();
+    assert!(
+        store
+            .delete_excerpt(space, &document, &saved.id, captured)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_excerpt(space, &document, &saved.id, captured)
+            .unwrap()
+    );
+    assert_eq!(store.search_metadata_revision(space).unwrap(), revision + 1);
+    assert_eq!(
+        store.search_metadata_revision(other).unwrap(),
+        other_revision
+    );
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    assert!(store.locate_excerpt(&saved.id).unwrap().is_none());
+    assert!(store.version(captured).unwrap().is_some());
+    assert_eq!(
+        store.excerpts(other, &document).unwrap(),
+        std::slice::from_ref(&independent)
+    );
+}
+
+#[test]
 fn profile_directory_witness_requires_private_directory_metadata() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 

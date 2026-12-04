@@ -1,17 +1,20 @@
 //! Edit the durable reading record without changing the source file.
 
-use super::{Job, View, display_path, error_text};
+use super::{
+    Job, View, display_path, error_text,
+    organize::{self, DocumentTarget},
+};
 use gtk4::{self as gtk, prelude::*};
-use jwm_knowledge::store::{ReadingState, SpaceId, Store, StoreError};
+use jwm_knowledge::store::{ReadingState, Store, StoreError};
 use std::{path::PathBuf, rc::Rc};
 
 struct DocumentMetadata {
-    space: SpaceId,
-    document: String,
+    target: DocumentTarget,
     path: PathBuf,
     identity: Vec<u8>,
     reading: ReadingState,
     tags: Option<Vec<String>>,
+    in_collection: bool,
 }
 
 enum Edit {
@@ -36,15 +39,15 @@ pub(super) fn connect(view: &Rc<View>) {
         else {
             return;
         };
-        let Some((space, document)) = selection(&view) else {
+        let Some(target) = DocumentTarget::current(&view) else {
             return;
         };
         view.run(
             Job::Read,
             None,
-            move |store, _| read(&store, space, document).map_err(error_text),
+            move |store, _| read(&store, target).map_err(error_text),
             |view, data| {
-                if current(view, &data) {
+                if data.target.is_current(view) {
                     present(view, Rc::new(data));
                 }
             },
@@ -52,36 +55,33 @@ pub(super) fn connect(view: &Rc<View>) {
     });
 }
 
-fn selection(view: &View) -> Option<(SpaceId, String)> {
-    let state = view.current()?;
-    Some((state.space?, state.document?))
-}
-
-fn current(view: &View, data: &DocumentMetadata) -> bool {
-    selection(view)
-        .is_some_and(|(space, document)| space == data.space && document == data.document)
-}
-
-fn read(store: &Store, space: SpaceId, document: String) -> Result<DocumentMetadata, StoreError> {
+fn read(store: &Store, target: DocumentTarget) -> Result<DocumentMetadata, StoreError> {
+    let space = target.space;
+    let document = &target.document;
     let (path, identity) = store
-        .document_binding(space, &document)?
+        .document_binding(space, document)?
         .ok_or(StoreError::Invalid("Document is not in this space"))?;
     let reading = store
-        .document_reading_state(space, &document)?
+        .document_reading_state(space, document)?
         .ok_or(StoreError::Invalid("Document is not in this space"))?;
     let authored = path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
     });
     let tags = (!authored)
-        .then(|| store.document_tags(space, &document))
+        .then(|| store.document_tags(space, document))
         .transpose()?;
+    let in_collection = target
+        .collection
+        .map(|collection| store.is_collection_member(space, collection, document))
+        .transpose()?
+        .unwrap_or(false);
     Ok(DocumentMetadata {
-        space,
-        document,
+        target,
         path,
         identity,
         reading,
         tags,
+        in_collection,
     })
 }
 
@@ -162,6 +162,7 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         body.append(&tags_row);
         let weak = Rc::downgrade(view);
         let status = status.clone();
+        let tags_data = data.clone();
         save_tags.connect_clicked(move |_| {
             let tags = entry
                 .text()
@@ -171,7 +172,7 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
                 .map(str::to_owned)
                 .collect();
             if let Some(view) = weak.upgrade() {
-                save(&view, &data, &status, Edit::Tags(tags));
+                save(&view, &tags_data, &status, Edit::Tags(tags));
             }
         });
     } else {
@@ -183,6 +184,14 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         body.append(&hint);
     }
     body.append(&status);
+    organize::document_actions(
+        view,
+        &dialog,
+        &body,
+        &data.target,
+        data.in_collection,
+        display_path(&data.path),
+    );
     let close = gtk::Button::with_label("关闭");
     close.set_widget_name("jwm-knowledge-metadata-close");
     close.set_halign(gtk::Align::End);
@@ -198,11 +207,11 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
 }
 
 fn save(view: &Rc<View>, data: &DocumentMetadata, status: &gtk::Label, edit: Edit) {
-    if !current(view, data) || view.pending.borrow().is_some() {
+    if !data.target.is_current(view) || view.pending.borrow().is_some() {
         return;
     }
-    let space = data.space;
-    let document = data.document.clone();
+    let space = data.target.space;
+    let document = data.target.document.clone();
     let route = data.path.clone();
     let identity = data.identity.clone();
     let status = status.downgrade();

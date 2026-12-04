@@ -1,4 +1,4 @@
-//! Explicit clipboard actions for captured excerpts.
+//! Actions for the selected saved excerpt.
 
 use super::{Job, SavedExcerpt, View, code, display_path, error_text, image, media};
 use gtk4::{self as gtk, gdk, prelude::*};
@@ -9,6 +9,7 @@ pub(super) struct Actions {
     row: gtk::Box,
     text: gtk::Button,
     source: gtk::Button,
+    delete: gtk::Button,
 }
 
 impl Actions {
@@ -18,12 +19,20 @@ impl Actions {
         text.set_widget_name("jwm-knowledge-copy-excerpt-text");
         let source = gtk::Button::with_label("复制带来源的摘录");
         source.set_widget_name("jwm-knowledge-copy-excerpt-source");
+        let delete = gtk::Button::with_label("删除摘录…");
+        delete.set_widget_name("jwm-knowledge-delete-excerpt");
         row.append(&text);
         row.append(&source);
+        row.append(&delete);
         row.set_visible(false);
         row.set_sensitive(false);
         column.append(&row);
-        Self { row, text, source }
+        Self {
+            row,
+            text,
+            source,
+            delete,
+        }
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
@@ -35,6 +44,12 @@ impl Actions {
                 }
             });
         }
+        let weak = Rc::downgrade(view);
+        self.delete.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                super::organize::delete_selected_excerpt(&view);
+            }
+        });
         let weak = Rc::downgrade(view);
         view.excerpts.connect_row_selected(move |_, _| {
             if let Some(view) = weak.upgrade() {

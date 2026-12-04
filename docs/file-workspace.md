@@ -1361,9 +1361,15 @@ source matches. They remain searchable when the original is offline. Opening a
 result shows the saved excerpt and verifies its original when available.
 
 Open **阅读状态和标签** beside a collected source to change its reading state
-and edit tags for PDF, code, logs, or other non-Markdown sources. Notes owns
-the tags in each Markdown file. When the search summary reports that a root's
-tags need indexing, update that source index.
+and edit tags for PDF, code, logs, or other non-Markdown sources. The same dialog
+can remove a source from its selected collection or from the current space.
+Removing it from the space clears that space's memberships, state, and tags.
+Its excerpts and original file remain. Re-collecting the same verified source
+restores its excerpt links. **删除摘录…** permanently deletes the selected excerpt
+and its comment. Notes links to that excerpt then stop opening.
+
+Notes owns the tags in each Markdown file. When the search summary reports
+that a root's tags need indexing, update that source index.
 
 #### Optional local semantic search
 
