@@ -16,8 +16,18 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const APPLICATION_ID: i64 = 0x4a574d4b;
+const ROOT_REVISION_TRIGGERS: &str = "
+CREATE TRIGGER space_root_inserted AFTER INSERT ON space_roots
+BEGIN
+    UPDATE spaces SET root_revision = root_revision + 1 WHERE id = NEW.space_id;
+END;
+CREATE TRIGGER space_root_removed AFTER DELETE ON space_roots
+BEGIN
+    UPDATE spaces SET root_revision = root_revision + 1 WHERE id = OLD.space_id;
+END;
+";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -199,18 +209,27 @@ impl Store {
             (0, 0) => {
                 tx.execute_batch(include_str!("store.sql"))?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            (APPLICATION_ID, 1) => {
-                tx.execute_batch(
-                    "ALTER TABLE excerpts ADD COLUMN anchor_kind TEXT NOT NULL DEFAULT 'text'
-                     CHECK (anchor_kind IN ('text', 'pdf-page'));",
-                )?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            (APPLICATION_ID, 1..=SCHEMA_VERSION) => {
+                if version == 1 {
+                    tx.execute_batch(
+                        "ALTER TABLE excerpts ADD COLUMN anchor_kind TEXT NOT NULL DEFAULT 'text'
+                         CHECK (anchor_kind IN ('text', 'pdf-page'));",
+                    )?;
+                }
+                if version <= 2 {
+                    tx.execute_batch(
+                        "ALTER TABLE spaces ADD COLUMN root_revision INTEGER NOT NULL DEFAULT 0
+                         CHECK (root_revision >= 0);",
+                    )?;
+                }
             }
-            (APPLICATION_ID, SCHEMA_VERSION) => {}
             (APPLICATION_ID, _) => return Err(StoreError::UnsupportedSchema(version)),
             _ => return Err(StoreError::Invalid("File is not a JWM knowledge database")),
+        }
+        if version < SCHEMA_VERSION {
+            tx.execute_batch(ROOT_REVISION_TRIGGERS)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
         Ok(Self(connection))
@@ -298,17 +317,30 @@ impl Store {
     }
 
     pub fn roots(&self, space: SpaceId) -> Result<Vec<Root>> {
+        self.root_authorization(space).map(|(_, roots)| roots)
+    }
+
+    /// Read the authorization revision and roots together from one committed view.
+    pub(crate) fn root_authorization(&self, space: SpaceId) -> Result<(i64, Vec<Root>)> {
         let mut query = self.0.prepare(
-            "SELECT path, identity FROM roots JOIN space_roots ON roots.id = root_id
-             WHERE space_id = ? ORDER BY path",
+            "SELECT spaces.root_revision, roots.path, roots.identity FROM spaces
+             LEFT JOIN space_roots ON space_roots.space_id = spaces.id
+             LEFT JOIN roots ON roots.id = space_roots.root_id
+             WHERE spaces.id = ? ORDER BY roots.path",
         )?;
-        let rows = query.query_map([space.0], |row| {
-            Ok(Root {
-                path: decode_path(row.get(0)?),
-                identity: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows = query.query([space.0])?;
+        let mut revision = 0;
+        let mut roots = Vec::new();
+        while let Some(row) = rows.next()? {
+            revision = row.get(0)?;
+            if let Some(path) = row.get::<_, Option<Vec<u8>>>(1)? {
+                roots.push(Root {
+                    path: decode_path(path),
+                    identity: row.get(2)?,
+                });
+            }
+        }
+        Ok((revision, roots))
     }
 
     /// Register the verified source and its immutable version in one transaction.

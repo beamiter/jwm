@@ -5,7 +5,7 @@ use crate::{
     store::{Root, SpaceId, Store, StoreError},
 };
 use jwm_content_index::{
-    Hit, Kind, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES, SEARCH_RESULT_LIMIT, Scan,
+    Hit, Kind, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES, SEARCH_RESULT_LIMIT, Scan, Scope,
     Store as Catalog,
 };
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
@@ -19,6 +19,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 pub use jwm_content_index::TEXT_BODY_INDEX_BYTES;
@@ -32,6 +33,8 @@ pub enum TextIndexError {
     RootUnavailable,
     NotIndexed,
     HitExpired,
+    CursorExpired,
+    InvalidPageSize,
     Cancelled,
     QueryTooLong,
 }
@@ -48,6 +51,13 @@ impl fmt::Display for TextIndexError {
             }
             Self::NotIndexed => out.write_str("The source root has no published index"),
             Self::HitExpired => out.write_str("The search result has expired; search again"),
+            Self::CursorExpired => {
+                out.write_str("The search page has expired; refresh the results")
+            }
+            Self::InvalidPageSize => write!(
+                out,
+                "Knowledge search page size must be 1–{SEARCH_RESULT_LIMIT}"
+            ),
             Self::Cancelled => out.write_str("Knowledge search was cancelled"),
             Self::QueryTooLong => write!(
                 out,
@@ -123,6 +133,64 @@ pub struct TextSearch {
     pub has_more: bool,
     pub unindexed_roots: Vec<Root>,
     pub unavailable_roots: Vec<Root>,
+}
+
+/// A bounded batch associated with one search snapshot.
+#[derive(Debug)]
+pub struct TextSearchPage {
+    pub search: TextSearch,
+    pub next_cursor: Option<TextSearchCursor>,
+}
+
+/// An opaque continuation for the exact query and space submitted with a page.
+/// Cloning a cursor allows a worker to retry reading the same batch.
+#[derive(Clone, Debug)]
+pub struct TextSearchCursor {
+    directory: PathBuf,
+    space: SpaceId,
+    query: String,
+    authorization: i64,
+    roots: Vec<RootGeneration>,
+    after_root: PathBuf,
+    after_relative: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RootGeneration {
+    root: Root,
+    state: RootState,
+    database: Option<DatabaseIdentity>,
+    scope: Option<Scope>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootState {
+    Unavailable,
+    Unindexed,
+    Indexed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DatabaseIdentity {
+    directory: FilesystemIdentity,
+    file: FilesystemIdentity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FilesystemIdentity {
+    device: u64,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl From<fs::Metadata> for FilesystemIdentity {
+    fn from(metadata: fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        }
+    }
 }
 
 /// Each witnessed root has its own disposable catalog. Its key covers the
@@ -267,6 +335,172 @@ impl TextIndex {
         Ok(result)
     }
 
+    /// Continue a space search in raw root and relative-path order. A cursor
+    /// expires if its query, root authorization, or any catalog snapshot changed.
+    /// Existing displayed results can stay visible while the caller refreshes.
+    pub fn search_page(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        query: &str,
+        cursor: Option<&TextSearchCursor>,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<TextSearchPage> {
+        if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
+            return Err(TextIndexError::InvalidPageSize);
+        }
+        if query.len() > SEARCH_QUERY_MAX_BYTES {
+            return Err(TextIndexError::QueryTooLong);
+        }
+        check_active(cancel)?;
+        let (authorization, roots) = store.root_authorization(space)?;
+        if cursor.is_some_and(|cursor| {
+            cursor.directory != self.0
+                || cursor.space != space
+                || cursor.query != query
+                || cursor.authorization != authorization
+                || !cursor.roots.iter().map(|root| &root.root).eq(&roots)
+        }) {
+            return Err(TextIndexError::CursorExpired);
+        }
+
+        let mut generations = Vec::with_capacity(roots.len());
+        let mut search = TextSearch::default();
+        for (index, root) in roots.iter().enumerate() {
+            check_active(cancel)?;
+            let generation =
+                self.root_generation(root, cursor.map(|cursor| &cursor.roots[index]))?;
+            match generation.state {
+                RootState::Unavailable => search.unavailable_roots.push(root.clone()),
+                RootState::Unindexed => search.unindexed_roots.push(root.clone()),
+                RootState::Indexed => {}
+            }
+            generations.push(generation);
+        }
+
+        for generation in generations
+            .iter()
+            .filter(|root| root.state == RootState::Indexed)
+        {
+            check_active(cancel)?;
+            let root = &generation.root;
+            let after = if let Some(cursor) = cursor {
+                match root
+                    .path
+                    .as_os_str()
+                    .as_bytes()
+                    .cmp(cursor.after_root.as_os_str().as_bytes())
+                {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => Some(cursor.after_relative.as_path()),
+                    std::cmp::Ordering::Greater => None,
+                }
+            } else {
+                None
+            };
+            let catalog = self
+                .existing_catalog(root)?
+                .ok_or(TextIndexError::CursorExpired)?;
+            let remaining = limit - search.hits.len();
+            let Some(matches) = catalog.search_scope_page(
+                generation
+                    .scope
+                    .as_ref()
+                    .ok_or(TextIndexError::CursorExpired)?,
+                query,
+                Some(Kind::Note),
+                after,
+                remaining.max(1),
+            )?
+            else {
+                return Err(TextIndexError::CursorExpired);
+            };
+            search.has_more = matches.has_more || matches.hits.len() > remaining;
+            search
+                .hits
+                .extend(matches.hits.into_iter().take(remaining).map(|hit| TextHit {
+                    space,
+                    root: root.clone(),
+                    hit,
+                }));
+            if search.has_more {
+                break;
+            }
+        }
+
+        for generation in &generations {
+            check_active(cancel)?;
+            self.root_generation(&generation.root, Some(generation))?;
+        }
+        check_active(cancel)?;
+        if store.root_authorization(space)? != (authorization, roots) {
+            return Err(TextIndexError::CursorExpired);
+        }
+        let next_cursor = if search.has_more {
+            let last = search.hits.last().ok_or(TextIndexError::CursorExpired)?;
+            Some(TextSearchCursor {
+                directory: self.0.clone(),
+                space,
+                query: query.to_owned(),
+                authorization,
+                roots: generations,
+                after_root: last.root.path.clone(),
+                after_relative: last.relative_path().to_path_buf(),
+            })
+        } else {
+            None
+        };
+        Ok(TextSearchPage {
+            search,
+            next_cursor,
+        })
+    }
+
+    fn root_generation(
+        &self,
+        root: &Root,
+        expected: Option<&RootGeneration>,
+    ) -> Result<RootGeneration> {
+        let live = observe_root(root).ok();
+        let directory = self.catalog_directory(root);
+        let database = database_identity(&directory)?;
+        if expected.is_some_and(|expected| expected.database != database) {
+            return Err(TextIndexError::CursorExpired);
+        }
+        let scope = if database.is_some() {
+            Catalog::open_existing(&directory)?
+                .ok_or(TextIndexError::CursorExpired)?
+                .scope_at(&root.path)?
+        } else {
+            None
+        };
+        if database != database_identity(&directory)? {
+            return Err(TextIndexError::CursorExpired);
+        }
+        let state = match live {
+            None => RootState::Unavailable,
+            Some((_held, index_root))
+                if scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.is_indexed() && *scope.root() == index_root) =>
+            {
+                RootState::Indexed
+            }
+            Some(_) => RootState::Unindexed,
+        };
+        let generation = RootGeneration {
+            root: root.clone(),
+            state,
+            database,
+            scope,
+        };
+        if expected.is_some_and(|expected| *expected != generation) {
+            return Err(TextIndexError::CursorExpired);
+        }
+        Ok(generation)
+    }
+
     /// Obtain the exact indexed descriptor for a hit that still belongs to
     /// this space. The caller should keep and read the returned descriptor.
     pub fn confirm(
@@ -317,6 +551,28 @@ impl TextIndex {
     }
 }
 
+fn database_identity(directory: &Path) -> Result<Option<DatabaseIdentity>> {
+    match fs::symlink_metadata(directory.join("content.sqlite")) {
+        Ok(file) => match fs::symlink_metadata(directory) {
+            Ok(directory) => Ok(Some(DatabaseIdentity {
+                directory: directory.into(),
+                file: file.into(),
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn check_active(cancel: &Cancellation) -> Result<()> {
     cancel.check().map_err(|_| TextIndexError::Cancelled)
 }
@@ -352,6 +608,7 @@ mod tests {
         markdown,
         text_workspace::{CaptureSelection, attach_root, capture_selection, register_text},
     };
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     struct Fixture(PathBuf);
 
@@ -546,5 +803,168 @@ mod tests {
             [excerpt]
         );
         assert!(a.join("paper.md").is_file());
+    }
+
+    #[test]
+    fn keyset_pages_follow_raw_paths_and_expire_on_authorization_or_catalog_changes() {
+        let fixture = Fixture::new();
+        let data = fixture.0.join("data");
+        let first = fixture.0.join("a");
+        let second = fixture.0.join("b");
+        let waiting = fixture.0.join("c");
+        let mut store = Store::at(&data).unwrap();
+        let space = store.create_space("Paged research").unwrap();
+        let other_space = store.create_space("Another space").unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let mut expected = Vec::new();
+        for root in [&first, &second] {
+            fs::create_dir_all(root.join("article")).unwrap();
+            for number in 0..131 {
+                let relative = PathBuf::from(format!("article-{number:03}.txt"));
+                fs::write(root.join(&relative), "exact needle 短词").unwrap();
+                expected.push((root.clone(), relative));
+            }
+            for name in [&b"article/inside.md"[..], &b"\xff.md"[..]] {
+                let relative = PathBuf::from(OsStr::from_bytes(name));
+                fs::write(root.join(&relative), "exact needle 短词").unwrap();
+                expected.push((root.clone(), relative));
+            }
+        }
+        fs::create_dir(&waiting).unwrap();
+        for root in [&first, &second, &waiting] {
+            attach_root(&mut store, space, root).unwrap();
+            attach_root(&mut store, other_space, root).unwrap();
+        }
+        let roots = store.roots(space).unwrap();
+        for root in &roots[..2] {
+            assert_eq!(
+                index.rebuild(&store, space, root, &cancel).unwrap().indexed,
+                133
+            );
+        }
+        // An authorization may exist with no published catalog generation.
+        let (_held, waiting_index_root) = observe_root(&roots[2]).unwrap();
+        Catalog::at(&index.catalog_directory(&roots[2]))
+            .unwrap()
+            .enable(&waiting_index_root)
+            .unwrap();
+
+        // SQLite compares the path BLOBs directly, unlike Path's component order.
+        expected.sort_by(|(root_a, path_a), (root_b, path_b)| {
+            (root_a.as_os_str().as_bytes(), path_a.as_os_str().as_bytes())
+                .cmp(&(root_b.as_os_str().as_bytes(), path_b.as_os_str().as_bytes()))
+        });
+        let query = "needle 短词";
+        let unpaged = index.search(&store, space, query, &cancel).unwrap();
+        assert_eq!(unpaged.hits.len(), SEARCH_RESULT_LIMIT);
+        assert!(unpaged.has_more);
+        let initial = index
+            .search_page(&store, space, query, None, 100, &cancel)
+            .unwrap();
+        let first_cursor = initial.next_cursor.as_ref().unwrap().clone();
+        assert_eq!(initial.search.hits.len(), 100);
+        assert_eq!(initial.search.unindexed_roots, &roots[2..]);
+        assert!(initial.search.unavailable_roots.is_empty());
+        let mut page = initial;
+        let mut actual = Vec::new();
+        loop {
+            assert!(page.search.hits.len() <= 100);
+            actual.extend(
+                page.search
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.root().path.clone(), hit.relative_path().to_path_buf())),
+            );
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            assert!(page.search.has_more);
+            page = index
+                .search_page(&store, space, query, Some(&cursor), 100, &cancel)
+                .unwrap();
+        }
+        assert!(!page.search.has_more);
+        assert_eq!(actual, expected);
+
+        assert!(matches!(
+            index.search_page(
+                &store,
+                space,
+                "NEEDLE 短词",
+                Some(&first_cursor),
+                100,
+                &cancel
+            ),
+            Err(TextIndexError::CursorExpired)
+        ));
+        assert!(matches!(
+            index.search_page(
+                &store,
+                other_space,
+                query,
+                Some(&first_cursor),
+                100,
+                &cancel
+            ),
+            Err(TextIndexError::CursorExpired)
+        ));
+        store
+            .create_collection(space, "Unrelated metadata")
+            .unwrap();
+        assert!(
+            index
+                .search_page(&store, space, query, Some(&first_cursor), 100, &cancel)
+                .is_ok()
+        );
+
+        let fresh = || {
+            index
+                .search_page(&store, space, query, None, 100, &cancel)
+                .unwrap()
+                .next_cursor
+                .unwrap()
+        };
+        let expired = |cursor: &TextSearchCursor| {
+            assert!(matches!(
+                index.search_page(&store, space, query, Some(cursor), 100, &cancel),
+                Err(TextIndexError::CursorExpired)
+            ));
+        };
+
+        index.rebuild(&store, space, &roots[0], &cancel).unwrap();
+        expired(&first_cursor);
+        let before_waiting = fresh();
+        fs::write(waiting.join("late.txt"), "late needle 短词").unwrap();
+        index.rebuild(&store, space, &roots[2], &cancel).unwrap();
+        expired(&before_waiting);
+
+        let before_copy = fresh();
+        let database = index.catalog_directory(&roots[1]).join("content.sqlite");
+        let previous_database = fixture.0.join("previous.sqlite");
+        fs::rename(&database, &previous_database).unwrap();
+        fs::copy(&previous_database, &database).unwrap();
+        expired(&before_copy);
+
+        let before_replacement = fresh();
+        assert_eq!(
+            before_replacement.roots[1].scope,
+            before_copy.roots[1].scope
+        );
+        let previous_root = fixture.0.join("previous-b");
+        fs::rename(&second, &previous_root).unwrap();
+        fs::create_dir(&second).unwrap();
+        expired(&before_replacement);
+        fs::remove_dir(&second).unwrap();
+        fs::rename(&previous_root, &second).unwrap();
+
+        let before_reattach = fresh();
+        store.revoke_root(space, &second).unwrap();
+        attach_root(&mut store, space, &second).unwrap();
+        assert_eq!(store.roots(space).unwrap(), roots);
+        assert!(matches!(
+            index.search_page(&store, space, query, Some(&before_reattach), 100, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
     }
 }

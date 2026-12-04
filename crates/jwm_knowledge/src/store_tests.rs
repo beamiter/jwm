@@ -54,7 +54,11 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     // Schema 1 had the same rows without a discriminator and stored only text.
     store
         .0
-        .execute_batch("ALTER TABLE excerpts DROP COLUMN anchor_kind; PRAGMA user_version=1;")
+        .execute_batch(
+            "DROP TRIGGER space_root_inserted; DROP TRIGGER space_root_removed;
+                        ALTER TABLE spaces DROP COLUMN root_revision;
+                        ALTER TABLE excerpts DROP COLUMN anchor_kind; PRAGMA user_version=1;",
+        )
         .unwrap();
     drop(store);
     let mut store = Store::at(&data.0).unwrap();
@@ -100,6 +104,39 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     assert_eq!(saved[0].anchor.page_index(), 1);
     assert_eq!(saved[0].anchor.display_label(), Some("ii"));
     assert!(store.excerpts(space, &pdf_id).unwrap().is_empty());
+}
+
+#[test]
+fn revoking_and_reattaching_an_identical_root_changes_the_authorization_revision() {
+    let data = DataDirectory::new();
+    let path = Path::new("/research");
+    let mut store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Research").unwrap();
+    let other = store.create_space("Other space").unwrap();
+    assert_eq!(store.root_authorization(space).unwrap(), (0, Vec::new()));
+
+    store.allow_root(space, path, b"verified root").unwrap();
+    let (version, roots) = store.root_authorization(space).unwrap();
+    store.allow_root(space, path, b"verified root").unwrap();
+    assert_eq!(
+        store.root_authorization(space).unwrap(),
+        (version, roots.clone())
+    );
+
+    store.revoke_root(space, path).unwrap();
+    assert_eq!(
+        store.root_authorization(space).unwrap(),
+        (version + 1, Vec::new())
+    );
+    store.allow_root(space, path, b"verified root").unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    assert_eq!(
+        store.root_authorization(space).unwrap(),
+        (version + 2, roots)
+    );
+    assert_eq!(store.root_authorization(other).unwrap(), (0, Vec::new()));
 }
 
 #[test]

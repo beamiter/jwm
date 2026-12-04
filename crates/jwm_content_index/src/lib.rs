@@ -117,6 +117,16 @@ pub struct Scope {
     root: Root,
 }
 
+impl Scope {
+    pub fn root(&self) -> &Root {
+        &self.root
+    }
+
+    pub fn is_indexed(&self) -> bool {
+        self.generation > 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     scope: Scope,
@@ -266,7 +276,8 @@ impl Store {
         Ok(Self(conn))
     }
 
-    fn scope_at(&self, path: &Path) -> Result<Option<Scope>> {
+    /// Read the exact authorization and published generation for a stored root.
+    pub fn scope_at(&self, path: &Path) -> Result<Option<Scope>> {
         Ok(self
             .0
             .query_row(
@@ -287,7 +298,7 @@ impl Store {
     pub fn indexed(&self, root: &Root) -> Result<bool> {
         Ok(self
             .scope_at(&root.path)?
-            .is_some_and(|scope| scope.root == *root && scope.generation > 0))
+            .is_some_and(|scope| scope.root == *root && scope.is_indexed()))
     }
 
     /// The caller obtains the root from an explicit user consent action.
@@ -510,7 +521,7 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Result<Search> {
-        let (hits, has_more) = self.search_hits(query, kind, None)?;
+        let (hits, has_more) = self.search_hits(query, kind, None, None, SEARCH_RESULT_LIMIT)?;
         let roots = self
             .0
             .prepare("SELECT path,identity FROM roots ORDER BY path")?
@@ -547,7 +558,8 @@ impl Store {
             validate_root(root)?;
             scopes.push(scope);
         }
-        let (hits, has_more) = self.search_hits(query, kind, Some(&scopes))?;
+        let (hits, has_more) =
+            self.search_hits(query, kind, Some(&scopes), None, SEARCH_RESULT_LIMIT)?;
         for scope in &scopes {
             validate_root(&scope.root)?;
             if self.scope_at(&scope.root.path)?.as_ref() != Some(scope) {
@@ -561,11 +573,47 @@ impl Store {
         })
     }
 
+    /// Read a bounded page in one exact catalog generation using a raw relative
+    /// path as the exclusive continuation key. `None` means the scope expired.
+    pub fn search_scope_page(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        after_relative: Option<&Path>,
+        limit: usize,
+    ) -> Result<Option<Search>> {
+        if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
+            return Err("Invalid content search page size".into());
+        }
+        let current = || -> Result<bool> {
+            Ok(scope.is_indexed()
+                && validate_root(&scope.root).is_ok()
+                && self.scope_at(&scope.root.path)?.as_ref() == Some(scope))
+        };
+        if !current()? {
+            return Ok(None);
+        }
+        let after = after_relative.map(|relative| (scope.root.path.as_path(), relative));
+        let (hits, has_more) =
+            self.search_hits(query, kind, Some(std::slice::from_ref(scope)), after, limit)?;
+        if !current()? {
+            return Ok(None);
+        }
+        Ok(Some(Search {
+            hits,
+            has_more,
+            roots: vec![scope.root.clone()],
+        }))
+    }
+
     fn search_hits(
         &self,
         query: &str,
         kind: Option<Kind>,
         scopes: Option<&[Scope]>,
+        after: Option<(&Path, &Path)>,
+        limit: usize,
     ) -> Result<(Vec<Hit>, bool)> {
         if query.len() > SEARCH_QUERY_MAX_BYTES {
             return Err("Content query is longer than 256 bytes".into());
@@ -618,8 +666,13 @@ impl Store {
             }
             sql.push(')');
         }
+        if let Some((root, relative)) = after {
+            sql.push_str(" AND (r.path,d.relative) > (?,?)");
+            args.push(Value::Blob(root.as_os_str().as_bytes().to_vec()));
+            args.push(Value::Blob(relative.as_os_str().as_bytes().to_vec()));
+        }
         sql.push_str(" ORDER BY r.path,d.relative LIMIT ?");
-        args.push(Value::Integer((SEARCH_RESULT_LIMIT + 1) as i64));
+        args.push(Value::Integer((limit + 1) as i64));
         let mut stmt = self.0.prepare(&sql)?;
         let mut hits = stmt
             .query_map(params_from_iter(args), |row| {
@@ -635,8 +688,8 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = hits.len() > SEARCH_RESULT_LIMIT;
-        hits.truncate(SEARCH_RESULT_LIMIT);
+        let has_more = hits.len() > limit;
+        hits.truncate(limit);
         Ok((hits, has_more))
     }
 

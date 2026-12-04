@@ -1,6 +1,7 @@
 CREATE TABLE spaces (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE
+    name TEXT NOT NULL UNIQUE,
+    root_revision INTEGER NOT NULL DEFAULT 0 CHECK (root_revision >= 0)
 ) STRICT;
 
 CREATE TABLE roots (
