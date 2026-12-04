@@ -16,6 +16,10 @@ SELECT r.relative,r.kind,r.target,r.byte_start,r.byte_end
 FROM research_ready_references r JOIN research_stage s USING(relative)
 WHERE r.root_id=(SELECT id FROM research_stage_root);
 
+INSERT INTO research_stage_tags(relative,tag)
+SELECT t.relative,t.tag FROM research_ready_tags t JOIN research_stage s USING(relative)
+WHERE t.root_id=(SELECT id FROM research_stage_root);
+
 DELETE FROM docs WHERE root_id=(SELECT id FROM research_stage_root) AND relative IN (
     SELECT relative FROM research_batch WHERE relative NOT IN (SELECT relative FROM research_stage)
 );

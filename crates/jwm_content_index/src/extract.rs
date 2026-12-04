@@ -1,13 +1,14 @@
-use super::{Kind, TEXT_BODY_INDEX_BYTES};
+use super::{Kind, RESEARCH_TAG_SOURCE_BYTES, TEXT_BODY_INDEX_BYTES};
 pub(crate) mod pdf;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
-use jwm_file_core::{Cancellation, PreviewSource};
+use jwm_file_core::{Cancellation, PreviewSource, TEXT_PREVIEW_LIMIT, decode_preview_text};
 pub(crate) use pdf::pdf_extract;
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, Read},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::process::CommandExt,
+    os::unix::{fs::FileExt, process::CommandExt},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -54,6 +55,44 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
         // The research catalog stores PDF pages and coverage separately.
         Kind::Pdf => Fields::default(),
     }
+}
+
+/// Keep the usual lexical prefix, while reading tags from the whole supported note.
+pub(crate) fn research_markdown(
+    source: PreviewSource,
+    cancel: &Cancellation,
+) -> Option<(Fields, BTreeSet<String>)> {
+    let length = source.version().byte_len();
+    if length <= TEXT_PREVIEW_LIMIT as u64 || length > RESEARCH_TAG_SOURCE_BYTES as u64 {
+        let preview = source.read_text(cancel).ok()?;
+        let tags = if preview.truncated {
+            BTreeSet::new()
+        } else {
+            jwm_markdown::metadata::tags(&preview.text)
+        };
+        return Some((text_fields(Kind::Note, &preview.text), tags));
+    }
+
+    let file = source.clone_input().ok()?;
+    let mut bytes = vec![0; length as usize];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        cancel.check().ok()?;
+        let end = (offset + 8192).min(bytes.len());
+        match file.read_at(&mut bytes[offset..end], offset as u64) {
+            Ok(0) => return None,
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    source.verify(cancel).ok()?;
+    let preview = decode_preview_text(bytes[..=TEXT_PREVIEW_LIMIT].to_vec()).ok()?;
+    let tags = String::from_utf8(bytes)
+        .ok()
+        .map_or_else(BTreeSet::new, |text| jwm_markdown::metadata::tags(&text));
+    cancel.check().ok()?;
+    Some((text_fields(Kind::Note, &preview.text), tags))
 }
 
 fn text_fields(kind: Kind, text: &str) -> Fields {

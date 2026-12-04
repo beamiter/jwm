@@ -50,3 +50,10 @@ CREATE TABLE IF NOT EXISTS research_ready_references (
     PRIMARY KEY (root_id,relative,byte_start,byte_end,kind,target),
     FOREIGN KEY (root_id,relative) REFERENCES research_ready(root_id,relative) ON DELETE CASCADE
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS research_ready_tags (
+    root_id INTEGER NOT NULL,
+    relative BLOB NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (root_id,relative,tag),
+    FOREIGN KEY (root_id,relative) REFERENCES research_ready(root_id,relative) ON DELETE CASCADE
+) WITHOUT ROWID;

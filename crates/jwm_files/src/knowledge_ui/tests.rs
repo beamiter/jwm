@@ -1611,7 +1611,7 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     fs::create_dir_all(&source).unwrap();
     fs::create_dir_all(&other).unwrap();
     let note = source.join("research.md");
-    let original = "# Active Research\n\n读到研究证据。\n";
+    let original = "# Active Research\n\n<!-- jwm-tags: Engineering -->\n\n读到研究证据。\n";
     let query = "研究证据";
     fs::write(&note, original).unwrap();
     let code = source.join("player.rs");
@@ -1833,6 +1833,57 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         "type:log collection:Evidence status:unread has:annotation",
         &log,
     );
+    let details: gtk::Button = named("jwm-knowledge-document-metadata").downcast().unwrap();
+    until(
+        || details.is_sensitive(),
+        "saved source metadata is available",
+    );
+    details.emit_clicked();
+    let metadata_window = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|window| window.widget_name() == "jwm-knowledge-metadata-dialog")
+    };
+    until(|| metadata_window().is_some(), "metadata editor opens");
+    let editor = metadata_window().unwrap();
+    let control = |name| {
+        find(editor.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let tags: gtk::Entry = control("jwm-knowledge-metadata-tags").downcast().unwrap();
+    tags.set_text("Engineering, 编译");
+    let save_tags: gtk::Button = control("jwm-knowledge-metadata-save-tags")
+        .downcast()
+        .unwrap();
+    save_tags.emit_clicked();
+    let feedback: gtk::Label = control("jwm-knowledge-metadata-status").downcast().unwrap();
+    until(
+        || feedback.text() == "已保存标签。" && submit.is_sensitive(),
+        "tag save refreshes the source",
+    );
+    let states: gtk::ComboBoxText = control("jwm-knowledge-metadata-reading-state")
+        .downcast()
+        .unwrap();
+    states.set_active(Some(1));
+    let save_reading: gtk::Button = control("jwm-knowledge-metadata-save-reading")
+        .downcast()
+        .unwrap();
+    save_reading.emit_clicked();
+    until(
+        || feedback.text() == "已保存阅读状态。",
+        "reading state is saved",
+    );
+    editor.close();
+    assert_eq!(
+        store.document_tags(space, &saved.id).unwrap(),
+        ["engineering", "编译"]
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_text);
+    select_result("type:log tag:ENGINEERING tag:编译 status:reading", &log);
+    select_result("type:note tag:Engineering 研究证据", &note);
     window.destroy();
 }
 

@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -113,6 +113,17 @@ pub enum ReadingState {
     Inbox,
     Reading,
     Organized,
+}
+
+impl ReadingState {
+    fn from_sql(value: i64) -> rusqlite::Result<Self> {
+        match value {
+            0 => Ok(Self::Inbox),
+            1 => Ok(Self::Reading),
+            2 => Ok(Self::Organized),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -234,6 +245,9 @@ pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 mod search_metadata;
 pub use search_metadata::{SearchMetadataBinding, SearchMetadataFilter, SearchMetadataPredicate};
 
+mod tags;
+pub use tags::normalize_search_tag;
+
 #[cfg(feature = "text-index")]
 mod refresh_jobs;
 #[cfg(feature = "text-index")]
@@ -331,6 +345,9 @@ impl Store {
         }
         if version < 7 {
             tx.execute_batch(search_metadata::SCHEMA_V7)?;
+        }
+        if version < 8 {
+            tx.execute_batch(tags::SCHEMA_V8)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -650,17 +667,11 @@ impl Store {
              ORDER BY d.current_path",
         )?;
         let rows = query.query_map(params![space.0, collection.map(|id| id.0)], |row| {
-            let state = match row.get::<_, i64>(3)? {
-                0 => ReadingState::Inbox,
-                1 => ReadingState::Reading,
-                2 => ReadingState::Organized,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
             Ok(Document {
                 id: row.get(0)?,
                 notes_id: row.get(1)?,
                 path: decode_path(row.get(2)?),
-                state,
+                state: ReadingState::from_sql(row.get(3)?)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -689,15 +700,7 @@ impl Store {
         space: SpaceId,
         document: &str,
     ) -> Result<Option<(PathBuf, Vec<u8>)>> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT d.current_path, d.source_identity FROM documents d JOIN space_documents sd
-             ON sd.document_id = d.id WHERE sd.space_id = ? AND d.id = ?",
-                params![space.0, document],
-                |row| Ok((decode_path(row.get(0)?), row.get(1)?)),
-            )
-            .optional()?)
+        read_document_binding(&self.0, space, document)
     }
 
     /// Capture once per caller-supplied request ID, including across restarts.
@@ -1012,6 +1015,21 @@ impl Store {
         })
         .collect()
     }
+}
+
+fn read_document_binding(
+    database: &Connection,
+    space: SpaceId,
+    document: &str,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    Ok(database
+        .query_row(
+            "SELECT d.current_path, d.source_identity FROM documents d JOIN space_documents sd
+         ON sd.document_id = d.id WHERE sd.space_id = ? AND d.id = ?",
+            params![space.0, document],
+            |row| Ok((decode_path(row.get(0)?), row.get(1)?)),
+        )
+        .optional()?)
 }
 
 const ADD_MEMBERSHIP: &str = "INSERT INTO memberships(space_id, collection_id, document_id)

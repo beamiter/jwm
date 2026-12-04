@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS research_references (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS research_reference_target
 ON research_references(kind, target, document_id, byte_start);
+CREATE TABLE IF NOT EXISTS research_tags (
+    document_id INTEGER NOT NULL REFERENCES research_reference_sets(document_id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (document_id, tag)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS research_tag_lookup ON research_tags(tag, document_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS content_terms USING fts5(
     folded, content='docs', content_rowid='id', tokenize='trigram case_sensitive 1'
 );

@@ -17,6 +17,7 @@ use rusqlite::{
     params_from_iter, types::Value,
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
     io,
@@ -45,9 +46,12 @@ const HIT_COLUMNS: &str = "r.id,r.incarnation,r.generation,r.path,r.identity,d.r
 pub const SEARCH_RESULT_LIMIT: usize = 120;
 pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
 pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
+/// Authored tags are read from a complete UTF-8 note up to the Notes limit.
+pub const RESEARCH_TAG_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const REFERENCE_SEARCH_LIMIT: usize = 256;
 pub const REFERENCE_TARGET_LIMIT: usize = 1024;
-const REFERENCE_EXTRACTOR_REVISION: i64 = 1;
+// This version covers the authored references and tags published in one set.
+const REFERENCE_EXTRACTOR_REVISION: i64 = 2;
 const INDEX_LIMIT: WalkOptions = WalkOptions {
     entries: 8192,
     directories: 512,
@@ -247,6 +251,11 @@ impl Hit {
         &self.relative
     }
 
+    /// Markdown owns authored tags. Other indexed file types use workspace tags.
+    pub fn is_markdown(&self) -> bool {
+        self.kind == Kind::Note && is_markdown(&self.relative)
+    }
+
     pub fn pdf_coverage(&self) -> Option<PdfCoverage> {
         self.pdf_coverage
     }
@@ -370,6 +379,7 @@ struct ResearchPayload {
     coverage: Option<PdfCoverage>,
     pages: Vec<extract::pdf::PdfPage>,
     references: Option<Vec<StoredReference>>,
+    tags: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -402,6 +412,11 @@ impl ResearchPayload {
                 .iter()
                 .map(|entry| entry.id.len() + 32)
                 .sum::<usize>()
+                + self
+                    .tags
+                    .iter()
+                    .map(|tag| tag.len() * 2 + 32)
+                    .sum::<usize>()
         });
         ResearchPayloadSize {
             total: (relative.len()
@@ -422,6 +437,8 @@ impl ResearchPayload {
         cancel: &Cancellation,
     ) -> Option<Self> {
         let file_bytes = source.version().byte_len();
+        let markdown = kind == Kind::Note && is_markdown(relative);
+        let mut tags = BTreeSet::new();
         let (fields, coverage, pages) = if kind == Kind::Pdf {
             match extract::pdf_extract(source, cancel) {
                 Ok(pdf) => {
@@ -451,6 +468,10 @@ impl ResearchPayload {
                     Vec::new(),
                 ),
             }
+        } else if markdown {
+            let (fields, authored_tags) = extract::research_markdown(source, cancel)?;
+            tags = authored_tags;
+            (fields, None, Vec::new())
         } else {
             let fields = extract::extract(kind, source, cancel);
             if !fields.enriched {
@@ -458,7 +479,7 @@ impl ResearchPayload {
             }
             (fields, None, Vec::new())
         };
-        let references = (kind == Kind::Note && is_markdown(relative)).then(|| {
+        let references = markdown.then(|| {
             let body = &fields.body;
             // A cutoff must not turn a partial line into a complete Markdown reference.
             let source = if body.len() as u64 == file_bytes {
@@ -484,6 +505,7 @@ impl ResearchPayload {
             coverage,
             pages,
             references,
+            tags,
         })
     }
 }
@@ -493,6 +515,7 @@ struct ResearchStage<'conn> {
     write: Statement<'conn>,
     write_page: Statement<'conn>,
     write_reference: Statement<'conn>,
+    write_tag: Statement<'conn>,
     eligible: usize,
     bytes: usize,
     summary: Scan,
@@ -523,6 +546,7 @@ impl<'conn> ResearchStage<'conn> {
                 "INSERT INTO research_stage_references(relative,kind,target,byte_start,byte_end)
                  VALUES (?,?,?,?,?)",
             )?,
+            write_tag: db.prepare("INSERT INTO research_stage_tags(relative,tag) VALUES (?,?)")?,
             eligible: 0,
             bytes: 0,
             summary: Scan::default(),
@@ -672,6 +696,10 @@ impl<'conn> ResearchStage<'conn> {
                     entry.range.end as u32,
                 ])?;
             }
+            for tag in payload.tags {
+                cancel.check()?;
+                self.write_tag.execute(params![relative, tag])?;
+            }
         }
         self.summary.indexed += 1;
         Ok(())
@@ -679,6 +707,27 @@ impl<'conn> ResearchStage<'conn> {
 }
 
 pub struct Store(Connection);
+
+#[derive(Clone, Copy)]
+enum SearchMode<'a> {
+    Ordinary,
+    Research(TagFilter<'a>),
+}
+
+impl<'a> SearchMode<'a> {
+    fn tag_filter(self) -> TagFilter<'a> {
+        match self {
+            Self::Ordinary => TagFilter::default(),
+            Self::Research(filter) => filter,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TagFilter<'a> {
+    tags: &'a [String],
+    include_non_markdown: bool,
+}
 
 impl Store {
     pub fn from_environment() -> Result<Self> {
@@ -896,6 +945,7 @@ impl Store {
         let _ = self.0.execute_batch(
             "DROP TABLE temp.research_stage_pages;
              DROP TABLE temp.research_stage_references;
+             DROP TABLE temp.research_stage_tags;
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
@@ -1114,8 +1164,14 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Result<Search> {
-        let (hits, has_more) =
-            self.search_hits(query, kind, None, None, SEARCH_RESULT_LIMIT, false)?;
+        let (hits, has_more) = self.search_hits(
+            query,
+            kind,
+            None,
+            None,
+            SEARCH_RESULT_LIMIT,
+            SearchMode::Ordinary,
+        )?;
         let roots = self
             .0
             .prepare("SELECT path,identity FROM roots ORDER BY path")?
@@ -1152,8 +1208,14 @@ impl Store {
             validate_root(root)?;
             scopes.push(scope);
         }
-        let (hits, has_more) =
-            self.search_hits(query, kind, Some(&scopes), None, SEARCH_RESULT_LIMIT, false)?;
+        let (hits, has_more) = self.search_hits(
+            query,
+            kind,
+            Some(&scopes),
+            None,
+            SEARCH_RESULT_LIMIT,
+            SearchMode::Ordinary,
+        )?;
         for scope in &scopes {
             validate_root(&scope.root)?;
             if self.scope_at(&scope.root.path)?.as_ref() != Some(scope) {
@@ -1177,7 +1239,14 @@ impl Store {
         after_relative: Option<&Path>,
         limit: usize,
     ) -> Result<Option<Search>> {
-        self.search_scope(scope, query, kind, after_relative, limit, false)
+        self.search_scope(
+            scope,
+            query,
+            kind,
+            after_relative,
+            limit,
+            SearchMode::Ordinary,
+        )
     }
 
     /// Search a research snapshot, yielding one hit per matching research document.
@@ -1201,10 +1270,101 @@ impl Store {
         after_relative: Option<&Path>,
         limit: usize,
     ) -> Result<Option<Search>> {
+        self.search_research_scope_page_with_tags(scope, query, kind, &[], after_relative, limit)
+    }
+
+    /// Intersect exact authored tags with a lexical query, kind and continuation.
+    /// `None` also covers a current catalog that still needs a tag extraction pass.
+    pub fn search_research_scope_page_with_tags(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        tags: &[String],
+        after_relative: Option<&Path>,
+        limit: usize,
+    ) -> Result<Option<Search>> {
+        self.search_tag_filter(
+            scope,
+            query,
+            kind,
+            after_relative,
+            limit,
+            TagFilter {
+                tags,
+                include_non_markdown: false,
+            },
+        )
+    }
+
+    /// Keep authored matches and non-Markdown candidates in one ordered page.
+    /// The caller checks workspace tags for each non-Markdown candidate.
+    pub fn search_research_scope_page_with_tag_candidates(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        tags: &[String],
+        after_relative: Option<&Path>,
+        limit: usize,
+    ) -> Result<Option<Search>> {
+        self.search_tag_filter(
+            scope,
+            query,
+            kind,
+            after_relative,
+            limit,
+            TagFilter {
+                tags,
+                include_non_markdown: true,
+            },
+        )
+    }
+
+    fn search_tag_filter(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        after_relative: Option<&Path>,
+        limit: usize,
+        filter: TagFilter<'_>,
+    ) -> Result<Option<Search>> {
         if kind.is_some_and(|kind| !Kind::RESEARCH.contains(&(kind as i64))) {
             return Err("Unsupported research source format".into());
         }
-        self.search_scope(scope, query, kind, after_relative, limit, true)
+        if filter.tags.len() > 64
+            || filter
+                .tags
+                .iter()
+                .any(|tag| tag.len() > 512 || !jwm_markdown::metadata::valid_tag(tag))
+        {
+            return Err("Invalid authored tag query".into());
+        }
+        let tags: BTreeSet<_> = filter.tags.iter().map(|tag| tag.to_lowercase()).collect();
+        if tags
+            .iter()
+            .any(|tag| !jwm_markdown::metadata::valid_tag(tag))
+        {
+            return Err("Invalid authored tag query".into());
+        }
+        let tags: Vec<_> =
+            if filter.include_non_markdown && kind.is_some_and(|kind| kind != Kind::Note) {
+                Vec::new()
+            } else {
+                tags.into_iter().collect()
+            };
+        self.search_scope(
+            scope,
+            query,
+            kind,
+            after_relative,
+            limit,
+            SearchMode::Research(TagFilter {
+                tags: &tags,
+                ..filter
+            }),
+        )
     }
 
     /// Locate a candidate from another derived index by its exact raw relative path.
@@ -1251,13 +1411,28 @@ impl Store {
         kind: Option<Kind>,
         after_relative: Option<&Path>,
         limit: usize,
-        research: bool,
+        mode: SearchMode<'_>,
     ) -> Result<Option<Search>> {
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err("Invalid content search page size".into());
         }
+        if query.len() > SEARCH_QUERY_MAX_BYTES {
+            return Err("Content query is longer than 256 bytes".into());
+        }
         if !self.scope_current(scope)? {
             return Ok(None);
+        }
+        if !mode.tag_filter().tags.is_empty() {
+            if kind.is_some_and(|kind| kind != Kind::Note) {
+                return Ok(Some(Search {
+                    hits: Vec::new(),
+                    has_more: false,
+                    roots: vec![scope.root.clone()],
+                }));
+            }
+            if !self.authored_metadata_current(scope)? {
+                return Ok(None);
+            }
         }
         let after = after_relative.map(|relative| (scope.root.path.as_path(), relative));
         let (hits, has_more) = self.search_hits(
@@ -1266,7 +1441,7 @@ impl Store {
             Some(std::slice::from_ref(scope)),
             after,
             limit,
-            research,
+            mode,
         )?;
         if !self.scope_current(scope)? {
             return Ok(None);
@@ -1282,6 +1457,25 @@ impl Store {
         Ok(scope.is_indexed()
             && validate_root(&scope.root).is_ok()
             && self.scope_at(&scope.root.path)?.as_ref() == Some(scope))
+    }
+
+    /// `None` means the scope expired. A live scope reports whether its authored
+    /// tag metadata has been extracted by this version of the catalog.
+    pub fn research_tags_current(&self, scope: &Scope) -> Result<Option<bool>> {
+        if !self.scope_current(scope)? {
+            return Ok(None);
+        }
+        let current = self.authored_metadata_current(scope)?;
+        Ok(self.scope_current(scope)?.then_some(current))
+    }
+
+    fn authored_metadata_current(&self, scope: &Scope) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM research_reference_roots
+             WHERE root_id=? AND generation=? AND extractor_version=?)",
+            params![scope.id, scope.generation, REFERENCE_EXTRACTOR_REVISION],
+            |row| row.get::<_, bool>(0),
+        )?)
     }
 
     /// Fetch authored reference occurrences from one exact research generation.
@@ -1308,13 +1502,7 @@ impl Store {
         if !self.scope_current(scope)? {
             return Ok(None);
         }
-        let current_extractor: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM research_reference_roots
-             WHERE root_id=? AND generation=? AND extractor_version=?)",
-            params![scope.id, scope.generation, REFERENCE_EXTRACTOR_REVISION],
-            |row| row.get(0),
-        )?;
-        if !current_extractor {
+        if !self.authored_metadata_current(scope)? {
             return Ok(None);
         }
         if note_id.is_none() && excerpt_ids.is_empty() {
@@ -1383,7 +1571,7 @@ impl Store {
         scopes: Option<&[Scope]>,
         after: Option<(&Path, &Path)>,
         limit: usize,
-        research: bool,
+        mode: SearchMode<'_>,
     ) -> Result<(Vec<Hit>, bool)> {
         if query.len() > SEARCH_QUERY_MAX_BYTES {
             return Err("Content query is longer than 256 bytes".into());
@@ -1391,6 +1579,8 @@ impl Store {
         if scopes.is_some_and(|scopes| scopes.is_empty()) {
             return Ok((Vec::new(), false));
         }
+        let research = matches!(mode, SearchMode::Research(_));
+        let filter = mode.tag_filter();
         let terms = if research {
             research_terms(query)
         } else {
@@ -1412,6 +1602,7 @@ impl Store {
                 scope,
                 &terms,
                 kind,
+                filter,
                 after.map(|(_, relative)| relative),
                 limit + 1,
             )?;
@@ -1430,7 +1621,11 @@ impl Store {
             }
         }
         let mut args = Vec::<Value>::new();
-        let from = if long.is_empty() {
+        let tag_prefilter =
+            long.is_empty() && !filter.include_non_markdown && !filter.tags.is_empty();
+        let from = if tag_prefilter {
+            "research_tags first_tag JOIN docs d ON d.id=first_tag.document_id"
+        } else if long.is_empty() {
             "docs d"
         } else {
             "content_terms CROSS JOIN docs d ON d.id=content_terms.rowid"
@@ -1443,6 +1638,11 @@ impl Store {
             sql.push_str(" AND content_terms MATCH ?");
             args.push(Value::Text(long.join(" AND ")));
         }
+        if tag_prefilter {
+            sql.push_str(" AND first_tag.tag=?");
+            args.push(Value::Text(filter.tags[0].clone()));
+        }
+        append_tag_checks(&mut sql, &mut args, filter, tag_prefilter);
         for term in short {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term));
@@ -1507,6 +1707,7 @@ impl Store {
         scope: &Scope,
         terms: &[String],
         kind: Option<Kind>,
+        filter: TagFilter<'_>,
         after: Option<&Path>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
@@ -1542,6 +1743,7 @@ impl Store {
             sql.push_str(" AND d.kind=?");
             args.push(Value::Integer(kind as i64));
         }
+        append_tag_checks(&mut sql, &mut args, filter, false);
         for term in terms {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term.clone()));
@@ -1622,6 +1824,39 @@ impl Store {
             return Err("Content index result has expired".into());
         }
         Ok(current)
+    }
+}
+
+fn append_tag_checks(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    filter: TagFilter<'_>,
+    tag_prefilter: bool,
+) {
+    if filter.tags.is_empty() {
+        return;
+    }
+    sql.push_str(if filter.include_non_markdown {
+        " AND (NOT "
+    } else {
+        " AND "
+    });
+    sql.push_str(
+        "EXISTS (SELECT 1 FROM research_reference_sets rs WHERE rs.document_id=d.id
+                 AND rs.file_version=d.version AND rs.extractor_version=?)",
+    );
+    args.push(Value::Integer(REFERENCE_EXTRACTOR_REVISION));
+    if filter.include_non_markdown {
+        sql.push_str(" OR (1");
+    }
+    for tag in filter.tags.iter().skip(usize::from(tag_prefilter)) {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM research_tags t WHERE t.document_id=d.id AND t.tag=?)",
+        );
+        args.push(Value::Text(tag.clone()));
+    }
+    if filter.include_non_markdown {
+        sql.push_str("))");
     }
 }
 

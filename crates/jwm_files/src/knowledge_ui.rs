@@ -27,6 +27,7 @@ mod incoming_anchor;
 mod media;
 #[cfg(test)]
 mod media_tests;
+mod metadata;
 mod notes;
 mod pdf;
 mod search;
@@ -114,6 +115,7 @@ pub(super) struct View {
     image: image::Pane,
     media: media::Pane,
     editors: notes::Editors,
+    metadata: gtk::Button,
     backlinks: backlinks::Pane,
     title: gtk::Label,
     comment: gtk::Entry,
@@ -204,6 +206,8 @@ impl View {
         let reader_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         reader_toolbar.append(&title);
         let backlinks = backlinks::Pane::new(&reader_toolbar);
+        let metadata = metadata::button();
+        reader_toolbar.append(&metadata);
         reader_column.append(&reader_toolbar);
         let editors = notes::Editors::new(&reader_column);
         let reader_stack = gtk::Stack::builder()
@@ -276,6 +280,7 @@ impl View {
             image,
             media,
             editors,
+            metadata,
             backlinks,
             title,
             comment,
@@ -298,6 +303,7 @@ impl View {
         view.image.connect(&view);
         view.media.connect(&view);
         view.editors.connect(&view);
+        metadata::connect(&view);
         view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
         view
@@ -631,6 +637,8 @@ impl View {
         self.create_space.set_sensitive(idle);
         self.create_collection.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
+        self.metadata
+            .set_sensitive(idle && self.documents.selected_row().is_some());
         let show_pdf = self.is_pdf();
         let show_image = self.is_image();
         let show_media = self.is_media();

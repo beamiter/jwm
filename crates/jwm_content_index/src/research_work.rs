@@ -18,7 +18,7 @@ use std::{
 
 // Advance when checkpointed text, PDF extraction limits or coverage change.
 // Reference revisions independently invalidate the baseline.
-const EXTRACTOR_REVISION: i64 = 2;
+const EXTRACTOR_REVISION: i64 = 3;
 const MAX_PENDING: i64 = 8192;
 const BATCH_FILES: i64 = 32;
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;
@@ -477,6 +477,7 @@ impl Store {
             "DROP TABLE temp.research_batch;
              DROP TABLE temp.research_stage_pages;
              DROP TABLE temp.research_stage_references;
+             DROP TABLE temp.research_stage_tags;
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
@@ -663,6 +664,11 @@ fn save_checkpoint(
                 entry.range.start as u32,
                 entry.range.end as u32,
             ])?;
+        }
+        let mut tags =
+            tx.prepare("INSERT INTO research_ready_tags(root_id,relative,tag) VALUES (?,?,?)")?;
+        for tag in payload.tags {
+            tags.execute(params![root, relative, tag])?;
         }
     }
     Ok(())

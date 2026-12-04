@@ -41,6 +41,10 @@ SELECT d.id,s.kind,s.target,s.byte_start,s.byte_end FROM docs d
 JOIN research_stage_references s ON d.relative=s.relative
 WHERE d.root_id=(SELECT id FROM research_stage_root);
 
+INSERT INTO research_tags(document_id,tag)
+SELECT d.id,t.tag FROM docs d JOIN research_stage_tags t ON d.relative=t.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root);
+
 INSERT INTO research_reference_roots (root_id,generation,extractor_version)
 SELECT r.id,r.generation,s.reference_extractor
 FROM roots r JOIN research_stage_root s ON r.id=s.id WHERE true

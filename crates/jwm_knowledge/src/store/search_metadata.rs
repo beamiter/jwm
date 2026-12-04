@@ -1,6 +1,9 @@
 //! Durable search facets for tracked documents within a single knowledge space.
 
-use super::{ReadingState, Result, SpaceId, Store, StoreError, absolute_path};
+use super::{
+    ReadingState, Result, SpaceId, Store, StoreError, absolute_path,
+    tags::{is_markdown_path, normalized_tags},
+};
 use rusqlite::{OptionalExtension, Statement, params};
 use std::path::Path;
 
@@ -88,6 +91,7 @@ pub struct SearchMetadataFilter {
     pub collection: Option<String>,
     pub reading_state: Option<ReadingState>,
     pub has_annotation: bool,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,7 +106,10 @@ pub struct SearchMetadataBinding {
 pub struct SearchMetadataPredicate<'a> {
     query: Statement<'a>,
     space: SpaceId,
-    filter: SearchMetadataFilter,
+    collection: Option<String>,
+    reading_state: Option<ReadingState>,
+    has_annotation: bool,
+    tags: Option<String>,
 }
 
 impl Store {
@@ -123,6 +130,12 @@ impl Store {
         space: SpaceId,
         filter: &SearchMetadataFilter,
     ) -> Result<SearchMetadataPredicate<'_>> {
+        let normalized = normalized_tags(&filter.tags)?;
+        let tags = if normalized.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&normalized)?)
+        };
         let query = self.0.prepare(
             "SELECT d.id, d.source_identity
              FROM documents d JOIN space_documents sd ON sd.document_id = d.id
@@ -135,12 +148,20 @@ impl Store {
                       AND m.document_id = d.id))
                 AND (NOT ?5 OR EXISTS (
                     SELECT 1 FROM versions v JOIN excerpts e ON e.version_id = v.id
-                    WHERE v.document_id = d.id AND e.space_id = sd.space_id))",
+                    WHERE v.document_id = d.id AND e.space_id = sd.space_id))
+                AND (?6 IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM json_each(?6) requested
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM document_tags t WHERE t.space_id = sd.space_id
+                        AND t.document_id = d.id AND t.tag = requested.value)))",
         )?;
         Ok(SearchMetadataPredicate {
             query,
             space,
-            filter: filter.clone(),
+            collection: filter.collection.clone(),
+            reading_state: filter.reading_state,
+            has_annotation: filter.has_annotation,
+            tags,
         })
     }
 }
@@ -148,15 +169,20 @@ impl Store {
 impl SearchMetadataPredicate<'_> {
     /// Match a registered absolute path byte-for-byte, with no filesystem I/O.
     pub fn matches_path(&mut self, path: &Path) -> Result<Option<SearchMetadataBinding>> {
+        let raw_path = absolute_path(path)?;
+        if self.tags.is_some() && is_markdown_path(path) {
+            return Ok(None);
+        }
         Ok(self
             .query
             .query_row(
                 params![
-                    absolute_path(path)?,
+                    raw_path,
                     self.space.0,
-                    self.filter.reading_state.map(|state| state as i64),
-                    self.filter.collection.as_deref(),
-                    self.filter.has_annotation
+                    self.reading_state.map(|state| state as i64),
+                    self.collection.as_deref(),
+                    self.has_annotation,
+                    self.tags.as_deref(),
                 ],
                 |row| {
                     Ok(SearchMetadataBinding {
@@ -266,6 +292,7 @@ mod tests {
             collection: Some("Field notes / 研究".to_owned()),
             reading_state: Some(ReadingState::Reading),
             has_annotation: true,
+            tags: Vec::new(),
         };
         let expected = SearchMetadataBinding {
             document_id: document,
@@ -460,6 +487,7 @@ mod tests {
             collection: Some("Field notes".to_owned()),
             reading_state: Some(ReadingState::Inbox),
             has_annotation: true,
+            tags: Vec::new(),
         };
         let reading_filter = SearchMetadataFilter {
             reading_state: Some(ReadingState::Reading),

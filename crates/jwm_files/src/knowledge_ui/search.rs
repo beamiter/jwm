@@ -72,6 +72,14 @@ struct SemanticPage {
     evidence: Vec<SemanticEvidence>,
 }
 
+impl Query {
+    pub(super) fn clear_saved_metadata_search(&mut self) {
+        if jwm_knowledge::text_index::uses_saved_search_metadata(&self.draft) {
+            self.session = None;
+        }
+    }
+}
+
 enum OpenedHit {
     Text(OpenText, Vec<Excerpt>, Option<Range<usize>>),
     Pdf(OpenPdfPage, Vec<PdfExcerpt>, Option<Range<usize>>),
@@ -137,7 +145,7 @@ impl Pane {
         entry.set_widget_name("jwm-knowledge-query");
         crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的资料", None);
         entry.set_tooltip_text(Some(
-            "例如 type:code \"playlist-pos\"、collection:\"接触约束\" status:unread、has:annotation",
+            "例如 type:code \"playlist-pos\"、tag:retarget type:pdf、collection:\"接触约束\" status:unread",
         ));
         let submit = gtk::Button::with_label("搜索");
         submit.set_widget_name("jwm-knowledge-search");
@@ -474,6 +482,7 @@ impl Pane {
         for (excluded, reason) in [
             (&search.unindexed_roots, "尚未索引"),
             (&search.unavailable_roots, "暂不可用"),
+            (&search.unindexed_tag_roots, "标签待更新索引"),
         ] {
             if !excluded.is_empty() {
                 summary.push_str(&format!(" {} 个来源{reason}。", excluded.len()));

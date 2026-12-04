@@ -157,6 +157,7 @@ pub struct TextSearch {
     pub has_more: bool,
     pub unindexed_roots: Vec<Root>,
     pub unavailable_roots: Vec<Root>,
+    pub unindexed_tag_roots: Vec<Root>,
 }
 
 /// A bounded batch associated with one search snapshot.
@@ -209,6 +210,12 @@ pub struct TextPageRequest<'a> {
 /// Return the free text from a search, without its structured filter values.
 pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
     Ok(query::parse(query)?.text)
+}
+
+/// Whether editing a saved source record can change these search results.
+pub fn uses_saved_search_metadata(query: &str) -> bool {
+    query::parse(query)
+        .is_ok_and(|query| query.filters_metadata() || !query.metadata.tags.is_empty())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -439,12 +446,17 @@ impl TextIndex {
                 TextIndexError::RootNotAuthorized
             });
         }
-        let metadata_revision = parsed
-            .filters_metadata()
+        let tags = &parsed.metadata.tags;
+        let metadata_revision = (parsed.filters_metadata() || !tags.is_empty())
             .then(|| store.search_metadata_revision(space))
             .transpose()?;
+        let mut reading_metadata = parsed.metadata.clone();
+        reading_metadata.tags.clear();
         let mut predicate = parsed
             .filters_metadata()
+            .then(|| store.search_metadata_predicate(space, &reading_metadata))
+            .transpose()?;
+        let mut tagged_predicate = (!tags.is_empty())
             .then(|| store.search_metadata_predicate(space, &parsed.metadata))
             .transpose()?;
         let snapshot = cursor.map(|cursor| &cursor.snapshot);
@@ -500,24 +512,47 @@ impl TextIndex {
                 .scope
                 .as_ref()
                 .ok_or(TextIndexError::CursorExpired)?;
+            let authored_tags =
+                if tags.is_empty() || parsed.kind.is_some_and(|kind| kind != Kind::Note) {
+                    false
+                } else {
+                    let ready = catalog
+                        .research_tags_current(scope)?
+                        .ok_or(TextIndexError::CursorExpired)?;
+                    if !ready {
+                        search.unindexed_tag_roots.push(root.clone());
+                    }
+                    ready
+                };
+            let post_filter = predicate.is_some() || tagged_predicate.is_some();
             let mut after = after;
             loop {
                 check_active(cancel)?;
-                let batch_size = if predicate.is_some() {
+                let batch_size = if post_filter {
                     SEARCH_RESULT_LIMIT
                 } else {
                     (limit - search.hits.len()).max(1)
                 };
-                let matches = catalog
-                    .search_research_scope_page_kind(
+                let matches = if authored_tags {
+                    catalog.search_research_scope_page_with_tag_candidates(
+                        scope,
+                        &parsed.text,
+                        parsed.kind,
+                        tags,
+                        after.as_deref(),
+                        batch_size,
+                    )?
+                } else {
+                    catalog.search_research_scope_page_kind(
                         scope,
                         &parsed.text,
                         parsed.kind,
                         after.as_deref(),
                         batch_size,
                     )?
-                    .ok_or(TextIndexError::CursorExpired)?;
-                if predicate.is_some() && matches.has_more {
+                }
+                .ok_or(TextIndexError::CursorExpired)?;
+                if post_filter && matches.has_more {
                     after = Some(
                         matches
                             .hits
@@ -528,7 +563,15 @@ impl TextIndex {
                     );
                 }
                 for hit in matches.hits {
-                    if let Some(predicate) = &mut predicate {
+                    let candidate_filter = if tags.is_empty() || hit.is_markdown() {
+                        if !tags.is_empty() && !authored_tags {
+                            continue;
+                        }
+                        &mut predicate
+                    } else {
+                        &mut tagged_predicate
+                    };
+                    if let Some(predicate) = candidate_filter {
                         check_active(cancel)?;
                         let Some(binding) = predicate.matches_path(&hit.path())? else {
                             continue;
@@ -547,7 +590,7 @@ impl TextIndex {
                         hit,
                     });
                 }
-                if predicate.is_none() {
+                if !post_filter {
                     search.has_more |= matches.has_more;
                 }
                 if search.has_more || !matches.has_more {
@@ -979,6 +1022,76 @@ mod tests {
                 .len(),
             SEARCH_RESULT_LIMIT
         );
+    }
+
+    #[test]
+    fn tag_pages_combine_authored_notes_and_space_tags_in_raw_path_order() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.md"), "<!-- jwm-tags: Lab -->\n\nEvidence").unwrap();
+        fs::write(source.join("b.log"), "Evidence").unwrap();
+        fs::write(
+            source.join("c.md"),
+            "```markdown\n<!-- jwm-tags: Lab -->\n```\n\nEvidence",
+        )
+        .unwrap();
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Engineering").unwrap();
+        let other = store.create_space("Other").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        attach_root(&mut store, other, &source).unwrap();
+        let log = register_text(&mut store, space, &source, Path::new("b.log"), &cancel).unwrap();
+        let other_log =
+            register_text(&mut store, other, &source, Path::new("b.log"), &cancel).unwrap();
+        let (_, binding) = store
+            .document_binding(space, log.document_id())
+            .unwrap()
+            .unwrap();
+        store
+            .set_document_tags(
+                space,
+                log.document_id(),
+                log.path(),
+                &binding,
+                &["Lab".into()],
+            )
+            .unwrap();
+        store
+            .set_document_tags(
+                other,
+                other_log.document_id(),
+                log.path(),
+                &binding,
+                &["elsewhere".into()],
+            )
+            .unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let query = "tag:LAB evidence";
+        let first = index
+            .search_page(&store, space, query, None, 1, &cancel)
+            .unwrap();
+        assert_eq!(first.search.hits[0].relative_path(), Path::new("a.md"));
+        let cursor = first.next_cursor.unwrap();
+        let next = index
+            .search_page(&store, space, query, Some(&cursor), 1, &cancel)
+            .unwrap();
+        assert_eq!(next.search.hits[0].relative_path(), Path::new("b.log"));
+        assert!(next.next_cursor.is_none());
+        let hits = index.search(&store, other, query, &cancel).unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].relative_path(), Path::new("a.md"));
+        store
+            .set_document_tags(space, log.document_id(), log.path(), &binding, &[])
+            .unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, query, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
     }
 
     #[test]

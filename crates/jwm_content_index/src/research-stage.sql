@@ -1,5 +1,6 @@
 DROP TABLE IF EXISTS temp.research_stage_pages;
 DROP TABLE IF EXISTS temp.research_stage_references;
+DROP TABLE IF EXISTS temp.research_stage_tags;
 DROP TABLE IF EXISTS temp.research_stage;
 DROP TABLE IF EXISTS temp.research_stage_root;
 
@@ -37,4 +38,10 @@ CREATE TEMP TABLE research_stage_references (
     byte_start INTEGER NOT NULL,
     byte_end INTEGER NOT NULL,
     PRIMARY KEY (relative, byte_start, byte_end, kind, target)
+) WITHOUT ROWID;
+
+CREATE TEMP TABLE research_stage_tags (
+    relative BLOB NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (relative, tag)
 ) WITHOUT ROWID;

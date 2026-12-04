@@ -1,5 +1,5 @@
 use super::{Kind, Result, SEARCH_QUERY_MAX_BYTES, TextIndexError};
-use crate::store::{ReadingState, SearchMetadataFilter};
+use crate::store::{ReadingState, SearchMetadataFilter, normalize_search_tag};
 use std::borrow::Cow;
 
 pub(super) struct Query<'a> {
@@ -16,7 +16,7 @@ impl Query<'_> {
     }
 
     pub(super) fn has_filters(&self) -> bool {
-        self.kind.is_some() || self.filters_metadata()
+        self.kind.is_some() || self.filters_metadata() || !self.metadata.tags.is_empty()
     }
 }
 
@@ -33,7 +33,8 @@ pub(super) fn parse(text: &str) -> Result<Query<'_>> {
     let mut remaining = text.trim_start();
     while !remaining.is_empty() {
         let word = first_word(remaining);
-        if let Some((field @ ("type" | "collection" | "status" | "has"), _)) = word.split_once(':')
+        if let Some((field @ ("type" | "tag" | "collection" | "status" | "has"), _)) =
+            word.split_once(':')
         {
             let (value, tail) = filter_value(&remaining[field.len() + 1..])?;
             match field {
@@ -48,6 +49,13 @@ pub(super) fn parse(text: &str) -> Result<Query<'_>> {
                 }
                 "collection" if query.metadata.collection.is_none() => {
                     query.metadata.collection = Some(value);
+                }
+                "tag" => {
+                    let tag =
+                        normalize_search_tag(&value).ok_or_else(|| invalid("无效的标签。"))?;
+                    if !query.metadata.tags.contains(&tag) {
+                        query.metadata.tags.push(tag);
+                    }
                 }
                 "status" if query.metadata.reading_state.is_none() => {
                     query.metadata.reading_state = Some(match value.as_str() {
@@ -130,7 +138,7 @@ mod tests {
     #[test]
     fn reads_filters_without_changing_literals_or_quoted_phrases() {
         let query = parse(
-            r#" collection:"接触 \"约束\"" "contact constraint" type:code crate::member status:unread has:annotation "#,
+            r#" collection:"接触 \"约束\"" "contact constraint" type:code crate::member status:unread tag:Lab tag:中文 tag:lab has:annotation "#,
         )
         .unwrap();
         assert_eq!(query.text, r#""contact constraint" crate::member"#);
@@ -138,6 +146,7 @@ mod tests {
         assert_eq!(query.metadata.collection.as_deref(), Some("接触 \"约束\""));
         assert_eq!(query.metadata.reading_state, Some(ReadingState::Inbox));
         assert!(query.metadata.has_annotation);
+        assert_eq!(query.metadata.tags, ["lab", "中文"]);
         let original = r#"  "type:pdf status:reading" playlist-pos std::io  "#;
         let query = parse(original).unwrap();
         assert_eq!(query.text, original);

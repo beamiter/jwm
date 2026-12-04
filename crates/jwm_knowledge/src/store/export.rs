@@ -47,6 +47,8 @@ const TABLES: &[(&str, &str)] = &[
         FROM space_documents ORDER BY space_id, document_id"),
     ("membership", "SELECT space_id, collection_id, document_id
         FROM memberships ORDER BY space_id, collection_id, document_id"),
+    ("document_tag", "SELECT space_id, document_id, tag FROM document_tags
+        ORDER BY space_id, document_id, tag"),
     ("version", "SELECT id, document_id, fingerprint AS fingerprint_hex, captured_path AS captured_path_hex
         FROM versions ORDER BY id"),
     ("excerpt", "SELECT id, space_id, version_id, anchor_kind, anchor_json AS anchor, comment

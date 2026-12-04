@@ -1327,6 +1327,7 @@ Combine ordinary words or quoted phrases with these filters in Knowledge search.
 | Filter | Example | Matches |
 | --- | --- | --- |
 | Source type | `type:code "playlist-pos"` | Indexed `note`, `pdf`, `code`, or `log` sources |
+| Tag | `tag:retarget type:pdf` | Exact tags in this space or authored in Markdown. Repeat `tag:` to require several tags |
 | Collection | `collection:"接触约束"` | Sources already collected under this exact name in the current space |
 | Reading state | `status:unread` | Tracked sources in `unread` (inbox), `reading`, or `organized` state |
 | Saved annotation | `has:annotation` | Sources with any saved excerpt in the current space |
@@ -1334,6 +1335,11 @@ Combine ordinary words or quoted phrases with these filters in Knowledge search.
 A query can consist entirely of filters. Filtered searches use lexical
 retrieval. If saved reading records change between pages, refresh the results
 to continue in the new snapshot.
+
+Open **阅读状态和标签** beside a collected source to change its reading state
+and edit tags for PDF, code, logs, or other non-Markdown sources. Notes owns
+the tags in each Markdown file. When the search summary reports that a root's
+tags need indexing, update that source index.
 
 #### Optional local semantic search
 
