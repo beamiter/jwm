@@ -1,5 +1,6 @@
-use crate::{PageText, PdfError, PdfRect, TextWord};
+use crate::{MAX_LAYOUT_BYTES, PageText, PdfError, PdfRect, TextWord};
 use roxmltree::{Document, Node, ParsingOptions};
+use std::borrow::Cow;
 
 const MAX_WORDS: usize = 16_384;
 
@@ -56,14 +57,46 @@ fn bad_layout() -> PdfError {
     PdfError::InvalidWorkerOutput("pdftotext")
 }
 
+fn xml_text(bytes: &[u8]) -> Result<Cow<'_, str>, PdfError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| bad_layout())?;
+    // Poppler can emit a literal control character as an extracted glyph.
+    // Replace characters outside the XML 1.0 Char production before parsing.
+    let forbidden = |character: char| matches!(character, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}');
+    let Some((first, _)) = text
+        .char_indices()
+        .find(|&(_, character)| forbidden(character))
+    else {
+        return Ok(Cow::Borrowed(text));
+    };
+    let extra: usize = text[first..]
+        .chars()
+        .filter(|&character| forbidden(character))
+        .map(|character| char::REPLACEMENT_CHARACTER.len_utf8() - character.len_utf8())
+        .sum();
+    let length = text.len() + extra;
+    if length > MAX_LAYOUT_BYTES {
+        return Err(PdfError::OutputLimit);
+    }
+    let mut repaired = String::with_capacity(length);
+    repaired.push_str(&text[..first]);
+    repaired.extend(text[first..].chars().map(|character| {
+        if forbidden(character) {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            character
+        }
+    }));
+    Ok(Cow::Owned(repaired))
+}
+
 pub(crate) fn extract(
     bytes: &[u8],
     first_page: u32,
     orientations: Vec<Orientation>,
 ) -> Result<Vec<PageText>, PdfError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| bad_layout())?;
+    let text = xml_text(bytes)?;
     let xml = Document::parse_with_options(
-        text,
+        &text,
         ParsingOptions {
             // Poppler emits its fixed XHTML doctype. External entities remain disabled.
             allow_dtd: true,
@@ -190,4 +223,56 @@ fn word_bounds(word: Node<'_, '_>, width: f64, height: f64) -> Result<Option<Pdf
         y_max: coordinate("yMax", height)?,
     };
     Ok((bounds.x_max > bounds.x_min && bounds.y_max > bounds.y_min).then_some(bounds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_word(word: &[u8]) -> Result<PageText, PdfError> {
+        let output = [
+            br#"<html><body><doc><page width="612" height="792"><line><word xMin="10" yMin="20" xMax="40" yMax="30">"#.as_slice(),
+            word,
+            b"</word></line></page></doc></body></html>",
+        ].concat();
+        let orientation = Orientation {
+            width: 612.,
+            height: 792.,
+            quarter_turn: false,
+        };
+        Ok(extract(&output, 3, vec![orientation])?.remove(0))
+    }
+
+    #[test]
+    fn poppler_literal_control_preserves_adjacent_text_geometry_and_xml_checks() {
+        let page = extract_word(b"force\x02balance &amp; support").unwrap();
+        assert_eq!(page.page, 3);
+        assert_eq!(page.text, "force\u{fffd}balance & support");
+        assert_eq!(page.words[0].range, 0..page.text.len());
+        assert_eq!(
+            page.words[0].bounds,
+            PdfRect {
+                x_min: 10.,
+                y_min: 20.,
+                x_max: 40.,
+                y_max: 30.,
+            }
+        );
+        for invalid in [
+            b"force&#x2;balance".as_slice(),
+            b"force&unresolved;",
+            b"force\xff",
+        ] {
+            assert!(matches!(
+                extract_word(invalid),
+                Err(PdfError::InvalidWorkerOutput("pdftotext"))
+            ));
+        }
+    }
+
+    #[test]
+    fn replacing_controls_respects_the_layout_byte_limit() {
+        let output = vec![b'\x02'; MAX_LAYOUT_BYTES / 2];
+        assert!(matches!(xml_text(&output), Err(PdfError::OutputLimit)));
+    }
 }

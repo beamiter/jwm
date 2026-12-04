@@ -18,7 +18,7 @@ use std::{
 
 // Advance when checkpointed text, PDF extraction limits or coverage change.
 // Reference revisions independently invalidate the baseline.
-const EXTRACTOR_REVISION: i64 = 3;
+const EXTRACTOR_REVISION: i64 = 4;
 const MAX_PENDING: i64 = 8192;
 const BATCH_FILES: i64 = 32;
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;
