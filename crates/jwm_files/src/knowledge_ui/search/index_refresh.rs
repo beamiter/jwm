@@ -1,13 +1,13 @@
 //! Durable indexing runs alongside the reader and search requests.
 
-use super::{View, index_error};
+use super::{View, index_error, live_index::launch_content_service};
 use crate::device_release::{self, TransferGuard};
 use gtk4::{gio, glib};
 use jwm_content_index::Scan;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     store::{IndexRefreshJob, Root, SpaceId, Store},
-    text_index::{IndexRefreshOutcome, TextIndex},
+    text_index::{IndexRefreshOutcome, IndexRevision, TextIndex},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -58,6 +58,8 @@ enum Work {
 struct Receipt {
     completed: usize,
     latest: Option<Scan>,
+    external_update: bool,
+    revisions: Vec<(Root, IndexRevision)>,
     failure: Option<String>,
 }
 
@@ -196,7 +198,23 @@ impl View {
         let view = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let _holds = holds;
-            let result = gio::spawn_blocking(move || run(space, work, &cancel)).await;
+            let queued = match work {
+                Work::Request(root) => {
+                    let cancel = cancel.clone();
+                    gio::spawn_blocking(move || queue_request(space, &root, &cancel)).await
+                }
+                Work::Resume { jobs, .. } => Ok(Ok(jobs)),
+            };
+            let result = match queued {
+                Ok(Ok(jobs)) => {
+                    if !jobs.is_empty() {
+                        launch_content_service();
+                    }
+                    gio::spawn_blocking(move || run(space, jobs, &cancel)).await
+                }
+                Ok(Err(message)) => Ok(Err(message)),
+                Err(error) => Err(error),
+            };
             let Some(view) = view.upgrade() else { return };
             let queue = &view.search.index_refreshes;
             if queue.epoch.get() != epoch {
@@ -222,9 +240,11 @@ impl View {
     }
 
     fn show_index_receipt(self: &Rc<Self>, space: SpaceId, receipt: Receipt, refresh_query: bool) {
+        let updated = receipt.completed != 0 || receipt.external_update;
         let mut status = match receipt.latest {
             Some(scan) if receipt.completed == 1 => scan_status(&scan),
             Some(_) => format!("已完成 {} 个来源的索引更新。", receipt.completed),
+            None if receipt.external_update => "索引已更新，当前请求已离开队列。".into(),
             None if receipt.failure.is_none() => "本次索引请求已不在队列中。".into(),
             None => String::new(),
         };
@@ -235,10 +255,10 @@ impl View {
             status.push_str(&format!("索引待重试。{error}"));
         }
         self.search.index_status.set_text(&status);
-        if receipt.completed != 0 {
+        if updated {
             self.reprobe_live_index(space);
         }
-        if receipt.completed == 0 || self.pending.borrow().is_some() {
+        if !updated || self.pending.borrow().is_some() {
             return;
         }
         if !refresh_query {
@@ -250,24 +270,35 @@ impl View {
             .update(|state| state.query.session = None)
             .filter(|state| state.query.submitted)
         {
+            self.observe_refresh_publications(space, receipt.revisions);
             self.search_documents(state);
         }
     }
 }
 
-fn run(space: SpaceId, work: Work, cancel: &Cancellation) -> Result<Receipt, String> {
+fn queue_request(
+    space: SpaceId,
+    root: &Root,
+    cancel: &Cancellation,
+) -> Result<Vec<IndexRefreshJob>, String> {
+    cancel.check().map_err(|error| error.to_string())?;
     let store = Store::from_environment().map_err(|error| error.to_string())?;
-    let jobs = match work {
-        Work::Request(root) => vec![
-            store
-                .request_index_refresh(space, &root)
-                .map_err(|error| error.to_string())?,
-        ],
-        Work::Resume { jobs, .. } => jobs,
-    };
+    store
+        .request_index_refresh(space, root)
+        .map(|job| vec![job])
+        .map_err(|error| error.to_string())
+}
+
+fn run(
+    space: SpaceId,
+    jobs: Vec<IndexRefreshJob>,
+    cancel: &Cancellation,
+) -> Result<Receipt, String> {
+    let store = Store::from_environment().map_err(|error| error.to_string())?;
     let index = TextIndex::from_environment().map_err(index_error)?;
     let mut receipt = Receipt::default();
     for job in jobs {
+        let prior = index.index_revision(&store, space, job.root()).ok();
         loop {
             cancel.check().map_err(|error| error.to_string())?;
             match index.run_index_refresh(&store, &job, cancel) {
@@ -275,9 +306,21 @@ fn run(space: SpaceId, work: Work, cancel: &Cancellation) -> Result<Receipt, Str
                 Ok(IndexRefreshOutcome::Indexed(scan)) => {
                     receipt.completed += 1;
                     receipt.latest = Some(scan);
+                    if let Ok(Some(revision)) = index.index_revision(&store, space, job.root()) {
+                        receipt.revisions.push((job.root().clone(), revision));
+                    }
                     break;
                 }
-                Ok(IndexRefreshOutcome::Superseded) => break,
+                Ok(IndexRefreshOutcome::Superseded) => {
+                    if let Some(prior) = &prior
+                        && let Ok(Some(revision)) = index.index_revision(&store, space, job.root())
+                        && prior.as_ref() != Some(&revision)
+                    {
+                        receipt.external_update = true;
+                        receipt.revisions.push((job.root().clone(), revision));
+                    }
+                    break;
+                }
                 Err(error) => {
                     receipt.failure.get_or_insert_with(|| index_error(error));
                     break;

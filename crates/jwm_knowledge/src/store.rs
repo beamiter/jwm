@@ -858,7 +858,7 @@ impl Store {
 const ADD_MEMBERSHIP: &str = "INSERT INTO memberships(space_id, collection_id, document_id)
                             VALUES (?, ?, ?) ON CONFLICT DO NOTHING";
 
-fn profile_directory_from_environment() -> Result<PathBuf> {
+pub(crate) fn profile_directory_from_environment() -> Result<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

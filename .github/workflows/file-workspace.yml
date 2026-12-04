@@ -188,6 +188,9 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
           cargo test --locked
           cargo build --locked
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked --test content_service files_starts_contentd_and_indexing_survives_files_exit -- --exact --ignored --nocapture
           dbus-run-session -- python3 tests/knowledge-anchor-scope.py "$PWD/target/debug/jwm-files"
           xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             bash tests/x11-smoke.sh "$PWD/target/debug/jwm-files"

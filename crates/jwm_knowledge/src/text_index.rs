@@ -3,6 +3,7 @@
 mod backlinks;
 mod live;
 mod refresh;
+mod service;
 
 use crate::{
     local_source,
@@ -31,6 +32,7 @@ pub use backlinks::{Backlink, BacklinkContext, BacklinkPage};
 pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
 pub use live::{LiveIndexUpdate, LiveIndexWatch};
 pub use refresh::IndexRefreshOutcome;
+pub use service::run_index_service;
 
 #[derive(Debug)]
 pub enum TextIndexError {
@@ -203,6 +205,13 @@ struct RootGeneration {
     state: RootState,
     database: Option<DatabaseIdentity>,
     scope: Option<Scope>,
+}
+
+/// A published catalog revision in an exact, currently authorized space.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexRevision {
+    authorization: i64,
+    generation: RootGeneration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -570,6 +579,28 @@ impl TextIndex {
             return Err(TextIndexError::CursorExpired);
         }
         Ok(generation)
+    }
+
+    /// Observe the published revision for passive refresh notifications.
+    /// Readers still verify their own page cursor and source revision.
+    pub fn index_revision(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        root: &Root,
+    ) -> Result<Option<IndexRevision>> {
+        let (authorization, roots) = store.root_authorization(space)?;
+        if !roots.contains(root) {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        let generation = self.root_generation(root, None)?;
+        if store.root_authorization(space)? != (authorization, roots) {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok((generation.state == RootState::Indexed).then_some(IndexRevision {
+            authorization,
+            generation,
+        }))
     }
 
     /// Obtain the exact indexed descriptor for a hit that still belongs to

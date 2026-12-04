@@ -11,6 +11,7 @@ built	jwm-player	bin/jwm-player	usr/local/bin/jwm-player	0755
 built	jwm-notes	bin/jwm-notes	usr/local/bin/jwm-notes	0755
 built	jwm-image-viewer	bin/jwm-image-viewer	usr/local/bin/jwm-image-viewer	0755
 built	jwm-files	bin/jwm-files	usr/local/bin/jwm-files	0755
+built	jwm-contentd	bin/jwm-contentd	usr/local/bin/jwm-contentd	0755
 repo-file	crates/jwm_files/scripts/jwm-files-default	bin/jwm-files-default	usr/local/bin/jwm-files-default	0755
 built	jwm-shell	bin/jwm-shell	usr/local/bin/jwm-shell	0755
 repo-file	scripts/jwm-toggle-sidebar-mode	bin/jwm-toggle-sidebar-mode	usr/local/bin/jwm-toggle-sidebar-mode	0755

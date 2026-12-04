@@ -1,12 +1,12 @@
 //! Poll published research sources without occupying foreground Knowledge jobs.
 
 use super::{TabState, View};
-use crate::device_release;
+use crate::{device_release, folder_terminal_handoff};
 use gtk4::{gio, glib};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     store::{Root, SpaceId, Store},
-    text_index::{LiveIndexUpdate, LiveIndexWatch, TextIndex, TextIndexError},
+    text_index::{IndexRevision, LiveIndexUpdate, LiveIndexWatch, TextIndex, TextIndexError},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -17,6 +17,71 @@ use std::{
 const INTERVAL: Duration = Duration::from_millis(500);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 const PROBE_DELAY: Duration = Duration::from_secs(5);
+const SERVICE_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum Service {
+    NotStarted,
+    Running,
+    Retry(Instant),
+}
+
+thread_local! {
+    static CONTENT_SERVICE: Cell<Service> = const { Cell::new(Service::NotStarted) };
+}
+
+/// A durable request or published root is already known when this is called.
+/// Launch at most one child per Files process; the daemon arbitrates the profile lease.
+pub(super) fn launch_content_service() -> bool {
+    CONTENT_SERVICE.with(|service| {
+        match service.get() {
+            Service::Running => return true,
+            Service::Retry(after) if Instant::now() < after => return false,
+            _ => (),
+        }
+        service.set(Service::Retry(Instant::now() + SERVICE_RETRY_DELAY));
+        let Ok(current) = std::env::current_exe() else {
+            return false;
+        };
+        let program = current.with_file_name("jwm-contentd");
+        if !program.is_absolute() || !folder_terminal_handoff::executable(&program) {
+            return false;
+        }
+        let launcher = gio::SubprocessLauncher::new(
+            gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+        );
+        launcher.set_cwd("/");
+        for key in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "GDK_BACKEND",
+            "DESKTOP_STARTUP_ID",
+            "XDG_ACTIVATION_TOKEN",
+        ] {
+            launcher.unsetenv(key);
+        }
+        launcher.set_child_setup(|| {
+            // Only the async-signal-safe system call runs in the forked child.
+            unsafe { libc::setsid() };
+        });
+        let Ok(child) = launcher.spawn(&[program.as_os_str()]) else {
+            return false;
+        };
+        service.set(Service::Running);
+        // GIO reaps the child. No window or cancellation token owns its lifetime.
+        child.wait_async(gio::Cancellable::NONE, |_| {
+            CONTENT_SERVICE.with(|service| {
+                service.set(Service::Retry(Instant::now() + SERVICE_RETRY_DELAY));
+            });
+        });
+        true
+    })
+}
+
+fn content_service_running() -> bool {
+    CONTENT_SERVICE.with(|service| matches!(service.get(), Service::Running))
+}
 
 #[derive(Default)]
 pub(super) struct Ticker {
@@ -29,7 +94,11 @@ pub(super) struct Ticker {
 struct Source {
     root: Root,
     phase: RefCell<Phase>,
+    revision: RefCell<Option<Option<IndexRevision>>>,
+    receipt_revision: RefCell<Option<IndexRevision>>,
+    receipt_epoch: Cell<u64>,
     reprobe: Cell<bool>,
+    next_watch: Cell<Instant>,
 }
 
 enum Phase {
@@ -38,7 +107,7 @@ enum Phase {
         after: Instant,
         watch: Option<LiveIndexWatch>,
     },
-    Ready(LiveIndexWatch),
+    Ready(Option<LiveIndexWatch>),
     Running(Cancellation),
 }
 
@@ -93,7 +162,11 @@ impl View {
                 sources.push(Rc::new(Source {
                     root: root.clone(),
                     phase: RefCell::new(Phase::Probe),
+                    revision: RefCell::default(),
+                    receipt_revision: RefCell::default(),
+                    receipt_epoch: Cell::new(0),
                     reprobe: Cell::new(false),
+                    next_watch: Cell::new(Instant::now()),
                 }));
             }
         }
@@ -116,9 +189,32 @@ impl View {
         let ticker = &self.search.live_index;
         if ticker.space.get() == Some(space) {
             for source in ticker.sources.borrow().iter() {
-                if !matches!(*source.phase.borrow(), Phase::Ready(_)) {
-                    source.reprobe.set(true);
-                }
+                source.reprobe.set(true);
+                source.next_watch.set(Instant::now());
+            }
+        }
+    }
+
+    pub(super) fn observe_refresh_publications(
+        &self,
+        space: SpaceId,
+        revisions: Vec<(Root, IndexRevision)>,
+    ) {
+        let ticker = &self.search.live_index;
+        if ticker.space.get() != Some(space) {
+            return;
+        }
+        let sources = ticker.sources.borrow();
+        let mut changed = ticker.changed.borrow_mut();
+        for (root, revision) in revisions {
+            if let Some(source) = sources.iter().find(|source| source.root == root) {
+                // The explicit receipt will rerun the query on this revision.
+                // A poll queued earlier must not undo that refresh.
+                source.receipt_revision.replace(Some(revision));
+                source
+                    .receipt_epoch
+                    .set(source.receipt_epoch.get().wrapping_add(1));
+                changed.retain(|pending| pending != &root);
             }
         }
     }
@@ -155,20 +251,34 @@ impl View {
             source.reprobe.set(false);
             return;
         };
+        let published = source
+            .revision
+            .borrow()
+            .as_ref()
+            .is_some_and(Option::is_some);
+        let handoff = content_service_running() || (published && launch_content_service());
         let cancel = Cancellation::default();
-        let watch = match std::mem::replace(&mut *phase, Phase::Running(cancel.clone())) {
-            Phase::Ready(watch) => Some(watch),
-            Phase::Retry { watch, .. } => watch,
+        let existing = match std::mem::replace(&mut *phase, Phase::Running(cancel.clone())) {
+            Phase::Ready(watch) | Phase::Retry { watch, .. } => watch,
             _ => None,
         };
         drop(phase);
         source.reprobe.set(false);
-        let was_armed = watch.is_some();
+        let watch = if handoff { None } else { existing };
+        let probe_watch =
+            !handoff && published && watch.is_none() && Instant::now() >= source.next_watch.get();
+        if probe_watch {
+            // Another process may already own the watch. Continue passive
+            // catalog polling while waiting to probe that lock again.
+            source.next_watch.set(Instant::now() + PROBE_DELAY);
+        }
+        let receipt_epoch = source.receipt_epoch.get();
         let root = source.root.clone();
         let source = Rc::downgrade(source);
         let view = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || step(space, &root, watch, &cancel)).await;
+            let result =
+                gio::spawn_blocking(move || step(space, &root, watch, probe_watch, &cancel)).await;
             drop(hold);
             let (Some(view), Some(source)) = (view.upgrade(), source.upgrade()) else {
                 return;
@@ -176,26 +286,44 @@ impl View {
             if view.current().and_then(|state| state.space) != Some(space) {
                 return;
             }
-            match result {
-                Ok((Some(watch), Ok(outcome))) => {
-                    source.phase.replace(Phase::Ready(watch));
-                    match outcome {
-                        LiveIndexUpdate::Idle => (),
-                        LiveIndexUpdate::Changed => view.record_live_change(&source.root),
-                        LiveIndexUpdate::Reconcile => {
-                            view.record_live_change(&source.root);
-                            view.notify_live_index_reconcile(space);
-                        }
+            let Ok((watch, outcome, revision)) = result else {
+                source.phase.replace(Phase::Retry {
+                    after: Instant::now() + RETRY_DELAY,
+                    watch: None,
+                });
+                return;
+            };
+            if source.receipt_epoch.get() != receipt_epoch {
+                source.phase.replace(Phase::Ready(watch));
+                if outcome == LiveIndexUpdate::Reconcile {
+                    view.notify_live_index_reconcile(space);
+                }
+                return;
+            }
+            let changed = match revision {
+                Ok(revision) => {
+                    let published = revision.is_some();
+                    let changed = source
+                        .revision
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|previous| previous != &revision);
+                    let from_receipt = source
+                        .receipt_revision
+                        .take()
+                        .is_some_and(|expected| revision.as_ref() == Some(&expected));
+                    source.revision.replace(Some(revision));
+                    if published {
+                        source.phase.replace(Phase::Ready(watch));
+                    } else {
+                        source.phase.replace(Phase::Retry {
+                            after: Instant::now() + PROBE_DELAY,
+                            watch: None,
+                        });
                     }
+                    changed && !from_receipt
                 }
-                Ok((None, Ok(_))) => {
-                    // This root may be unindexed, or watched by another window.
-                    source.phase.replace(Phase::Retry {
-                        after: Instant::now() + PROBE_DELAY,
-                        watch: None,
-                    });
-                }
-                Ok((watch, Err(error))) => {
+                Err(error) => {
                     let unavailable = matches!(
                         error,
                         TextIndexError::RootNotAuthorized | TextIndexError::RootUnavailable
@@ -204,16 +332,17 @@ impl View {
                         after: Instant::now() + RETRY_DELAY,
                         watch: if unavailable { None } else { watch },
                     });
-                    if was_armed && unavailable {
-                        view.record_live_change(&source.root);
+                    if published && unavailable {
+                        source.revision.replace(Some(None));
                     }
+                    published && unavailable
                 }
-                Err(_) => {
-                    source.phase.replace(Phase::Retry {
-                        after: Instant::now() + RETRY_DELAY,
-                        watch: None,
-                    });
-                }
+            };
+            if changed || outcome != LiveIndexUpdate::Idle {
+                view.record_live_change(&source.root);
+            }
+            if outcome == LiveIndexUpdate::Reconcile {
+                view.notify_live_index_reconcile(space);
             }
         });
     }
@@ -233,22 +362,25 @@ fn step(
     space: SpaceId,
     root: &Root,
     mut watch: Option<LiveIndexWatch>,
+    probe_watch: bool,
     cancel: &Cancellation,
 ) -> (
     Option<LiveIndexWatch>,
-    Result<LiveIndexUpdate, TextIndexError>,
+    LiveIndexUpdate,
+    Result<Option<IndexRevision>, TextIndexError>,
 ) {
-    let result = (|| {
+    let mut outcome = LiveIndexUpdate::Idle;
+    let revision = (|| {
         cancel.check().map_err(|_| TextIndexError::Cancelled)?;
         let store = Store::from_environment()?;
         let index = TextIndex::from_environment()?;
         if let Some(watch) = &mut watch {
             debug_assert_eq!(watch.root(), root);
-            index.step_index_source(&store, space, watch, cancel)
-        } else {
+            outcome = index.step_index_source(&store, space, watch, cancel)?;
+        } else if probe_watch {
             watch = index.watch_index_source(&store, space, root, cancel)?;
-            Ok(LiveIndexUpdate::Idle)
         }
+        index.index_revision(&store, space, root)
     })();
-    (watch, result)
+    (watch, outcome, revision)
 }

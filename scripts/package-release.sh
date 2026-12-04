@@ -117,6 +117,7 @@ valid_stable_path() {
         usr/local/bin/jwm-notes|\
         usr/local/bin/jwm-image-viewer|\
         usr/local/bin/jwm-files|\
+        usr/local/bin/jwm-contentd|\
         usr/local/bin/jwm-files-default|\
         usr/local/bin/jwm-shell|\
         usr/local/bin/jwm-toggle-sidebar-mode|\
@@ -176,7 +177,7 @@ if ((SKIP_BUILD == 0)); then
     cargo build --locked --release --bins --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/Cargo.toml"
     cargo build --locked --release --bins --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/bridge/Cargo.toml"
     cargo build --locked --release --bins --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/crates/jwm_apps/Cargo.toml"
-    cargo build --locked --release --bin jwm-files --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/crates/jwm_files/Cargo.toml"
+    cargo build --locked --release --bins --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/crates/jwm_files/Cargo.toml"
     cargo build --locked --release --bin tao_glow_bar --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/bars/tao_glow_bar/Cargo.toml"
     cargo build --locked --release --manifest-path "$PROJECT_ROOT/crates/jwm_shell/Cargo.toml" --target-dir "$TARGET_DIR"
     cargo build --locked --release --bin xilem_bar --target-dir "$TARGET_DIR" --manifest-path "$PROJECT_ROOT/bars/xilem_bar/Cargo.toml"

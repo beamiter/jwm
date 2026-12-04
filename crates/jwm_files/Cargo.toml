@@ -3,6 +3,7 @@ name = "jwm_files"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
+default-run = "jwm-files"
 license = "MIT"
 publish = false
 
@@ -11,6 +12,10 @@ publish = false
 [[bin]]
 name = "jwm-files"
 path = "src/main.rs"
+
+[[bin]]
+name = "jwm-contentd"
+path = "src/bin/jwm-contentd.rs"
 
 [dependencies]
 futures-channel = "=0.3.34"

@@ -1208,18 +1208,25 @@ A source can index up to 120,000 documents and 768 MiB of derived text and
 metadata. A refresh reuses unchanged entries and publishes its results only
 after the scan finishes and source authorization is rechecked.
 
-Each explicit refresh is saved as a request for the attached source. Reopening
-the knowledge space resumes pending requests while the last published index
-remains searchable. Requests for the same source in the space are coalesced.
-Retry scans reuse previously published file versions when they still match.
+Each explicit refresh is saved as a request for the attached source. Requests
+for the same source in the space are coalesced. Retry scans reuse previously
+published file versions when they still match. The last published index stays
+searchable while a request runs.
 
-While a knowledge space is open, Files watches local sources with a published
-index. Changes to individual files enter a durable work queue. A newer event
-for the same file supersedes earlier work. Extraction checkpoints are tied to the
-verified file version and can be published after reopening the space. Changes
-to directory structure, mount changes, and gaps in the event stream request
-a full reconciliation. Newly submitted searches skip files with pending work
-until they are verified and published.
+When a knowledge space has a published index or a pending refresh, Files starts
+the installed `jwm-contentd` service for the current XDG data profile. The
+service watches opted-in local sources and publishes updates after Files exits.
+Run `jwm-contentd` to start the same service from a terminal or a login session.
+Startup reconciles changes made while the service was stopped and resumes
+pending requests. An open Files window handles its active space if the service
+executable is unavailable.
+
+Changes to individual files enter a durable work queue. A newer event for the
+same file supersedes earlier work. Extraction checkpoints are tied to the
+verified file version and can be published after a restart. Changes to directory
+structure, mount changes, and gaps in the event stream request a full
+reconciliation. Newly submitted searches skip files with pending work until
+they are verified and published.
 
 Each page displays up to 120 document hits. Use **上一页** and **下一页** to
 browse. If the index or source authorization changes, the current page stays
