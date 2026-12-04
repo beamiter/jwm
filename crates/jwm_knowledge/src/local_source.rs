@@ -364,6 +364,37 @@ impl PinnedFile<'_> {
         self.source.clone_input()
     }
 
+    pub(crate) fn read_bytes(
+        &self,
+        max_bytes: usize,
+        cancel: &Cancellation,
+    ) -> Result<Vec<u8>, LocalSourceError> {
+        let file = self.clone_input()?;
+        let mut content = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            cancel.check().map_err(|_| LocalSourceError::Cancelled)?;
+            let remaining = max_bytes - content.len();
+            let cap = remaining.saturating_add(1).min(buffer.len());
+            let count = match file.read_at(&mut buffer[..cap], content.len() as u64) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            if count > remaining {
+                return Err(LocalSourceError::TooLarge { max_bytes });
+            }
+            content.extend_from_slice(&buffer[..count]);
+        }
+        self.verify(cancel)?;
+        if content.len() as u64 != self.version().byte_len() {
+            return Err(LocalSourceError::Changed);
+        }
+        Ok(content)
+    }
+
     /// Recheck both the held descriptor and the current named route before publishing data.
     pub(crate) fn verify(&self, cancel: &Cancellation) -> Result<(), LocalSourceError> {
         self.source.verify(cancel)?;
@@ -443,29 +474,7 @@ fn read(
     cancel: &Cancellation,
 ) -> Result<LocalText, LocalSourceError> {
     let pinned = pin(root, expected_root, relative, binding, max_bytes, cancel)?;
-    let file = pinned.clone_input()?;
-    let mut content = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        cancel.check().map_err(|_| LocalSourceError::Cancelled)?;
-        let remaining = max_bytes - content.len();
-        let cap = remaining.saturating_add(1).min(buffer.len());
-        let count = match file.read_at(&mut buffer[..cap], content.len() as u64) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            break;
-        }
-        if count > remaining {
-            return Err(LocalSourceError::TooLarge { max_bytes });
-        }
-        content.extend_from_slice(&buffer[..count]);
-    }
-    pinned.verify(cancel)?;
-    if content.len() as u64 != pinned.version().byte_len() {
-        return Err(LocalSourceError::Changed);
-    }
+    let content = pinned.read_bytes(max_bytes, cancel)?;
     if content.contains(&0) {
         return Err(LocalSourceError::NotText);
     }

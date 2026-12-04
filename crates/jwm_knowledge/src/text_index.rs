@@ -597,10 +597,12 @@ impl TextIndex {
         if store.root_authorization(space)? != (authorization, roots) {
             return Err(TextIndexError::RootNotAuthorized);
         }
-        Ok((generation.state == RootState::Indexed).then_some(IndexRevision {
-            authorization,
-            generation,
-        }))
+        Ok(
+            (generation.state == RootState::Indexed).then_some(IndexRevision {
+                authorization,
+                generation,
+            }),
+        )
     }
 
     /// Obtain the exact indexed descriptor for a hit that still belongs to

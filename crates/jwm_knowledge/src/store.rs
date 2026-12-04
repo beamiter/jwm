@@ -1,6 +1,8 @@
 //! Durable knowledge records. Filesystem access and index rebuilds are separate
 //! from this database. Source observations come from verified file operations.
 
+#[cfg(feature = "image-reader")]
+use crate::image_anchors::ImageAnchor;
 use crate::{anchors::TextAnchor, markdown::valid_id, pdf_anchors::PdfAnchor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -16,8 +18,9 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const APPLICATION_ID: i64 = 0x4a574d4b;
+const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
 CREATE TRIGGER space_root_inserted AFTER INSERT ON space_roots
 BEGIN
@@ -145,11 +148,15 @@ pub struct ExcerptRecord<Anchor> {
 
 pub type Excerpt = ExcerptRecord<TextAnchor>;
 pub type PdfExcerpt = ExcerptRecord<PdfAnchor>;
+#[cfg(feature = "image-reader")]
+pub type ImageExcerpt = ExcerptRecord<ImageAnchor>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SavedExcerpt {
     Text(Excerpt),
     Pdf(PdfExcerpt),
+    #[cfg(feature = "image-reader")]
+    Image(ImageExcerpt),
 }
 
 impl SavedExcerpt {
@@ -157,6 +164,8 @@ impl SavedExcerpt {
         match self {
             Self::Text(excerpt) => &excerpt.id,
             Self::Pdf(excerpt) => &excerpt.id,
+            #[cfg(feature = "image-reader")]
+            Self::Image(excerpt) => &excerpt.id,
         }
     }
 
@@ -164,13 +173,18 @@ impl SavedExcerpt {
         match self {
             Self::Text(excerpt) => excerpt.version,
             Self::Pdf(excerpt) => excerpt.version,
+            #[cfg(feature = "image-reader")]
+            Self::Image(excerpt) => excerpt.version,
         }
     }
 
+    /// Text selected by an excerpt. An image selection has no text quote.
     pub fn quote(&self) -> &str {
         match self {
             Self::Text(excerpt) => excerpt.anchor.quote(),
             Self::Pdf(excerpt) => excerpt.anchor.quote(),
+            #[cfg(feature = "image-reader")]
+            Self::Image(_) => "",
         }
     }
 }
@@ -247,6 +261,7 @@ impl Store {
         match (application, version) {
             (0, 0) => {
                 tx.execute_batch(include_str!("store.sql"))?;
+                tx.execute_batch(EXCERPTS_SCHEMA)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             }
             (APPLICATION_ID, 1..=SCHEMA_VERSION) => {
@@ -260,6 +275,20 @@ impl Store {
                     tx.execute_batch(
                         "ALTER TABLE spaces ADD COLUMN root_revision INTEGER NOT NULL DEFAULT 0
                          CHECK (root_revision >= 0);",
+                    )?;
+                }
+                if version < 5 {
+                    // Preserve insertion order as well as immutable excerpt IDs.
+                    tx.execute_batch(
+                        "DROP INDEX excerpts_space_version;
+                         ALTER TABLE excerpts RENAME TO previous_excerpts;",
+                    )?;
+                    tx.execute_batch(EXCERPTS_SCHEMA)?;
+                    tx.execute_batch(
+                        "INSERT INTO excerpts(rowid, id, space_id, version_id, anchor_json, comment, anchor_kind)
+                         SELECT rowid, id, space_id, version_id, anchor_json, comment, anchor_kind
+                         FROM previous_excerpts;
+                         DROP TABLE previous_excerpts;",
                     )?;
                 }
             }
@@ -650,6 +679,12 @@ impl Store {
         self.capture_record(space, excerpt, "pdf-page", excerpt.anchor.is_valid())
     }
 
+    /// Capture an image selection with the same idempotency as text excerpts.
+    #[cfg(feature = "image-reader")]
+    pub fn capture_image(&mut self, space: SpaceId, excerpt: &ImageExcerpt) -> Result<()> {
+        self.capture_record(space, excerpt, "image-region", excerpt.anchor.is_valid())
+    }
+
     fn capture_record<A: Serialize + DeserializeOwned + PartialEq>(
         &mut self,
         space: SpaceId,
@@ -723,6 +758,11 @@ impl Store {
         self.excerpt_records(space, document, "pdf-page")
     }
 
+    #[cfg(feature = "image-reader")]
+    pub fn image_excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<ImageExcerpt>> {
+        self.excerpt_records(space, document, "image-region")
+    }
+
     /// Resolve the saved excerpt and the current path of its owning membership.
     /// The caller still verifies source identity and version before using its anchor.
     pub fn locate_excerpt(&self, id: &str) -> Result<Option<LocatedExcerpt>> {
@@ -780,6 +820,23 @@ impl Store {
                     anchor,
                     comment,
                 })
+            }
+            #[cfg(feature = "image-reader")]
+            "image-region" => {
+                let anchor: ImageAnchor = serde_json::from_str(&anchor)?;
+                if !anchor.is_valid() {
+                    return Err(StoreError::Invalid("Invalid saved image anchor"));
+                }
+                SavedExcerpt::Image(ImageExcerpt {
+                    id: id.into(),
+                    version,
+                    anchor,
+                    comment,
+                })
+            }
+            #[cfg(not(feature = "image-reader"))]
+            "image-region" => {
+                return Err(StoreError::Invalid("This build cannot open image excerpts"));
             }
             _ => return Err(StoreError::Invalid("Invalid saved anchor kind")),
         };

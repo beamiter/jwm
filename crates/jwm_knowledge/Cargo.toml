@@ -12,6 +12,7 @@ publish = false
 local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite", "dep:rustix", "dep:serde_json", "dep:sha2"]
 text-index = ["local", "dep:jwm_content_index"]
 pdf-reader = ["local", "dep:jwm_pdf"]
+image-reader = ["local"]
 
 [dependencies]
 jwm_markdown = { path = "../jwm_markdown" }

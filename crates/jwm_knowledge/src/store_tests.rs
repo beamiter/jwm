@@ -72,7 +72,7 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
         store.locate_excerpt(&text.id).unwrap(),
         Some(LocatedExcerpt {
             space,
-            document: text_id,
+            document: text_id.clone(),
             path: PathBuf::from("/research/notes.md"),
             excerpt: SavedExcerpt::Text(text.clone()),
         })
@@ -106,9 +106,49 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     pdf.id = crate::markdown::new_id().unwrap();
     store.capture_pdf(space, &pdf).unwrap();
     store.capture_pdf(space, &pdf).unwrap();
+
+    // Schema 4 already stored PDF excerpts. Preserve both kinds when the
+    // excerpt table is rebuilt, including its original insertion order.
+    store
+        .0
+        .execute_batch(
+            "DROP INDEX excerpts_space_version;
+             ALTER TABLE excerpts RENAME TO new_excerpts;
+             CREATE TABLE excerpts (
+                 id TEXT PRIMARY KEY,
+                 space_id INTEGER NOT NULL REFERENCES spaces(id),
+                 version_id INTEGER NOT NULL REFERENCES versions(id),
+                 anchor_json TEXT NOT NULL,
+                 comment TEXT NOT NULL,
+                 anchor_kind TEXT NOT NULL DEFAULT 'text'
+                     CHECK (anchor_kind IN ('text', 'pdf-page'))
+             ) STRICT;
+             CREATE INDEX excerpts_space_version ON excerpts(space_id, version_id);
+             INSERT INTO excerpts(rowid, id, space_id, version_id, anchor_json, comment, anchor_kind)
+                 SELECT rowid * 3, id, space_id, version_id, anchor_json, comment, anchor_kind
+                 FROM new_excerpts;
+             DROP TABLE new_excerpts;
+             PRAGMA user_version=4;",
+        )
+        .unwrap();
     drop(store);
 
     let store = Store::at(&data.0).unwrap();
+    assert_eq!(
+        store.excerpts(space, &text_id).unwrap(),
+        std::slice::from_ref(&text)
+    );
+    let rows = store
+        .0
+        .prepare("SELECT rowid, id FROM excerpts ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows, [(3, text.id), (6, pdf.id.clone())]);
     let saved = store.pdf_excerpts(space, &pdf_id).unwrap();
     assert_eq!(saved, std::slice::from_ref(&pdf));
     assert_eq!(saved[0].anchor.page_index(), 1);
