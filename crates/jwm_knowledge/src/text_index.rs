@@ -10,7 +10,9 @@ mod service;
 
 use crate::{
     local_source,
-    store::{Root, SpaceId, Store, StoreError},
+    store::{
+        ExcerptSearchCursor, ExcerptSearchHit, ExcerptSearchKind, Root, SpaceId, Store, StoreError,
+    },
 };
 use jwm_content_index::{
     Hit, Kind, RankedResearchRequest, ResearchRank, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES,
@@ -138,6 +140,10 @@ impl TextHit {
         &self.fields
     }
 
+    pub fn is_exact_name_match(&self) -> bool {
+        self.rank != ResearchRank::Lexical
+    }
+
     pub fn kind(&self) -> Kind {
         self.hit.kind
     }
@@ -234,6 +240,72 @@ pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
 pub fn uses_saved_search_metadata(query: &str) -> bool {
     query::parse(query)
         .is_ok_and(|query| query.filters_metadata() || !query.metadata.tags.is_empty())
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedExcerptCursor {
+    query: String,
+    inner: ExcerptSearchCursor,
+}
+
+#[derive(Debug)]
+pub struct SavedExcerptPage {
+    pub hits: Vec<ExcerptSearchHit>,
+    pub next: Option<SavedExcerptCursor>,
+    pub skipped_oversized: usize,
+    pub revision: i64,
+}
+
+/// Search the space's saved evidence independently of the live source index.
+pub fn search_saved_excerpts(
+    store: &Store,
+    space: SpaceId,
+    input: &str,
+    after: Option<&SavedExcerptCursor>,
+    limit: usize,
+    cancel: &Cancellation,
+) -> Result<Option<SavedExcerptPage>> {
+    if after.is_some_and(|cursor| cursor.query != input) {
+        return Err(TextIndexError::CursorExpired);
+    }
+    let query = query::parse(input)?;
+    let terms = research_terms(&query.text);
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let mut page = store
+        .search_excerpts(
+            space,
+            &terms,
+            &query.metadata,
+            after.map(|cursor| &cursor.inner),
+            limit,
+            cancel,
+        )
+        .map_err(|error| match error {
+            StoreError::SearchExpired => TextIndexError::CursorExpired,
+            error => TextIndexError::Store(error),
+        })?;
+    if let Some(kind) = query.kind {
+        page.hits.retain(|hit| {
+            let source = match hit.kind {
+                ExcerptSearchKind::Pdf => Kind::Pdf,
+                ExcerptSearchKind::Image => Kind::Image,
+                ExcerptSearchKind::Media => return false,
+                ExcerptSearchKind::Text => Kind::of_research_path(&hit.path).unwrap_or(Kind::Note),
+            };
+            source == kind
+        });
+    }
+    Ok(Some(SavedExcerptPage {
+        hits: page.hits,
+        next: page.next.map(|inner| SavedExcerptCursor {
+            query: input.to_owned(),
+            inner,
+        }),
+        skipped_oversized: page.skipped_oversized,
+        revision: page.revision,
+    }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

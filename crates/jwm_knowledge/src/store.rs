@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -45,6 +45,7 @@ pub enum StoreError {
     SourceChanged,
     NotesIdConflict,
     RequestConflict,
+    SearchExpired,
 }
 
 impl std::fmt::Display for StoreError {
@@ -65,6 +66,7 @@ impl std::fmt::Display for StoreError {
             Self::RequestConflict => {
                 out.write_str("Capture request ID was already used for a different excerpt")
             }
+            Self::SearchExpired => out.write_str("Saved excerpt search changed; search again"),
         }
     }
 }
@@ -245,6 +247,11 @@ pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 mod search_metadata;
 pub use search_metadata::{SearchMetadataBinding, SearchMetadataFilter, SearchMetadataPredicate};
 
+mod excerpt_search;
+pub use excerpt_search::{
+    ExcerptSearchCursor, ExcerptSearchHit, ExcerptSearchKind, ExcerptSearchPage,
+};
+
 mod tags;
 pub use tags::normalize_search_tag;
 
@@ -348,6 +355,9 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch(tags::SCHEMA_V8)?;
+        }
+        if version < 9 {
+            tx.execute_batch(excerpt_search::SCHEMA_V9)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

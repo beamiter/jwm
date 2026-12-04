@@ -1896,6 +1896,104 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
 }
 
 #[test]
+#[ignore = "requires an isolated native display and XDG data/state directories"]
+fn native_saved_search_lists_scoped_offline_evidence_and_explains_the_match() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let source = data.join(format!("jwm-saved-source-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let path = source.join("offline.md");
+    let quote = "复查 Rust crate::Case 的技术边界";
+    fs::write(&path, quote).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Saved evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let open = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        std::path::Path::new("offline.md"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let saved = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &open,
+        CaptureSelection {
+            request_id: "19283746556473829192837465564738",
+            range: 0..quote.len(),
+            comment: " 已完成台架核对 ",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.anchor.quote(), quote);
+    fs::rename(&source, source.with_extension("offline")).unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SavedSearchAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &data,
+        &data,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let entry: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    until(
+        || named("jwm-files-knowledge").is_mapped(),
+        "Knowledge is visible",
+    );
+    entry.set_text(r#""crate::Case" 台架核对 has:annotation"#);
+    until(
+        || submit.is_sensitive(),
+        "offline workspace can still search",
+    );
+    entry.emit_activate();
+    let results: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || results.row_at_index(0).is_some(),
+        "saved evidence is searchable without the source",
+    );
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("命中引文和评论")
+        })
+        .is_some()
+    );
+    results.select_row(Some(&result));
+    let open: gtk::Button = named("jwm-knowledge-search-collect").downcast().unwrap();
+    assert_eq!(open.label().as_deref(), Some("打开摘录原文"));
+    open.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some() && status.text().contains("暂不可用"),
+        "opening the offline source keeps its saved evidence visible",
+    );
+    window.destroy();
+}
+
+#[test]
 #[ignore = "requires Poppler and an isolated native display and XDG data directory"]
 fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     const FIXTURE: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");

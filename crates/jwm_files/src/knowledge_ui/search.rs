@@ -7,6 +7,7 @@ mod index_refresh;
 mod live_index;
 #[cfg(test)]
 mod paint_acceptance;
+mod saved;
 mod semantic;
 #[cfg(test)]
 mod semantic_tests;
@@ -20,10 +21,10 @@ use jwm_knowledge::{
     semantic_index::{
         HybridRequest, SemanticEvidence, SemanticIndex, SemanticPart, SemanticStatus,
     },
-    store::{Excerpt, PdfExcerpt, Root, SpaceId},
+    store::{Excerpt, ExcerptSearchHit, PdfExcerpt, Root, SpaceId},
     text_index::{
-        MatchField, PdfCoverage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError,
-        TextPageRequest, TextSearchCursor, TextSearchPage,
+        MatchField, PdfCoverage, SavedExcerptPage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex,
+        TextIndexError, TextPageRequest, TextSearchCursor, TextSearchPage,
     },
     text_workspace::{self, OpenText, TextWorkspaceError},
 };
@@ -65,6 +66,7 @@ struct Session {
     trail: Vec<TextSearchCursor>,
     expired: bool,
     semantic: Option<Arc<SemanticPage>>,
+    saved: Option<Arc<SavedExcerptPage>>,
 }
 
 struct SemanticPage {
@@ -85,7 +87,31 @@ enum OpenedHit {
     Pdf(OpenPdfPage, Vec<PdfExcerpt>, Option<Range<usize>>),
 }
 
+enum ResultRow<'a> {
+    Source(&'a TextHit),
+    Excerpt(&'a ExcerptSearchHit),
+}
+
 impl Session {
+    fn rows(&self) -> impl Iterator<Item = ResultRow<'_>> {
+        let hits = &self.page.search.hits;
+        let exact = hits
+            .iter()
+            .take_while(|hit| hit.is_exact_name_match())
+            .count();
+        let (names, body) = hits.split_at(exact);
+        names
+            .iter()
+            .map(ResultRow::Source)
+            .chain(
+                self.saved
+                    .iter()
+                    .flat_map(|page| &page.hits)
+                    .map(ResultRow::Excerpt),
+            )
+            .chain(body.iter().map(ResultRow::Source))
+    }
+
     fn evidence(&self, hit: &TextHit) -> Option<&SemanticEvidence> {
         self.semantic.as_ref()?.evidence.iter().find(|evidence| {
             evidence.hit().root() == hit.root()
@@ -123,6 +149,7 @@ pub(super) struct Pane {
     collect: gtk::Button,
     answer: gtk::Button,
     suggest: gtk::Button,
+    saved_next: gtk::Button,
     rebuild: gtk::Button,
     index_status: gtk::Label,
     index_refreshes: index_refresh::RefreshJobs,
@@ -189,6 +216,9 @@ impl Pane {
         answer.set_widget_name("jwm-knowledge-search-answer");
         let suggest = gtk::Button::with_label("建议标签与摘要");
         suggest.set_widget_name("jwm-knowledge-search-suggest");
+        let saved_next = gtk::Button::with_label("更多摘录");
+        saved_next.set_widget_name("jwm-knowledge-search-more-excerpts");
+        saved_next.set_visible(false);
         let evidence_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         evidence_actions.append(&answer);
         evidence_actions.append(&suggest);
@@ -196,6 +226,7 @@ impl Pane {
         search_page.append(&summary);
         search_page.append(&results_scroll);
         search_page.append(&pages);
+        search_page.append(&saved_next);
         search_page.append(&collect);
         search_page.append(&evidence_actions);
         let display = gtk::Stack::builder()
@@ -229,6 +260,7 @@ impl Pane {
             collect,
             answer,
             suggest,
+            saved_next,
             rebuild,
             index_status,
             index_refreshes: index_refresh::RefreshJobs::default(),
@@ -315,6 +347,12 @@ impl Pane {
             });
         }
         let weak = Rc::downgrade(view);
+        self.saved_next.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.more_saved_excerpts();
+            }
+        });
+        let weak = Rc::downgrade(view);
         self.rebuild.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.rebuild_search_index();
@@ -332,6 +370,7 @@ impl Pane {
         self.session.take();
         clear_rows(&self.results);
         self.pages.set_visible(false);
+        self.saved_next.set_visible(false);
         self.set_summary(if query.submitted {
             "正在搜索知识空间…"
         } else {
@@ -347,13 +386,18 @@ impl Pane {
     pub(super) fn sync_controls(&self, space: bool, selected_root: bool) {
         self.submit
             .set_sensitive(space && !self.entry.text().trim().is_empty());
-        self.collect.set_sensitive(
-            space
-                && self
-                    .results
-                    .selected_row()
-                    .is_some_and(|row| self.hit(row.index()).is_some()),
-        );
+        let selected = self.results.selected_row();
+        let source = selected.as_ref().and_then(|row| self.hit(row.index()));
+        let excerpt = selected
+            .as_ref()
+            .and_then(|row| self.saved_hit(row.index()));
+        self.collect.set_label(if excerpt.is_some() {
+            "打开摘录原文"
+        } else {
+            "收藏并阅读"
+        });
+        self.collect
+            .set_sensitive(space && (source.is_some() || excerpt.is_some()));
         self.rebuild
             .set_sensitive(space && selected_root && self.index_refreshes.idle());
         let session = self.session.borrow();
@@ -365,7 +409,8 @@ impl Pane {
         self.answer
             .set_sensitive(space && available && has_question);
         self.suggest
-            .set_sensitive(space && available && self.results.selected_row().is_some());
+            .set_sensitive(space && available && source.is_some());
+        self.saved_next.set_sensitive(space);
         self.previous.set_sensitive(
             space
                 && session
@@ -402,28 +447,49 @@ impl Pane {
 
     fn hit(&self, index: i32) -> Option<TextHit> {
         let session = self.session.borrow();
-        session
+        let row = session
             .as_ref()
             .filter(|session| !session.expired)?
-            .page
-            .search
-            .hits
-            .get(usize::try_from(index).ok()?)
-            .cloned()
+            .rows()
+            .nth(usize::try_from(index).ok()?)?;
+        match row {
+            ResultRow::Source(hit) => Some(hit.clone()),
+            ResultRow::Excerpt(_) => None,
+        }
+    }
+
+    fn saved_hit(&self, index: i32) -> Option<String> {
+        let session = self.session.borrow();
+        let row = session
+            .as_ref()
+            .filter(|session| !session.expired)?
+            .rows()
+            .nth(usize::try_from(index).ok()?)?;
+        match row {
+            ResultRow::Excerpt(hit) => Some(hit.excerpt_id.clone()),
+            ResultRow::Source(_) => None,
+        }
     }
 
     fn publish(&self, session: &Arc<Session>) {
-        let different_page = self
-            .session
-            .borrow()
-            .as_ref()
-            .is_none_or(|shown| !Arc::ptr_eq(&shown.page, &session.page));
+        let different_page = self.session.borrow().as_ref().is_none_or(|shown| {
+            !Arc::ptr_eq(&shown.page, &session.page)
+                || match (&shown.saved, &session.saved) {
+                    (Some(shown), Some(next)) => !Arc::ptr_eq(shown, next),
+                    (None, None) => false,
+                    _ => true,
+                }
+        });
         self.session.replace(Some(session.clone()));
         let search = &session.page.search;
         if different_page {
             clear_rows(&self.results);
-            for hit in &search.hits {
-                self.results.append(&hit_row(hit, session.evidence(hit)));
+            for row in session.rows() {
+                let row = match row {
+                    ResultRow::Source(hit) => hit_row(hit, session.evidence(hit)),
+                    ResultRow::Excerpt(hit) => saved::row(hit),
+                };
+                self.results.append(&row);
             }
             let adjustment = self.results_scroll.vadjustment();
             adjustment.set_value(adjustment.lower());
@@ -435,6 +501,13 @@ impl Pane {
         self.page_label
             .set_text(&format!("第 {} 页", session.trail.len() + 1));
         self.refresh.set_visible(session.expired);
+        self.saved_next.set_visible(
+            !session.expired
+                && session
+                    .saved
+                    .as_ref()
+                    .is_some_and(|page| page.next.is_some()),
+        );
 
         if session.expired {
             self.set_summary("搜索结果已过期，请刷新后继续浏览。");
@@ -445,7 +518,9 @@ impl Pane {
             TEXT_BODY_INDEX_BYTES / 1024
         );
         let excluded = search.unindexed_roots.len() + search.unavailable_roots.len();
-        let mut summary = if excluded == session.roots.len() {
+        let mut summary = if session.roots.is_empty() {
+            "此空间尚无来源目录。".into()
+        } else if excluded == session.roots.len() {
             format!("此空间暂无可搜索的索引。{coverage}。")
         } else if search.has_more || !session.trail.is_empty() {
             format!("本页 {} 个命中。{coverage}。", search.hits.len())
@@ -454,6 +529,14 @@ impl Pane {
         } else {
             format!("{} 个命中。{coverage}。", search.hits.len())
         };
+        if let Some(saved) = &session.saved {
+            if !saved.hits.is_empty() {
+                summary = format!("{} 条摘录命中。{summary}", saved.hits.len());
+            }
+            if saved.skipped_oversized != 0 {
+                summary.push_str(&format!(" {} 条过长摘录未搜索。", saved.skipped_oversized));
+            }
+        }
         if let Some(semantic) = &session.semantic {
             let note = match &semantic.status {
                 SemanticStatus::Ready(coverage) => {
@@ -615,10 +698,6 @@ impl View {
             return;
         }
         self.search.prepare(&state.query);
-        if roots.is_empty() {
-            self.search.set_summary("此空间尚无来源目录。");
-            return;
-        }
         self.request_search_page(space, roots, state.query, None);
     }
 
@@ -648,6 +727,57 @@ impl View {
         );
     }
 
+    fn more_saved_excerpts(self: &Rc<Self>) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current() else {
+            return;
+        };
+        let Some(session) = state
+            .query
+            .session
+            .clone()
+            .filter(|session| !session.expired)
+        else {
+            return;
+        };
+        let Some(cursor) = session.saved.as_ref().and_then(|page| page.next.clone()) else {
+            return;
+        };
+        let query = state.query;
+        let submitted = query.draft.trim().to_owned();
+        let space = session.space;
+        self.run(
+            Job::Search,
+            None,
+            move |store, cancel| {
+                Ok(jwm_knowledge::text_index::search_saved_excerpts(
+                    &store,
+                    space,
+                    &submitted,
+                    Some(&cursor),
+                    saved::PAGE_SIZE,
+                    &cancel,
+                ))
+            },
+            move |view, result| {
+                if !view.current().is_some_and(|state| state.query == query) {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let mut updated = (*session).clone();
+                        updated.saved = page.map(Arc::new);
+                        view.show_search_page(Arc::new(updated));
+                    }
+                    Err(TextIndexError::CursorExpired) => view.expire_search_page(&session),
+                    Err(error) => view.search.set_summary(&index_error(error)),
+                }
+            },
+        );
+    }
+
     fn request_search_page(
         self: &Rc<Self>,
         space: SpaceId,
@@ -671,6 +801,12 @@ impl View {
         }
         let submitted = query.draft.trim().to_owned();
         let hybrid = query.semantic && movement.is_none();
+        let include_saved = movement.is_none();
+        let held_saved_revision = query
+            .session
+            .as_ref()
+            .and_then(|session| session.saved.as_ref())
+            .map(|page| page.revision);
         let cursor = movement.as_ref().map(|(_, cursor)| cursor.clone());
         let held_roots = roots.clone();
         self.run(
@@ -679,6 +815,31 @@ impl View {
             move |store, cancel| {
                 Ok(TextIndex::from_environment().and_then(|index| {
                     let limit = jwm_content_index::SEARCH_RESULT_LIMIT;
+                    let saved = if include_saved {
+                        jwm_knowledge::text_index::search_saved_excerpts(
+                            &store,
+                            space,
+                            &submitted,
+                            None,
+                            saved::PAGE_SIZE,
+                            &cancel,
+                        )?
+                        .map(Arc::new)
+                    } else {
+                        None
+                    };
+                    let saved_revision = saved
+                        .as_ref()
+                        .map(|page| page.revision)
+                        .or(held_saved_revision);
+                    let check_saved_revision = || {
+                        if let Some(revision) = saved_revision
+                            && store.search_metadata_revision(space)? != revision
+                        {
+                            return Err(TextIndexError::CursorExpired);
+                        }
+                        Ok(())
+                    };
                     if hybrid {
                         let mut provider = semantic::provider();
                         let result = SemanticIndex::new(&index).search(
@@ -696,7 +857,8 @@ impl View {
                             status: result.status,
                             evidence: result.evidence,
                         };
-                        return Ok((result.page, Some(Arc::new(info))));
+                        check_saved_revision()?;
+                        return Ok((result.page, Some(Arc::new(info)), saved));
                     }
                     let page = index.search_page_expected_roots(
                         &store,
@@ -709,7 +871,8 @@ impl View {
                         },
                         &cancel,
                     )?;
-                    Ok((page, None))
+                    check_saved_revision()?;
+                    Ok((page, None, saved))
                 }))
             },
             move |view, result| {
@@ -720,7 +883,7 @@ impl View {
                     return;
                 }
                 match result {
-                    Ok((page, semantic)) => {
+                    Ok((page, semantic, saved)) => {
                         let page = Arc::new(page);
                         let session = if let Some((direction, cursor)) = movement {
                             let Some(existing) = query.session else {
@@ -743,6 +906,7 @@ impl View {
                                 trail: Vec::new(),
                                 expired: false,
                                 semantic,
+                                saved,
                             }
                         };
                         view.show_search_page(Arc::new(session));
@@ -803,6 +967,10 @@ impl View {
         let Some(state) = self.current().filter(|state| state.query.submitted) else {
             return;
         };
+        if let Some(excerpt) = self.search.saved_hit(row) {
+            self.open_incoming_excerpt(excerpt);
+            return;
+        }
         let (Some(space), Some(hit)) = (state.space, self.search.hit(row)) else {
             return;
         };
