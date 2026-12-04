@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -261,6 +261,9 @@ pub use tags::normalize_search_tag;
 mod smart_collections;
 pub use smart_collections::SmartCollection;
 
+mod web_links;
+pub use web_links::WebLink;
+
 #[cfg(feature = "text-index")]
 mod refresh_jobs;
 #[cfg(feature = "text-index")]
@@ -395,6 +398,9 @@ impl Store {
         }
         if version < 10 {
             tx.execute_batch(smart_collections::SCHEMA_V10)?;
+        }
+        if version < 11 {
+            tx.execute_batch(web_links::SCHEMA_V11)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

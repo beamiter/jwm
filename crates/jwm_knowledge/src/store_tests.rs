@@ -31,6 +31,125 @@ fn observation<'a>(relative_path: &'a Path, fingerprint: &'a [u8]) -> FileObserv
 }
 
 #[test]
+fn migrates_stores_and_exports_web_links_in_their_own_spaces() {
+    let data = DataDirectory::new();
+    let store = Store::at(&data.0).unwrap();
+    let research = store.create_space("Research").unwrap();
+    let private = store.create_space("Private").unwrap();
+    store
+        .create_collection(research, "Keep this collection")
+        .unwrap();
+    store
+        .0
+        .execute_batch("DROP TABLE web_links; PRAGMA user_version=10;")
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    assert_eq!(store.collections(research).unwrap().len(), 1);
+    assert!(store.web_links(research).unwrap().is_empty());
+    let url = "https://example.test/results?sort=recent#section";
+    let first = store
+        .save_web_link(
+            research,
+            " HTTPS://EXAMPLE.TEST:443/results?sort=recent#section ",
+            "",
+        )
+        .unwrap();
+    assert_eq!(first.url(), url);
+    let saved = store.save_web_link(research, url, "现场记录").unwrap();
+    assert_eq!(saved.id, first.id);
+    let secret = store
+        .save_web_link(private, url, "Different context")
+        .unwrap();
+    assert_ne!(saved.id, secret.id);
+    assert!(store.documents(research, None).unwrap().is_empty());
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    assert_eq!(
+        store.web_links(research).unwrap(),
+        std::slice::from_ref(&saved)
+    );
+    assert_eq!(
+        store.web_links(private).unwrap(),
+        std::slice::from_ref(&secret)
+    );
+    let backup = data.0.join("links-backup");
+    let outcome = store
+        .export_bundle(&backup, true, &jwm_file_core::Cancellation::default())
+        .unwrap();
+    assert_eq!(outcome.copied_sources, 0);
+    let manifest = fs::read_to_string(backup.join("records.jsonl")).unwrap();
+    let records = manifest
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["record"] == "web_link")
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["id"], saved.id);
+    assert_eq!(records[0]["space_id"], research.0);
+    assert_eq!(records[0]["url"], url);
+    assert_eq!(records[0]["description"], "现场记录");
+    assert_eq!(records[1]["id"], secret.id);
+    assert_eq!(
+        Store::at(&backup).unwrap().web_links(research).unwrap(),
+        [saved]
+    );
+}
+
+#[test]
+fn web_links_require_an_explicit_web_authority_without_credentials_or_controls() {
+    let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let space = store.create_space("Links").unwrap();
+    for rejected in [
+        "https:/example.test",
+        "https:///example.test",
+        "https://",
+        "https://?q=1",
+        "file:///tmp/secret",
+        "javascript:alert(1)",
+        "ftp://example.test/",
+        "https://@example.test/",
+        "http://name:password@example.test/",
+        "https://example.test\\@else.test",
+        "https://invalid..test/",
+        "https://./",
+        "https://example.test:99999/",
+        "https://example.test/?x=has a space",
+        "https://example.test/?x=%0d%0a",
+        "http://example.test/\n",
+        "\thttp://example.test/",
+        "https://example.test/?x=%7f",
+    ] {
+        assert!(
+            store.save_web_link(space, rejected, "").is_err(),
+            "{rejected:?}"
+        );
+    }
+    assert!(
+        store
+            .save_web_link(space, "https://example.test/", "Invalid\0description")
+            .is_err()
+    );
+    assert!(store.web_links(space).unwrap().is_empty());
+    assert_eq!(
+        store
+            .save_web_link(space, "https://BÜCHER.example/guide", "")
+            .unwrap()
+            .url(),
+        "https://xn--bcher-kva.example/guide"
+    );
+    assert_eq!(
+        store
+            .save_web_link(space, "http://[::1]:8080/path", "")
+            .unwrap()
+            .url(),
+        "http://[::1]:8080/path"
+    );
+}
+
+#[test]
 fn migrates_and_exports_space_scoped_smart_collections() {
     let data = DataDirectory::new();
     let store = Store::at(&data.0).unwrap();

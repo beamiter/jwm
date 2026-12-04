@@ -1456,6 +1456,17 @@ cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
   -- --exact --ignored --nocapture
 ```
 
+#### Web links
+
+Choose **网页链接…** in a Knowledge space, enter an HTTP or HTTPS address and
+an optional description, then choose **保存链接**. The dialog lists links in
+the current space. Saving the same address in that space updates its
+description.
+
+Select a saved link and choose **在浏览器中打开** to hand it to the system
+browser. An exported knowledge bundle includes the saved address and
+description.
+
 #### PDF pages
 
 Use the same **加入集合…** action to collect a local PDF in the active knowledge

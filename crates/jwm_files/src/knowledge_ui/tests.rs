@@ -6,6 +6,179 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[test]
+#[ignore = "requires an isolated native display, XDG profile, and default browser handler"]
+fn native_web_links_save_in_current_space_and_open_only_on_request() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    assert!(config.starts_with(std::env::temp_dir()));
+    let fixture = data.join(format!("jwm-web-link-acceptance-{}", std::process::id()));
+    let applications = data.join("applications");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::create_dir_all(&applications).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let recorder = fixture.join("record-browser-url");
+    let launched = fixture.join("browser-requests");
+    fs::write(
+        &recorder,
+        "#!/bin/sh\noutput=$1\nshift\nprintf '%s\\n' \"$@\" >> \"$output\"\n",
+    )
+    .unwrap();
+    fs::write(
+        applications.join("jwm-test-web-browser.desktop"),
+        format!("[Desktop Entry]\nType=Application\nName=Test Browser\nExec=/bin/sh \"{}\" \"{}\" %u\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n", recorder.display(), launched.display()),
+    )
+    .unwrap();
+    fs::write(
+        config.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/http=jwm-test-web-browser.desktop\nx-scheme-handler/https=jwm-test-web-browser.desktop\n",
+    )
+    .unwrap();
+
+    gtk::init().unwrap();
+    let store = Store::from_environment().unwrap();
+    let research = store.create_space("A Link research").unwrap();
+    let development = store.create_space("B Link development").unwrap();
+    store
+        .save_web_link(development, "https://private.example/", "Different space")
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.WebLinksAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &fixture,
+        &fixture,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let button: gtk::Button = find(window.upcast_ref(), &|widget: &gtk::Button| {
+        widget.widget_name() == "jwm-knowledge-web-links"
+    })
+    .unwrap();
+    let spaces: gtk::ComboBoxText = find(window.upcast_ref(), &|widget: &gtk::ComboBoxText| {
+        widget.widget_name() == "jwm-knowledge-spaces"
+    })
+    .unwrap();
+    let open_dialog = || {
+        until(
+            || button.is_mapped() && button.is_sensitive(),
+            "web links enabled",
+        );
+        button.emit_clicked();
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find(|window| {
+                window.widget_name() == "jwm-knowledge-web-links-dialog" && window.is_visible()
+            })
+            .unwrap()
+            .downcast::<gtk::Dialog>()
+            .unwrap()
+    };
+    let dialog = open_dialog();
+    let named = |name| {
+        find(dialog.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let url = named("jwm-knowledge-web-link-url")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let description = named("jwm-knowledge-web-link-description")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let status = named("jwm-knowledge-web-link-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let list = named("jwm-knowledge-web-link-list")
+        .downcast::<gtk::ListBox>()
+        .unwrap();
+    let save = named("jwm-knowledge-web-link-save")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    let open = named("jwm-knowledge-web-link-open")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    until(
+        || status.text() == "此空间暂无网页链接。",
+        "current space starts with an empty list",
+    );
+    url.set_text("https://name:password@example.test/");
+    save.emit_clicked();
+    until(
+        || status.text().contains("credentials"),
+        "userinfo is rejected in the dialog",
+    );
+    assert!(store.web_links(research).unwrap().is_empty());
+    assert!(!launched.exists());
+
+    let canonical = "https://example.test/guide?what=phase-one#reading";
+    url.set_text("HTTPS://EXAMPLE.TEST:443/guide?what=phase-one#reading");
+    description.set_text("采集记录");
+    save.emit_clicked();
+    until(
+        || status.text() == "网页链接已保存。",
+        "URL and description saved",
+    );
+    let saved = store.web_links(research).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].url(), canonical);
+    assert_eq!(saved[0].description, "采集记录");
+    let row = list.row_at_index(0).unwrap();
+    assert!(
+        find(row.upcast_ref(), &|label: &gtk::Label| label.text()
+            == canonical)
+        .is_some()
+    );
+    assert!(
+        find(row.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "采集记录")
+        .is_some()
+    );
+    assert!(list.row_at_index(1).is_none());
+    assert!(!launched.exists(), "saving a URL must not start a browser");
+    assert!(open.is_sensitive());
+    open.emit_clicked();
+    until(
+        || fs::read_to_string(&launched).is_ok_and(|text| text == format!("{canonical}\n")),
+        "default browser receives the exact URL",
+    );
+    dialog.destroy();
+
+    spaces.set_active(Some(1));
+    let dialog = open_dialog();
+    let list: gtk::ListBox = find(dialog.upcast_ref(), &|widget: &gtk::ListBox| {
+        widget.widget_name() == "jwm-knowledge-web-link-list"
+    })
+    .unwrap();
+    until(
+        || list.row_at_index(0).is_some(),
+        "other space's own URL appears",
+    );
+    assert!(
+        find(list.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "https://private.example/")
+        .is_some()
+    );
+    assert!(
+        find(list.upcast_ref(), &|label: &gtk::Label| label.text()
+            == canonical)
+        .is_none()
+    );
+    assert_eq!(
+        fs::read_to_string(&launched).unwrap(),
+        format!("{canonical}\n")
+    );
+    dialog.destroy();
+    window.destroy();
+}
+
 fn find<T: IsA<gtk::Widget> + Clone + 'static>(
     widget: &gtk::Widget,
     predicate: &impl Fn(&T) -> bool,

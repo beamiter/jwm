@@ -37,6 +37,7 @@ mod pdf;
 mod search;
 mod smart_collections;
 mod text_reader;
+mod web_links;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
 
@@ -116,6 +117,7 @@ pub(super) struct View {
     documents: gtk::ListBox,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
+    web_links: gtk::Button,
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
     text_reader: Rc<text_reader::Pane>,
@@ -163,6 +165,8 @@ impl View {
         refresh.set_tooltip_text(Some("刷新知识库（F5）"));
         refresh.set_action_name(Some("win.knowledge-refresh"));
         toolbar.append(&refresh);
+        let web_links = web_links::button();
+        toolbar.append(&web_links);
         panel.append(&toolbar);
 
         let navigation = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -283,6 +287,7 @@ impl View {
             documents,
             search,
             smart_collections,
+            web_links,
             reader_stack,
             reader,
             text_reader,
@@ -310,6 +315,7 @@ impl View {
         view.connect(window, files.selection);
         view.search.connect(&view);
         view.smart_collections.connect(&view);
+        web_links::connect(&view);
         view.pdf.connect(&view);
         view.image.connect(&view);
         view.media.connect(&view);
@@ -648,6 +654,7 @@ impl View {
         self.create_space.set_sensitive(idle);
         self.create_collection.set_sensitive(idle && space);
         self.smart_collections.sync_controls(idle && space);
+        self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         self.metadata
             .set_sensitive(idle && self.documents.selected_row().is_some());

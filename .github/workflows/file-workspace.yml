@@ -204,7 +204,8 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
-          for test in knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
+          for test in knowledge_ui::tests::native_web_links_save_in_current_space_and_open_only_on_request \
+                      knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
                       knowledge_ui::tests::native_markdown_reader_navigates_headings_and_finds_original_text \
                       knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
                       knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \

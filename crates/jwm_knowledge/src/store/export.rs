@@ -42,6 +42,7 @@ const TABLES: &[(&str, &str)] = &[
     ("space_root", "SELECT space_id, root_id FROM space_roots ORDER BY space_id, root_id"),
     ("collection", "SELECT id, space_id, name FROM collections ORDER BY id"),
     ("smart_collection", "SELECT space_id, name, query FROM smart_collections ORDER BY space_id, name"),
+    ("web_link", "SELECT id, space_id, url, description FROM web_links ORDER BY space_id, url"),
     ("document", "SELECT id, notes_id, current_path AS current_path_hex FROM documents ORDER BY id"),
     ("space_document", "SELECT space_id, document_id,
         CASE reading_state WHEN 0 THEN 'inbox' WHEN 1 THEN 'reading' ELSE 'organized' END AS reading_state
