@@ -3,6 +3,8 @@
 mod backlinks;
 mod live;
 mod refresh;
+#[cfg(feature = "semantic-index")]
+pub mod semantic;
 mod service;
 
 use crate::{

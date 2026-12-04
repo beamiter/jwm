@@ -19,6 +19,8 @@ pub mod local_source;
 pub mod media_workspace;
 #[cfg(all(target_os = "linux", feature = "pdf-reader"))]
 pub mod pdf_workspace;
+#[cfg(all(target_os = "linux", feature = "semantic-index"))]
+pub use text_index::semantic as semantic_index;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub mod store;
 #[cfg(all(target_os = "linux", feature = "text-index"))]

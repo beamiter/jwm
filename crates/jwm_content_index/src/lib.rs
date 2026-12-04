@@ -186,6 +186,15 @@ impl Scope {
     pub fn is_indexed(&self) -> bool {
         self.generation > 0
     }
+
+    /// Persistent discriminator for derived data tied to this exact generation.
+    pub fn revision_key(&self) -> [u8; 32] {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&self.incarnation);
+        key[16..24].copy_from_slice(&self.id.to_le_bytes());
+        key[24..].copy_from_slice(&self.generation.to_le_bytes());
+        key
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +226,10 @@ impl Hit {
 
     pub fn pdf_coverage(&self) -> Option<PdfCoverage> {
         self.pdf_coverage
+    }
+
+    pub fn version_key(&self) -> [u8; 56] {
+        self.version
     }
 }
 
@@ -1154,6 +1167,40 @@ impl Store {
         limit: usize,
     ) -> Result<Option<Search>> {
         self.search_scope(scope, query, None, after_relative, limit, true)
+    }
+
+    /// Locate a candidate from another derived index by its exact raw relative path.
+    /// The caller still has to confirm its descriptor and indexed version.
+    pub fn research_hit_at(&self, scope: &Scope, relative: &Path) -> Result<Option<Hit>> {
+        if !self.scope_current(scope)? {
+            return Ok(None);
+        }
+        let hit = self
+            .0
+            .query_row(
+                &format!(
+                    "SELECT {HIT_COLUMNS} FROM docs d JOIN roots r ON r.id=d.root_id
+                     LEFT JOIN research_pdf p ON p.document_id=d.id
+                     WHERE d.root_id=? AND r.incarnation=? AND r.generation=? AND d.relative=?
+                       AND d.kind IN (?,?) AND NOT EXISTS (SELECT 1 FROM research_work w
+                           WHERE w.root_id=d.root_id AND w.relative=d.relative)"
+                ),
+                params![
+                    scope.id,
+                    scope.incarnation.as_slice(),
+                    scope.generation,
+                    relative.as_os_str().as_bytes(),
+                    Kind::Note as i64,
+                    Kind::Pdf as i64,
+                ],
+                hit,
+            )
+            .optional()?;
+        if self.scope_current(scope)? {
+            Ok(hit)
+        } else {
+            Ok(None)
+        }
     }
 
     fn search_scope(

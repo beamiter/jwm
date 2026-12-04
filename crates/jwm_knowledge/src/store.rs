@@ -94,6 +94,13 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpaceId(i64);
 
+#[cfg(feature = "semantic-index")]
+impl SpaceId {
+    pub(crate) fn cache_key(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CollectionId(i64);
 
