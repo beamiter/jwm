@@ -31,6 +31,78 @@ fn observation<'a>(relative_path: &'a Path, fingerprint: &'a [u8]) -> FileObserv
 }
 
 #[test]
+fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
+    use crate::pdf_anchors::{PdfPageSize, PdfPageText, PdfRect, PdfWordBox};
+
+    let data = DataDirectory::new();
+    let mut store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Research").unwrap();
+    store
+        .allow_root(space, Path::new("/research"), b"authorized root")
+        .unwrap();
+    let (text_id, version) = store
+        .register_file(space, observation(Path::new("notes.md"), b"first"))
+        .unwrap();
+    let text = Excerpt {
+        id: crate::markdown::new_id().unwrap(),
+        version,
+        anchor: TextAnchor::capture("Measured", 0..8).unwrap(),
+        comment: "Recheck the measurement".into(),
+    };
+    store.capture(space, &text).unwrap();
+
+    // Schema 1 had the same rows without a discriminator and stored only text.
+    store
+        .0
+        .execute_batch("ALTER TABLE excerpts DROP COLUMN anchor_kind; PRAGMA user_version=1;")
+        .unwrap();
+    drop(store);
+    let mut store = Store::at(&data.0).unwrap();
+    assert_eq!(
+        store.excerpts(space, &text_id).unwrap(),
+        std::slice::from_ref(&text)
+    );
+    assert!(store.pdf_excerpts(space, &text_id).unwrap().is_empty());
+
+    let mut document = observation(Path::new("article.pdf"), b"article-v1");
+    document.notes_id = None;
+    let (pdf_id, pdf_version) = store.register_file(space, document).unwrap();
+    let words = [PdfWordBox {
+        range: 0..7,
+        bounds: PdfRect::from_points(36.0, 40.0, 87.0, 53.0).unwrap(),
+    }];
+    let page = PdfPageText::new(
+        1,
+        Some("ii"),
+        PdfPageSize::from_points(612.0, 792.0).unwrap(),
+        "Finding",
+        &words,
+    )
+    .unwrap();
+    let mut pdf = PdfExcerpt {
+        id: text.id.clone(),
+        version: pdf_version,
+        anchor: PdfAnchor::capture(&page, 0..7).unwrap(),
+        comment: "Compare against experiment".into(),
+    };
+    assert!(matches!(
+        store.capture_pdf(space, &pdf),
+        Err(StoreError::RequestConflict)
+    ));
+    pdf.id = crate::markdown::new_id().unwrap();
+    store.capture_pdf(space, &pdf).unwrap();
+    store.capture_pdf(space, &pdf).unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    let saved = store.pdf_excerpts(space, &pdf_id).unwrap();
+    assert_eq!(saved, [pdf]);
+    assert_eq!(saved[0].anchor.page_index(), 1);
+    assert_eq!(saved[0].anchor.display_label(), Some("ii"));
+    assert!(store.excerpts(space, &pdf_id).unwrap().is_empty());
+}
+
+#[test]
 fn sqlite_reopen_preserves_raw_paths_memberships_and_original_capture() {
     let data = DataDirectory::new();
     let path = PathBuf::from(OsString::from_vec(b"experiments/results-\xff.md".to_vec()));

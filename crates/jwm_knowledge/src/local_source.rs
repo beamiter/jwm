@@ -1,9 +1,9 @@
 //! Verified local sources for the knowledge workspace.
 
 use jwm_content_core::FileVersion;
-#[cfg(feature = "text-index")]
-use jwm_file_core::PreviewSource;
-use jwm_file_core::{Cancellation, FileIdentity, PreviewError, open_indexed_preview};
+use jwm_file_core::{
+    Cancellation, FileIdentity, PreviewError, PreviewSource, open_indexed_preview,
+};
 use rustix::fs::{self, AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags};
 use std::{
     fmt,
@@ -278,7 +278,7 @@ pub(crate) fn read_indexed_text(
     )
 }
 
-enum Binding<'a> {
+pub(crate) enum Binding<'a> {
     Selection(FileIdentity),
     #[cfg(feature = "text-index")]
     Indexed(PreviewSource),
@@ -308,14 +308,54 @@ impl Binding<'_> {
     }
 }
 
-fn read(
-    root: &Path,
+pub(crate) struct PinnedFile<'a> {
+    root: &'a Path,
     expected_root: LocalIdentity,
-    relative: &Path,
+    relative: &'a Path,
+    _held_root: File,
+    witness: Witness,
+    source: PreviewSource,
+}
+
+impl PinnedFile<'_> {
+    pub(crate) fn identity(&self) -> LocalIdentity {
+        self.witness.identity
+    }
+
+    pub(crate) fn version(&self) -> FileVersion {
+        self.witness.version
+    }
+
+    pub(crate) fn clone_input(&self) -> io::Result<File> {
+        self.source.clone_input()
+    }
+
+    /// Recheck both the held descriptor and the current named route before publishing data.
+    pub(crate) fn verify(&self, cancel: &Cancellation) -> Result<(), LocalSourceError> {
+        self.source.verify(cancel)?;
+        let (current_root, identity) = open_root(self.root)?;
+        if identity != self.expected_root {
+            return Err(LocalSourceError::Changed);
+        }
+        let current = observe(&current_root, self.relative)?;
+        if current.identity != self.witness.identity
+            || current.parent_identity != self.witness.parent_identity
+            || current.version != self.witness.version
+        {
+            return Err(LocalSourceError::Changed);
+        }
+        cancel.check().map_err(|_| LocalSourceError::Cancelled)
+    }
+}
+
+pub(crate) fn pin<'a>(
+    root: &'a Path,
+    expected_root: LocalIdentity,
+    relative: &'a Path,
     binding: Option<Binding<'_>>,
     max_bytes: usize,
     cancel: &Cancellation,
-) -> Result<LocalText, LocalSourceError> {
+) -> Result<PinnedFile<'a>, LocalSourceError> {
     if !valid_relative(relative.as_os_str().as_bytes()) {
         return Err(LocalSourceError::InvalidPath);
     }
@@ -350,7 +390,26 @@ fn read(
         return Err(LocalSourceError::Changed);
     }
     source.verify(cancel)?;
-    let file = source.clone_input()?;
+    Ok(PinnedFile {
+        root,
+        expected_root,
+        relative,
+        _held_root: held_root,
+        witness,
+        source,
+    })
+}
+
+fn read(
+    root: &Path,
+    expected_root: LocalIdentity,
+    relative: &Path,
+    binding: Option<Binding<'_>>,
+    max_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<LocalText, LocalSourceError> {
+    let pinned = pin(root, expected_root, relative, binding, max_bytes, cancel)?;
+    let file = pinned.clone_input()?;
     let mut content = Vec::new();
     let mut buffer = [0; 8192];
     loop {
@@ -369,26 +428,16 @@ fn read(
         }
         content.extend_from_slice(&buffer[..count]);
     }
-    source.verify(cancel)?;
-    let (current_root, identity) = open_root(root)?;
-    if identity != expected_root {
+    pinned.verify(cancel)?;
+    if content.len() as u64 != pinned.version().byte_len() {
         return Err(LocalSourceError::Changed);
     }
-    let current = observe(&current_root, relative)?;
-    if current.identity != witness.identity
-        || current.parent_identity != witness.parent_identity
-        || current.version != witness.version
-        || content.len() as u64 != witness.version.byte_len()
-    {
-        return Err(LocalSourceError::Changed);
-    }
-    cancel.check().map_err(|_| LocalSourceError::Cancelled)?;
     if content.contains(&0) {
         return Err(LocalSourceError::NotText);
     }
     Ok(LocalText {
-        identity: witness.identity,
-        version: witness.version,
+        identity: pinned.identity(),
+        version: pinned.version(),
         text: String::from_utf8(content).map_err(|_| LocalSourceError::NotText)?,
     })
 }

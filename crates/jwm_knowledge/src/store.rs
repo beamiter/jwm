@@ -1,8 +1,9 @@
 //! Durable knowledge records. Filesystem access and index rebuilds are separate
 //! from this database. Source observations come from verified file operations.
 
-use crate::{anchors::TextAnchor, markdown::valid_id};
+use crate::{anchors::TextAnchor, markdown::valid_id, pdf_anchors::PdfAnchor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 
 #[derive(Debug)]
@@ -125,12 +126,15 @@ pub struct FileObservation<'a> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Excerpt {
+pub struct ExcerptRecord<Anchor> {
     pub id: String,
     pub version: VersionId,
-    pub anchor: TextAnchor,
+    pub anchor: Anchor,
     pub comment: String,
 }
+
+pub type Excerpt = ExcerptRecord<TextAnchor>;
+pub type PdfExcerpt = ExcerptRecord<PdfAnchor>;
 
 pub struct Store(Connection);
 
@@ -195,6 +199,13 @@ impl Store {
             (0, 0) => {
                 tx.execute_batch(include_str!("store.sql"))?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            (APPLICATION_ID, 1) => {
+                tx.execute_batch(
+                    "ALTER TABLE excerpts ADD COLUMN anchor_kind TEXT NOT NULL DEFAULT 'text'
+                     CHECK (anchor_kind IN ('text', 'pdf-page'));",
+                )?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (APPLICATION_ID, SCHEMA_VERSION) => {}
@@ -555,10 +566,25 @@ impl Store {
 
     /// Capture once per caller-supplied request ID, including across restarts.
     pub fn capture(&mut self, space: SpaceId, excerpt: &Excerpt) -> Result<()> {
+        self.capture_record(space, excerpt, "text", excerpt.anchor.is_valid())
+    }
+
+    /// Capture page-local PDF evidence with the same idempotency as text excerpts.
+    pub fn capture_pdf(&mut self, space: SpaceId, excerpt: &PdfExcerpt) -> Result<()> {
+        self.capture_record(space, excerpt, "pdf-page", excerpt.anchor.is_valid())
+    }
+
+    fn capture_record<A: Serialize + DeserializeOwned + PartialEq>(
+        &mut self,
+        space: SpaceId,
+        excerpt: &ExcerptRecord<A>,
+        kind: &str,
+        valid: bool,
+    ) -> Result<()> {
         if !valid_id(&excerpt.id) {
             return Err(StoreError::Invalid("Invalid capture request ID"));
         }
-        if !excerpt.anchor.is_valid() {
+        if !valid {
             return Err(StoreError::Invalid("Invalid capture anchor"));
         }
         let anchor = serde_json::to_string(&excerpt.anchor)?;
@@ -567,7 +593,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = tx
             .query_row(
-                "SELECT space_id, version_id, anchor_json, comment FROM excerpts WHERE id = ?",
+                "SELECT space_id, version_id, anchor_json, comment, anchor_kind FROM excerpts WHERE id = ?",
                 [&excerpt.id],
                 |row| {
                     Ok((
@@ -575,14 +601,18 @@ impl Store {
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((saved_space, saved_version, saved_anchor, saved_comment)) = previous {
+        if let Some((saved_space, saved_version, saved_anchor, saved_comment, saved_kind)) =
+            previous
+        {
             if saved_space != space.0
                 || saved_version != excerpt.version.0
-                || serde_json::from_str::<TextAnchor>(&saved_anchor)? != excerpt.anchor
+                || saved_kind != kind
+                || serde_json::from_str::<A>(&saved_anchor)? != excerpt.anchor
                 || saved_comment != excerpt.comment
             {
                 return Err(StoreError::RequestConflict);
@@ -590,15 +620,16 @@ impl Store {
             return Ok(());
         }
         let inserted = tx.execute(
-            "INSERT INTO excerpts(id, space_id, version_id, anchor_json, comment)
-             SELECT ?1, ?2, ?3, ?4, ?5 FROM versions v JOIN space_documents sd
+            "INSERT INTO excerpts(id, space_id, version_id, anchor_json, comment, anchor_kind)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM versions v JOIN space_documents sd
              ON sd.document_id = v.document_id WHERE v.id = ?3 AND sd.space_id = ?2",
             params![
                 excerpt.id,
                 space.0,
                 excerpt.version.0,
                 anchor,
-                excerpt.comment
+                excerpt.comment,
+                kind
             ],
         )?;
         if inserted != 1 {
@@ -609,12 +640,26 @@ impl Store {
     }
 
     pub fn excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<Excerpt>> {
+        self.excerpt_records(space, document, "text")
+    }
+
+    pub fn pdf_excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<PdfExcerpt>> {
+        self.excerpt_records(space, document, "pdf-page")
+    }
+
+    fn excerpt_records<A: DeserializeOwned>(
+        &self,
+        space: SpaceId,
+        document: &str,
+        kind: &str,
+    ) -> Result<Vec<ExcerptRecord<A>>> {
         let mut query = self.0.prepare(
             "SELECT e.id, e.version_id, e.anchor_json, e.comment FROM excerpts e
              JOIN versions v ON v.id = e.version_id WHERE e.space_id = ? AND v.document_id = ?
+             AND e.anchor_kind = ?
              ORDER BY e.rowid",
         )?;
-        let rows = query.query_map(params![space.0, document], |row| {
+        let rows = query.query_map(params![space.0, document, kind], |row| {
             Ok((
                 row.get(0)?,
                 VersionId(row.get(1)?),
@@ -624,7 +669,7 @@ impl Store {
         })?;
         rows.map(|row| {
             let (id, version, anchor, comment) = row?;
-            Ok(Excerpt {
+            Ok(ExcerptRecord {
                 id,
                 version,
                 anchor: serde_json::from_str(&anchor)?,
