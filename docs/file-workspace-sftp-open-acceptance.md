@@ -113,7 +113,11 @@ Use `--case reconnect` to run just the same-tab recovery case. Without a case
 filter, the suite runs open, cancel, disconnect and reconnect. The reconnect
 fixture deliberately replaces the remote file while the relay is stopped; it
 keeps the original OpenSSH server and identity unchanged. F5 and Return are
-explicit user actions, not claims of automatic network recovery.
+explicit user actions, not claims of automatic network recovery. If GVfs is
+still unregistering the old mount, directory enumeration retries only typed
+`NotMounted` at most three times, with 100 / 250 / 500 ms waits. Cancellation
+stops retrying; permission, network, and other errors still surface normally.
+Document opens and mutations are never replayed by this mechanism.
 
 Use a fresh or empty `--output` directory. Reusing an output containing old results
 is rejected so a previous pass cannot masquerade as a current result. `--preflight`
