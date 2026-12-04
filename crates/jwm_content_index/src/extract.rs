@@ -1,6 +1,8 @@
 use super::{Kind, TEXT_BODY_INDEX_BYTES};
+pub(crate) mod pdf;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use jwm_file_core::{Cancellation, PreviewSource};
+pub(crate) use pdf::pdf_extract;
 use std::{
     fs::File,
     io::{self, Read},
@@ -68,6 +70,8 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
             .and_then(|file| probe(file, kind, cancel))
             .filter(|_| source.verify(cancel).is_ok())
             .unwrap_or_default(),
+        // The research catalog stores PDF pages and coverage separately.
+        Kind::Pdf => Fields::default(),
     }
 }
 

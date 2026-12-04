@@ -58,9 +58,9 @@ fn bad_layout() -> PdfError {
 
 pub(crate) fn extract(
     bytes: &[u8],
-    page: u32,
-    orientation: Orientation,
-) -> Result<PageText, PdfError> {
+    first_page: u32,
+    orientations: Vec<Orientation>,
+) -> Result<Vec<PageText>, PdfError> {
     let text = std::str::from_utf8(bytes).map_err(|_| bad_layout())?;
     let xml = Document::parse_with_options(
         text,
@@ -78,10 +78,26 @@ pub(crate) fn extract(
     let mut pages = child(child(xml.root_element(), "body")?, "doc")?
         .children()
         .filter(|node| node.tag_name().name() == "page");
-    let source = pages.next().ok_or_else(bad_layout)?;
+    let mut result = Vec::with_capacity(orientations.len());
+    for (offset, orientation) in orientations.into_iter().enumerate() {
+        let source = pages.next().ok_or_else(bad_layout)?;
+        result.push(extract_page(
+            source,
+            first_page + offset as u32,
+            orientation,
+        )?);
+    }
     if pages.next().is_some() {
         return Err(bad_layout());
     }
+    Ok(result)
+}
+
+fn extract_page(
+    source: Node<'_, '_>,
+    page: u32,
+    orientation: Orientation,
+) -> Result<PageText, PdfError> {
     let width = source
         .attribute("width")
         .and_then(valid_dimension)

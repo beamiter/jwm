@@ -5,12 +5,12 @@ mod extract;
 pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, PreviewSource, WalkOptions, check_index_root,
+    Cancellation, FileIdentity, FileKind, IndexEntry, PreviewSource, WalkOptions, check_index_root,
     open_indexed_preview, visit_local_index,
 };
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
-    types::Value,
+    Connection, OpenFlags, OptionalExtension, Statement, TransactionBehavior, params,
+    params_from_iter, types::Value,
 };
 use std::{
     ffi::OsString,
@@ -29,6 +29,8 @@ const SCHEMA: &str = include_str!("schema.sql");
 const MAX_ROOTS: i64 = 8;
 const MAX_DOCS: usize = 2048;
 const MAX_ROOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESEARCH_DOCS: usize = 20_000;
+const MAX_RESEARCH_BYTES: usize = 512 * 1024 * 1024;
 pub const SEARCH_RESULT_LIMIT: usize = 120;
 pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
 pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
@@ -38,9 +40,39 @@ const INDEX_LIMIT: WalkOptions = WalkOptions {
     depth: 12,
     show_hidden: false,
 };
+const RESEARCH_LIMIT: WalkOptions = WalkOptions {
+    entries: 65_536,
+    directories: 4_096,
+    depth: 24,
+    show_hidden: false,
+};
 static ACTIVE_SCANS: AtomicUsize = AtomicUsize::new(0);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Fold literal research terms and complete, boundary-quoted phrases.
+pub fn research_terms(query: &str) -> Vec<String> {
+    let mut remaining = query.trim_start();
+    let mut terms = Vec::new();
+    while !remaining.is_empty() {
+        if let Some((phrase, tail)) = remaining
+            .strip_prefix('"')
+            .and_then(|value| value.split_once('"'))
+            && !phrase.trim().is_empty()
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
+            terms.push(phrase.to_lowercase());
+            remaining = tail.trim_start();
+        } else {
+            let end = remaining
+                .find(char::is_whitespace)
+                .unwrap_or(remaining.len());
+            terms.push(remaining[..end].to_lowercase());
+            remaining = remaining[end..].trim_start();
+        }
+    }
+    terms
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
@@ -49,6 +81,7 @@ pub enum Kind {
     Music,
     Note,
     Video,
+    Pdf,
 }
 
 impl Kind {
@@ -62,6 +95,7 @@ impl Kind {
                 "mp4" | "mkv" | "mov" | "webm" | "avi" | "mpeg" | "mpg" | "m4v" | "ts" => {
                     Self::Video
                 }
+                "pdf" => Self::Pdf,
                 _ => return None,
             },
         )
@@ -73,6 +107,7 @@ impl Kind {
             2 => Ok(Self::Music),
             3 => Ok(Self::Note),
             4 => Ok(Self::Video),
+            5 => Ok(Self::Pdf),
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }
@@ -130,6 +165,7 @@ impl Scope {
 #[derive(Clone, Debug)]
 pub struct Hit {
     scope: Scope,
+    document_id: i64,
     relative: PathBuf,
     parent: FileIdentity,
     item: FileIdentity,
@@ -137,6 +173,7 @@ pub struct Hit {
     pub kind: Kind,
     pub title: String,
     pub detail: String,
+    pdf_coverage: Option<PdfCoverage>,
 }
 
 impl Hit {
@@ -151,6 +188,27 @@ impl Hit {
     pub fn relative_path(&self) -> &Path {
         &self.relative
     }
+
+    pub fn pdf_coverage(&self) -> Option<PdfCoverage> {
+        self.pdf_coverage
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PdfCoverage {
+    Unavailable,
+    Extracted {
+        page_count: u32,
+        examined_pages: u32,
+        text_pages: u32,
+        truncated: bool,
+    },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct IndexedPdfPage {
+    pub page: u32,
+    pub text: String,
 }
 
 #[derive(Default, Debug)]
@@ -165,6 +223,10 @@ pub struct Scan {
     pub indexed: usize,
     pub reused: usize,
     pub skipped: usize,
+    pub pdf_unavailable: usize,
+    pub pdf_partial: usize,
+    pub pdf_no_text: usize,
+    pub pdf_text_pages: usize,
 }
 
 struct Permit;
@@ -196,6 +258,258 @@ struct Doc {
     detail: String,
     folded: String,
     enriched: bool,
+}
+
+fn search_fields(relative: &Path, fields: extract::Fields) -> (String, String, String, bool) {
+    let filename = jwm_file_core::display_native_name(relative.file_name().unwrap_or_default());
+    let title = if fields.title.is_empty() {
+        filename.clone()
+    } else {
+        fields.title
+    };
+    let folded = format!(
+        "{filename}\n{}\n{title}\n{}\n{}",
+        relative.to_string_lossy(),
+        fields.detail,
+        fields.body
+    )
+    .to_lowercase();
+    (title, fields.detail, folded, fields.enriched)
+}
+
+struct ResearchPayload {
+    title: String,
+    detail: String,
+    folded: String,
+    enriched: bool,
+    coverage: Option<PdfCoverage>,
+    pages: Vec<extract::pdf::PdfPage>,
+}
+
+impl ResearchPayload {
+    fn extract(
+        kind: Kind,
+        relative: &Path,
+        source: PreviewSource,
+        cancel: &Cancellation,
+    ) -> Option<Self> {
+        let (fields, coverage, pages) = if kind == Kind::Pdf {
+            match extract::pdf_extract(source, cancel) {
+                Ok(pdf) => {
+                    let mut body = String::new();
+                    for page in &pdf.pages {
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        body.push_str(&page.text);
+                    }
+                    let coverage = PdfCoverage::Extracted {
+                        page_count: pdf.page_count,
+                        examined_pages: pdf.examined_pages,
+                        text_pages: pdf.pages.len() as u32,
+                        truncated: pdf.truncated,
+                    };
+                    let fields = extract::Fields {
+                        body,
+                        enriched: true,
+                        ..Default::default()
+                    };
+                    (fields, Some(coverage), pdf.pages)
+                }
+                Err(_) => (
+                    extract::Fields::default(),
+                    Some(PdfCoverage::Unavailable),
+                    Vec::new(),
+                ),
+            }
+        } else {
+            let fields = extract::extract(kind, source, cancel);
+            if !fields.enriched {
+                return None;
+            }
+            (fields, None, Vec::new())
+        };
+        let (title, detail, folded, enriched) = search_fields(relative, fields);
+        Some(Self {
+            title,
+            detail,
+            folded,
+            enriched,
+            coverage,
+            pages,
+        })
+    }
+}
+
+struct ResearchStage<'conn> {
+    previous: Statement<'conn>,
+    write: Statement<'conn>,
+    write_page: Statement<'conn>,
+    eligible: usize,
+    bytes: usize,
+    summary: Scan,
+}
+
+impl<'conn> ResearchStage<'conn> {
+    fn new(db: &'conn Connection) -> Result<Self> {
+        Ok(Self {
+            previous: db.prepare(
+                "SELECT length(CAST(d.title AS BLOB)) + length(CAST(d.detail AS BLOB))
+                        + length(CAST(d.folded AS BLOB)) + length(d.relative) + COALESCE(p.text_bytes, 0),
+                        p.page_count,p.examined_pages,p.text_pages,p.truncated
+                 FROM docs d LEFT JOIN research_pdf p ON p.document_id=d.id
+                 WHERE d.root_id=? AND d.relative=? AND d.version=? AND d.kind=? AND d.enriched=1
+                 AND (d.kind!=5 OR p.page_count IS NOT NULL)",
+            )?,
+            write: db.prepare(
+                "INSERT INTO research_stage(relative,parent,item,version,kind,title,detail,folded,enriched,
+                   page_count,examined_pages,text_pages,pdf_truncated,pdf_bytes)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )?,
+            write_page: db.prepare("INSERT INTO research_stage_pages(relative,page,plain) VALUES (?,?,?)")?,
+            eligible: 0,
+            bytes: 0,
+            summary: Scan::default(),
+        })
+    }
+
+    fn observe(
+        &mut self,
+        snapshot: &Scope,
+        entry: IndexEntry<'_>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        cancel.check()?;
+        let Some(kind @ (Kind::Note | Kind::Pdf)) = Kind::of_path(entry.relative) else {
+            return Ok(());
+        };
+        if entry.kind != FileKind::Regular {
+            return Ok(());
+        }
+        self.eligible += 1;
+        if self.eligible > MAX_RESEARCH_DOCS {
+            return Err("Research root exceeds the document budget".into());
+        }
+        let open = || {
+            open_indexed_preview(
+                &snapshot.root.path,
+                snapshot.root.identity,
+                entry.relative,
+                entry.parent_identity,
+                entry.identity,
+                cancel,
+            )
+        };
+        let Ok(source) = open() else {
+            cancel.check()?;
+            self.summary.skipped += 1;
+            return Ok(());
+        };
+        let version = source.version().cache_key_bytes();
+        let relative = entry.relative.as_os_str().as_bytes();
+        let previous = self
+            .previous
+            .query_row(
+                params![snapshot.id, relative, version.as_slice(), kind as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, u32>(0)? as usize,
+                        if kind == Kind::Pdf {
+                            Some(pdf_coverage(row, 1)?)
+                        } else {
+                            None
+                        },
+                    ))
+                },
+            )
+            .optional()?;
+        let payload = if previous.is_none() {
+            let Some(payload) = ResearchPayload::extract(kind, entry.relative, source, cancel)
+            else {
+                cancel.check()?;
+                self.summary.skipped += 1;
+                return Ok(());
+            };
+            Some(payload)
+        } else {
+            None
+        };
+        cancel.check()?;
+        if !open().is_ok_and(|fresh| fresh.version().cache_key_bytes() == version) {
+            cancel.check()?;
+            self.summary.skipped += 1;
+            return Ok(());
+        }
+        let mut pdf_bytes = 0;
+        let coverage = if let Some((bytes, coverage)) = previous {
+            self.bytes += bytes;
+            self.summary.reused += 1;
+            coverage
+        } else if let Some(payload) = &payload {
+            pdf_bytes = payload
+                .pages
+                .iter()
+                .map(|page| page.text.len())
+                .sum::<usize>();
+            self.bytes += payload.title.len()
+                + payload.detail.len()
+                + payload.folded.len()
+                + relative.len()
+                + pdf_bytes;
+            payload.coverage
+        } else {
+            unreachable!("a verified research entry has a prior or staged payload");
+        };
+        if self.bytes > MAX_RESEARCH_BYTES {
+            return Err("Research root exceeds the indexed payload budget".into());
+        }
+        let (page_count, examined_pages, text_pages, truncated) = match coverage {
+            Some(PdfCoverage::Extracted {
+                page_count,
+                examined_pages,
+                text_pages,
+                truncated,
+            }) => {
+                self.summary.pdf_text_pages += text_pages as usize;
+                if truncated || examined_pages < page_count {
+                    self.summary.pdf_partial += 1;
+                } else if text_pages == 0 {
+                    self.summary.pdf_no_text += 1;
+                }
+                (Some(page_count), examined_pages, text_pages, truncated)
+            }
+            Some(PdfCoverage::Unavailable) => {
+                self.summary.pdf_unavailable += 1;
+                (None, 0, 0, false)
+            }
+            None => (None, 0, 0, false),
+        };
+        self.write.execute(params![
+            relative,
+            stamp(entry.parent_identity).as_slice(),
+            stamp(entry.identity).as_slice(),
+            version.as_slice(),
+            kind as i64,
+            payload.as_ref().map(|payload| payload.title.as_str()),
+            payload.as_ref().map(|payload| payload.detail.as_str()),
+            payload.as_ref().map(|payload| payload.folded.as_str()),
+            payload.as_ref().map(|payload| payload.enriched),
+            page_count,
+            examined_pages,
+            text_pages,
+            truncated,
+            pdf_bytes as i64,
+        ])?;
+        if let Some(payload) = payload {
+            for page in payload.pages {
+                cancel.check()?;
+                self.write_page
+                    .execute(params![relative, page.page, page.text])?;
+            }
+        }
+        self.summary.indexed += 1;
+        Ok(())
+    }
 }
 
 pub struct Store(Connection);
@@ -373,6 +687,100 @@ impl Store {
         self.rebuild_scope(root, cancel, Some(Kind::Note), before_publish)
     }
 
+    /// Build a larger text and PDF research catalog with disk-backed staging.
+    /// Unchanged versions retain their existing fields. The published generation
+    /// remains queryable until enumeration, extraction and authorization finish.
+    pub fn rebuild_research(
+        &mut self,
+        root: &Root,
+        cancel: &Cancellation,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<Scan> {
+        let _permit = Permit::acquire()?;
+        cancel.check()?;
+        let snapshot = self
+            .scope_at(&root.path)?
+            .filter(|scope| scope.root == *root)
+            .ok_or("Enable the current content root before indexing")?;
+        self.0.pragma_update(None, "temp_store", "FILE")?;
+        self.0.execute_batch(include_str!("research-stage.sql"))?;
+        let result = self.stage_research(&snapshot, cancel).and_then(|summary| {
+            self.publish_research(&snapshot, cancel, before_publish)?;
+            Ok(summary)
+        });
+        // Staging is private to this connection and disposable after either outcome.
+        let _ = self.0.execute_batch(
+            "DROP TABLE temp.research_stage_pages;
+             DROP TABLE temp.research_stage;
+             DROP TABLE temp.research_stage_root;",
+        );
+        result
+    }
+
+    fn stage_research(&mut self, snapshot: &Scope, cancel: &Cancellation) -> Result<Scan> {
+        let transaction = self.0.transaction()?;
+        let summary = {
+            let mut stage = ResearchStage::new(&transaction)?;
+            let stop = Cancellation::default();
+            let mut failure = None;
+            let outcome = visit_local_index(
+                &snapshot.root.path,
+                snapshot.root.identity,
+                RESEARCH_LIMIT,
+                &stop,
+                |entry| {
+                    if let Err(error) = stage.observe(snapshot, entry, cancel) {
+                        failure = Some(error);
+                        stop.cancel();
+                    }
+                },
+            );
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            cancel.check()?;
+            if outcome?.incomplete {
+                return Err(
+                    "Research root exceeds the traversal budget or has unreadable directories"
+                        .into(),
+                );
+            }
+            stage.summary
+        };
+        transaction.commit()?;
+        Ok(summary)
+    }
+
+    fn publish_research(
+        &mut self,
+        snapshot: &Scope,
+        cancel: &Cancellation,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        check_index_root(&snapshot.root.path, snapshot.root.identity)?;
+        cancel.check()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE roots SET generation=generation+1 WHERE id=? AND incarnation=? AND generation=?",
+            params![snapshot.id, snapshot.incarnation.as_slice(), snapshot.generation],
+        )? != 1 {
+            return Err("Content index authorization or generation changed".into());
+        }
+        tx.execute(
+            "INSERT INTO research_stage_root(id) VALUES (?)",
+            [snapshot.id],
+        )?;
+        tx.execute_batch(include_str!("research-publish.sql"))?;
+        check_index_root(&snapshot.root.path, snapshot.root.identity)?;
+        cancel.check()?;
+        before_publish()?;
+        cancel.check()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn rebuild_scope(
         &mut self,
         root: &Root,
@@ -389,6 +797,7 @@ impl Store {
         let outcome = visit_local_index(&root.path, root.identity, INDEX_LIMIT, cancel, |entry| {
             if entry.kind == FileKind::Regular
                 && let Some(kind) = Kind::of_path(entry.relative)
+                && kind != Kind::Pdf
                 && filter.is_none_or(|filter| kind == filter)
             {
                 observations.push((
@@ -425,22 +834,7 @@ impl Store {
                 summary.reused += 1;
                 (title, detail, folded, true)
             } else {
-                let fields = extract::extract(kind, source, cancel);
-                let filename =
-                    jwm_file_core::display_native_name(relative.file_name().unwrap_or_default());
-                let title = if fields.title.is_empty() {
-                    filename.clone()
-                } else {
-                    fields.title
-                };
-                let folded = format!(
-                    "{filename}\n{}\n{title}\n{}\n{}",
-                    relative.to_string_lossy(),
-                    fields.detail,
-                    fields.body
-                )
-                .to_lowercase();
-                (title, fields.detail, folded, fields.enriched)
+                search_fields(&relative, extract::extract(kind, source, cancel))
             };
             cancel.check()?;
             if !open_indexed_preview(&root.path, root.identity, &relative, parent, item, cancel)
@@ -521,7 +915,8 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Result<Search> {
-        let (hits, has_more) = self.search_hits(query, kind, None, None, SEARCH_RESULT_LIMIT)?;
+        let (hits, has_more) =
+            self.search_hits(query, kind, None, None, SEARCH_RESULT_LIMIT, false)?;
         let roots = self
             .0
             .prepare("SELECT path,identity FROM roots ORDER BY path")?
@@ -559,7 +954,7 @@ impl Store {
             scopes.push(scope);
         }
         let (hits, has_more) =
-            self.search_hits(query, kind, Some(&scopes), None, SEARCH_RESULT_LIMIT)?;
+            self.search_hits(query, kind, Some(&scopes), None, SEARCH_RESULT_LIMIT, false)?;
         for scope in &scopes {
             validate_root(&scope.root)?;
             if self.scope_at(&scope.root.path)?.as_ref() != Some(scope) {
@@ -583,6 +978,30 @@ impl Store {
         after_relative: Option<&Path>,
         limit: usize,
     ) -> Result<Option<Search>> {
+        self.search_scope(scope, query, kind, after_relative, limit, false)
+    }
+
+    /// Search a research snapshot, yielding one hit per Markdown, text or PDF document.
+    /// Quoted phrases are literal, and the raw path key is exclusive.
+    pub fn search_research_scope_page(
+        &self,
+        scope: &Scope,
+        query: &str,
+        after_relative: Option<&Path>,
+        limit: usize,
+    ) -> Result<Option<Search>> {
+        self.search_scope(scope, query, None, after_relative, limit, true)
+    }
+
+    fn search_scope(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        after_relative: Option<&Path>,
+        limit: usize,
+        research: bool,
+    ) -> Result<Option<Search>> {
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err("Invalid content search page size".into());
         }
@@ -595,8 +1014,14 @@ impl Store {
             return Ok(None);
         }
         let after = after_relative.map(|relative| (scope.root.path.as_path(), relative));
-        let (hits, has_more) =
-            self.search_hits(query, kind, Some(std::slice::from_ref(scope)), after, limit)?;
+        let (hits, has_more) = self.search_hits(
+            query,
+            kind,
+            Some(std::slice::from_ref(scope)),
+            after,
+            limit,
+            research,
+        )?;
         if !current()? {
             return Ok(None);
         }
@@ -614,6 +1039,7 @@ impl Store {
         scopes: Option<&[Scope]>,
         after: Option<(&Path, &Path)>,
         limit: usize,
+        research: bool,
     ) -> Result<(Vec<Hit>, bool)> {
         if query.len() > SEARCH_QUERY_MAX_BYTES {
             return Err("Content query is longer than 256 bytes".into());
@@ -621,10 +1047,18 @@ impl Store {
         if scopes.is_some_and(|scopes| scopes.is_empty()) {
             return Ok((Vec::new(), false));
         }
-        let folded = query.to_lowercase();
+        let terms = if research {
+            research_terms(query)
+        } else {
+            query
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
         let mut long = Vec::new();
         let mut short = Vec::new();
-        for word in folded.split_whitespace() {
+        for word in terms {
             if word.chars().count() >= 3 {
                 long.push(format!("\"{}\"", word.replace('"', "\"\"")));
             } else {
@@ -639,7 +1073,10 @@ impl Store {
         };
         let mut sql = format!(
             "SELECT r.id,r.incarnation,r.generation,r.path,r.identity,d.relative,
-             d.parent,d.item,d.version,d.kind,d.title,d.detail FROM {from} JOIN roots r ON r.id=d.root_id WHERE 1"
+             d.parent,d.item,d.version,d.kind,d.title,d.detail,d.id,
+             p.page_count,p.examined_pages,p.text_pages,p.truncated
+             FROM {from} JOIN roots r ON r.id=d.root_id
+             LEFT JOIN research_pdf p ON p.document_id=d.id WHERE 1"
         );
         if !long.is_empty() {
             sql.push_str(" AND content_terms MATCH ?");
@@ -647,11 +1084,15 @@ impl Store {
         }
         for term in short {
             sql.push_str(" AND instr(d.folded,?) > 0");
-            args.push(Value::Text(term.to_owned()));
+            args.push(Value::Text(term));
         }
         if let Some(kind) = kind {
             sql.push_str(" AND d.kind=?");
             args.push(Value::Integer(kind as i64));
+        } else if research {
+            sql.push_str(" AND d.kind IN (?,?)");
+            args.push(Value::Integer(Kind::Note as i64));
+            args.push(Value::Integer(Kind::Pdf as i64));
         }
         if let Some(scopes) = scopes {
             sql.push_str(" AND (r.id,r.incarnation,r.generation) IN (VALUES ");
@@ -676,21 +1117,68 @@ impl Store {
         let mut stmt = self.0.prepare(&sql)?;
         let mut hits = stmt
             .query_map(params_from_iter(args), |row| {
+                let kind = Kind::from_sql(row.get(9)?)?;
                 Ok(Hit {
                     scope: scope(row)?,
+                    document_id: row.get(12)?,
                     relative: path(row, 5)?,
                     parent: identity(bytes(row, 6)?),
                     item: identity(bytes(row, 7)?),
                     version: bytes(row, 8)?,
-                    kind: Kind::from_sql(row.get(9)?)?,
+                    kind,
                     title: row.get(10)?,
                     detail: row.get(11)?,
+                    pdf_coverage: if kind == Kind::Pdf {
+                        Some(pdf_coverage(row, 13)?)
+                    } else {
+                        None
+                    },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = hits.len() > limit;
         hits.truncate(limit);
         Ok((hits, has_more))
+    }
+
+    /// Read bounded, cached PDF page text for the selected hit's catalog generation.
+    /// Use `confirm` and then current PDF extraction before displaying or capturing evidence.
+    pub fn indexed_pdf_pages(&self, hit: &Hit) -> Result<Vec<IndexedPdfPage>> {
+        if hit.kind != Kind::Pdf {
+            return Ok(Vec::new());
+        }
+        let root = &hit.scope.root;
+        let verify = || -> Result<()> {
+            validate_root(root)?;
+            if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope) {
+                return Err("Content index result has expired".into());
+            }
+            Ok(())
+        };
+        verify()?;
+        let pages = self
+            .0
+            .prepare(
+                "SELECT p.page,p.plain FROM research_pdf_pages p JOIN docs d ON d.id=p.document_id
+             WHERE d.id=? AND d.root_id=? AND d.relative=? AND d.version=? ORDER BY p.page",
+            )?
+            .query_map(
+                params![
+                    hit.document_id,
+                    hit.scope.id,
+                    hit.relative.as_os_str().as_bytes(),
+                    hit.version.as_slice()
+                ],
+                |row| {
+                    Ok(IndexedPdfPage {
+                        page: row.get(0)?,
+                        text: row.get(1)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        verify()?;
+        Ok(pages)
     }
 
     /// Obtain an ordinary, version-checked source for a current search result.
@@ -714,6 +1202,18 @@ impl Store {
         }
         Ok(current)
     }
+}
+
+fn pdf_coverage(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<PdfCoverage> {
+    let Some(page_count) = row.get(start)? else {
+        return Ok(PdfCoverage::Unavailable);
+    };
+    Ok(PdfCoverage::Extracted {
+        page_count,
+        examined_pages: row.get(start + 1)?,
+        text_pages: row.get(start + 2)?,
+        truncated: row.get(start + 3)?,
+    })
 }
 
 fn scope(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scope> {

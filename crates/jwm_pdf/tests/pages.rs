@@ -60,6 +60,13 @@ fn extracts_visible_utf8_words_and_renders_the_same_cropped_page_space() {
     let scan_png = pdf.render_page(3, 360, &still_active).unwrap();
     assert!(decode(&scan_png).iter().any(|channel| *channel < 100));
 
+    let batch = pdf.extract_pages(1, 3, &still_active).unwrap();
+    assert_eq!(batch, [first, rotated, scan]);
+    assert!(matches!(
+        pdf.extract_pages(2, 1, &still_active),
+        Err(PdfError::InvalidPageRange)
+    ));
+
     assert!(matches!(
         pdf.extract_page(0, &still_active),
         Err(PdfError::InvalidPage { .. })

@@ -1198,11 +1198,28 @@ Spaces, source references, collections, and excerpts are stored in
 Select a source directory and choose **更新所选来源索引** to make its text
 searchable. Enter a query and choose **搜索** to search the indexed sources
 within the active space. The results show which sources are unindexed or
-unavailable. The index covers the first 64 KiB of each document's body and
-each page displays up to 120 hits. Use **上一页** and **下一页** to browse the
-results. If the index or source authorization changes, the current page stays
+unavailable. The index covers the first 64 KiB of Markdown and plain-text
+documents. PDF results report how many pages were checked and whether their
+text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
+subject to an extraction time limit. A PDF appears once even when several
+pages match. Enclose a phrase in quotation marks to match it literally.
+
+A source can index up to 20,000 documents and 512 MiB of derived text and
+metadata. A refresh reuses unchanged entries and publishes its results only
+after the scan finishes and source authorization is rechecked.
+
+Each page displays up to 120 document hits. Use **上一页** and **下一页** to
+browse. If the index or source authorization changes, the current page stays
 visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to verify and
-collect a hit in the selected space and optional collection.
+collect a hit in the selected space and optional collection. A PDF hit opens
+on the first verified page that contains the complete search, or on page one
+if the index has no single matching page.
+
+For Markdown or plain text, **在 Notes 中编辑** opens the member in a scoped
+notebook on the current display. **在 Vim 中编辑** uses the configured terminal
+and a local Vim installation. Both launches check that the displayed revision
+is still current. Use **重新读取原文** after external edits. Vim handles subsequent
+saves using its normal editor behavior.
 
 #### PDF pages
 

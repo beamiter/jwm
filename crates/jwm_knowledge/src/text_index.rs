@@ -1,4 +1,4 @@
-//! Rebuildable Markdown and plain-text catalogs for authorized knowledge roots.
+//! Rebuildable text and PDF catalogs for authorized knowledge roots.
 
 use crate::{
     local_source,
@@ -6,7 +6,7 @@ use crate::{
 };
 use jwm_content_index::{
     Hit, Kind, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES, SEARCH_RESULT_LIMIT, Scan, Scope,
-    Store as Catalog,
+    Store as Catalog, research_terms,
 };
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ use std::{
     time::SystemTime,
 };
 
-pub use jwm_content_index::TEXT_BODY_INDEX_BYTES;
+pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
 
 #[derive(Debug)]
 pub enum TextIndexError {
@@ -107,6 +107,14 @@ pub struct TextHit {
 }
 
 impl TextHit {
+    pub fn kind(&self) -> Kind {
+        self.hit.kind
+    }
+
+    pub fn pdf_coverage(&self) -> Option<PdfCoverage> {
+        self.hit.pdf_coverage()
+    }
+
     pub fn path(&self) -> PathBuf {
         self.hit.path()
     }
@@ -282,7 +290,7 @@ impl TextIndex {
         let (_held, index_root) = observe_root(root)?;
         let mut catalog = Catalog::at(&self.catalog_directory(root))?;
         catalog.enable(&index_root)?;
-        let scan = catalog.rebuild_text(&index_root, cancel, || {
+        let scan = catalog.rebuild_research(&index_root, cancel, || {
             require_attachment(store, space, root)?;
             observe_root(root)?;
             Ok(())
@@ -315,51 +323,18 @@ impl TextIndex {
         query: &str,
         cancel: &Cancellation,
     ) -> Result<TextSearch> {
-        if query.len() > SEARCH_QUERY_MAX_BYTES {
-            return Err(TextIndexError::QueryTooLong);
-        }
-        check_active(cancel)?;
-        if store.roots(space)? != roots {
-            return Err(TextIndexError::RootNotAuthorized);
-        }
-        let mut result = TextSearch::default();
-        let mut searched = Vec::new();
-        for root in roots {
-            check_active(cancel)?;
-            let Ok((_held, index_root)) = observe_root(root) else {
-                result.unavailable_roots.push(root.clone());
-                continue;
-            };
-            let Some(catalog) = self.existing_catalog(root)? else {
-                result.unindexed_roots.push(root.clone());
-                continue;
-            };
-            if !catalog.indexed(&index_root)? {
-                result.unindexed_roots.push(root.clone());
-                continue;
-            }
-            let matches =
-                catalog.search_roots(std::slice::from_ref(&index_root), query, Some(Kind::Note))?;
-            let remaining = SEARCH_RESULT_LIMIT - result.hits.len();
-            result.has_more |= matches.has_more || matches.hits.len() > remaining;
-            result
-                .hits
-                .extend(matches.hits.into_iter().take(remaining).map(|hit| TextHit {
-                    space,
-                    root: root.clone(),
-                    hit,
-                }));
-            searched.push(root);
-        }
-        for root in searched {
-            check_active(cancel)?;
-            observe_root(root)?;
-        }
-        check_active(cancel)?;
-        if store.roots(space)? != roots {
-            return Err(TextIndexError::RootNotAuthorized);
-        }
-        Ok(result)
+        self.search_page_expected_roots(
+            store,
+            space,
+            roots,
+            TextPageRequest {
+                query,
+                cursor: None,
+                limit: SEARCH_RESULT_LIMIT,
+            },
+            cancel,
+        )
+        .map(|page| page.search)
     }
 
     /// Continue a space search in raw root and relative-path order. A cursor
@@ -475,13 +450,12 @@ impl TextIndex {
                 .existing_catalog(root)?
                 .ok_or(TextIndexError::CursorExpired)?;
             let remaining = limit - search.hits.len();
-            let Some(matches) = catalog.search_scope_page(
+            let Some(matches) = catalog.search_research_scope_page(
                 generation
                     .scope
                     .as_ref()
                     .ok_or(TextIndexError::CursorExpired)?,
                 query,
-                Some(Kind::Note),
                 after,
                 remaining.max(1),
             )?
@@ -610,6 +584,48 @@ impl TextIndex {
             _ => TextIndexError::HitExpired,
         })?;
         Ok(source)
+    }
+
+    /// Find a physical page containing all terms of the selected PDF search.
+    /// Title-only and cross-page matches have no single known landing page.
+    pub fn matching_pdf_page(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        hit: &TextHit,
+        query: &str,
+        cancel: &Cancellation,
+    ) -> Result<Option<u32>> {
+        if query.len() > SEARCH_QUERY_MAX_BYTES {
+            return Err(TextIndexError::QueryTooLong);
+        }
+        check_active(cancel)?;
+        if hit.space != space {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        require_attachment(store, space, &hit.root)?;
+        let (_held, _) = observe_root(&hit.root)?;
+        let terms = research_terms(query);
+        if hit.kind() != Kind::Pdf || terms.is_empty() {
+            return Ok(None);
+        }
+        let catalog = self
+            .existing_catalog(&hit.root)?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let pages = catalog.indexed_pdf_pages(&hit.hit)?;
+        let mut found = None;
+        for page in pages {
+            check_active(cancel)?;
+            let folded = page.text.to_lowercase();
+            if terms.iter().all(|term| folded.contains(term)) {
+                found = Some(page.page);
+                break;
+            }
+        }
+        require_attachment(store, space, &hit.root)?;
+        observe_root(&hit.root)?;
+        check_active(cancel)?;
+        Ok(found)
     }
 
     fn catalog_directory(&self, root: &Root) -> PathBuf {

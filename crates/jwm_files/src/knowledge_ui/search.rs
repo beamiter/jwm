@@ -1,16 +1,17 @@
-//! Explicit space-local text search and collection from verified index hits.
+//! Explicit space-local search and collection from verified text and PDF index hits.
 
-use super::{Job, Pending, TabState, View, clear_rows, display_path, error_text, scroll};
+use super::{Job, Pending, TabState, View, clear_rows, display_path, error_text, pdf, scroll};
 use crate::device_release;
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::{
     local_source::LocalSourceError,
-    store::{Root, SpaceId},
+    pdf_workspace::{self, OpenPdfPage, PdfWorkspaceError},
+    store::{Excerpt, PdfExcerpt, Root, SpaceId},
     text_index::{
-        TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextPageRequest,
+        PdfCoverage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextPageRequest,
         TextSearchCursor, TextSearchPage,
     },
-    text_workspace::{self, TextWorkspaceError},
+    text_workspace::{self, OpenText, TextWorkspaceError},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -47,6 +48,11 @@ struct Session {
     /// Starting cursor for each page after the first, up to the displayed page.
     trail: Vec<TextSearchCursor>,
     expired: bool,
+}
+
+enum OpenedHit {
+    Text(OpenText, Vec<Excerpt>),
+    Pdf(OpenPdfPage, Vec<PdfExcerpt>),
 }
 
 impl Session {
@@ -90,12 +96,12 @@ impl Pane {
         documents: &gtk::ListBox,
     ) -> Self {
         let entry = gtk::Entry::builder()
-            .placeholder_text("搜索 Markdown 和文本")
+            .placeholder_text("搜索 Markdown、文本和 PDF")
             .hexpand(true)
             .width_chars(10)
             .build();
         entry.set_widget_name("jwm-knowledge-query");
-        crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的文本", None);
+        crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的资料", None);
         let submit = gtk::Button::with_label("搜索");
         submit.set_widget_name("jwm-knowledge-search");
         let form = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -142,7 +148,9 @@ impl Pane {
 
         let rebuild = gtk::Button::with_label("更新所选来源索引");
         rebuild.set_widget_name("jwm-knowledge-index-rebuild");
-        rebuild.set_tooltip_text(Some("选择一个来源目录，再更新其中 Markdown 和文本的索引"));
+        rebuild.set_tooltip_text(Some(
+            "选择一个来源目录，再更新其中 Markdown、文本和 PDF 的索引",
+        ));
         navigation.append(&rebuild);
         let index_status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         index_status.set_widget_name("jwm-knowledge-index-status");
@@ -337,7 +345,10 @@ impl Pane {
             self.summary.set_text("搜索结果已过期，请刷新后继续浏览。");
             return;
         }
-        let coverage = format!("每份资料索引前 {} KiB 正文", TEXT_BODY_INDEX_BYTES / 1024);
+        let coverage = format!(
+            "文本索引前 {} KiB 正文。PDF 覆盖范围随结果显示",
+            TEXT_BODY_INDEX_BYTES / 1024
+        );
         let excluded = search.unindexed_roots.len() + search.unavailable_roots.len();
         let mut summary = if excluded == session.roots.len() {
             format!("此空间暂无可搜索的索引。{coverage}。")
@@ -589,10 +600,24 @@ impl View {
             },
             |view, result| match result {
                 Ok(scan) => {
-                    view.search.index_status.set_text(&format!(
+                    let mut status = format!(
                         "已索引 {} 项，复用 {} 项，跳过 {} 项。",
-                        scan.indexed, scan.reused, scan.skipped,
-                    ));
+                        scan.indexed, scan.reused, scan.skipped
+                    );
+                    if scan.pdf_text_pages != 0
+                        || scan.pdf_unavailable != 0
+                        || scan.pdf_partial != 0
+                        || scan.pdf_no_text != 0
+                    {
+                        status.push_str(&format!(
+                            " PDF 有文本 {} 页，{} 份仅部分覆盖，{} 份无正文，{} 份未能提取。",
+                            scan.pdf_text_pages,
+                            scan.pdf_partial,
+                            scan.pdf_no_text,
+                            scan.pdf_unavailable
+                        ));
+                    }
+                    view.search.index_status.set_text(&status);
                     if let Some(state) = view
                         .update(|state| state.query.session = None)
                         .filter(|state| state.query.submitted)
@@ -628,26 +653,55 @@ impl View {
         };
         let collection = state.collection;
         let query = state.query.clone();
+        let literal_query = query.draft.trim().to_owned();
         self.status.set_text("正在核对索引命中…");
         self.run(
             Job::Write,
             Some(hold),
             move |mut store, cancel| {
-                let opened = TextIndex::from_environment()
-                    .map_err(TextWorkspaceError::Index)
-                    .and_then(|index| {
-                        text_workspace::register_indexed_text(
+                Ok((|| -> Result<OpenedHit, String> {
+                    let index = TextIndex::from_environment().map_err(index_error)?;
+                    if hit.kind() == jwm_content_index::Kind::Pdf {
+                        let number = index
+                            .matching_pdf_page(&store, space, &hit, &literal_query, &cancel)
+                            .map_err(index_error)?
+                            .unwrap_or(1);
+                        let document = pdf_workspace::register_indexed_pdf(
                             &index, &mut store, space, &hit, collection, &cancel,
                         )
-                    });
-                let open = match opened {
-                    Ok(open) => open,
-                    Err(error) => return Ok(Err(error)),
-                };
-                let excerpts = store
-                    .excerpts(space, open.document_id())
-                    .map_err(error_text)?;
-                Ok(Ok((open, excerpts)))
+                        .map_err(|error| match error {
+                            PdfWorkspaceError::Index(error) => index_error(error),
+                            error => pdf::error(error),
+                        })?;
+                        let page = pdf_workspace::read_page(
+                            &mut store,
+                            &document,
+                            number,
+                            pdf::RENDER_DIMENSION,
+                            &cancel,
+                        )
+                        .map_err(pdf::error)?;
+                        let excerpts = store
+                            .pdf_excerpts(space, document.document_id())
+                            .map_err(error_text)?;
+                        Ok(OpenedHit::Pdf(page, excerpts))
+                    } else {
+                        let document = text_workspace::register_indexed_text(
+                            &index, &mut store, space, &hit, collection, &cancel,
+                        )
+                        .map_err(|error| match error {
+                            TextWorkspaceError::Index(error) => index_error(error),
+                            TextWorkspaceError::Source(LocalSourceError::Changed) => {
+                                index_error(TextIndexError::HitExpired)
+                            }
+                            error => error_text(error),
+                        })?;
+                        let excerpts = store
+                            .excerpts(space, document.document_id())
+                            .map_err(error_text)?;
+                        Ok(OpenedHit::Text(document, excerpts))
+                    }
+                })())
             },
             move |view, result| {
                 if !view.current().is_some_and(|state| state.query == query) {
@@ -655,33 +709,45 @@ impl View {
                     return;
                 }
                 match result {
-                    Ok((open, excerpts)) => {
+                    Ok(open) => {
+                        let (path, id, pdf_page) = match &open {
+                            OpenedHit::Text(document, _) => {
+                                (document.path(), document.document_id(), None)
+                            }
+                            OpenedHit::Pdf(page, _) => (
+                                page.document().path(),
+                                page.document().document_id(),
+                                Some(page.page_number()),
+                            ),
+                        };
                         let Some(state) = view.update(|state| {
                             if state
                                 .root
                                 .as_ref()
-                                .is_some_and(|root| !open.path().starts_with(root))
+                                .is_some_and(|root| !path.starts_with(root))
                             {
                                 state.root = None;
                             }
-                            state.document = Some(open.document_id().to_owned());
-                            state.pdf_page = None;
+                            state.document = Some(id.to_owned());
+                            state.pdf_page = pdf_page;
                         }) else {
                             return;
                         };
                         view.clear_reader();
-                        view.show_excerpts(excerpts);
-                        view.display_document(open);
+                        match open {
+                            OpenedHit::Text(document, excerpts) => {
+                                view.show_excerpts(excerpts);
+                                view.display_document(document);
+                            }
+                            OpenedHit::Pdf(page, excerpts) => {
+                                view.show_pdf_excerpts(excerpts);
+                                view.display_pdf_page(page);
+                            }
+                        }
                         view.status.set_text("已收藏并打开原文。");
                         view.refresh(state);
                     }
-                    Err(TextWorkspaceError::Index(error)) => {
-                        view.status.set_text(&index_error(error))
-                    }
-                    Err(TextWorkspaceError::Source(LocalSourceError::Changed)) => view
-                        .status
-                        .set_text(&index_error(TextIndexError::HitExpired)),
-                    Err(error) => view.status.set_text(&error_text(error)),
+                    Err(error) => view.status.set_text(&error),
                 }
             },
         );
@@ -719,7 +785,23 @@ fn hit_row(hit: &TextHit) -> gtk::ListBoxRow {
     };
     let path = hit.path();
     body.append(&label(hit.title()));
-    let detail = label(hit.detail());
+    let coverage = match hit.pdf_coverage() {
+        Some(PdfCoverage::Unavailable) => Some("PDF · 暂无可检索正文".into()),
+        Some(PdfCoverage::Extracted {
+            page_count,
+            examined_pages,
+            text_pages,
+            truncated,
+        }) => Some(if truncated || examined_pages < page_count {
+            format!("PDF · 已核对 {examined_pages}/{page_count} 页，{text_pages} 页有可检索正文")
+        } else if text_pages == 0 {
+            format!("PDF · {page_count} 页均无可提取正文")
+        } else {
+            format!("PDF · {page_count} 页已核对，{text_pages} 页有可检索正文")
+        }),
+        None => None,
+    };
+    let detail = label(coverage.as_deref().unwrap_or_else(|| hit.detail()));
     detail.add_css_class("dim-label");
     body.append(&detail);
     let route = label(&display_path(&path));
@@ -919,6 +1001,115 @@ mod tests {
             || page.text() == "第 1 页" && next.is_sensitive() && !refresh.is_visible(),
             "explicit refresh restarts paging",
         );
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires Poppler and an isolated native display and XDG directories"]
+    fn native_knowledge_pdf_search_reaches_the_verified_matching_page() {
+        const PDF: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+        gtk::init().unwrap();
+        gtk::Settings::default()
+            .unwrap()
+            .set_property("gtk-enable-animations", false);
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let source = data.join(format!("jwm-pdf-search-{nonce}"));
+        fs::create_dir_all(&source).unwrap();
+        let paper = source.join("paper.pdf");
+        fs::write(&paper, PDF).unwrap();
+        fs::write(
+            source.join("notes.md"),
+            "Rotated geometry is separate evidence.",
+        )
+        .unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let name = format!("PDF search {nonce}");
+        let space = store.create_space(&name).unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::from_environment().unwrap();
+        let cancel = Cancellation::default();
+        assert_eq!(
+            index
+                .rebuild(&store, space, &root, &cancel)
+                .unwrap()
+                .pdf_text_pages,
+            2
+        );
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.KnowledgePdfSearchAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &source,
+            &source,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let window = app.active_window().unwrap();
+        let widget = window.upcast_ref::<gtk::Widget>();
+        let find = |name| named(widget, name).unwrap();
+        let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
+        let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+        let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+        let collect: gtk::Button = find("jwm-knowledge-search-collect").downcast().unwrap();
+        let status: gtk::Label = find("jwm-knowledge-status").downcast().unwrap();
+        let page: gtk::Label = find("jwm-knowledge-pdf-page").downcast().unwrap();
+        let paragraph: gtk::TextView = find("jwm-knowledge-pdf-text").downcast().unwrap();
+
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+        until(
+            || spaces.active_text().as_deref() == Some(name.as_str()),
+            "PDF search workspace ready",
+        );
+        entry.set_text("\"Rotated evidence\"");
+        let select = || {
+            entry.emit_activate();
+            until(
+                || results.row_at_index(0).is_some() && results.is_sensitive(),
+                "one PDF hit displayed",
+            );
+            let hit = results.row_at_index(0).unwrap();
+            assert!(hit.tooltip_text().unwrap().ends_with("paper.pdf"));
+            assert!(results.row_at_index(1).is_none());
+            results.select_row(Some(&hit));
+            assert!(collect.is_sensitive());
+        };
+        select();
+        assert!(store.documents(space, None).unwrap().is_empty());
+        let mut changed = PDF.to_vec();
+        changed.extend_from_slice(b"\n% newer revision\n");
+        fs::write(&paper, changed).unwrap();
+        collect.emit_clicked();
+        until(
+            || status.text().contains("命中已过期"),
+            "changed PDF hit refused",
+        );
+        assert!(store.documents(space, None).unwrap().is_empty());
+
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        select();
+        collect.emit_clicked();
+        until(
+            || page.text() == "2 / 3",
+            "PDF search opens page with the verified match",
+        );
+        let buffer = paragraph.buffer();
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "Rotated evidence"
+        );
+        assert_eq!(store.documents(space, None).unwrap()[0].path, paper);
         window.destroy();
     }
 }

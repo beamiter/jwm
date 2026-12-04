@@ -11,6 +11,7 @@ use worker::{INPUT, Tool};
 
 pub const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RENDER_DIMENSION: u32 = 2048;
+pub const MAX_EXTRACT_PAGE_BATCH: u32 = 16;
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_LAYOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PNG_BYTES: usize = 20 * 1024 * 1024;
@@ -28,6 +29,7 @@ pub enum PdfError {
     InvalidPdf,
     Encrypted,
     InvalidPage { page: u32, page_count: u32 },
+    InvalidPageRange,
     InvalidRenderSize,
     ToolUnavailable(&'static str),
     WorkerFailed(&'static str),
@@ -52,6 +54,10 @@ impl fmt::Display for PdfError {
             Self::InvalidPage { page, page_count } => {
                 write!(out, "PDF page {page} is outside 1–{page_count}")
             }
+            Self::InvalidPageRange => write!(
+                out,
+                "Select up to {MAX_EXTRACT_PAGE_BATCH} consecutive PDF pages"
+            ),
             Self::InvalidRenderSize => {
                 out.write_str("PDF render size is outside the supported range")
             }
@@ -173,16 +179,36 @@ impl PdfDocument {
         page: u32,
         cancel: &impl Fn() -> bool,
     ) -> Result<PageText, PdfError> {
-        let number = self.page_argument(page)?;
-        let info = self.info(Some(&number), cancel)?;
-        let orientation = layout::orientation(&info, page)?;
+        self.extract_pages(page, page, cancel)?
+            .pop()
+            .ok_or(PdfError::InvalidWorkerOutput("pdftotext"))
+    }
+
+    /// Extract consecutive one-based physical pages with one text worker.
+    /// Uses the same crop, reading order, and offsets as [`Self::extract_page`].
+    /// A large batch can exceed the shared worker's output limit and may be split.
+    pub fn extract_pages(
+        &self,
+        first: u32,
+        last: u32,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<PageText>, PdfError> {
+        let start = self.page_argument(first)?;
+        let end = self.page_argument(last)?;
+        if last < first || last - first >= MAX_EXTRACT_PAGE_BATCH {
+            return Err(PdfError::InvalidPageRange);
+        }
+        let info = self.info(Some((&start, &end)), cancel)?;
+        let orientations = (first..=last)
+            .map(|page| layout::orientation(&info, page))
+            .collect::<Result<Vec<_>, _>>()?;
         let output = self.command(
             Tool::Text,
             &[
                 "-f",
-                &number,
+                &start,
                 "-l",
-                &number,
+                &end,
                 "-bbox-layout",
                 "-cropbox",
                 "-enc",
@@ -193,7 +219,7 @@ impl PdfDocument {
             MAX_LAYOUT_BYTES,
             cancel,
         )?;
-        let text = layout::extract(&output.body, page, orientation)?;
+        let text = layout::extract(&output.body, first, orientations)?;
         active(cancel)?;
         Ok(text)
     }
@@ -245,10 +271,14 @@ impl PdfDocument {
         Ok(page.to_string())
     }
 
-    fn info(&self, page: Option<&str>, cancel: &impl Fn() -> bool) -> Result<String, PdfError> {
+    fn info(
+        &self,
+        range: Option<(&str, &str)>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<String, PdfError> {
         let mut args = vec!["-enc", "UTF-8"];
-        if let Some(page) = page {
-            args.extend(["-f", page, "-l", page]);
+        if let Some((first, last)) = range {
+            args.extend(["-f", first, "-l", last]);
         }
         args.push(INPUT);
         let output = self.command(Tool::Info, &args, MAX_INFO_BYTES, cancel)?;

@@ -1,0 +1,31 @@
+DELETE FROM docs
+WHERE root_id = (SELECT id FROM research_stage_root)
+  AND relative NOT IN (SELECT relative FROM research_stage);
+
+INSERT INTO docs (root_id,relative,parent,item,version,kind,title,detail,folded,enriched)
+SELECT (SELECT id FROM research_stage_root), relative,parent,item,version,kind,title,detail,folded,enriched
+FROM research_stage WHERE folded IS NOT NULL
+ON CONFLICT(root_id,relative) DO UPDATE SET
+    parent=excluded.parent,item=excluded.item,version=excluded.version,kind=excluded.kind,
+    title=excluded.title,detail=excluded.detail,folded=excluded.folded,enriched=excluded.enriched
+WHERE docs.version!=excluded.version OR docs.parent!=excluded.parent OR docs.item!=excluded.item
+   OR docs.kind!=excluded.kind OR docs.enriched!=excluded.enriched OR docs.folded!=excluded.folded;
+
+UPDATE docs AS d SET parent=s.parent,item=s.item
+FROM research_stage AS s
+WHERE d.root_id = (SELECT id FROM research_stage_root) AND d.relative=s.relative
+  AND d.version=s.version AND s.folded IS NULL AND (d.parent!=s.parent OR d.item!=s.item);
+
+DELETE FROM research_pdf WHERE document_id IN (
+    SELECT d.id FROM docs d JOIN research_stage s ON d.relative=s.relative
+    WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.folded IS NOT NULL
+);
+
+INSERT INTO research_pdf (document_id,page_count,examined_pages,text_pages,truncated,text_bytes)
+SELECT d.id,s.page_count,s.examined_pages,s.text_pages,s.pdf_truncated,s.pdf_bytes
+FROM docs d JOIN research_stage s ON d.relative=s.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.kind=5 AND s.folded IS NOT NULL;
+
+INSERT INTO research_pdf_pages (document_id,page,plain)
+SELECT d.id,p.page,p.plain FROM docs d JOIN research_stage_pages p ON d.relative=p.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root);

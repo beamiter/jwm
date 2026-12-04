@@ -110,6 +110,10 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
+            extract::pdf::tests::retains_canonical_pages_and_accounts_for_textless_and_bounded_prefixes -- --exact --ignored
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
+            --test research groups_pdf_page_matches_and_reports_unavailable_body_extraction -- --exact --ignored
           cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
@@ -193,7 +197,9 @@ jobs:
           for test in knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
                       knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
                       knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
-                      knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh; do
+                      knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
+                      knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
+                      knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page; do
             knowledge_root=$(mktemp -d)
             XDG_DATA_HOME="$knowledge_root/data" XDG_STATE_HOME="$knowledge_root/state" \
               XDG_CONFIG_HOME="$knowledge_root/config" XDG_CACHE_HOME="$knowledge_root/cache" \

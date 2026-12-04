@@ -2,6 +2,8 @@
 //! rendered from an authorized descriptor on a worker. The displayed snapshot
 //! retains its version and geometry, so capturing it requires no new file read.
 
+#[cfg(feature = "text-index")]
+use crate::text_index::{TextHit, TextIndex, TextIndexError};
 use crate::{
     anchors::SourceUnavailable,
     local_source::{
@@ -37,6 +39,8 @@ pub enum PdfWorkspaceError {
     Store(StoreError),
     Source(LocalSourceError),
     Pdf(PdfError),
+    #[cfg(feature = "text-index")]
+    Index(TextIndexError),
     Unavailable(SourceUnavailable),
     UnsupportedFormat,
     InvalidLayout,
@@ -49,6 +53,8 @@ impl fmt::Display for PdfWorkspaceError {
             Self::Store(error) => error.fmt(out),
             Self::Source(error) => error.fmt(out),
             Self::Pdf(error) => error.fmt(out),
+            #[cfg(feature = "text-index")]
+            Self::Index(error) => error.fmt(out),
             Self::Unavailable(reason) => out.write_str(match reason {
                 SourceUnavailable::Missing => "The PDF source file is missing",
                 SourceUnavailable::Offline => "The PDF source root is unavailable",
@@ -73,6 +79,8 @@ impl std::error::Error for PdfWorkspaceError {
             Self::Store(error) => Some(error),
             Self::Source(error) => Some(error),
             Self::Pdf(error) => Some(error),
+            #[cfg(feature = "text-index")]
+            Self::Index(error) => Some(error),
             _ => None,
         }
     }
@@ -217,12 +225,33 @@ pub fn register_expected_pdf(
         None,
         cancel,
     )?;
-    pdf.pinned.verify(cancel)?;
-    let (document, version) = match collection {
-        Some(collection) => store.register_file_in_collection(space, collection, pdf.observation()),
-        None => store.register_file(space, pdf.observation()),
-    }?;
-    Ok(pdf.opened(space, document, version))
+    pdf.register(store, space, collection, cancel)
+}
+
+/// Collect a PDF only from the revision verified by the selected search hit.
+#[cfg(feature = "text-index")]
+pub fn register_indexed_pdf(
+    index: &TextIndex,
+    store: &mut Store,
+    space: SpaceId,
+    hit: &TextHit,
+    collection: Option<CollectionId>,
+    cancel: &Cancellation,
+) -> Result<OpenPdf> {
+    let relative = hit.relative_path();
+    require_pdf(relative)?;
+    let source = index
+        .confirm(store, space, hit, cancel)
+        .map_err(PdfWorkspaceError::Index)?;
+    VerifiedPdf::new(
+        hit.root(),
+        relative,
+        Binding::Indexed(source),
+        None,
+        None,
+        cancel,
+    )?
+    .register(store, space, collection, cancel)
 }
 
 /// Opens the current revision of a registered PDF and records its version.
@@ -494,6 +523,23 @@ impl<'a> VerifiedPdf<'a> {
             fingerprint: self.fingerprint,
             page_count: self.pdf.page_count(),
         }
+    }
+
+    fn register(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        collection: Option<CollectionId>,
+        cancel: &Cancellation,
+    ) -> Result<OpenPdf> {
+        self.pinned.verify(cancel)?;
+        let (document, version) = match collection {
+            Some(collection) => {
+                store.register_file_in_collection(space, collection, self.observation())
+            }
+            None => store.register_file(space, self.observation()),
+        }?;
+        Ok(self.opened(space, document, version))
     }
 
     fn publish(

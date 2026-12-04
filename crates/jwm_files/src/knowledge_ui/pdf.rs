@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
 };
 
-const RENDER_DIMENSION: u32 = 1200;
+pub(super) const RENDER_DIMENSION: u32 = 1200;
 
 pub(super) struct Pane {
     previous: gtk::Button,
@@ -405,7 +405,7 @@ impl View {
         );
     }
 
-    fn display_pdf_page(&self, page: OpenPdfPage) {
+    pub(super) fn display_pdf_page(&self, page: OpenPdfPage) {
         let number = page.page_number();
         match self.pdf.display(page) {
             Ok(()) => {
@@ -461,7 +461,7 @@ impl View {
         );
     }
 
-    fn show_pdf_excerpts(&self, excerpts: Vec<PdfExcerpt>) {
+    pub(super) fn show_pdf_excerpts(&self, excerpts: Vec<PdfExcerpt>) {
         self.show_saved_excerpts(excerpts.into_iter().map(SavedExcerpt::Pdf).collect());
     }
 

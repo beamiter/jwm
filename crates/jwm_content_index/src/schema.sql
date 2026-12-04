@@ -20,6 +20,20 @@ CREATE TABLE IF NOT EXISTS docs (
     enriched INTEGER NOT NULL,
     UNIQUE(root_id, relative)
 );
+CREATE TABLE IF NOT EXISTS research_pdf (
+    document_id INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+    page_count INTEGER,
+    examined_pages INTEGER NOT NULL,
+    text_pages INTEGER NOT NULL,
+    truncated INTEGER NOT NULL,
+    text_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_pdf_pages (
+    document_id INTEGER NOT NULL REFERENCES research_pdf(document_id) ON DELETE CASCADE,
+    page INTEGER NOT NULL,
+    plain TEXT NOT NULL,
+    PRIMARY KEY (document_id, page)
+) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS content_terms USING fts5(
     folded, content='docs', content_rowid='id', tokenize='trigram case_sensitive 1'
 );
