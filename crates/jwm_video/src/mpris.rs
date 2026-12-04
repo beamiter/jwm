@@ -70,8 +70,10 @@ impl Controls for MediaControls {
             };
             (source.id, source.uri(), source.title())
         };
+        let can_play = !engine.knowledge_media_pending();
         let mut seek = gstreamer::query::Seeking::new(gstreamer::Format::Time);
-        let can_seek = engine.inner.pipeline.query(&mut seek)
+        let can_seek = can_play
+            && engine.inner.pipeline.query(&mut seek)
             && seek.result().0
             && engine.timeline_capability().is_ok();
         let duration = engine.duration();
@@ -93,7 +95,7 @@ impl Controls for MediaControls {
             length_us: (duration > 0.).then_some((duration * 1_000_000.) as i64),
             position_us: (engine.position() * 1_000_000.) as i64,
             volume: engine.inner.pipeline.property("volume"),
-            can_play: true,
+            can_play,
             can_seek,
             ..Default::default()
         }

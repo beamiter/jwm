@@ -174,6 +174,15 @@ impl OpenMedia {
         self.version
     }
 
+    /// The original version witness for a player receiving `playback_input`.
+    pub fn playback_version_key(&self) -> [u8; METADATA_BYTES] {
+        *self
+            .witness
+            .0
+            .last_chunk()
+            .expect("media witness contains a complete file version")
+    }
+
     /// Supply this descriptor to the decoder without opening the displayed path.
     /// Call on a worker immediately before handoff. The descriptor preserves
     /// the inode across renames; it cannot freeze later in-place writes.
@@ -220,7 +229,7 @@ pub struct MediaCapture<'a> {
 #[derive(Debug)]
 pub enum ReopenedMediaExcerpt {
     Exact {
-        source: OpenMedia,
+        source: Box<OpenMedia>,
         anchor: MediaAnchor,
     },
     VersionChanged,
@@ -393,13 +402,13 @@ fn reopen_exact(
     }
     drop(pinned);
     Ok(ReopenedMediaExcerpt::Exact {
-        source: OpenMedia {
+        source: Box::new(OpenMedia {
             space,
             document_id: located.document,
             version: excerpt.version,
             bound,
             witness: captured,
-        },
+        }),
         anchor: excerpt.anchor,
     })
 }

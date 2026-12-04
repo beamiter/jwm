@@ -8,6 +8,7 @@ on:
       - 'crates/jwm_music/**'
       - 'crates/jwm_mpris/**'
       - 'crates/jwm_video/**'
+      - 'crates/jwm_knowledge/**'
       - 'crates/jwm_content_recent/**'
       - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
@@ -27,6 +28,7 @@ on:
       - 'crates/jwm_music/**'
       - 'crates/jwm_mpris/**'
       - 'crates/jwm_video/**'
+      - 'crates/jwm_knowledge/**'
       - 'crates/jwm_content_recent/**'
       - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
@@ -94,6 +96,8 @@ jobs:
           cargo test --locked --manifest-path crates/jwm_mpris/Cargo.toml
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
           cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --lib
+          dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --test knowledge_playback -- --nocapture 2>&1 | tee artifacts/content-suite/video-knowledge-playback.log
           G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
             --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \

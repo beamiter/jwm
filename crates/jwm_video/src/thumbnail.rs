@@ -79,6 +79,9 @@ fn snapshot(engine: &Engine) -> Result<Selection, String> {
     let local = source
         .local()
         .ok_or("Thumbnails are available for local videos")?;
+    if local.display_path_only {
+        return Err("Thumbnail previews require a directly opened path".into());
+    }
     Ok(Selection {
         id: source.id,
         path: local.path.clone(),

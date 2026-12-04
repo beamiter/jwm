@@ -254,7 +254,11 @@ impl Engine {
         if let Err(error) = self.checkpoint() {
             self.notice(error)
         }
-        self.start_source(MediaSource::Remote(url.clone()), &url, None)
+        self.start_source(
+            MediaSource::Remote(url.clone()),
+            &url,
+            SourceStart::Normal(None),
+        )
     }
     pub fn cancel_network(&self) -> Result<(), String> {
         if !self.is_remote() {
