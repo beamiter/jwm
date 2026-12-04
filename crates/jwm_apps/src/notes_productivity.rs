@@ -3,6 +3,7 @@ use super::{
     MAX_TEXT_BYTES,
     storage::{anchored, rename},
 };
+use crate::notes_scope::NotebookScope;
 use jwm_content_core::FileVersion;
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,6 +20,7 @@ pub(super) struct Notebook {
     pub root: PathBuf,
     pub identity: (u64, u64),
     directory: File,
+    scope: Option<NotebookScope>,
 }
 pub(super) struct Created {
     pub path: PathBuf,
@@ -29,13 +31,17 @@ pub(super) struct Created {
     root_identity: (u64, u64),
     parent: PathBuf,
     parent_identity: (u64, u64),
+    scope: Option<NotebookScope>,
 }
 impl Created {
     pub fn validate(&self) -> Result<(), String> {
         if FileVersion::from(&self.file.metadata().map_err(|e| e.to_string())?) != self.version {
             return Err("新笔记在载入期间已改变。".into());
         }
-        let named = super::search::open_member(&self.root, self.root_identity, &self.path)?;
+        let named = match &self.scope {
+            Some(scope) => super::search::open_scoped_member(scope, &self.path),
+            None => super::search::open_member(&self.root, self.root_identity, &self.path),
+        }?;
         if FileVersion::from(&named.metadata().map_err(|e| e.to_string())?) != self.version {
             return Err("新笔记路径已被替换。".into());
         }
@@ -64,9 +70,21 @@ impl Notebook {
             root: root.into(),
             identity,
             directory,
+            scope: None,
+        })
+    }
+    pub fn scoped(scope: NotebookScope) -> Result<Self, String> {
+        Ok(Self {
+            root: scope.root().to_path_buf(),
+            identity: scope.identity(),
+            directory: scope.directory()?,
+            scope: Some(scope),
         })
     }
     fn folder(&self, name: Option<&str>, create: bool) -> Result<(File, PathBuf), String> {
+        if let Some(scope) = &self.scope {
+            scope.verify()?;
+        }
         let named = fs::metadata(&self.root).map_err(|e| e.to_string())?;
         if !named.is_dir() || FileVersion::from(&named).identity() != self.identity {
             return Err("笔记本目录已被替换。".into());
@@ -125,6 +143,7 @@ impl Notebook {
             parent: parent_path,
             parent_identity: FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?)
                 .identity(),
+            scope: self.scope.clone(),
         };
         entry.validate()?;
         Ok(entry)

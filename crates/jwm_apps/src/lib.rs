@@ -1,5 +1,6 @@
 //! Native JWM applications: Cairo/Pango scenes on X11 and Wayland software surfaces.
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -9,43 +10,94 @@ mod editor;
 mod find;
 mod host;
 pub mod notes;
+mod notes_scope;
 mod preview;
 mod theme;
 mod ui;
 pub mod viewer;
 
 pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
-    let mut paths = Vec::new();
-    let mut literal = false;
-    for argument in std::env::args_os().skip(1) {
-        if !literal && argument == "--" {
-            literal = true;
-            continue;
+    let launch = match parse_launch(notes, std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("{name}: {error}");
+            return ExitCode::FAILURE;
         }
-        if !literal && argument == "--version" {
-            println!("{name} {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    };
+    let Launch::Open { notebook, paths } = launch else {
+        match launch {
+            Launch::Version => println!("{name} {}", env!("CARGO_PKG_VERSION")),
+            Launch::Help if notes => println!(
+                "Usage: {name} [--] [FILE…]\n       {name} --notebook DIR [-- FILE]\nNative JWM notes and UTF-8 text editor"
+            ),
+            Launch::Help => println!("Usage: {name} [--] [FILE…]\nNative JWM image viewer"),
+            Launch::Open { .. } => unreachable!(),
         }
-        if !literal && (argument == "--help" || argument == "-h") {
-            println!(
-                "Usage: {name} [--] [FILE…]\nNative JWM {}",
-                if notes {
-                    "notes and UTF-8 text editor"
-                } else {
-                    "image viewer"
-                }
-            );
-            return ExitCode::SUCCESS;
-        }
-        paths.push(PathBuf::from(argument));
-    }
-    match host::run(id, notes, paths) {
+        return ExitCode::SUCCESS;
+    };
+    let result = (|| {
+        let scope = notebook
+            .as_deref()
+            .map(notes_scope::NotebookScope::open)
+            .transpose()?;
+        host::run(id, notes, paths, scope)
+    })();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{name}: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Open {
+        notebook: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    },
+    Help,
+    Version,
+}
+
+fn parse_launch(
+    notes: bool,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Launch, &'static str> {
+    let mut arguments = arguments.into_iter();
+    let mut paths = Vec::new();
+    let mut notebook = None;
+    let mut literal = false;
+    while let Some(argument) = arguments.next() {
+        if !literal && argument == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && argument == "--version" {
+            return Ok(Launch::Version);
+        }
+        if !literal && (argument == "--help" || argument == "-h") {
+            return Ok(Launch::Help);
+        }
+        if notes && !literal && argument == "--notebook" {
+            if notebook.is_some() {
+                return Err("specify --notebook only once");
+            }
+            notebook = Some(PathBuf::from(
+                arguments
+                    .next()
+                    .filter(|value| !value.is_empty() && value != "--")
+                    .ok_or("--notebook requires an existing directory")?,
+            ));
+            continue;
+        }
+        paths.push(PathBuf::from(argument));
+    }
+    if notebook.is_some() && paths.len() > 1 {
+        return Err("--notebook accepts at most one file");
+    }
+    Ok(Launch::Open { notebook, paths })
 }
 
 pub fn note_title(text: &str) -> String {
@@ -149,6 +201,52 @@ fn neighbors_from_until_cancelled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebook_option_is_explicit_and_preserves_literal_raw_paths() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = OsString::from_vec(b"\xff.md".to_vec());
+        let args = [
+            "--notebook".into(),
+            "research".into(),
+            "--".into(),
+            raw.clone(),
+        ];
+        assert_eq!(
+            parse_launch(true, args).unwrap(),
+            Launch::Open {
+                notebook: Some(PathBuf::from("research")),
+                paths: vec![PathBuf::from(raw)],
+            }
+        );
+        assert_eq!(
+            parse_launch(true, ["--".into(), "--notebook".into()]).unwrap(),
+            Launch::Open {
+                notebook: None,
+                paths: vec![PathBuf::from("--notebook")],
+            }
+        );
+        assert_eq!(
+            parse_launch(false, ["--notebook".into()]).unwrap(),
+            Launch::Open {
+                notebook: None,
+                paths: vec![PathBuf::from("--notebook")],
+            }
+        );
+        assert!(parse_launch(true, ["--notebook".into(), "--".into()]).is_err());
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--notebook".into(),
+                    "research".into(),
+                    "one".into(),
+                    "two".into()
+                ]
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn unicode_title_uses_first_nonempty_line_and_bounds_characters() {

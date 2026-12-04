@@ -48,6 +48,16 @@ come from the first nonempty line. Changes save after
 700 ms of inactivity, and before switching notes or closing. Search matches the
 full text. Delete moves a note to the system trash after confirmation.
 
+Run `jwm-notes --notebook DIR` to open an existing local directory as a managed
+notebook. To open a particular member, use `jwm-notes --notebook DIR -- FILE`.
+`FILE` may be relative to `DIR` or an absolute path within it. Notes checks the
+directory identity and accepts member paths through real directories. Each
+notebook has its own search, attachments, and history. Repeated launches of the
+same notebook use its Notes instance on the current display. If the notebook
+directory is replaced while editing, Notes keeps pending edits for recovery.
+Moving a scoped note to the trash requires a source directory controlled by
+the current user.
+
 Save As preserves an opened Markdown file’s extension and defaults new managed
 notes to `.md`. External plain text files default to `.txt`.
 

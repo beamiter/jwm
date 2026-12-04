@@ -1,5 +1,6 @@
 //! Persistent FTS5 candidates with source reconciliation and opened-path witnesses.
 use super::{MAX_TEXT_BYTES, read_limited};
+use crate::notes_scope::{NotebookScope, descriptor_path};
 use jwm_content_core::FileVersion;
 use jwm_knowledge::markdown::{tags, valid_tag};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -132,10 +133,45 @@ fn check_root(root: &Path, identity: (u64, u64)) -> Result<(), String> {
 /// Open only normal descendants of the selected directory, without following
 /// intermediate or final symlinks. Callers retain this descriptor while reading.
 pub(super) fn open_member(root: &Path, identity: (u64, u64), path: &Path) -> Result<File, String> {
+    open_member_from(root, identity, path, directory(root)?)
+}
+
+pub(super) fn open_scoped_member(scope: &NotebookScope, path: &Path) -> Result<File, String> {
+    let path = scope.member_path(path)?;
+    let name = path.file_name().ok_or("笔记文件名无效。")?;
+    let parent = scope.member_parent(&path)?;
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(descriptor_path(&parent).join(name))
+        .map_err(|error| error.to_string())?;
+    let metadata = pinned.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("请选择笔记本内的普通文本文件。".into());
+    }
+    let file = File::open(descriptor_path(&pinned)).map_err(|error| error.to_string())?;
+    let current = scope.member_parent(&path)?;
+    let named = fs::symlink_metadata(descriptor_path(&current).join(name))
+        .map_err(|error| error.to_string())?;
+    if !named.is_file()
+        || FileVersion::from(&named) != FileVersion::from(&metadata)
+        || FileVersion::from(&file.metadata().map_err(|error| error.to_string())?)
+            != FileVersion::from(&metadata)
+    {
+        return Err("笔记路径已更改或被替换。".into());
+    }
+    Ok(file)
+}
+
+fn open_member_from(
+    root: &Path,
+    identity: (u64, u64),
+    path: &Path,
+    mut parent: File,
+) -> Result<File, String> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| "搜索结果超出笔记目录。")?;
-    let mut parent = directory(root)?;
     if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
         return Err("搜索结果所属目录已被替换。".into());
     }
@@ -236,8 +272,17 @@ fn read_note(path: &Path, expected: &fs::Metadata) -> Result<Option<String>, Str
 }
 
 pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result<Snapshot, String> {
+    direct_in(root, None, query, cancelled)
+}
+
+pub(super) fn direct_in(
+    root: &Path,
+    scope: Option<&NotebookScope>,
+    query: &str,
+    cancelled: &AtomicBool,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
-    let opened = directory(root)?;
+    let opened = scope.map_or_else(|| directory(root), NotebookScope::directory)?;
     let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
     let mut snapshot = Snapshot::empty(identity);
     let mut rows = Vec::new();
@@ -280,6 +325,9 @@ pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result
         })
         .collect();
     snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    if let Some(scope) = scope {
+        scope.verify()?;
+    }
     Ok(snapshot)
 }
 
@@ -292,6 +340,7 @@ pub(super) fn cache_path(root: &Path, cache: &Path) -> PathBuf {
 
 fn indexed(
     root: &Path,
+    explicit_scope: Option<&NotebookScope>,
     cache: &Path,
     query: &str,
     cancelled: Arc<AtomicBool>,
@@ -353,7 +402,7 @@ fn indexed(
     connection
         .progress_handler(1000, Some(move || interrupt.load(Ordering::Relaxed)))
         .map_err(|e| e.to_string())?;
-    let opened = directory(root)?;
+    let opened = explicit_scope.map_or_else(|| directory(root), NotebookScope::directory)?;
     let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
     let mut snapshot = Snapshot::empty(identity);
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
@@ -522,6 +571,9 @@ fn indexed(
     drop(rows);
     drop(statement);
     check_root(root, identity)?;
+    if let Some(scope) = explicit_scope {
+        scope.verify()?;
+    }
     if cancelled.load(Ordering::Relaxed) {
         return Err("搜索已取消。".into());
     }
@@ -536,11 +588,21 @@ pub(super) fn scan(
     query: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Snapshot, String> {
+    scan_in(root, None, cache, query, cancelled)
+}
+
+pub(super) fn scan_in(
+    root: &Path,
+    scope: Option<&NotebookScope>,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
-    let mut result = match indexed(root, cache, query, cancelled.clone()) {
+    let mut result = match indexed(root, scope, cache, query, cancelled.clone()) {
         Ok(snapshot) => Ok(snapshot),
         Err(error) if !cancelled.load(Ordering::Relaxed) => {
-            direct(root, query, &cancelled).map(|mut snapshot| {
+            direct_in(root, scope, query, &cancelled).map(|mut snapshot| {
                 snapshot.index_error = Some(error);
                 snapshot
             })

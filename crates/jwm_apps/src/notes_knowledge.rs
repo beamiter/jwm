@@ -1,5 +1,6 @@
 //! The bounded, derived knowledge index for a managed Notes notebook.
 use super::{MAX_TEXT_BYTES, read_limited};
+use crate::notes_scope::NotebookScope;
 use jwm_content_core::FileVersion;
 use jwm_knowledge::markdown::{document_id, links, new_id, valid_id};
 use std::{
@@ -35,11 +36,23 @@ impl Index {
     }
 
     pub fn refresh(root: &Path, cancelled: impl Fn() -> bool) -> Result<Self, String> {
-        let root_file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root)
-            .map_err(|e| e.to_string())?;
+        Self::refresh_in(root, None, cancelled)
+    }
+
+    pub fn refresh_in(
+        root: &Path,
+        scope: Option<&NotebookScope>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        let root_file = if let Some(scope) = scope {
+            scope.directory()?
+        } else {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(root)
+                .map_err(|e| e.to_string())?
+        };
         let anchored_root = PathBuf::from(format!("/proc/self/fd/{}", root_file.as_raw_fd()));
         let cached = Self::load_cache(&anchored_root);
         let mut reused = 0;
@@ -161,6 +174,9 @@ impl Index {
         }
         if cancelled() {
             return Err("知识索引已取消。".into());
+        }
+        if let Some(scope) = scope {
+            scope.verify()?;
         }
         let index = Self { entries };
         index.persist(&anchored_root, reused)?;
@@ -289,9 +305,16 @@ impl Index {
         Ok(entry.path.clone())
     }
 
-    pub fn open(&self, id: &str) -> Result<(super::TextFile, String), String> {
+    pub fn open(
+        &self,
+        id: &str,
+        scope: Option<&NotebookScope>,
+    ) -> Result<(super::TextFile, String), String> {
         let path = self.resolve(id)?;
-        let (document, text) = super::TextFile::load(gio::File::for_path(path))?;
+        let (document, text) = match scope {
+            Some(scope) => super::Notes::load_scoped_member(scope, &path, None)?,
+            None => super::TextFile::load(gio::File::for_path(path))?,
+        };
         let entry = self
             .entries
             .iter()

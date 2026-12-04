@@ -187,7 +187,20 @@ impl App {
         } else {
             Document::Image(Box::new(Viewer::new(paths)))
         };
-        Ok(Self {
+        Ok(Self::with_document(document))
+    }
+
+    pub(crate) fn new_scoped(
+        scope: crate::notes_scope::NotebookScope,
+        path: Option<PathBuf>,
+        expected: Option<[u8; 56]>,
+    ) -> Result<Self, String> {
+        let notes = Notes::new_scoped(scope, path, expected)?;
+        Ok(Self::with_document(Document::Notes(Box::new(notes))))
+    }
+
+    fn with_document(document: Document) -> Self {
+        Self {
             document,
             effects: vec![],
             dialog: None,
@@ -205,7 +218,7 @@ impl App {
             focused: true,
             caret: true,
             next_blink: Instant::now() + Duration::from_millis(500),
-        })
+        }
     }
     pub fn title(&self) -> String {
         match &self.document {

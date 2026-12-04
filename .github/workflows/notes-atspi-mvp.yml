@@ -11,6 +11,7 @@ on:
       - 'crates/jwm_content_core/**'
       - 'crates/jwm_content_image/**'
       - 'crates/jwm_content_metadata/**'
+      - 'crates/jwm_file_core/**'
       - 'crates/jwm_ipc_client/**'
       - 'crates/jwm_ipc_transport/**'
 
