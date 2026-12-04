@@ -290,6 +290,7 @@ dependencies = [
  "jwm_content_core",
  "jwm_content_metadata",
  "jwm_file_core",
+ "jwm_markdown",
  "jwm_pdf",
  "libc",
  "rusqlite",

@@ -29,3 +29,24 @@ WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.kind=5 AND s.folded I
 INSERT INTO research_pdf_pages (document_id,page,plain)
 SELECT d.id,p.page,p.plain FROM docs d JOIN research_stage_pages p ON d.relative=p.relative
 WHERE d.root_id=(SELECT id FROM research_stage_root);
+
+DELETE FROM research_reference_sets WHERE document_id IN (
+    SELECT d.id FROM docs d JOIN research_stage s ON d.relative=s.relative
+    WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.folded IS NOT NULL
+);
+
+INSERT INTO research_reference_sets (document_id,extractor_version,file_version,payload_bytes)
+SELECT d.id,r.reference_extractor,d.version,s.reference_bytes
+FROM research_stage_root r JOIN docs d ON d.root_id=r.id
+JOIN research_stage s ON d.relative=s.relative WHERE s.reference_bytes IS NOT NULL;
+
+INSERT INTO research_references (document_id,kind,target,byte_start,byte_end)
+SELECT d.id,s.kind,s.target,s.byte_start,s.byte_end FROM docs d
+JOIN research_stage_references s ON d.relative=s.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root);
+
+INSERT INTO research_reference_roots (root_id,generation,extractor_version)
+SELECT r.id,r.generation,s.reference_extractor
+FROM roots r JOIN research_stage_root s ON r.id=s.id WHERE true
+ON CONFLICT(root_id) DO UPDATE SET
+    generation=excluded.generation,extractor_version=excluded.extractor_version;

@@ -12,6 +12,7 @@ publish = false
 jwm_content_core = { path = "../jwm_content_core" }
 jwm_content_metadata = { path = "../jwm_content_metadata" }
 jwm_file_core = { path = "../jwm_file_core" }
+jwm_markdown = { path = "../jwm_markdown" }
 jwm_pdf = { path = "../jwm_pdf" }
 libc = "=0.2.191"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

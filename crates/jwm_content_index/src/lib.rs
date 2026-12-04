@@ -3,6 +3,7 @@
 
 mod extract;
 pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
+pub use jwm_markdown::references::Kind as ReferenceKind;
 
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexEntry, PreviewSource, WalkOptions, check_index_root,
@@ -16,6 +17,7 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
     io,
+    ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -34,6 +36,9 @@ const MAX_RESEARCH_BYTES: usize = 512 * 1024 * 1024;
 pub const SEARCH_RESULT_LIMIT: usize = 120;
 pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
 pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
+pub const REFERENCE_SEARCH_LIMIT: usize = 256;
+pub const REFERENCE_TARGET_LIMIT: usize = 1024;
+const REFERENCE_EXTRACTOR_REVISION: i64 = 1;
 const INDEX_LIMIT: WalkOptions = WalkOptions {
     entries: 8192,
     directories: 512,
@@ -211,6 +216,29 @@ pub struct IndexedPdfPage {
     pub text: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReferenceSearchHit {
+    pub hit: Hit,
+    pub kind: ReferenceKind,
+    pub id: String,
+    pub range: Range<usize>,
+}
+
+fn reference_kind_sql(kind: ReferenceKind) -> i64 {
+    match kind {
+        ReferenceKind::Excerpt => 1,
+        ReferenceKind::Note => 2,
+    }
+}
+
+fn reference_kind_from_sql(kind: i64) -> rusqlite::Result<ReferenceKind> {
+    match kind {
+        1 => Ok(ReferenceKind::Excerpt),
+        2 => Ok(ReferenceKind::Note),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Search {
     pub hits: Vec<Hit>,
@@ -284,6 +312,21 @@ struct ResearchPayload {
     enriched: bool,
     coverage: Option<PdfCoverage>,
     pages: Vec<extract::pdf::PdfPage>,
+    references: Option<Vec<StoredReference>>,
+}
+
+struct StoredReference {
+    kind: ReferenceKind,
+    id: String,
+    range: Range<usize>,
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
 }
 
 impl ResearchPayload {
@@ -293,6 +336,7 @@ impl ResearchPayload {
         source: PreviewSource,
         cancel: &Cancellation,
     ) -> Option<Self> {
+        let file_bytes = source.version().byte_len();
         let (fields, coverage, pages) = if kind == Kind::Pdf {
             match extract::pdf_extract(source, cancel) {
                 Ok(pdf) => {
@@ -329,6 +373,23 @@ impl ResearchPayload {
             }
             (fields, None, Vec::new())
         };
+        let references = is_markdown(relative).then(|| {
+            let body = &fields.body;
+            // A cutoff must not turn a partial line into a complete Markdown reference.
+            let source = if body.len() as u64 == file_bytes {
+                body.as_str()
+            } else {
+                &body[..body.rfind('\n').map_or(0, |offset| offset + 1)]
+            };
+            jwm_markdown::references::links(source)
+                .into_iter()
+                .map(|link| StoredReference {
+                    kind: link.kind,
+                    id: link.id.into(),
+                    range: link.range,
+                })
+                .collect()
+        });
         let (title, detail, folded, enriched) = search_fields(relative, fields);
         Some(Self {
             title,
@@ -337,6 +398,7 @@ impl ResearchPayload {
             enriched,
             coverage,
             pages,
+            references,
         })
     }
 }
@@ -345,6 +407,7 @@ struct ResearchStage<'conn> {
     previous: Statement<'conn>,
     write: Statement<'conn>,
     write_page: Statement<'conn>,
+    write_reference: Statement<'conn>,
     eligible: usize,
     bytes: usize,
     summary: Scan,
@@ -355,18 +418,26 @@ impl<'conn> ResearchStage<'conn> {
         Ok(Self {
             previous: db.prepare(
                 "SELECT length(CAST(d.title AS BLOB)) + length(CAST(d.detail AS BLOB))
-                        + length(CAST(d.folded AS BLOB)) + length(d.relative) + COALESCE(p.text_bytes, 0),
+                        + length(CAST(d.folded AS BLOB)) + length(d.relative)
+                        + COALESCE(p.text_bytes, 0) + COALESCE(rs.payload_bytes, 0),
                         p.page_count,p.examined_pages,p.text_pages,p.truncated
                  FROM docs d LEFT JOIN research_pdf p ON p.document_id=d.id
+                 LEFT JOIN research_reference_sets rs ON rs.document_id=d.id
+                      AND rs.file_version=d.version AND rs.extractor_version=?
                  WHERE d.root_id=? AND d.relative=? AND d.version=? AND d.kind=? AND d.enriched=1
-                 AND (d.kind!=5 OR p.page_count IS NOT NULL)",
+                 AND (d.kind!=5 OR p.page_count IS NOT NULL)
+                 AND (?=0 OR rs.document_id IS NOT NULL)",
             )?,
             write: db.prepare(
                 "INSERT INTO research_stage(relative,parent,item,version,kind,title,detail,folded,enriched,
-                   page_count,examined_pages,text_pages,pdf_truncated,pdf_bytes)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   page_count,examined_pages,text_pages,pdf_truncated,pdf_bytes,reference_bytes)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?,
             write_page: db.prepare("INSERT INTO research_stage_pages(relative,page,plain) VALUES (?,?,?)")?,
+            write_reference: db.prepare(
+                "INSERT INTO research_stage_references(relative,kind,target,byte_start,byte_end)
+                 VALUES (?,?,?,?,?)",
+            )?,
             eligible: 0,
             bytes: 0,
             summary: Scan::default(),
@@ -410,7 +481,14 @@ impl<'conn> ResearchStage<'conn> {
         let previous = self
             .previous
             .query_row(
-                params![snapshot.id, relative, version.as_slice(), kind as i64],
+                params![
+                    REFERENCE_EXTRACTOR_REVISION,
+                    snapshot.id,
+                    relative,
+                    version.as_slice(),
+                    kind as i64,
+                    is_markdown(entry.relative),
+                ],
                 |row| {
                     Ok((
                         row.get::<_, u32>(0)? as usize,
@@ -441,6 +519,7 @@ impl<'conn> ResearchStage<'conn> {
             return Ok(());
         }
         let mut pdf_bytes = 0;
+        let mut reference_bytes = None;
         let coverage = if let Some((bytes, coverage)) = previous {
             self.bytes += bytes;
             self.summary.reused += 1;
@@ -451,11 +530,19 @@ impl<'conn> ResearchStage<'conn> {
                 .iter()
                 .map(|page| page.text.len())
                 .sum::<usize>();
+            reference_bytes = payload.references.as_ref().map(|references| {
+                // Charge the stamp and fixed-size fields as well as each target.
+                72 + references
+                    .iter()
+                    .map(|entry| entry.id.len() + 32)
+                    .sum::<usize>()
+            });
             self.bytes += payload.title.len()
                 + payload.detail.len()
                 + payload.folded.len()
                 + relative.len()
-                + pdf_bytes;
+                + pdf_bytes
+                + reference_bytes.unwrap_or(0);
             payload.coverage
         } else {
             unreachable!("a verified research entry has a prior or staged payload");
@@ -499,12 +586,23 @@ impl<'conn> ResearchStage<'conn> {
             text_pages,
             truncated,
             pdf_bytes as i64,
+            reference_bytes.map(|bytes| bytes as i64),
         ])?;
         if let Some(payload) = payload {
             for page in payload.pages {
                 cancel.check()?;
                 self.write_page
                     .execute(params![relative, page.page, page.text])?;
+            }
+            for entry in payload.references.into_iter().flatten() {
+                cancel.check()?;
+                self.write_reference.execute(params![
+                    relative,
+                    reference_kind_sql(entry.kind),
+                    entry.id,
+                    entry.range.start as u32,
+                    entry.range.end as u32,
+                ])?;
             }
         }
         self.summary.indexed += 1;
@@ -711,6 +809,7 @@ impl Store {
         // Staging is private to this connection and disposable after either outcome.
         let _ = self.0.execute_batch(
             "DROP TABLE temp.research_stage_pages;
+             DROP TABLE temp.research_stage_references;
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
@@ -769,8 +868,8 @@ impl Store {
             return Err("Content index authorization or generation changed".into());
         }
         tx.execute(
-            "INSERT INTO research_stage_root(id) VALUES (?)",
-            [snapshot.id],
+            "INSERT INTO research_stage_root(id,reference_extractor) VALUES (?,?)",
+            params![snapshot.id, REFERENCE_EXTRACTOR_REVISION],
         )?;
         tx.execute_batch(include_str!("research-publish.sql"))?;
         check_index_root(&snapshot.root.path, snapshot.root.identity)?;
@@ -1005,12 +1104,7 @@ impl Store {
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err("Invalid content search page size".into());
         }
-        let current = || -> Result<bool> {
-            Ok(scope.is_indexed()
-                && validate_root(&scope.root).is_ok()
-                && self.scope_at(&scope.root.path)?.as_ref() == Some(scope))
-        };
-        if !current()? {
+        if !self.scope_current(scope)? {
             return Ok(None);
         }
         let after = after_relative.map(|relative| (scope.root.path.as_path(), relative));
@@ -1022,7 +1116,7 @@ impl Store {
             limit,
             research,
         )?;
-        if !current()? {
+        if !self.scope_current(scope)? {
             return Ok(None);
         }
         Ok(Some(Search {
@@ -1030,6 +1124,102 @@ impl Store {
             has_more,
             roots: vec![scope.root.clone()],
         }))
+    }
+
+    fn scope_current(&self, scope: &Scope) -> Result<bool> {
+        Ok(scope.is_indexed()
+            && validate_root(&scope.root).is_ok()
+            && self.scope_at(&scope.root.path)?.as_ref() == Some(scope))
+    }
+
+    /// Fetch authored reference occurrences from one exact research generation.
+    /// Each range addresses original Markdown UTF-8 bytes for the returned hit.
+    /// Use `confirm` before using those offsets in a live file. `None` means the
+    /// scope expired or needs a research rebuild to supply this extractor's rows.
+    /// The caller can request one extra row to detect truncation.
+    pub fn research_references(
+        &self,
+        scope: &Scope,
+        note_id: Option<&str>,
+        excerpt_ids: &[&str],
+        limit: usize,
+    ) -> Result<Option<Vec<ReferenceSearchHit>>> {
+        if !(1..=REFERENCE_SEARCH_LIMIT).contains(&limit)
+            || excerpt_ids.len() > REFERENCE_TARGET_LIMIT
+            || note_id
+                .into_iter()
+                .chain(excerpt_ids.iter().copied())
+                .any(|id| !jwm_markdown::references::valid_id(id))
+        {
+            return Err("Invalid research reference query".into());
+        }
+        if !self.scope_current(scope)? {
+            return Ok(None);
+        }
+        let current_extractor: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM research_reference_roots
+             WHERE root_id=? AND generation=? AND extractor_version=?)",
+            params![scope.id, scope.generation, REFERENCE_EXTRACTOR_REVISION],
+            |row| row.get(0),
+        )?;
+        if !current_extractor {
+            return Ok(None);
+        }
+        if note_id.is_none() && excerpt_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut sql = String::from(
+            "SELECT r.id,r.incarnation,r.generation,r.path,r.identity,d.relative,
+                    d.parent,d.item,d.version,d.kind,d.title,d.detail,d.id,
+                    ref.kind,ref.target,ref.byte_start,ref.byte_end
+             FROM research_references ref
+             JOIN research_reference_sets rs ON rs.document_id=ref.document_id
+             JOIN docs d ON d.id=rs.document_id AND d.version=rs.file_version
+             JOIN roots r ON r.id=d.root_id
+             WHERE r.id=? AND r.incarnation=? AND r.generation=? AND rs.extractor_version=?
+               AND d.kind=? AND ((ref.kind=? AND ref.target=?)",
+        );
+        let mut args = vec![
+            Value::Integer(scope.id),
+            Value::Blob(scope.incarnation.to_vec()),
+            Value::Integer(scope.generation),
+            Value::Integer(REFERENCE_EXTRACTOR_REVISION),
+            Value::Integer(Kind::Note as i64),
+            Value::Integer(reference_kind_sql(ReferenceKind::Note)),
+            note_id.map_or(Value::Null, |id| Value::Text(id.into())),
+        ];
+        if !excerpt_ids.is_empty() {
+            sql.push_str(" OR (ref.kind=? AND ref.target IN (");
+            args.push(Value::Integer(reference_kind_sql(ReferenceKind::Excerpt)));
+            for (position, id) in excerpt_ids.iter().enumerate() {
+                if position > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                args.push(Value::Text((*id).into()));
+            }
+            sql.push_str("))");
+        }
+        sql.push_str(
+            ") ORDER BY d.relative,ref.byte_start,ref.byte_end,ref.kind,ref.target LIMIT ?",
+        );
+        args.push(Value::Integer(limit as i64));
+        let hits = self
+            .0
+            .prepare(&sql)?
+            .query_map(params_from_iter(args), |row| {
+                Ok(ReferenceSearchHit {
+                    hit: hit(row)?,
+                    kind: reference_kind_from_sql(row.get(13)?)?,
+                    id: row.get(14)?,
+                    range: (row.get::<_, u32>(15)? as usize)..(row.get::<_, u32>(16)? as usize),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if !self.scope_current(scope)? {
+            return Ok(None);
+        }
+        Ok(Some(hits))
     }
 
     fn search_hits(
@@ -1116,25 +1306,7 @@ impl Store {
         args.push(Value::Integer((limit + 1) as i64));
         let mut stmt = self.0.prepare(&sql)?;
         let mut hits = stmt
-            .query_map(params_from_iter(args), |row| {
-                let kind = Kind::from_sql(row.get(9)?)?;
-                Ok(Hit {
-                    scope: scope(row)?,
-                    document_id: row.get(12)?,
-                    relative: path(row, 5)?,
-                    parent: identity(bytes(row, 6)?),
-                    item: identity(bytes(row, 7)?),
-                    version: bytes(row, 8)?,
-                    kind,
-                    title: row.get(10)?,
-                    detail: row.get(11)?,
-                    pdf_coverage: if kind == Kind::Pdf {
-                        Some(pdf_coverage(row, 13)?)
-                    } else {
-                        None
-                    },
-                })
-            })?
+            .query_map(params_from_iter(args), hit)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = hits.len() > limit;
         hits.truncate(limit);
@@ -1224,6 +1396,26 @@ fn scope(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scope> {
         root: Root {
             path: path(row, 3)?,
             identity: identity(bytes(row, 4)?),
+        },
+    })
+}
+
+fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    let kind = Kind::from_sql(row.get(9)?)?;
+    Ok(Hit {
+        scope: scope(row)?,
+        document_id: row.get(12)?,
+        relative: path(row, 5)?,
+        parent: identity(bytes(row, 6)?),
+        item: identity(bytes(row, 7)?),
+        version: bytes(row, 8)?,
+        kind,
+        title: row.get(10)?,
+        detail: row.get(11)?,
+        pdf_coverage: if kind == Kind::Pdf {
+            Some(pdf_coverage(row, 13)?)
+        } else {
+            None
         },
     })
 }

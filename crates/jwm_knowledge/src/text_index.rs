@@ -1,5 +1,7 @@
 //! Rebuildable text and PDF catalogs for authorized knowledge roots.
 
+mod backlinks;
+
 use crate::{
     local_source,
     store::{Root, SpaceId, Store, StoreError},
@@ -23,6 +25,7 @@ use std::{
     time::SystemTime,
 };
 
+pub use backlinks::{Backlink, BacklinkContext, BacklinkPage};
 pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
 
 #[derive(Debug)]
@@ -721,6 +724,202 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn backlinks_show_verified_context_and_respect_space_and_revision() {
+        let fixture = Fixture::new();
+        let sources = fixture.0.join("sources");
+        let notebooks = fixture.0.join("notebooks");
+        let nested = notebooks.join("nested");
+        let unrelated = fixture.0.join("unrelated");
+        for root in [&sources, &nested, &unrelated] {
+            fs::create_dir_all(root).unwrap();
+        }
+        let notes_id = "0123456789abcdef0123456789abcdef";
+        let excerpt_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let source = sources.join("source.md");
+        fs::write(
+            &source,
+            markdown::with_identity("Source evidence", notes_id),
+        )
+        .unwrap();
+
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let research = store.create_space("Research").unwrap();
+        let unrelated_space = store.create_space("Unrelated").unwrap();
+        for root in [&sources, &notebooks, &nested] {
+            attach_root(&mut store, research, root).unwrap();
+        }
+        for root in [&sources, &unrelated] {
+            attach_root(&mut store, unrelated_space, root).unwrap();
+        }
+        let cancel = Cancellation::default();
+        for (space, request_id) in [(research, excerpt_id), (unrelated_space, other_id)] {
+            let open = register_text(&mut store, space, &sources, Path::new("source.md"), &cancel)
+                .unwrap();
+            capture_selection(
+                &mut store,
+                space,
+                &open,
+                CaptureSelection {
+                    request_id,
+                    range: 0..6,
+                    comment: "",
+                    markdown_hint: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let excerpt = markdown::excerpt_reference(excerpt_id).unwrap();
+        let private = markdown::excerpt_reference(other_id).unwrap();
+        let note = markdown::link(notes_id, None, "原资料");
+        let cited_path = nested.join("citing 笔记.md");
+        fs::write(
+            &cited_path,
+            format!("# Citing note\n\n上文 {excerpt} 下文\n\n{note}\n\n{private}\n\n~~~\n{excerpt}\n~~~\n"),
+        )
+        .unwrap();
+        fs::write(unrelated.join("isolated.md"), &excerpt).unwrap();
+        fs::write(notebooks.join("plain.txt"), &excerpt).unwrap();
+
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        for (space, root) in [
+            (research, &notebooks),
+            (research, &nested),
+            (unrelated_space, &unrelated),
+        ] {
+            let root = store
+                .roots(space)
+                .unwrap()
+                .into_iter()
+                .find(|saved| &saved.path == root)
+                .unwrap();
+            index.rebuild(&store, space, &root, &cancel).unwrap();
+        }
+        let backlinks = index
+            .backlinks(&store, research, notes_id, &cancel)
+            .unwrap();
+        assert_eq!(backlinks.hits.len(), 2);
+        assert_eq!(backlinks.unindexed_roots, 1);
+        assert!(backlinks.hits.iter().all(|hit| hit.path() == cited_path));
+        let context = index
+            .backlink_context(&store, research, notes_id, &backlinks.hits[0], &cancel)
+            .unwrap();
+        assert_eq!(context.line, 3);
+        assert_eq!(&context.text[context.selection], excerpt);
+        assert!(context.text.contains("上文") && context.text.contains("下文"));
+        assert!(matches!(
+            index.backlink_context(
+                &store,
+                unrelated_space,
+                notes_id,
+                &backlinks.hits[0],
+                &cancel
+            ),
+            Err(TextIndexError::RootNotAuthorized)
+        ));
+        assert!(
+            index
+                .backlinks(&store, unrelated_space, notes_id, &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        fs::write(&cited_path, "The citation was removed.").unwrap();
+        assert!(matches!(
+            index.backlink_context(&store, research, notes_id, &backlinks.hits[0], &cancel),
+            Err(TextIndexError::HitExpired)
+        ));
+        store.revoke_root(research, &notebooks).unwrap();
+        store.revoke_root(research, &nested).unwrap();
+        assert!(
+            index
+                .backlinks(&store, research, notes_id, &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        store.remove_document(research, notes_id).unwrap();
+        assert!(matches!(
+            index.backlinks(&store, research, notes_id, &cancel),
+            Err(TextIndexError::RootNotAuthorized)
+        ));
+    }
+
+    #[cfg(feature = "pdf-reader")]
+    #[test]
+    #[ignore = "requires installed Poppler PDF tools"]
+    fn backlinks_follow_saved_pdf_citations_when_the_source_is_offline() {
+        use crate::pdf_workspace::{self, PdfSelection};
+        use jwm_file_core::FileIdentity;
+
+        let fixture = Fixture::new();
+        let sources = fixture.0.join("sources");
+        fs::create_dir(&sources).unwrap();
+        let paper = sources.join("evidence.pdf");
+        fs::write(
+            &paper,
+            include_bytes!("../../jwm_pdf/tests/fixtures/layout.pdf"),
+        )
+        .unwrap();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Research").unwrap();
+        attach_root(&mut store, space, &sources).unwrap();
+        let cancel = Cancellation::default();
+        let metadata = paper.metadata().unwrap();
+        let opened = pdf_workspace::register_expected_pdf(
+            &mut store,
+            space,
+            &sources,
+            Path::new("evidence.pdf"),
+            FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let page = pdf_workspace::read_page(&mut store, &opened, 2, 360, &cancel).unwrap();
+        assert_eq!(page.text(), "Rotated evidence");
+        let capture = pdf_workspace::capture_selection(
+            &mut store,
+            space,
+            &page,
+            PdfSelection {
+                request_id: "cccccccccccccccccccccccccccccccc",
+                range: 0..page.text().len(),
+                comment: "Review this result in the design note.",
+            },
+        )
+        .unwrap();
+        let reference = markdown::excerpt_reference(&capture.id).unwrap();
+        let note = sources.join("design.md");
+        fs::write(
+            &note,
+            format!("# Design\n\nSee the PDF evidence {reference}.\n"),
+        )
+        .unwrap();
+        fs::rename(&paper, fixture.0.join("offline.pdf")).unwrap();
+
+        let index = TextIndex::at(&fixture.0.join("cache")).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let document = opened.document_id();
+        let matches = index.backlinks(&store, space, document, &cancel).unwrap();
+        assert_eq!(matches.hits.len(), 1);
+        let hit = &matches.hits[0];
+        assert_eq!(hit.path(), note);
+        let context = index
+            .backlink_context(&store, space, document, hit, &cancel)
+            .unwrap();
+        assert_eq!(context.line, 3);
+        assert_eq!(&context.text[context.selection], reference);
+        assert!(context.text.contains("See the PDF evidence"));
     }
 
     #[test]

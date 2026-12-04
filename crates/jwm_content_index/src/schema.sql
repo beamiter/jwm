@@ -34,6 +34,27 @@ CREATE TABLE IF NOT EXISTS research_pdf_pages (
     plain TEXT NOT NULL,
     PRIMARY KEY (document_id, page)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS research_reference_roots (
+    root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    extractor_version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_reference_sets (
+    document_id INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+    extractor_version INTEGER NOT NULL,
+    file_version BLOB NOT NULL,
+    payload_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_references (
+    document_id INTEGER NOT NULL REFERENCES research_reference_sets(document_id) ON DELETE CASCADE,
+    kind INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    byte_start INTEGER NOT NULL,
+    byte_end INTEGER NOT NULL,
+    PRIMARY KEY (document_id, byte_start, byte_end, kind, target)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS research_reference_target
+ON research_references(kind, target, document_id, byte_start);
 CREATE VIRTUAL TABLE IF NOT EXISTS content_terms USING fts5(
     folded, content='docs', content_rowid='id', tokenize='trigram case_sensitive 1'
 );

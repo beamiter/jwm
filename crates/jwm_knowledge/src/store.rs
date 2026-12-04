@@ -146,6 +146,13 @@ pub struct ExcerptRecord<Anchor> {
 pub type Excerpt = ExcerptRecord<TextAnchor>;
 pub type PdfExcerpt = ExcerptRecord<PdfAnchor>;
 
+#[cfg(feature = "text-index")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ReferenceTargets {
+    pub notes_id: Option<String>,
+    pub excerpts: Vec<String>,
+}
+
 pub struct Store(Connection);
 
 impl Store {
@@ -677,6 +684,37 @@ impl Store {
 
     pub fn pdf_excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<PdfExcerpt>> {
         self.excerpt_records(space, document, "pdf-page")
+    }
+
+    /// Resolve only the IDs available to a member of this space. The Notes
+    /// ID is an alias and can differ from the knowledge document's ID.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn reference_targets(
+        &self,
+        space: SpaceId,
+        document: &str,
+    ) -> Result<Option<ReferenceTargets>> {
+        let tx = self.0.unchecked_transaction()?;
+        let Some(notes_id) = tx
+            .query_row(
+                "SELECT d.notes_id FROM documents d JOIN space_documents sd ON sd.document_id=d.id
+                 WHERE sd.space_id=? AND d.id=?",
+                params![space.0, document],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let excerpts = tx
+            .prepare(
+                "SELECT e.id FROM versions v JOIN excerpts e ON e.version_id=v.id
+                 WHERE e.space_id=? AND v.document_id=? ORDER BY e.id",
+            )?
+            .query_map(params![space.0, document], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(Some(ReferenceTargets { notes_id, excerpts }))
     }
 
     fn excerpt_records<A: DeserializeOwned>(
