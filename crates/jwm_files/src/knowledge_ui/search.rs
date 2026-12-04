@@ -1,9 +1,15 @@
 //! Explicit space-local search and collection from verified text and PDF index hits.
 
+mod answers;
+#[cfg(test)]
+mod answers_tests;
 mod index_refresh;
 mod live_index;
 #[cfg(test)]
 mod paint_acceptance;
+mod semantic;
+#[cfg(test)]
+mod semantic_tests;
 
 use super::{Job, Pending, TabState, View, clear_rows, display_path, error_text, pdf, scroll};
 use crate::device_release;
@@ -11,6 +17,9 @@ use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::{
     local_source::LocalSourceError,
     pdf_workspace::{self, OpenPdfPage, PdfWorkspaceError},
+    semantic_index::{
+        HybridRequest, SemanticEvidence, SemanticIndex, SemanticPart, SemanticStatus,
+    },
     store::{Excerpt, PdfExcerpt, Root, SpaceId},
     text_index::{
         PdfCoverage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextPageRequest,
@@ -18,12 +27,13 @@ use jwm_knowledge::{
     },
     text_workspace::{self, OpenText, TextWorkspaceError},
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 #[derive(Clone, Default)]
 pub(super) struct Query {
     draft: String,
     pub(super) submitted: bool,
+    semantic: bool,
     session: Option<Arc<Session>>,
 }
 
@@ -31,6 +41,7 @@ impl PartialEq for Query {
     fn eq(&self, other: &Self) -> bool {
         self.draft == other.draft
             && self.submitted == other.submitted
+            && self.semantic == other.semantic
             && match (&self.session, &other.session) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -53,14 +64,27 @@ struct Session {
     /// Starting cursor for each page after the first, up to the displayed page.
     trail: Vec<TextSearchCursor>,
     expired: bool,
+    semantic: Option<Arc<SemanticPage>>,
+}
+
+struct SemanticPage {
+    status: SemanticStatus,
+    evidence: Vec<SemanticEvidence>,
 }
 
 enum OpenedHit {
-    Text(OpenText, Vec<Excerpt>),
-    Pdf(OpenPdfPage, Vec<PdfExcerpt>),
+    Text(OpenText, Vec<Excerpt>, Option<Range<usize>>),
+    Pdf(OpenPdfPage, Vec<PdfExcerpt>, Option<Range<usize>>),
 }
 
 impl Session {
+    fn evidence(&self, hit: &TextHit) -> Option<&SemanticEvidence> {
+        self.semantic.as_ref()?.evidence.iter().find(|evidence| {
+            evidence.hit().root() == hit.root()
+                && evidence.hit().relative_path() == hit.relative_path()
+        })
+    }
+
     fn cursor(&self, direction: Direction) -> Option<TextSearchCursor> {
         if self.expired {
             return None;
@@ -89,10 +113,13 @@ pub(super) struct Pane {
     next: gtk::Button,
     refresh: gtk::Button,
     collect: gtk::Button,
+    answer: gtk::Button,
+    suggest: gtk::Button,
     rebuild: gtk::Button,
     index_status: gtk::Label,
     index_refreshes: index_refresh::RefreshJobs,
     live_index: live_index::Ticker,
+    semantic: semantic::Controls,
     session: RefCell<Option<Arc<Session>>>,
 }
 
@@ -116,6 +143,8 @@ impl Pane {
         form.append(&entry);
         form.append(&submit);
         document_column.append(&form);
+        let semantic = semantic::Controls::new();
+        document_column.append(semantic.widget());
 
         let results = gtk::ListBox::new();
         results.set_widget_name("jwm-knowledge-search-results");
@@ -145,11 +174,19 @@ impl Pane {
         pages.set_visible(false);
         let collect = gtk::Button::with_label("收藏并阅读");
         collect.set_widget_name("jwm-knowledge-search-collect");
+        let answer = gtk::Button::with_label("从资料回答");
+        answer.set_widget_name("jwm-knowledge-search-answer");
+        let suggest = gtk::Button::with_label("建议标签与摘要");
+        suggest.set_widget_name("jwm-knowledge-search-suggest");
+        let evidence_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        evidence_actions.append(&answer);
+        evidence_actions.append(&suggest);
         let search_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         search_page.append(&summary);
         search_page.append(&results_scroll);
         search_page.append(&pages);
         search_page.append(&collect);
+        search_page.append(&evidence_actions);
         let display = gtk::Stack::builder()
             .hhomogeneous(false)
             .vhomogeneous(false)
@@ -181,23 +218,26 @@ impl Pane {
             next,
             refresh,
             collect,
+            answer,
+            suggest,
             rebuild,
             index_status,
             index_refreshes: index_refresh::RefreshJobs::default(),
             live_index: live_index::Ticker::default(),
+            semantic,
             session: RefCell::default(),
         }
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
+        self.semantic.connect(view);
         let weak = Rc::downgrade(view);
         self.entry.connect_changed(move |entry| {
             if let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
                 && let Some(state) = view.update(|state| {
-                    state.query = Query {
-                        draft: entry.text().to_string(),
-                        ..Query::default()
-                    };
+                    state.query.draft = entry.text().to_string();
+                    state.query.submitted = false;
+                    state.query.session = None;
                 })
             {
                 let searching = matches!(*view.pending.borrow(), Some(Pending::Search(_)));
@@ -257,6 +297,14 @@ impl Pane {
                 view.collect_search_hit(row.index());
             }
         });
+        for (button, suggestions) in [(&self.answer, false), (&self.suggest, true)] {
+            let weak = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.open_evidence_answer(suggestions);
+                }
+            });
+        }
         let weak = Rc::downgrade(view);
         self.rebuild.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -300,6 +348,12 @@ impl Pane {
         self.rebuild
             .set_sensitive(space && selected_root && self.index_refreshes.idle());
         let session = self.session.borrow();
+        let available = session
+            .as_ref()
+            .is_some_and(|session| !session.expired && !session.page.search.hits.is_empty());
+        self.answer.set_sensitive(space && available);
+        self.suggest
+            .set_sensitive(space && available && self.results.selected_row().is_some());
         self.previous.set_sensitive(
             space
                 && session
@@ -318,6 +372,14 @@ impl Pane {
 
     pub(super) fn clear_index_status(&self) {
         self.index_status.set_text("");
+    }
+
+    pub(super) fn sync_semantic_scope(&self, query: &Query, scope: Option<SpaceId>) {
+        self.semantic.sync(query.semantic, scope);
+    }
+
+    pub(super) fn cancel_semantic_build(&self) {
+        self.semantic.cancel();
     }
 
     fn set_summary(&self, message: &str) {
@@ -349,7 +411,7 @@ impl Pane {
         if different_page {
             clear_rows(&self.results);
             for hit in &search.hits {
-                self.results.append(&hit_row(hit));
+                self.results.append(&hit_row(hit, session.evidence(hit)));
             }
             let adjustment = self.results_scroll.vadjustment();
             adjustment.set_value(adjustment.lower());
@@ -380,6 +442,27 @@ impl Pane {
         } else {
             format!("{} 个命中。{coverage}。", search.hits.len())
         };
+        if let Some(semantic) = &session.semantic {
+            let note = match &semantic.status {
+                SemanticStatus::Ready(coverage) => {
+                    let partial = if coverage.partial {
+                        "，覆盖部分资料"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "混合检索 · {} · {} 份资料 / {} 个片段{partial}。",
+                        coverage.model, coverage.embedded_documents, coverage.chunks
+                    )
+                }
+                SemanticStatus::NeedsIndex => "语义索引待构建或刷新。已显示词法结果。".into(),
+                SemanticStatus::Unavailable => "本机嵌入模型暂不可用。已显示词法结果。".into(),
+                SemanticStatus::Disabled => String::new(),
+            };
+            if !note.is_empty() {
+                summary = format!("{note} {summary}");
+            }
+        }
         let mut roots = Vec::new();
         for (excluded, reason) in [
             (&search.unindexed_roots, "尚未索引"),
@@ -403,6 +486,72 @@ impl Pane {
 }
 
 impl View {
+    fn open_evidence_answer(self: &Rc<Self>, suggestions: bool) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current() else { return };
+        let Some(session) = state.query.session.filter(|session| {
+            state.space == Some(session.space)
+                && !session.expired
+                && !session.page.search.hits.is_empty()
+        }) else {
+            return;
+        };
+        let request = if suggestions {
+            let Some(hit) = self
+                .search
+                .results
+                .selected_row()
+                .and_then(|row| self.search.hit(row.index()))
+            else {
+                return;
+            };
+            answers::Request::Suggest(Box::new(hit))
+        } else {
+            answers::Request::Answer
+        };
+        answers::open(self, session, state.query.draft.trim().to_owned(), request);
+    }
+
+    fn set_semantic_search(self: &Rc<Self>, active: bool) {
+        let Some(current) = self.current() else {
+            return;
+        };
+        let searching = matches!(*self.pending.borrow(), Some(Pending::Search(_)));
+        if self.pending.borrow().is_some() && !searching {
+            self.search
+                .sync_semantic_scope(&current.query, current.space);
+            return;
+        }
+        if searching {
+            self.cancel();
+        }
+        if let Some(state) = self.update(|state| {
+            state.query.semantic = active;
+            state.query.session = None;
+        }) {
+            self.search.sync_semantic_scope(&state.query, state.space);
+            if state.query.submitted {
+                self.search_documents(state);
+            } else {
+                self.search.prepare(&state.query);
+                self.sync_controls();
+            }
+        }
+    }
+
+    fn semantic_index_ready(self: &Rc<Self>, space: SpaceId, roots: &[Root]) {
+        if self.pending.borrow().is_none()
+            && self.catalog.borrow().roots.as_slice() == roots
+            && self.current().is_some_and(|state| {
+                state.space == Some(space) && state.query.semantic && state.query.submitted
+            })
+        {
+            self.submit_search();
+        }
+    }
+
     fn submit_search(self: &Rc<Self>) {
         if self.pending.borrow().is_some() {
             return;
@@ -504,6 +653,7 @@ impl View {
             self.search.set_summary("正在加载搜索结果…");
         }
         let submitted = query.draft.trim().to_owned();
+        let hybrid = query.semantic && movement.is_none();
         let cursor = movement.as_ref().map(|(_, cursor)| cursor.clone());
         let held_roots = roots.clone();
         self.run(
@@ -511,17 +661,38 @@ impl View {
             Some(hold),
             move |store, cancel| {
                 Ok(TextIndex::from_environment().and_then(|index| {
-                    index.search_page_expected_roots(
+                    let limit = jwm_content_index::SEARCH_RESULT_LIMIT;
+                    if hybrid {
+                        let mut provider = semantic::provider();
+                        let result = SemanticIndex::new(&index).search(
+                            &store,
+                            space,
+                            HybridRequest {
+                                query: &submitted,
+                                roots: &held_roots,
+                                limit,
+                                provider: Some(&mut provider),
+                            },
+                            &cancel,
+                        )?;
+                        let info = SemanticPage {
+                            status: result.status,
+                            evidence: result.evidence,
+                        };
+                        return Ok((result.page, Some(Arc::new(info))));
+                    }
+                    let page = index.search_page_expected_roots(
                         &store,
                         space,
                         &held_roots,
                         TextPageRequest {
                             query: &submitted,
                             cursor: cursor.as_ref(),
-                            limit: jwm_content_index::SEARCH_RESULT_LIMIT,
+                            limit,
                         },
                         &cancel,
-                    )
+                    )?;
+                    Ok((page, None))
                 }))
             },
             move |view, result| {
@@ -532,7 +703,7 @@ impl View {
                     return;
                 }
                 match result {
-                    Ok(page) => {
+                    Ok((page, semantic)) => {
                         let page = Arc::new(page);
                         let session = if let Some((direction, cursor)) = movement {
                             let Some(existing) = query.session else {
@@ -554,6 +725,7 @@ impl View {
                                 page,
                                 trail: Vec::new(),
                                 expired: false,
+                                semantic,
                             }
                         };
                         view.show_search_page(Arc::new(session));
@@ -620,6 +792,13 @@ impl View {
         let Some(hold) = self.hold(&hit.path()) else {
             return;
         };
+        let evidence = self
+            .search
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.evidence(&hit))
+            .cloned();
         let collection = state.collection;
         let query = state.query.clone();
         let literal_query = query.draft.trim().to_owned();
@@ -630,11 +809,23 @@ impl View {
             move |mut store, cancel| {
                 Ok((|| -> Result<OpenedHit, String> {
                     let index = TextIndex::from_environment().map_err(index_error)?;
+                    let passage = evidence
+                        .as_ref()
+                        .map(|evidence| {
+                            let text = SemanticIndex::new(&index)
+                                .read_evidence(&store, space, evidence, &cancel)?;
+                            Ok((evidence.part().clone(), text))
+                        })
+                        .transpose()
+                        .map_err(index_error)?;
                     if hit.kind() == jwm_content_index::Kind::Pdf {
-                        let number = index
-                            .matching_pdf_page(&store, space, &hit, &literal_query, &cancel)
-                            .map_err(index_error)?
-                            .unwrap_or(1);
+                        let number = match passage.as_ref().and_then(|(part, _)| part.page()) {
+                            Some(number) => number,
+                            None => index
+                                .matching_pdf_page(&store, space, &hit, &literal_query, &cancel)
+                                .map_err(index_error)?
+                                .unwrap_or(1),
+                        };
                         let document = pdf_workspace::register_indexed_pdf(
                             &index, &mut store, space, &hit, collection, &cancel,
                         )
@@ -653,7 +844,8 @@ impl View {
                         let excerpts = store
                             .pdf_excerpts(space, document.document_id())
                             .map_err(error_text)?;
-                        Ok(OpenedHit::Pdf(page, excerpts))
+                        let range = passage_range(page.text(), Some(number), passage.as_ref());
+                        Ok(OpenedHit::Pdf(page, excerpts, range))
                     } else {
                         let document = text_workspace::register_indexed_text(
                             &index, &mut store, space, &hit, collection, &cancel,
@@ -668,7 +860,8 @@ impl View {
                         let excerpts = store
                             .excerpts(space, document.document_id())
                             .map_err(error_text)?;
-                        Ok(OpenedHit::Text(document, excerpts))
+                        let range = passage_range(document.text(), None, passage.as_ref());
+                        Ok(OpenedHit::Text(document, excerpts, range))
                     }
                 })())
             },
@@ -680,10 +873,10 @@ impl View {
                 match result {
                     Ok(open) => {
                         let (path, id, pdf_page) = match &open {
-                            OpenedHit::Text(document, _) => {
+                            OpenedHit::Text(document, _, _) => {
                                 (document.path(), document.document_id(), None)
                             }
-                            OpenedHit::Pdf(page, _) => (
+                            OpenedHit::Pdf(page, _, _) => (
                                 page.document().path(),
                                 page.document().document_id(),
                                 Some(page.page_number()),
@@ -703,17 +896,33 @@ impl View {
                             return;
                         };
                         view.clear_reader();
-                        match open {
-                            OpenedHit::Text(document, excerpts) => {
+                        let located = match open {
+                            OpenedHit::Text(document, excerpts, range) => {
                                 view.show_excerpts(excerpts);
                                 view.display_document(document);
+                                let source = view.open.borrow().clone();
+                                if let Some((source, range)) = source.zip(range) {
+                                    view.highlight(
+                                        source.text(),
+                                        range.into(),
+                                        "已定位核对后的语义片段。",
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                            OpenedHit::Pdf(page, excerpts) => {
+                            OpenedHit::Pdf(page, excerpts, range) => {
                                 view.show_pdf_excerpts(excerpts);
                                 view.display_pdf_page(page);
+                                range.is_some_and(|range| view.highlight_pdf_evidence(range))
                             }
-                        }
-                        view.status.set_text("已收藏并打开原文。");
+                        };
+                        view.status.set_text(if located {
+                            "已定位核对后的语义片段。"
+                        } else {
+                            "已收藏并打开原文。"
+                        });
                         view.refresh(state);
                     }
                     Err(error) => view.status.set_text(&error),
@@ -721,6 +930,16 @@ impl View {
             },
         );
     }
+}
+
+fn passage_range(
+    text: &str,
+    page: Option<u32>,
+    passage: Option<&(SemanticPart, String)>,
+) -> Option<Range<usize>> {
+    let (part, quote) = passage?;
+    let range = part.byte_range();
+    (part.page() == page && text.get(range.clone()) == Some(quote.as_str())).then_some(range)
 }
 
 fn index_error(error: TextIndexError) -> String {
@@ -739,7 +958,7 @@ fn index_error(error: TextIndexError) -> String {
     }
 }
 
-fn hit_row(hit: &TextHit) -> gtk::ListBoxRow {
+fn hit_row(hit: &TextHit, evidence: Option<&SemanticEvidence>) -> gtk::ListBoxRow {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
     body.set_margin_top(5);
     body.set_margin_bottom(5);
@@ -770,7 +989,17 @@ fn hit_row(hit: &TextHit) -> gtk::ListBoxRow {
         }),
         None => None,
     };
-    let detail = label(coverage.as_deref().unwrap_or_else(|| hit.detail()));
+    let detail = coverage.as_deref().unwrap_or_else(|| hit.detail());
+    let detail = match evidence {
+        Some(evidence) => {
+            let position = evidence
+                .part()
+                .page()
+                .map_or_else(|| "语义命中".into(), |page| format!("语义命中第 {page} 页"));
+            label(&format!("{position} · {detail}"))
+        }
+        None => label(detail),
+    };
     detail.add_css_class("dim-label");
     body.append(&detail);
     let route = label(&display_path(&path));

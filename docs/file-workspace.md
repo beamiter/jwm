@@ -1307,6 +1307,42 @@ in the manifest, and its saved citations and comments stay in the backup.
 The command requires the destination's parent to exist and publishes the backup
 as a new directory. It excludes the derived search index.
 
+#### Optional local semantic search
+
+Enter a query for ordinary lexical search. To combine lexical matches with
+meaning-based matches, select **本地语义搜索** and choose **构建语义索引** for the
+current space. The build uses the space's previously indexed, authorized text
+and PDF content. The result summary reports the model and coverage. Opening a
+semantic result rechecks the source revision and takes you to the matching
+passage or physical PDF page.
+
+Use a loopback Ollama server in local-only mode and install
+`qwen3-embedding:0.6b` with the `ac6da0dfba84` model digest. Files uses port 11434
+unless `JWM_KNOWLEDGE_OLLAMA_PORT` is set in the Files process. It displays
+lexical results when the model or the current semantic index is unavailable.
+[Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features),
+[Qwen3 embedding model](https://ollama.com/library/qwen3-embedding%3A0.6b).
+
+If the source index changes, use **构建语义索引** again to include the new
+revisions. To browse additional lexical pages, clear **本地语义搜索**.
+
+#### Answers and draft metadata from sources
+
+Enter a question and run a search, then choose **从资料回答**. Files checks the
+retrieved passages before sending them to an explicitly configured local model.
+Each answer statement quotes a verified source. Choose **核对引用** to reread
+its surrounding passage at the recorded text range or physical PDF page.
+
+Select a search result and choose **建议标签与摘要** for a draft based on its
+matched passage. The draft stays in the answer window. Tag suggestions include
+the source passage that supports them.
+
+Set `JWM_ANSWER_OLLAMA_MODEL` and `JWM_ANSWER_OLLAMA_DIGEST` to the installed
+local generation model's tag and full digest. Set `JWM_ANSWER_OLLAMA_PORT` when
+it uses a loopback port other than 11434. The same Ollama local-only setting
+applies. With no configured generation model, the answer window displays
+verified source passages. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+
 #### Large-catalog search measurement
 
 The opt-in tests each build an isolated catalog of Markdown and plain-text

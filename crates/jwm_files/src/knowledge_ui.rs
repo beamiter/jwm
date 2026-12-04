@@ -308,6 +308,7 @@ impl View {
         window.connect_destroy(move |_| {
             if let Some(view) = view.upgrade() {
                 view.stop_live_index();
+                view.search.cancel_semantic_build();
             }
         });
         for (name, mode) in [("knowledge", true), ("files-mode", false)] {
@@ -416,6 +417,7 @@ impl View {
         self.backlinks.cancel();
         self.cancel_index_jobs();
         self.stop_live_index();
+        self.search.cancel_semantic_build();
         self.cancel();
         let view = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -446,6 +448,13 @@ impl View {
         self.clear_reader();
         self.status.set_text("");
         self.search.restore(&state.query);
+        let semantic_scope = if local && shown.is_some() {
+            state.space
+        } else {
+            None
+        };
+        self.search
+            .sync_semantic_scope(&state.query, semantic_scope);
         for widget in [
             self.header
                 .upgrade()
@@ -785,6 +794,7 @@ impl View {
         self.rebuilding.set(false);
         self.set_backlink_scope(state);
         self.sync_live_index(state);
+        self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
     }
 

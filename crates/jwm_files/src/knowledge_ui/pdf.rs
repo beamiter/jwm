@@ -407,8 +407,11 @@ impl View {
 
     pub(super) fn display_pdf_page(&self, page: OpenPdfPage) {
         let number = page.page_number();
+        let title = display_path(page.document().path());
         match self.pdf.display(page) {
             Ok(()) => {
+                self.reader_stack.set_visible_child_name("pdf");
+                self.title.set_text(&title);
                 self.update(|state| state.pdf_page = Some(number));
                 self.status.set_text("");
             }
@@ -581,6 +584,23 @@ impl View {
             .collect();
         self.pdf.highlight(&page, start..end, boxes);
         self.status.set_text("已定位本页匹配文本。");
+    }
+
+    pub(super) fn highlight_pdf_evidence(&self, range: Range<usize>) -> bool {
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return false;
+        };
+        if page.text().get(range.clone()).is_none_or(str::is_empty) {
+            return false;
+        }
+        let boxes = page
+            .words()
+            .iter()
+            .filter(|word| word.range.start < range.end && word.range.end > range.start)
+            .map(|word| word.bounds)
+            .collect();
+        self.pdf.highlight(&page, range, boxes);
+        true
     }
 }
 
