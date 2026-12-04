@@ -1,12 +1,10 @@
 pub use jwm_content_mermaid::worker_entry as mermaid_worker_entry;
 #[path = "notes_attachments.rs"]
 mod attachments;
-#[path = "notes_blocks.rs"]
-mod blocks;
 #[path = "notes_history.rs"]
 mod history;
 #[path = "notes_knowledge.rs"]
-mod knowledge;
+mod knowledge_index;
 #[path = "notes_productivity.rs"]
 mod productivity;
 #[path = "notes_search.rs"]
@@ -16,6 +14,7 @@ mod storage;
 use crate::{editor::Editor, note_title};
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
+use jwm_knowledge::{blocks, markdown as knowledge};
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -489,7 +488,7 @@ struct KnowledgeRequest {
 }
 struct KnowledgeWorker {
     request: KnowledgeRequest,
-    result: Receiver<Result<knowledge::Index, String>>,
+    result: Receiver<Result<knowledge_index::Index, String>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -1628,10 +1627,7 @@ impl Notes {
         }
         self.persist().map_err(SaveError::message)?;
         let id = knowledge::document_id(&self.editor.text)?.ok_or("没有文档 ID。")?;
-        let link = format!(
-            "[[id:{id}|{}]]",
-            self.title().replace(['|', '[', ']', '\n', '\r'], " ")
-        );
+        let link = knowledge::link(&id, None, &self.title());
         self.request_knowledge(KnowledgeAction::Copy { id, link })?;
         Ok(self.knowledge_clipboard.take().unwrap_or_default())
     }
@@ -1658,10 +1654,7 @@ impl Notes {
             self.edited();
         }
         self.persist().map_err(SaveError::message)?;
-        let link = format!(
-            "[[id:{id}#{block}|{}]]",
-            self.title().replace(['|', '[', ']', '\n', '\r'], " ")
-        );
+        let link = knowledge::link(&id, Some(&block), &self.title());
         self.request_knowledge(KnowledgeAction::Copy { id, link })?;
         Ok(self.knowledge_clipboard.take().unwrap_or_default())
     }
@@ -1696,7 +1689,7 @@ impl Notes {
             query: self.search.text.clone(),
         };
         if self.search_wake.is_none() {
-            let index = knowledge::Index::rebuild(&self.directory)?;
+            let index = knowledge_index::Index::rebuild(&self.directory)?;
             return self.apply_knowledge(request, index);
         }
         self.cancel_knowledge();
@@ -1732,8 +1725,9 @@ impl Notes {
         match std::thread::Builder::new()
             .name("jwm-notes-knowledge".into())
             .spawn(move || {
-                let index =
-                    knowledge::Index::refresh(&directory, || cancelled.load(Ordering::Relaxed));
+                let index = knowledge_index::Index::refresh(&directory, || {
+                    cancelled.load(Ordering::Relaxed)
+                });
                 let _ = send.send(index);
                 wake();
             }) {
@@ -1751,7 +1745,7 @@ impl Notes {
     fn apply_knowledge(
         &mut self,
         request: KnowledgeRequest,
-        index: knowledge::Index,
+        index: knowledge_index::Index,
     ) -> Result<(), String> {
         let current = self.document.as_ref().ok_or("当前笔记已关闭。")?;
         if self.dirty
@@ -2190,20 +2184,20 @@ mod tests {
         assert_eq!(snapshot["entries"].as_array().unwrap().len(), 3);
         std::fs::copy(&moved, dir.join("duplicate.md")).unwrap();
         assert!(
-            knowledge::Index::rebuild(&dir)
+            knowledge_index::Index::rebuild(&dir)
                 .err()
                 .unwrap()
                 .contains("重复")
         );
         std::fs::remove_file(dir.join("duplicate.md")).unwrap();
         std::os::unix::fs::symlink(&moved, dir.join("ignored.md")).unwrap();
-        knowledge::Index::rebuild(&dir).unwrap();
+        knowledge_index::Index::rebuild(&dir).unwrap();
         std::fs::write(
             dir.join("malformed.md"),
             "<!-- jwm-document-id: invalid -->",
         )
         .unwrap();
-        assert!(knowledge::Index::rebuild(&dir).is_err());
+        assert!(knowledge_index::Index::rebuild(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

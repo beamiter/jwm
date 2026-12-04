@@ -1363,6 +1363,7 @@ dependencies = [
  "jwm_content_metadata",
  "jwm_content_recent",
  "jwm_ipc_client",
+ "jwm_knowledge",
  "jwm_markdown",
  "libc",
  "pango",
@@ -1436,6 +1437,13 @@ name = "jwm_ipc_transport"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "jwm_knowledge"
+version = "0.1.0"
+dependencies = [
+ "jwm_markdown",
 ]
 
 [[package]]

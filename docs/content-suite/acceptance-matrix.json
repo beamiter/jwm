@@ -277,7 +277,8 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_markdown/src/lib.rs",
-        "crates/jwm_apps/src/notes_blocks.rs",
+        "crates/jwm_knowledge/src/blocks.rs",
+        "crates/jwm_knowledge/src/markdown.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
         "crates/jwm_apps/src/notes_history.rs",
         "crates/jwm_apps/src/notes_attachments.rs",
@@ -303,7 +304,7 @@
         "scripts/test-native-apps-wayland.py",
         "crates/jwm_apps/src/notes_productivity.rs",
         "scripts/test-native-apps.py",
-        "crates/jwm_apps/src/notes_knowledge.rs"
+        "crates/jwm_knowledge/src/markdown.rs"
       ]
     },
     {
@@ -319,6 +320,7 @@
       "evidence": [
         "crates/jwm_apps/src/notes.rs",
         "crates/jwm_apps/src/notes_knowledge.rs",
+        "crates/jwm_knowledge/src/markdown.rs",
         "crates/jwm_apps/src/notes_search.rs",
         "scripts/test-native-apps.py"
       ]

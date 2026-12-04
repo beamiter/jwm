@@ -1,6 +1,7 @@
 //! Persistent FTS5 candidates with source reconciliation and opened-path witnesses.
-use super::{MAX_TEXT_BYTES, knowledge, read_limited};
+use super::{MAX_TEXT_BYTES, read_limited};
 use jwm_content_core::FileVersion;
+use jwm_knowledge::markdown::{tags, valid_tag};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +21,36 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+fn query_text(query: &str) -> Option<&str> {
+    let mut remainder = query;
+    while let Some(tag) = remainder.strip_prefix("tag:") {
+        let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+        if !valid_tag(&tag[..end]) {
+            return None;
+        }
+        remainder = tag[end..].trim_start();
+    }
+    Some(remainder)
+}
+
+fn matches_query(text: &str, query: &str) -> bool {
+    let Some(remainder) = query_text(query) else {
+        return false;
+    };
+    let mut filters = query;
+    if filters != remainder {
+        let available = tags(text);
+        while let Some(tag) = filters.strip_prefix("tag:") {
+            let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            if !available.contains(&tag[..end]) {
+                return false;
+            }
+            filters = tag[end..].trim_start();
+        }
+    }
+    remainder.is_empty() || text.to_lowercase().contains(remainder)
+}
 
 const APPLICATION_ID: i64 = 0x4a574e53;
 const SCHEMA: &str = "
@@ -219,7 +250,7 @@ pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result
             snapshot.metrics.observed += 1;
             snapshot.metrics.read_files += 1;
             if let Some(body) = read_note(&anchored, &metadata)?
-                && knowledge::matches_query(&body, query)
+                && matches_query(&body, query)
             {
                 snapshot
                     .versions
@@ -452,7 +483,7 @@ fn indexed(
             )
             .map_err(|e| e.to_string())?;
     }
-    let text = knowledge::query_text(query).unwrap_or("");
+    let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
     let sql = if snapshot.metrics.fts_used {
         "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
@@ -467,7 +498,7 @@ fn indexed(
             return Err("搜索已取消。".into());
         }
         let body: String = row.get(2).map_err(|e| e.to_string())?;
-        if !knowledge::matches_query(&body, query) {
+        if !matches_query(&body, query) {
             continue;
         }
         use std::os::unix::ffi::OsStringExt;
@@ -530,6 +561,26 @@ pub(super) fn scan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_tags_filter_without_changing_literal_body_search() {
+        let text = "Title\nNeedle with spaces\n<!-- jwm-tags: Work, 中文, work -->\n```markdown\n<!-- jwm-tags: hidden -->\n```\n";
+        assert_eq!(tags(text).into_iter().collect::<Vec<_>>(), ["work", "中文"]);
+        assert!(matches_query(text, "tag:work tag:中文 needle with spaces"));
+        assert!(matches_query(text, "needle with spaces"));
+        assert!(!matches_query(text, "tag:hidden"));
+        assert!(!matches_query(text, "tag:unknown needle"));
+        assert!(!matches_query(text, "tag:work missing"));
+        assert!(!matches_query(text, "tag:"));
+        assert!(tags("<!-- jwm-tags: malformed tag -->").is_empty());
+        assert!(tags("`<!-- jwm-tags: inline -->`").is_empty());
+        assert!(matches_query("<!-- jwm-tags: İ -->", "tag:i\u{0307}"));
+        let expanded = "İ".repeat(64);
+        assert!(matches_query(
+            &format!("<!-- jwm-tags: {expanded} -->"),
+            &format!("tag:{}", expanded.to_lowercase())
+        ));
+    }
+
     use super::*;
     use std::{
         io::Write,
@@ -824,7 +875,7 @@ mod tests {
                 [
                     include_bytes!("notes_search.rs").as_slice(),
                     include_bytes!("notes.rs").as_slice(),
-                    include_bytes!("notes_knowledge.rs").as_slice(),
+                    include_bytes!("../../jwm_knowledge/src/markdown.rs").as_slice(),
                     include_bytes!("../Cargo.lock").as_slice()
                 ]
                 .concat()

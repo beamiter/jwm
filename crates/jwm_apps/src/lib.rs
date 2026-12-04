@@ -50,13 +50,7 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
 
 pub fn note_title(text: &str) -> String {
     text.lines()
-        .find(|line| {
-            !line.trim().is_empty()
-                && !((line.starts_with("<!-- jwm-document-id: ")
-                    || line.starts_with("<!-- jwm-tags: ")
-                    || line.starts_with("<!-- jwm-block-id: "))
-                    && line.ends_with(" -->"))
-        })
+        .find(|line| !line.trim().is_empty() && !jwm_knowledge::markdown::is_metadata_line(line))
         .map(|line| line.trim().chars().take(48).collect())
         .unwrap_or_else(|| "未命名备忘录".into())
 }
@@ -161,6 +155,14 @@ mod tests {
         assert_eq!(note_title("\n  购物清单  \n牛奶"), "购物清单");
         assert_eq!(note_title(" \n"), "未命名备忘录");
         assert_eq!(note_title(&"备".repeat(100)).chars().count(), 48);
+        assert_eq!(note_title("<!-- jwm-tags: work -->"), "未命名备忘录");
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            note_title(&jwm_knowledge::markdown::with_identity("", id)),
+            "未命名备忘录"
+        );
+        let (anchored, _, _) = jwm_knowledge::blocks::anchor("# Heading\n", 1).unwrap();
+        assert_eq!(note_title(&anchored), note_title("# Heading\n"));
     }
 
     #[test]

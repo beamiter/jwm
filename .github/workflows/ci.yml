@@ -66,6 +66,7 @@ jobs:
           bash scripts/rust-preflight.sh native-apps
           CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path crates/jwm_content_metadata/Cargo.toml --target-dir target/native-apps
           CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path crates/jwm_markdown/Cargo.toml --target-dir target/native-apps
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/native-apps
           cargo test --locked --manifest-path crates/jwm_content_mermaid/Cargo.toml --target-dir target/native-apps
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
