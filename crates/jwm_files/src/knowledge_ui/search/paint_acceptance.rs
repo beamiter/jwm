@@ -229,7 +229,10 @@ fn native_knowledge_warm_space_switch_and_excerpt_first_paint() {
     let mut store = Store::from_environment().unwrap();
     let index = TextIndex::from_environment().unwrap();
     let cancel = Cancellation::default();
-    let body = "A previously verified waveform.\n\nAnother verified observation.\n";
+    let body = concat!(
+        "A previously verified waveform.\n\nAnother verified observation.\n",
+        "An indexed reference.\n",
+    );
     let ranges = [2..30, 35..62];
     let mut paths = Vec::new();
     for (slot, name) in names.into_iter().enumerate() {
@@ -301,7 +304,9 @@ fn native_knowledge_warm_space_switch_and_excerpt_first_paint() {
     let clock = window.frame_clock().unwrap();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     wait_for_ready(|| documents.row_at_index(0).is_some());
-    query.set_text("waveform");
+    // Measure the indexed source row here. The exact quotation hops below
+    // have their own first-paint samples.
+    query.set_text("indexed reference");
     query.emit_activate();
     wait_for_ready(|| scoped_first_result(&results, &paths[0]));
 
