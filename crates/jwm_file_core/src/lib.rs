@@ -124,8 +124,9 @@ pub use directory_order::{DirectoryOrder, DirectorySortKey};
 pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
 #[cfg(target_os = "linux")]
 pub use index_walk::{
-    IndexEntry, WalkOptions, WalkSummary, check_index_root, validate_indexed_entry,
-    validate_indexed_regular, visit_index_children, visit_local_index, visit_watched_local_index,
+    IndexChildKey, IndexChildState, IndexEntry, WalkOptions, WalkSummary, check_index_root,
+    observe_index_child, validate_indexed_entry, validate_indexed_regular, visit_index_children,
+    visit_local_index, visit_watched_local_index,
 };
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
@@ -241,7 +242,10 @@ pub use tree_copy_resumable::{
     TreeCopyStageCheckpoint, continue_tree_copy_publication, copy_tree_resumable, resume_tree_copy,
 };
 #[cfg(target_os = "linux")]
-pub use watch::{DirectoryChange, DirectoryWatch, IndexChanges, IndexWatchSet, WatchedDirectory};
+pub use watch::{
+    DirectoryChange, DirectoryWatch, IndexChanges, IndexContentChanges, IndexWatchSet,
+    WatchedDirectory,
+};
 
 use std::ffi::OsString;
 use std::fmt;

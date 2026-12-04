@@ -10,6 +10,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod child;
+pub(crate) use child::is_index_basename;
+pub use child::{IndexChildKey, IndexChildState, observe_index_child};
+
 const MAX_ENTRIES: usize = 160_000;
 const MAX_DIRS: usize = 8_192;
 const MAX_DEPTH: usize = 48;
@@ -262,14 +266,21 @@ pub fn visit_watched_local_index(
     watch: &mut crate::IndexWatchSet,
     visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
-    walk_from(
+    if !watch.begin_index_walk() {
+        return Err(invalid(root, "expected a fresh content watch set"));
+    }
+    let result = walk_from(
         (root, identity),
         options,
         cancel,
-        Start::Root(Some(watch)),
+        Start::Root(Some(&mut *watch)),
         open_entry,
         visit,
-    )
+    );
+    if !result.as_ref().is_ok_and(|summary| !summary.incomplete) {
+        watch.invalidate_content();
+    }
+    result
 }
 
 /// Enumerate only a dirty directory's immediate children, retaining the full
@@ -496,7 +507,8 @@ fn walk_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use crate::{IndexChanges, IndexContentChanges, IndexWatchSet};
+    use std::{io::Write, os::unix::fs::symlink};
 
     struct Fixture(PathBuf);
 
@@ -531,6 +543,295 @@ mod tests {
             directories: 10,
             depth: 4,
             show_hidden: false,
+        }
+    }
+
+    fn armed(root: &Fixture, mut watch: IndexWatchSet) -> IndexWatchSet {
+        let summary = visit_watched_local_index(
+            &root.0,
+            root.id(),
+            options(),
+            &Cancellation::default(),
+            &mut watch,
+            |_| {},
+        )
+        .unwrap();
+        assert!(!summary.incomplete);
+        watch
+    }
+
+    fn child_key(root: &Fixture, directory: &str, name: &OsStr) -> IndexChildKey {
+        IndexChildKey {
+            directory: PathBuf::from(directory),
+            directory_identity: DirectoryHandle::open(&root.0.join(directory))
+                .unwrap()
+                .identity(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn content_index_watch_reconciles_exact_raw_names_and_in_place_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Fixture::new();
+        std::fs::create_dir(root.0.join("old")).unwrap();
+        std::fs::create_dir(root.0.join("new")).unwrap();
+        let name = OsStr::from_bytes(b"edited-%20-\x80.md");
+        let new_name = OsStr::from_bytes(b"edited-%20-\x81.md");
+        let before = child_key(&root, "old", name);
+        let after = child_key(&root, "new", new_name);
+        let from = root.0.join(&before.directory).join(name);
+        let to = root.0.join(&after.directory).join(new_name);
+        std::fs::write(&from, "original").unwrap();
+        let mut content = armed(&root, IndexWatchSet::new_content().unwrap());
+        let mut ordinary = armed(&root, IndexWatchSet::new().unwrap());
+        let cancel = Cancellation::default();
+        let observe =
+            |key: &IndexChildKey| observe_index_child(&root.0, root.id(), key, &cancel).unwrap();
+        let first = observe(&before);
+        assert!(matches!(
+            first,
+            IndexChildState::Present {
+                kind: FileKind::Regular,
+                ..
+            }
+        ));
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![])
+        );
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&from)
+            .unwrap();
+        writer.write_all(b" modified").unwrap();
+        // The first event arrives before close. A later write and close are
+        // coalesced by raw key, without permanently suppressing that key.
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![before.clone()])
+        );
+        writer.write_all(b" again").unwrap();
+        drop(writer);
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![before.clone()])
+        );
+        assert!(matches!(
+            ordinary.changes().unwrap(),
+            IndexChanges::Directories(dirs) if dirs.is_empty()
+        ));
+        assert_eq!(observe(&before), first);
+
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![before.clone()])
+        );
+        std::fs::rename(&from, &to).unwrap();
+        let IndexContentChanges::Files(renamed) = content.content_changes().unwrap() else {
+            panic!("renaming a file should reconcile its old and new names");
+        };
+        assert_eq!(renamed.len(), 2);
+        assert!(renamed.contains(&before) && renamed.contains(&after));
+        assert_eq!(observe(&before), IndexChildState::Missing);
+        assert_eq!(observe(&after), first);
+        std::fs::remove_file(to).unwrap();
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![after.clone()])
+        );
+        assert_eq!(observe(&after), IndexChildState::Missing);
+        assert_eq!(
+            content.content_changes().unwrap(),
+            IndexContentChanges::Files(vec![])
+        );
+    }
+
+    #[test]
+    fn content_index_watch_requires_full_reconciliation_for_uncertain_or_unbounded_events() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Fixture::new();
+        let mut topology = armed(&root, IndexWatchSet::new_content().unwrap());
+        std::fs::create_dir(root.0.join("new-directory")).unwrap();
+        assert_eq!(
+            topology.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+        assert_eq!(
+            topology.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+
+        let mut nameless = armed(&root, IndexWatchSet::new_content().unwrap());
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            nameless.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+
+        let mut bounded = armed(&root, IndexWatchSet::new_content().unwrap());
+        for i in 0..256 {
+            std::fs::write(root.0.join(format!("file-{i}")), "").unwrap();
+        }
+        assert_eq!(
+            bounded.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+        assert_eq!(
+            bounded.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+
+        let mut incomplete = IndexWatchSet::new_content().unwrap();
+        assert!(
+            visit_watched_local_index(
+                &root.0,
+                root.id(),
+                options(),
+                &Cancellation::default(),
+                &mut incomplete,
+                |_| {},
+            )
+            .unwrap()
+            .incomplete
+        );
+        assert_eq!(
+            incomplete.content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+        assert_eq!(
+            IndexWatchSet::new().unwrap().content_changes().unwrap(),
+            IndexContentChanges::Full
+        );
+    }
+
+    #[test]
+    fn exact_index_child_observation_refuses_replaced_routes_and_invalid_raw_components() {
+        let root = Fixture::new();
+        let outside = Fixture::new();
+        std::fs::create_dir(root.0.join("nested")).unwrap();
+        let key = child_key(&root, "nested", OsStr::from_bytes(b"raw-\x80.txt"));
+        let path = root.0.join("nested").join(&key.name);
+        let root_identity = root.id();
+        let cancel = Cancellation::default();
+        let observe =
+            |key: &IndexChildKey| observe_index_child(&root.0, root_identity, key, &cancel);
+        assert_eq!(observe(&key).unwrap(), IndexChildState::Missing);
+        assert!(
+            child::observe(&root.0, root_identity, &key, &cancel, || {
+                std::fs::write(&path, "created during observation").unwrap();
+            })
+            .is_err()
+        );
+        let present = observe(&key).unwrap();
+        assert!(matches!(
+            present,
+            IndexChildState::Present {
+                kind: FileKind::Regular,
+                ..
+            }
+        ));
+        assert!(
+            child::observe(&root.0, root_identity, &key, &cancel, || {
+                std::fs::remove_file(&path).unwrap();
+                symlink(outside.0.join("missing-target"), &path).unwrap();
+            })
+            .is_err()
+        );
+        assert!(matches!(
+            observe(&key).unwrap(),
+            IndexChildState::Present {
+                kind: FileKind::Symlink,
+                ..
+            }
+        ));
+        for bad in ["", ".", "..", "two/parts", "/absolute", "nul\0name"] {
+            let bad_key = IndexChildKey {
+                name: bad.into(),
+                ..key.clone()
+            };
+            assert!(observe(&bad_key).is_err());
+        }
+        for bad in [
+            "/nested",
+            "nested/",
+            "nested//sub",
+            "../nested",
+            "nested/.",
+            "nested/../nested",
+        ] {
+            let bad_key = IndexChildKey {
+                directory: bad.into(),
+                ..key.clone()
+            };
+            assert!(observe(&bad_key).is_err());
+        }
+        assert!(
+            child::observe(&root.0, root_identity, &key, &cancel, || {
+                std::fs::rename(root.0.join("nested"), outside.0.join("moved")).unwrap();
+                symlink(outside.0.join("moved"), root.0.join("nested")).unwrap();
+            })
+            .is_err()
+        );
+        assert!(observe(&key).is_err());
+
+        let root_child = child_key(&root, "", OsStr::new("root-child"));
+        assert!(
+            child::observe(&root.0, root_identity, &root_child, &cancel, || {
+                std::fs::rename(&root.0, outside.0.join("moved-root")).unwrap();
+                std::fs::create_dir(&root.0).unwrap();
+            })
+            .is_err()
+        );
+        let new_identity = root.id();
+        let cancelled = Cancellation::default();
+        let key = child_key(&root, "", OsStr::new("missing"));
+        assert!(matches!(
+            child::observe(&root.0, new_identity, &key, &cancelled, || cancelled
+                .cancel()),
+            Err(ListError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn exact_index_child_observation_never_crosses_a_nested_mount() {
+        use rustix::fs::{AtFlags, StatxFlags};
+
+        let system = Path::new("/");
+        let root = DirectoryHandle::open_without_symlinks(system).unwrap();
+        let Ok(proc) = DirectoryHandle::open_without_symlinks(Path::new("/proc")) else {
+            return;
+        };
+        let mounted = |directory: &DirectoryHandle| {
+            fs::statx(&directory.fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+                .ok()
+                .filter(|stat| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+                .map(|stat| stat.stx_mnt_id)
+        };
+        if !matches!((mounted(&root), mounted(&proc)), (Some(a), Some(b)) if a != b) {
+            return;
+        }
+        for key in [
+            IndexChildKey {
+                directory: PathBuf::new(),
+                directory_identity: root.identity(),
+                name: "proc".into(),
+            },
+            IndexChildKey {
+                directory: "proc".into(),
+                directory_identity: proc.identity(),
+                name: "meminfo".into(),
+            },
+        ] {
+            assert!(matches!(
+                observe_index_child(system, root.identity(), &key, &Cancellation::default()),
+                Err(ListError::ReadDirectory { source, .. })
+                    if source.raw_os_error() == Some(Errno::XDEV.raw_os_error())
+            ));
         }
     }
 
