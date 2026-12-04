@@ -2,6 +2,8 @@
 //! Callers perform these operations on a worker and retain the displayed snapshot
 //! while a selection is being made.
 
+#[cfg(feature = "text-index")]
+use crate::text_index::{TextHit, TextIndex, TextIndexError};
 use crate::{
     anchors::{
         AnchorResolution, AnchorUnavailable, MarkdownHint, SourceText, SourceUnavailable,
@@ -28,6 +30,8 @@ const FINGERPRINT_BYTES: usize = METADATA_BYTES + 32;
 pub enum TextWorkspaceError {
     Store(StoreError),
     Source(LocalSourceError),
+    #[cfg(feature = "text-index")]
+    Index(TextIndexError),
     Unavailable(SourceUnavailable),
     UnsupportedFormat,
     InvalidSelection,
@@ -38,6 +42,8 @@ impl fmt::Display for TextWorkspaceError {
         match self {
             Self::Store(error) => error.fmt(out),
             Self::Source(error) => error.fmt(out),
+            #[cfg(feature = "text-index")]
+            Self::Index(error) => error.fmt(out),
             Self::Unavailable(reason) => out.write_str(match reason {
                 SourceUnavailable::Missing => "The source file is missing",
                 SourceUnavailable::Offline => "The source root is unavailable",
@@ -58,6 +64,8 @@ impl std::error::Error for TextWorkspaceError {
         match self {
             Self::Store(error) => Some(error),
             Self::Source(error) => Some(error),
+            #[cfg(feature = "text-index")]
+            Self::Index(error) => Some(error),
             _ => None,
         }
     }
@@ -185,6 +193,34 @@ pub fn register_expected_text(
     )
 }
 
+/// Verify an explicitly chosen search hit before reading or collecting its version.
+#[cfg(feature = "text-index")]
+pub fn register_indexed_text(
+    index: &TextIndex,
+    store: &mut Store,
+    space: SpaceId,
+    hit: &TextHit,
+    collection: Option<CollectionId>,
+    cancel: &Cancellation,
+) -> Result<OpenText> {
+    let relative = hit.relative_path();
+    require_text(relative)?;
+    let root = hit.root();
+    let descriptor = index
+        .confirm(store, space, hit, cancel)
+        .map_err(TextWorkspaceError::Index)?;
+    let identity = verify_root(root)?;
+    let local = local_source::read_indexed_text(
+        &root.path,
+        identity,
+        relative,
+        descriptor,
+        MAX_TEXT_BYTES,
+        cancel,
+    )?;
+    VerifiedText::new(&root.path, identity, relative, local)?.register(store, space, collection)
+}
+
 fn register(
     store: &mut Store,
     space: SpaceId,
@@ -215,14 +251,7 @@ fn register(
         ),
         None => local_source::read_text(root, root_identity, relative, MAX_TEXT_BYTES, cancel),
     }?;
-    let verified = VerifiedText::new(root, root_identity, relative, source)?;
-    let (document_id, version) = match collection {
-        Some(collection) => {
-            store.register_file_in_collection(space, collection, verified.observation())
-        }
-        None => store.register_file(space, verified.observation()),
-    }?;
-    Ok(verified.into_open(space, document_id, version))
+    VerifiedText::new(root, root_identity, relative, source)?.register(store, space, collection)
 }
 
 /// Reads the registered document through a bound root and records the observed version.
@@ -455,6 +484,21 @@ impl<'a> VerifiedText<'a> {
         }
     }
 
+    fn register(
+        self,
+        store: &mut Store,
+        space: SpaceId,
+        collection: Option<CollectionId>,
+    ) -> Result<OpenText> {
+        let (document_id, version) = match collection {
+            Some(collection) => {
+                store.register_file_in_collection(space, collection, self.observation())
+            }
+            None => store.register_file(space, self.observation()),
+        }?;
+        Ok(self.into_open(space, document_id, version))
+    }
+
     fn into_open(self, space: SpaceId, document_id: String, version: VersionId) -> OpenText {
         OpenText {
             space,
@@ -511,6 +555,64 @@ mod tests {
             device: metadata.dev(),
             inode: metadata.ino(),
         }
+    }
+
+    #[cfg(feature = "text-index")]
+    #[test]
+    fn collects_only_an_explicitly_chosen_current_search_hit() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let target = root.join("trial.txt");
+        fs::write(&target, "original trial evidence").unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Experiments").unwrap();
+        let collection = store.create_collection(space, "Evidence").unwrap();
+        attach_root(&mut store, space, &root).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&fixture.0.join("catalog")).unwrap();
+
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let hit = index
+            .search(&store, space, "trial", &cancel)
+            .unwrap()
+            .hits
+            .remove(0);
+        assert!(store.documents(space, None).unwrap().is_empty());
+
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        assert!(matches!(
+            register_indexed_text(&index, &mut store, space, &hit, Some(collection), &cancel),
+            Err(TextWorkspaceError::Index(TextIndexError::HitExpired))
+        ));
+        let hit = index
+            .search(&store, space, "trial", &cancel)
+            .unwrap()
+            .hits
+            .remove(0);
+        let current = "revised trial evidence from a different run";
+        fs::write(&target, current).unwrap();
+        assert!(matches!(
+            register_indexed_text(&index, &mut store, space, &hit, Some(collection), &cancel),
+            Err(TextWorkspaceError::Index(TextIndexError::HitExpired))
+        ));
+        assert!(store.documents(space, None).unwrap().is_empty());
+
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let hit = index
+            .search(&store, space, "trial", &cancel)
+            .unwrap()
+            .hits
+            .remove(0);
+        let opened =
+            register_indexed_text(&index, &mut store, space, &hit, Some(collection), &cancel)
+                .unwrap();
+        assert_eq!(opened.text(), current);
+        assert_eq!(opened.path(), &target);
+        assert_eq!(
+            store.documents(space, Some(collection)).unwrap()[0].id,
+            opened.document_id()
+        );
     }
 
     #[test]

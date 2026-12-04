@@ -1,13 +1,15 @@
-//! Verified, local UTF-8 sources for the knowledge workspace.
+//! Verified local sources for the knowledge workspace.
 
 use jwm_content_core::FileVersion;
+#[cfg(feature = "text-index")]
+use jwm_file_core::PreviewSource;
 use jwm_file_core::{Cancellation, FileIdentity, PreviewError, open_indexed_preview};
 use rustix::fs::{self, AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags};
 use std::{
     fmt,
     fs::File,
-    io::{self, Read},
-    os::unix::ffi::OsStrExt,
+    io,
+    os::unix::{ffi::OsStrExt, fs::FileExt},
     path::Path,
 };
 
@@ -256,8 +258,30 @@ pub fn read_bound_text(
     )
 }
 
+/// Read from the exact descriptor confirmed by the selected index hit.
+#[cfg(feature = "text-index")]
+pub(crate) fn read_indexed_text(
+    root: &Path,
+    expected_root: LocalIdentity,
+    relative: &Path,
+    source: PreviewSource,
+    max_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<LocalText, LocalSourceError> {
+    read(
+        root,
+        expected_root,
+        relative,
+        Some(Binding::Indexed(source)),
+        max_bytes,
+        cancel,
+    )
+}
+
 enum Binding<'a> {
     Selection(FileIdentity),
+    #[cfg(feature = "text-index")]
+    Indexed(PreviewSource),
     Saved {
         identity_key: &'a [u8],
         version_key: Option<&'a [u8]>,
@@ -265,14 +289,16 @@ enum Binding<'a> {
 }
 
 impl Binding<'_> {
-    fn matches(self, witness: &Witness) -> bool {
+    fn matches(&self, witness: &Witness) -> bool {
         match self {
-            Self::Selection(expected) => expected == witness.identity.file_identity(),
+            Self::Selection(expected) => *expected == witness.identity.file_identity(),
+            #[cfg(feature = "text-index")]
+            Self::Indexed(source) => source.version() == witness.version,
             Self::Saved {
                 identity_key,
                 version_key,
             } => {
-                identity_key == witness.identity.key_bytes()
+                *identity_key == witness.identity.key_bytes()
                     && version_key.map_or_else(
                         || witness.identity.birth_time.is_some(),
                         |key| key == witness.version.cache_key_bytes(),
@@ -299,31 +325,39 @@ fn read(
         return Err(LocalSourceError::Changed);
     }
     let witness = observe(&held_root, relative)?;
-    if binding.is_some_and(|binding| !binding.matches(&witness)) {
+    if binding
+        .as_ref()
+        .is_some_and(|binding| !binding.matches(&witness))
+    {
         return Err(LocalSourceError::Changed);
     }
     if witness.version.byte_len() > max_bytes as u64 {
         return Err(LocalSourceError::TooLarge { max_bytes });
     }
-    let source = open_indexed_preview(
-        root,
-        expected_root.file_identity(),
-        relative,
-        witness.parent_identity,
-        witness.identity.file_identity(),
-        cancel,
-    )?;
+    let source = match binding {
+        #[cfg(feature = "text-index")]
+        Some(Binding::Indexed(source)) => source,
+        _ => open_indexed_preview(
+            root,
+            expected_root.file_identity(),
+            relative,
+            witness.parent_identity,
+            witness.identity.file_identity(),
+            cancel,
+        )?,
+    };
     if source.version() != witness.version {
         return Err(LocalSourceError::Changed);
     }
-    let mut file = source.clone_input()?;
+    source.verify(cancel)?;
+    let file = source.clone_input()?;
     let mut content = Vec::new();
     let mut buffer = [0; 8192];
     loop {
         cancel.check().map_err(|_| LocalSourceError::Cancelled)?;
         let remaining = max_bytes - content.len();
         let cap = remaining.saturating_add(1).min(buffer.len());
-        let count = match file.read(&mut buffer[..cap]) {
+        let count = match file.read_at(&mut buffer[..cap], content.len() as u64) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
