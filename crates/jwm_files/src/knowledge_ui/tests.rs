@@ -102,6 +102,10 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     add.emit_clicked();
     let picture: gtk::Picture = named("jwm-knowledge-image-picture").downcast().unwrap();
     let overlay: gtk::DrawingArea = named("jwm-knowledge-image-overlay").downcast().unwrap();
+    let image_scroll: gtk::ScrolledWindow = named("jwm-knowledge-image-scroll").downcast().unwrap();
+    let zoom_in: gtk::Button = named("jwm-knowledge-image-zoom-in").downcast().unwrap();
+    let zoom_out: gtk::Button = named("jwm-knowledge-image-zoom-out").downcast().unwrap();
+    let zoom_fit: gtk::Button = named("jwm-knowledge-image-zoom-fit").downcast().unwrap();
     let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
     until(
         || picture.paintable().is_some() && overlay.is_mapped() && overlay.height() >= 64,
@@ -118,19 +122,65 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     let drag = (0..controllers.n_items())
         .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
         .unwrap();
-    let width = f64::from(overlay.width());
-    let height = f64::from(overlay.height());
-    let scale = (width / 32.0).min(height / 64.0);
-    let left = (width - 32.0 * scale) / 2.0;
-    let top = (height - 64.0 * scale) / 2.0;
-    let x = left + 4.25 * scale;
-    let y = top + 8.25 * scale;
-    let dx = 7.5 * scale;
-    let dy = 7.5 * scale;
-    drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
-    drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
-    drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+    let vertical = image_scroll.vadjustment();
+    let fit_height = overlay.height();
+    assert!(!zoom_out.is_sensitive() && !zoom_fit.is_sensitive());
+    assert_eq!(vertical.value(), 0.0);
+    let select_region = |row: f64| {
+        let width = f64::from(overlay.width());
+        let height = f64::from(overlay.height());
+        let scale = (width / 32.0).min(height / 64.0);
+        let left = (width - 32.0 * scale) / 2.0;
+        let top = (height - 64.0 * scale) / 2.0;
+        let x = left + 4.25 * scale;
+        let y = top + row * scale;
+        let dx = 7.5 * scale;
+        let dy = 7.5 * scale;
+        assert!(y >= vertical.value() && y + dy <= vertical.value() + vertical.page_size());
+        drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+    };
+    select_region(8.25);
     until(|| save.is_sensitive(), "a region can be saved");
+
+    zoom_in.emit_clicked();
+    zoom_in.emit_clicked();
+    until(
+        || overlay.height() > fit_height && vertical.upper() > vertical.page_size(),
+        "zoom enlarges the actual canvas and makes it scrollable",
+    );
+    assert!(zoom_out.is_sensitive() && zoom_fit.is_sensitive());
+    assert!(
+        save.is_sensitive(),
+        "zoom preserves the already selected region"
+    );
+    vertical.set_value((vertical.upper() - vertical.page_size()) / 2.0);
+    assert!(vertical.value() > 0.0);
+    select_region(24.25);
+    assert!(save.is_sensitive());
+
+    let enlarged_height = overlay.height();
+    zoom_out.emit_clicked();
+    until(
+        || overlay.height() < enlarged_height,
+        "zoom out reduces the enlarged canvas",
+    );
+    assert!(overlay.height() > fit_height);
+    zoom_fit.emit_clicked();
+    until(
+        || {
+            vertical.value() == 0.0
+                && (vertical.upper() - vertical.page_size()).abs() <= 1.0
+                && (f64::from(overlay.height()) - vertical.page_size()).abs() <= 1.0
+        },
+        "Fit restores a viewport-sized canvas and scroll position",
+    );
+    assert!(
+        save.is_sensitive(),
+        "Fit preserves the region selected while zoomed"
+    );
+    assert!(!zoom_out.is_sensitive() && !zoom_fit.is_sensitive());
 
     let comment = find(widget, &|entry: &gtk::Entry| {
         entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
@@ -151,7 +201,7 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     let ImageSelection::Region(region) = excerpt.anchor.selection() else {
         panic!("expected an image region")
     };
-    assert_eq!(region.bounds(), (4, 8, 12, 16));
+    assert_eq!(region.bounds(), (4, 24, 12, 32));
     assert_eq!(excerpt.anchor.frame().dimensions(), (32, 64));
     assert_eq!(excerpt.comment, "Calibration mark");
 

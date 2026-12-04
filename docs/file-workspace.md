@@ -1193,9 +1193,10 @@ returns to the tab's directory view and selection.
 The reader handles complete UTF-8 Markdown and plain-text files up to 8 MiB.
 It also opens PDFs and static PNG and JPEG files collected from an attached
 source. Drag across an image to select a rectangular region, or choose
-**选择整图**. Add an optional comment and choose **保存选区摘录**. A region's
-pixel coordinates refer to the full, orientation-corrected image even when it
-is scaled on screen. Files highlights the saved area when it can verify the
+**选择整图**. Use the zoom controls to enlarge the image, scroll to a detail,
+or return to the fitted view. Add an optional comment and choose **保存选区摘录**.
+A region's coordinates refer to the full, orientation-corrected image at any
+zoom. Files highlights the saved area when it can verify the
 captured revision. The saved citation and comment remain available if the
 image changed or is offline.
 

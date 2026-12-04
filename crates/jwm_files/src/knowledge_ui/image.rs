@@ -24,6 +24,9 @@ pub(super) const SIZE: PreviewSize = PreviewSize::Fit {
     height: 1200,
 };
 
+const ZOOM_FACTORS: [f64; 6] = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+const MAX_CANVAS_AXIS: f64 = 8192.0;
+
 #[derive(Clone, Copy)]
 struct Layout {
     x: f64,
@@ -56,6 +59,14 @@ impl Layout {
         ((x - self.x) / self.width, (y - self.y) / self.height)
     }
 
+    fn enlarged(self, step: usize) -> (i32, i32) {
+        let factor = ZOOM_FACTORS[step].min(MAX_CANVAS_AXIS / self.width.max(self.height));
+        (
+            (self.width * factor).ceil().clamp(1.0, MAX_CANVAS_AXIS) as i32,
+            (self.height * factor).ceil().clamp(1.0, MAX_CANVAS_AXIS) as i32,
+        )
+    }
+
     fn region(self, start: (f64, f64), end: (f64, f64)) -> Option<ImageRegion> {
         let (sx, sy) = self.unit(start.0, start.1);
         let (ex, ey) = self.unit(end.0, end.1);
@@ -82,11 +93,30 @@ struct Display {
     selection: Option<ImageSelection>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Zoom {
+    step: usize,
+    fit: Option<Layout>,
+}
+
+#[derive(Clone, Copy)]
+enum ZoomAction {
+    In,
+    Out,
+    Fit,
+}
+
 pub(super) struct Pane {
     picture: gtk::Picture,
     overlay: gtk::DrawingArea,
+    canvas: gtk::Overlay,
+    scroll: gtk::ScrolledWindow,
     whole: gtk::Button,
     reload: gtk::Button,
+    zoom_in: gtk::Button,
+    zoom_out: gtk::Button,
+    zoom_fit: gtk::Button,
+    zoom: Cell<Zoom>,
     display: Rc<RefCell<Display>>,
     start: Cell<Option<(f64, f64)>>,
 }
@@ -136,26 +166,61 @@ impl Pane {
             }
         });
         let canvas = gtk::Overlay::new();
+        canvas.set_hexpand(true);
         canvas.set_vexpand(true);
         canvas.set_child(Some(&picture));
         canvas.add_overlay(&overlay);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&canvas)
+            .build();
+        scroll.set_widget_name("jwm-knowledge-image-scroll");
         let whole = gtk::Button::with_label("选择整图");
         whole.set_widget_name("jwm-knowledge-image-whole");
         let reload = gtk::Button::with_label("重新读取图片");
         reload.set_widget_name("jwm-knowledge-image-reload");
+        let zoom_out = zoom_button(
+            "zoom-out-symbolic",
+            "jwm-knowledge-image-zoom-out",
+            "缩小图片",
+        );
+        let zoom_fit = zoom_button(
+            "zoom-fit-best-symbolic",
+            "jwm-knowledge-image-zoom-fit",
+            "图片适应窗口",
+        );
+        let zoom_in = zoom_button(
+            "zoom-in-symbolic",
+            "jwm-knowledge-image-zoom-in",
+            "放大图片",
+        );
+        let zoom_tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        zoom_tools.add_css_class("linked");
+        zoom_tools.append(&zoom_out);
+        zoom_tools.append(&zoom_fit);
+        zoom_tools.append(&zoom_in);
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         tools.append(&whole);
         tools.append(&reload);
+        tools.append(&zoom_tools);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         page.set_widget_name("jwm-knowledge-image");
         page.append(&tools);
-        page.append(&canvas);
+        page.append(&scroll);
         stack.add_named(&page, Some("image"));
         Self {
             picture,
             overlay,
+            canvas,
+            scroll,
             whole,
             reload,
+            zoom_in,
+            zoom_out,
+            zoom_fit,
+            zoom: Cell::new(Zoom::default()),
             display,
             start: Cell::new(None),
         }
@@ -179,6 +244,19 @@ impl Pane {
                 view.open_document(state.document, state.query.submitted);
             }
         });
+        for (button, action) in [
+            (&self.zoom_in, ZoomAction::In),
+            (&self.zoom_out, ZoomAction::Out),
+            (&self.zoom_fit, ZoomAction::Fit),
+        ] {
+            let weak = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade().filter(|view| view.image.can_select(view)) {
+                    view.image.change_zoom(action);
+                    view.sync_controls();
+                }
+            });
+        }
         let drag = gtk::GestureDrag::new();
         drag.set_button(gdk::BUTTON_PRIMARY);
         let weak = Rc::downgrade(view);
@@ -186,6 +264,7 @@ impl Pane {
             if let Some(view) = weak.upgrade().filter(|view| view.image.can_select(view))
                 && let Some(layout) = view.image.layout()
             {
+                view.image.start.set(None);
                 let (ux, uy) = layout.unit(x, y);
                 if (0.0..1.0).contains(&ux) && (0.0..1.0).contains(&uy) {
                     view.image.start.set(Some((x, y)));
@@ -244,13 +323,63 @@ impl Pane {
     }
 
     pub(super) fn sync_controls(&self, ready: bool) {
-        self.whole
-            .set_sensitive(ready && self.display.borrow().opened.is_some());
+        let image_ready = ready && self.display.borrow().opened.is_some();
+        self.whole.set_sensitive(image_ready);
         self.reload.set_sensitive(ready);
+        let zoom = self.zoom.get();
+        let can_enlarge = image_ready
+            && zoom.step + 1 < ZOOM_FACTORS.len()
+            && zoom
+                .fit
+                .or_else(|| self.layout())
+                .is_none_or(|fit| fit.enlarged(zoom.step) != fit.enlarged(zoom.step + 1));
+        self.zoom_in.set_sensitive(can_enlarge);
+        self.zoom_out.set_sensitive(image_ready && zoom.step > 0);
+        self.zoom_fit.set_sensitive(image_ready && zoom.step > 0);
+    }
+
+    fn change_zoom(&self, action: ZoomAction) {
+        let current = self.zoom.get();
+        let step = match action {
+            ZoomAction::In => (current.step + 1).min(ZOOM_FACTORS.len() - 1),
+            ZoomAction::Out => current.step.saturating_sub(1),
+            ZoomAction::Fit => 0,
+        };
+        if step == current.step {
+            return;
+        }
+        self.start.set(None);
+        if step == 0 {
+            self.reset_zoom();
+        } else if let Some(fit) = current.fit.or_else(|| self.layout()) {
+            let dimensions = fit.enlarged(step);
+            if dimensions == fit.enlarged(current.step) {
+                return;
+            }
+            self.zoom.set(Zoom {
+                step,
+                fit: Some(fit),
+            });
+            self.canvas.set_size_request(dimensions.0, dimensions.1);
+            self.scroll
+                .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        }
+        self.overlay.queue_draw();
+    }
+
+    fn reset_zoom(&self) {
+        if self.zoom.replace(Zoom::default()).step > 0 {
+            self.canvas.set_size_request(-1, -1);
+            self.scroll
+                .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+            self.scroll.hadjustment().set_value(0.0);
+            self.scroll.vadjustment().set_value(0.0);
+        }
     }
 
     pub(super) fn clear(&self) {
         self.start.set(None);
+        self.reset_zoom();
         self.display.replace(Display::default());
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.overlay.queue_draw();
@@ -273,6 +402,14 @@ impl Pane {
         self.picture.set_paintable(Some(&texture));
         self.overlay.queue_draw();
     }
+}
+
+fn zoom_button(icon: &str, name: &str, caption: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_widget_name(name);
+    button.set_tooltip_text(Some(caption));
+    crate::browser_chrome::accessible_text(&button, caption, None);
+    button
 }
 
 impl View {
@@ -480,5 +617,18 @@ mod tests {
             (20, 30, 32, 64)
         );
         assert!(layout.region((70.0, 70.0), (70.0, 110.0)).is_none());
+    }
+
+    #[test]
+    fn enlarged_canvas_keeps_aspect_ratio_at_the_dimension_limit() {
+        let fitted = Layout {
+            x: 0.0,
+            y: 0.0,
+            width: 2048.0,
+            height: 4096.0,
+            frame: ImageFrame::new(32, 64).unwrap(),
+        };
+        assert_eq!(fitted.enlarged(1), (2560, 5120));
+        assert_eq!(fitted.enlarged(ZOOM_FACTORS.len() - 1), (4096, 8192));
     }
 }
