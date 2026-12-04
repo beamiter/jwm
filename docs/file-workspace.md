@@ -1270,6 +1270,20 @@ the reference in context with its source line number. The list shows up to
 120 occurrences from indexed Markdown in the active space. Refresh the source
 index after editing citing notes, then reopen the list to see the changes.
 
+Run `jwm-files --export-knowledge DEST` to back up the current user's Knowledge
+profile into a new directory. The backup works with Files closed and includes
+the SQLite database and a `records.jsonl` manifest of spaces, collections,
+memberships, reading states, source versions, and saved excerpts. The manifest
+uses hexadecimal strings for raw path bytes, so it preserves Linux filenames
+that contain non-UTF-8 bytes.
+
+The export copies verified collected Markdown and plain-text files under
+`sources/`. Add `--include-originals` to copy other verified collected sources.
+Each copy has a SHA-256 entry in the manifest. An unavailable original is listed
+in the manifest, and its saved citations and comments stay in the backup.
+The command requires the destination's parent to exist and publishes the backup
+as a new directory. It excludes the derived search index.
+
 #### Large-catalog search measurement
 
 The opt-in tests each build an isolated catalog of Markdown and plain-text

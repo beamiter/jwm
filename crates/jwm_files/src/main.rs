@@ -4461,17 +4461,56 @@ fn launch_directory(
     ))
 }
 
+fn export_knowledge(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitCode {
+    let destination = arguments.next();
+    let option = arguments.next();
+    let include_originals = option.as_deref() == Some(std::ffi::OsStr::new("--include-originals"));
+    let Some(destination) = destination
+        .filter(|_| (option.is_none() || include_originals) && arguments.next().is_none())
+    else {
+        eprintln!("Usage: jwm-files --export-knowledge DEST [--include-originals]");
+        return glib::ExitCode::FAILURE;
+    };
+    let exported = jwm_knowledge::store::Store::from_environment().and_then(|store| {
+        store.export_bundle(
+            Path::new(&destination),
+            include_originals,
+            &jwm_file_core::Cancellation::default(),
+        )
+    });
+    match exported {
+        Ok(summary) => {
+            println!(
+                "Knowledge backup saved to {} ({} source copies, {} unavailable)",
+                Path::new(&destination).display(),
+                summary.copied_sources,
+                summary.unavailable_sources,
+            );
+            glib::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Knowledge export failed: {error}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
     let mut worker_args = std::env::args_os().skip(1);
-    if worker_args
-        .next()
-        .is_some_and(|argument| argument == jwm_content_index::PHOTO_WORKER_ARGUMENT)
+    let first = worker_args.next();
+    if first.as_deref()
+        == Some(std::ffi::OsStr::new(
+            jwm_content_index::PHOTO_WORKER_ARGUMENT,
+        ))
     {
         return if worker_args.next().is_none() && jwm_content_index::photo_worker().is_ok() {
             glib::ExitCode::SUCCESS
         } else {
             glib::ExitCode::FAILURE
         };
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--export-knowledge")) {
+        return export_knowledge(worker_args);
     }
     if let Some(code) = folder_terminal_handoff::run_if_child() {
         return code;
@@ -4519,7 +4558,7 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals]: {error}"
             );
             return glib::ExitCode::FAILURE;
         }

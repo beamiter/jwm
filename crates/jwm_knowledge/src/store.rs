@@ -218,6 +218,9 @@ pub(crate) struct ReferenceTargets {
 
 pub struct Store(Connection);
 
+mod export;
+pub use export::ExportSummary;
+
 #[cfg(feature = "text-index")]
 mod refresh_jobs;
 #[cfg(feature = "text-index")]
