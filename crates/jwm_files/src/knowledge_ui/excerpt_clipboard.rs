@@ -1,6 +1,6 @@
 //! Explicit clipboard actions for captured excerpts.
 
-use super::{Job, SavedExcerpt, View, error_text, image};
+use super::{Job, SavedExcerpt, View, error_text, image, media};
 use gtk4::{self as gtk, gdk, prelude::*};
 use jwm_knowledge::markdown;
 use std::{fmt::Write as _, path::Path, rc::Rc};
@@ -127,6 +127,7 @@ fn citation(excerpt: &SavedExcerpt, path: &Path) -> Option<String> {
             ),
         ),
         SavedExcerpt::Image(excerpt) => (&excerpt.comment, image::describe(excerpt.anchor)),
+        SavedExcerpt::Media(excerpt) => (&excerpt.comment, media::describe(excerpt.anchor)),
     };
     let reference = markdown::excerpt_reference(excerpt.id())?;
     let mut result = String::new();

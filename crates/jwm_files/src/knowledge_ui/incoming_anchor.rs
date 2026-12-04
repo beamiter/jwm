@@ -1,7 +1,8 @@
 //! A one-shot receipt for a user-activated, durable citation.
 
 use super::{
-    Catalog, Job, SavedExcerpt, TabState, View, display_path, error_text, image, pdf, read_catalog,
+    Catalog, Job, SavedExcerpt, TabState, View, display_path, error_text, image, media, pdf,
+    read_catalog,
 };
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
@@ -36,6 +37,7 @@ enum Reopened {
     Text(ReopenedExcerpt),
     Pdf(Box<ReopenedPdfExcerpt>),
     Image(ReopenedImageExcerpt),
+    Media(media::Reopened),
 }
 
 impl View {
@@ -73,6 +75,7 @@ impl View {
                 SavedExcerpt::Text(_) => "text",
                 SavedExcerpt::Pdf(_) => "pdf",
                 SavedExcerpt::Image(_) => "image",
+                SavedExcerpt::Media(_) => "media",
             });
         self.show_saved_excerpts(rows);
         self.excerpts
@@ -96,6 +99,7 @@ impl View {
                         Reopened::Text(reopened) => view.display_reopened_text(reopened),
                         Reopened::Pdf(reopened) => view.display_reopened_pdf(Ok(*reopened)),
                         Reopened::Image(reopened) => view.display_reopened_image(reopened),
+                        Reopened::Media(reopened) => view.display_reopened_media(reopened),
                     }
                 }
             },
@@ -138,6 +142,12 @@ fn prepare_receipt(store: &Store, id: &str) -> Result<Receipt, String> {
             .map_err(error_text)?
             .into_iter()
             .map(SavedExcerpt::Image)
+            .collect(),
+        SavedExcerpt::Media(_) => store
+            .media_excerpts(target.space, &target.document)
+            .map_err(error_text)?
+            .into_iter()
+            .map(SavedExcerpt::Media)
             .collect(),
     };
     let selected = rows.iter().position(|row| row == &target.excerpt);
@@ -202,6 +212,16 @@ fn reopen(
                 return Err(CHANGED.into());
             }
             Reopened::Image(result)
+        }
+        SavedExcerpt::Media(excerpt) => {
+            let result = media::reopen(store, target.space, excerpt, cancel)?;
+            if result
+                .source()
+                .is_some_and(|source| !accepts(source.path(), source.document_id()))
+            {
+                return Err(CHANGED.into());
+            }
+            Reopened::Media(result)
         }
     };
     cancel.check().map_err(error_text)?;

@@ -5,7 +5,7 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
-    image_workspace, markdown, pdf_workspace,
+    image_workspace, markdown, media_workspace, pdf_workspace,
     store::{CollectionId, Document, Excerpt, Root, SavedExcerpt, SpaceId, Store},
     text_workspace::{self, CaptureSelection, OpenText},
 };
@@ -21,6 +21,9 @@ mod backlinks;
 mod excerpt_clipboard;
 mod image;
 mod incoming_anchor;
+mod media;
+#[cfg(test)]
+mod media_tests;
 mod notes;
 mod pdf;
 mod search;
@@ -104,6 +107,7 @@ pub(super) struct View {
     reader: gtk::TextView,
     pdf: pdf::Pane,
     image: image::Pane,
+    media: media::Pane,
     editors: notes::Editors,
     backlinks: backlinks::Pane,
     title: gtk::Label,
@@ -205,6 +209,7 @@ impl View {
         reader_stack.add_named(&scroll(&reader), Some("text"));
         let pdf = pdf::Pane::new(&reader_stack);
         let image = image::Pane::new(&reader_stack);
+        let media = media::Pane::new(&reader_stack);
         reader_column.append(&reader_stack);
         let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
         capture.set_widget_name("jwm-knowledge-capture");
@@ -263,6 +268,7 @@ impl View {
             reader,
             pdf,
             image,
+            media,
             editors,
             backlinks,
             title,
@@ -284,6 +290,7 @@ impl View {
         view.search.connect(&view);
         view.pdf.connect(&view);
         view.image.connect(&view);
+        view.media.connect(&view);
         view.editors.connect(&view);
         view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
@@ -382,6 +389,7 @@ impl View {
                     Some(SavedExcerpt::Text(excerpt)) => view.reopen(excerpt),
                     Some(SavedExcerpt::Pdf(excerpt)) => view.reopen_pdf(excerpt),
                     Some(SavedExcerpt::Image(excerpt)) => view.reopen_image(excerpt),
+                    Some(SavedExcerpt::Media(excerpt)) => view.reopen_media(excerpt),
                     None => {}
                 }
             }
@@ -610,10 +618,12 @@ impl View {
         self.add.set_sensitive(idle && space);
         let show_pdf = self.is_pdf();
         let show_image = self.is_image();
+        let show_media = self.is_media();
         self.pdf.sync_controls(idle && show_pdf);
         self.image.sync_controls(idle && show_image);
+        self.media.sync_controls(idle && show_media);
         self.editors.sync_controls(
-            !show_pdf && !show_image && self.open.borrow().is_some(),
+            !show_pdf && !show_image && !show_media && self.open.borrow().is_some(),
             idle,
         );
         self.excerpt_clipboard.sync_controls(self, idle);
@@ -621,6 +631,8 @@ impl View {
             self.pdf.has_selection()
         } else if show_image {
             self.image.has_selection()
+        } else if show_media {
+            self.media.selected().is_some()
         } else {
             self.reader.buffer().has_selection() && self.open.borrow().is_some()
         };
@@ -688,6 +700,7 @@ impl View {
                         .is_none_or(|open| open.document_id() != id)
                         && !view.pdf.displays_document(id)
                         && !view.image.displays_document(id)
+                        && !view.media.displays_document(id)
                 });
                 if stale {
                     view.open_document(state.document, state.query.submitted);
@@ -904,6 +917,12 @@ impl View {
                         )
                         .map_err(image::error)?;
                         Ok(Some(open.document_id().to_owned()))
+                    } else if media_workspace::supports_media(relative) {
+                        let open = media_workspace::register_expected_media(
+                            &mut store, space, &root.path, relative, identity, collection, &cancel,
+                        )
+                        .map_err(media::error)?;
+                        Ok(Some(open.document_id().to_owned()))
                     } else {
                         let open = text_workspace::register_expected_text(
                             &mut store, space, &root.path, relative, identity, collection, &cancel,
@@ -939,6 +958,7 @@ impl View {
         self.editors.sync_controls(false, false);
         self.pdf.clear();
         self.image.clear();
+        self.media.clear();
         self.reader_stack.set_visible_child_name("text");
         self.comment.set_text("");
         self.reader.buffer().set_text("");
@@ -977,6 +997,10 @@ impl View {
         }
         if image_workspace::supports_image(&path) {
             self.open_image_document(space, document, &path, restore_search);
+            return;
+        }
+        if media_workspace::supports_media(&path) {
+            self.open_media_document(space, document, &path, restore_search);
             return;
         }
         let Some(hold) = self.hold_document(&document) else {
@@ -1041,6 +1065,16 @@ impl View {
                     self.excerpts.append(&list_row(&caption));
                     continue;
                 }
+                SavedExcerpt::Media(excerpt) => {
+                    let position = media::describe(excerpt.anchor);
+                    let caption = if excerpt.comment.is_empty() {
+                        position
+                    } else {
+                        format!("{} · {position}", excerpt.comment)
+                    };
+                    self.excerpts.append(&list_row(&caption));
+                    continue;
+                }
             };
             let quote = quote.lines().next().unwrap_or_default();
             let caption = if comment.is_empty() {
@@ -1072,6 +1106,10 @@ impl View {
         }
         if self.is_image() {
             self.capture_image(space);
+            return;
+        }
+        if self.is_media() {
+            self.capture_media(space);
             return;
         }
         let Some(open) = self.open.borrow().clone() else {
@@ -1194,6 +1232,10 @@ impl View {
         self.reader_stack.visible_child_name().as_deref() == Some("image")
     }
 
+    fn is_media(&self) -> bool {
+        self.reader_stack.visible_child_name().as_deref() == Some("media")
+    }
+
     fn highlight(&self, text: &str, range: TextRange, status: &str) {
         let Some(range) = range.as_range() else {
             return;
@@ -1224,6 +1266,7 @@ pub(super) fn supports_source(name: &OsStr) -> bool {
     text_workspace::supports_text(path)
         || pdf::supports(path)
         || image_workspace::supports_image(path)
+        || media_workspace::supports_media(path)
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {

@@ -1260,8 +1260,8 @@ its location against the current source.
 In Notes, put the caret on a pasted excerpt link and use **打开链接** or
 `Ctrl+Enter`. From Vim, pass the link destination to `jwm-files --open-anchor`
 as one argument. Files opens the excerpt's owning space on the current display
-and verifies the original source before highlighting the saved text, PDF page,
-or image region.
+and verifies the original source. It highlights the saved text, PDF page, or
+image region, or opens the saved time in the media player.
 
 A text citation can follow a file renamed in the same folder when Files can
 verify a single matching file identity. The saved citation keeps its original
@@ -1353,6 +1353,20 @@ PDF reading uses the Poppler tools supplied by `poppler-utils` on Debian and
 Ubuntu and supports inputs up to 256 MiB. The reader shows scanned pages as
 images and indicates when a page has no selectable text. It uses physical
 page numbers. Password-protected PDFs require an unlocked copy.
+
+#### Media time references
+
+Collect a local audio or video file with **加入集合…**. Files checks its
+duration and embedded tracks with the installed JWM player. Enter the start
+in seconds, including decimal fractions if needed. Leave the end blank for
+a point, or enter an end to capture a range. Choose an embedded audio or
+subtitle track if the citation needs to preserve that choice.
+
+Use **在播放器中打开** to preview the file or the selected time. Choose
+**保存选区摘录** to save the time and an optional comment. Opening the saved
+citation starts a player at the saved point or range after verifying the file
+version and the media timeline. The saved citation stays available if the
+source changed or is offline.
 
 ### Save and restore tabs (opt-in)
 
