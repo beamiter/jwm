@@ -4,6 +4,7 @@ mod git;
 
 use std::path::{Path, PathBuf};
 
+pub use jwm_content_core::text_formats::supports_code;
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
 
@@ -57,33 +58,6 @@ pub enum CodeResolution {
 pub struct ReopenedCode {
     pub resolution: CodeResolution,
     pub source: Option<CodeSource>,
-}
-
-/// File names eligible for the bounded UTF-8 code reader.
-pub fn supports_code(path: &Path) -> bool {
-    const NAMES: &[&str] = &[
-        "build",
-        "cmakelists.txt",
-        "dockerfile",
-        "gemfile",
-        "justfile",
-        "makefile",
-        "rakefile",
-    ];
-    const EXTENSIONS: &[&str] = &[
-        "asm", "bazel", "bash", "c", "cc", "clj", "cmake", "cpp", "cs", "css", "cxx", "dart", "el",
-        "erl", "ex", "exs", "fish", "fs", "go", "h", "hpp", "hs", "html", "java", "jl", "js",
-        "json", "jsx", "kt", "kts", "lua", "m", "mjs", "ml", "mli", "nix", "php", "pl", "proto",
-        "py", "r", "rb", "rs", "scala", "sh", "sql", "svelte", "swift", "tf", "toml", "ts", "tsx",
-        "vim", "vue", "xml", "yaml", "yml", "zig", "zsh",
-    ];
-    path.file_name()
-        .is_some_and(|name| NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)))
-        || path.extension().is_some_and(|extension| {
-            EXTENSIONS
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        })
 }
 
 pub fn register_expected_code(

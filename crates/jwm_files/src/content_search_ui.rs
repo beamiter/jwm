@@ -304,6 +304,8 @@ fn row(hit: &Hit) -> gtk::ListBoxRow {
         Kind::Note => "笔记",
         Kind::Video => "视频",
         Kind::Pdf => "PDF",
+        Kind::Code => "代码",
+        Kind::Log => "日志",
     };
     let description = format!(
         "{kind} · {} · {}",

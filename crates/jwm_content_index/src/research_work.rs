@@ -18,7 +18,7 @@ use std::{
 
 // Advance when checkpointed text, PDF extraction limits or coverage change.
 // Reference revisions independently invalidate the baseline.
-const EXTRACTOR_REVISION: i64 = 1;
+const EXTRACTOR_REVISION: i64 = 2;
 const MAX_PENDING: i64 = 8192;
 const BATCH_FILES: i64 = 32;
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;
@@ -87,10 +87,6 @@ fn from_optional_blob<const N: usize>(
         .transpose()
 }
 
-fn kind(relative: &Path) -> Option<Kind> {
-    Kind::of_path(relative).filter(|kind| matches!(kind, Kind::Note | Kind::Pdf))
-}
-
 fn observe(
     root: &Root,
     ticket: &Ticket,
@@ -111,7 +107,7 @@ fn observe(
                 kind: FileKind::Regular,
                 identity,
             }) => {
-                let source = if kind(&ticket.relative).is_some() {
+                let source = if Kind::of_research_path(&ticket.relative).is_some() {
                     let Ok(source) = open_indexed_preview(
                         &root.path,
                         root.identity,
@@ -357,7 +353,7 @@ impl Store {
                 return Ok(ResearchWork::Reconcile);
             };
             let payload = source
-                .zip(kind(&ticket.relative))
+                .zip(Kind::of_research_path(&ticket.relative))
                 .and_then(|(source, kind)| {
                     ResearchPayload::extract(kind, &ticket.relative, source, cancel)
                 });
@@ -639,7 +635,7 @@ fn save_checkpoint(
             root, relative, EXTRACTOR_REVISION, evidence.observed_kind,
             evidence.item.as_ref().map(|value| value.as_slice()),
             evidence.version.as_ref().map(|value| value.as_slice()),
-            kind(&ticket.relative).map(|kind| kind as i64),
+            Kind::of_research_path(&ticket.relative).map(|kind| kind as i64),
             payload.as_ref().map(|value| value.title.as_str()),
             payload.as_ref().map(|value| value.detail.as_str()),
             payload.as_ref().map(|value| value.folded.as_str()),

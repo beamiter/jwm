@@ -352,6 +352,9 @@ impl<'a> SemanticIndex<'a> {
             )?;
             for hit in page.search.hits {
                 check_active(cancel)?;
+                if !matches!(hit.kind(), Kind::Note | Kind::Pdf) {
+                    continue;
+                }
                 if publication.coverage.documents == MAX_DOCUMENTS
                     || publication.coverage.chunks == MAX_CHUNKS
                 {

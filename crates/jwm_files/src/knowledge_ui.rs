@@ -1360,6 +1360,7 @@ pub(super) fn supports_source(name: &OsStr) -> bool {
     let path = Path::new(name);
     text_workspace::supports_text(path)
         || code_workspace::supports_code(path)
+        || text_workspace::supports_log(path)
         || pdf::supports(path)
         || image_workspace::supports_image(path)
         || media_workspace::supports_media(path)

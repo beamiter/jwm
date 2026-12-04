@@ -2,6 +2,7 @@
 
 mod byte_cache;
 pub mod commands;
+pub mod text_formats;
 pub use byte_cache::ByteCache;
 
 #[cfg(unix)]

@@ -29,28 +29,9 @@ pub(crate) struct Fields {
 
 pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) -> Fields {
     match kind {
-        Kind::Note => source
+        Kind::Note | Kind::Code | Kind::Log => source
             .read_text(cancel)
-            .map(|value| {
-                let body = bounded(&value.text, TEXT_BODY_INDEX_BYTES);
-                let title = body
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("<!--"))
-                    .map(|line| line.trim_start_matches('#').trim())
-                    .map_or_else(String::new, |line| label(line, 180));
-                let detail = body
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with(['#', '<']))
-                    .map_or_else(String::new, |line| label(line, 240));
-                Fields {
-                    title,
-                    detail,
-                    body,
-                    enriched: true,
-                }
-            })
+            .map(|value| text_fields(kind, &value.text))
             .unwrap_or_default(),
         Kind::Image => source
             .clone_input()
@@ -72,6 +53,27 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
             .unwrap_or_default(),
         // The research catalog stores PDF pages and coverage separately.
         Kind::Pdf => Fields::default(),
+    }
+}
+
+fn text_fields(kind: Kind, text: &str) -> Fields {
+    let body = bounded(text, TEXT_BODY_INDEX_BYTES);
+    let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
+    let (title, first_detail) = if kind == Kind::Note {
+        let title = lines()
+            .find(|line| !line.starts_with("<!--"))
+            .map(|line| line.trim_start_matches('#').trim())
+            .map_or_else(String::new, |line| label(line, 180));
+        (title, lines().find(|line| !line.starts_with(['#', '<'])))
+    } else {
+        (String::new(), lines().next())
+    };
+    let detail = first_detail.map_or_else(String::new, |line| label(line, 240));
+    Fields {
+        title,
+        detail,
+        body,
+        enriched: true,
     }
 }
 

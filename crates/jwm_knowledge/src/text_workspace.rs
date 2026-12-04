@@ -1,4 +1,4 @@
-//! The local collect, read, capture and reopen workflow for Markdown and text.
+//! The local collect, read, capture and reopen workflow for text sources.
 //! Callers perform these operations on a worker and retain the displayed snapshot
 //! while a selection is being made.
 
@@ -19,6 +19,7 @@ use crate::{
         VersionId,
     },
 };
+pub use jwm_content_core::text_formats::supports_log;
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
 use std::{
@@ -409,6 +410,7 @@ fn recover_renamed_text(
     require_readable(route.relative()).map_err(|_| unverified())?;
     if crate::code_workspace::supports_code(route.relative())
         != crate::code_workspace::supports_code(relative)
+        || supports_log(route.relative()) != supports_log(relative)
         || is_markdown(route.relative()) != is_markdown(relative)
     {
         return Err(unverified());
@@ -554,7 +556,7 @@ fn is_markdown(path: &Path) -> bool {
 }
 
 fn require_text(path: &Path) -> Result<()> {
-    if supports_text(path) {
+    if supports_text(path) || supports_log(path) {
         Ok(())
     } else {
         Err(TextWorkspaceError::UnsupportedFormat)

@@ -7,6 +7,7 @@ pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 pub use jwm_markdown::references::Kind as ReferenceKind;
 pub use research_work::ResearchWork;
 
+use jwm_content_core::text_formats::{supports_code, supports_log};
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexEntry, PreviewSource, WalkOptions, check_index_root,
     open_indexed_preview, visit_local_index,
@@ -108,9 +109,18 @@ pub enum Kind {
     Note,
     Video,
     Pdf,
+    Code,
+    Log,
 }
 
 impl Kind {
+    const RESEARCH: [i64; 4] = [
+        Self::Note as i64,
+        Self::Pdf as i64,
+        Self::Code as i64,
+        Self::Log as i64,
+    ];
+
     pub fn of_path(path: &Path) -> Option<Self> {
         Some(
             match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -127,6 +137,17 @@ impl Kind {
         )
     }
 
+    /// Classify document sources for explicitly authorized Knowledge research.
+    pub fn of_research_path(path: &Path) -> Option<Self> {
+        if supports_code(path) {
+            Some(Self::Code)
+        } else if supports_log(path) {
+            Some(Self::Log)
+        } else {
+            Self::of_path(path).filter(|kind| matches!(kind, Self::Note | Self::Pdf))
+        }
+    }
+
     fn from_sql(raw: i64) -> rusqlite::Result<Self> {
         match raw {
             1 => Ok(Self::Image),
@@ -134,6 +155,8 @@ impl Kind {
             3 => Ok(Self::Note),
             4 => Ok(Self::Video),
             5 => Ok(Self::Pdf),
+            6 => Ok(Self::Code),
+            7 => Ok(Self::Log),
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }
@@ -435,7 +458,7 @@ impl ResearchPayload {
             }
             (fields, None, Vec::new())
         };
-        let references = is_markdown(relative).then(|| {
+        let references = (kind == Kind::Note && is_markdown(relative)).then(|| {
             let body = &fields.body;
             // A cutoff must not turn a partial line into a complete Markdown reference.
             let source = if body.len() as u64 == file_bytes {
@@ -513,7 +536,7 @@ impl<'conn> ResearchStage<'conn> {
         cancel: &Cancellation,
     ) -> Result<()> {
         cancel.check()?;
-        let Some(kind @ (Kind::Note | Kind::Pdf)) = Kind::of_path(entry.relative) else {
+        let Some(kind) = Kind::of_research_path(entry.relative) else {
             return Ok(());
         };
         if entry.kind != FileKind::Regular {
@@ -831,7 +854,7 @@ impl Store {
         self.rebuild_scope(root, cancel, Some(Kind::Note), before_publish)
     }
 
-    /// Build a research catalog of up to 120,000 Markdown, text and PDF documents
+    /// Build a research catalog of up to 120,000 Markdown, text, PDF, code and log documents
     /// under one root, visiting at most 160,000 names and 8,192 directories.
     /// The indexed payload is capped at 768 MiB. SQLite database pages are capped
     /// at 1 GiB for disposable staging and 4 GiB for the catalog. SQLite may also
@@ -1002,8 +1025,8 @@ impl Store {
             };
             let version = source.version().cache_key_bytes();
             let reuse = self.0.query_row(
-                "SELECT title,detail,folded FROM docs WHERE root_id=? AND relative=? AND version=? AND enriched=1",
-                params![snapshot.id, relative.as_os_str().as_bytes(), version.as_slice()],
+                "SELECT title,detail,folded FROM docs WHERE root_id=? AND relative=? AND version=? AND kind=? AND enriched=1",
+                params![snapshot.id, relative.as_os_str().as_bytes(), version.as_slice(), kind as i64],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
             ).optional()?;
             let (title, detail, folded, enriched) = if let Some((title, detail, folded)) = reuse {
@@ -1157,7 +1180,7 @@ impl Store {
         self.search_scope(scope, query, kind, after_relative, limit, false)
     }
 
-    /// Search a research snapshot, yielding one hit per Markdown, text or PDF document.
+    /// Search a research snapshot, yielding one hit per matching research document.
     /// Quoted phrases are literal, and the raw path key is exclusive.
     pub fn search_research_scope_page(
         &self,
@@ -1166,7 +1189,22 @@ impl Store {
         after_relative: Option<&Path>,
         limit: usize,
     ) -> Result<Option<Search>> {
-        self.search_scope(scope, query, None, after_relative, limit, true)
+        self.search_research_scope_page_kind(scope, query, None, after_relative, limit)
+    }
+
+    /// Apply a research source kind to the same scoped, raw-path continuation.
+    pub fn search_research_scope_page_kind(
+        &self,
+        scope: &Scope,
+        query: &str,
+        kind: Option<Kind>,
+        after_relative: Option<&Path>,
+        limit: usize,
+    ) -> Result<Option<Search>> {
+        if kind.is_some_and(|kind| !Kind::RESEARCH.contains(&(kind as i64))) {
+            return Err("Unsupported research source format".into());
+        }
+        self.search_scope(scope, query, kind, after_relative, limit, true)
     }
 
     /// Locate a candidate from another derived index by its exact raw relative path.
@@ -1175,6 +1213,7 @@ impl Store {
         if !self.scope_current(scope)? {
             return Ok(None);
         }
+        let [note, pdf, code, log] = Kind::RESEARCH;
         let hit = self
             .0
             .query_row(
@@ -1182,7 +1221,7 @@ impl Store {
                     "SELECT {HIT_COLUMNS} FROM docs d JOIN roots r ON r.id=d.root_id
                      LEFT JOIN research_pdf p ON p.document_id=d.id
                      WHERE d.root_id=? AND r.incarnation=? AND r.generation=? AND d.relative=?
-                       AND d.kind IN (?,?) AND NOT EXISTS (SELECT 1 FROM research_work w
+                       AND d.kind IN (?,?,?,?) AND NOT EXISTS (SELECT 1 FROM research_work w
                            WHERE w.root_id=d.root_id AND w.relative=d.relative)"
                 ),
                 params![
@@ -1190,8 +1229,10 @@ impl Store {
                     scope.incarnation.as_slice(),
                     scope.generation,
                     relative.as_os_str().as_bytes(),
-                    Kind::Note as i64,
-                    Kind::Pdf as i64,
+                    note,
+                    pdf,
+                    code,
+                    log,
                 ],
                 hit,
             )
@@ -1370,6 +1411,7 @@ impl Store {
             let mut nearby = self.search_research_nearby(
                 scope,
                 &terms,
+                kind,
                 after.map(|(_, relative)| relative),
                 limit + 1,
             )?;
@@ -1409,9 +1451,8 @@ impl Store {
             sql.push_str(" AND d.kind=?");
             args.push(Value::Integer(kind as i64));
         } else if research {
-            sql.push_str(" AND d.kind IN (?,?)");
-            args.push(Value::Integer(Kind::Note as i64));
-            args.push(Value::Integer(Kind::Pdf as i64));
+            sql.push_str(" AND d.kind IN (?,?,?,?)");
+            args.extend(Kind::RESEARCH.map(Value::Integer));
         }
         if research {
             sql.push_str(
@@ -1465,6 +1506,7 @@ impl Store {
         &self,
         scope: &Scope,
         terms: &[String],
+        kind: Option<Kind>,
         after: Option<&Path>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
@@ -1475,7 +1517,7 @@ impl Store {
         let mut sql = format!(
             "WITH nearby AS MATERIALIZED (
                 SELECT d.id,d.relative FROM docs d
-                WHERE d.root_id=? AND d.relative>? AND d.kind IN (?,?)
+                WHERE d.root_id=? AND d.relative>? AND d.kind IN (?,?,?,?)
                   AND NOT EXISTS (SELECT 1 FROM research_work w
                                   WHERE w.root_id=d.root_id AND w.relative=d.relative)
                 ORDER BY d.relative LIMIT ?
@@ -1487,12 +1529,19 @@ impl Store {
         let mut args = vec![
             Value::Integer(scope.id),
             Value::Blob(after.map_or_else(Vec::new, |path| path.as_os_str().as_bytes().into())),
-            Value::Integer(Kind::Note as i64),
-            Value::Integer(Kind::Pdf as i64),
+        ];
+        args.extend(Kind::RESEARCH.map(Value::Integer));
+        args.extend([
             Value::Integer(RESEARCH_NEARBY_DOCS),
             Value::Blob(scope.incarnation.to_vec()),
             Value::Integer(scope.generation),
-        ];
+        ]);
+        if let Some(kind) = kind {
+            // Apply this to the bounded path prefix so a rare kind cannot make
+            // the fast path scan the whole catalog before falling back to FTS.
+            sql.push_str(" AND d.kind=?");
+            args.push(Value::Integer(kind as i64));
+        }
         for term in terms {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term.clone()));
@@ -1552,7 +1601,8 @@ impl Store {
     pub fn confirm(&self, hit: &Hit, cancel: &Cancellation) -> Result<PreviewSource> {
         let root = &hit.scope.root;
         if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope)
-            || Kind::of_path(&hit.relative) != Some(hit.kind)
+            || (Kind::of_path(&hit.relative) != Some(hit.kind)
+                && Kind::of_research_path(&hit.relative) != Some(hit.kind))
             || self.hit_is_pending(hit.scope.id, &hit.relative)?
         {
             return Err("Content index result has expired".into());
