@@ -271,6 +271,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "image-reader", feature = "pdf-reader"))]
+    fn observed_file_identity(path: &Path) -> LocalIdentity {
+        let file = File::open(path).unwrap();
+        file_identity(&file, FileVersion::from(&file.metadata().unwrap()))
+    }
+
     #[test]
     fn rename_and_cross_directory_move_keep_the_captured_excerpt_and_memberships() {
         let fixture = Fixture::new();
@@ -371,5 +377,154 @@ mod tests {
         let saved = store.create_space("Saved").unwrap();
         let reopened = Store::open_existing(&profile).unwrap().unwrap();
         assert_eq!(reopened.create_space("Saved").unwrap(), saved);
+    }
+
+    #[cfg(feature = "image-reader")]
+    #[test]
+    fn moved_image_reopens_only_when_its_full_saved_bytes_match() {
+        use crate::image_anchors::ImageSelection;
+        use crate::image_workspace::{
+            self, CollectImage, ImageCapture, ImageResolution, PreviewSize,
+        };
+        use std::io::Write;
+
+        let fixture = Fixture::new();
+        let original = fixture.0.join("capture.jpg");
+        let renamed = fixture.0.join("evidence.jpg");
+        let jpeg = include_bytes!(
+            "../../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"
+        );
+        fs::write(&original, jpeg).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("profile")).unwrap();
+        let space = store.create_space("Image evidence").unwrap();
+        attach_root(&mut store, space, &fixture.0).unwrap();
+        let identity = observed_file_identity(&original);
+        let opened = image_workspace::register_expected_image(
+            &mut store,
+            space,
+            &fixture.0,
+            Path::new("capture.jpg"),
+            identity.file_identity(),
+            CollectImage {
+                collection: None,
+                size: PreviewSize::Original,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let excerpt = image_workspace::capture_selection(
+            &mut store,
+            space,
+            &opened,
+            ImageCapture {
+                request_id: "abcdef1234567890abcdef1234567890",
+                selection: ImageSelection::Whole,
+                comment: "Verified pixels",
+            },
+        )
+        .unwrap();
+        let capture = store.version(excerpt.version).unwrap().unwrap();
+        let receipt = finish_move(&original, &renamed);
+        if identity.birth_time.is_none() || root_identity(&fixture.0).unwrap().birth_time.is_none()
+        {
+            assert!(!store.retarget_moved_source(receipt).unwrap());
+            return;
+        }
+        assert!(store.retarget_moved_source(receipt).unwrap());
+        let restored = image_workspace::reopen_excerpt(
+            &store,
+            space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.resolution,
+            ImageResolution::Exact(ImageSelection::Whole)
+        );
+        assert_eq!(restored.source.unwrap().path(), renamed);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&renamed)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        let edited = image_workspace::reopen_excerpt(
+            &store,
+            space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(edited.resolution, ImageResolution::VersionChanged);
+        assert!(edited.source.is_none());
+        assert_eq!(store.version(excerpt.version).unwrap().unwrap(), capture);
+    }
+
+    #[cfg(feature = "pdf-reader")]
+    #[test]
+    #[ignore = "requires the installed Poppler PDF tools"]
+    fn moved_pdf_with_identical_bytes_uses_the_captured_physical_page() {
+        use crate::pdf_anchors::PdfResolution;
+        use crate::pdf_workspace::{self, PdfSelection};
+
+        let fixture = Fixture::new();
+        let original = fixture.0.join("original.pdf");
+        let renamed = fixture.0.join("evidence.pdf");
+        fs::write(
+            &original,
+            include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf"),
+        )
+        .unwrap();
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("profile")).unwrap();
+        let space = store.create_space("PDF evidence").unwrap();
+        attach_root(&mut store, space, &fixture.0).unwrap();
+        let identity = observed_file_identity(&original);
+        let opened = pdf_workspace::register_expected_pdf(
+            &mut store,
+            space,
+            &fixture.0,
+            Path::new("original.pdf"),
+            identity.file_identity(),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let page = pdf_workspace::read_page(&mut store, &opened, 2, 320, &cancel).unwrap();
+        let quote = "Rotated evidence";
+        let start = page.text().find(quote).unwrap();
+        let excerpt = pdf_workspace::capture_selection(
+            &mut store,
+            space,
+            &page,
+            PdfSelection {
+                request_id: "abcdef1234567890abcdef1234567890",
+                range: start..start + quote.len(),
+                comment: "Verified text",
+            },
+        )
+        .unwrap();
+        let capture = store.version(excerpt.version).unwrap().unwrap();
+        let receipt = finish_move(&original, &renamed);
+        if identity.birth_time.is_none() || root_identity(&fixture.0).unwrap().birth_time.is_none()
+        {
+            assert!(!store.retarget_moved_source(receipt).unwrap());
+            return;
+        }
+        assert!(store.retarget_moved_source(receipt).unwrap());
+        let restored =
+            pdf_workspace::reopen_excerpt(&mut store, space, &excerpt, 320, &cancel).unwrap();
+        assert!(
+            matches!(restored.resolution, PdfResolution::Exact(location) if location.page_index == 1)
+        );
+        let page = restored.page.unwrap();
+        assert_eq!(page.document().path(), renamed);
+        assert_eq!(page.page_number(), 2);
+        assert_eq!(store.version(excerpt.version).unwrap().unwrap(), capture);
     }
 }

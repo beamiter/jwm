@@ -5,7 +5,7 @@ use crate::{
     image_anchors::{ImageAnchor, ImageFrame, ImageSelection},
     local_source::{
         self, Binding, FINGERPRINT_BYTES, LocalSourceError, METADATA_BYTES, PinnedFile,
-        source_fingerprint, source_key, split_source_key,
+        same_fingerprinted_bytes, source_fingerprint, source_key, split_source_key,
     },
     store::{
         CollectionId, FileObservation, ImageExcerpt, Root, SavedExcerpt, SpaceId, Store,
@@ -298,7 +298,10 @@ fn reopen_exact(
         image.pinned.verify(cancel)?;
         Ok(())
     };
-    if image.fingerprint != captured.fingerprint.as_slice() {
+    let unchanged = image.fingerprint == captured.fingerprint.as_slice()
+        || (bound.path != captured.captured_path
+            && same_fingerprinted_bytes(&image.fingerprint, &captured.fingerprint));
+    if !unchanged {
         verify_membership()?;
         return Ok(ReopenedImageExcerpt {
             resolution: ImageResolution::VersionChanged,

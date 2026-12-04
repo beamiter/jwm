@@ -121,6 +121,8 @@ jobs:
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
             pdf_workspace::tests::collects_renders_captures_and_reopens_a_verified_pdf -- --exact --ignored
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
+            store::source_move::tests::moved_pdf_with_identical_bytes_uses_the_captured_physical_page -- --exact --ignored
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
             text_index::tests::backlinks_follow_saved_pdf_citations_when_the_source_is_offline -- --exact --ignored
 
       - name: Check the isolated durable operation service

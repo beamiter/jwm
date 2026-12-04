@@ -64,6 +64,11 @@ pub(crate) fn source_fingerprint(
     fingerprint
 }
 
+#[cfg(any(feature = "image-reader", feature = "pdf-reader"))]
+pub(crate) fn same_fingerprinted_bytes(current: &[u8; FINGERPRINT_BYTES], captured: &[u8]) -> bool {
+    captured.get(METADATA_BYTES..) == Some(&current[METADATA_BYTES..])
+}
+
 /// Bind to the exact fingerprint when the filesystem cannot distinguish inode reuse.
 pub(crate) fn source_key(
     identity: LocalIdentity,

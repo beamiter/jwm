@@ -1274,8 +1274,10 @@ Files updates a collected regular file's location after a verified single-file
 rename or same-mount cut and paste. The old and new locations must belong to
 authorized sources in every space that shares the document. The document ID,
 captured path, and captured version stay with the citation. Opening it still
-checks the version required by that format. Text citations can also follow an
-external same-folder rename when Files verifies a single matching file identity.
+checks the version required by that format. PDF pages and image regions can
+reopen at the exact location after a move when the original bytes still match.
+Text citations can also follow an external same-folder rename when Files
+verifies a single matching file identity.
 
 #### Code line references
 

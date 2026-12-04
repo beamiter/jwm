@@ -8,7 +8,7 @@ use crate::{
     anchors::SourceUnavailable,
     local_source::{
         self, Binding, FINGERPRINT_BYTES, LocalIdentity, LocalSourceError, METADATA_BYTES,
-        PinnedFile, source_fingerprint, source_key, split_source_key,
+        PinnedFile, same_fingerprinted_bytes, source_fingerprint, source_key, split_source_key,
     },
     pdf_anchors::{
         PdfAnchor, PdfAnchorUnavailable, PdfPageSize, PdfPageText, PdfRect, PdfResolution,
@@ -352,7 +352,10 @@ pub fn reopen_excerpt(
         cancel,
         |store, pdf| {
             let cancelled = || cancel.check().is_err();
-            let (resolution, layout) = if captured.fingerprint == pdf.fingerprint {
+            let unchanged = captured.fingerprint == pdf.fingerprint
+                || (captured.captured_path.strip_prefix(&pdf.root.path).ok() != Some(pdf.relative)
+                    && same_fingerprinted_bytes(&pdf.fingerprint, &captured.fingerprint));
+            let (resolution, layout) = if unchanged {
                 pdf.resolve_exact(&excerpt.anchor, &cancelled)?
             } else {
                 pdf.resolve_updated(&excerpt.anchor, &cancelled)?
