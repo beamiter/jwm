@@ -1213,6 +1213,14 @@ the knowledge space resumes pending requests while the last published index
 remains searchable. Requests for the same source in the space are coalesced.
 Retry scans reuse previously published file versions when they still match.
 
+While a knowledge space is open, Files watches local sources with a published
+index. Changes to individual files enter a durable work queue. A newer event
+for the same file supersedes earlier work. Extraction checkpoints are tied to the
+verified file version and can be published after reopening the space. Changes
+to directory structure, mount changes, and gaps in the event stream request
+a full reconciliation. Newly submitted searches skip files with pending work
+until they are verified and published.
+
 Each page displays up to 120 document hits. Use **上一页** and **下一页** to
 browse. If the index or source authorization changes, the current page stays
 visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to verify and

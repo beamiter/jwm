@@ -1,6 +1,7 @@
 //! Explicit space-local search and collection from verified text and PDF index hits.
 
 mod index_refresh;
+mod live_index;
 #[cfg(test)]
 mod paint_acceptance;
 
@@ -91,6 +92,7 @@ pub(super) struct Pane {
     rebuild: gtk::Button,
     index_status: gtk::Label,
     index_refreshes: index_refresh::RefreshJobs,
+    live_index: live_index::Ticker,
     session: RefCell<Option<Arc<Session>>>,
 }
 
@@ -176,6 +178,7 @@ impl Pane {
             rebuild,
             index_status,
             index_refreshes: index_refresh::RefreshJobs::default(),
+            live_index: live_index::Ticker::default(),
             session: RefCell::default(),
         }
     }
@@ -571,6 +574,26 @@ impl View {
         self.show_search_page(Arc::new(expired));
     }
 
+    pub(in crate::knowledge_ui) fn publish_live_index_changes(&self) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let changed = self.search.live_index.take_changes();
+        let session = self.current().and_then(|state| {
+            state
+                .query
+                .session
+                .filter(|session| state.space == Some(session.space))
+        });
+        if !changed.is_empty()
+            && let Some(session) = session
+            && !session.expired
+            && changed.iter().any(|root| session.roots.contains(root))
+        {
+            self.expire_search_page(&session);
+        }
+    }
+
     fn collect_search_hit(self: &Rc<Self>, row: i32) {
         if self.pending.borrow().is_some() {
             return;
@@ -783,6 +806,114 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(4));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native display and XDG data and state directories"]
+    fn native_knowledge_follows_watched_edits_and_reconciles_a_window_gap() {
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+        gtk::init().unwrap();
+        gtk::Settings::default()
+            .unwrap()
+            .set_property("gtk-enable-animations", false);
+        let source = data.join("watched-source");
+        let unindexed = data.join("unindexed-source");
+        for path in [&source, &unindexed] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let note = source.join("entry.md");
+        fs::write(&note, "# Saved entry\nbefore-watcher-anchor\n").unwrap();
+        fs::write(unindexed.join("private.md"), "not-indexed-anchor\n").unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Watched source acceptance").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        text_workspace::attach_root(&mut store, space, &unindexed).unwrap();
+        let root = store
+            .roots(space)
+            .unwrap()
+            .into_iter()
+            .find(|root| root.path == source)
+            .unwrap();
+        let index = TextIndex::from_environment().unwrap();
+        let cancel = Cancellation::default();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.LiveIndexAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let open = || {
+            crate::open_window(
+                &app,
+                &source,
+                &source,
+                &[],
+                &crate::copy_ui::CopyBuffer::default(),
+            );
+            let window = app.active_window().unwrap();
+            gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+            window
+        };
+        let window = open();
+        let find = |name| named(window.upcast_ref::<gtk::Widget>(), name).unwrap();
+        let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+        let status: gtk::Label = find("jwm-knowledge-index-status").downcast().unwrap();
+        let refresh: gtk::Button = find("jwm-knowledge-search-refresh").downcast().unwrap();
+        let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+        until(
+            || status.text().contains("已索引 1 项"),
+            "initial watch catch-up published",
+        );
+        entry.set_text("before-watcher-anchor");
+        entry.emit_activate();
+        until(|| results.row_at_index(0).is_some(), "old visible result");
+
+        fs::write(&note, "discarded-intermediate-anchor\n").unwrap();
+        fs::write(&note, "after-watcher-anchor\n").unwrap();
+        let has_hit = |query| {
+            index
+                .search(&store, space, query, &cancel)
+                .is_ok_and(|search| search.hits.len() == 1)
+        };
+        until(
+            || has_hit("after-watcher-anchor"),
+            "in-place edit published by watcher",
+        );
+        until(
+            || refresh.is_visible() && refresh.is_sensitive(),
+            "visible page marked expired",
+        );
+        assert!(results.row_at_index(0).is_some());
+        assert!(!has_hit("discarded-intermediate-anchor"));
+        assert!(!has_hit("not-indexed-anchor"));
+        entry.set_text("after-watcher-anchor");
+        entry.emit_activate();
+        until(
+            || results.row_at_index(0).is_some(),
+            "refreshed content visible",
+        );
+
+        let added = source.join("new-folder");
+        fs::create_dir(&added).unwrap();
+        fs::write(added.join("added.md"), "directory-topology-anchor\n").unwrap();
+        until(
+            || has_hit("directory-topology-anchor"),
+            "topology event reconciled",
+        );
+
+        window.destroy();
+        drop(window);
+        fs::write(&note, "changed-during-window-gap\n").unwrap();
+        let reopened = open();
+        until(
+            || has_hit("changed-during-window-gap"),
+            "window gap reconciled after reopening",
+        );
+        assert!(!has_hit("after-watcher-anchor"));
+        reopened.destroy();
     }
 
     #[test]

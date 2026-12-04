@@ -186,8 +186,12 @@ fn named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     None
 }
 
-fn wait_for_ready(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(12);
+fn wait_for_ready(ready: impl FnMut() -> bool) {
+    wait_until_ready(Duration::from_secs(12), ready);
+}
+
+fn wait_until_ready(timeout: Duration, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !ready() {
         assert!(
             Instant::now() < deadline,
@@ -283,6 +287,7 @@ fn measure_first_paint(documents: usize, max_p95: Duration) {
     let find = |name| named(widget, name).unwrap();
     let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
     let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+    let index_status: gtk::Label = find("jwm-knowledge-index-status").downcast().unwrap();
     let submit: gtk::Button = find("jwm-knowledge-search").downcast().unwrap();
     let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
     let viewport = results
@@ -302,6 +307,11 @@ fn measure_first_paint(documents: usize, max_p95: Duration) {
 
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     wait_for_ready(|| spaces.active_text().as_deref() == Some(space_name.as_str()));
+    wait_until_ready(Duration::from_secs(75), || {
+        index_status
+            .text()
+            .contains(&format!("已索引 {documents} 项"))
+    });
     entry.grab_focus();
     let queries = Rc::new([
         Expectation::new(

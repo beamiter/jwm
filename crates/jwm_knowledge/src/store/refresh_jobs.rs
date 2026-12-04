@@ -1,7 +1,7 @@
 //! Durable requests for reconciliation of explicitly indexed roots.
 
 use super::{Result, Root, SpaceId, Store, StoreError, decode_path};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +63,47 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep a pending reconciliation selected by a user or another worker.
+    pub(crate) fn ensure_index_refresh(&self, space: SpaceId, root: &Root) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO index_refresh_jobs (space_id,root_id,request)
+             SELECT sr.space_id,r.id,lower(hex(randomblob(16))) FROM space_roots sr
+             JOIN roots r ON r.id=sr.root_id WHERE sr.space_id=? AND r.path=? AND r.identity=?
+             ON CONFLICT(space_id,root_id) DO NOTHING",
+            params![space.0, root.path.as_os_str().as_bytes(), root.identity],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn has_index_refresh(&self, space: SpaceId, root: &Root) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_refresh_jobs j JOIN roots r ON r.id=j.root_id
+             WHERE j.space_id=? AND r.path=? AND r.identity=?)",
+            params![space.0, root.path.as_os_str().as_bytes(), root.identity],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Hold the attachment stable for a bounded derived-index write. Callers
+    /// acquire this guard before opening the catalog's write transaction.
+    pub(crate) fn guard_index_attachment(
+        &self,
+        space: SpaceId,
+        root: &Root,
+    ) -> Result<Transaction<'_>> {
+        let guard = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let authorized = guard.query_row(
+            "SELECT EXISTS(SELECT 1 FROM space_roots sr JOIN roots r ON r.id=sr.root_id
+             WHERE sr.space_id=? AND r.path=? AND r.identity=?)",
+            params![space.0, root.path.as_os_str().as_bytes(), root.identity],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !authorized {
+            return Err(StoreError::RootNotAuthorized);
+        }
+        Ok(guard)
     }
 
     pub(crate) fn index_refresh_is_current(&self, job: &IndexRefreshJob) -> Result<bool> {

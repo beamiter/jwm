@@ -1,6 +1,7 @@
 //! Rebuildable text and PDF catalogs for authorized knowledge roots.
 
 mod backlinks;
+mod live;
 mod refresh;
 
 use crate::{
@@ -28,6 +29,7 @@ use std::{
 
 pub use backlinks::{Backlink, BacklinkContext, BacklinkPage};
 pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
+pub use live::{LiveIndexUpdate, LiveIndexWatch};
 pub use refresh::IndexRefreshOutcome;
 
 #[derive(Debug)]
@@ -721,6 +723,9 @@ mod tests {
     };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
+    // Test fixtures share the process-wide content-index worker budget.
+    static INDEX_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -746,6 +751,7 @@ mod tests {
         use rustix::fs::FlockOperation;
         use std::os::unix::fs::OpenOptionsExt;
 
+        let _worker = INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let source = fixture.0.join("source");
         let state = fixture.0.join("state");
@@ -832,7 +838,82 @@ mod tests {
     }
 
     #[test]
+    fn live_startup_publishes_saved_checkpoints_before_catch_up_scan() {
+        use jwm_content_index::ResearchWork;
+        use jwm_file_core::IndexChildKey;
+
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let file = source.join("note.md");
+        fs::write(&file, "earlier stage").unwrap();
+        let data = fixture.0.join("data");
+        let state = fixture.0.join("state");
+        let mut store = Store::at(&data).unwrap();
+        let space = store.create_space("Research").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&state).unwrap();
+        let cancel = Cancellation::default();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        fs::write(&file, "recovered live evidence").unwrap();
+        let (_held, indexed_root) = observe_root(&root).unwrap();
+        let key = IndexChildKey {
+            directory: PathBuf::new(),
+            directory_identity: indexed_root.identity,
+            name: "note.md".into(),
+        };
+        let mut catalog = index.existing_catalog(&root).unwrap().unwrap();
+        catalog
+            .enqueue_research_files(&indexed_root, &[key], &cancel)
+            .unwrap();
+        assert_eq!(
+            catalog
+                .checkpoint_research_files(&indexed_root, &cancel)
+                .unwrap(),
+            ResearchWork::Advanced
+        );
+        drop(catalog);
+        drop(store);
+        drop(index);
+
+        let store = Store::at(&data).unwrap();
+        let index = TextIndex::at(&state).unwrap();
+        let mut watch = index
+            .watch_index_source(&store, space, &root, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index
+                .step_index_source(&store, space, &mut watch, &cancel)
+                .unwrap(),
+            LiveIndexUpdate::Changed
+        );
+        assert!(store.pending_index_refreshes(space).unwrap().is_empty());
+        assert_eq!(
+            index
+                .search(&store, space, "recovered", &cancel)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            index
+                .step_index_source(&store, space, &mut watch, &cancel)
+                .unwrap(),
+            LiveIndexUpdate::Reconcile
+        );
+        let job = store.pending_index_refreshes(space).unwrap().remove(0);
+        assert!(
+            matches!(index.run_index_refresh(&store, &job, &cancel).unwrap(), IndexRefreshOutcome::Indexed(scan) if scan.reused == 1)
+        );
+    }
+
+    #[test]
     fn backlinks_show_verified_context_and_respect_space_and_revision() {
+        let _worker = INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let sources = fixture.0.join("sources");
         let notebooks = fixture.0.join("notebooks");
@@ -962,6 +1043,7 @@ mod tests {
         use crate::pdf_workspace::{self, PdfSelection};
         use jwm_file_core::FileIdentity;
 
+        let _worker = INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let sources = fixture.0.join("sources");
         fs::create_dir(&sources).unwrap();
@@ -1029,6 +1111,7 @@ mod tests {
 
     #[test]
     fn indexes_only_attached_roots_and_preserves_owned_records_after_cache_loss() {
+        let _worker = INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let data = fixture.0.join("data");
         let derived = fixture.0.join("state");
@@ -1205,6 +1288,7 @@ mod tests {
 
     #[test]
     fn keyset_pages_follow_raw_paths_and_expire_on_authorization_or_catalog_changes() {
+        let _worker = INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let data = fixture.0.join("data");
         let first = fixture.0.join("a");

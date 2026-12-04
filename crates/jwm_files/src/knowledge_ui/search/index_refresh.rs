@@ -19,6 +19,8 @@ use std::{
 pub(super) struct RefreshJobs {
     active: RefCell<Option<(SpaceId, Cancellation)>>,
     attempted: Cell<Option<SpaceId>>,
+    probing_live: Cell<bool>,
+    deferred_live: Cell<bool>,
     epoch: Cell<u64>,
 }
 
@@ -32,6 +34,8 @@ impl RefreshJobs {
             cancel.cancel();
         }
         self.attempted.set(None);
+        self.probing_live.set(false);
+        self.deferred_live.set(false);
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 }
@@ -44,7 +48,10 @@ impl Drop for RefreshJobs {
 
 enum Work {
     Request(Root),
-    Resume(Vec<IndexRefreshJob>),
+    Resume {
+        jobs: Vec<IndexRefreshJob>,
+        refresh_query: bool,
+    },
 }
 
 #[derive(Default)]
@@ -59,10 +66,55 @@ impl View {
         self.search.index_refreshes.cancel();
     }
 
+    pub(super) fn notify_live_index_reconcile(self: &Rc<Self>, space: SpaceId) {
+        if self.current().and_then(|state| state.space) != Some(space) {
+            return;
+        }
+        let queue = &self.search.index_refreshes;
+        if queue.probing_live.get() || !queue.idle() {
+            queue.deferred_live.set(true);
+            return;
+        }
+        queue.probing_live.set(true);
+        let epoch = queue.epoch.get();
+        let view = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let pending = gio::spawn_blocking(move || {
+                Store::from_environment()?.pending_index_refreshes(space)
+            })
+            .await;
+            let Some(view) = view.upgrade() else { return };
+            let queue = &view.search.index_refreshes;
+            if queue.epoch.get() != epoch {
+                return;
+            }
+            queue.probing_live.set(false);
+            if view.current().and_then(|state| state.space) != Some(space) {
+                return;
+            }
+            if let Ok(Ok(jobs)) = pending {
+                queue.attempted.set(None);
+                view.resume_pending(Some(space), jobs, false);
+            }
+            if queue.idle() && queue.deferred_live.replace(false) {
+                view.notify_live_index_reconcile(space);
+            }
+        });
+    }
+
     pub(in crate::knowledge_ui) fn resume_index_jobs(
         self: &Rc<Self>,
         space: Option<SpaceId>,
         pending: Vec<IndexRefreshJob>,
+    ) {
+        self.resume_pending(space, pending, true);
+    }
+
+    fn resume_pending(
+        self: &Rc<Self>,
+        space: Option<SpaceId>,
+        pending: Vec<IndexRefreshJob>,
+        refresh_query: bool,
     ) {
         let queue = &self.search.index_refreshes;
         if queue
@@ -93,7 +145,14 @@ impl View {
             return;
         }
         self.search.index_status.set_text("正在继续未完成的索引…");
-        self.start_index_jobs(space, Work::Resume(ready), holds);
+        self.start_index_jobs(
+            space,
+            Work::Resume {
+                jobs: ready,
+                refresh_query,
+            },
+            holds,
+        );
     }
 
     pub(super) fn rebuild_search_index(self: &Rc<Self>) {
@@ -125,6 +184,13 @@ impl View {
         let queue = &self.search.index_refreshes;
         let cancel = Cancellation::default();
         let epoch = queue.epoch.get();
+        let refresh_query = !matches!(
+            &work,
+            Work::Resume {
+                refresh_query: false,
+                ..
+            }
+        );
         queue.active.replace(Some((space, cancel.clone())));
         self.sync_controls();
         let view = Rc::downgrade(self);
@@ -142,17 +208,20 @@ impl View {
                 return;
             }
             match result {
-                Ok(Ok(receipt)) => view.show_index_receipt(receipt),
+                Ok(Ok(receipt)) => view.show_index_receipt(space, receipt, refresh_query),
                 Ok(Err(message)) => view.search.index_status.set_text(&message),
                 Err(_) => view
                     .search
                     .index_status
                     .set_text("索引任务已保留，可重新打开知识库继续。"),
             }
+            if queue.deferred_live.replace(false) {
+                view.notify_live_index_reconcile(space);
+            }
         });
     }
 
-    fn show_index_receipt(self: &Rc<Self>, receipt: Receipt) {
+    fn show_index_receipt(self: &Rc<Self>, space: SpaceId, receipt: Receipt, refresh_query: bool) {
         let mut status = match receipt.latest {
             Some(scan) if receipt.completed == 1 => scan_status(&scan),
             Some(_) => format!("已完成 {} 个来源的索引更新。", receipt.completed),
@@ -166,11 +235,20 @@ impl View {
             status.push_str(&format!("索引待重试。{error}"));
         }
         self.search.index_status.set_text(&status);
-        if receipt.completed != 0
-            && self.pending.borrow().is_none()
-            && let Some(state) = self
-                .update(|state| state.query.session = None)
-                .filter(|state| state.query.submitted)
+        if receipt.completed != 0 {
+            self.reprobe_live_index(space);
+        }
+        if receipt.completed == 0 || self.pending.borrow().is_some() {
+            return;
+        }
+        if !refresh_query {
+            let session = self.search.session.borrow().clone();
+            if let Some(session) = session {
+                self.expire_search_page(&session);
+            }
+        } else if let Some(state) = self
+            .update(|state| state.query.session = None)
+            .filter(|state| state.query.submitted)
         {
             self.search_documents(state);
         }
@@ -185,7 +263,7 @@ fn run(space: SpaceId, work: Work, cancel: &Cancellation) -> Result<Receipt, Str
                 .request_index_refresh(space, &root)
                 .map_err(|error| error.to_string())?,
         ],
-        Work::Resume(jobs) => jobs,
+        Work::Resume { jobs, .. } => jobs,
     };
     let index = TextIndex::from_environment().map_err(index_error)?;
     let mut receipt = Receipt::default();

@@ -9,6 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
 };
 
 #[derive(Debug)]
@@ -57,27 +58,31 @@ impl TextIndex {
         }
     }
 
-    fn refresh_writer(&self) -> Result<Option<ScopedFlock<File>>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.0.join("refresh-writer.lock"))?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-        {
-            return Err(io::Error::other("Knowledge refresh writer lock must be private").into());
-        }
-        match ScopedFlock::lock(file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(guard) => Ok(Some(guard)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+    pub(super) fn refresh_writer(&self) -> Result<Option<ScopedFlock<File>>> {
+        worker_lock(&self.0.join("refresh-writer.lock"))
+    }
+}
+
+pub(super) fn worker_lock(path: &Path) -> Result<Option<ScopedFlock<File>>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::other("Knowledge worker lock must be private").into());
+    }
+    match ScopedFlock::lock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }

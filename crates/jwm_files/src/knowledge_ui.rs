@@ -286,6 +286,12 @@ impl View {
     }
 
     fn connect(self: &Rc<Self>, window: &gtk::ApplicationWindow, selection: &gtk::MultiSelection) {
+        let view = Rc::downgrade(self);
+        window.connect_destroy(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.stop_live_index();
+            }
+        });
         for (name, mode) in [("knowledge", true), ("files-mode", false)] {
             let action = gio::SimpleAction::new(name, None);
             let view = Rc::downgrade(self);
@@ -389,6 +395,7 @@ impl View {
         }
         self.backlinks.cancel();
         self.cancel_index_jobs();
+        self.stop_live_index();
         self.cancel();
         let view = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -584,6 +591,7 @@ impl View {
                 Ok(Err(message)) => view.status.set_text(&message),
                 Err(_) => view.status.set_text("知识库操作失败。"),
             }
+            view.publish_live_index_changes();
             view.sync_controls();
         });
     }
@@ -677,7 +685,7 @@ impl View {
         );
     }
 
-    fn render_catalog(&self, state: &TabState) {
+    fn render_catalog(self: &Rc<Self>, state: &TabState) {
         self.rebuilding.set(true);
         let catalog = self.catalog.borrow();
         self.spaces.remove_all();
@@ -738,6 +746,7 @@ impl View {
         self.documents.set_sensitive(state.space.is_some());
         self.rebuilding.set(false);
         self.set_backlink_scope(state);
+        self.sync_live_index(state);
         self.sync_controls();
     }
 
@@ -771,6 +780,9 @@ impl View {
         };
         if field != 1 {
             self.search.clear_index_status();
+        }
+        if field == 0 {
+            self.stop_live_index();
         }
         self.clear_reader();
         self.refresh(view);
