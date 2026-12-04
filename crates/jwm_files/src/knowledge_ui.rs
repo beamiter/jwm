@@ -28,6 +28,7 @@ mod draft;
 mod excerpt_clipboard;
 mod image;
 mod incoming_anchor;
+mod layout;
 mod media;
 #[cfg(test)]
 mod media_tests;
@@ -119,6 +120,7 @@ pub(super) struct View {
     add: gtk::Button,
     draft: draft::Action,
     documents: gtk::ListBox,
+    layout: Rc<layout::Layout>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
     web_links: gtk::Button,
@@ -252,23 +254,13 @@ impl View {
         let excerpt_clipboard = excerpt_clipboard::Actions::new(&reader_column);
         backlinks.mount(&reader_column);
 
-        let content = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&document_column)
-            .end_child(&reader_column)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .position(200)
-            .build();
-        let layout = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&scroll(&navigation))
-            .end_child(&content)
-            .resize_start_child(false)
-            .position(180)
-            .vexpand(true)
-            .build();
-        panel.append(&layout);
+        let layout = layout::Layout::new(
+            &toolbar,
+            scroll(&navigation),
+            document_column,
+            reader_column,
+        );
+        panel.append(layout.widget());
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         status.set_widget_name("jwm-knowledge-status");
         panel.append(&status);
@@ -291,6 +283,7 @@ impl View {
             add,
             draft,
             documents,
+            layout,
             search,
             smart_collections,
             web_links,
@@ -412,6 +405,15 @@ impl View {
                         .map(|doc| doc.id.clone())
                 });
                 view.open_document(document, false);
+                if row.is_some() {
+                    view.layout.show_reader(true);
+                }
+            }
+        });
+        let view = Rc::downgrade(self);
+        self.documents.connect_row_activated(move |_, _| {
+            if let Some(view) = view.upgrade() {
+                view.layout.show_reader(true);
             }
         });
         let view = Rc::downgrade(self);
@@ -474,6 +476,7 @@ impl View {
 
     fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
         self.displayed.set(shown);
+        self.layout.show_reader(false);
         self.rebuilding.set(true);
         self.clear_reader();
         self.status.set_text("");
@@ -708,6 +711,7 @@ impl View {
     }
 
     fn refresh(self: &Rc<Self>, state: TabState) {
+        self.layout.set_document(state.document.is_some());
         self.search.prepare(&state.query);
         self.rebuilding.set(true);
         clear_rows(&self.documents);
@@ -847,6 +851,7 @@ impl View {
         self.collections.set_sensitive(state.space.is_some());
         self.roots.set_sensitive(state.space.is_some());
         self.documents.set_sensitive(state.space.is_some());
+        self.layout.set_document(state.document.is_some());
         self.rebuilding.set(false);
         self.set_backlink_scope(state);
         self.sync_live_index(state);
@@ -1037,6 +1042,7 @@ impl View {
     }
 
     fn clear_reader(&self) {
+        self.layout.reset_reader_scroll();
         self.backlinks.clear();
         self.open.take();
         self.text_reader.clear();
@@ -1064,6 +1070,7 @@ impl View {
         };
         self.cancel();
         self.clear_reader();
+        self.layout.set_document(state.document.is_some());
         let (Some(space), Some(document)) = (state.space, document) else {
             return;
         };

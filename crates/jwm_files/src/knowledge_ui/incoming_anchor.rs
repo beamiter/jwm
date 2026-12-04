@@ -71,6 +71,8 @@ impl View {
         };
         self.catalog.replace(catalog);
         self.render_catalog(&state);
+        self.layout.reset_reader_scroll();
+        self.layout.show_reader(true);
         self.title.set_text(&display_path(&target.path));
         self.reader_stack
             .set_visible_child_name(match &target.excerpt {

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "layout_tests.rs"]
+mod layout_tests;
 #[path = "organize_tests.rs"]
 mod organize_tests;
 use std::{

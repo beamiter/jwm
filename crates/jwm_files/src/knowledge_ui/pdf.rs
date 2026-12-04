@@ -413,6 +413,7 @@ impl View {
     }
 
     pub(super) fn display_pdf_page(&self, page: OpenPdfPage) {
+        self.layout.reset_reader_scroll();
         let number = page.page_number();
         let title = display_path(page.document().path());
         match self.pdf.display(page) {

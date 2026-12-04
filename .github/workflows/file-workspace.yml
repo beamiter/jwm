@@ -216,6 +216,7 @@ jobs:
                       knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
                       knowledge_ui::tests::native_inbox_filters_references_and_smart_collections_rerun_searches \
                       knowledge_ui::tests::native_anchor_window_reopens_exact_text_and_pdf_without_fallback \
+                      knowledge_ui::tests::layout_tests::native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize \
                       knowledge_ui::tests::organize_tests::native_virtual_removals_keep_originals_and_scope_excerpt_links \
                       rename_batch_acceptance::native_knowledge_follows_single_rename_and_same_mount_cut_paste \
                       knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \

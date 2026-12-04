@@ -1120,6 +1120,8 @@ impl View {
                             return;
                         };
                         view.clear_reader();
+                        view.layout.set_document(true);
+                        view.layout.show_reader(true);
                         let location = match open {
                             OpenedHit::Text(document, excerpts, range) => {
                                 view.show_excerpts(excerpts);

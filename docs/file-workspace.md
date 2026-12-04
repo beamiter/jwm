@@ -1178,6 +1178,9 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
+In a narrow window, the toolbar switches between reading and the source list.
+The selected source, text selection, and scroll positions stay available when
+you return. Widen the window to see all three panes.
 
 1. Choose **加入知识空间…** in a local directory's context menu. Select a
    space or enter a name and choose **新建空间**, then confirm with **加入空间**.
