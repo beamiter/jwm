@@ -225,25 +225,32 @@ where
     }
 }
 
+async fn list_once(
+    file: &gio::File,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<RemoteEntry>, glib::Error> {
+    let enumerator = enumerate_with_mount(file, parent, cancel).await?;
+    let result = read_entries(&enumerator, cancel).await;
+    // Release the enumerator independently of the listing's cancellation token.
+    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+    result
+}
+
 pub(super) async fn list(
     uri: &str,
     parent: &gtk::ApplicationWindow,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<RemoteEntry>, String> {
     let file = gio::File::for_uri(uri);
-    // A disconnected GVfs backend can remain registered while it unmounts.
-    // It then rejects reads with NotMounted even after the first mount attempt.
-    // Retry only enumeration and never replay an open, write, or permission error.
-    let enumerator = retry_not_mounted(cancel, &SFTP_ENUMERATION_RETRY_DELAYS, || {
-        enumerate_with_mount(&file, parent, cancel)
+    // GVfs can keep a disconnected backend registered while it unmounts.
+    // Retry the read-only listing on NotMounted. Partial rows are discarded;
+    // this path never replays an open, write, or permission error.
+    retry_not_mounted(cancel, &SFTP_ENUMERATION_RETRY_DELAYS, || {
+        list_once(&file, parent, cancel)
     })
     .await
-    .map_err(error_message)?;
-    let result = read_entries(&enumerator, cancel).await;
-    // Release the enumerator on both success and cancellation, independently
-    // of the listing request's cancellation token.
-    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-    result.map_err(error_message)
+    .map_err(error_message)
 }
 
 fn read_preview_on_worker(
