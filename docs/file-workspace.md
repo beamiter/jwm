@@ -1260,6 +1260,13 @@ and a local Vim installation. Both launches check that the displayed revision
 is still current. Use **重新读取原文** after external edits. Vim handles subsequent
 saves using its normal editor behavior.
 
+Select an attached source directory, enter a filename, and choose **新建笔记**
+to create a Markdown note inside that directory. The note starts with a stable
+Notes document ID and opens in the reader, where the Notes and Vim actions are
+available. If creation is interrupted, retry the same name in the same scope
+to resume the request. Files checks birth time to verify the created file and
+preserves any other file at the chosen name.
+
 Select a text or PDF excerpt and choose **复制文本** for the captured text.
 For any saved excerpt, **复制带来源的摘录** copies Markdown with the captured
 filename, location, optional comment, and a stable excerpt reference. Text

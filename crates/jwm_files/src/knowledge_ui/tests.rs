@@ -1368,6 +1368,87 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
 
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_creates_and_hands_off_a_markdown_note() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-create-note-{}", std::process::id()));
+    fs::create_dir(&source).unwrap();
+    let file = source.join("实验记录.md");
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Create Markdown acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CreateMarkdownAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let filename: gtk::Entry = named("jwm-knowledge-draft-name").downcast().unwrap();
+    let create: gtk::Button = named("jwm-knowledge-create-draft").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let notes: gtk::Button = named("jwm-knowledge-edit-notes").downcast().unwrap();
+    let vim: gtk::Button = named("jwm-knowledge-edit-vim").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(|| spaces.active().is_some(), "knowledge spaces loaded");
+    spaces.set_active(Some(
+        store
+            .spaces()
+            .unwrap()
+            .iter()
+            .position(|(id, _)| *id == space)
+            .unwrap() as u32,
+    ));
+    until(
+        || create.is_visible() && create.is_sensitive(),
+        "draft action in the attached root",
+    );
+    filename.set_text("实验记录");
+    filename.emit_activate();
+    until(
+        || file.is_file() && notes.is_mapped() && notes.is_sensitive() && vim.is_mapped(),
+        "new note opened in the existing editor handoff view",
+    );
+    let recorded = store.documents(space, None).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, file);
+    let bytes = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        jwm_knowledge::markdown::document_id(&bytes)
+            .unwrap()
+            .as_deref(),
+        Some(recorded[0].id.as_str())
+    );
+    let cancel = Cancellation::default();
+    let displayed = text_workspace::open_text(&mut store, space, &recorded[0].id, &cancel).unwrap();
+    assert_eq!(
+        text_workspace::prepare_notes_launch(&store, &displayed, &cancel)
+            .unwrap()
+            .file,
+        file
+    );
+    assert!(documents.row_at_index(0).is_some());
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
 fn native_text_knowledge_hands_off_verified_notes_member() {
     use std::{
         ffi::OsString,

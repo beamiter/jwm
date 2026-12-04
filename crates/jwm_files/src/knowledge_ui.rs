@@ -24,6 +24,7 @@ use std::{
 
 mod backlinks;
 mod code;
+mod draft;
 mod excerpt_clipboard;
 mod image;
 mod incoming_anchor;
@@ -82,12 +83,14 @@ enum Job {
     Read,
     Search,
     Write,
+    CancellableWrite,
 }
 
 enum Pending {
     Read(Cancellation),
     Search(Cancellation),
     Write,
+    CancellableWrite(Cancellation),
 }
 
 pub(super) struct FileWidgets<'a> {
@@ -114,6 +117,7 @@ pub(super) struct View {
     create_collection: gtk::Button,
     intake: gtk::Label,
     add: gtk::Button,
+    draft: draft::Action,
     documents: gtk::ListBox,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
@@ -188,6 +192,7 @@ impl View {
         let add = gtk::Button::with_label("添加来源");
         add.set_widget_name("jwm-knowledge-add");
         navigation.append(&add);
+        let draft = draft::Action::new(&navigation);
 
         let documents = gtk::ListBox::new();
         documents.set_widget_name("jwm-knowledge-documents");
@@ -284,6 +289,7 @@ impl View {
             create_collection,
             intake,
             add,
+            draft,
             documents,
             search,
             smart_collections,
@@ -313,6 +319,7 @@ impl View {
             saved_excerpts: RefCell::default(),
         });
         view.connect(window, files.selection);
+        view.draft.connect(&view);
         view.search.connect(&view);
         view.smart_collections.connect(&view);
         web_links::connect(&view);
@@ -603,7 +610,10 @@ impl View {
     }
 
     fn cancel(&self) {
-        if let Some(Pending::Read(cancel) | Pending::Search(cancel)) = self.pending.take() {
+        if let Some(
+            Pending::Read(cancel) | Pending::Search(cancel) | Pending::CancellableWrite(cancel),
+        ) = self.pending.take()
+        {
             cancel.cancel();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -623,6 +633,7 @@ impl View {
             Job::Read => Pending::Read(cancel.clone()),
             Job::Search => Pending::Search(cancel.clone()),
             Job::Write => Pending::Write,
+            Job::CancellableWrite => Pending::CancellableWrite(cancel.clone()),
         }));
         self.sync_controls();
         let view = Rc::downgrade(self);
@@ -656,6 +667,11 @@ impl View {
         self.smart_collections.sync_controls(idle && space);
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
+        self.draft.sync_controls(
+            idle && space
+                && (self.roots.active().is_some_and(|index| index > 0)
+                    || self.catalog.borrow().roots.len() == 1),
+        );
         self.metadata
             .set_sensitive(idle && self.documents.selected_row().is_some());
         let show_pdf = self.is_pdf();

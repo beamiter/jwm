@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -244,6 +244,8 @@ pub(crate) use rename::RenameBinding;
 mod source_move;
 pub use source_move::SourceMove;
 
+mod draft;
+
 mod export;
 pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 
@@ -404,6 +406,9 @@ impl Store {
         if version < 11 {
             tx.execute_batch(web_links::SCHEMA_V11)?;
         }
+        if version < 12 {
+            tx.execute_batch(draft::SCHEMA_V12)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -558,6 +563,22 @@ impl Store {
         collection: Option<CollectionId>,
         observation: FileObservation<'_>,
     ) -> Result<(String, VersionId)> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let registered =
+            Self::observe_file_in(&tx, space, expected_document, collection, observation)?;
+        tx.commit()?;
+        Ok(registered)
+    }
+
+    fn observe_file_in(
+        tx: &Connection,
+        space: SpaceId,
+        expected_document: Option<&str>,
+        collection: Option<CollectionId>,
+        observation: FileObservation<'_>,
+    ) -> Result<(String, VersionId)> {
         let root = absolute_path(observation.root_path)?;
         let relative = observation.relative_path.as_os_str().as_bytes();
         if !normal_components(relative)
@@ -569,9 +590,6 @@ impl Store {
         }
         let path = observation.root_path.join(observation.relative_path);
         let path = path.as_os_str().as_bytes();
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let authorized = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM roots JOIN space_roots ON roots.id = root_id
              WHERE space_id = ? AND path = ? AND identity = ?)",
@@ -663,7 +681,6 @@ impl Store {
             params![document, observation.version_fingerprint, path],
             |row| row.get(0).map(VersionId),
         )?;
-        tx.commit()?;
         Ok((document, version))
     }
 
