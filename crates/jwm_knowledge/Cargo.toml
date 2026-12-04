@@ -8,5 +8,18 @@ publish = false
 
 [workspace]
 
+[features]
+local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite", "dep:rustix", "dep:serde_json", "dep:sha2"]
+
 [dependencies]
 jwm_markdown = { path = "../jwm_markdown" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jwm_content_core = { path = "../jwm_content_core", optional = true }
+jwm_file_core = { path = "../jwm_file_core", optional = true }
+libc = { version = "0.2", optional = true }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"], optional = true }
+rustix = { version = "=1.1.5", features = ["fs"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "=0.11.1", default-features = false, optional = true }

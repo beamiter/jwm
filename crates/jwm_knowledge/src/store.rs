@@ -1,0 +1,656 @@
+//! Durable knowledge records. Filesystem access and index rebuilds are separate
+//! from this database. Source observations come from verified file operations.
+
+use crate::{anchors::TextAnchor, markdown::valid_id};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::{
+    ffi::OsString,
+    fs::{self, DirBuilder, OpenOptions},
+    io,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const SCHEMA_VERSION: i64 = 1;
+const APPLICATION_ID: i64 = 0x4a574d4b;
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    Sql(rusqlite::Error),
+    Anchor(serde_json::Error),
+    UnsupportedSchema(i64),
+    Invalid(&'static str),
+    RootNotAuthorized,
+    SourceChanged,
+    NotesIdConflict,
+    RequestConflict,
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(out),
+            Self::Sql(error) => error.fmt(out),
+            Self::Anchor(error) => error.fmt(out),
+            Self::UnsupportedSchema(version) => {
+                write!(out, "Unsupported knowledge schema {version}")
+            }
+            Self::Invalid(message) => out.write_str(message),
+            Self::RootNotAuthorized => out.write_str("Source root is not authorized in this space"),
+            Self::SourceChanged => out.write_str("A different source occupies the saved path"),
+            Self::NotesIdConflict => {
+                out.write_str("The Notes document ID conflicts with a saved source")
+            }
+            Self::RequestConflict => {
+                out.write_str("Capture request ID was already used for a different excerpt")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Anchor(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceId(i64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CollectionId(i64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VersionId(i64);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadingState {
+    #[default]
+    Inbox,
+    Reading,
+    Organized,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Document {
+    pub id: String,
+    pub notes_id: Option<String>,
+    pub path: PathBuf,
+    pub state: ReadingState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceVersion {
+    pub document_id: String,
+    pub fingerprint: Vec<u8>,
+    pub captured_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Root {
+    pub path: PathBuf,
+    pub identity: Vec<u8>,
+}
+
+/// File evidence collected under an authorized root. Path and inode without
+/// additional continuity evidence are insufficient to establish a new version.
+pub struct FileObservation<'a> {
+    pub root_path: &'a Path,
+    pub root_identity: &'a [u8],
+    pub relative_path: &'a Path,
+    pub source_identity: &'a [u8],
+    pub version_fingerprint: &'a [u8],
+    pub notes_id: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Excerpt {
+    pub id: String,
+    pub version: VersionId,
+    pub anchor: TextAnchor,
+    pub comment: String,
+}
+
+pub struct Store(Connection);
+
+impl Store {
+    pub fn from_environment() -> Result<Self> {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join(".local/share"))
+            })
+            .ok_or(StoreError::Invalid("No absolute user data directory"))?;
+        Self::at(&data.join("jwm/knowledge"))
+    }
+
+    pub fn at(directory: &Path) -> Result<Self> {
+        use OpenFlags as Flags;
+
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let owner = unsafe { libc::geteuid() };
+        let metadata = fs::symlink_metadata(directory)?;
+        if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return Err(StoreError::Invalid("Knowledge directory must be private"));
+        }
+        let path = directory.join("knowledge.sqlite");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != owner
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(StoreError::Invalid("Knowledge database must be private"));
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            Flags::SQLITE_OPEN_READ_WRITE | Flags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Self::initialize(connection)
+    }
+
+    fn initialize(mut connection: Connection) -> Result<Self> {
+        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        let application =
+            tx.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
+        match (application, version) {
+            (0, 0) => {
+                tx.execute_batch(include_str!("store.sql"))?;
+                tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            (APPLICATION_ID, SCHEMA_VERSION) => {}
+            (APPLICATION_ID, _) => return Err(StoreError::UnsupportedSchema(version)),
+            _ => return Err(StoreError::Invalid("File is not a JWM knowledge database")),
+        }
+        tx.commit()?;
+        Ok(Self(connection))
+    }
+
+    pub fn create_space(&self, name: &str) -> Result<SpaceId> {
+        let name = label(name)?;
+        self.0.execute(
+            "INSERT INTO spaces(name) VALUES (?) ON CONFLICT DO NOTHING",
+            [name],
+        )?;
+        Ok(self
+            .0
+            .query_row("SELECT id FROM spaces WHERE name = ?", [name], |row| {
+                row.get(0).map(SpaceId)
+            })?)
+    }
+
+    pub fn spaces(&self) -> Result<Vec<(SpaceId, String)>> {
+        let mut query = self
+            .0
+            .prepare("SELECT id, name FROM spaces ORDER BY name, id")?;
+        let rows = query.query_map([], |row| Ok((SpaceId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn create_collection(&self, space: SpaceId, name: &str) -> Result<CollectionId> {
+        let name = label(name)?;
+        self.0.execute(
+            "INSERT INTO collections(space_id, name) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            params![space.0, name],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT id FROM collections WHERE space_id = ? AND name = ?",
+            params![space.0, name],
+            |row| row.get(0).map(CollectionId),
+        )?)
+    }
+
+    pub fn collections(&self, space: SpaceId) -> Result<Vec<(CollectionId, String)>> {
+        let mut query = self
+            .0
+            .prepare("SELECT id, name FROM collections WHERE space_id = ? ORDER BY name, id")?;
+        let rows = query.query_map([space.0], |row| {
+            Ok((CollectionId(row.get(0)?), row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Associate a root observation with a space following an explicit user action.
+    pub fn allow_root(&mut self, space: SpaceId, path: &Path, identity: &[u8]) -> Result<()> {
+        let path = absolute_path(path)?;
+        if identity.is_empty() {
+            return Err(StoreError::Invalid("Missing root identity"));
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO roots(path, identity) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            params![path, identity],
+        )?;
+        tx.execute(
+            "DELETE FROM space_roots WHERE space_id = ? AND root_id IN
+             (SELECT id FROM roots WHERE path = ? AND identity <> ?)",
+            params![space.0, path, identity],
+        )?;
+        tx.execute(
+            "INSERT INTO space_roots(space_id, root_id) SELECT ?, id FROM roots
+             WHERE path = ? AND identity = ? ON CONFLICT DO NOTHING",
+            params![space.0, path, identity],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn revoke_root(&self, space: SpaceId, path: &Path) -> Result<()> {
+        let path = absolute_path(path)?;
+        self.0.execute(
+            "DELETE FROM space_roots WHERE space_id = ? AND root_id IN
+             (SELECT id FROM roots WHERE path = ?)",
+            params![space.0, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn roots(&self, space: SpaceId) -> Result<Vec<Root>> {
+        let mut query = self.0.prepare(
+            "SELECT path, identity FROM roots JOIN space_roots ON roots.id = root_id
+             WHERE space_id = ? ORDER BY path",
+        )?;
+        let rows = query.query_map([space.0], |row| {
+            Ok(Root {
+                path: decode_path(row.get(0)?),
+                identity: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Register the verified source and its immutable version in one transaction.
+    /// The caller can retry an observation without duplicating its records.
+    pub fn register_file(
+        &mut self,
+        space: SpaceId,
+        observation: FileObservation<'_>,
+    ) -> Result<(String, VersionId)> {
+        self.observe_file(space, None, observation)
+    }
+
+    /// Record a version of an existing document if its membership and binding
+    /// still match the observations that led the caller to read it.
+    pub fn register_document_version(
+        &mut self,
+        space: SpaceId,
+        document: &str,
+        observation: FileObservation<'_>,
+    ) -> Result<VersionId> {
+        self.observe_file(space, Some(document), observation)
+            .map(|(_, version)| version)
+    }
+
+    fn observe_file(
+        &mut self,
+        space: SpaceId,
+        expected_document: Option<&str>,
+        observation: FileObservation<'_>,
+    ) -> Result<(String, VersionId)> {
+        let root = absolute_path(observation.root_path)?;
+        let relative = observation.relative_path.as_os_str().as_bytes();
+        if !normal_components(relative)
+            || observation.source_identity.is_empty()
+            || observation.version_fingerprint.is_empty()
+            || observation.notes_id.is_some_and(|id| !valid_id(id))
+        {
+            return Err(StoreError::Invalid("Invalid local source observation"));
+        }
+        let path = observation.root_path.join(observation.relative_path);
+        let path = path.as_os_str().as_bytes();
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let authorized = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roots JOIN space_roots ON roots.id = root_id
+             WHERE space_id = ? AND path = ? AND identity = ?)",
+            params![space.0, root, observation.root_identity],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !authorized {
+            return Err(StoreError::RootNotAuthorized);
+        }
+        let existing = tx
+            .query_row(
+                "SELECT id, notes_id, source_identity FROM documents WHERE current_path = ?",
+                [path],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some(expected) = expected_document {
+            if existing.as_ref().is_none_or(|(id, _, _)| id != expected) {
+                return Err(StoreError::SourceChanged);
+            }
+            let member: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM space_documents WHERE space_id = ? AND document_id = ?)",
+                params![space.0, expected],
+                |row| row.get(0),
+            )?;
+            if !member {
+                return Err(StoreError::Invalid("Document is not in this space"));
+            }
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|(_, _, identity)| identity != observation.source_identity)
+        {
+            return Err(StoreError::SourceChanged);
+        }
+        if existing.as_ref().is_some_and(|(_, saved, _)| {
+            saved
+                .as_deref()
+                .is_some_and(|saved| Some(saved) != observation.notes_id)
+        }) {
+            return Err(StoreError::NotesIdConflict);
+        }
+        if let Some(notes_id) = observation.notes_id {
+            let owner = tx
+                .query_row(
+                    "SELECT id FROM documents WHERE id = ?1 OR notes_id = ?1",
+                    [notes_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if owner.is_some_and(|owner| existing.as_ref().is_none_or(|(id, _, _)| id != &owner)) {
+                return Err(StoreError::NotesIdConflict);
+            }
+        }
+        let document = if let Some((id, _, _)) = existing {
+            tx.execute(
+                "UPDATE documents SET notes_id = ? WHERE id = ? AND notes_id IS NULL",
+                params![observation.notes_id, id],
+            )?;
+            id
+        } else {
+            tx.query_row(
+                "INSERT INTO documents(id, notes_id, current_path, source_identity)
+                 VALUES (COALESCE(?1, lower(hex(randomblob(16)))), ?1, ?2, ?3) RETURNING id",
+                params![observation.notes_id, path, observation.source_identity],
+                |row| row.get::<_, String>(0),
+            )?
+        };
+        tx.execute(
+            "INSERT INTO space_documents(space_id, document_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            params![space.0, document],
+        )?;
+        tx.execute(
+            "INSERT INTO versions(document_id, fingerprint, captured_path) VALUES (?, ?, ?)
+             ON CONFLICT DO NOTHING",
+            params![document, observation.version_fingerprint, path],
+        )?;
+        let version = tx.query_row(
+            "SELECT id FROM versions WHERE document_id = ? AND fingerprint = ? AND captured_path = ?",
+            params![document, observation.version_fingerprint, path],
+            |row| row.get(0).map(VersionId),
+        )?;
+        tx.commit()?;
+        Ok((document, version))
+    }
+
+    pub fn set_membership(
+        &self,
+        space: SpaceId,
+        collection: CollectionId,
+        document: &str,
+        member: bool,
+    ) -> Result<()> {
+        let sql = if member {
+            "INSERT INTO memberships(space_id, collection_id, document_id)
+             VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM memberships WHERE space_id = ? AND collection_id = ? AND document_id = ?"
+        };
+        self.0
+            .execute(sql, params![space.0, collection.0, document])?;
+        Ok(())
+    }
+
+    pub fn remove_document(&self, space: SpaceId, document: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM space_documents WHERE space_id = ? AND document_id = ?",
+            params![space.0, document],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_reading_state(
+        &self,
+        space: SpaceId,
+        document: &str,
+        state: ReadingState,
+    ) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE space_documents SET reading_state = ? WHERE space_id = ? AND document_id = ?",
+            params![state as i64, space.0, document],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Invalid("Document is not in this space"));
+        }
+        Ok(())
+    }
+
+    pub fn documents(
+        &self,
+        space: SpaceId,
+        collection: Option<CollectionId>,
+    ) -> Result<Vec<Document>> {
+        let mut query = self.0.prepare(
+            "SELECT d.id, d.notes_id, d.current_path, sd.reading_state
+             FROM space_documents sd JOIN documents d ON d.id = sd.document_id
+             WHERE sd.space_id = ?1 AND (?2 IS NULL OR EXISTS (
+                 SELECT 1 FROM memberships m WHERE m.space_id = sd.space_id
+                 AND m.document_id = d.id AND m.collection_id = ?2))
+             ORDER BY d.current_path",
+        )?;
+        let rows = query.query_map(params![space.0, collection.map(|id| id.0)], |row| {
+            let state = match row.get::<_, i64>(3)? {
+                0 => ReadingState::Inbox,
+                1 => ReadingState::Reading,
+                2 => ReadingState::Organized,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(Document {
+                id: row.get(0)?,
+                notes_id: row.get(1)?,
+                path: decode_path(row.get(2)?),
+                state,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn version(&self, version: VersionId) -> Result<Option<SourceVersion>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT document_id, fingerprint, captured_path FROM versions WHERE id = ?",
+                [version.0],
+                |row| {
+                    Ok(SourceVersion {
+                        document_id: row.get(0)?,
+                        fingerprint: row.get(1)?,
+                        captured_path: decode_path(row.get(2)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Return the registered path and source identity for a document in this space.
+    pub fn document_binding(
+        &self,
+        space: SpaceId,
+        document: &str,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT d.current_path, d.source_identity FROM documents d JOIN space_documents sd
+             ON sd.document_id = d.id WHERE sd.space_id = ? AND d.id = ?",
+                params![space.0, document],
+                |row| Ok((decode_path(row.get(0)?), row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Capture once per caller-supplied request ID, including across restarts.
+    pub fn capture(&mut self, space: SpaceId, excerpt: &Excerpt) -> Result<()> {
+        if !valid_id(&excerpt.id) {
+            return Err(StoreError::Invalid("Invalid capture request ID"));
+        }
+        if !excerpt.anchor.is_valid() {
+            return Err(StoreError::Invalid("Invalid capture anchor"));
+        }
+        let anchor = serde_json::to_string(&excerpt.anchor)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = tx
+            .query_row(
+                "SELECT space_id, version_id, anchor_json, comment FROM excerpts WHERE id = ?",
+                [&excerpt.id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((saved_space, saved_version, saved_anchor, saved_comment)) = previous {
+            if saved_space != space.0
+                || saved_version != excerpt.version.0
+                || serde_json::from_str::<TextAnchor>(&saved_anchor)? != excerpt.anchor
+                || saved_comment != excerpt.comment
+            {
+                return Err(StoreError::RequestConflict);
+            }
+            return Ok(());
+        }
+        let inserted = tx.execute(
+            "INSERT INTO excerpts(id, space_id, version_id, anchor_json, comment)
+             SELECT ?1, ?2, ?3, ?4, ?5 FROM versions v JOIN space_documents sd
+             ON sd.document_id = v.document_id WHERE v.id = ?3 AND sd.space_id = ?2",
+            params![
+                excerpt.id,
+                space.0,
+                excerpt.version.0,
+                anchor,
+                excerpt.comment
+            ],
+        )?;
+        if inserted != 1 {
+            return Err(StoreError::Invalid("Capture source is not in this space"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<Excerpt>> {
+        let mut query = self.0.prepare(
+            "SELECT e.id, e.version_id, e.anchor_json, e.comment FROM excerpts e
+             JOIN versions v ON v.id = e.version_id WHERE e.space_id = ? AND v.document_id = ?
+             ORDER BY e.rowid",
+        )?;
+        let rows = query.query_map(params![space.0, document], |row| {
+            Ok((
+                row.get(0)?,
+                VersionId(row.get(1)?),
+                row.get::<_, String>(2)?,
+                row.get(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, version, anchor, comment) = row?;
+            Ok(Excerpt {
+                id,
+                version,
+                anchor: serde_json::from_str(&anchor)?,
+                comment,
+            })
+        })
+        .collect()
+    }
+}
+
+fn label(value: &str) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.contains('\0') {
+        return Err(StoreError::Invalid("Invalid knowledge name"));
+    }
+    Ok(value)
+}
+
+fn normal_components(path: &[u8]) -> bool {
+    !path.contains(&0)
+        && path
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b"..")
+}
+
+fn absolute_path(path: &Path) -> Result<&[u8]> {
+    let path = path.as_os_str().as_bytes();
+    if path == b"/" || path.strip_prefix(b"/").is_some_and(normal_components) {
+        return Ok(path);
+    }
+    Err(StoreError::Invalid(
+        "Invalid absolute knowledge source path",
+    ))
+}
+
+fn decode_path(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

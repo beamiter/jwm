@@ -1444,6 +1444,7 @@ name = "jwm_knowledge"
 version = "0.1.0"
 dependencies = [
  "jwm_markdown",
+ "serde",
 ]
 
 [[package]]
