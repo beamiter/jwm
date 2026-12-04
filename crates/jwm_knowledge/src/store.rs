@@ -251,6 +251,8 @@ mod search_metadata;
 pub use search_metadata::{SearchMetadataBinding, SearchMetadataFilter, SearchMetadataPredicate};
 
 mod excerpt_search;
+#[cfg(feature = "text-index")]
+pub(crate) use excerpt_search::preview as search_preview;
 pub use excerpt_search::{
     ExcerptSearchCursor, ExcerptSearchHit, ExcerptSearchKind, ExcerptSearchPage,
 };

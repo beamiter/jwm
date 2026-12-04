@@ -7,6 +7,7 @@ mod index_refresh;
 mod live_index;
 #[cfg(test)]
 mod paint_acceptance;
+mod pdf_matches;
 mod saved;
 mod semantic;
 #[cfg(test)]
@@ -159,6 +160,7 @@ pub(super) struct Pane {
     next: gtk::Button,
     refresh: gtk::Button,
     collect: gtk::Button,
+    pdf_matches: gtk::Button,
     answer: gtk::Button,
     suggest: gtk::Button,
     saved_next: gtk::Button,
@@ -224,6 +226,13 @@ impl Pane {
         pages.set_visible(false);
         let collect = gtk::Button::with_label("收藏并阅读");
         collect.set_widget_name("jwm-knowledge-search-collect");
+        let pdf_matches = gtk::Button::with_label("查看匹配页");
+        pdf_matches.set_widget_name("jwm-knowledge-search-pdf-matches");
+        pdf_matches.set_visible(false);
+        let open_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        collect.set_hexpand(true);
+        open_actions.append(&collect);
+        open_actions.append(&pdf_matches);
         let answer = gtk::Button::with_label("从资料回答");
         answer.set_widget_name("jwm-knowledge-search-answer");
         let suggest = gtk::Button::with_label("建议标签与摘要");
@@ -239,7 +248,7 @@ impl Pane {
         search_page.append(&results_scroll);
         search_page.append(&pages);
         search_page.append(&saved_next);
-        search_page.append(&collect);
+        search_page.append(&open_actions);
         search_page.append(&evidence_actions);
         let display = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -270,6 +279,7 @@ impl Pane {
             next,
             refresh,
             collect,
+            pdf_matches,
             answer,
             suggest,
             saved_next,
@@ -350,6 +360,12 @@ impl Pane {
                 view.collect_search_hit(row.index());
             }
         });
+        let weak = Rc::downgrade(view);
+        self.pdf_matches.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                pdf_matches::open(&view);
+            }
+        });
         for (button, suggestions) in [(&self.answer, false), (&self.suggest, true)] {
             let weak = Rc::downgrade(view);
             button.connect_clicked(move |_| {
@@ -410,6 +426,11 @@ impl Pane {
         });
         self.collect
             .set_sensitive(space && (source.is_some() || excerpt.is_some()));
+        let pdf_has_text = source.as_ref().is_some_and(|hit| {
+            matches!(hit.pdf_coverage(), Some(PdfCoverage::Extracted { text_pages, .. }) if text_pages > 0)
+        });
+        self.pdf_matches.set_visible(pdf_has_text);
+        self.pdf_matches.set_sensitive(space && pdf_has_text);
         self.rebuild
             .set_sensitive(space && selected_root && self.index_refreshes.idle());
         let session = self.session.borrow();
@@ -973,6 +994,10 @@ impl View {
     }
 
     fn collect_search_hit(self: &Rc<Self>, row: i32) {
+        self.collect_search_page(row, None);
+    }
+
+    fn collect_search_page(self: &Rc<Self>, row: i32, requested_page: Option<u32>) {
         if self.pending.borrow().is_some() {
             return;
         }
@@ -1016,7 +1041,9 @@ impl View {
                         .transpose()
                         .map_err(index_error)?;
                     if hit.kind() == jwm_content_index::Kind::Pdf {
-                        let number = match passage.as_ref().and_then(|(part, _)| part.page()) {
+                        let number = match requested_page
+                            .or_else(|| passage.as_ref().and_then(|(part, _)| part.page()))
+                        {
                             Some(number) => number,
                             None => index
                                 .matching_pdf_page(&store, space, &hit, &literal_query, &cancel)
@@ -1767,6 +1794,53 @@ mod tests {
             "Rotated evidence"
         );
         assert_eq!(store.documents(space, None).unwrap()[0].path, paper);
+
+        entry.set_text("type:pdf evidence");
+        select();
+        let matches: gtk::Button = find("jwm-knowledge-search-pdf-matches").downcast().unwrap();
+        assert!(matches.is_visible() && matches.is_sensitive());
+        matches.emit_clicked();
+        let match_dialog = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .find_map(|widget| {
+                    (widget.widget_name() == "jwm-knowledge-search-pdf-matches-dialog")
+                        .then(|| widget.downcast::<gtk::Dialog>().unwrap())
+                })
+        };
+        until(
+            || match_dialog().is_some(),
+            "matching pages are listed for the one PDF",
+        );
+        let dialog = match_dialog().unwrap();
+        let matching_pages: gtk::ListBox = named(
+            dialog.upcast_ref(),
+            "jwm-knowledge-search-pdf-matching-pages",
+        )
+        .unwrap()
+        .downcast()
+        .unwrap();
+        let text = |index| {
+            matching_pages
+                .row_at_index(index)
+                .unwrap()
+                .child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .text()
+        };
+        assert!(text(0).contains("Café evidence"));
+        assert!(text(1).contains("Rotated evidence"));
+        assert!(matching_pages.row_at_index(2).is_none());
+        matching_pages.select_row(matching_pages.row_at_index(0).as_ref());
+        dialog.response(gtk::ResponseType::Accept);
+        until(
+            || page.text() == "1 / 3",
+            "selecting another context opens its exact physical page",
+        );
+        assert_eq!(store.documents(space, None).unwrap().len(), 1);
         window.destroy();
     }
 }

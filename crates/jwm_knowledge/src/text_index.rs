@@ -247,6 +247,18 @@ pub struct TextPageRequest<'a> {
     pub limit: usize,
 }
 
+#[derive(Debug)]
+pub struct PdfPageMatch {
+    pub page: u32,
+    pub context: String,
+}
+
+struct MatchingPdfText {
+    page: u32,
+    text: String,
+    folded_offset: usize,
+}
+
 /// Return the free text from a search, without its structured filter values.
 pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
     Ok(query::parse(query)?.text)
@@ -941,6 +953,46 @@ impl TextIndex {
         query: &str,
         cancel: &Cancellation,
     ) -> Result<Option<u32>> {
+        Ok(self
+            .matching_pdf_text(store, space, hit, query, cancel, 1)?
+            .first()
+            .map(|page| page.page))
+    }
+
+    /// Expand a PDF hit into indexed physical pages with a complete lexical
+    /// match. The source must still match the index before displaying context.
+    pub fn matching_pdf_pages(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        hit: &TextHit,
+        query: &str,
+        cancel: &Cancellation,
+    ) -> Result<Vec<PdfPageMatch>> {
+        let held = self.confirm(store, space, hit, cancel)?;
+        let pages = self.matching_pdf_text(store, space, hit, query, cancel, usize::MAX)?;
+        held.verify(cancel).map_err(|error| match error {
+            jwm_file_core::PreviewError::Cancelled => TextIndexError::Cancelled,
+            _ => TextIndexError::HitExpired,
+        })?;
+        Ok(pages
+            .into_iter()
+            .map(|page| PdfPageMatch {
+                page: page.page,
+                context: crate::store::search_preview(&page.text, page.folded_offset),
+            })
+            .collect())
+    }
+
+    fn matching_pdf_text(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        hit: &TextHit,
+        query: &str,
+        cancel: &Cancellation,
+        limit: usize,
+    ) -> Result<Vec<MatchingPdfText>> {
         let query = search_text(query)?;
         check_active(cancel)?;
         if hit.space != space {
@@ -950,19 +1002,28 @@ impl TextIndex {
         let (_held, _) = observe_root(&hit.root)?;
         let terms = research_terms(&query);
         if hit.kind() != Kind::Pdf || terms.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let catalog = self
             .existing_catalog(&hit.root)?
             .ok_or(TextIndexError::NotIndexed)?;
         let pages = catalog.indexed_pdf_pages(&hit.hit)?;
-        let mut found = None;
+        let mut found = Vec::new();
         for page in pages {
             check_active(cancel)?;
             let folded = page.text.to_lowercase();
-            if terms.iter().all(|term| folded.contains(term)) {
-                found = Some(page.page);
-                break;
+            let mut offsets = terms.iter().map(|term| folded.find(term));
+            if let Some(folded_offset) = offsets.next().flatten()
+                && offsets.all(|offset| offset.is_some())
+            {
+                found.push(MatchingPdfText {
+                    page: page.page,
+                    text: page.text,
+                    folded_offset,
+                });
+                if found.len() == limit {
+                    break;
+                }
             }
         }
         require_attachment(store, space, &hit.root)?;

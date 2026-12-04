@@ -305,7 +305,7 @@ fn search_record(
     }))
 }
 
-fn preview(text: &str, folded_offset: usize) -> String {
+pub(crate) fn preview(text: &str, folded_offset: usize) -> String {
     let offset = if text.is_ascii() {
         folded_offset
     } else {

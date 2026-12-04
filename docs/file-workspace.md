@@ -1250,6 +1250,9 @@ visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to v
 collect a hit in the selected space and optional collection. A PDF hit opens
 on the first verified page that contains the complete search, or on page one
 if the index has no single matching page.
+Choose **查看匹配页** beside a selected PDF hit to see context from each indexed
+page containing the search terms. Choose a page to verify the source and open
+that physical page directly.
 
 For Markdown or plain text, **在 Notes 中编辑** opens the member in a scoped
 notebook on the current display. **在 Vim 中编辑** uses the configured terminal
