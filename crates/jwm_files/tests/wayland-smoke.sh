@@ -230,6 +230,7 @@ for test_name in \
   knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
   knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
   knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
+  knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
   knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
   knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
@@ -249,7 +250,14 @@ for test_name in \
     # internal 20s waits and all native assertions remain independently bounded.
     test_timeout=60s
   fi
-  timeout "$test_timeout" cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  test_env=()
+  if [[ "$test_name" == knowledge_ui::* ]]; then
+    # Each Knowledge acceptance seeds its own DB and opens its initial space.
+    knowledge_root=$(mktemp -d "$fixture/knowledge.XXXXXX")
+    test_env=(env "XDG_DATA_HOME=$knowledge_root/data" "XDG_STATE_HOME=$knowledge_root/state"
+      "XDG_CONFIG_HOME=$knowledge_root/config" "XDG_CACHE_HOME=$knowledge_root/cache")
+  fi
+  timeout "$test_timeout" "${test_env[@]}" cargo test --locked "$test_name" -- --exact --ignored --nocapture
   if ! kill -0 "$weston_pid" 2>/dev/null; then
     echo "Weston exited after $test_name" >&2
     exit 1

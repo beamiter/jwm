@@ -1221,6 +1221,12 @@ and a local Vim installation. Both launches check that the displayed revision
 is still current. Use **重新读取原文** after external edits. Vim handles subsequent
 saves using its normal editor behavior.
 
+Select a saved excerpt and choose **复制文本** for the captured text, or
+**复制带来源的摘录** for Markdown with the quotation, optional comment, captured
+filename, location, and a stable excerpt reference. The saved quotation and
+citation can be copied while the source is offline. Double-click an excerpt
+in Files to resolve its location against the current source.
+
 #### 10,000-document search measurement
 
 The opt-in test builds an isolated catalog of 10,000 Markdown and plain-text

@@ -40,6 +40,177 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 }
 
 #[test]
+#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
+    use std::os::unix::fs::MetadataExt;
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let source = isolated.join(format!("jwm-clipboard-acceptance-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Clipboard acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    let text_name = "a [研究].txt";
+    let text_prefix = "前文\n\n";
+    let decoy = "cccccccccccccccccccccccccccccccc";
+    let quote =
+        format!("  原文\n~~~~~~\n[嵌入链接](jwm-knowledge:excerpt/{decoy})\n[[id:{decoy}|示例]]  ");
+    let text = format!("{text_prefix}{quote}\n后文。\n");
+    fs::write(source.join(text_name), &text).unwrap();
+    let opened =
+        text_workspace::register_text(&mut store, space, &source, Path::new(text_name), &cancel)
+            .unwrap();
+    let range = text_prefix.len()..text_prefix.len() + quote.len();
+    let text_excerpt = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &opened,
+        CaptureSelection {
+            request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            range: range.clone(),
+            comment: "研究评论",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    let pdf_name = "b reference.pdf";
+    let path = source.join(pdf_name);
+    fs::write(
+        &path,
+        include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf"),
+    )
+    .unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let pdf = pdf_workspace::register_expected_pdf(
+        &mut store,
+        space,
+        &source,
+        Path::new(pdf_name),
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    let page = pdf_workspace::read_page(&mut store, &pdf, 2, 360, &cancel).unwrap();
+    let pdf_quote = "Rotated evidence";
+    assert_eq!(page.text(), pdf_quote);
+    let pdf_excerpt = pdf_workspace::capture_selection(
+        &mut store,
+        space,
+        &page,
+        pdf_workspace::PdfSelection {
+            request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            range: 0..pdf_quote.len(),
+            comment: "",
+        },
+    )
+    .unwrap();
+    // The test copies a real saved PDF excerpt with its original source offline.
+    fs::rename(&path, source.join("offline-copy.pdf")).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ExcerptClipboardAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let plain: gtk::Button = named("jwm-knowledge-copy-excerpt-text").downcast().unwrap();
+    let rich: gtk::Button = named("jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let clipboard = window.clipboard();
+    let read = || {
+        let value = Rc::new(RefCell::new(None));
+        let callback = value.clone();
+        clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+            callback.replace(Some(result.unwrap()));
+        });
+        until(|| value.borrow().is_some(), "native clipboard readback");
+        value.take().unwrap().unwrap().to_string()
+    };
+    clipboard.set_text("untouched");
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "both registered documents appear",
+    );
+    assert!(!plain.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "the stored text excerpt is visible",
+    );
+    assert!(!plain.is_sensitive() && !rich.is_sensitive());
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    assert!(plain.is_sensitive() && rich.is_sensitive());
+    assert_eq!(read(), "untouched");
+    plain.emit_clicked();
+    assert_eq!(read(), quote);
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "copied text citation");
+    let cited = read();
+    let expected = format!(
+        "~~~~~~~\n{quote}\n~~~~~~~\n\n评论：\n\n~~~\n研究评论\n~~~\n\n原始来源：a \\[研究\\].txt · UTF-8 字节 {}–{}（从 0 开始，左闭右开） · [来源](jwm-knowledge:excerpt/{})\n",
+        range.start, range.end, text_excerpt.id
+    );
+    assert_eq!(cited, expected);
+    assert!(markdown::links(&cited).is_empty());
+    assert!(!cited.contains(source.to_str().unwrap()));
+    excerpts.emit_by_name::<()>("row-activated", &[&excerpts.row_at_index(0).unwrap()]);
+    until(
+        || status.text() == "已定位摘录原文。",
+        "excerpt activation still opens and highlights source",
+    );
+    assert_eq!(read(), cited);
+
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || excerpts.row_at_index(0).is_some() && !status.text().is_empty(),
+        "the offline PDF's persisted excerpt remains visible",
+    );
+    let offline_status = status.text();
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    assert!(plain.is_sensitive() && rich.is_sensitive());
+    plain.emit_clicked();
+    assert_eq!(read(), pdf_quote);
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "copied offline PDF citation");
+    assert_eq!(
+        read(),
+        format!(
+            "~~~\n{pdf_quote}\n~~~\n\n原始来源：{pdf_name} · PDF 第 2 页（物理页码） · [来源](jwm-knowledge:excerpt/{})\n",
+            pdf_excerpt.id
+        )
+    );
+    assert_eq!(status.text(), offline_status);
+    window.destroy();
+}
+
+#[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_text_knowledge_hands_off_verified_notes_member() {
     use std::{

@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+mod excerpt_clipboard;
 mod notes;
 mod pdf;
 mod search;
@@ -109,6 +110,7 @@ pub(super) struct View {
     comment: gtk::Entry,
     capture: gtk::Button,
     excerpts: gtk::ListBox,
+    excerpt_clipboard: excerpt_clipboard::Actions,
     status: gtk::Label,
     requested: Cell<Option<TabId>>,
     displayed: Cell<Option<TabId>>,
@@ -210,6 +212,7 @@ impl View {
             .child(&excerpts)
             .build();
         reader_column.append(&excerpt_scroll);
+        let excerpt_clipboard = excerpt_clipboard::Actions::new(&reader_column);
 
         let content = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -258,6 +261,7 @@ impl View {
             comment,
             capture,
             excerpts,
+            excerpt_clipboard,
             status,
             requested: Cell::new(None),
             displayed: Cell::new(None),
@@ -272,6 +276,7 @@ impl View {
         view.search.connect(&view);
         view.pdf.connect(&view);
         view.editors.connect(&view);
+        view.excerpt_clipboard.connect(&view);
         view
     }
 
@@ -580,6 +585,7 @@ impl View {
         self.pdf.sync_controls(idle && show_pdf);
         self.editors
             .sync_controls(!show_pdf && self.open.borrow().is_some(), idle);
+        self.excerpt_clipboard.sync_controls(&self.excerpts, idle);
         let has_selection = if show_pdf {
             self.pdf.has_selection()
         } else {
@@ -987,6 +993,8 @@ impl View {
             self.excerpts.append(&list_row(&caption));
         }
         self.saved_excerpts.replace(excerpts);
+        self.excerpt_clipboard
+            .sync_controls(&self.excerpts, self.pending.borrow().is_none());
     }
 
     fn capture_selection(self: &Rc<Self>) {

@@ -23,6 +23,11 @@ pub fn link(document_id: &str, block_id: Option<&str>, title: &str) -> String {
     }
 }
 
+/// A durable excerpt reference with no filesystem path or database row number.
+pub fn excerpt_reference(id: &str) -> Option<String> {
+    valid_id(id).then(|| format!("[来源](jwm-knowledge:excerpt/{id})"))
+}
+
 fn source_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = Vec::new();
     let mut fence = None;
@@ -296,6 +301,17 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excerpt_reference_requires_a_durable_id() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            excerpt_reference(id).as_deref(),
+            Some("[来源](jwm-knowledge:excerpt/0123456789abcdef0123456789abcdef)")
+        );
+        assert!(excerpt_reference(&id.to_uppercase()).is_none());
+        assert!(excerpt_reference("../../../notes/private.md").is_none());
+    }
 
     #[test]
     fn block_link_target_validation_preserves_document_grouping() {
