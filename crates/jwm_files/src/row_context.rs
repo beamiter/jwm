@@ -93,7 +93,9 @@ fn show_anchored(
         (
             Rc::new(scope),
             browser.entries[selected.minimum() as usize].kind,
-            crate::knowledge_ui::supports_text(&browser.entries[selected.minimum() as usize].name),
+            crate::knowledge_ui::supports_source(
+                &browser.entries[selected.minimum() as usize].name,
+            ),
             selected.size() <= jwm_file_core::COPY_BATCH_LIMIT as u64
                 && crate::selection::positions(&selected).all(|position| {
                     let entry = &browser.entries[position as usize];

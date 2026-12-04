@@ -446,3 +446,247 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     );
     window.destroy();
 }
+
+#[test]
+#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
+    const FIXTURE: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source = isolated.join(format!("jwm-knowledge-pdf-{nonce}"));
+    fs::create_dir_all(&source).unwrap();
+    let path = source.join("Reference.PDF");
+    fs::write(&path, FIXTURE).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store
+        .create_space(&format!("PDF Research {nonce}"))
+        .unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgePdfAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let panel = named("jwm-files-knowledge");
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let page_label: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let previous: gtk::Button = named("jwm-knowledge-pdf-previous").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let find_text: gtk::Entry = named("jwm-knowledge-pdf-find").downcast().unwrap();
+    let no_text: gtk::Label = named("jwm-knowledge-pdf-no-text").downcast().unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let comment = find(widget, &|entry: &gtk::Entry| {
+        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
+    })
+    .unwrap();
+    let file_list = find(widget, &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap();
+    let file_selection = file_list
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    let directory_title = crate::browser_title(source.as_os_str());
+    until(
+        || {
+            file_selection.n_items() == 1
+                && window.title().as_deref() == Some(directory_title.as_str())
+        },
+        "PDF file listed in Files",
+    );
+    assert!(file_selection.select_item(0, true));
+    action("win.knowledge-add-file");
+    until(
+        || panel.is_mapped() && add.is_visible() && add.is_sensitive(),
+        "PDF collected through its native file selection",
+    );
+    add.emit_clicked();
+    let page = || page_label.text().to_string();
+    let read = |view: &gtk::TextView| {
+        let buffer = view.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    until(
+        || page() == "1 / 3" && picture.paintable().is_some() && next.is_sensitive(),
+        "rendered first PDF page",
+    );
+    assert!(pdf_panel.is_mapped());
+    let original = read(&pdf_text);
+    let quote = "Café evidence";
+    assert!(original.contains(quote));
+    assert!(!original.contains("Outside the crop"));
+    assert!(!previous.is_sensitive());
+    let check_tag = |text: &str, phrase: &str| {
+        let buffer = pdf_text.buffer();
+        let start = text[..text.find(phrase).unwrap()].chars().count() as i32;
+        let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+        assert!(buffer.iter_at_offset(start).starts_tag(Some(&tag)));
+        assert!(
+            buffer
+                .iter_at_offset(start + phrase.chars().count() as i32)
+                .ends_tag(Some(&tag))
+        );
+    };
+    find_text.set_text("Café");
+    find_text.emit_activate();
+    assert_eq!(status.text().as_str(), "已定位本页匹配文本。");
+    check_tag(&original, "Café");
+
+    let buffer = pdf_text.buffer();
+    let start = original[..original.find(quote).unwrap()].chars().count() as i32;
+    buffer.select_range(
+        &buffer.iter_at_offset(start),
+        &buffer.iter_at_offset(start + quote.chars().count() as i32),
+    );
+    comment.set_text("Exact PDF evidence");
+    assert!(save.is_sensitive());
+    save.emit_clicked();
+    until(
+        || excerpts.row_at_index(0).is_some() && next.is_sensitive(),
+        "PDF excerpt saved",
+    );
+    let saved = store.documents(space, None).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].path, path);
+    let saved_excerpts = store.pdf_excerpts(space, &saved[0].id).unwrap();
+    assert_eq!(saved_excerpts.len(), 1);
+    assert_eq!(saved_excerpts[0].anchor.quote(), quote);
+    assert_eq!(saved_excerpts[0].anchor.page_index(), 0);
+    assert_eq!(saved_excerpts[0].anchor.rectangles().len(), 2);
+    assert_eq!(saved_excerpts[0].comment, "Exact PDF evidence");
+
+    next.emit_clicked();
+    until(
+        || page() == "2 / 3" && next.is_sensitive(),
+        "rotated PDF page",
+    );
+    assert_eq!(read(&pdf_text), "Rotated evidence");
+    action("win.new-tab");
+    until(
+        || !panel.is_mapped(),
+        "new file tab preserves independent mode",
+    );
+    action("win.previous-tab");
+    until(
+        || page() == "2 / 3" && next.is_sensitive(),
+        "tab restores PDF page",
+    );
+    next.emit_clicked();
+    until(
+        || page() == "3 / 3" && no_text.is_visible(),
+        "image-only PDF page",
+    );
+    assert!(picture.paintable().is_some());
+    assert!(!find_text.is_sensitive());
+    assert!(!save.is_sensitive());
+    assert!(!next.is_sensitive());
+
+    let reopen =
+        || excerpts.emit_by_name::<()>("row-activated", &[&excerpts.row_at_index(0).unwrap()]);
+    reopen();
+    until(
+        || page() == "1 / 3" && status.text().as_str() == "已定位 PDF 摘录原文。",
+        "exact PDF excerpt reopened",
+    );
+    check_tag(&original, quote);
+    let mut revision = FIXTURE.to_vec();
+    let old_order = b"/Kids [ 3 0 R 7 0 R 9 0 R ]";
+    let new_order = b"/Kids [ 7 0 R 3 0 R 9 0 R ]";
+    let offset = revision
+        .windows(old_order.len())
+        .position(|window| window == old_order)
+        .unwrap();
+    revision[offset..offset + old_order.len()].copy_from_slice(new_order);
+    fs::write(&path, &revision).unwrap();
+    next.emit_clicked();
+    until(
+        || status.text().contains("PDF 版本或来源授权已变化"),
+        "turning pages refuses a changed revision",
+    );
+    assert!(picture.paintable().is_none());
+    reopen();
+    until(
+        || page() == "2 / 3" && status.text().as_str() == "PDF 已更新，已重新定位摘录。",
+        "verified excerpt moves to its current PDF page",
+    );
+    check_tag(&read(&pdf_text), quote);
+    assert_eq!(
+        store.pdf_excerpts(space, &saved[0].id).unwrap(),
+        saved_excerpts
+    );
+
+    fs::rename(&path, source.join("archived.pdf")).unwrap();
+    fs::write(&path, &revision).unwrap();
+    reopen();
+    until(
+        || status.text().as_str() == "来源已被替换。",
+        "same-path PDF replacement refused",
+    );
+    assert!(picture.paintable().is_none());
+    assert!(read(&pdf_text).is_empty());
+    assert!(excerpts.row_at_index(0).is_some());
+
+    let plain = "Text reader stays available after PDFs.";
+    fs::write(source.join("plain.txt"), plain).unwrap();
+    text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("plain.txt"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    action("win.knowledge-refresh");
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "catalog refreshed with plain text",
+    );
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || read(&reader) == plain && !pdf_panel.is_mapped(),
+        "plain text reader restored",
+    );
+    window.destroy();
+}

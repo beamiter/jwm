@@ -1203,6 +1203,22 @@ the results list displays up to 120 hits. Use **收藏并阅读** to verify and
 collect a hit in the selected space and optional collection. If the indexed
 file or authorization has changed, refresh the source index and search again.
 
+#### PDF pages
+
+Use the same **加入集合…** action to collect a local PDF in the active knowledge
+space. The reader shows the rendered page and its extractable text. Use
+**上一页** and **下一页** to navigate, or **查找本页文本** and **查找下一处**
+to locate a phrase. Select text and choose **保存选区摘录** to save a quotation
+with the page number, source revision, and page position. Activating an
+excerpt opens and highlights its verified location. If there are multiple
+matches or only part of the revised PDF can be checked, the reader reports
+that it could not confirm a unique location.
+
+PDF reading uses the Poppler tools supplied by `poppler-utils` on Debian and
+Ubuntu and supports inputs up to 256 MiB. The reader shows scanned pages as
+images and indicates when a page has no selectable text. It uses physical
+page numbers. Password-protected PDFs require an unlocked copy.
+
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 标签页 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current

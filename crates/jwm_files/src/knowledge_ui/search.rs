@@ -402,6 +402,7 @@ impl View {
                                 state.root = None;
                             }
                             state.document = Some(open.document_id().to_owned());
+                            state.pdf_page = None;
                         }) else {
                             return;
                         };

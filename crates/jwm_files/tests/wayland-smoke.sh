@@ -227,6 +227,8 @@ for test_name in \
   operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit \
   tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
   tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
+  knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
+  knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
   navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows \
   tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \

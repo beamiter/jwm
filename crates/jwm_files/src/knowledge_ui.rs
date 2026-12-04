@@ -5,8 +5,8 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
-    markdown,
-    store::{CollectionId, Document, Excerpt, Root, SpaceId, Store},
+    markdown, pdf_workspace,
+    store::{CollectionId, Document, Excerpt, PdfExcerpt, Root, SpaceId, Store},
     text_workspace::{self, CaptureSelection, OpenText},
 };
 use std::{
@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+mod pdf;
 mod search;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
@@ -28,6 +29,7 @@ pub(super) struct TabState {
     collection: Option<CollectionId>,
     root: Option<PathBuf>,
     document: Option<String>,
+    pdf_page: Option<u32>,
     intake: Option<Intake>,
     query: search::Query,
 }
@@ -36,6 +38,12 @@ pub(super) struct TabState {
 enum Intake {
     Root(PathBuf, FileIdentity),
     File(PathBuf, FileIdentity),
+}
+
+#[derive(Clone)]
+enum SavedExcerpt {
+    Text(Excerpt),
+    Pdf(PdfExcerpt),
 }
 
 impl Intake {
@@ -92,7 +100,9 @@ pub(super) struct View {
     add: gtk::Button,
     documents: gtk::ListBox,
     search: search::Pane,
+    reader_stack: gtk::Stack,
     reader: gtk::TextView,
+    pdf: pdf::Pane,
     title: gtk::Label,
     comment: gtk::Entry,
     capture: gtk::Button,
@@ -105,7 +115,7 @@ pub(super) struct View {
     rebuilding: Cell<bool>,
     catalog: RefCell<Catalog>,
     open: RefCell<Option<Arc<OpenText>>>,
-    saved_excerpts: RefCell<Vec<Excerpt>>,
+    saved_excerpts: RefCell<Vec<SavedExcerpt>>,
 }
 
 impl View {
@@ -169,12 +179,7 @@ impl View {
             .right_margin(6)
             .build();
         reader.set_widget_name("jwm-knowledge-reader");
-        let quote_tag = gtk::TextTag::builder()
-            .name(QUOTE_TAG)
-            .underline(gtk::pango::Underline::Single)
-            .weight(700)
-            .build();
-        reader.buffer().tag_table().add(&quote_tag);
+        add_quote_tag(&reader.buffer());
         let title = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
@@ -183,7 +188,14 @@ impl View {
         let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
         reader_column.set_margin_start(8);
         reader_column.append(&title);
-        reader_column.append(&scroll(&reader));
+        let reader_stack = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .vexpand(true)
+            .build();
+        reader_stack.add_named(&scroll(&reader), Some("text"));
+        let pdf = pdf::Pane::new(&reader_stack);
+        reader_column.append(&reader_stack);
         let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
         capture.set_widget_name("jwm-knowledge-capture");
         reader_column.append(&heading("摘录"));
@@ -235,7 +247,9 @@ impl View {
             add,
             documents,
             search,
+            reader_stack,
             reader,
+            pdf,
             title,
             comment,
             capture,
@@ -252,6 +266,7 @@ impl View {
         });
         view.connect(window, files.selection);
         view.search.connect(&view);
+        view.pdf.connect(&view);
         view
     }
 
@@ -337,8 +352,10 @@ impl View {
                     .borrow()
                     .get(row.index() as usize)
                     .cloned();
-                if let Some(excerpt) = excerpt {
-                    view.reopen(excerpt);
+                match excerpt {
+                    Some(SavedExcerpt::Text(excerpt)) => view.reopen(excerpt),
+                    Some(SavedExcerpt::Pdf(excerpt)) => view.reopen_pdf(excerpt),
+                    None => {}
                 }
             }
         });
@@ -471,7 +488,7 @@ impl View {
         let identity = entry.identity?;
         match (action, entry.kind) {
             ("knowledge-add-folder", FileKind::Directory) => Some(Intake::Root(path, identity)),
-            ("knowledge-add-file", FileKind::Regular) if supports_text(path.as_os_str()) => {
+            ("knowledge-add-file", FileKind::Regular) if supports_source(path.as_os_str()) => {
                 Some(Intake::File(path, identity))
             }
             _ => None,
@@ -554,9 +571,14 @@ impl View {
         self.create_space.set_sensitive(idle);
         self.create_collection.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
-        self.capture.set_sensitive(
-            idle && self.reader.buffer().has_selection() && self.open.borrow().is_some(),
-        );
+        let show_pdf = self.is_pdf();
+        self.pdf.sync_controls(idle && show_pdf);
+        let has_selection = if show_pdf {
+            self.pdf.has_selection()
+        } else {
+            self.reader.buffer().has_selection() && self.open.borrow().is_some()
+        };
+        self.capture.set_sensitive(idle && has_selection);
         self.search.sync_controls(
             idle && space,
             self.roots.is_sensitive() && self.roots.active().is_some_and(|position| position > 0),
@@ -616,6 +638,7 @@ impl View {
                             .any(|doc| &doc.id == id)
                     }) {
                         state.document = None;
+                        state.pdf_page = None;
                     }
                 }) else {
                     return;
@@ -626,6 +649,7 @@ impl View {
                         .borrow()
                         .as_ref()
                         .is_none_or(|open| open.document_id() != id)
+                        && !view.pdf.displays_document(id)
                 });
                 if stale {
                     view.open_document(state.document, state.query.submitted);
@@ -723,6 +747,7 @@ impl View {
                 }
             }
             state.document = None;
+            state.pdf_page = None;
         }) else {
             return;
         };
@@ -749,6 +774,7 @@ impl View {
                     state.collection = None;
                     state.root = None;
                     state.document = None;
+                    state.pdf_page = None;
                 }) {
                     view.search.clear_index_status();
                     view.clear_reader();
@@ -775,6 +801,7 @@ impl View {
                 if let Some(state) = view.update(|state| {
                     state.collection = Some(collection);
                     state.document = None;
+                    state.pdf_page = None;
                 }) {
                     view.clear_reader();
                     view.refresh(state);
@@ -813,11 +840,19 @@ impl View {
                         .max_by_key(|root| root.path.components().count())
                         .ok_or("请先将该文件所在目录加入这个知识空间。")?;
                     let relative = path.strip_prefix(&root.path).map_err(error_text)?;
-                    let open = text_workspace::register_expected_text(
-                        &mut store, space, &root.path, relative, identity, collection, &cancel,
-                    )
-                    .map_err(error_text)?;
-                    Ok(Some(open.document_id().to_owned()))
+                    if pdf::supports(relative) {
+                        let open = pdf_workspace::register_expected_pdf(
+                            &mut store, space, &root.path, relative, identity, collection, &cancel,
+                        )
+                        .map_err(pdf::error)?;
+                        Ok(Some(open.document_id().to_owned()))
+                    } else {
+                        let open = text_workspace::register_expected_text(
+                            &mut store, space, &root.path, relative, identity, collection, &cancel,
+                        )
+                        .map_err(error_text)?;
+                        Ok(Some(open.document_id().to_owned()))
+                    }
                 }
             },
             |view, document| {
@@ -831,6 +866,7 @@ impl View {
                     if document.is_some() {
                         state.root = None;
                         state.document = document;
+                        state.pdf_page = None;
                     }
                 }) {
                     view.refresh(state);
@@ -841,6 +877,8 @@ impl View {
 
     fn clear_reader(&self) {
         self.open.take();
+        self.pdf.clear();
+        self.reader_stack.set_visible_child_name("text");
         self.comment.set_text("");
         self.reader.buffer().set_text("");
         self.title.set_text("选择资料以阅读原文");
@@ -849,7 +887,12 @@ impl View {
     }
 
     fn open_document(self: &Rc<Self>, document: Option<String>, restore_search: bool) {
-        let Some(state) = self.update(|state| state.document = document.clone()) else {
+        let Some(state) = self.update(|state| {
+            if state.document != document {
+                state.pdf_page = None;
+            }
+            state.document = document.clone();
+        }) else {
             return;
         };
         self.cancel();
@@ -857,6 +900,19 @@ impl View {
         let (Some(space), Some(document)) = (state.space, document) else {
             return;
         };
+        let Some(path) = self.document_path(&document) else {
+            return;
+        };
+        if pdf::supports(&path) {
+            self.open_pdf_document(
+                space,
+                document,
+                &path,
+                state.pdf_page.unwrap_or(1),
+                restore_search,
+            );
+            return;
+        }
         let Some(hold) = self.hold_document(&document) else {
             return;
         };
@@ -889,19 +945,36 @@ impl View {
     }
 
     fn display_document(&self, open: OpenText) {
+        self.reader_stack.set_visible_child_name("text");
         self.title.set_text(&display_path(open.path()));
         self.reader.buffer().set_text(open.text());
         self.open.replace(Some(Arc::new(open)));
     }
 
     fn show_excerpts(&self, excerpts: Vec<Excerpt>) {
+        self.show_saved_excerpts(excerpts.into_iter().map(SavedExcerpt::Text).collect());
+    }
+
+    fn show_saved_excerpts(&self, excerpts: Vec<SavedExcerpt>) {
         clear_rows(&self.excerpts);
         for excerpt in &excerpts {
-            let quote = excerpt.anchor.quote().lines().next().unwrap_or_default();
-            let caption = if excerpt.comment.is_empty() {
+            let (quote, comment, page) = match excerpt {
+                SavedExcerpt::Text(excerpt) => (excerpt.anchor.quote(), &excerpt.comment, None),
+                SavedExcerpt::Pdf(excerpt) => (
+                    excerpt.anchor.quote(),
+                    &excerpt.comment,
+                    Some(u64::from(excerpt.anchor.page_index()) + 1),
+                ),
+            };
+            let quote = quote.lines().next().unwrap_or_default();
+            let caption = if comment.is_empty() {
                 quote.to_owned()
             } else {
-                format!("{} · {quote}", excerpt.comment)
+                format!("{comment} · {quote}")
+            };
+            let caption = match page {
+                Some(page) => format!("第 {page} 页 · {caption}"),
+                None => caption,
             };
             self.excerpts.append(&list_row(&caption));
         }
@@ -915,16 +988,14 @@ impl View {
         let Some(space) = self.current().and_then(|state| state.space) else {
             return;
         };
+        if self.is_pdf() {
+            self.capture_pdf(space);
+            return;
+        }
         let Some(open) = self.open.borrow().clone() else {
             return;
         };
-        let Some((start, end)) = self.reader.buffer().selection_bounds() else {
-            return;
-        };
-        let Some(start) = byte_offset(open.text(), start.offset()) else {
-            return;
-        };
-        let Some(end) = byte_offset(open.text(), end.offset()) else {
+        let Some(range) = selected_range(&self.reader.buffer(), open.text()) else {
             return;
         };
         let Ok(request_id) = markdown::new_id() else {
@@ -943,7 +1014,7 @@ impl View {
                     &open,
                     CaptureSelection {
                         request_id: &request_id,
-                        range: start..end,
+                        range,
                         comment: &comment,
                         markdown_hint: None,
                     },
@@ -1021,14 +1092,20 @@ impl View {
     }
 
     fn hold_document(&self, document: &str) -> Option<device_release::TransferGuard> {
-        let catalog = self.catalog.borrow();
-        self.hold(
-            &catalog
-                .documents
-                .iter()
-                .find(|candidate| candidate.id == document)?
-                .path,
-        )
+        self.hold(&self.document_path(document)?)
+    }
+
+    fn document_path(&self, document: &str) -> Option<PathBuf> {
+        self.catalog
+            .borrow()
+            .documents
+            .iter()
+            .find(|candidate| candidate.id == document)
+            .map(|candidate| candidate.path.clone())
+    }
+
+    fn is_pdf(&self) -> bool {
+        self.reader_stack.visible_child_name().as_deref() == Some("pdf")
     }
 
     fn highlight(&self, text: &str, range: TextRange, status: &str) {
@@ -1056,8 +1133,9 @@ impl Drop for View {
     }
 }
 
-pub(super) fn supports_text(name: &OsStr) -> bool {
-    text_workspace::supports_text(Path::new(name))
+pub(super) fn supports_source(name: &OsStr) -> bool {
+    let path = Path::new(name);
+    text_workspace::supports_text(path) || pdf::supports(path)
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {
@@ -1091,6 +1169,20 @@ fn byte_offset(text: &str, characters: i32) -> Option<usize> {
         .map(|(offset, _)| offset)
         .chain([text.len()])
         .nth(characters)
+}
+
+fn selected_range(buffer: &gtk::TextBuffer, text: &str) -> Option<std::ops::Range<usize>> {
+    let (start, end) = buffer.selection_bounds()?;
+    Some(byte_offset(text, start.offset())?..byte_offset(text, end.offset())?)
+}
+
+fn add_quote_tag(buffer: &gtk::TextBuffer) {
+    let quote_tag = gtk::TextTag::builder()
+        .name(QUOTE_TAG)
+        .underline(gtk::pango::Underline::Single)
+        .weight(700)
+        .build();
+    buffer.tag_table().add(&quote_tag);
 }
 
 fn heading(caption: &str) -> gtk::Label {
