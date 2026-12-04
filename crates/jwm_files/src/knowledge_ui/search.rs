@@ -1,5 +1,6 @@
 //! Explicit space-local search and collection from verified text and PDF index hits.
 
+mod index_refresh;
 #[cfg(test)]
 mod paint_acceptance;
 
@@ -89,6 +90,7 @@ pub(super) struct Pane {
     collect: gtk::Button,
     rebuild: gtk::Button,
     index_status: gtk::Label,
+    index_refreshes: index_refresh::RefreshJobs,
     session: RefCell<Option<Arc<Session>>>,
 }
 
@@ -173,6 +175,7 @@ impl Pane {
             collect,
             rebuild,
             index_status,
+            index_refreshes: index_refresh::RefreshJobs::default(),
             session: RefCell::default(),
         }
     }
@@ -286,7 +289,8 @@ impl Pane {
                     .selected_row()
                     .is_some_and(|row| self.hit(row.index()).is_some()),
         );
-        self.rebuild.set_sensitive(space && selected_root);
+        self.rebuild
+            .set_sensitive(space && selected_root && self.index_refreshes.idle());
         let session = self.session.borrow();
         self.previous.set_sensitive(
             space
@@ -567,80 +571,6 @@ impl View {
         self.show_search_page(Arc::new(expired));
     }
 
-    fn rebuild_search_index(self: &Rc<Self>) {
-        if self.pending.borrow().is_some() {
-            return;
-        }
-        let Some(state) = self.current() else { return };
-        let (Some(space), Some(path)) = (state.space, state.root.as_ref()) else {
-            return;
-        };
-        let Some(root) = self
-            .catalog
-            .borrow()
-            .roots
-            .iter()
-            .find(|root| &root.path == path)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(hold) = self.hold(&root.path) else {
-            return;
-        };
-        self.search.index_status.set_text("正在更新来源索引…");
-        if state.query.submitted {
-            self.search
-                .summary
-                .set_text("正在更新索引，完成后会重新搜索。");
-        }
-        self.run(
-            Job::Read,
-            Some(hold),
-            move |store, cancel| {
-                Ok(TextIndex::from_environment()
-                    .and_then(|index| index.rebuild(&store, space, &root, &cancel)))
-            },
-            |view, result| match result {
-                Ok(scan) => {
-                    let mut status = format!(
-                        "已索引 {} 项，复用 {} 项，跳过 {} 项。",
-                        scan.indexed, scan.reused, scan.skipped
-                    );
-                    if scan.pdf_text_pages != 0
-                        || scan.pdf_unavailable != 0
-                        || scan.pdf_partial != 0
-                        || scan.pdf_no_text != 0
-                    {
-                        status.push_str(&format!(
-                            " PDF 有文本 {} 页，{} 份仅部分覆盖，{} 份无正文，{} 份未能提取。",
-                            scan.pdf_text_pages,
-                            scan.pdf_partial,
-                            scan.pdf_no_text,
-                            scan.pdf_unavailable
-                        ));
-                    }
-                    view.search.index_status.set_text(&status);
-                    if let Some(state) = view
-                        .update(|state| state.query.session = None)
-                        .filter(|state| state.query.submitted)
-                    {
-                        view.search_documents(state);
-                    }
-                }
-                Err(error) => {
-                    let message = index_error(error);
-                    view.search.index_status.set_text(&message);
-                    if view.current().is_some_and(|state| state.query.submitted) {
-                        view.search
-                            .summary
-                            .set_text("索引更新失败，可重新搜索上一次已发布的索引。");
-                    }
-                }
-            },
-        );
-    }
-
     fn collect_search_hit(self: &Rc<Self>, row: i32) {
         if self.pending.borrow().is_some() {
             return;
@@ -853,6 +783,96 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(4));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native display and XDG directories"]
+    fn native_knowledge_restarts_a_queued_index_refresh() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+        gtk::init().unwrap();
+        gtk::Settings::default()
+            .unwrap()
+            .set_property("gtk-enable-animations", false);
+        let source = data.join("queued-source");
+        fs::create_dir_all(&source).unwrap();
+        let note = source.join("entry.md");
+        fs::write(&note, "# Saved entry\nmarker-before-restart\n").unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Durable refresh acceptance").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        TextIndex::from_environment()
+            .unwrap()
+            .rebuild(&store, space, &root, &Cancellation::default())
+            .unwrap();
+        fs::write(&note, "# Saved entry\nmarker-after-restart\n").unwrap();
+        store.request_index_refresh(space, &root).unwrap();
+        drop(store);
+
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(state.join("jwm/knowledge-content-index/refresh-writer.lock"))
+            .unwrap();
+        writer.try_lock().unwrap();
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.DurableRefreshAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &source,
+            &source,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let window = app.active_window().unwrap();
+        let widget = window.upcast_ref::<gtk::Widget>();
+        let find = |name| named(widget, name).unwrap();
+        let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+        let status: gtk::Label = find("jwm-knowledge-index-status").downcast().unwrap();
+        let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
+        let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+        until(
+            || status.text().contains("继续未完成"),
+            "started the saved request",
+        );
+
+        entry.set_text("marker-before-restart");
+        entry.emit_activate();
+        until(
+            || results.row_at_index(0).is_some(),
+            "previous results during reconciliation",
+        );
+        drop(writer);
+        until(
+            || status.text().contains("已索引 1 项"),
+            "reconciliation published",
+        );
+        until(
+            || summary.text().contains("没有命中"),
+            "refreshed previous query",
+        );
+        assert!(results.row_at_index(0).is_none());
+
+        entry.set_text("marker-after-restart");
+        entry.emit_activate();
+        until(
+            || results.row_at_index(0).is_some(),
+            "updated content is searchable",
+        );
+        let store = Store::from_environment().unwrap();
+        assert!(store.pending_index_refreshes(space).unwrap().is_empty());
+        window.destroy();
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Rebuildable text and PDF catalogs for authorized knowledge roots.
 
 mod backlinks;
+mod refresh;
 
 use crate::{
     local_source,
@@ -27,6 +28,7 @@ use std::{
 
 pub use backlinks::{Backlink, BacklinkContext, BacklinkPage};
 pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
+pub use refresh::IndexRefreshOutcome;
 
 #[derive(Debug)]
 pub enum TextIndexError {
@@ -288,6 +290,17 @@ impl TextIndex {
         root: &Root,
         cancel: &Cancellation,
     ) -> Result<Scan> {
+        self.rebuild_guarded(store, space, root, cancel, || Ok(()))
+    }
+
+    fn rebuild_guarded(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        root: &Root,
+        cancel: &Cancellation,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<Scan> {
         check_active(cancel)?;
         require_attachment(store, space, root)?;
         let (_held, index_root) = observe_root(root)?;
@@ -296,6 +309,7 @@ impl TextIndex {
         let scan = catalog.rebuild_research(&index_root, cancel, || {
             require_attachment(store, space, root)?;
             observe_root(root)?;
+            before_publish()?;
             Ok(())
         });
         check_active(cancel)?;
@@ -724,6 +738,90 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn refresh_requests_survive_reopening_coalesce_and_check_the_writer() {
+        use jwm_file_core::ScopedFlock;
+        use rustix::fs::FlockOperation;
+
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let state = fixture.0.join("state");
+        let data = fixture.0.join("data");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("revision.md"), "first project phrase").unwrap();
+        let mut store = Store::at(&data).unwrap();
+        let space = store.create_space("Research").unwrap();
+        let other_space = store.create_space("Other space").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&state).unwrap();
+        let cancel = Cancellation::default();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        assert!(store.request_index_refresh(other_space, &root).is_err());
+
+        let first = store.request_index_refresh(space, &root).unwrap();
+        let latest = store.request_index_refresh(space, &root).unwrap();
+        assert_ne!(latest, first);
+        drop(store);
+        let store = Store::at(&data).unwrap();
+        assert_eq!(
+            store.pending_index_refreshes(space).unwrap(),
+            [latest.clone()]
+        );
+        assert!(matches!(
+            index.run_index_refresh(&store, &first, &cancel).unwrap(),
+            IndexRefreshOutcome::Superseded
+        ));
+
+        let writer = fs::File::open(state.join("refresh-writer.lock")).unwrap();
+        let held = ScopedFlock::lock(writer, FlockOperation::NonBlockingLockExclusive).unwrap();
+        fs::write(source.join("revision.md"), "current project phrase").unwrap();
+        assert!(matches!(
+            index.run_index_refresh(&store, &latest, &cancel).unwrap(),
+            IndexRefreshOutcome::Waiting
+        ));
+        assert_eq!(
+            index
+                .search(&store, space, "first", &cancel)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        drop(held);
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(matches!(
+            index.run_index_refresh(&store, &latest, &cancelled),
+            Err(TextIndexError::Cancelled)
+        ));
+        assert_eq!(
+            store.pending_index_refreshes(space).unwrap(),
+            [latest.clone()]
+        );
+        assert!(matches!(
+            index.run_index_refresh(&store, &latest, &cancel).unwrap(),
+            IndexRefreshOutcome::Indexed(scan) if scan.indexed == 1
+        ));
+        assert!(store.pending_index_refreshes(space).unwrap().is_empty());
+        assert_eq!(
+            index
+                .search(&store, space, "current", &cancel)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+
+        let revoked = store.request_index_refresh(space, &root).unwrap();
+        store.revoke_root(space, &source).unwrap();
+        assert!(store.pending_index_refreshes(space).unwrap().is_empty());
+        assert!(matches!(
+            index.run_index_refresh(&store, &revoked, &cancel).unwrap(),
+            IndexRefreshOutcome::Superseded
+        ));
     }
 
     #[test]

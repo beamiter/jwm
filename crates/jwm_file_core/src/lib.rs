@@ -48,6 +48,7 @@ mod rename_batch;
 mod scan_worker;
 #[cfg(target_os = "linux")]
 mod scoped_flock;
+pub use scoped_flock::ScopedFlock;
 #[cfg(target_os = "linux")]
 mod session_state_file;
 #[cfg(target_os = "linux")]

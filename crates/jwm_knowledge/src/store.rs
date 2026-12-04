@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const ROOT_REVISION_TRIGGERS: &str = "
 CREATE TRIGGER space_root_inserted AFTER INSERT ON space_roots
@@ -192,6 +192,11 @@ pub(crate) struct ReferenceTargets {
 
 pub struct Store(Connection);
 
+#[cfg(feature = "text-index")]
+mod refresh_jobs;
+#[cfg(feature = "text-index")]
+pub use refresh_jobs::IndexRefreshJob;
+
 impl Store {
     pub fn from_environment() -> Result<Self> {
         Self::at(&profile_directory_from_environment()?)
@@ -261,8 +266,13 @@ impl Store {
             (APPLICATION_ID, _) => return Err(StoreError::UnsupportedSchema(version)),
             _ => return Err(StoreError::Invalid("File is not a JWM knowledge database")),
         }
-        if version < SCHEMA_VERSION {
+        if version < 3 {
             tx.execute_batch(ROOT_REVISION_TRIGGERS)?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("index-refresh-jobs.sql"))?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;

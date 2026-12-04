@@ -1,0 +1,229 @@
+//! Durable indexing runs alongside the reader and search requests.
+
+use super::{View, index_error};
+use crate::device_release::{self, TransferGuard};
+use gtk4::{gio, glib};
+use jwm_content_index::Scan;
+use jwm_file_core::Cancellation;
+use jwm_knowledge::{
+    store::{IndexRefreshJob, Root, SpaceId, Store},
+    text_index::{IndexRefreshOutcome, TextIndex},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
+#[derive(Default)]
+pub(super) struct RefreshJobs {
+    active: RefCell<Option<(SpaceId, Cancellation)>>,
+    attempted: Cell<Option<SpaceId>>,
+    epoch: Cell<u64>,
+}
+
+impl RefreshJobs {
+    pub(super) fn idle(&self) -> bool {
+        self.active.borrow().is_none()
+    }
+
+    fn cancel(&self) {
+        if let Some((_, cancel)) = self.active.take() {
+            cancel.cancel();
+        }
+        self.attempted.set(None);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+}
+
+impl Drop for RefreshJobs {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+enum Work {
+    Request(Root),
+    Resume(Vec<IndexRefreshJob>),
+}
+
+#[derive(Default)]
+struct Receipt {
+    completed: usize,
+    latest: Option<Scan>,
+    failure: Option<String>,
+}
+
+impl View {
+    pub(in crate::knowledge_ui) fn cancel_index_jobs(&self) {
+        self.search.index_refreshes.cancel();
+    }
+
+    pub(in crate::knowledge_ui) fn resume_index_jobs(
+        self: &Rc<Self>,
+        space: Option<SpaceId>,
+        pending: Vec<IndexRefreshJob>,
+    ) {
+        let queue = &self.search.index_refreshes;
+        if queue
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|(active, _)| Some(*active) != space)
+        {
+            queue.cancel();
+        }
+        let Some(space) = space else { return };
+        if !queue.idle() || queue.attempted.get() == Some(space) || pending.is_empty() {
+            return;
+        }
+        queue.attempted.set(Some(space));
+        let mut holds = Vec::new();
+        let mut ready = Vec::new();
+        for job in pending {
+            if let Ok(guard) = device_release::hold_transfer(&[&job.root().path]) {
+                ready.push(job);
+                holds.push(guard);
+            }
+        }
+        if ready.is_empty() {
+            self.search
+                .index_status
+                .set_text("等待来源恢复后可继续索引。");
+            return;
+        }
+        self.search.index_status.set_text("正在继续未完成的索引…");
+        self.start_index_jobs(space, Work::Resume(ready), holds);
+    }
+
+    pub(super) fn rebuild_search_index(self: &Rc<Self>) {
+        if !self.search.index_refreshes.idle() || self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current() else { return };
+        let (Some(space), Some(path)) = (state.space, state.root.as_ref()) else {
+            return;
+        };
+        let Some(root) = self
+            .catalog
+            .borrow()
+            .roots
+            .iter()
+            .find(|root| &root.path == path)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(hold) = self.hold(&root.path) else {
+            return;
+        };
+        self.search.index_status.set_text("正在更新来源索引…");
+        self.start_index_jobs(space, Work::Request(root), vec![hold]);
+    }
+
+    fn start_index_jobs(self: &Rc<Self>, space: SpaceId, work: Work, holds: Vec<TransferGuard>) {
+        let queue = &self.search.index_refreshes;
+        let cancel = Cancellation::default();
+        let epoch = queue.epoch.get();
+        queue.active.replace(Some((space, cancel.clone())));
+        self.sync_controls();
+        let view = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let _holds = holds;
+            let result = gio::spawn_blocking(move || run(space, work, &cancel)).await;
+            let Some(view) = view.upgrade() else { return };
+            let queue = &view.search.index_refreshes;
+            if queue.epoch.get() != epoch {
+                return;
+            }
+            queue.active.take();
+            view.sync_controls();
+            if view.current().and_then(|state| state.space) != Some(space) {
+                return;
+            }
+            match result {
+                Ok(Ok(receipt)) => view.show_index_receipt(receipt),
+                Ok(Err(message)) => view.search.index_status.set_text(&message),
+                Err(_) => view
+                    .search
+                    .index_status
+                    .set_text("索引任务已保留，可重新打开知识库继续。"),
+            }
+        });
+    }
+
+    fn show_index_receipt(self: &Rc<Self>, receipt: Receipt) {
+        let mut status = match receipt.latest {
+            Some(scan) if receipt.completed == 1 => scan_status(&scan),
+            Some(_) => format!("已完成 {} 个来源的索引更新。", receipt.completed),
+            None if receipt.failure.is_none() => "本次索引请求已不在队列中。".into(),
+            None => String::new(),
+        };
+        if let Some(error) = receipt.failure {
+            if !status.is_empty() {
+                status.push(' ');
+            }
+            status.push_str(&format!("索引待重试。{error}"));
+        }
+        self.search.index_status.set_text(&status);
+        if receipt.completed != 0
+            && self.pending.borrow().is_none()
+            && let Some(state) = self
+                .update(|state| state.query.session = None)
+                .filter(|state| state.query.submitted)
+        {
+            self.search_documents(state);
+        }
+    }
+}
+
+fn run(space: SpaceId, work: Work, cancel: &Cancellation) -> Result<Receipt, String> {
+    let store = Store::from_environment().map_err(|error| error.to_string())?;
+    let jobs = match work {
+        Work::Request(root) => vec![
+            store
+                .request_index_refresh(space, &root)
+                .map_err(|error| error.to_string())?,
+        ],
+        Work::Resume(jobs) => jobs,
+    };
+    let index = TextIndex::from_environment().map_err(index_error)?;
+    let mut receipt = Receipt::default();
+    for job in jobs {
+        loop {
+            cancel.check().map_err(|error| error.to_string())?;
+            match index.run_index_refresh(&store, &job, cancel) {
+                Ok(IndexRefreshOutcome::Waiting) => std::thread::sleep(Duration::from_millis(150)),
+                Ok(IndexRefreshOutcome::Indexed(scan)) => {
+                    receipt.completed += 1;
+                    receipt.latest = Some(scan);
+                    break;
+                }
+                Ok(IndexRefreshOutcome::Superseded) => break,
+                Err(error) => {
+                    receipt.failure.get_or_insert_with(|| index_error(error));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(receipt)
+}
+
+fn scan_status(scan: &Scan) -> String {
+    let mut status = format!(
+        "已索引 {} 项，复用 {} 项，跳过 {} 项。",
+        scan.indexed, scan.reused, scan.skipped
+    );
+    if scan.pdf_text_pages != 0
+        || scan.pdf_unavailable != 0
+        || scan.pdf_partial != 0
+        || scan.pdf_no_text != 0
+    {
+        status.push_str(&format!(
+            " PDF 有文本 {} 页，{} 份仅部分覆盖，{} 份无正文，{} 份未能提取。",
+            scan.pdf_text_pages, scan.pdf_partial, scan.pdf_no_text, scan.pdf_unavailable
+        ));
+    }
+    status
+}

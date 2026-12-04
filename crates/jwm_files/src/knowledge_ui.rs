@@ -388,6 +388,7 @@ impl View {
             return;
         }
         self.backlinks.cancel();
+        self.cancel_index_jobs();
         self.cancel();
         let view = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -631,9 +632,14 @@ impl View {
                     .or_else(|| spaces.first().map(|(id, _)| *id));
                 let (collection, root, catalog) =
                     read_catalog(&store, spaces, space, collection, root)?;
-                Ok((space, collection, root, catalog))
+                let jobs = space
+                    .map(|space| store.pending_index_refreshes(space))
+                    .transpose()
+                    .map_err(error_text)?
+                    .unwrap_or_default();
+                Ok((space, collection, root, catalog, jobs))
             },
-            |view, (space, collection, root, catalog)| {
+            |view, (space, collection, root, catalog, jobs)| {
                 view.catalog.replace(catalog);
                 let Some(state) = view.update(|state| {
                     state.space = space;
@@ -654,6 +660,7 @@ impl View {
                     return;
                 };
                 view.render_catalog(&state);
+                view.resume_index_jobs(space, jobs);
                 let stale = state.document.as_ref().is_some_and(|id| {
                     view.open
                         .borrow()

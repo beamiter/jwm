@@ -55,7 +55,8 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     store
         .0
         .execute_batch(
-            "DROP TRIGGER space_root_inserted; DROP TRIGGER space_root_removed;
+            "DROP TABLE index_refresh_jobs;
+                        DROP TRIGGER space_root_inserted; DROP TRIGGER space_root_removed;
                         ALTER TABLE spaces DROP COLUMN root_revision;
                         ALTER TABLE excerpts DROP COLUMN anchor_kind; PRAGMA user_version=1;",
         )
@@ -122,6 +123,31 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
             excerpt: SavedExcerpt::Pdf(pdf.clone()),
         })
     );
+}
+
+#[cfg(feature = "text-index")]
+#[test]
+fn schema_three_retains_authorization_revisions_when_refresh_jobs_are_added() {
+    let data = DataDirectory::new();
+    let mut store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Research").unwrap();
+    store
+        .allow_root(space, Path::new("/research"), b"root")
+        .unwrap();
+    let before = store.root_authorization(space).unwrap();
+    store
+        .0
+        .execute_batch("DROP TABLE index_refresh_jobs; PRAGMA user_version=3;")
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    assert_eq!(store.root_authorization(space).unwrap(), before);
+    let job = store.request_index_refresh(space, &before.1[0]).unwrap();
+    assert_eq!(store.pending_index_refreshes(space).unwrap(), [job]);
+    store.revoke_root(space, Path::new("/research")).unwrap();
+    assert_eq!(store.root_authorization(space).unwrap().0, before.0 + 1);
+    assert!(store.pending_index_refreshes(space).unwrap().is_empty());
 }
 
 #[test]

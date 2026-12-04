@@ -6,12 +6,12 @@ use rustix::{
 };
 use std::{io, ops::Deref};
 
-pub(crate) struct ScopedFlock<Fd: AsFd> {
+pub struct ScopedFlock<Fd: AsFd> {
     fd: Option<Fd>,
 }
 
 impl<Fd: AsFd> ScopedFlock<Fd> {
-    pub(crate) fn lock(fd: Fd, operation: FlockOperation) -> io::Result<Self> {
+    pub fn lock(fd: Fd, operation: FlockOperation) -> io::Result<Self> {
         fs::flock(&fd, operation)?;
         Ok(Self { fd: Some(fd) })
     }

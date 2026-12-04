@@ -1204,9 +1204,14 @@ text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
 subject to an extraction time limit. A PDF appears once even when several
 pages match. Enclose a phrase in quotation marks to match it literally.
 
-A source can index up to 20,000 documents and 512 MiB of derived text and
+A source can index up to 120,000 documents and 768 MiB of derived text and
 metadata. A refresh reuses unchanged entries and publishes its results only
 after the scan finishes and source authorization is rechecked.
+
+Each explicit refresh is saved as a request for the attached source. Reopening
+the knowledge space resumes pending requests while the last published index
+remains searchable. Requests for the same source in the space are coalesced.
+Retry scans reuse previously published file versions when they still match.
 
 Each page displays up to 120 document hits. Use **上一页** and **下一页** to
 browse. If the index or source authorization changes, the current page stays
@@ -1240,16 +1245,18 @@ the reference in context with its source line number. The list shows up to
 120 occurrences from indexed Markdown in the active space. Refresh the source
 index after editing citing notes, then reopen the list to see the changes.
 
-#### 10,000-document search measurement
+#### Large-catalog search measurement
 
-The opt-in test builds an isolated catalog of 10,000 Markdown and plain-text
-documents. After eight warmups it records 48 submissions, from pressing Enter
-in the search field to GTK painting the expected visible result. It exercises
-a literal phrase, technical tokens, a short Chinese term, and a unique match
-near the end of the catalog. The optimized test checks a 200 ms P95 target.
+The opt-in tests each build an isolated catalog of Markdown and plain-text
+documents. After eight warmups each records 48 submissions, from pressing
+Enter in the search field to GTK painting the expected visible result. They
+exercise a literal phrase, technical tokens, a short Chinese term, and a unique
+match near the end of the catalog. The optimized tests check a 200 ms P95 target
+for 10,000 documents and a 500 ms target for 100,000 documents.
 
 Run the X11 measurement from the repository root with a private display and
-temporary data and state directories.
+temporary data and state directories. Allow about 1.5 GiB of temporary disk
+space for the 100,000-document fixture and index.
 
 ```sh
 knowledge_bench_dir=$(mktemp -d)
@@ -1258,9 +1265,17 @@ env XDG_DATA_HOME="$knowledge_bench_dir/data" XDG_STATE_HOME="$knowledge_bench_d
   GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
   dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
   cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
-  knowledge_ui::search::paint_acceptance::native_knowledge_research_10k_warm_first_paint \
+  knowledge_ui::search::paint_acceptance::native_knowledge_research_100k_warm_first_paint \
   -- --exact --ignored --nocapture
 ```
+
+Run the independently timed indexing and query check with
+`cargo test --release --locked --manifest-path crates/jwm_content_index/Cargo.toml --test research indexes_one_hundred_thousand_research_documents -- --exact --ignored --nocapture`.
+It also checks complete path-ordered pagination and reconciliation after edits,
+renames, and deletion.
+
+For the smaller GTK fixture, use the test name
+`knowledge_ui::search::paint_acceptance::native_knowledge_research_10k_warm_first_paint`.
 
 #### PDF pages
 
