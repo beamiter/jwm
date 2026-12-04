@@ -75,6 +75,18 @@ struct SemanticPage {
 }
 
 impl Query {
+    pub(super) fn lexical(draft: String) -> Self {
+        Self {
+            draft,
+            submitted: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn draft(&self) -> &str {
+        self.draft.trim()
+    }
+
     pub(super) fn clear_saved_metadata_search(&mut self) {
         if jwm_knowledge::text_index::uses_saved_search_metadata(&self.draft) {
             self.session = None;

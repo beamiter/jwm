@@ -31,6 +31,66 @@ fn observation<'a>(relative_path: &'a Path, fingerprint: &'a [u8]) -> FileObserv
 }
 
 #[test]
+fn migrates_and_exports_space_scoped_smart_collections() {
+    let data = DataDirectory::new();
+    let store = Store::at(&data.0).unwrap();
+    let research = store.create_space("Research").unwrap();
+    let development = store.create_space("Development").unwrap();
+    store
+        .0
+        .execute_batch(
+            "DROP TABLE smart_collections; DROP INDEX document_tags_exact_search;
+             PRAGMA user_version=9;",
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    let name = "待验证";
+    let query = "type:pdf status:unread \"接触约束\"";
+    store
+        .create_smart_collection(research, name, query)
+        .unwrap();
+    assert!(
+        store
+            .create_smart_collection(research, name, "other")
+            .is_err()
+    );
+    store
+        .create_smart_collection(development, name, "type:log")
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    let saved = SmartCollection {
+        name: name.into(),
+        query: query.into(),
+    };
+    assert_eq!(
+        store.smart_collections(research).unwrap(),
+        std::slice::from_ref(&saved)
+    );
+    assert_ne!(
+        store.smart_collections(development).unwrap(),
+        std::slice::from_ref(&saved)
+    );
+
+    let destination = data.0.join("backup");
+    store
+        .export_bundle(&destination, false, &jwm_file_core::Cancellation::default())
+        .unwrap();
+    let manifest = fs::read_to_string(destination.join("records.jsonl")).unwrap();
+    assert!(manifest.lines().any(|entry| {
+        let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+        entry["record"] == "smart_collection" && entry["query"] == query
+    }));
+
+    store.remove_smart_collection(research, &saved).unwrap();
+    assert!(store.smart_collections(research).unwrap().is_empty());
+    assert_eq!(store.smart_collections(development).unwrap().len(), 1);
+}
+
+#[test]
 fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     use crate::pdf_anchors::{PdfPageSize, PdfPageText, PdfRect, PdfWordBox};
 

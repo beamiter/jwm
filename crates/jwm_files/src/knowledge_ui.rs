@@ -8,7 +8,10 @@ use jwm_knowledge::{
     code_anchors::CodeLineRange,
     code_workspace::{self, CodeSelection},
     image_workspace, markdown, media_workspace, pdf_workspace,
-    store::{CollectionId, Document, Excerpt, Root, SavedExcerpt, SpaceId, Store},
+    store::{
+        CollectionId, Document, Excerpt, ReadingState, Root, SavedExcerpt, SmartCollection,
+        SpaceId, Store,
+    },
     text_workspace::{self, CaptureSelection, OpenText},
 };
 use std::{
@@ -31,6 +34,7 @@ mod metadata;
 mod notes;
 mod pdf;
 mod search;
+mod smart_collections;
 mod text_reader;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
@@ -40,6 +44,7 @@ pub(super) struct TabState {
     pub(super) active: bool,
     space: Option<SpaceId>,
     collection: Option<CollectionId>,
+    inbox: bool,
     root: Option<PathBuf>,
     document: Option<String>,
     pdf_page: Option<u32>,
@@ -66,6 +71,7 @@ impl Intake {
 struct Catalog {
     spaces: Vec<(SpaceId, String)>,
     collections: Vec<(CollectionId, String)>,
+    smart_collections: Vec<SmartCollection>,
     roots: Vec<Root>,
     documents: Vec<Document>,
 }
@@ -108,6 +114,7 @@ pub(super) struct View {
     add: gtk::Button,
     documents: gtk::ListBox,
     search: search::Pane,
+    smart_collections: smart_collections::Pane,
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
     text_reader: Rc<text_reader::Pane>,
@@ -185,6 +192,7 @@ impl View {
         document_column.set_margin_end(8);
         document_column.append(&heading("资料"));
         let search = search::Pane::new(&document_column, &navigation, &documents);
+        let smart_collections = smart_collections::Pane::new(&navigation);
 
         let reader = gtk::TextView::builder()
             .editable(false)
@@ -273,6 +281,7 @@ impl View {
             add,
             documents,
             search,
+            smart_collections,
             reader_stack,
             reader,
             text_reader,
@@ -299,6 +308,7 @@ impl View {
         });
         view.connect(window, files.selection);
         view.search.connect(&view);
+        view.smart_collections.connect(&view);
         view.pdf.connect(&view);
         view.image.connect(&view);
         view.media.connect(&view);
@@ -636,6 +646,7 @@ impl View {
         let space = self.spaces.active().is_some();
         self.create_space.set_sensitive(idle);
         self.create_collection.set_sensitive(idle && space);
+        self.smart_collections.sync_controls(idle && space);
         self.add.set_sensitive(idle && space);
         self.metadata
             .set_sensitive(idle && self.documents.selected_row().is_some());
@@ -682,6 +693,7 @@ impl View {
         self.rebuilding.set(false);
         let space = state.space;
         let collection = state.collection;
+        let inbox = state.inbox;
         let root = state.root.clone();
         self.run(
             Job::Read,
@@ -691,8 +703,13 @@ impl View {
                 let space = space
                     .filter(|space| spaces.iter().any(|(id, _)| id == space))
                     .or_else(|| spaces.first().map(|(id, _)| *id));
-                let (collection, root, catalog) =
+                let (collection, root, mut catalog) =
                     read_catalog(&store, spaces, space, collection, root)?;
+                if inbox {
+                    catalog
+                        .documents
+                        .retain(|doc| doc.state == ReadingState::Inbox);
+                }
                 let jobs = space
                     .map(|space| store.pending_index_refreshes(space))
                     .transpose()
@@ -700,8 +717,9 @@ impl View {
                     .unwrap_or_default();
                 Ok((space, collection, root, catalog, jobs))
             },
-            |view, (space, collection, root, catalog, jobs)| {
+            move |view, (space, collection, root, catalog, jobs)| {
                 view.catalog.replace(catalog);
+                let mut unselected = false;
                 let Some(state) = view.update(|state| {
                     state.space = space;
                     state.collection = collection;
@@ -716,10 +734,14 @@ impl View {
                     }) {
                         state.document = None;
                         state.pdf_page = None;
+                        unselected = inbox;
                     }
                 }) else {
                     return;
                 };
+                if unselected {
+                    view.clear_reader();
+                }
                 view.render_catalog(&state);
                 view.resume_index_jobs(space, jobs);
                 let stale = state.document.as_ref().is_some_and(|id| {
@@ -766,6 +788,8 @@ impl View {
                 .position(|(id, _)| Some(*id) == state.collection)
                 .map_or(0, |index| index as u32 + 1),
         ));
+        self.smart_collections
+            .render(state.space, state.inbox, &catalog.smart_collections);
         self.roots.remove_all();
         self.roots.append_text("全部来源");
         for root in &catalog.roots {
@@ -1115,7 +1139,10 @@ impl View {
                 SavedExcerpt::Pdf(excerpt) => (
                     excerpt.anchor.quote(),
                     &excerpt.comment,
-                    Some(u64::from(excerpt.anchor.page_index()) + 1),
+                    Some((
+                        u64::from(excerpt.anchor.page_index()) + 1,
+                        excerpt.anchor.display_label(),
+                    )),
                 ),
                 SavedExcerpt::Image(excerpt) => {
                     let position = image::describe(excerpt.anchor);
@@ -1145,7 +1172,8 @@ impl View {
                 format!("{comment} · {quote}")
             };
             let caption = match page {
-                Some(page) => format!("第 {page} 页 · {caption}"),
+                Some((page, Some(label))) => format!("第 {page} 页（页标 {label}） · {caption}"),
+                Some((page, None)) => format!("第 {page} 页 · {caption}"),
                 None => caption,
             };
             self.excerpts.append(&list_row(&caption));
@@ -1397,6 +1425,7 @@ fn read_catalog(
         return Ok((None, None, catalog));
     };
     catalog.collections = store.collections(space).map_err(error_text)?;
+    catalog.smart_collections = store.smart_collections(space).map_err(error_text)?;
     catalog.roots = store.roots(space).map_err(error_text)?;
     let collection =
         collection.filter(|collection| catalog.collections.iter().any(|(id, _)| id == collection));

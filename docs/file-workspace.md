@@ -1185,6 +1185,8 @@ returns to the tab's directory view and selection.
    Choose **加入集合…**, select the destination space, and choose **收藏文件**.
    Select or create a collection before confirming to include the file there.
    The workspace records a reference to the original file.
+   New references begin in **收件箱**. Open **阅读状态和标签** to keep a source in
+   the inbox, mark it as being read, or mark it organized.
 3. Select a document to read it. Highlight text, enter an optional comment and
    choose **保存选区摘录**. Activate an excerpt to highlight its saved location
    or the unique match in a verified newer version. The original quotation and
@@ -1296,9 +1298,9 @@ index after editing citing notes, then reopen the list to see the changes.
 Run `jwm-files --export-knowledge DEST` to back up the current user's Knowledge
 profile into a new directory. The backup works with Files closed and includes
 the SQLite database and a `records.jsonl` manifest of spaces, collections,
-memberships, reading states, source versions, and saved excerpts. The manifest
-uses hexadecimal strings for raw path bytes, so it preserves Linux filenames
-that contain non-UTF-8 bytes.
+memberships, saved queries, reading states, source versions, and saved excerpts.
+The manifest uses hexadecimal strings for raw path bytes, so it preserves
+Linux filenames that contain non-UTF-8 bytes.
 
 The export copies verified collected Markdown and plain-text files under
 `sources/`. Add `--include-originals` to copy other verified collected sources.
@@ -1337,6 +1339,10 @@ Combine ordinary words or quoted phrases with these filters in Knowledge search.
 A query can consist entirely of filters. Filtered searches use lexical
 retrieval. If saved reading records change between pages, refresh the results
 to continue in the new snapshot.
+
+Use **保存当前查询…** to name a search in the active space. Choose it under
+**智能集合** and use **打开智能集合** to run it against the current index.
+**删除智能集合** removes the saved query.
 
 An exact source title ranks first, followed by an exact filename or filename
 stem. Other lexical results keep their raw path order. Search rows identify the

@@ -2002,6 +2002,126 @@ fn native_saved_search_lists_scoped_offline_evidence_and_explains_the_match() {
 }
 
 #[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_inbox_filters_references_and_smart_collections_rerun_searches() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-smart-collection-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let unread = "a-unread.md";
+    let organized = "b-organized.md";
+    fs::write(source.join(unread), "Unread evidence").unwrap();
+    fs::write(source.join(organized), "Organized evidence").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Smart collection evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    for relative in [unread, organized] {
+        let opened =
+            text_workspace::register_text(&mut store, space, &source, Path::new(relative), &cancel)
+                .unwrap();
+        if relative == organized {
+            store
+                .set_reading_state(space, opened.document_id(), ReadingState::Organized)
+                .unwrap();
+        }
+    }
+    jwm_knowledge::text_index::TextIndex::from_environment()
+        .unwrap()
+        .rebuild(&store, space, &store.roots(space).unwrap()[0], &cancel)
+        .unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SmartCollectionsAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let row_has = |list: &gtk::ListBox, name: &str| {
+        list.row_at_index(0).is_some_and(|row| {
+            find(row.upcast_ref(), &|label: &gtk::Label| {
+                label.text().contains(name)
+            })
+            .is_some()
+        })
+    };
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let inbox: gtk::ToggleButton = named("jwm-knowledge-inbox").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || inbox.is_sensitive() && documents.row_at_index(1).is_some(),
+        "all references are visible",
+    );
+    inbox.set_active(true);
+    until(
+        || row_has(&documents, unread) && documents.row_at_index(1).is_none(),
+        "the inbox shows the unread reference",
+    );
+
+    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-smart-save").downcast().unwrap();
+    let picker: gtk::ComboBoxText = named("jwm-knowledge-smart-collections").downcast().unwrap();
+    let open: gtk::Button = named("jwm-knowledge-smart-open").downcast().unwrap();
+    let remove: gtk::Button = named("jwm-knowledge-smart-remove").downcast().unwrap();
+    query.set_text("status:organized");
+    save.emit_clicked();
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .find_map(|widget| {
+            (widget.widget_name() == "jwm-knowledge-smart-dialog")
+                .then(|| widget.downcast::<gtk::Dialog>().unwrap())
+        })
+        .unwrap();
+    let name = find(dialog.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-smart-name"
+    })
+    .unwrap();
+    name.set_text("已整理的资料");
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || open.is_sensitive() && picker.active_id().as_deref() == Some("已整理的资料"),
+        "the saved query is selected",
+    );
+
+    query.set_text("unrelated text");
+    open.emit_clicked();
+    let results: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || row_has(&results, organized) && remove.is_sensitive(),
+        "the smart collection reruns its saved filter",
+    );
+    assert!(!inbox.is_active());
+    assert_eq!(query.text(), "status:organized");
+    assert!(results.row_at_index(1).is_none());
+    remove.emit_clicked();
+    until(
+        || picker.active_id().is_none() && !open.is_sensitive(),
+        "the saved query was removed",
+    );
+    assert!(row_has(&results, organized));
+    assert_eq!(
+        fs::read_to_string(source.join(organized)).unwrap(),
+        "Organized evidence"
+    );
+    window.destroy();
+}
+
+#[test]
 #[ignore = "requires Poppler and an isolated native display and XDG data directory"]
 fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     const FIXTURE: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
