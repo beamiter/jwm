@@ -1570,6 +1570,7 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
     let receipt = runtime.join("files-pinyin-acceptance");
     assert!(receipt.is_dir());
+    let shortcut_flow = std::env::var_os("JWM_FILES_PINYIN_SHORTCUTS").is_some();
     assert_eq!(crate::index_search_ui::test_submitted_query_count(), 0);
 
     gtk::init().unwrap();
@@ -1609,16 +1610,54 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     assert!(query.grab_focus());
     assert!(query.text().is_empty());
     assert!(results.row_at_index(0).is_none());
+    let preedit = Rc::new(RefCell::new(Vec::new()));
+    if shortcut_flow {
+        let text = descendants(query.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Text>().ok())
+            .expect("GTK entry's editable text widget");
+        let observed = preedit.clone();
+        text.connect_preedit_changed(move |_, value| observed.borrow_mut().push(value.to_owned()));
+    }
     fs::write(receipt.join("ready"), b"").unwrap();
 
     let count = crate::index_search_ui::test_submitted_query_count;
+    let preview_text: gtk::TextView = named(&window, "jwm-files-index-preview-text");
+    let preview_path: gtk::Label = named(&window, "jwm-files-index-preview-path");
+    let read_preview = || {
+        let buffer = preview_text.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+    };
+    if shortcut_flow {
+        until(
+            || {
+                assert!(window.is_mapped());
+                assert!(query.text().is_empty());
+                assert!(results.row_at_index(0).is_none());
+                assert_eq!(count(), 0);
+                let preedit = preedit.borrow();
+                receipt.join("escape-delivered").is_file()
+                    && preedit.iter().any(|value| value == "ni hao")
+                    && preedit.last().is_some_and(String::is_empty)
+            },
+            "real Escape cleared GTK preedit without searching or closing the panel",
+        );
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+                focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+            })
+        );
+        assert!(read_preview().is_empty());
+        fs::write(receipt.join("escape-checked"), b"").unwrap();
+    }
     until(
         || {
             assert_eq!(count(), 0, "preedit or its commit submitted a search");
             assert!(results.row_at_index(0).is_none());
+            assert!(read_preview().is_empty());
             query.text().as_str() == "你好"
         },
-        "digit 1 committed the first real Pinyin candidate, exactly 你好",
+        "the chosen key committed the first real Pinyin candidate, exactly 你好",
     );
     // Keep pumping the GTK main loop before the driver can submit with Return.
     let committed = Instant::now();
@@ -1649,7 +1688,44 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
         },
         "the exact result settled with no duplicate search",
     );
-    println!("files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true");
+    if shortcut_flow {
+        fs::write(receipt.join("result-ready"), b"").unwrap();
+        let row = results.row_at_index(0).unwrap();
+        let row_has_focus = || {
+            results.selected_row().as_ref() == Some(&row)
+                && gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+                    focus == *row.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&row)
+                })
+        };
+        until(
+            row_has_focus,
+            "native Tab navigation selected and focused the exact result",
+        );
+        assert!(read_preview().is_empty());
+        fs::write(receipt.join("result-focused"), b"").unwrap();
+        until(
+            || {
+                assert_eq!(count(), 1, "Space on the result submitted another search");
+                read_preview().as_str() == "exact Unicode target"
+                    && preview_path.text().as_str() == "sub/你好.txt"
+            },
+            "native Space on the exact result opened its read-only preview",
+        );
+        assert!(!preview_text.is_editable());
+        fs::write(receipt.join("preview-ready"), b"").unwrap();
+        until(
+            || read_preview().is_empty() && preview_path.text().is_empty() && row_has_focus(),
+            "native Escape closed only the preview and returned to the exact result",
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(query.text().as_str(), "你好");
+        assert!(window.is_mapped());
+        println!(
+            "files-pinyin-shortcuts-v1 escape_cancel=true space_commit_queries=0 submit_queries=1 preview_exact=true escape_focus=true"
+        );
+    } else {
+        println!("files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true");
+    }
     window.close();
     browser.close();
 }

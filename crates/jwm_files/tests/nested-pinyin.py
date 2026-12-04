@@ -259,10 +259,13 @@ def run(args, out, report):
             receipt = work / "run/files-pinyin-acceptance"
             receipt.mkdir(mode=0o700)
             fcitx = launch("fcitx", "fcitx5", "--disable=cloudpinyin", e=native)
+            app_env = {**native, "GDK_BACKEND": "wayland"}
+            if args.shortcuts:
+                app_env["JWM_FILES_PINYIN_SHORTCUTS"] = "1"
             files = launch("files", args.files, "--exact",
                            "index_native_name_acceptance::native_fcitx_pinyin_commit_does_not_submit_filename_search",
                            "--ignored", "--nocapture", "--test-threads=1",
-                           e={**native, "GDK_BACKEND": "wayland"})
+                           e=app_env)
             fcitx_log, files_log = out / "fcitx.log", out / "files.log"
 
             def tracked_panel():
@@ -305,31 +308,59 @@ def run(args, out, report):
                 require(cmd("xdotool", "getwindowfocus", "-f") == xid, "outer input focus changed")
                 cmd("xdotool", "key", "--delay", "80", *keys)
 
-            fl, nl = len(read(fcitx_log)), len(read(files_log))
-            key("n", "i", "h", "a", "o")
-            wait(lambda: grabbed_presses(read(fcitx_log)[fl:]) == KEYS,
-                 "real outer keys did not reach Fcitx grab exactly once")
-
-            def final_preedit_done():
-                trace = read(files_log)[nl:]
-                pending = None
+            def preedit_done(trace, predicate, *, exact_object=None, allow_initial_empty=False):
+                pending = {}
                 for oid, name, params in re.findall(
                         r"zwp_text_input_v3@(\d+)\.(preedit_string|done)\(([^\n]*)\)", trace):
+                    if exact_object is not None and oid != exact_object:
+                        continue
                     if name == "preedit_string":
-                        pending = oid if params.startswith('"ni hao",') else None
-                    elif pending == oid:
-                        return True
-                return False
+                        pending[oid] = params.split(",", 1)[0]
+                    else:
+                        # text-input-v3 resets pending preedit after each done,
+                        # so a new done with no preedit event clears the text.
+                        field = pending.pop(oid, '""' if allow_initial_empty else None)
+                        if predicate(field):
+                            return oid
+                return None
 
-            wait(final_preedit_done, "GTK did not receive complete 'ni hao' preedit")
-            require(not events(read(files_log)[nl:], "zwp_text_input_v3", "commit_string"),
-                    "text committed without candidate selection")
+            def compose_pinyin():
+                fl, nl = len(read(fcitx_log)), len(read(files_log))
+                key("n", "i", "h", "a", "o")
+                wait(lambda: grabbed_presses(read(fcitx_log)[fl:]) == KEYS,
+                     "real outer keys did not reach Fcitx grab exactly once")
+                active = wait(lambda: preedit_done(read(files_log)[nl:], lambda value: value == '"ni hao"'),
+                              "GTK did not receive complete 'ni hao' preedit")
+                require(not events(read(files_log)[nl:], "zwp_text_input_v3", "commit_string"),
+                        "text committed without candidate selection")
+                return fl, nl, active
+
+            fl, nl, active = compose_pinyin()
+            if args.shortcuts:
+                report["phase"] = "escape-cancels-preedit"
+                save()
+                preedit_end = len(read(files_log))
+                key("Escape")
+                wait(lambda: preedit_done(read(files_log)[preedit_end:],
+                                          lambda value: value in ('""', "nil", "null", "(null)"),
+                                          exact_object=active, allow_initial_empty=True),
+                     "GTK did not receive a cleared preedit after Escape")
+                require(grabbed_presses(read(fcitx_log)[fl:]) == KEYS + [1],
+                        "one real Escape must reach Fcitx's keyboard grab")
+                for log, protocol, start in ((files_log, "zwp_text_input_v3", nl),
+                                             (fcitx_log, "zwp_input_method_v2", fl)):
+                    require(not events(read(log)[start:], protocol, "commit_string"),
+                            "Escape committed text instead of cancelling composition")
+                (receipt / "escape-delivered").touch(exist_ok=False)
+                wait(lambda: (receipt / "escape-checked").is_file() and files.poll() is None,
+                     "Files did not retain entry focus and remain query-free after Escape")
+                fl, nl, _ = compose_pinyin()
+
             report["phase"] = "candidate-commit-no-query"
             save()
-
-            # Fcitx's default Return can commit raw Pinyin. Use the same
-            # digit-1 candidate selection as the existing nested IME fixture.
-            key("1")
+            # Fcitx's default Return may commit raw Pinyin, not the candidate.
+            selection_key, selection_code = ("space", 57) if args.shortcuts else ("1", 2)
+            key(selection_key)
             wait(lambda: (receipt / "committed").is_file() and files.poll() is None,
                  "candidate did not settle in Files without a query")
             app_trace, ime_trace = read(files_log)[nl:], read(fcitx_log)[fl:]
@@ -337,16 +368,34 @@ def run(args, out, report):
                     and events(ime_trace, "zwp_input_method_v2", "commit_string") == [EXPECTED]
                     and after_done(app_trace, "commit_string"),
                     "exact Unicode commit was not passed once from Fcitx to GTK")
-            require(grabbed_presses(ime_trace) == KEYS + [2],
-                    "candidate was not selected by one real digit-1 press")
+            require(grabbed_presses(ime_trace) == KEYS + [selection_code],
+                    f"candidate was not selected by one real {selection_key} press")
             report["phase"] = "one-explicit-search"
             save()
 
             key("Return")
+            if args.shortcuts:
+                report["phase"] = "native-result-preview"
+                save()
+                wait(lambda: (receipt / "result-ready").is_file() and files.poll() is None,
+                     "explicit Return did not yield the sole Unicode result")
+                for _ in range(12):
+                    if (receipt / "result-focused").is_file():
+                        break
+                    key("Tab")
+                    time.sleep(0.18)
+                wait(lambda: (receipt / "result-focused").is_file() and files.poll() is None,
+                     "native Tab did not select and focus the exact result", seconds=2)
+                key("space")
+                wait(lambda: (receipt / "preview-ready").is_file() and files.poll() is None,
+                     "Space on the result did not open the exact read-only preview")
+                key("Escape")
             require(files.wait(timeout=15) == 0, "Files search assertion failed")
             require(events(read(files_log)[nl:], "zwp_text_input_v3", "commit_string") == [EXPECTED],
                     "an extra IME commit occurred during explicit search")
-            marker = "files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true"
+            marker = ("files-pinyin-shortcuts-v1 escape_cancel=true space_commit_queries=0 "
+                      "submit_queries=1 preview_exact=true escape_focus=true" if args.shortcuts else
+                      "files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true")
             require(read(files_log).splitlines().count(marker) == 1, "exact Files receipt missing")
             report.update(phase="complete", receipt=marker)
             save()
@@ -389,6 +438,7 @@ def main():
     p.add_argument("--jwm", type=Path, required=True)
     p.add_argument("--files", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--shortcuts", action="store_true")
     a = p.parse_args()
     a.jwm, a.files, a.out = (path.resolve() for path in (a.jwm, a.files, a.out))
     if (os.geteuid() == 0 or os.getenv("JWM_FCITX_ISOLATED") != "1"
@@ -403,6 +453,7 @@ def main():
             return hashlib.file_digest(f, "sha256").hexdigest()
 
     report = {"binary_sha256": {"jwm": digest(a.jwm), "files": digest(a.files)},
+              "mode": "shortcuts" if a.shortcuts else "digit-1",
               "status": "failed", "phase": "startup",
               "scope": "nested JWM wayland-winit, not physical hardware or installed desktop"}
     signal.signal(signal.SIGTERM, timeout_signal)
