@@ -2,7 +2,7 @@
 
 use super::{Job, SavedExcerpt, View, error_text};
 use gtk4::{self as gtk, gdk, prelude::*};
-use jwm_knowledge::{markdown, store::VersionId};
+use jwm_knowledge::markdown;
 use std::{fmt::Write as _, path::Path, rc::Rc};
 
 pub(super) struct Actions {
@@ -96,22 +96,6 @@ impl View {
             },
             move |_, text| clipboard.set_text(&text),
         );
-    }
-}
-
-impl SavedExcerpt {
-    fn quote(&self) -> &str {
-        match self {
-            Self::Text(excerpt) => excerpt.anchor.quote(),
-            Self::Pdf(excerpt) => excerpt.anchor.quote(),
-        }
-    }
-
-    fn version(&self) -> VersionId {
-        match self {
-            Self::Text(excerpt) => excerpt.version,
-            Self::Pdf(excerpt) => excerpt.version,
-        }
     }
 }
 

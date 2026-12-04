@@ -486,60 +486,63 @@ impl View {
                     &cancel,
                 ))
             },
-            |view, result| {
-                view.pdf.clear_page();
-                view.comment.set_text("");
-                let reopened = match result {
-                    Ok(reopened) => reopened,
-                    Err(failure) => {
-                        view.status.set_text(&error(failure));
-                        return;
-                    }
-                };
-                let updated = matches!(&reopened.resolution, PdfResolution::Updated(_));
-                match reopened.resolution {
-                    PdfResolution::Exact(location) | PdfResolution::Updated(location) => {
-                        let Some(page) = reopened.page else {
-                            view.status.set_text("无法显示定位到的 PDF 页面。");
-                            return;
-                        };
-                        view.display_pdf_page(page);
-                        if let Some(page) = view.pdf.shown.borrow().clone()
-                            && let Some(range) = location.range.as_range()
-                        {
-                            view.pdf.highlight(&page, range, location.rectangles);
-                            view.status.set_text(if updated {
-                                "PDF 已更新，已重新定位摘录。"
-                            } else {
-                                "已定位 PDF 摘录原文。"
-                            });
-                        }
-                    }
-                    PdfResolution::Ambiguous {
-                        candidates,
-                        has_more,
-                    } => {
-                        let mut pages = candidates
-                            .iter()
-                            .map(|location| location.page_index + 1)
-                            .collect::<Vec<_>>();
-                        pages.sort_unstable();
-                        pages.dedup();
-                        let list = pages
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        let more = if has_more { "等" } else { "" };
-                        view.status
-                            .set_text(&format!("第 {list} {more}页有多个可能位置，请核对原文。"));
-                    }
-                    PdfResolution::Unavailable(reason) => {
-                        view.status.set_text(pdf_unavailable(reason))
-                    }
-                }
-            },
+            |view, result| view.display_reopened_pdf(result),
         );
+    }
+
+    pub(super) fn display_reopened_pdf(
+        &self,
+        result: Result<pdf_workspace::ReopenedPdfExcerpt, PdfWorkspaceError>,
+    ) {
+        self.pdf.clear_page();
+        self.comment.set_text("");
+        let reopened = match result {
+            Ok(reopened) => reopened,
+            Err(failure) => {
+                self.status.set_text(&error(failure));
+                return;
+            }
+        };
+        let updated = matches!(&reopened.resolution, PdfResolution::Updated(_));
+        match reopened.resolution {
+            PdfResolution::Exact(location) | PdfResolution::Updated(location) => {
+                let Some(page) = reopened.page else {
+                    self.status.set_text("无法显示定位到的 PDF 页面。");
+                    return;
+                };
+                self.display_pdf_page(page);
+                if let Some(page) = self.pdf.shown.borrow().clone()
+                    && let Some(range) = location.range.as_range()
+                {
+                    self.pdf.highlight(&page, range, location.rectangles);
+                    self.status.set_text(if updated {
+                        "PDF 已更新，已重新定位摘录。"
+                    } else {
+                        "已定位 PDF 摘录原文。"
+                    });
+                }
+            }
+            PdfResolution::Ambiguous {
+                candidates,
+                has_more,
+            } => {
+                let mut pages = candidates
+                    .iter()
+                    .map(|location| location.page_index + 1)
+                    .collect::<Vec<_>>();
+                pages.sort_unstable();
+                pages.dedup();
+                let list = pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let more = if has_more { "等" } else { "" };
+                self.status
+                    .set_text(&format!("第 {list} {more}页有多个可能位置，请核对原文。"));
+            }
+            PdfResolution::Unavailable(reason) => self.status.set_text(pdf_unavailable(reason)),
+        }
     }
 
     fn find_in_pdf(&self) {

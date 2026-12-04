@@ -6,7 +6,7 @@ use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
     markdown, pdf_workspace,
-    store::{CollectionId, Document, Excerpt, PdfExcerpt, Root, SpaceId, Store},
+    store::{CollectionId, Document, Excerpt, Root, SavedExcerpt, SpaceId, Store},
     text_workspace::{self, CaptureSelection, OpenText},
 };
 use std::{
@@ -19,6 +19,7 @@ use std::{
 
 mod backlinks;
 mod excerpt_clipboard;
+mod incoming_anchor;
 mod notes;
 mod pdf;
 mod search;
@@ -33,6 +34,7 @@ pub(super) struct TabState {
     root: Option<PathBuf>,
     document: Option<String>,
     pdf_page: Option<u32>,
+    incoming_excerpt: Option<String>,
     intake: Option<Intake>,
     query: search::Query,
 }
@@ -41,12 +43,6 @@ pub(super) struct TabState {
 enum Intake {
     Root(PathBuf, FileIdentity),
     File(PathBuf, FileIdentity),
-}
-
-#[derive(Clone)]
-enum SavedExcerpt {
-    Text(Excerpt),
-    Pdf(PdfExcerpt),
 }
 
 impl Intake {
@@ -420,6 +416,7 @@ impl View {
         self.displayed.set(shown);
         self.rebuilding.set(true);
         self.clear_reader();
+        self.status.set_text("");
         self.search.restore(&state.query);
         for widget in [
             self.header
@@ -448,7 +445,12 @@ impl View {
         if shown.is_some() {
             self.catalog.replace(Catalog::default());
             self.render_catalog(&state);
-            self.refresh(state);
+            if let Some(id) = state.incoming_excerpt {
+                self.update(|tab| tab.incoming_excerpt = None);
+                self.open_incoming_excerpt(id);
+            } else {
+                self.refresh(state);
+            }
             self.spaces.grab_focus();
         } else if local {
             crate::focus_current_view(&self.files);
@@ -627,24 +629,9 @@ impl View {
                 let space = space
                     .filter(|space| spaces.iter().any(|(id, _)| id == space))
                     .or_else(|| spaces.first().map(|(id, _)| *id));
-                let mut catalog = Catalog {
-                    spaces,
-                    ..Catalog::default()
-                };
-                let Some(space) = space else {
-                    return Ok((None, None, None, catalog));
-                };
-                catalog.collections = store.collections(space).map_err(error_text)?;
-                catalog.roots = store.roots(space).map_err(error_text)?;
-                let collection = collection.filter(|collection| {
-                    catalog.collections.iter().any(|(id, _)| id == collection)
-                });
-                let root = root.filter(|path| catalog.roots.iter().any(|root| &root.path == path));
-                catalog.documents = store.documents(space, collection).map_err(error_text)?;
-                if let Some(root) = &root {
-                    catalog.documents.retain(|doc| doc.path.starts_with(root));
-                }
-                Ok((Some(space), collection, root, catalog))
+                let (collection, root, catalog) =
+                    read_catalog(&store, spaces, space, collection, root)?;
+                Ok((space, collection, root, catalog))
             },
             |view, (space, collection, root, catalog)| {
                 view.catalog.replace(catalog);
@@ -1078,36 +1065,36 @@ impl View {
                 text_workspace::reopen_excerpt(&mut store, space, &excerpt, &cancel)
                     .map_err(error_text)
             },
-            |view, reopened| {
-                view.open.take();
-                view.capture.set_sensitive(false);
-                if let Some(source) = reopened.source {
-                    let source = Arc::new(source);
-                    view.title.set_text(&display_path(source.path()));
-                    view.reader.buffer().set_text(source.text());
-                    view.open.replace(Some(source.clone()));
-                    match reopened.resolution {
-                        AnchorResolution::Exact(range) => {
-                            view.highlight(source.text(), range, "已定位摘录原文。")
-                        }
-                        AnchorResolution::Updated(range) => {
-                            view.highlight(source.text(), range, "来源已更新，已重新定位摘录。")
-                        }
-                        AnchorResolution::Ambiguous { .. } => {
-                            view.status.set_text("找到多个可能位置，请核对原文。")
-                        }
-                        AnchorResolution::Unavailable(reason) => {
-                            view.status.set_text(unavailable(reason))
-                        }
-                    }
-                } else {
-                    view.reader.buffer().set_text("");
-                    if let AnchorResolution::Unavailable(reason) = reopened.resolution {
-                        view.status.set_text(unavailable(reason));
-                    }
-                }
-            },
+            |view, reopened| view.display_reopened_text(reopened),
         );
+    }
+
+    fn display_reopened_text(&self, reopened: text_workspace::ReopenedExcerpt) {
+        self.open.take();
+        self.capture.set_sensitive(false);
+        if let Some(source) = reopened.source {
+            let source = Arc::new(source);
+            self.title.set_text(&display_path(source.path()));
+            self.reader.buffer().set_text(source.text());
+            self.open.replace(Some(source.clone()));
+            match reopened.resolution {
+                AnchorResolution::Exact(range) => {
+                    self.highlight(source.text(), range, "已定位摘录原文。")
+                }
+                AnchorResolution::Updated(range) => {
+                    self.highlight(source.text(), range, "来源已更新，已重新定位摘录。")
+                }
+                AnchorResolution::Ambiguous { .. } => {
+                    self.status.set_text("找到多个可能位置，请核对原文。")
+                }
+                AnchorResolution::Unavailable(reason) => self.status.set_text(unavailable(reason)),
+            }
+        } else {
+            self.reader.buffer().set_text("");
+            if let AnchorResolution::Unavailable(reason) = reopened.resolution {
+                self.status.set_text(unavailable(reason));
+            }
+        }
     }
 
     fn hold(&self, path: &Path) -> Option<device_release::TransferGuard> {
@@ -1173,6 +1160,32 @@ fn error_text(error: impl std::fmt::Display) -> String {
 
 fn display_path(path: &std::path::Path) -> String {
     crate::trash_ui::display_path(path.as_os_str())
+}
+
+fn read_catalog(
+    store: &Store,
+    spaces: Vec<(SpaceId, String)>,
+    space: Option<SpaceId>,
+    collection: Option<CollectionId>,
+    root: Option<PathBuf>,
+) -> Result<(Option<CollectionId>, Option<PathBuf>, Catalog), String> {
+    let mut catalog = Catalog {
+        spaces,
+        ..Catalog::default()
+    };
+    let Some(space) = space else {
+        return Ok((None, None, catalog));
+    };
+    catalog.collections = store.collections(space).map_err(error_text)?;
+    catalog.roots = store.roots(space).map_err(error_text)?;
+    let collection =
+        collection.filter(|collection| catalog.collections.iter().any(|(id, _)| id == collection));
+    let root = root.filter(|path| catalog.roots.iter().any(|root| &root.path == path));
+    catalog.documents = store.documents(space, collection).map_err(error_text)?;
+    if let Some(root) = &root {
+        catalog.documents.retain(|doc| doc.path.starts_with(root));
+    }
+    Ok((collection, root, catalog))
 }
 
 fn unavailable(reason: AnchorUnavailable) -> &'static str {

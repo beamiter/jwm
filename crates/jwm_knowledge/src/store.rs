@@ -152,6 +152,29 @@ pub enum SavedExcerpt {
     Pdf(PdfExcerpt),
 }
 
+impl SavedExcerpt {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Text(excerpt) => &excerpt.id,
+            Self::Pdf(excerpt) => &excerpt.id,
+        }
+    }
+
+    pub fn version(&self) -> VersionId {
+        match self {
+            Self::Text(excerpt) => excerpt.version,
+            Self::Pdf(excerpt) => excerpt.version,
+        }
+    }
+
+    pub fn quote(&self) -> &str {
+        match self {
+            Self::Text(excerpt) => excerpt.anchor.quote(),
+            Self::Pdf(excerpt) => excerpt.anchor.quote(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocatedExcerpt {
     pub space: SpaceId,

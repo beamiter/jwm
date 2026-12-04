@@ -40,6 +40,205 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 }
 
 #[test]
+#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
+    use std::os::unix::fs::MetadataExt;
+
+    fn named<T: IsA<gtk::Widget> + Clone + 'static>(window: &gtk::Window, name: &str) -> T {
+        find(window.upcast_ref(), &|widget: &T| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    }
+
+    fn text(reader: &gtk::TextView) -> String {
+        let buffer = reader.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    }
+
+    fn highlighted(reader: &gtk::TextView, text: &str, offset: usize, quote: &str) {
+        let start = text[..offset].chars().count() as i32;
+        let buffer = reader.buffer();
+        let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+        assert!(buffer.iter_at_offset(start).starts_tag(Some(&tag)));
+        assert!(
+            buffer
+                .iter_at_offset(start + quote.chars().count() as i32)
+                .ends_tag(Some(&tag))
+        );
+    }
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-anchor-acceptance-{}", std::process::id()));
+    let source = fixture.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    store.create_space("A Default space").unwrap();
+    let owner = store.create_space("B Anchor owner").unwrap();
+    text_workspace::attach_root(&mut store, owner, &source).unwrap();
+    let cancel = Cancellation::default();
+    let body = "第一次证据。\n这是不同的上下文。\n第二次证据。\n";
+    let quote = "证据";
+    let text_path = source.join("source.txt");
+    fs::write(&text_path, body).unwrap();
+    let target =
+        text_workspace::register_text(&mut store, owner, &source, Path::new("source.txt"), &cancel)
+            .unwrap();
+    let text_offset = body.rfind(quote).unwrap();
+    for (id, offset, comment) in [
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            body.find(quote).unwrap(),
+            "first occurrence",
+        ),
+        (
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            text_offset,
+            "linked occurrence",
+        ),
+    ] {
+        text_workspace::capture_selection(
+            &mut store,
+            owner,
+            &target,
+            CaptureSelection {
+                request_id: id,
+                range: offset..offset + quote.len(),
+                comment,
+                markdown_hint: None,
+            },
+        )
+        .unwrap();
+    }
+    let pdf_path = source.join("paper.pdf");
+    fs::write(
+        &pdf_path,
+        include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf"),
+    )
+    .unwrap();
+    let metadata = fs::metadata(&pdf_path).unwrap();
+    let pdf = pdf_workspace::register_expected_pdf(
+        &mut store,
+        owner,
+        &source,
+        Path::new("paper.pdf"),
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    let page = pdf_workspace::read_page(&mut store, &pdf, 2, 360, &cancel).unwrap();
+    let pdf_quote = "Rotated evidence";
+    assert_eq!(page.text(), pdf_quote);
+    let pdf_excerpt = pdf_workspace::capture_selection(
+        &mut store,
+        owner,
+        &page,
+        pdf_workspace::PdfSelection {
+            request_id: "cccccccccccccccccccccccccccccccc",
+            range: 0..pdf_quote.len(),
+            comment: "linked PDF page",
+        },
+    )
+    .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.AnchorWindowAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &fixture, &fixture, &[], &copy_buffer);
+    let files = app.active_window().unwrap();
+    let open = |id: &str| {
+        let existing = app.windows();
+        crate::open_window_for_anchor(&app, &fixture, &[], &copy_buffer, id.into());
+        app.windows()
+            .into_iter()
+            .find(|window| !existing.contains(window))
+            .expect("anchor request opened a dedicated window")
+    };
+
+    let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let panel: gtk::Box = named(&linked, "jwm-files-knowledge");
+    let spaces: gtk::ComboBoxText = named(&linked, "jwm-knowledge-spaces");
+    let documents: gtk::ListBox = named(&linked, "jwm-knowledge-documents");
+    let excerpts: gtk::ListBox = named(&linked, "jwm-knowledge-excerpts");
+    let reader: gtk::TextView = named(&linked, "jwm-knowledge-reader");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || panel.is_mapped() && status.text() == "已定位摘录原文。",
+        "the referenced text excerpt resolved",
+    );
+    assert_eq!(spaces.active_text().as_deref(), Some("B Anchor owner"));
+    assert_eq!(documents.selected_row().unwrap().index(), 1);
+    assert_eq!(excerpts.selected_row().unwrap().index(), 1);
+    assert_eq!(text(&reader), body);
+    highlighted(&reader, body, text_offset, quote);
+    assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
+    linked.destroy();
+
+    let linked = open(&pdf_excerpt.id);
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    let page: gtk::Label = named(&linked, "jwm-knowledge-pdf-page");
+    let reader: gtk::TextView = named(&linked, "jwm-knowledge-pdf-text");
+    let picture: gtk::Picture = named(&linked, "jwm-knowledge-pdf-picture");
+    until(
+        || status.text() == "已定位 PDF 摘录原文。" && picture.paintable().is_some(),
+        "the referenced PDF excerpt rendered",
+    );
+    assert_eq!(page.text(), "2 / 3");
+    assert_eq!(text(&reader), pdf_quote);
+    highlighted(&reader, pdf_quote, 0, pdf_quote);
+    linked.destroy();
+
+    let linked = open("dddddddddddddddddddddddddddddddd");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || status.text().contains("找不到此摘录"),
+        "an unknown citation reports failure",
+    );
+    assert!(text(&named(&linked, "jwm-knowledge-reader")).is_empty());
+    assert!(
+        named::<gtk::ListBox>(&linked, "jwm-knowledge-documents")
+            .selected_row()
+            .is_none()
+    );
+    linked.destroy();
+
+    fs::rename(&text_path, fixture.join("old-source.txt")).unwrap();
+    fs::write(&text_path, body).unwrap();
+    let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || status.text() == "来源已被替换。",
+        "same-path replacement refused",
+    );
+    assert!(text(&named(&linked, "jwm-knowledge-reader")).is_empty());
+    assert_eq!(
+        named::<gtk::ListBox>(&linked, "jwm-knowledge-excerpts")
+            .selected_row()
+            .unwrap()
+            .index(),
+        1,
+    );
+    linked.destroy();
+    files.destroy();
+}
+
+#[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_contextual_backlinks_verify_and_highlight_citing_note() {
     use jwm_knowledge::text_index::TextIndex;

@@ -1453,6 +1453,18 @@ fn open_window(
     open_window_with_reveal(app, initial, home, special, copy_buffer, None);
 }
 
+fn open_window_for_anchor(
+    app: &gtk::Application,
+    home: &Path,
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
+    copy_buffer: &copy_ui::CopyBuffer,
+    id: String,
+) {
+    let mut tabs = Tabs::new(home.to_path_buf());
+    tabs.active_mut().knowledge = knowledge_ui::TabState::for_excerpt(id);
+    open_window_with_tabs(app, tabs, home, special, copy_buffer, None);
+}
+
 type RevealCallback = Box<dyn FnOnce(Result<(), &'static str>)>;
 enum RevealPlacement {
     Current,
@@ -4418,6 +4430,17 @@ fn launch_directory(
         }
         return Ok(LaunchLocation::Reveal(path));
     }
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--open-anchor")) {
+        let uri = args.next().ok_or("--open-anchor requires an excerpt URI")?;
+        let id = uri
+            .to_str()
+            .and_then(jwm_markdown::references::excerpt_id)
+            .ok_or("expected a jwm-knowledge:excerpt URI")?;
+        if args.next().is_some() {
+            return Err("--open-anchor requires exactly one excerpt URI");
+        }
+        return Ok(LaunchLocation::OpenAnchor(id.to_owned()));
+    }
     let path = if argument.as_deref() == Some(std::ffi::OsStr::new("--")) {
         args.next()
     } else {
@@ -4496,11 +4519,15 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI: {error}"
             );
             return glib::ExitCode::FAILURE;
         }
     };
+    if export_file_manager && matches!(initial, browser_launch::LaunchLocation::OpenAnchor(_)) {
+        eprintln!("Use --open-anchor without --file-manager-service");
+        return glib::ExitCode::FAILURE;
+    }
     // Keep the launch directory for relative arguments without letting the
     // process working directory pin a removable mount after navigation.
     if let Err(error) = std::env::set_current_dir("/") {

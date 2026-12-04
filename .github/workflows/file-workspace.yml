@@ -188,6 +188,7 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
           cargo test --locked
           cargo build --locked
+          dbus-run-session -- python3 tests/knowledge-anchor-scope.py "$PWD/target/debug/jwm-files"
           xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             bash tests/x11-smoke.sh "$PWD/target/debug/jwm-files"
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
@@ -202,6 +203,7 @@ jobs:
                       knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
                       knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
                       knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
+                      knowledge_ui::tests::native_anchor_window_reopens_exact_text_and_pdf_without_fallback \
                       knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
                       knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page; do
             knowledge_root=$(mktemp -d)

@@ -2,8 +2,11 @@
 use crate::file_manager_bus::{self, JwmSession, SessionController};
 use crate::remote_location::RemoteLocation;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_knowledge::store::Store;
+use jwm_markdown::references::{excerpt_id, excerpt_uri, valid_id};
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     rc::Rc,
@@ -12,12 +15,24 @@ use std::{
 const DIFFERENT_DISPLAY: glib::ExitCode = glib::ExitCode::new(3);
 const WINDOW_LIMIT_REACHED: glib::ExitCode = glib::ExitCode::new(4);
 const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
+const DIFFERENT_KNOWLEDGE_PROFILE: glib::ExitCode = glib::ExitCode::new(6);
+const ANCHOR_REQUEST_CONFLICT: glib::ExitCode = glib::ExitCode::new(7);
+const ANCHOR_PROTOCOL: &str = "1";
+const RECENT_ANCHOR_REQUESTS: usize = 128;
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
     Reveal(&'a Path),
     Remote(RemoteLocation),
-    Session { pid: u32, started: u64 },
+    OpenAnchor {
+        request_id: &'a str,
+        id: &'a str,
+        profile: (u64, u64),
+    },
+    Session {
+        pid: u32,
+        started: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,6 +40,7 @@ pub(super) enum LaunchLocation {
     Native(PathBuf),
     Reveal(PathBuf),
     Remote(RemoteLocation),
+    OpenAnchor(String),
 }
 
 impl LaunchLocation {
@@ -48,6 +64,9 @@ impl LaunchLocation {
                 copy_buffer,
                 None,
             ),
+            Self::OpenAnchor(id) => {
+                crate::open_window_for_anchor(app, home, special, copy_buffer, id)
+            }
         }
     }
 }
@@ -65,6 +84,25 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
         [verb, uri, _, _, _] if verb == OsStr::new("--remote-directory") => {
             let location = RemoteLocation::parse(uri.to_str()?)?.ok()?;
             Some((LaunchRequest::Remote(location), &arguments[2..]))
+        }
+        [verb, version, request_id, uri, device, inode, _, _, _]
+            if verb == OsStr::new("--open-anchor") && version == OsStr::new(ANCHOR_PROTOCOL) =>
+        {
+            let request_id = request_id.to_str()?;
+            if !valid_id(request_id) {
+                return None;
+            }
+            Some((
+                LaunchRequest::OpenAnchor {
+                    request_id,
+                    id: excerpt_id(uri.to_str()?)?,
+                    profile: (
+                        device.to_str()?.parse().ok()?,
+                        inode.to_str()?.parse().ok()?,
+                    ),
+                },
+                &arguments[6..],
+            ))
         }
         [verb, pid, started, _, _, _] if verb == OsStr::new("--jwm-session") => Some((
             LaunchRequest::Session {
@@ -123,6 +161,10 @@ pub(super) fn run(
     special: &[(glib::UserDirectory, Option<PathBuf>)],
     session: Option<JwmSession>,
 ) -> glib::ExitCode {
+    // An inherited FD belongs to this process. A bus receiver cannot reuse
+    // it, even when its named Wayland display has the same spelling.
+    let local_anchor = matches!(initial, LaunchLocation::OpenAnchor(_))
+        && std::env::var_os("WAYLAND_SOCKET").is_some();
     if let Err(error) = gtk::init() {
         eprintln!("Unable to open the JWM Files display: {error}");
         return glib::ExitCode::FAILURE;
@@ -158,14 +200,46 @@ pub(super) fn run(
             LaunchLocation::Remote(location) => {
                 args.extend([OsString::from("--remote-directory"), location.uri().into()]);
             }
+            LaunchLocation::OpenAnchor(id) => {
+                let Some(uri) = excerpt_uri(&id) else {
+                    return glib::ExitCode::FAILURE;
+                };
+                let (device, inode) = match Store::profile_witness_from_environment() {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        eprintln!("Unable to open the private Knowledge profile: {error}");
+                        return glib::ExitCode::FAILURE;
+                    }
+                };
+                let request_id = match jwm_knowledge::markdown::new_id() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        eprintln!("Unable to identify the Knowledge launch request: {error}");
+                        return glib::ExitCode::FAILURE;
+                    }
+                };
+                args.extend([
+                    OsString::from("--open-anchor"),
+                    OsString::from(ANCHOR_PROTOCOL),
+                    request_id.into(),
+                    uri.into(),
+                    device.to_string().into(),
+                    inode.to_string().into(),
+                ]);
+            }
         }
     }
     args.extend(scope.iter().cloned());
 
-    let flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
+    let mut flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
+    if local_anchor {
+        flags |= gio::ApplicationFlags::NON_UNIQUE;
+    }
     let result = run_on_display(flags, &args, &scope, home, special);
-    let result = if result == DIFFERENT_DISPLAY
-        || (needs_new_receiver && result == glib::ExitCode::FAILURE)
+    let result = if !local_anchor
+        && (result == DIFFERENT_DISPLAY
+            || result == DIFFERENT_KNOWLEDGE_PROFILE
+            || (needs_new_receiver && result == glib::ExitCode::FAILURE))
     {
         // A user session bus can be shared by independent display sessions.
         // Older ordinary clients also reject the new session-only verb. The
@@ -209,6 +283,7 @@ fn run_on_display(
         }
     });
     let (home, special, scope) = (home.to_path_buf(), special.to_vec(), scope.clone());
+    let accepted_anchors = RefCell::new(VecDeque::<(String, String)>::new());
     app.connect_command_line(move |app, command| {
         // The sender resolved relative paths against its own cwd before
         // releasing that directory. GApplication forwards native byte strings.
@@ -237,6 +312,37 @@ fn run_on_display(
                     return WINDOW_LIMIT_REACHED;
                 }
                 LaunchLocation::Remote(location).open(app, &home, &special, &copy_buffer);
+            }
+            LaunchRequest::OpenAnchor {
+                request_id,
+                id,
+                profile,
+            } => {
+                if Store::profile_witness_from_environment().ok() != Some(profile) {
+                    return DIFFERENT_KNOWLEDGE_PROFILE;
+                }
+                if let Some((_, accepted)) = accepted_anchors
+                    .borrow()
+                    .iter()
+                    .find(|(request, _)| request == request_id)
+                {
+                    return if accepted == id {
+                        glib::ExitCode::SUCCESS
+                    } else {
+                        ANCHOR_REQUEST_CONFLICT
+                    };
+                }
+                if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
+                    return WINDOW_LIMIT_REACHED;
+                }
+                {
+                    let mut accepted = accepted_anchors.borrow_mut();
+                    if accepted.len() == RECENT_ANCHOR_REQUESTS {
+                        accepted.pop_front();
+                    }
+                    accepted.push_back((request_id.to_owned(), id.to_owned()));
+                }
+                LaunchLocation::OpenAnchor(id.to_owned()).open(app, &home, &special, &copy_buffer);
             }
             LaunchRequest::Session { pid, started } => {
                 let Some(requested) = JwmSession::from_wire(pid, started) else {
@@ -361,6 +467,67 @@ mod tests {
         assert!(request(&arguments).is_none());
         arguments[0] = "--jwm-session".into();
         arguments[1] = "invalid".into();
+        assert!(request(&arguments).is_none());
+    }
+
+    #[test]
+    fn anchor_wire_routes_one_canonical_excerpt_and_a_private_profile() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let request_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let uri = excerpt_uri(id).unwrap();
+        let mut arguments = [
+            "--open-anchor".into(),
+            ANCHOR_PROTOCOL.into(),
+            request_id.into(),
+            uri.clone().into(),
+            "17".into(),
+            "63".into(),
+            "GdkWaylandDisplay".into(),
+            "wayland-0".into(),
+            "/run/user/1000".into(),
+        ];
+        let (
+            LaunchRequest::OpenAnchor {
+                request_id: sent,
+                id: found,
+                profile,
+            },
+            scope,
+        ) = request(&arguments).unwrap()
+        else {
+            panic!("expected a scoped excerpt request");
+        };
+        assert_eq!((sent, found, profile), (request_id, id, (17, 63)));
+        assert_eq!(scope, &arguments[6..]);
+        assert_eq!(
+            crate::launch_directory(
+                Path::new("/tmp"),
+                ["--open-anchor".into(), uri.clone().into()]
+            )
+            .unwrap(),
+            LaunchLocation::OpenAnchor(id.into())
+        );
+        assert!(request(&arguments[..8]).is_none());
+        for invalid in [
+            "/tmp/note.md",
+            "file:///tmp/note.md",
+            "jwm-knowledge:excerpt/broken",
+        ] {
+            arguments[3] = invalid.into();
+            assert!(request(&arguments).is_none());
+            assert!(
+                crate::launch_directory(
+                    Path::new("/tmp"),
+                    ["--open-anchor".into(), invalid.into()]
+                )
+                .is_err()
+            );
+        }
+        arguments[3] = uri.into();
+        arguments[2] = "unknown".into();
+        assert!(request(&arguments).is_none());
+        arguments[2] = request_id.into();
+        arguments[1] = "2".into();
         assert!(request(&arguments).is_none());
     }
 }
