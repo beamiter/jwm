@@ -1191,7 +1191,12 @@ returns to the tab's directory view and selection.
    comment stay in the excerpt when the source is missing, replaced, or ambiguous.
 
 The reader handles complete UTF-8 Markdown and plain-text files up to 8 MiB.
-It also opens PDFs and static PNG and JPEG files collected from an attached
+Use **目录** to jump to a Markdown heading. Code blocks use a fixed-width font.
+Use **查找原文** to select a matching passage in the displayed Markdown or text.
+Enter advances to the next match, and the arrow buttons navigate in both
+directions. The matched text can be saved as an excerpt.
+
+Files also opens PDFs and static PNG and JPEG files collected from an attached
 source. Drag across an image to select a rectangular region, or choose
 **选择整图**. Use the zoom controls to enlarge the image, scroll to a detail,
 or return to the fitted view. Add an optional comment and choose **保存选区摘录**.

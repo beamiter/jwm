@@ -201,6 +201,7 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
           for test in knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
+                      knowledge_ui::tests::native_markdown_reader_navigates_headings_and_finds_original_text \
                       knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
                       knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
                       knowledge_ui::tests::native_image_knowledge_captures_oriented_region_and_reopens_a_citation \

@@ -41,6 +41,144 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
+fn native_markdown_reader_navigates_headings_and_finds_original_text() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-outline-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let text = concat!(
+        "---\nmeta: true\n---\n\n",
+        "# 目标 **概要**\n\n",
+        "早期证据\n\n",
+        "```rust\n# 字面标题\nlet value = 42;\n```\n\n",
+        "## 核验 `路径`\n\n",
+        "随后证据\n",
+    );
+    let plain = "Earlier checkpoint. Later checkpoint.\n";
+    fs::write(source.join("a-evidence.md"), text).unwrap();
+    fs::write(source.join("b-control.txt"), plain).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Outline and literal search").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    for relative in ["a-evidence.md", "b-control.txt"] {
+        text_workspace::register_text(&mut store, space, &source, Path::new(relative), &cancel)
+            .unwrap();
+    }
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.MarkdownOutlineAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let menu: gtk::MenuButton = named("jwm-knowledge-text-outline").downcast().unwrap();
+    let query: gtk::Entry = named("jwm-knowledge-text-find").downcast().unwrap();
+    let previous: gtk::Button = named("jwm-knowledge-text-previous").downcast().unwrap();
+    let capture: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    let result: gtk::Label = named("jwm-knowledge-text-find-status").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(1).is_some(),
+        "collected Markdown and TXT are visible",
+    );
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(|| menu.is_mapped(), "the Markdown outline is installed");
+    let headings = find(
+        menu.popover().unwrap().upcast_ref(),
+        &|list: &gtk::ListBox| list.widget_name() == "jwm-knowledge-text-headings",
+    )
+    .unwrap();
+    let labels = [0, 1].map(|index| {
+        headings
+            .row_at_index(index)
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+            .to_string()
+    });
+    assert_eq!(labels, ["目标 概要", "核验 路径"]);
+    assert!(headings.row_at_index(2).is_none());
+    assert!(!reader.is_monospace());
+
+    let buffer = reader.buffer();
+    let code = buffer
+        .tag_table()
+        .lookup("jwm-knowledge-markdown-code")
+        .unwrap();
+    let offset = |source: &str| text[..text.find(source).unwrap()].chars().count() as i32;
+    assert!(buffer.iter_at_offset(offset("let value")).has_tag(&code));
+    assert!(!buffer.iter_at_offset(offset("随后证据")).has_tag(&code));
+    let raw = || {
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    assert_eq!(raw(), text);
+
+    menu.popup();
+    let second = headings.row_at_index(1).unwrap();
+    headings.emit_by_name::<()>("row-activated", &[&second]);
+    assert_eq!(
+        buffer.iter_at_mark(&buffer.get_insert()).offset(),
+        offset("## 核验")
+    );
+    query.set_text("证据");
+    query.emit_activate();
+    let selected_offset = || {
+        buffer.selection_bounds().map(|(start, end)| {
+            assert_eq!(buffer.text(&start, &end, false), "证据");
+            start.offset()
+        })
+    };
+    assert_eq!(selected_offset(), Some(offset("随后证据") + 2));
+    query.emit_activate();
+    assert_eq!(selected_offset(), Some(offset("早期证据") + 2));
+    previous.emit_clicked();
+    assert_eq!(selected_offset(), Some(offset("随后证据") + 2));
+    assert!(capture.is_sensitive());
+    query.set_text("缺失关键词");
+    query.emit_activate();
+    assert_eq!(result.text(), "未找到匹配");
+    assert_eq!(raw(), text);
+
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || raw() == plain && query.is_mapped(),
+        "plain text reader is available",
+    );
+    assert!(reader.is_monospace());
+    assert!(!menu.is_visible());
+    assert!(query.text().is_empty());
+    query.set_text("CHECKPOINT");
+    query.emit_activate();
+    let (start, end) = buffer.selection_bounds().unwrap();
+    assert_eq!(buffer.text(&start, &end, false), "checkpoint");
+    window.destroy();
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
 fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     use jwm_knowledge::{image_anchors::ImageSelection, markdown};
 

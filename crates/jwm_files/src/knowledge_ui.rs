@@ -27,6 +27,7 @@ mod media_tests;
 mod notes;
 mod pdf;
 mod search;
+mod text_reader;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
 
@@ -105,6 +106,7 @@ pub(super) struct View {
     search: search::Pane,
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
+    text_reader: Rc<text_reader::Pane>,
     pdf: pdf::Pane,
     image: image::Pane,
     media: media::Pane,
@@ -206,7 +208,7 @@ impl View {
             .vhomogeneous(false)
             .vexpand(true)
             .build();
-        reader_stack.add_named(&scroll(&reader), Some("text"));
+        let text_reader = text_reader::Pane::new(&reader_stack, &reader);
         let pdf = pdf::Pane::new(&reader_stack);
         let image = image::Pane::new(&reader_stack);
         let media = media::Pane::new(&reader_stack);
@@ -266,6 +268,7 @@ impl View {
             search,
             reader_stack,
             reader,
+            text_reader,
             pdf,
             image,
             media,
@@ -955,6 +958,7 @@ impl View {
     fn clear_reader(&self) {
         self.backlinks.clear();
         self.open.take();
+        self.text_reader.clear();
         self.editors.sync_controls(false, false);
         self.pdf.clear();
         self.image.clear();
@@ -1035,10 +1039,15 @@ impl View {
     }
 
     fn display_document(&self, open: OpenText) {
+        self.show_text_source(Arc::new(open));
+    }
+
+    fn show_text_source(&self, source: Arc<OpenText>) {
         self.reader_stack.set_visible_child_name("text");
-        self.title.set_text(&display_path(open.path()));
-        self.reader.buffer().set_text(open.text());
-        self.open.replace(Some(Arc::new(open)));
+        self.title.set_text(&display_path(source.path()));
+        self.reader.buffer().set_text(source.text());
+        self.open.replace(Some(source.clone()));
+        self.text_reader.show(source);
     }
 
     fn show_excerpts(&self, excerpts: Vec<Excerpt>) {
@@ -1178,9 +1187,7 @@ impl View {
         self.capture.set_sensitive(false);
         if let Some(source) = reopened.source {
             let source = Arc::new(source);
-            self.title.set_text(&display_path(source.path()));
-            self.reader.buffer().set_text(source.text());
-            self.open.replace(Some(source.clone()));
+            self.show_text_source(source.clone());
             match reopened.resolution {
                 AnchorResolution::Exact(range) => {
                     self.highlight(source.text(), range, "已定位摘录原文。")
@@ -1194,6 +1201,7 @@ impl View {
                 AnchorResolution::Unavailable(reason) => self.status.set_text(unavailable(reason)),
             }
         } else {
+            self.text_reader.clear();
             self.reader.buffer().set_text("");
             if let AnchorResolution::Unavailable(reason) = reopened.resolution {
                 self.status.set_text(unavailable(reason));
