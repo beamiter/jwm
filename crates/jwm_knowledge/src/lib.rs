@@ -4,6 +4,7 @@ pub mod anchors;
 pub mod blocks;
 pub mod image_anchors;
 pub mod markdown;
+pub mod media_anchors;
 pub mod notes_member;
 pub mod pdf_anchors;
 
@@ -11,6 +12,8 @@ pub mod pdf_anchors;
 pub mod image_workspace;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub mod local_source;
+#[cfg(all(target_os = "linux", feature = "media-reader"))]
+pub mod media_workspace;
 #[cfg(all(target_os = "linux", feature = "pdf-reader"))]
 pub mod pdf_workspace;
 #[cfg(all(target_os = "linux", feature = "local"))]

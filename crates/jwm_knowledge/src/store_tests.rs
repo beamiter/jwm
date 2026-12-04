@@ -165,6 +165,91 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
     );
 }
 
+#[cfg(all(feature = "image-reader", feature = "media-reader"))]
+#[test]
+fn schema_five_retains_existing_images_when_media_anchors_are_added() {
+    use crate::{
+        image_anchors::{ImageFrame, ImageSelection},
+        media_anchors::{MediaSelection, MediaTimeline, MediaTracks},
+    };
+
+    let data = DataDirectory::new();
+    let mut store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Mixed evidence").unwrap();
+    store
+        .allow_root(space, Path::new("/research"), b"authorized root")
+        .unwrap();
+    let (image_id, image_version) = store
+        .register_file(
+            space,
+            FileObservation {
+                relative_path: Path::new("image.png"),
+                notes_id: None,
+                ..observation(Path::new("image.png"), b"image")
+            },
+        )
+        .unwrap();
+    let image = ImageExcerpt {
+        id: crate::markdown::new_id().unwrap(),
+        version: image_version,
+        anchor: ImageAnchor::capture(ImageFrame::new(12, 24).unwrap(), ImageSelection::Whole)
+            .unwrap(),
+        comment: "Existing source".into(),
+    };
+    store.capture_image(space, &image).unwrap();
+    let old_schema = EXCERPTS_SCHEMA.replace(", 'media-time'", "");
+    store.0.execute_batch(&format!(
+        "DROP INDEX excerpts_space_version;
+         ALTER TABLE excerpts RENAME TO new_excerpts;
+         {old_schema}
+         INSERT INTO excerpts(rowid, id, space_id, version_id, anchor_json, comment, anchor_kind)
+             SELECT 19, id, space_id, version_id, anchor_json, comment, anchor_kind FROM new_excerpts;
+         DROP TABLE new_excerpts;
+         PRAGMA user_version=5;"
+    )).unwrap();
+    drop(store);
+
+    let mut store = Store::at(&data.0).unwrap();
+    assert_eq!(
+        store.image_excerpts(space, &image_id).unwrap(),
+        [image.clone()]
+    );
+    assert_eq!(
+        store
+            .0
+            .query_row(
+                "SELECT rowid FROM excerpts WHERE id=?",
+                [&image.id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        19
+    );
+    let (media_id, media_version) = store
+        .register_file(
+            space,
+            FileObservation {
+                relative_path: Path::new("timeline.wav"),
+                notes_id: None,
+                ..observation(Path::new("timeline.wav"), b"media")
+            },
+        )
+        .unwrap();
+    let media = MediaExcerpt {
+        id: crate::markdown::new_id().unwrap(),
+        version: media_version,
+        anchor: MediaAnchor::capture(
+            MediaTimeline::new(100, 1, 0).unwrap(),
+            MediaSelection::Point { at_ns: 2 },
+            MediaTracks::default(),
+        )
+        .unwrap(),
+        comment: "New time anchor".into(),
+    };
+    store.capture_media(space, &media).unwrap();
+    assert_eq!(store.media_excerpts(space, &media_id).unwrap(), [media]);
+}
+
 #[cfg(feature = "text-index")]
 #[test]
 fn schema_three_retains_authorization_revisions_when_refresh_jobs_are_added() {

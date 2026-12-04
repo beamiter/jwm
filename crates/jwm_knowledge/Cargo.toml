@@ -13,6 +13,7 @@ local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite"
 text-index = ["local", "dep:jwm_content_index"]
 pdf-reader = ["local", "dep:jwm_pdf"]
 image-reader = ["local"]
+media-reader = ["local"]
 
 [dependencies]
 jwm_markdown = { path = "../jwm_markdown" }

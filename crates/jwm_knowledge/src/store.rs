@@ -3,6 +3,8 @@
 
 #[cfg(feature = "image-reader")]
 use crate::image_anchors::ImageAnchor;
+#[cfg(feature = "media-reader")]
+use crate::media_anchors::MediaAnchor;
 use crate::{anchors::TextAnchor, markdown::valid_id, pdf_anchors::PdfAnchor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -150,6 +152,8 @@ pub type Excerpt = ExcerptRecord<TextAnchor>;
 pub type PdfExcerpt = ExcerptRecord<PdfAnchor>;
 #[cfg(feature = "image-reader")]
 pub type ImageExcerpt = ExcerptRecord<ImageAnchor>;
+#[cfg(feature = "media-reader")]
+pub type MediaExcerpt = ExcerptRecord<MediaAnchor>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SavedExcerpt {
@@ -157,6 +161,8 @@ pub enum SavedExcerpt {
     Pdf(PdfExcerpt),
     #[cfg(feature = "image-reader")]
     Image(ImageExcerpt),
+    #[cfg(feature = "media-reader")]
+    Media(MediaExcerpt),
 }
 
 impl SavedExcerpt {
@@ -166,6 +172,8 @@ impl SavedExcerpt {
             Self::Pdf(excerpt) => &excerpt.id,
             #[cfg(feature = "image-reader")]
             Self::Image(excerpt) => &excerpt.id,
+            #[cfg(feature = "media-reader")]
+            Self::Media(excerpt) => &excerpt.id,
         }
     }
 
@@ -175,16 +183,20 @@ impl SavedExcerpt {
             Self::Pdf(excerpt) => excerpt.version,
             #[cfg(feature = "image-reader")]
             Self::Image(excerpt) => excerpt.version,
+            #[cfg(feature = "media-reader")]
+            Self::Media(excerpt) => excerpt.version,
         }
     }
 
-    /// Text selected by an excerpt. An image selection has no text quote.
+    /// Text selected by an excerpt. Image and media selections have no text quote.
     pub fn quote(&self) -> &str {
         match self {
             Self::Text(excerpt) => excerpt.anchor.quote(),
             Self::Pdf(excerpt) => excerpt.anchor.quote(),
             #[cfg(feature = "image-reader")]
             Self::Image(_) => "",
+            #[cfg(feature = "media-reader")]
+            Self::Media(_) => "",
         }
     }
 }
@@ -277,7 +289,7 @@ impl Store {
                          CHECK (root_revision >= 0);",
                     )?;
                 }
-                if version < 5 {
+                if version < 6 {
                     // Preserve insertion order as well as immutable excerpt IDs.
                     tx.execute_batch(
                         "DROP INDEX excerpts_space_version;
@@ -685,6 +697,12 @@ impl Store {
         self.capture_record(space, excerpt, "image-region", excerpt.anchor.is_valid())
     }
 
+    /// Capture a media point or range with the same idempotency as text excerpts.
+    #[cfg(feature = "media-reader")]
+    pub fn capture_media(&mut self, space: SpaceId, excerpt: &MediaExcerpt) -> Result<()> {
+        self.capture_record(space, excerpt, "media-time", excerpt.anchor.is_valid())
+    }
+
     fn capture_record<A: Serialize + DeserializeOwned + PartialEq>(
         &mut self,
         space: SpaceId,
@@ -763,6 +781,11 @@ impl Store {
         self.excerpt_records(space, document, "image-region")
     }
 
+    #[cfg(feature = "media-reader")]
+    pub fn media_excerpts(&self, space: SpaceId, document: &str) -> Result<Vec<MediaExcerpt>> {
+        self.excerpt_records(space, document, "media-time")
+    }
+
     /// Resolve the saved excerpt and the current path of its owning membership.
     /// The caller still verifies source identity and version before using its anchor.
     pub fn locate_excerpt(&self, id: &str) -> Result<Option<LocatedExcerpt>> {
@@ -837,6 +860,23 @@ impl Store {
             #[cfg(not(feature = "image-reader"))]
             "image-region" => {
                 return Err(StoreError::Invalid("This build cannot open image excerpts"));
+            }
+            #[cfg(feature = "media-reader")]
+            "media-time" => {
+                let anchor: MediaAnchor = serde_json::from_str(&anchor)?;
+                if !anchor.is_valid() {
+                    return Err(StoreError::Invalid("Invalid saved media anchor"));
+                }
+                SavedExcerpt::Media(MediaExcerpt {
+                    id: id.into(),
+                    version,
+                    anchor,
+                    comment,
+                })
+            }
+            #[cfg(not(feature = "media-reader"))]
+            "media-time" => {
+                return Err(StoreError::Invalid("This build cannot open media excerpts"));
             }
             _ => return Err(StoreError::Invalid("Invalid saved anchor kind")),
         };
