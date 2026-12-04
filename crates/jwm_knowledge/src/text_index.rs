@@ -2,6 +2,7 @@
 
 mod backlinks;
 mod live;
+mod query;
 mod refresh;
 #[cfg(feature = "semantic-index")]
 pub mod semantic;
@@ -18,9 +19,10 @@ use jwm_content_index::{
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fmt,
     fs::{self, DirBuilder},
-    io,
+    io::{self, Read},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
@@ -49,6 +51,7 @@ pub enum TextIndexError {
     InvalidPageSize,
     Cancelled,
     QueryTooLong,
+    InvalidFilter(&'static str),
 }
 
 impl fmt::Display for TextIndexError {
@@ -75,6 +78,7 @@ impl fmt::Display for TextIndexError {
                 out,
                 "Knowledge query exceeds {SEARCH_QUERY_MAX_BYTES} bytes"
             ),
+            Self::InvalidFilter(message) => out.write_str(message),
         }
     }
 }
@@ -186,6 +190,7 @@ struct SearchSnapshot {
     space: SpaceId,
     query: String,
     authorization: i64,
+    metadata_revision: Option<i64>,
     roots: Vec<RootGeneration>,
 }
 
@@ -199,6 +204,11 @@ pub struct TextPageRequest<'a> {
     pub query: &'a str,
     pub cursor: Option<&'a TextSearchCursor>,
     pub limit: usize,
+}
+
+/// Return the free text from a search, without its structured filter values.
+pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
+    Ok(query::parse(query)?.text)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -419,9 +429,7 @@ impl TextIndex {
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err(TextIndexError::InvalidPageSize);
         }
-        if query.len() > SEARCH_QUERY_MAX_BYTES {
-            return Err(TextIndexError::QueryTooLong);
-        }
+        let parsed = query::parse(query)?;
         check_active(cancel)?;
         let (authorization, roots) = store.root_authorization(space)?;
         if expected_roots.is_some_and(|expected| expected != roots) {
@@ -431,12 +439,21 @@ impl TextIndex {
                 TextIndexError::RootNotAuthorized
             });
         }
+        let metadata_revision = parsed
+            .filters_metadata()
+            .then(|| store.search_metadata_revision(space))
+            .transpose()?;
+        let mut predicate = parsed
+            .filters_metadata()
+            .then(|| store.search_metadata_predicate(space, &parsed.metadata))
+            .transpose()?;
         let snapshot = cursor.map(|cursor| &cursor.snapshot);
         if snapshot.is_some_and(|snapshot| {
             snapshot.directory != self.0
                 || snapshot.space != space
                 || snapshot.query != query
                 || snapshot.authorization != authorization
+                || snapshot.metadata_revision != metadata_revision
                 || !snapshot.roots.iter().map(|root| &root.root).eq(&roots)
         }) {
             return Err(TextIndexError::CursorExpired);
@@ -470,7 +487,7 @@ impl TextIndex {
                     .cmp(key.root.as_os_str().as_bytes())
                 {
                     std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => Some(key.relative.as_path()),
+                    std::cmp::Ordering::Equal => Some(key.relative.clone()),
                     std::cmp::Ordering::Greater => None,
                 }
             } else {
@@ -479,27 +496,64 @@ impl TextIndex {
             let catalog = self
                 .existing_catalog(root)?
                 .ok_or(TextIndexError::CursorExpired)?;
-            let remaining = limit - search.hits.len();
-            let Some(matches) = catalog.search_research_scope_page(
-                generation
-                    .scope
-                    .as_ref()
-                    .ok_or(TextIndexError::CursorExpired)?,
-                query,
-                after,
-                remaining.max(1),
-            )?
-            else {
-                return Err(TextIndexError::CursorExpired);
-            };
-            search.has_more = matches.has_more || matches.hits.len() > remaining;
-            search
-                .hits
-                .extend(matches.hits.into_iter().take(remaining).map(|hit| TextHit {
-                    space,
-                    root: root.clone(),
-                    hit,
-                }));
+            let scope = generation
+                .scope
+                .as_ref()
+                .ok_or(TextIndexError::CursorExpired)?;
+            let mut after = after;
+            loop {
+                check_active(cancel)?;
+                let batch_size = if predicate.is_some() {
+                    SEARCH_RESULT_LIMIT
+                } else {
+                    (limit - search.hits.len()).max(1)
+                };
+                let matches = catalog
+                    .search_research_scope_page_kind(
+                        scope,
+                        &parsed.text,
+                        parsed.kind,
+                        after.as_deref(),
+                        batch_size,
+                    )?
+                    .ok_or(TextIndexError::CursorExpired)?;
+                if predicate.is_some() && matches.has_more {
+                    after = Some(
+                        matches
+                            .hits
+                            .last()
+                            .ok_or(TextIndexError::CursorExpired)?
+                            .relative_path()
+                            .to_path_buf(),
+                    );
+                }
+                for hit in matches.hits {
+                    if let Some(predicate) = &mut predicate {
+                        check_active(cancel)?;
+                        let Some(binding) = predicate.matches_path(&hit.path())? else {
+                            continue;
+                        };
+                        if !matches_source_binding(root, &hit, &binding.source_identity, cancel)? {
+                            continue;
+                        }
+                    }
+                    if search.hits.len() == limit {
+                        search.has_more = true;
+                        break;
+                    }
+                    search.hits.push(TextHit {
+                        space,
+                        root: root.clone(),
+                        hit,
+                    });
+                }
+                if predicate.is_none() {
+                    search.has_more |= matches.has_more;
+                }
+                if search.has_more || !matches.has_more {
+                    break;
+                }
+            }
             if search.has_more {
                 break;
             }
@@ -513,6 +567,11 @@ impl TextIndex {
         if store.root_authorization(space)? != (authorization, roots) {
             return Err(TextIndexError::CursorExpired);
         }
+        if let Some(revision) = metadata_revision
+            && store.search_metadata_revision(space)? != revision
+        {
+            return Err(TextIndexError::CursorExpired);
+        }
         let next_cursor = if search.has_more {
             let last = search.hits.last().ok_or(TextIndexError::CursorExpired)?;
             Some(TextSearchCursor {
@@ -522,6 +581,7 @@ impl TextIndex {
                         space,
                         query: query.to_owned(),
                         authorization,
+                        metadata_revision,
                         roots: generations,
                     })
                 }),
@@ -650,16 +710,14 @@ impl TextIndex {
         query: &str,
         cancel: &Cancellation,
     ) -> Result<Option<u32>> {
-        if query.len() > SEARCH_QUERY_MAX_BYTES {
-            return Err(TextIndexError::QueryTooLong);
-        }
+        let query = search_text(query)?;
         check_active(cancel)?;
         if hit.space != space {
             return Err(TextIndexError::RootNotAuthorized);
         }
         require_attachment(store, space, &hit.root)?;
         let (_held, _) = observe_root(&hit.root)?;
-        let terms = research_terms(query);
+        let terms = research_terms(&query);
         if hit.kind() != Kind::Pdf || terms.is_empty() {
             return Ok(None);
         }
@@ -725,6 +783,60 @@ fn check_active(cancel: &Cancellation) -> Result<()> {
     cancel.check().map_err(|_| TextIndexError::Cancelled)
 }
 
+fn matches_source_binding(
+    root: &Root,
+    hit: &Hit,
+    binding: &[u8],
+    cancel: &Cancellation,
+) -> Result<bool> {
+    let Some((identity_key, fingerprint)) = local_source::split_source_key(binding) else {
+        return Ok(false);
+    };
+    let expected =
+        local_source::root_identity(&root.path).map_err(|_| TextIndexError::CursorExpired)?;
+    if expected.key_bytes() != root.identity.as_slice() {
+        return Err(TextIndexError::CursorExpired);
+    }
+    let pinned = local_source::pin(
+        &root.path,
+        expected,
+        hit.relative_path(),
+        Some(local_source::Binding::Saved {
+            identity_key,
+            version_key: fingerprint.map(|key| &key[..local_source::METADATA_BYTES]),
+        }),
+        usize::MAX,
+        cancel,
+    );
+    let file = match pinned {
+        Ok(file) => file,
+        Err(local_source::LocalSourceError::Cancelled) => return Err(TextIndexError::Cancelled),
+        Err(_) => return Ok(false),
+    };
+    if file.version().cache_key_bytes() != hit.version_key() {
+        return Ok(false);
+    }
+    if let Some(fingerprint) = fingerprint {
+        let mut input = file.clone_input()?.take(file.version().byte_len());
+        let mut bytes = [0; 64 * 1024];
+        let mut digest = Sha256::new();
+        while input.limit() != 0 {
+            check_active(cancel)?;
+            let count = input.read(&mut bytes)?;
+            if count == 0 {
+                return Ok(false);
+            }
+            digest.update(&bytes[..count]);
+        }
+        if digest.finalize().as_slice() != &fingerprint[local_source::METADATA_BYTES..] {
+            return Ok(false);
+        }
+    }
+    let verified = file.verify(cancel).is_ok();
+    check_active(cancel)?;
+    Ok(verified)
+}
+
 fn require_attachment(store: &Store, space: SpaceId, root: &Root) -> Result<()> {
     if !store.roots(space)?.contains(root) {
         return Err(TextIndexError::RootNotAuthorized);
@@ -779,6 +891,94 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn filtered_pages_skip_untracked_candidates_and_expire_with_relevant_metadata() {
+        use crate::store::ReadingState;
+
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        for number in 0..=SEARCH_RESULT_LIMIT {
+            fs::write(source.join(format!("skip-{number:03}.txt")), "接触约束").unwrap();
+        }
+        let first = Path::new("x.txt");
+        let last = Path::new(OsStr::from_bytes(b"z-\xff.txt"));
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Research").unwrap();
+        let external = store.create_space("Other project").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        attach_root(&mut store, external, &source).unwrap();
+        let group = store.create_collection(space, "机器人 接触").unwrap();
+        let track = |store: &mut Store, path| {
+            fs::write(source.join(path), "接触约束").unwrap();
+            let document = register_text(store, space, &source, path, &cancel).unwrap();
+            store
+                .set_membership(space, group, document.document_id(), true)
+                .unwrap();
+            capture_selection(
+                store,
+                space,
+                &document,
+                CaptureSelection {
+                    request_id: &markdown::new_id().unwrap(),
+                    range: 0..document.text().len(),
+                    comment: "Checked",
+                    markdown_hint: None,
+                },
+            )
+            .unwrap();
+            document
+        };
+        track(&mut store, first);
+        let later = track(&mut store, last);
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let query = r#"type:note collection:"机器人 接触" status:unread has:annotation 接触"#;
+        let first_page = index
+            .search_page(&store, space, query, None, 1, &cancel)
+            .unwrap();
+        assert_eq!(first_page.search.hits[0].relative_path(), first);
+        let cursor = first_page.next_cursor.unwrap();
+        let other_doc = register_text(&mut store, external, &source, last, &cancel).unwrap();
+        store
+            .set_reading_state(external, other_doc.document_id(), ReadingState::Reading)
+            .unwrap();
+        let next = index
+            .search_page(&store, space, query, Some(&cursor), 1, &cancel)
+            .unwrap();
+        assert_eq!(next.search.hits[0].relative_path(), last);
+        assert!(next.next_cursor.is_none());
+        store
+            .set_reading_state(space, later.document_id(), ReadingState::Reading)
+            .unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, query, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+
+        fs::rename(source.join(first), fixture.0.join("retired.txt")).unwrap();
+        fs::write(source.join(first), "接触约束").unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        assert!(
+            index
+                .search(&store, space, query, &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            index
+                .search(&store, space, "type:note 接触", &cancel)
+                .unwrap()
+                .hits
+                .len(),
+            SEARCH_RESULT_LIMIT
+        );
     }
 
     #[test]

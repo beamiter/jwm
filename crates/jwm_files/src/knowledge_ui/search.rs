@@ -130,12 +130,15 @@ impl Pane {
         documents: &gtk::ListBox,
     ) -> Self {
         let entry = gtk::Entry::builder()
-            .placeholder_text("搜索 Markdown、文本和 PDF")
+            .placeholder_text("搜索笔记、PDF、代码和日志")
             .hexpand(true)
             .width_chars(10)
             .build();
         entry.set_widget_name("jwm-knowledge-query");
         crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的资料", None);
+        entry.set_tooltip_text(Some(
+            "例如 type:code \"playlist-pos\"、collection:\"接触约束\" status:unread、has:annotation",
+        ));
         let submit = gtk::Button::with_label("搜索");
         submit.set_widget_name("jwm-knowledge-search");
         let form = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -351,7 +354,10 @@ impl Pane {
         let available = session
             .as_ref()
             .is_some_and(|session| !session.expired && !session.page.search.hits.is_empty());
-        self.answer.set_sensitive(space && available);
+        let has_question = jwm_knowledge::text_index::search_text(&self.entry.text())
+            .is_ok_and(|text| !text.trim().is_empty());
+        self.answer
+            .set_sensitive(space && available && has_question);
         self.suggest
             .set_sensitive(space && available && self.results.selected_row().is_some());
         self.previous.set_sensitive(
@@ -457,6 +463,7 @@ impl Pane {
                 }
                 SemanticStatus::NeedsIndex => "语义索引待构建或刷新。已显示词法结果。".into(),
                 SemanticStatus::Unavailable => "本机嵌入模型暂不可用。已显示词法结果。".into(),
+                SemanticStatus::FilteredLexical => "筛选查询使用词法检索。".into(),
                 SemanticStatus::Disabled => String::new(),
             };
             if !note.is_empty() {
@@ -511,7 +518,9 @@ impl View {
         } else {
             answers::Request::Answer
         };
-        answers::open(self, session, state.query.draft.trim().to_owned(), request);
+        if let Ok(question) = jwm_knowledge::text_index::search_text(&state.query.draft) {
+            answers::open(self, session, question.trim().to_owned(), request);
+        }
     }
 
     fn set_semantic_search(self: &Rc<Self>, active: bool) {
@@ -896,39 +905,63 @@ impl View {
                             return;
                         };
                         view.clear_reader();
-                        let located = match open {
+                        let location = match open {
                             OpenedHit::Text(document, excerpts, range) => {
                                 view.show_excerpts(excerpts);
                                 view.display_document(document);
                                 let source = view.open.borrow().clone();
-                                if let Some((source, range)) = source.zip(range) {
+                                if let Some((source, range)) = source.as_ref().zip(range) {
                                     view.highlight(
                                         source.text(),
                                         range.into(),
                                         "已定位核对后的语义片段。",
                                     );
-                                    true
+                                    Some("已定位核对后的语义片段。")
+                                } else if source.is_some_and(|source| {
+                                    jwm_knowledge::code_workspace::supports_code(source.path())
+                                        || text_workspace::supports_log(source.path())
+                                }) && view.highlight_lexical_text(&query.draft)
+                                {
+                                    Some("已收藏并定位正文匹配。")
                                 } else {
-                                    false
+                                    None
                                 }
                             }
                             OpenedHit::Pdf(page, excerpts, range) => {
                                 view.show_pdf_excerpts(excerpts);
                                 view.display_pdf_page(page);
-                                range.is_some_and(|range| view.highlight_pdf_evidence(range))
+                                range
+                                    .is_some_and(|range| view.highlight_pdf_evidence(range))
+                                    .then_some("已定位核对后的语义片段。")
                             }
                         };
-                        view.status.set_text(if located {
-                            "已定位核对后的语义片段。"
-                        } else {
-                            "已收藏并打开原文。"
-                        });
+                        view.status
+                            .set_text(location.unwrap_or("已收藏并打开原文。"));
                         view.refresh(state);
                     }
                     Err(error) => view.status.set_text(&error),
                 }
             },
         );
+    }
+
+    fn highlight_lexical_text(&self, query: &str) -> bool {
+        let Ok(query) = jwm_knowledge::text_index::search_text(query) else {
+            return false;
+        };
+        let buffer = self.reader.buffer();
+        let flags = gtk::TextSearchFlags::TEXT_ONLY | gtk::TextSearchFlags::CASE_INSENSITIVE;
+        let found = jwm_content_index::research_terms(&query)
+            .iter()
+            .find_map(|term| buffer.start_iter().forward_search(term, flags, None));
+        if let Some((mut start, end)) = found {
+            buffer.apply_tag_by_name(super::QUOTE_TAG, &start, &end);
+            buffer.select_range(&start, &end);
+            self.reader.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -954,6 +987,7 @@ fn index_error(error: TextIndexError) -> String {
             "搜索词最多 {} 字节。",
             jwm_content_index::SEARCH_QUERY_MAX_BYTES
         ),
+        TextIndexError::InvalidFilter(message) => message.into(),
         error => error_text(error),
     }
 }
@@ -987,7 +1021,11 @@ fn hit_row(hit: &TextHit, evidence: Option<&SemanticEvidence>) -> gtk::ListBoxRo
         } else {
             format!("PDF · {page_count} 页已核对，{text_pages} 页有可检索正文")
         }),
-        None => None,
+        None => match hit.kind() {
+            jwm_content_index::Kind::Code => Some(format!("代码 · {}", hit.detail())),
+            jwm_content_index::Kind::Log => Some(format!("日志 · {}", hit.detail())),
+            _ => None,
+        },
     };
     let detail = coverage.as_deref().unwrap_or_else(|| hit.detail());
     let detail = match evidence {

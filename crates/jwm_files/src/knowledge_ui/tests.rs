@@ -1614,6 +1614,12 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let original = "# Active Research\n\n读到研究证据。\n";
     let query = "研究证据";
     fs::write(&note, original).unwrap();
+    let code = source.join("player.rs");
+    fs::write(&code, "const POSITION: &str = \"playlist-pos\";\n").unwrap();
+    let log = source.join("ci.log");
+    let failure = "链接失败";
+    let log_text = format!("Building player\n{failure}\n");
+    fs::write(&log, &log_text).unwrap();
     fs::write(other.join("secret.txt"), "Other space contains 研究证据.\n").unwrap();
     let space_name = format!("A Research {nonce}");
     let mut store = Store::from_environment().unwrap();
@@ -1705,7 +1711,7 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         || results.row_at_index(0).is_some() && submit.is_sensitive(),
         "source indexed and current query rerun",
     );
-    assert!(index_status.text().contains("已索引 1 项"));
+    assert!(index_status.text().contains("已索引 3 项"));
     assert!(summary.text().contains("64 KiB"));
     assert!(
         results.row_at_index(1).is_none(),
@@ -1736,9 +1742,15 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     assert!(body().is_empty());
     assert!(store.documents(space, None).unwrap().is_empty());
 
+    let replaced_row = results.row_at_index(0);
     rebuild.emit_clicked();
     until(
-        || results.row_at_index(0).is_some() && submit.is_sensitive(),
+        || {
+            results
+                .row_at_index(0)
+                .is_some_and(|row| Some(row) != replaced_row)
+                && submit.is_sensitive()
+        },
         "updated source indexed",
     );
     results.select_row(results.row_at_index(0).as_ref());
@@ -1762,6 +1774,64 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     until(
         || panel.is_mapped() && entry.text().as_str() == query && results.row_at_index(0).is_some(),
         "switching back restores the query",
+    );
+
+    let select_result = |query: &str, path: &std::path::Path| {
+        until(
+            || submit.is_sensitive(),
+            "search is ready for the next filter",
+        );
+        entry.set_text(query);
+        entry.emit_activate();
+        let expected = display_path(path);
+        until(
+            || {
+                results
+                    .row_at_index(0)
+                    .is_some_and(|row| row.tooltip_text().as_deref() == Some(expected.as_str()))
+            },
+            &format!("filtered result shows {expected} for {query}"),
+        );
+        assert!(results.row_at_index(1).is_none());
+        results.select_row(results.row_at_index(0).as_ref());
+    };
+    let selection = || {
+        let buffer = reader.buffer();
+        buffer
+            .selection_bounds()
+            .map(|(start, end)| buffer.text(&start, &end, false))
+    };
+    select_result(r#"type:code "playlist-pos""#, &code);
+    collect.emit_clicked();
+    until(
+        || selection().as_deref() == Some("playlist-pos"),
+        "code hit highlights the original token",
+    );
+    assert!(!reader.is_editable() && reader.is_monospace());
+    assert!(!named("jwm-knowledge-edit-notes").is_visible());
+
+    select_result("type:log 链接失败", &log);
+    collect.emit_clicked();
+    until(
+        || body() == log_text && selection().as_deref() == Some(failure),
+        "CI text is opened and the original Chinese match is selected",
+    );
+    assert!(!named("jwm-knowledge-edit-vim").is_visible());
+    let capture: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    until(|| capture.is_sensitive(), "log evidence can be saved");
+    capture.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved log evidence is visible",
+    );
+    let docs = store.documents(space, Some(evidence)).unwrap();
+    let saved = docs.iter().find(|doc| doc.path == log).unwrap();
+    let excerpts = store.excerpts(space, &saved.id).unwrap();
+    assert_eq!(excerpts[0].anchor.quote(), failure);
+    select_result(
+        "type:log collection:Evidence status:unread has:annotation",
+        &log,
     );
     window.destroy();
 }

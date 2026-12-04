@@ -1314,6 +1314,27 @@ with `jwm-notes --notebook DEST` to use the original relative links and history.
 The export uses a private destination and checks that the original files stayed
 stable while it copied them.
 
+#### Search source types and saved reading records
+
+The source index includes common source-code files and UTF-8 build logs
+(`.log`, `.out`, `.err`, `stdout`, and `stderr`) under attached roots.
+Opening a match verifies the indexed source revision. Source code opens
+read-only and supports exact line citations. Logs open read-only and support
+selection excerpts with their original line endings.
+
+Combine ordinary words or quoted phrases with these filters in Knowledge search.
+
+| Filter | Example | Matches |
+| --- | --- | --- |
+| Source type | `type:code "playlist-pos"` | Indexed `note`, `pdf`, `code`, or `log` sources |
+| Collection | `collection:"接触约束"` | Sources already collected under this exact name in the current space |
+| Reading state | `status:unread` | Tracked sources in `unread` (inbox), `reading`, or `organized` state |
+| Saved annotation | `has:annotation` | Sources with any saved excerpt in the current space |
+
+A query can consist entirely of filters. Filtered searches use lexical
+retrieval. If saved reading records change between pages, refresh the results
+to continue in the new snapshot.
+
 #### Optional local semantic search
 
 Enter a query for ordinary lexical search. To combine lexical matches with

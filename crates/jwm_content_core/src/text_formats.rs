@@ -1,5 +1,3 @@
-//! Names eligible for bounded code and log text reads.
-
 //! Filename conventions for the bounded UTF-8 code and log readers.
 
 use std::path::Path;

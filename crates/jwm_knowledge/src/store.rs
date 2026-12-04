@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 const ROOT_REVISION_TRIGGERS: &str = "
@@ -231,6 +231,9 @@ pub(crate) use rename::RenameBinding;
 mod export;
 pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 
+mod search_metadata;
+pub use search_metadata::{SearchMetadataBinding, SearchMetadataFilter, SearchMetadataPredicate};
+
 #[cfg(feature = "text-index")]
 mod refresh_jobs;
 #[cfg(feature = "text-index")]
@@ -325,6 +328,9 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("index-refresh-jobs.sql"))?;
+        }
+        if version < 7 {
+            tx.execute_batch(search_metadata::SCHEMA_V7)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

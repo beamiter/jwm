@@ -180,6 +180,7 @@ pub struct SemanticCoverage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticStatus {
     Disabled,
+    FilteredLexical,
     NeedsIndex,
     Ready(SemanticCoverage),
     Unavailable,
@@ -483,6 +484,9 @@ impl<'a> SemanticIndex<'a> {
         let Some(provider) = provider.filter(|_| !query.trim().is_empty()) else {
             return fallback(SemanticStatus::Disabled);
         };
+        if super::query::parse(query)?.has_filters() {
+            return fallback(SemanticStatus::FilteredLexical);
+        }
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err(TextIndexError::InvalidPageSize);
         }
@@ -666,7 +670,8 @@ impl<'a> SemanticIndex<'a> {
     ) -> Result<Option<SemanticEvidence>, TextIndexError> {
         let source = self.0.confirm(store, space, hit, cancel)?;
         let (parts, _) = self.source_parts(hit, source, cancel)?;
-        let terms = research_terms(query);
+        let query = super::search_text(query)?;
+        let terms = research_terms(&query);
         let mut passages = Vec::new();
         for (page, text) in &parts {
             collect_passages(&mut passages, *page, text, MAX_DOCUMENT_CHUNKS);
