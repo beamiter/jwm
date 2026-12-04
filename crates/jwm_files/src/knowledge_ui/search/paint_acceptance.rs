@@ -218,6 +218,196 @@ fn native_knowledge_research_100k_warm_first_paint() {
     measure_first_paint(LARGE_DOCUMENTS, LARGE_MAX_P95);
 }
 
+#[test]
+#[ignore = "requires an isolated native display and XDG directories"]
+fn native_knowledge_warm_space_switch_and_excerpt_first_paint() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").expect("isolated XDG_STATE_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+    let fixture = Fixture(data.join(format!("knowledge-workflow-{}", std::process::id())));
+    let names = ["A Archive", "B Archive"];
+    let mut store = Store::from_environment().unwrap();
+    let index = TextIndex::from_environment().unwrap();
+    let cancel = Cancellation::default();
+    let body = "A previously verified waveform.\n\nAnother verified observation.\n";
+    let ranges = [2..30, 35..62];
+    let mut paths = Vec::new();
+    for (slot, name) in names.into_iter().enumerate() {
+        let space = store.create_space(name).unwrap();
+        let source = fixture.0.join(name);
+        fs::create_dir_all(&source).unwrap();
+        let relative = Path::new("Evidence.md");
+        let path = source.join(relative);
+        fs::write(&path, body).unwrap();
+        paths.push(display_path(&path));
+        if slot == 1 {
+            fs::write(source.join("Uncollected.txt"), "Second indexed file").unwrap();
+        }
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        let opened =
+            text_workspace::register_text(&mut store, space, &source, relative, &cancel).unwrap();
+        if slot == 0 {
+            for (counter, range) in ranges.iter().cloned().enumerate() {
+                text_workspace::capture_selection(
+                    &mut store,
+                    space,
+                    &opened,
+                    text_workspace::CaptureSelection {
+                        request_id: &format!("{:032x}", counter + 1),
+                        range,
+                        comment: "",
+                        markdown_hint: None,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let root = store.roots(space).unwrap().remove(0);
+        assert_eq!(
+            index
+                .rebuild(&store, space, &root, &cancel)
+                .unwrap()
+                .indexed,
+            slot + 1
+        );
+    }
+    drop(store);
+
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeWorkflowFirstPaint")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &fixture.0,
+        &fixture.0,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let find = |name| named(window.upcast_ref(), name).unwrap();
+    let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
+    let documents: gtk::ListBox = find("jwm-knowledge-documents").downcast().unwrap();
+    let query: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+    let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+    let excerpts: gtk::ListBox = find("jwm-knowledge-excerpts").downcast().unwrap();
+    let reader: gtk::TextView = find("jwm-knowledge-reader").downcast().unwrap();
+    wait_for_ready(|| window.is_mapped() && window.frame_clock().is_some());
+    let clock = window.frame_clock().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    wait_for_ready(|| documents.row_at_index(0).is_some());
+    query.set_text("waveform");
+    query.emit_activate();
+    wait_for_ready(|| scoped_first_result(&results, &paths[0]));
+
+    let mut switches = Vec::new();
+    for attempt in 0..WARMUPS + SAMPLES {
+        let slot = (attempt + 1) % names.len();
+        let ready = {
+            let results = results.clone();
+            let destination = paths[slot].clone();
+            move || scoped_first_result(&results, &destination)
+        };
+        let elapsed = measure_visible_frame(&clock, || spaces.set_active(Some(slot as u32)), ready);
+        if attempt >= WARMUPS {
+            switches.push(elapsed);
+        }
+    }
+    assert_eq!(spaces.active_text().as_deref(), Some(names[0]));
+    query.set_text("");
+    wait_for_ready(|| documents.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    wait_for_ready(|| excerpts.row_at_index(1).is_some());
+    let buffer = reader.buffer();
+    let tag = buffer.tag_table().lookup(super::super::QUOTE_TAG).unwrap();
+    let mut jumps = Vec::new();
+    for attempt in 0..WARMUPS + SAMPLES {
+        let row_number = attempt % ranges.len();
+        let row = excerpts.row_at_index(row_number as i32).unwrap();
+        let start = ranges[row_number].start as i32;
+        let end = ranges[row_number].end as i32;
+        let ready = {
+            let reader = reader.clone();
+            let buffer = buffer.clone();
+            let tag = tag.clone();
+            move || {
+                reader.is_mapped()
+                    && buffer.iter_at_offset(start).starts_tag(Some(&tag))
+                    && buffer.iter_at_offset(end).ends_tag(Some(&tag))
+            }
+        };
+        let elapsed = measure_visible_frame(
+            &clock,
+            || excerpts.emit_by_name::<()>("row-activated", &[&row]),
+            ready,
+        );
+        if attempt >= WARMUPS {
+            jumps.push(elapsed);
+        }
+    }
+    window.destroy();
+    for (action, samples, budget) in [
+        (
+            "indexed-space-switch",
+            &mut switches,
+            Duration::from_millis(200),
+        ),
+        (
+            "cached-excerpt-reopen",
+            &mut jumps,
+            Duration::from_millis(300),
+        ),
+    ] {
+        samples.sort_unstable();
+        let p95 = nearest_rank(samples, 95);
+        println!(
+            "knowledge-workflow-first-paint action={action} release={} warmups={WARMUPS} samples={SAMPLES} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            !cfg!(debug_assertions),
+            millis(nearest_rank(samples, 50)),
+            millis(p95),
+            millis(*samples.last().unwrap()),
+        );
+        if !cfg!(debug_assertions) {
+            assert!(p95 <= budget, "{action} P95 {p95:?} exceeded {budget:?}");
+        }
+    }
+}
+
+fn scoped_first_result(results: &gtk::ListBox, path: &str) -> bool {
+    results
+        .row_at_index(0)
+        .is_some_and(|row| row.is_mapped() && row.tooltip_text().as_deref() == Some(path))
+        && results.row_at_index(1).is_none()
+}
+
+fn measure_visible_frame(
+    clock: &gtk::gdk::FrameClock,
+    action: impl FnOnce(),
+    ready: impl Fn() -> bool + 'static,
+) -> Duration {
+    let start = Rc::new(Cell::new(Instant::now()));
+    let painted = Rc::new(Cell::new(None));
+    let handler = clock.connect_after_paint({
+        let start = start.clone();
+        let painted = painted.clone();
+        move |_| {
+            if painted.get().is_none() && ready() {
+                painted.set(Some(start.get().elapsed()));
+            }
+        }
+    });
+    start.set(Instant::now());
+    action();
+    wait_for_ready(|| painted.get().is_some());
+    clock.disconnect(handler);
+    painted.get().unwrap()
+}
+
 fn measure_first_paint(documents: usize, max_p95: Duration) {
     let check_viewport_tail = documents == LARGE_DOCUMENTS;
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));

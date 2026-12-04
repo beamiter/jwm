@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(40);
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -75,7 +77,7 @@ fn until(description: &str, mut ready: impl FnMut() -> bool) {
             Instant::now() < deadline,
             "content service timed out: {description}"
         );
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(OBSERVATION_INTERVAL);
     }
 }
 
@@ -162,6 +164,97 @@ fn service_reconciles_and_recovers_with_no_files_window_or_display() {
     store.revoke_root(space, &source).unwrap();
     assert!(index.index_revision(&store, space, &root).is_err());
     assert!(!has_hit("changed-while-service-down"));
+}
+
+#[test]
+#[ignore = "opt-in save-to-search latency measurement with a real headless daemon"]
+fn saved_lightweight_files_become_searchable_within_two_seconds_when_idle() {
+    const SAMPLES: usize = 32;
+    const MAX_P95: Duration = Duration::from_secs(2);
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    let source = fixture.0.join("research");
+    fs::create_dir(&source).unwrap();
+    let existing = source.join("note.md");
+    fs::write(&existing, "# Entry\ninitial timing fixture\n").unwrap();
+
+    let mut store = Store::at(&fixture.0.join("data/jwm/knowledge")).unwrap();
+    let space = store.create_space("Idle save acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let root = store.roots(space).unwrap().remove(0);
+    let index = TextIndex::at(&state.join("jwm/knowledge-content-index")).unwrap();
+    let cancel = Cancellation::default();
+    assert_eq!(
+        index
+            .rebuild(&store, space, &root, &cancel)
+            .unwrap()
+            .indexed,
+        1
+    );
+    let initial = index.index_revision(&store, space, &root).unwrap().unwrap();
+    let mut service = fixture.service(&state);
+    until("complete startup reconciliation before timing", || {
+        assert!(service.0.try_wait().unwrap().is_none(), "service exited");
+        index
+            .index_revision(&store, space, &root)
+            .is_ok_and(|revision| revision.is_some_and(|revision| revision != initial))
+            && store
+                .pending_index_refreshes(space)
+                .is_ok_and(|jobs| jobs.is_empty())
+    });
+
+    let mut timings = Vec::with_capacity(SAMPLES);
+    for sample in 0..SAMPLES {
+        // Let the service return to its idle interval, then spread saves
+        // across different phases of that interval, reproducibly.
+        let delay_ms = 270 + (173 + sample as u64 * 419) % 1000;
+        thread::sleep(Duration::from_millis(delay_ms));
+        let query = format!("idle-save-marker-{sample:02}");
+        let body = format!("# Lightweight source\n{query}\n");
+        let saved_path = match sample % 3 {
+            0 => {
+                let path = source.join(format!("created-{sample:02}.txt"));
+                fs::write(&path, &body).unwrap();
+                path
+            }
+            1 => {
+                fs::write(&existing, &body).unwrap();
+                existing.clone()
+            }
+            _ => {
+                let temporary = source.join(".note-save.tmp");
+                fs::write(&temporary, &body).unwrap();
+                fs::rename(temporary, &existing).unwrap();
+                existing.clone()
+            }
+        };
+        let saved = Instant::now();
+        until(&query, || {
+            assert!(service.0.try_wait().unwrap().is_none(), "service exited");
+            index
+                .search(&store, space, &query, &cancel)
+                .is_ok_and(|search| search.hits.len() == 1 && search.hits[0].path() == saved_path)
+        });
+        timings.push(saved.elapsed());
+    }
+
+    timings.sort_unstable();
+    let percentile = |percentage: usize| timings[(SAMPLES * percentage).div_ceil(100) - 1];
+    let milliseconds = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    let p95 = percentile(95);
+    eprintln!(
+        "knowledge-save-to-search backend=headless release={} samples={SAMPLES} poll_ms={} \
+         p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        !cfg!(debug_assertions),
+        OBSERVATION_INTERVAL.as_millis(),
+        milliseconds(percentile(50)),
+        milliseconds(p95),
+        milliseconds(*timings.last().unwrap()),
+    );
+    assert!(
+        p95 <= MAX_P95,
+        "save-to-search P95 {p95:?} exceeded {MAX_P95:?}"
+    );
 }
 
 #[test]

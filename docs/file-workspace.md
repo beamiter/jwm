@@ -1317,6 +1317,23 @@ renames, and deletion.
 For the smaller GTK fixture, use the test name
 `knowledge_ui::search::paint_acceptance::native_knowledge_research_10k_warm_first_paint`.
 
+Use the same private display command with
+`knowledge_ui::search::paint_acceptance::native_knowledge_warm_space_switch_and_excerpt_first_paint`
+to measure the first paint after switching to an indexed space and restoring the
+active query, or activating a saved excerpt whose source is warm. The release
+test checks P95 budgets of 200 ms for the space switch and 300 ms for the excerpt
+hop.
+
+Measure idle save-to-search latency separately with the actual background
+service. This test starts the daemon without a display and measures 32 new,
+in-place, and atomic-replacement saves until the updated file appears in search.
+
+```sh
+cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
+  --test content_service saved_lightweight_files_become_searchable_within_two_seconds_when_idle \
+  -- --exact --ignored --nocapture
+```
+
 #### PDF pages
 
 Use the same **加入集合…** action to collect a local PDF in the active knowledge
