@@ -5,7 +5,7 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
-    markdown, pdf_workspace,
+    image_workspace, markdown, pdf_workspace,
     store::{CollectionId, Document, Excerpt, Root, SavedExcerpt, SpaceId, Store},
     text_workspace::{self, CaptureSelection, OpenText},
 };
@@ -19,6 +19,7 @@ use std::{
 
 mod backlinks;
 mod excerpt_clipboard;
+mod image;
 mod incoming_anchor;
 mod notes;
 mod pdf;
@@ -102,6 +103,7 @@ pub(super) struct View {
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
     pdf: pdf::Pane,
+    image: image::Pane,
     editors: notes::Editors,
     backlinks: backlinks::Pane,
     title: gtk::Label,
@@ -202,6 +204,7 @@ impl View {
             .build();
         reader_stack.add_named(&scroll(&reader), Some("text"));
         let pdf = pdf::Pane::new(&reader_stack);
+        let image = image::Pane::new(&reader_stack);
         reader_column.append(&reader_stack);
         let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
         capture.set_widget_name("jwm-knowledge-capture");
@@ -259,6 +262,7 @@ impl View {
             reader_stack,
             reader,
             pdf,
+            image,
             editors,
             backlinks,
             title,
@@ -279,6 +283,7 @@ impl View {
         view.connect(window, files.selection);
         view.search.connect(&view);
         view.pdf.connect(&view);
+        view.image.connect(&view);
         view.editors.connect(&view);
         view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
@@ -376,6 +381,7 @@ impl View {
                 match excerpt {
                     Some(SavedExcerpt::Text(excerpt)) => view.reopen(excerpt),
                     Some(SavedExcerpt::Pdf(excerpt)) => view.reopen_pdf(excerpt),
+                    Some(SavedExcerpt::Image(excerpt)) => view.reopen_image(excerpt),
                     None => {}
                 }
             }
@@ -603,12 +609,18 @@ impl View {
         self.create_collection.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         let show_pdf = self.is_pdf();
+        let show_image = self.is_image();
         self.pdf.sync_controls(idle && show_pdf);
-        self.editors
-            .sync_controls(!show_pdf && self.open.borrow().is_some(), idle);
-        self.excerpt_clipboard.sync_controls(&self.excerpts, idle);
+        self.image.sync_controls(idle && show_image);
+        self.editors.sync_controls(
+            !show_pdf && !show_image && self.open.borrow().is_some(),
+            idle,
+        );
+        self.excerpt_clipboard.sync_controls(self, idle);
         let has_selection = if show_pdf {
             self.pdf.has_selection()
+        } else if show_image {
+            self.image.has_selection()
         } else {
             self.reader.buffer().has_selection() && self.open.borrow().is_some()
         };
@@ -675,6 +687,7 @@ impl View {
                         .as_ref()
                         .is_none_or(|open| open.document_id() != id)
                         && !view.pdf.displays_document(id)
+                        && !view.image.displays_document(id)
                 });
                 if stale {
                     view.open_document(state.document, state.query.submitted);
@@ -876,6 +889,21 @@ impl View {
                         )
                         .map_err(pdf::error)?;
                         Ok(Some(open.document_id().to_owned()))
+                    } else if image_workspace::supports_image(relative) {
+                        let open = image_workspace::register_expected_image(
+                            &mut store,
+                            space,
+                            &root.path,
+                            relative,
+                            identity,
+                            image_workspace::CollectImage {
+                                collection,
+                                size: image::SIZE,
+                            },
+                            &cancel,
+                        )
+                        .map_err(image::error)?;
+                        Ok(Some(open.document_id().to_owned()))
                     } else {
                         let open = text_workspace::register_expected_text(
                             &mut store, space, &root.path, relative, identity, collection, &cancel,
@@ -910,6 +938,7 @@ impl View {
         self.open.take();
         self.editors.sync_controls(false, false);
         self.pdf.clear();
+        self.image.clear();
         self.reader_stack.set_visible_child_name("text");
         self.comment.set_text("");
         self.reader.buffer().set_text("");
@@ -944,6 +973,10 @@ impl View {
                 state.pdf_page.unwrap_or(1),
                 restore_search,
             );
+            return;
+        }
+        if image_workspace::supports_image(&path) {
+            self.open_image_document(space, document, &path, restore_search);
             return;
         }
         let Some(hold) = self.hold_document(&document) else {
@@ -998,6 +1031,16 @@ impl View {
                     &excerpt.comment,
                     Some(u64::from(excerpt.anchor.page_index()) + 1),
                 ),
+                SavedExcerpt::Image(excerpt) => {
+                    let position = image::describe(excerpt.anchor);
+                    let caption = if excerpt.comment.is_empty() {
+                        position
+                    } else {
+                        format!("{} · {position}", excerpt.comment)
+                    };
+                    self.excerpts.append(&list_row(&caption));
+                    continue;
+                }
             };
             let quote = quote.lines().next().unwrap_or_default();
             let caption = if comment.is_empty() {
@@ -1013,7 +1056,7 @@ impl View {
         }
         self.saved_excerpts.replace(excerpts);
         self.excerpt_clipboard
-            .sync_controls(&self.excerpts, self.pending.borrow().is_none());
+            .sync_controls(self, self.pending.borrow().is_none());
     }
 
     fn capture_selection(self: &Rc<Self>) {
@@ -1025,6 +1068,10 @@ impl View {
         };
         if self.is_pdf() {
             self.capture_pdf(space);
+            return;
+        }
+        if self.is_image() {
+            self.capture_image(space);
             return;
         }
         let Some(open) = self.open.borrow().clone() else {
@@ -1143,6 +1190,10 @@ impl View {
         self.reader_stack.visible_child_name().as_deref() == Some("pdf")
     }
 
+    fn is_image(&self) -> bool {
+        self.reader_stack.visible_child_name().as_deref() == Some("image")
+    }
+
     fn highlight(&self, text: &str, range: TextRange, status: &str) {
         let Some(range) = range.as_range() else {
             return;
@@ -1170,7 +1221,9 @@ impl Drop for View {
 
 pub(super) fn supports_source(name: &OsStr) -> bool {
     let path = Path::new(name);
-    text_workspace::supports_text(path) || pdf::supports(path)
+    text_workspace::supports_text(path)
+        || pdf::supports(path)
+        || image_workspace::supports_image(path)
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {

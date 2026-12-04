@@ -40,6 +40,173 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 }
 
 #[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
+    use jwm_knowledge::{image_anchors::ImageSelection, markdown};
+
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-image-acceptance-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let image = source.join("Microscope.jpg");
+    fs::write(
+        &image,
+        include_bytes!("../../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
+    )
+    .unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Image evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ImageAnchorAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &source, &[], &copy_buffer);
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let file_selection = find(widget, &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let title = crate::browser_title(source.as_os_str());
+    until(
+        || file_selection.n_items() == 1 && window.title().as_deref() == Some(title.as_str()),
+        "selected image listed in Files",
+    );
+    assert!(file_selection.select_item(0, true));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-add-file", None).unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    until(
+        || add.is_mapped() && add.is_sensitive(),
+        "image can be collected",
+    );
+    add.emit_clicked();
+    let picture: gtk::Picture = named("jwm-knowledge-image-picture").downcast().unwrap();
+    let overlay: gtk::DrawingArea = named("jwm-knowledge-image-overlay").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    until(
+        || picture.paintable().is_some() && overlay.is_mapped() && overlay.height() >= 64,
+        "EXIF-oriented image painted in the reader",
+    );
+    let texture = picture
+        .paintable()
+        .unwrap()
+        .downcast::<gtk::gdk::Texture>()
+        .unwrap();
+    assert_eq!((texture.width(), texture.height()), (32, 64));
+
+    let controllers = overlay.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+    let width = f64::from(overlay.width());
+    let height = f64::from(overlay.height());
+    let scale = (width / 32.0).min(height / 64.0);
+    let left = (width - 32.0 * scale) / 2.0;
+    let top = (height - 64.0 * scale) / 2.0;
+    let x = left + 4.25 * scale;
+    let y = top + 8.25 * scale;
+    let dx = 7.5 * scale;
+    let dy = 7.5 * scale;
+    drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+    drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+    drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+    until(|| save.is_sensitive(), "a region can be saved");
+
+    let comment = find(widget, &|entry: &gtk::Entry| {
+        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
+    })
+    .unwrap();
+    comment.set_text("Calibration mark");
+    save.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved image excerpt listed",
+    );
+    let document = &store.documents(space, None).unwrap()[0].id;
+    let records = store.image_excerpts(space, document).unwrap();
+    let [excerpt] = records.as_slice() else {
+        panic!("expected one image excerpt")
+    };
+    let ImageSelection::Region(region) = excerpt.anchor.selection() else {
+        panic!("expected an image region")
+    };
+    assert_eq!(region.bounds(), (4, 8, 12, 16));
+    assert_eq!(excerpt.anchor.frame().dimensions(), (32, 64));
+    assert_eq!(excerpt.comment, "Calibration mark");
+
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    let rich: gtk::Button = named("jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    let plain: gtk::Button = named("jwm-knowledge-copy-excerpt-text").downcast().unwrap();
+    assert!(!plain.is_sensitive());
+    until(|| rich.is_sensitive(), "image citation can be copied");
+    let clipboard = window.clipboard();
+    clipboard.set_text("");
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "image citation copied");
+    let copied = Rc::new(RefCell::new(None));
+    let callback = copied.clone();
+    clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+        callback.replace(result.unwrap().map(|value| value.to_string()));
+    });
+    until(|| copied.borrow().is_some(), "native clipboard readback");
+    let citation = copied.take().unwrap();
+    assert!(citation.contains("Calibration mark"));
+    assert!(citation.contains("Microscope.jpg"));
+    assert!(citation.contains(&markdown::excerpt_reference(&excerpt.id).unwrap()));
+
+    let existing = app.windows();
+    crate::open_window_for_anchor(&app, &source, &[], &copy_buffer, excerpt.id.clone());
+    let linked = app
+        .windows()
+        .into_iter()
+        .find(|window| !existing.contains(window))
+        .unwrap();
+    let reopened = find(linked.upcast_ref(), &|picture: &gtk::Picture| {
+        picture.widget_name() == "jwm-knowledge-image-picture"
+    })
+    .unwrap();
+    let status = find(linked.upcast_ref(), &|label: &gtk::Label| {
+        label.widget_name() == "jwm-knowledge-status"
+    })
+    .unwrap();
+    until(
+        || {
+            reopened.is_mapped()
+                && reopened.paintable().is_some()
+                && status.text() == "已定位图片摘录原文。"
+        },
+        "the citation reopens the verified image",
+    );
+    for window in app.windows() {
+        window.destroy();
+    }
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
 #[ignore = "requires Poppler and an isolated native display and XDG data directory"]
 fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     use std::os::unix::fs::MetadataExt;

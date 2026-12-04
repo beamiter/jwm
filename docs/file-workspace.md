@@ -1174,7 +1174,7 @@ the current result.
 The [filename-search benchmark](file-workspace-search-benchmark.md) includes
 both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.
 
-### Text knowledge workspace
+### Knowledge workspace
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
@@ -1191,6 +1191,14 @@ returns to the tab's directory view and selection.
    comment stay in the excerpt when the source is missing, replaced, or ambiguous.
 
 The reader handles complete UTF-8 Markdown and plain-text files up to 8 MiB.
+It also opens PDFs and static PNG and JPEG files collected from an attached
+source. Drag across an image to select a rectangular region, or choose
+**选择整图**. Add an optional comment and choose **保存选区摘录**. A region's
+pixel coordinates refer to the full, orientation-corrected image even when it
+is scaled on screen. Files highlights the saved area when it can verify the
+captured revision. The saved citation and comment remain available if the
+image changed or is offline.
+
 Spaces, source references, collections, and excerpts are stored in
 `$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
 `~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
@@ -1241,16 +1249,18 @@ and a local Vim installation. Both launches check that the displayed revision
 is still current. Use **重新读取原文** after external edits. Vim handles subsequent
 saves using its normal editor behavior.
 
-Select a saved excerpt and choose **复制文本** for the captured text, or
-**复制带来源的摘录** for Markdown with the quotation, optional comment, captured
-filename, location, and a stable excerpt reference. The saved quotation and
-citation can be copied while the source is offline. Double-click an excerpt
-in Files to resolve its location against the current source.
+Select a text or PDF excerpt and choose **复制文本** for the captured text.
+For any saved excerpt, **复制带来源的摘录** copies Markdown with the captured
+filename, location, optional comment, and a stable excerpt reference. Text
+and PDF citations also include the original quotation. Saved content can be
+copied while the source is offline. Double-click an excerpt in Files to resolve
+its location against the current source.
 
 In Notes, put the caret on a pasted excerpt link and use **打开链接** or
 `Ctrl+Enter`. From Vim, pass the link destination to `jwm-files --open-anchor`
 as one argument. Files opens the excerpt's owning space on the current display
-and verifies the original source before highlighting the saved text or PDF page.
+and verifies the original source before highlighting the saved text, PDF page,
+or image region.
 
 After pasting a citation into a Markdown note, save the note in an attached
 source directory and update that directory's index. Select the cited document

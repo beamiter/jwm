@@ -1,6 +1,6 @@
 //! Explicit clipboard actions for captured excerpts.
 
-use super::{Job, SavedExcerpt, View, error_text};
+use super::{Job, SavedExcerpt, View, error_text, image};
 use gtk4::{self as gtk, gdk, prelude::*};
 use jwm_knowledge::markdown;
 use std::{fmt::Write as _, path::Path, rc::Rc};
@@ -36,18 +36,24 @@ impl Actions {
             });
         }
         let weak = Rc::downgrade(view);
-        view.excerpts.connect_row_selected(move |list, _| {
+        view.excerpts.connect_row_selected(move |_, _| {
             if let Some(view) = weak.upgrade() {
                 view.excerpt_clipboard
-                    .sync_controls(list, view.pending.borrow().is_none());
+                    .sync_controls(&view, view.pending.borrow().is_none());
             }
         });
     }
 
-    pub(super) fn sync_controls(&self, list: &gtk::ListBox, idle: bool) {
+    pub(super) fn sync_controls(&self, view: &View, idle: bool) {
+        let list = &view.excerpts;
         self.row.set_visible(list.row_at_index(0).is_some());
-        self.row
-            .set_sensitive(idle && list.selected_row().is_some());
+        let excerpts = view.saved_excerpts.borrow();
+        let selected = list
+            .selected_row()
+            .and_then(|row| excerpts.get(row.index() as usize));
+        self.row.set_sensitive(idle && selected.is_some());
+        self.text
+            .set_sensitive(selected.is_some_and(|excerpt| !excerpt.quote().is_empty()));
     }
 }
 
@@ -71,7 +77,9 @@ impl View {
             return;
         };
         if !with_source {
-            clipboard.set_text(excerpt.quote());
+            if !excerpt.quote().is_empty() {
+                clipboard.set_text(excerpt.quote());
+            }
             return;
         }
         let excerpt = excerpt.clone();
@@ -100,39 +108,45 @@ impl View {
 }
 
 fn citation(excerpt: &SavedExcerpt, path: &Path) -> Option<String> {
-    let (id, comment, range, page) = match excerpt {
+    let (comment, location) = match excerpt {
         SavedExcerpt::Text(excerpt) => {
-            (&excerpt.id, &excerpt.comment, excerpt.anchor.range(), None)
+            let range = excerpt.anchor.range().as_range()?;
+            (
+                &excerpt.comment,
+                format!(
+                    "UTF-8 字节 {}–{}（从 0 开始，左闭右开）",
+                    range.start, range.end
+                ),
+            )
         }
         SavedExcerpt::Pdf(excerpt) => (
-            &excerpt.id,
             &excerpt.comment,
-            excerpt.anchor.range(),
-            Some(u64::from(excerpt.anchor.page_index()) + 1),
+            format!(
+                "PDF 第 {} 页（物理页码）",
+                u64::from(excerpt.anchor.page_index()) + 1
+            ),
         ),
+        SavedExcerpt::Image(excerpt) => (&excerpt.comment, image::describe(excerpt.anchor)),
     };
-    let reference = markdown::excerpt_reference(id)?;
+    let reference = markdown::excerpt_reference(excerpt.id())?;
     let mut result = String::new();
-    literal_block(&mut result, excerpt.quote());
+    if !excerpt.quote().is_empty() {
+        literal_block(&mut result, excerpt.quote());
+    }
     if !comment.is_empty() {
-        result.push_str("\n\n评论：\n\n");
+        if !result.is_empty() {
+            result.push_str("\n\n");
+        }
+        result.push_str("评论：\n\n");
         literal_block(&mut result, comment);
     }
-    result.push_str("\n\n原始来源：");
+    if !result.is_empty() {
+        result.push_str("\n\n");
+    }
+    result.push_str("原始来源：");
     let name = path.file_name()?.to_string_lossy();
     markdown_name(&mut result, &name);
-    if let Some(page) = page {
-        write!(&mut result, " · PDF 第 {page} 页（物理页码）").ok()?;
-    } else {
-        let range = range.as_range()?;
-        write!(
-            &mut result,
-            " · UTF-8 字节 {}–{}（从 0 开始，左闭右开）",
-            range.start, range.end
-        )
-        .ok()?;
-    }
-    writeln!(&mut result, " · {reference}").ok()?;
+    writeln!(&mut result, " · {location} · {reference}").ok()?;
     Some(result)
 }
 

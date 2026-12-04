@@ -1,10 +1,11 @@
 //! A one-shot receipt for a user-activated, durable citation.
 
 use super::{
-    Catalog, Job, SavedExcerpt, TabState, View, display_path, error_text, pdf, read_catalog,
+    Catalog, Job, SavedExcerpt, TabState, View, display_path, error_text, image, pdf, read_catalog,
 };
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
+    image_workspace::{self, ReopenedImageExcerpt},
     pdf_workspace::{self, ReopenedPdfExcerpt},
     store::{LocatedExcerpt, Store},
     text_workspace::{self, ReopenedExcerpt},
@@ -34,6 +35,7 @@ struct Receipt {
 enum Reopened {
     Text(ReopenedExcerpt),
     Pdf(Box<ReopenedPdfExcerpt>),
+    Image(ReopenedImageExcerpt),
 }
 
 impl View {
@@ -66,9 +68,12 @@ impl View {
         self.catalog.replace(catalog);
         self.render_catalog(&state);
         self.title.set_text(&display_path(&target.path));
-        if matches!(&target.excerpt, SavedExcerpt::Pdf(_)) {
-            self.reader_stack.set_visible_child_name("pdf");
-        }
+        self.reader_stack
+            .set_visible_child_name(match &target.excerpt {
+                SavedExcerpt::Text(_) => "text",
+                SavedExcerpt::Pdf(_) => "pdf",
+                SavedExcerpt::Image(_) => "image",
+            });
         self.show_saved_excerpts(rows);
         self.excerpts
             .select_row(self.excerpts.row_at_index(selected).as_ref());
@@ -90,6 +95,7 @@ impl View {
                     match reopened {
                         Reopened::Text(reopened) => view.display_reopened_text(reopened),
                         Reopened::Pdf(reopened) => view.display_reopened_pdf(Ok(*reopened)),
+                        Reopened::Image(reopened) => view.display_reopened_image(reopened),
                     }
                 }
             },
@@ -126,6 +132,12 @@ fn prepare_receipt(store: &Store, id: &str) -> Result<Receipt, String> {
             .map_err(error_text)?
             .into_iter()
             .map(SavedExcerpt::Pdf)
+            .collect(),
+        SavedExcerpt::Image(_) => store
+            .image_excerpts(target.space, &target.document)
+            .map_err(error_text)?
+            .into_iter()
+            .map(SavedExcerpt::Image)
             .collect(),
     };
     let selected = rows.iter().position(|row| row == &target.excerpt);
@@ -177,6 +189,19 @@ fn reopen(
                 return Err(CHANGED.into());
             }
             Reopened::Pdf(Box::new(result))
+        }
+        SavedExcerpt::Image(excerpt) => {
+            let result =
+                image_workspace::reopen_excerpt(store, target.space, excerpt, image::SIZE, cancel)
+                    .map_err(image::error)?;
+            if result
+                .source
+                .as_ref()
+                .is_some_and(|source| !accepts(source.path(), source.document_id()))
+            {
+                return Err(CHANGED.into());
+            }
+            Reopened::Image(result)
         }
     };
     cancel.check().map_err(error_text)?;
