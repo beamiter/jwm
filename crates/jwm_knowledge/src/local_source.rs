@@ -24,9 +24,11 @@ pub struct LocalIdentity {
 }
 
 impl LocalIdentity {
+    pub(crate) const KEY_BYTES: usize = 29;
+
     /// Encode exact identity evidence for storage, including birth-time availability.
-    pub fn key_bytes(self) -> [u8; 29] {
-        let mut bytes = [0; 29];
+    pub fn key_bytes(self) -> [u8; Self::KEY_BYTES] {
+        let mut bytes = [0; Self::KEY_BYTES];
         bytes[..8].copy_from_slice(&self.device.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.inode.to_le_bytes());
         if let Some((seconds, nanoseconds)) = self.birth_time {
@@ -37,7 +39,7 @@ impl LocalIdentity {
         bytes
     }
 
-    fn file_identity(self) -> FileIdentity {
+    pub(crate) fn file_identity(self) -> FileIdentity {
         FileIdentity {
             device: self.device,
             inode: self.inode,
@@ -210,6 +212,25 @@ pub fn read_text(
     read(root, expected_root, relative, None, max_bytes, cancel)
 }
 
+/// Verify that the name still refers to the file selected in the Files view.
+pub fn read_selected_text(
+    root: &Path,
+    expected_root: LocalIdentity,
+    relative: &Path,
+    expected_file: FileIdentity,
+    max_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<LocalText, LocalSourceError> {
+    read(
+        root,
+        expected_root,
+        relative,
+        Some(Binding::Selection(expected_file)),
+        max_bytes,
+        cancel,
+    )
+}
+
 /// Read a previously recorded source. Compare its identity and optional exact
 /// version with the path-only observation before opening a content descriptor.
 /// Require a version for persisted bindings that lack filesystem birth time.
@@ -226,7 +247,7 @@ pub fn read_bound_text(
         root,
         expected_root,
         relative,
-        Some(Binding {
+        Some(Binding::Saved {
             identity_key: expected_identity_key,
             version_key: expected_version_key,
         }),
@@ -235,9 +256,30 @@ pub fn read_bound_text(
     )
 }
 
-struct Binding<'a> {
-    identity_key: &'a [u8],
-    version_key: Option<&'a [u8]>,
+enum Binding<'a> {
+    Selection(FileIdentity),
+    Saved {
+        identity_key: &'a [u8],
+        version_key: Option<&'a [u8]>,
+    },
+}
+
+impl Binding<'_> {
+    fn matches(self, witness: &Witness) -> bool {
+        match self {
+            Self::Selection(expected) => expected == witness.identity.file_identity(),
+            Self::Saved {
+                identity_key,
+                version_key,
+            } => {
+                identity_key == witness.identity.key_bytes()
+                    && version_key.map_or_else(
+                        || witness.identity.birth_time.is_some(),
+                        |key| key == witness.version.cache_key_bytes(),
+                    )
+            }
+        }
+    }
 }
 
 fn read(
@@ -257,13 +299,7 @@ fn read(
         return Err(LocalSourceError::Changed);
     }
     let witness = observe(&held_root, relative)?;
-    if let Some(binding) = binding
-        && (binding.identity_key != witness.identity.key_bytes()
-            || binding.version_key.map_or_else(
-                || witness.identity.birth_time.is_none(),
-                |key| key != witness.version.cache_key_bytes(),
-            ))
-    {
+    if binding.is_some_and(|binding| !binding.matches(&witness)) {
         return Err(LocalSourceError::Changed);
     }
     if witness.version.byte_len() > max_bytes as u64 {

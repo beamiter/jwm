@@ -67,7 +67,10 @@ check_lane() {
         native-apps)
             cargo +stable fmt --manifest-path crates/jwm_apps/Cargo.toml -- --check
             cargo +stable clippy --locked --manifest-path crates/jwm_apps/Cargo.toml \
-                --target-dir target/native-apps --all-targets -- -D warnings ;;
+                --target-dir target/native-apps --all-targets -- -D warnings
+            cargo +stable fmt --manifest-path crates/jwm_knowledge/Cargo.toml -- --check
+            CARGO_PROFILE_DEV_DEBUG=0 cargo +stable clippy --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
+                --target-dir target/native-apps --all-targets --all-features -- -D warnings ;;
         demo-client)
             cargo +stable fmt --manifest-path video-demo/demo-client/Cargo.toml --all -- --check
             cargo +stable clippy --manifest-path video-demo/demo-client/Cargo.toml \

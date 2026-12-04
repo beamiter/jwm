@@ -130,6 +130,14 @@ impl Hit {
     pub fn path(&self) -> PathBuf {
         self.scope.root.path.join(&self.relative)
     }
+
+    pub fn root(&self) -> &Root {
+        &self.scope.root
+    }
+
+    pub fn relative_path(&self) -> &Path {
+        &self.relative
+    }
 }
 
 #[derive(Default, Debug)]
@@ -441,8 +449,68 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Result<Search> {
+        let (hits, has_more) = self.search_hits(query, kind, None)?;
+        let roots = self
+            .0
+            .prepare("SELECT path,identity FROM roots ORDER BY path")?
+            .query_map([], |row| {
+                Ok(Root {
+                    path: path(row, 0)?,
+                    identity: identity(bytes(row, 1)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Search {
+            hits,
+            has_more,
+            roots,
+        })
+    }
+
+    /// Search only the supplied, currently enabled roots. Reject a changed
+    /// root or authorization, and apply the scope before the result limit.
+    /// Use `confirm` before reading a hit. Run on a worker.
+    pub fn search_roots(&self, roots: &[Root], query: &str, kind: Option<Kind>) -> Result<Search> {
+        if roots.len() > MAX_ROOTS as usize {
+            return Err("At most eight content roots can be searched".into());
+        }
+        let mut scopes = Vec::<Scope>::new();
+        for root in roots {
+            if scopes.iter().any(|scope| scope.root == *root) {
+                continue;
+            }
+            let scope = self
+                .scope_at(&root.path)?
+                .filter(|scope| scope.root == *root)
+                .ok_or("Content root is not enabled for this identity")?;
+            validate_root(root)?;
+            scopes.push(scope);
+        }
+        let (hits, has_more) = self.search_hits(query, kind, Some(&scopes))?;
+        for scope in &scopes {
+            validate_root(&scope.root)?;
+            if self.scope_at(&scope.root.path)?.as_ref() != Some(scope) {
+                return Err("Content index authorization or generation changed".into());
+            }
+        }
+        Ok(Search {
+            hits,
+            has_more,
+            roots: scopes.into_iter().map(|scope| scope.root).collect(),
+        })
+    }
+
+    fn search_hits(
+        &self,
+        query: &str,
+        kind: Option<Kind>,
+        scopes: Option<&[Scope]>,
+    ) -> Result<(Vec<Hit>, bool)> {
         if query.len() > MAX_QUERY {
             return Err("Content query is longer than 256 bytes".into());
+        }
+        if scopes.is_some_and(|scopes| scopes.is_empty()) {
+            return Ok((Vec::new(), false));
         }
         let folded = query.to_lowercase();
         let mut long = Vec::new();
@@ -476,6 +544,19 @@ impl Store {
             sql.push_str(" AND d.kind=?");
             args.push(Value::Integer(kind as i64));
         }
+        if let Some(scopes) = scopes {
+            sql.push_str(" AND (r.id,r.incarnation,r.generation) IN (VALUES ");
+            for (position, scope) in scopes.iter().enumerate() {
+                if position > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?,?)");
+                args.push(Value::Integer(scope.id));
+                args.push(Value::Blob(scope.incarnation.to_vec()));
+                args.push(Value::Integer(scope.generation));
+            }
+            sql.push(')');
+        }
         sql.push_str(" ORDER BY r.path,d.relative LIMIT ?");
         args.push(Value::Integer((MAX_RESULTS + 1) as i64));
         let mut stmt = self.0.prepare(&sql)?;
@@ -495,21 +576,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = hits.len() > MAX_RESULTS;
         hits.truncate(MAX_RESULTS);
-        let roots = self
-            .0
-            .prepare("SELECT path,identity FROM roots ORDER BY path")?
-            .query_map([], |row| {
-                Ok(Root {
-                    path: path(row, 0)?,
-                    identity: identity(bytes(row, 1)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Search {
-            hits,
-            has_more,
-            roots,
-        })
+        Ok((hits, has_more))
     }
 
     /// Obtain an ordinary, version-checked source for a current search result.
@@ -566,9 +633,11 @@ mod tests {
     use super::*;
     use std::fs::{self, DirBuilder};
 
-    fn owned() -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("jwm-content-index-test-{}", std::process::id()));
+    fn owned(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "jwm-content-index-test-{}-{name}",
+            std::process::id()
+        ));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         path
     }
@@ -586,7 +655,7 @@ mod tests {
 
     #[test]
     fn explicit_roots_incremental_text_fts_revocation_and_identity_checks() {
-        let work = owned();
+        let work = owned("incremental");
         let first = work.join("one");
         let second = work.join("two");
         fs::create_dir_all(first.join("nested")).unwrap();
@@ -653,6 +722,111 @@ mod tests {
         assert!(index.search("quartz", None).unwrap().hits.is_empty());
         assert!(second_note.is_file());
         drop(reopened);
+        drop(index);
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn scoped_text_retrieval_keeps_the_selected_root_visible_past_global_limit() {
+        let work = owned("scoped");
+        let archive = work.join("a-archive");
+        let live = work.join("b-live");
+        fs::create_dir(&archive).unwrap();
+        fs::create_dir(&live).unwrap();
+        for item in 0..1_000 {
+            fs::write(
+                archive.join(format!("document-{item:04}.txt")),
+                format!("Archived jterm_core playlist-pos 短词 archive-reference-{item:04}\n"),
+            )
+            .unwrap();
+        }
+        let active_note = live.join("selected.md");
+        fs::write(&active_note, "# Selected\njterm_core playlist-pos 短词\n").unwrap();
+        fs::write(
+            live.join("other.md"),
+            "# Other\njtermXcore playlistXpos 短词\n",
+        )
+        .unwrap();
+        let archive = root(archive);
+        let live = root(live);
+        let selected = std::slice::from_ref(&live);
+        let mut index = Store::at(&work.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let query = "JTERM_CORE PLAYLIST-POS 短词";
+        assert!(index.search_roots(selected, query, None).is_err());
+        assert!(
+            index
+                .search_roots(&[], query, None)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        index.enable(&archive).unwrap();
+        index.enable(&live).unwrap();
+        let scan = index.rebuild(&archive, &cancel).unwrap();
+        assert_eq!((scan.indexed, scan.skipped), (1_000, 0));
+        assert_eq!(index.rebuild(&live, &cancel).unwrap().indexed, 2);
+
+        let global = index.search(query, Some(Kind::Note)).unwrap();
+        assert_eq!(global.hits.len(), MAX_RESULTS);
+        assert!(global.has_more);
+        assert!(global.hits.iter().all(|hit| hit.root() == &archive));
+
+        let scoped = index
+            .search_roots(selected, query, Some(Kind::Note))
+            .unwrap();
+        assert_eq!(scoped.roots, selected);
+        assert!(!scoped.has_more);
+        assert_eq!(scoped.hits.len(), 1);
+        let selected_hit = &scoped.hits[0];
+        assert_eq!(selected_hit.root(), &live);
+        assert_eq!(selected_hit.relative_path(), Path::new("selected.md"));
+        assert_eq!(selected_hit.path(), active_note);
+        assert!(index.confirm(selected_hit, &cancel).is_ok());
+        assert_eq!(
+            index
+                .search_roots(selected, "短词", None)
+                .unwrap()
+                .hits
+                .len(),
+            2
+        );
+        assert!(
+            index
+                .search_roots(selected, query, Some(Kind::Image))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        let both = [archive.clone(), live.clone()];
+        let tail = index
+            .search_roots(&both, "archive-reference-0999", None)
+            .unwrap();
+        assert_eq!(tail.roots, both);
+        assert_eq!(tail.hits.len(), 1);
+        assert_eq!(tail.hits[0].relative_path(), Path::new("document-0999.txt"));
+        assert!(index.confirm(&tail.hits[0], &cancel).is_ok());
+        assert!(
+            index
+                .search_roots(selected, "archive-reference-0999", None)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        fs::write(&active_note, "Revised text with different bytes\n").unwrap();
+        assert!(index.confirm(selected_hit, &cancel).is_err());
+        fs::rename(&live.path, work.join("previous-live")).unwrap();
+        fs::create_dir(&live.path).unwrap();
+        assert!(index.search_roots(selected, query, None).is_err());
+        assert!(index.search_roots(&both, query, None).is_err());
+        index.revoke(&archive).unwrap();
+        assert!(
+            index
+                .search_roots(std::slice::from_ref(&archive), query, None)
+                .is_err()
+        );
         drop(index);
         fs::remove_dir_all(work).unwrap();
     }

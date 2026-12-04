@@ -8,3 +8,5 @@ pub mod markdown;
 pub mod local_source;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub mod store;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub mod text_workspace;
