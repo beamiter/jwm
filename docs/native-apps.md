@@ -108,14 +108,14 @@ Document IDs travel with Markdown through renames, moves and version control.
 Targets must remain within the notebook root, including its subfolders. A copied
 note with the same ID creates an explicit ambiguity error. Remove the copied
 note’s ID footer and generate a fresh link for its new identity. Missing targets,
-malformed IDs and incomplete indexes produce errors. The explicit actions rebuild
-and persist `.jwm-knowledge-index.json`, bounded to 2048 notes, 32 MiB of text,
-8192 directory entries and 16 subfolder levels. Symlinks are excluded. The snapshot
-is derived data. Each action enumerates the current scope on a bounded background
-worker. The persisted snapshot reuses parsed IDs and links only for files whose
-device, inode, length, modification time and change time match. Changed, added,
-removed and moved notes are reconciled on the next action. Invalid JSON or older
-snapshots are rebuilt. One knowledge worker and one latest pending request are
+malformed IDs and incomplete indexes produce errors. The explicit actions use a
+private SQLite cache under `$XDG_CACHE_HOME/jwm/notes-knowledge` and leave any
+legacy notebook cache in place. The background worker supports notebooks such as
+the tested 10,000-note fixture, checks up to 250,000 directory entries and 32
+subfolder levels, and reads each eligible note up to 8 MiB. Symlinks are excluded.
+It reuses parsed IDs and links when the file version matches and reconciles
+changed, added, removed and moved notes on the next action. One knowledge worker
+and one latest pending request are
 allowed. Editing, navigation or closing cancels obsolete requests, and results
 are checked against the current document version and editor revision before
 changing navigation or the clipboard. Saves keep their existing ordered durability

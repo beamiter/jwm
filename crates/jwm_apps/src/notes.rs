@@ -486,6 +486,14 @@ enum KnowledgeAction {
     Follow { id: String, block: Option<String> },
     Backlinks(String),
 }
+impl KnowledgeAction {
+    fn lookup(&self) -> (&str, bool) {
+        match self {
+            Self::Copy { id, .. } | Self::Follow { id, .. } => (id, false),
+            Self::Backlinks(id) => (id, true),
+        }
+    }
+}
 struct KnowledgeRequest {
     action: KnowledgeAction,
     source: PathBuf,
@@ -1866,12 +1874,16 @@ impl Notes {
             query: self.search.text.clone(),
         };
         if self.search_wake.is_none() {
-            let index = if let Some(scope) = &self.notebook {
-                knowledge_index::Index::refresh_in(&self.directory, Some(scope), || false)?
-            } else {
-                knowledge_index::Index::rebuild(&self.directory)?
-            };
-            return self.apply_knowledge(request, index);
+            let (id, backlinks) = request.action.lookup();
+            let result = knowledge_index::Index::refresh(
+                &self.directory,
+                self.notebook.as_ref(),
+                &self.knowledge_cache_directory(),
+                id,
+                backlinks,
+                || false,
+            );
+            return self.finish_knowledge(request, result);
         }
         self.cancel_knowledge();
         self.knowledge_pending = Some(request);
@@ -1889,6 +1901,17 @@ impl Notes {
         }
     }
 
+    fn knowledge_cache_directory(&self) -> PathBuf {
+        #[cfg(test)]
+        {
+            self.search_test_cache.0.join("knowledge")
+        }
+        #[cfg(not(test))]
+        {
+            glib::user_cache_dir().join("jwm/notes-knowledge")
+        }
+    }
+
     fn start_knowledge(&mut self) {
         if self.knowledge_active.is_some() {
             return;
@@ -1901,16 +1924,27 @@ impl Notes {
         };
         let directory = self.directory.clone();
         let notebook = self.notebook.clone();
+        let cache = self.knowledge_cache_directory();
+        #[cfg(test)]
+        let cache_lease = self.search_test_cache.clone();
+        let (id, backlinks) = request.action.lookup();
+        let id = id.to_owned();
         let flag = Arc::new(AtomicBool::new(false));
         let cancelled = flag.clone();
         let (send, result) = mpsc::channel();
         match std::thread::Builder::new()
             .name("jwm-notes-knowledge".into())
             .spawn(move || {
-                let index =
-                    knowledge_index::Index::refresh_in(&directory, notebook.as_ref(), || {
-                        cancelled.load(Ordering::Relaxed)
-                    });
+                #[cfg(test)]
+                let _cache_lease = cache_lease;
+                let index = knowledge_index::Index::refresh(
+                    &directory,
+                    notebook.as_ref(),
+                    &cache,
+                    &id,
+                    backlinks,
+                    || cancelled.load(Ordering::Relaxed),
+                );
                 let _ = send.send(index);
                 wake();
             }) {
@@ -1944,8 +1978,8 @@ impl Notes {
             return Err("知识索引请求已过期，当前编辑内容已保留，请重试。".into());
         }
         match request.action {
-            KnowledgeAction::Copy { id, link } => {
-                if index.resolve(&id)? != request.source {
+            KnowledgeAction::Copy { link, .. } => {
+                if index.resolve(self.notebook.as_ref())? != request.source {
                     return Err("当前笔记的身份与索引不符。".into());
                 }
                 self.knowledge_clipboard = Some(link);
@@ -1965,27 +1999,44 @@ impl Notes {
                 self.knowledge_focus = Some(false);
             }
             KnowledgeAction::Backlinks(id) => {
-                index.resolve(&id)?;
+                index.resolve(self.notebook.as_ref())?;
                 self.cancel_scan();
                 self.search_active = None;
                 self.pending_search = None;
                 self.search = Editor::new(format!("[[id:{id}"));
                 self.backlinks_target = Some(id.clone());
                 self.advance_query();
-                self.publish_rows(index.backlinks(&id));
-                self.row_versions = index.backlink_versions(&id);
-                self.row_scope = Some(
-                    FileVersion::from(
-                        &std::fs::metadata(&self.directory).map_err(|e| e.to_string())?,
-                    )
-                    .identity(),
-                );
+                self.publish_rows(index.rows);
+                self.row_versions = index.versions;
+                self.row_scope = Some(index.root_identity);
                 self.list_scroll = 0.;
                 self.status = format!("{} 篇笔记链接到当前文档 · Ctrl+F 搜索", self.rows.len());
                 self.knowledge_focus = Some(true);
             }
         }
         Ok(())
+    }
+
+    fn finish_knowledge(
+        &mut self,
+        request: KnowledgeRequest,
+        result: Result<knowledge_index::Index, String>,
+    ) -> Result<(), String> {
+        let owns_backlinks = matches!(&request.action, KnowledgeAction::Backlinks(id)
+            if self.backlinks_target.as_ref() == Some(id))
+            && self.editor.revision == request.revision
+            && self.search.text == request.query
+            && self
+                .document
+                .as_ref()
+                .and_then(|document| document.file.path())
+                .as_ref()
+                == Some(&request.source);
+        let result = result.and_then(|index| self.apply_knowledge(request, index));
+        if owns_backlinks && result.is_err() {
+            self.publish_rows(Vec::new());
+        }
+        result
     }
 
     pub(crate) fn poll_knowledge(&mut self) -> bool {
@@ -1999,7 +2050,7 @@ impl Notes {
         };
         let active = self.knowledge_active.take().expect("knowledge worker");
         if !active.cancelled.load(Ordering::Relaxed)
-            && let Err(error) = result.and_then(|index| self.apply_knowledge(active.request, index))
+            && let Err(error) = self.finish_knowledge(active.request, result)
         {
             self.status = error;
         }
@@ -2587,26 +2638,21 @@ mod tests {
         .unwrap();
         restarted.refresh_notebook();
         assert_eq!(restarted.rows, vec![(source.clone(), "Source".into())]);
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join(".jwm-knowledge-index.json")).unwrap())
-                .unwrap();
-        assert_eq!(snapshot["entries"].as_array().unwrap().len(), 3);
+        assert!(!dir.join(".jwm-knowledge-index.json").exists());
+        let id = knowledge::document_id(&saved).unwrap().unwrap();
+        let cache = restarted.knowledge_cache_directory();
+        let refresh = || knowledge_index::Index::refresh(&dir, None, &cache, &id, true, || false);
         std::fs::copy(&moved, dir.join("duplicate.md")).unwrap();
-        assert!(
-            knowledge_index::Index::rebuild(&dir)
-                .err()
-                .unwrap()
-                .contains("重复")
-        );
+        assert!(refresh().err().unwrap().contains("重复"));
         std::fs::remove_file(dir.join("duplicate.md")).unwrap();
         std::os::unix::fs::symlink(&moved, dir.join("ignored.md")).unwrap();
-        knowledge_index::Index::rebuild(&dir).unwrap();
+        refresh().unwrap();
         std::fs::write(
             dir.join("malformed.md"),
             "<!-- jwm-document-id: invalid -->",
         )
         .unwrap();
-        assert!(knowledge_index::Index::rebuild(&dir).is_err());
+        assert!(refresh().is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2644,6 +2690,79 @@ mod tests {
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_knowledge_worker_resolves_ten_thousand_notes_and_refuses_distant_duplicate() {
+        use std::time::Duration;
+
+        fn finish(notes: &mut Notes, ready: &Receiver<()>) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while notes.knowledge_active.is_some() {
+                ready
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                notes.poll_knowledge();
+            }
+        }
+
+        let fixture = ScopedNotebookFixture::new();
+        let root = fixture.0.join("research");
+        std::fs::create_dir(&root).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let wiki = knowledge::link(id, None, "Research target");
+        for folder in 0..200 {
+            let path = root.join(format!("folder-{folder:03}"));
+            std::fs::create_dir(&path).unwrap();
+            for entry in 0..50 {
+                let path = path.join(format!("entry-{entry:02}.md"));
+                std::fs::write(path, "# Background note\n").unwrap();
+            }
+        }
+        let target = root.join("folder-000/entry-00.md");
+        let source = root.join("folder-199/entry-49.md");
+        std::fs::write(&target, knowledge::with_identity("Research target", id)).unwrap();
+        std::fs::write(&source, format!("Research source\n\n{wiki}")).unwrap();
+        let scope = NotebookScope::open(&root).unwrap();
+        let mut notes = Notes::new_scoped(scope, Some(source.clone()), None).unwrap();
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        notes.editor.cursor = notes.editor.text.find("[[id:").unwrap();
+        notes.editor.anchor = notes.editor.cursor;
+        notes.follow_knowledge_link().unwrap();
+        assert!(notes.knowledge_active.is_some());
+        finish(&mut notes, &ready);
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            target
+        );
+
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert_eq!(notes.rows, vec![(source.clone(), "Research source".into())]);
+        assert!(notes.row_versions.contains_key(&source));
+
+        let last = root.join("folder-200");
+        std::fs::create_dir(&last).unwrap();
+        let duplicate = last.join("distant-clone.md");
+        std::fs::copy(&target, &duplicate).unwrap();
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert!(notes.status.contains("重复"), "{}", notes.status);
+        assert!(notes.rows.is_empty());
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            target
+        );
+
+        std::fs::remove_file(duplicate).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert!(notes.rows.is_empty());
+        assert!(notes.status.starts_with("0 篇"), "{}", notes.status);
     }
 
     #[test]
