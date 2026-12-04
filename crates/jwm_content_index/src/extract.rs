@@ -1,4 +1,4 @@
-use super::Kind;
+use super::{Kind, TEXT_BODY_INDEX_BYTES};
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use jwm_file_core::{Cancellation, PreviewSource};
 use std::{
@@ -30,7 +30,7 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
         Kind::Note => source
             .read_text(cancel)
             .map(|value| {
-                let body = bounded(&value.text, 65536);
+                let body = bounded(&value.text, TEXT_BODY_INDEX_BYTES);
                 let title = body
                     .lines()
                     .map(str::trim)

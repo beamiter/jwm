@@ -10,6 +10,7 @@ publish = false
 
 [features]
 local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite", "dep:rustix", "dep:serde_json", "dep:sha2"]
+text-index = ["local", "dep:jwm_content_index"]
 
 [dependencies]
 jwm_markdown = { path = "../jwm_markdown" }
@@ -17,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 jwm_content_core = { path = "../jwm_content_core", optional = true }
+jwm_content_index = { path = "../jwm_content_index", optional = true }
 jwm_file_core = { path = "../jwm_file_core", optional = true }
 libc = { version = "0.2", optional = true }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"], optional = true }

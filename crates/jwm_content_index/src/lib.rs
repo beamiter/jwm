@@ -9,11 +9,13 @@ use jwm_file_core::{
     open_indexed_preview, visit_local_index,
 };
 use rusqlite::{
-    Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+    types::Value,
 };
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
+    io,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -27,8 +29,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 const MAX_ROOTS: i64 = 8;
 const MAX_DOCS: usize = 2048;
 const MAX_ROOT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RESULTS: usize = 120;
-const MAX_QUERY: usize = 256;
+pub const SEARCH_RESULT_LIMIT: usize = 120;
+pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
+pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
 const INDEX_LIMIT: WalkOptions = WalkOptions {
     entries: 8192,
     directories: 512,
@@ -207,6 +210,25 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(directory)?;
+        Self::open(directory, true)
+    }
+
+    /// Open a catalog only when it already exists.
+    pub fn open_existing(directory: &Path) -> Result<Option<Self>> {
+        match Self::open(directory, false) {
+            Ok(store) => Ok(Some(store)),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open(directory: &Path, create: bool) -> Result<Self> {
         let metadata = fs::symlink_metadata(directory)?;
         if !metadata.is_dir()
             || metadata.mode() & 0o077 != 0
@@ -218,7 +240,7 @@ impl Store {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -230,7 +252,14 @@ impl Store {
         {
             return Err("Content index database is not private".into());
         }
-        let conn = Connection::open(path)?;
+        let conn = if create {
+            Connection::open(path)?
+        } else {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        };
         conn.busy_timeout(Duration::from_millis(750))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
@@ -252,6 +281,13 @@ impl Store {
         Ok(self
             .scope_at(&root.path)?
             .is_some_and(|scope| scope.root == *root))
+    }
+
+    /// A rebuild has published a snapshot for this authorization, even if it is empty.
+    pub fn indexed(&self, root: &Root) -> Result<bool> {
+        Ok(self
+            .scope_at(&root.path)?
+            .is_some_and(|scope| scope.root == *root && scope.generation > 0))
     }
 
     /// The caller obtains the root from an explicit user consent action.
@@ -311,6 +347,28 @@ impl Store {
     /// stays queryable while extraction is in flight. Publish in one short
     /// transaction, guarded against a concurrent refresh, revoke or replacement.
     pub fn rebuild(&mut self, root: &Root, cancel: &Cancellation) -> Result<Scan> {
+        self.rebuild_scope(root, cancel, None, || Ok(()))
+    }
+
+    /// Publish only Markdown and plain-text documents in this catalog, if
+    /// the caller's authorization check succeeds just before commit.
+    /// Use a separate catalog if other file types also need to be indexed.
+    pub fn rebuild_text(
+        &mut self,
+        root: &Root,
+        cancel: &Cancellation,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<Scan> {
+        self.rebuild_scope(root, cancel, Some(Kind::Note), before_publish)
+    }
+
+    fn rebuild_scope(
+        &mut self,
+        root: &Root,
+        cancel: &Cancellation,
+        filter: Option<Kind>,
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<Scan> {
         let _permit = Permit::acquire()?;
         let snapshot = self
             .scope_at(&root.path)?
@@ -320,6 +378,7 @@ impl Store {
         let outcome = visit_local_index(&root.path, root.identity, INDEX_LIMIT, cancel, |entry| {
             if entry.kind == FileKind::Regular
                 && let Some(kind) = Kind::of_path(entry.relative)
+                && filter.is_none_or(|filter| kind == filter)
             {
                 observations.push((
                     entry.relative.to_path_buf(),
@@ -443,6 +502,8 @@ impl Store {
         )?;
         check_index_root(&root.path, root.identity)?;
         cancel.check()?;
+        before_publish()?;
+        cancel.check()?;
         tx.commit()?;
         summary.indexed = documents.len();
         Ok(summary)
@@ -506,7 +567,7 @@ impl Store {
         kind: Option<Kind>,
         scopes: Option<&[Scope]>,
     ) -> Result<(Vec<Hit>, bool)> {
-        if query.len() > MAX_QUERY {
+        if query.len() > SEARCH_QUERY_MAX_BYTES {
             return Err("Content query is longer than 256 bytes".into());
         }
         if scopes.is_some_and(|scopes| scopes.is_empty()) {
@@ -558,7 +619,7 @@ impl Store {
             sql.push(')');
         }
         sql.push_str(" ORDER BY r.path,d.relative LIMIT ?");
-        args.push(Value::Integer((MAX_RESULTS + 1) as i64));
+        args.push(Value::Integer((SEARCH_RESULT_LIMIT + 1) as i64));
         let mut stmt = self.0.prepare(&sql)?;
         let mut hits = stmt
             .query_map(params_from_iter(args), |row| {
@@ -574,8 +635,8 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = hits.len() > MAX_RESULTS;
-        hits.truncate(MAX_RESULTS);
+        let has_more = hits.len() > SEARCH_RESULT_LIMIT;
+        hits.truncate(SEARCH_RESULT_LIMIT);
         Ok((hits, has_more))
     }
 
@@ -763,12 +824,26 @@ mod tests {
         );
         index.enable(&archive).unwrap();
         index.enable(&live).unwrap();
+        assert!(!index.indexed(&live).unwrap());
+        assert!(
+            index
+                .rebuild_text(&live, &cancel, || Err("Knowledge root revoked".into()))
+                .is_err()
+        );
+        assert!(!index.indexed(&live).unwrap());
+        assert!(
+            index
+                .search_roots(selected, query, None)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
         let scan = index.rebuild(&archive, &cancel).unwrap();
         assert_eq!((scan.indexed, scan.skipped), (1_000, 0));
         assert_eq!(index.rebuild(&live, &cancel).unwrap().indexed, 2);
 
         let global = index.search(query, Some(Kind::Note)).unwrap();
-        assert_eq!(global.hits.len(), MAX_RESULTS);
+        assert_eq!(global.hits.len(), SEARCH_RESULT_LIMIT);
         assert!(global.has_more);
         assert!(global.hits.iter().all(|hit| hit.root() == &archive));
 
