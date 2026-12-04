@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod eva;
+pub(crate) mod knowledge;
 mod model;
 mod resume;
 mod service;

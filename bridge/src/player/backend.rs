@@ -14,8 +14,13 @@ use tokio::sync::oneshot;
 
 use super::cli::{MAX_FILES, MAX_INPUT_BYTES, Mode, Open};
 use super::eva;
+use super::knowledge::Invocation;
 use super::model::State;
 use std::collections::VecDeque;
+
+mod knowledge;
+pub(super) use knowledge::playback as knowledge_playback;
+
 type EvaReceipts = Arc<Mutex<VecDeque<Value>>>;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -337,27 +342,45 @@ struct Mpv {
 // Keep IPC away from stdin: graphics/device initialization in mpv can close
 // fd 0 and reuse it. Reserve a real descriptor before Command creates its exec
 // error pipe; never dup2 onto a fixed number in pre_exec.
-fn spawn_decoder(mut command: Command, child_socket: UnixStream) -> std::io::Result<Child> {
+fn duplicate_for_decoder(fd: i32) -> std::io::Result<OwnedFd> {
     // Always duplicate with CLOEXEC, including when a closed standard stream
     // caused socketpair to allocate fd 0, 1 or 2. Other concurrent execs must not
     // inherit this endpoint while we prepare the decoder.
-    let raw = unsafe { libc::fcntl(child_socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if raw == -1 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: fcntl returned a new descriptor owned only by this scope.
-    let ipc_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn spawn_decoder(
+    mut command: Command,
+    child_socket: UnixStream,
+    input: Option<&std::fs::File>,
+) -> std::io::Result<Child> {
+    let ipc_fd = duplicate_for_decoder(child_socket.as_raw_fd())?;
+    let media_fd = input
+        .map(|file| duplicate_for_decoder(file.as_raw_fd()))
+        .transpose()?;
+    let ipc_raw = ipc_fd.as_raw_fd();
+    let media_raw = media_fd.as_ref().map(AsRawFd::as_raw_fd);
     command
-        .arg(format!("--input-ipc-client=fd://{raw}"))
+        .arg(format!("--input-ipc-client=fd://{ipc_raw}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    // SAFETY: only async-signal-safe fcntl is called after fork. The owned fd
-    // remains live through spawn, and only the child's copy loses CLOEXEC.
+    if let Some(raw) = media_raw {
+        command.arg("--").arg(format!("fdclose://{raw}"));
+    }
+    // SAFETY: only async-signal-safe fcntl is called after fork. The owned fds
+    // remain live through spawn, and only the child's copies lose CLOEXEC.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
+            for fd in [Some(ipc_raw), media_raw].into_iter().flatten() {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -386,6 +409,16 @@ impl Mpv {
         headless: bool,
         resume: Option<super::resume::Store>,
     ) -> Result<Self, String> {
+        Self::spawn_with_input(state, mode, headless, resume, None)
+    }
+
+    fn spawn_with_input(
+        state: SharedState,
+        mode: Mode,
+        headless: bool,
+        resume: Option<super::resume::Store>,
+        knowledge: Option<&Invocation>,
+    ) -> Result<Self, String> {
         let (socket, child_socket) = UnixStream::pair().map_err(|e| e.to_string())?;
         socket
             .set_read_timeout(Some(Duration::from_millis(25)))
@@ -393,8 +426,11 @@ impl Mpv {
         socket
             .set_write_timeout(Some(COMMAND_TIMEOUT))
             .map_err(|e| e.to_string())?;
-        let ui =
-            super::ui::Script::create().map_err(|e| format!("cannot prepare player UI: {e}"))?;
+        let ui = knowledge
+            .is_none_or(|invocation| !invocation.inspect)
+            .then(super::ui::Script::create)
+            .transpose()
+            .map_err(|e| format!("cannot prepare player UI: {e}"))?;
         let mut command = Command::new("mpv");
         command.env_remove(eva::ENV);
         command.args([
@@ -427,7 +463,9 @@ impl Mpv {
         }
         // Keep JWM playback history independent of the user's mpv profile.
         command.args(["--resume-playback=no", "--save-position-on-quit=no"]);
-        command.arg(format!("--script={}", ui.path().display()));
+        if let Some(ui) = &ui {
+            command.arg(format!("--script={}", ui.path().display()));
+        }
         // Leave audio-display at mpv's version-specific default: old mpv
         // calls it `attachment`, newer mpv `embedded-first`. Both show art.
         command.arg(if mode == Mode::Music {
@@ -438,9 +476,22 @@ impl Mpv {
         if headless {
             command.args(["--ao=null", "--vo=null", "--force-window=no"]);
         }
-        let child = spawn_decoder(command, child_socket).map_err(|error| {
-            format!("cannot start mpv: {error}. Install the mpv package to enable playback.")
-        })?;
+        if let Some(invocation) = knowledge {
+            invocation.verify()?;
+            command.args([
+                "--pause=yes",
+                "--idle=no",
+                "--drag-and-drop=no",
+                "--autoload-files=no",
+                "--sub-auto=no",
+                "--audio-file-auto=no",
+            ]);
+            command.arg(format!("--force-media-title={}", invocation.title));
+        }
+        let child = spawn_decoder(command, child_socket, knowledge.map(|value| &value.input))
+            .map_err(|error| {
+                format!("cannot start mpv: {error}. Install the mpv package to enable playback.")
+            })?;
         Ok(Self {
             socket,
             child,
@@ -451,12 +502,12 @@ impl Mpv {
             refresh_position: false,
             load_refresh: LoadRefresh::default(),
             seek_pending: false,
-            _ui: Some(ui),
+            _ui: ui,
             eva_receipts: Arc::new(Mutex::new(VecDeque::new())),
             last_open_command_id: None,
             mode,
             resume,
-            allow_resume: !headless,
+            allow_resume: !headless && knowledge.is_none(),
         })
     }
 
@@ -1160,7 +1211,7 @@ ipc.sendall(b'{"error":"success"}\n')
         command
             .env("PARENT_LINK", parent_link)
             .env("CHILD_LINK", child_link);
-        let mut child = spawn_decoder(command, child_socket).unwrap();
+        let mut child = spawn_decoder(command, child_socket, None).unwrap();
         // The parent's endpoint is still CLOEXEC; only the child inherited IPC.
         assert_ne!(
             unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -1189,7 +1240,11 @@ ipc.sendall(b'{"error":"success"}\n')
         socket
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        let result = spawn_decoder(Command::new("/no/such/jwm-test-decoder"), child_socket);
+        let result = spawn_decoder(
+            Command::new("/no/such/jwm-test-decoder"),
+            child_socket,
+            None,
+        );
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0);
         assert_ne!(
