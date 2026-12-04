@@ -3,6 +3,7 @@
 pub mod anchors;
 pub mod blocks;
 pub mod markdown;
+pub mod notes_member;
 pub mod pdf_anchors;
 
 #[cfg(all(target_os = "linux", feature = "local"))]

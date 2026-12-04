@@ -113,12 +113,21 @@ impl NotebookScope {
         let mut digest = Sha256::new();
         digest.update(self.identity.0.to_le_bytes());
         digest.update(self.identity.1.to_le_bytes());
+        // Winit prefers a named Wayland display when XWayland is also present.
+        // The unused DISPLAY must not give an integrated launch a different host.
+        let wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|display| !display.is_empty());
+        let (backend, display) = match wayland {
+            Some(display) => ("wayland", Some(display.into())),
+            None => ("x11", std::env::var_os("DISPLAY")),
+        };
         for value in [
             Some(self.root.as_os_str().to_owned()),
             std::env::var_os("XDG_RUNTIME_DIR"),
             std::env::var_os("XDG_SESSION_ID"),
-            std::env::var_os("WAYLAND_DISPLAY"),
-            std::env::var_os("DISPLAY"),
+            Some(backend.into()),
+            display,
         ] {
             let bytes = value.as_deref().map_or_else(|| &[][..], OsStrExt::as_bytes);
             digest.update((bytes.len() as u64).to_le_bytes());

@@ -6,6 +6,7 @@ use crate::{
     notes_scope::NotebookScope,
 };
 use gio::prelude::*;
+use jwm_knowledge::notes_member::NotesMemberVersion;
 use std::{
     collections::HashMap,
     num::NonZeroU32,
@@ -75,10 +76,19 @@ pub(crate) fn run(
     notes: bool,
     mut paths: Vec<PathBuf>,
     notebook: Option<NotebookScope>,
+    verification: Option<NotesMemberVersion>,
 ) -> Result<(), Error> {
     let expected = if let (Some(scope), Some(path)) = (&notebook, paths.first_mut()) {
         *path = scope.member_path(path)?;
-        Some(Notes::scoped_member_version(scope, path)?.cache_key_bytes())
+        let version = Notes::scoped_member_version(scope, path)?.cache_key_bytes();
+        if verification
+            .is_some_and(|expected| expected.root != scope.identity() || expected.file != version)
+        {
+            return Err(
+                "The selected notebook or file changed. Refresh Files and open it again.".into(),
+            );
+        }
+        Some(version)
     } else {
         None
     };

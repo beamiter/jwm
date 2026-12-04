@@ -13,6 +13,7 @@ use crate::{
         self, FINGERPRINT_BYTES, LocalIdentity, LocalSourceError, LocalText, METADATA_BYTES,
     },
     markdown,
+    notes_member::NotesMemberVersion,
     store::{CollectionId, Excerpt, FileObservation, Root, SpaceId, Store, StoreError, VersionId},
 };
 use jwm_file_core::{Cancellation, FileIdentity};
@@ -130,6 +131,64 @@ pub struct CaptureSelection<'a> {
 pub struct ReopenedExcerpt {
     pub resolution: AnchorResolution,
     pub source: Option<OpenText>,
+}
+
+/// A checked notebook and member suitable for the native Notes launcher.
+#[derive(Debug)]
+pub struct NotesLaunch {
+    pub root: PathBuf,
+    pub file: PathBuf,
+    pub verification: NotesMemberVersion,
+}
+
+/// Authorize an explicit editor launch only for the revision still shown in Files.
+pub fn prepare_notes_launch(
+    store: &Store,
+    opened: &OpenText,
+    cancel: &Cancellation,
+) -> Result<NotesLaunch> {
+    let (path, identity, root) = saved_source(store, opened.space, opened.document_id())?;
+    if path != opened.path || !supports_text(&path) {
+        return Err(TextWorkspaceError::Unavailable(
+            SourceUnavailable::Unverified,
+        ));
+    }
+    let expected_root = verify_root(&root)?;
+    let relative = path
+        .strip_prefix(&root.path)
+        .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
+    let (identity_key, _) = local_source::split_source_key(&identity).ok_or(
+        TextWorkspaceError::Unavailable(SourceUnavailable::Unverified),
+    )?;
+    let expected = &opened.fingerprint[..METADATA_BYTES];
+    let pinned = local_source::pin(
+        &root.path,
+        expected_root,
+        relative,
+        Some(local_source::Binding::Saved {
+            identity_key,
+            version_key: Some(expected),
+        }),
+        MAX_TEXT_BYTES,
+        cancel,
+    )?;
+    pinned.verify(cancel)?;
+    let (current_path, current_key, current_root) =
+        saved_source(store, opened.space, opened.document_id())?;
+    if current_path != path || current_key != identity || current_root != root {
+        return Err(TextWorkspaceError::Unavailable(
+            SourceUnavailable::Unverified,
+        ));
+    }
+    let version = NotesMemberVersion {
+        root: (expected_root.device, expected_root.inode),
+        file: pinned.version().cache_key_bytes(),
+    };
+    Ok(NotesLaunch {
+        root: root.path.clone(),
+        file: path,
+        verification: version,
+    })
 }
 
 /// Attaches a directory after the user explicitly selects it for this space.
@@ -261,21 +320,8 @@ pub fn open_text(
     document_id: &str,
     cancel: &Cancellation,
 ) -> Result<OpenText> {
-    let (path, identity) =
-        store
-            .document_binding(space, document_id)?
-            .ok_or(TextWorkspaceError::Unavailable(
-                SourceUnavailable::Unverified,
-            ))?;
+    let (path, identity, root) = saved_source(store, space, document_id)?;
     require_text(&path)?;
-    let root = store
-        .roots(space)?
-        .into_iter()
-        .filter(|root| path.starts_with(&root.path))
-        .max_by_key(|root| root.path.components().count())
-        .ok_or(TextWorkspaceError::Unavailable(
-            SourceUnavailable::Unverified,
-        ))?;
     let relative = path
         .strip_prefix(&root.path)
         .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
@@ -307,6 +353,24 @@ pub fn open_text(
     }
     let version = store.register_document_version(space, document_id, verified.observation())?;
     Ok(verified.into_open(space, document_id.to_owned(), version))
+}
+
+fn saved_source(
+    store: &Store,
+    space: SpaceId,
+    document_id: &str,
+) -> Result<(PathBuf, Vec<u8>, Root)> {
+    let unavailable = || TextWorkspaceError::Unavailable(SourceUnavailable::Unverified);
+    let (path, identity) = store
+        .document_binding(space, document_id)?
+        .ok_or_else(&unavailable)?;
+    let root = store
+        .roots(space)?
+        .into_iter()
+        .filter(|root| path.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count())
+        .ok_or_else(unavailable)?;
+    Ok((path, identity, root))
 }
 
 /// Captures exactly what was selected in the retained displayed version.
@@ -541,6 +605,33 @@ mod tests {
             device: metadata.dev(),
             inode: metadata.ino(),
         }
+    }
+
+    #[test]
+    fn notes_launch_rejects_stale_displayed_content_and_revoked_roots() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let file = root.join("research.md");
+        fs::write(&file, "# Observed result\n").unwrap();
+        let mut store = fixture.store();
+        let space = store.create_space("Research").unwrap();
+        let cancel = Cancellation::default();
+        attach_root(&mut store, space, &root).unwrap();
+        let opened =
+            register_text(&mut store, space, &root, Path::new("research.md"), &cancel).unwrap();
+        let launch = prepare_notes_launch(&store, &opened, &cancel).unwrap();
+        assert_eq!(launch.root, root);
+        assert_eq!(launch.file, file);
+        assert_eq!(
+            launch.verification.file.as_slice(),
+            &opened.fingerprint[..METADATA_BYTES]
+        );
+
+        fs::write(&file, "# A changed result with a different revision\n").unwrap();
+        assert!(prepare_notes_launch(&store, &opened, &cancel).is_err());
+        let new = open_text(&mut store, space, opened.document_id(), &cancel).unwrap();
+        store.revoke_root(space, &root).unwrap();
+        assert!(prepare_notes_launch(&store, &new, &cancel).is_err());
     }
 
     #[cfg(feature = "text-index")]
