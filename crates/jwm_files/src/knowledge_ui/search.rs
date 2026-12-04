@@ -1,5 +1,8 @@
 //! Explicit space-local search and collection from verified text and PDF index hits.
 
+#[cfg(test)]
+mod paint_acceptance;
+
 use super::{Job, Pending, TabState, View, clear_rows, display_path, error_text, pdf, scroll};
 use crate::device_release;
 use gtk4::{self as gtk, prelude::*};

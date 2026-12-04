@@ -1221,6 +1221,28 @@ and a local Vim installation. Both launches check that the displayed revision
 is still current. Use **重新读取原文** after external edits. Vim handles subsequent
 saves using its normal editor behavior.
 
+#### 10,000-document search measurement
+
+The opt-in test builds an isolated catalog of 10,000 Markdown and plain-text
+documents. After eight warmups it records 48 submissions, from pressing Enter
+in the search field to GTK painting the expected visible result. It exercises
+a literal phrase, technical tokens, a short Chinese term, and a unique match
+near the end of the catalog. The optimized test checks a 200 ms P95 target.
+
+Run the X11 measurement from the repository root with a private display and
+temporary data and state directories.
+
+```sh
+knowledge_bench_dir=$(mktemp -d)
+env XDG_DATA_HOME="$knowledge_bench_dir/data" XDG_STATE_HOME="$knowledge_bench_dir/state" \
+  XDG_CONFIG_HOME="$knowledge_bench_dir/config" XDG_CACHE_HOME="$knowledge_bench_dir/cache" \
+  GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
+  cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
+  knowledge_ui::search::paint_acceptance::native_knowledge_research_10k_warm_first_paint \
+  -- --exact --ignored --nocapture
+```
+
 #### PDF pages
 
 Use the same **加入集合…** action to collect a local PDF in the active knowledge
