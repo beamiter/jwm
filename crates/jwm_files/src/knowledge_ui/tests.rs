@@ -305,7 +305,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     let cancel = Cancellation::default();
     let body = "第一次证据。\n这是不同的上下文。\n第二次证据。\n";
     let quote = "证据";
-    let text_path = source.join("source.txt");
+    let mut text_path = source.join("source.txt");
     fs::write(&text_path, body).unwrap();
     let target =
         text_workspace::register_text(&mut store, owner, &source, Path::new("source.txt"), &cancel)
@@ -381,7 +381,10 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     let files = app.active_window().unwrap();
     let open = |id: &str| {
         let existing = app.windows();
-        crate::open_window_for_anchor(&app, &fixture, &[], &copy_buffer, id.into());
+        let uri = jwm_markdown::references::excerpt_uri(id).unwrap();
+        crate::launch_directory(&fixture, ["--open-anchor".into(), uri.into()])
+            .unwrap()
+            .open(&app, &fixture, &[], &copy_buffer);
         app.windows()
             .into_iter()
             .find(|window| !existing.contains(window))
@@ -406,6 +409,46 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     highlighted(&reader, body, text_offset, quote);
     assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
     linked.destroy();
+
+    let (_, source_key) = store
+        .document_binding(owner, target.document_id())
+        .unwrap()
+        .unwrap();
+    if source_key.len() == 29
+        && source_key[16] == 1
+        && jwm_knowledge::local_source::root_identity(&source)
+            .unwrap()
+            .birth_time
+            .is_some()
+    {
+        let renamed = source.join("renamed source.txt");
+        fs::rename(&text_path, &renamed).unwrap();
+        let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let reader: gtk::TextView = named(&linked, "jwm-knowledge-reader");
+        let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+        until(
+            || reader.is_mapped() && status.text() == "已定位摘录原文。",
+            "the same citation reopened the renamed text",
+        );
+        assert_eq!(text(&reader), body);
+        highlighted(&reader, body, text_offset, quote);
+        let current = store
+            .locate_excerpt("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.path, renamed);
+        assert_eq!(current.document, target.document_id());
+        assert_eq!(
+            store
+                .version(target.version())
+                .unwrap()
+                .unwrap()
+                .captured_path,
+            text_path
+        );
+        linked.destroy();
+        text_path = renamed;
+    }
 
     let linked = open(&pdf_excerpt.id);
     let status: gtk::Label = named(&linked, "jwm-knowledge-status");

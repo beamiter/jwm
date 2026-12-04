@@ -1263,6 +1263,10 @@ as one argument. Files opens the excerpt's owning space on the current display
 and verifies the original source before highlighting the saved text, PDF page,
 or image region.
 
+A text citation can follow a file renamed in the same folder when Files can
+verify a single matching file identity. The saved citation keeps its original
+filename and captured version.
+
 After pasting a citation into a Markdown note, save the note in an attached
 source directory and update that directory's index. Select the cited document
 and choose **查看反向引用** to see where its saved excerpts or Notes document ID

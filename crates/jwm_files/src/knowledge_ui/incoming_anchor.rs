@@ -157,17 +157,17 @@ fn reopen(
     target: &LocatedExcerpt,
     cancel: &Cancellation,
 ) -> Result<Reopened, String> {
-    verify_receipt(store, target)?;
+    verify_receipt(store, target, &target.path)?;
     let accepts = |path: &Path, document: &str| path == target.path && document == target.document;
     let reopened = match &target.excerpt {
         SavedExcerpt::Text(excerpt) => {
             let result = text_workspace::reopen_excerpt(store, target.space, excerpt, cancel)
                 .map_err(error_text)?;
-            if result
-                .source
-                .as_ref()
-                .is_some_and(|source| !accepts(source.path(), source.document_id()))
-            {
+            if result.source.as_ref().is_some_and(|source| {
+                source.document_id() != target.document
+                    || (source.path() != target.path
+                        && source.recovered_from() != Some(target.path.as_path()))
+            }) {
                 return Err(CHANGED.into());
             }
             Reopened::Text(result)
@@ -205,18 +205,29 @@ fn reopen(
         }
     };
     cancel.check().map_err(error_text)?;
-    verify_receipt(store, target)?;
+    let path = match &reopened {
+        Reopened::Text(result) => result
+            .source
+            .as_ref()
+            .map_or(target.path.as_path(), |source| source.path()),
+        _ => &target.path,
+    };
+    verify_receipt(store, target, path)?;
     Ok(reopened)
 }
 
-fn verify_receipt(store: &Store, target: &LocatedExcerpt) -> Result<(), String> {
+fn verify_receipt(store: &Store, target: &LocatedExcerpt, path: &Path) -> Result<(), String> {
     let Some(current) = store
         .locate_excerpt(target.excerpt.id())
         .map_err(error_text)?
     else {
         return Err(UNKNOWN.into());
     };
-    if target == &current {
+    if current.space == target.space
+        && current.document == target.document
+        && current.excerpt == target.excerpt
+        && current.path == path
+    {
         Ok(())
     } else {
         Err(CHANGED.into())

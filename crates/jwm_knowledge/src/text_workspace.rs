@@ -14,7 +14,10 @@ use crate::{
     },
     markdown,
     notes_member::NotesMemberVersion,
-    store::{CollectionId, Excerpt, FileObservation, Root, SpaceId, Store, StoreError, VersionId},
+    store::{
+        CollectionId, Excerpt, FileObservation, RenameBinding, Root, SpaceId, Store, StoreError,
+        VersionId,
+    },
 };
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
@@ -99,6 +102,7 @@ pub struct OpenText {
     version: VersionId,
     fingerprint: [u8; FINGERPRINT_BYTES],
     path: PathBuf,
+    recovered_from: Option<PathBuf>,
     text: String,
 }
 
@@ -109,6 +113,11 @@ impl OpenText {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The exact former route if this open verified a same-parent rename.
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
     }
 
     pub fn text(&self) -> &str {
@@ -337,8 +346,13 @@ pub fn open_text(
         fallback.map(|key| &key[..METADATA_BYTES]),
         MAX_TEXT_BYTES,
         cancel,
-    )
-    .map_err(|error| {
+    );
+    if matches!(&source, Err(LocalSourceError::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+        && fallback.is_none()
+    {
+        return recover_renamed_text(store, space, document_id, &root, &path, &identity, cancel);
+    }
+    let source = source.map_err(|error| {
         if fallback.is_some() && matches!(error, LocalSourceError::Changed) {
             TextWorkspaceError::Unavailable(SourceUnavailable::Unverified)
         } else {
@@ -353,6 +367,74 @@ pub fn open_text(
     }
     let version = store.register_document_version(space, document_id, verified.observation())?;
     Ok(verified.into_open(space, document_id.to_owned(), version))
+}
+
+fn recover_renamed_text(
+    store: &mut Store,
+    space: SpaceId,
+    document: &str,
+    root: &Root,
+    old: &Path,
+    source_key: &[u8],
+    cancel: &Cancellation,
+) -> Result<OpenText> {
+    let unverified = || TextWorkspaceError::Unavailable(SourceUnavailable::Unverified);
+    let (authorization, roots) = store.root_authorization(space)?;
+    let current_root = roots
+        .iter()
+        .filter(|root| old.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count());
+    if current_root != Some(root) {
+        return Err(unverified());
+    }
+    let expected_root = verify_root(root)?;
+    let relative = old.strip_prefix(&root.path).map_err(|_| unverified())?;
+    let route = local_source::rename::RenamedRoute::discover(
+        &root.path,
+        expected_root,
+        relative,
+        source_key,
+        cancel,
+    )
+    .map_err(recovery_error)?
+    .ok_or_else(unverified)?;
+    if !supports_text(route.relative()) || is_markdown(route.relative()) != is_markdown(relative) {
+        return Err(unverified());
+    }
+    let pinned = route.pin(MAX_TEXT_BYTES, cancel).map_err(recovery_error)?;
+    let text = pinned
+        .read_text(MAX_TEXT_BYTES, cancel)
+        .map_err(recovery_error)?;
+    let verified = VerifiedText::new(&root.path, expected_root, route.relative(), text)?;
+    if verified.source_key != source_key {
+        return Err(unverified());
+    }
+    let version = store.rebind_renamed_text(
+        RenameBinding {
+            space,
+            document,
+            old_path: old,
+            authorization,
+        },
+        verified.observation(),
+        || {
+            route
+                .verify(&pinned, cancel)
+                .map_err(|_| StoreError::SourceChanged)
+        },
+    );
+    cancel.check().map_err(|_| LocalSourceError::Cancelled)?;
+    let mut opened = verified.into_open(space, document.to_owned(), version?);
+    opened.recovered_from = Some(old.to_owned());
+    Ok(opened)
+}
+
+fn recovery_error(error: LocalSourceError) -> TextWorkspaceError {
+    if matches!(error, LocalSourceError::Cancelled) {
+        TextWorkspaceError::Source(error)
+    } else {
+        classify_read_error(error)
+    }
 }
 
 fn saved_source(
@@ -419,7 +501,10 @@ pub fn reopen_excerpt(
         }
         Err(error) => return Err(error),
     };
-    let text = if opened.fingerprint == captured.fingerprint.as_slice() {
+    let same_moved_bytes = opened.path != captured.captured_path
+        && captured.fingerprint.get(METADATA_BYTES..)
+            == Some(&opened.fingerprint[METADATA_BYTES..]);
+    let text = if opened.fingerprint == captured.fingerprint.as_slice() || same_moved_bytes {
         SourceText::Unchanged(opened.text())
     } else {
         SourceText::Updated(opened.text())
@@ -556,6 +641,7 @@ impl<'a> VerifiedText<'a> {
             version,
             fingerprint: self.fingerprint,
             path: self.root.join(self.relative),
+            recovered_from: None,
             text: self.text,
         }
     }
@@ -849,5 +935,143 @@ mod tests {
         );
         assert!(revoked.source.is_none());
         assert_eq!(store.excerpts(space, doc).unwrap(), [captured]);
+    }
+
+    #[test]
+    fn reopens_a_unique_sibling_rename_without_rewriting_history() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let old = root.join("original.md");
+        let renamed = root.join(OsString::from_vec(b"renamed-\xff.markdown".to_vec()));
+        let repeated = format!("{}chosen quote{}\n", "a".repeat(90), "b".repeat(90));
+        let body = format!("<!-- jwm-document-id: {NOTE_ID} -->\n\n{repeated}{repeated}");
+        fs::write(&old, &body).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Research").unwrap();
+        let other = store.create_space("References").unwrap();
+        let collection = store.create_collection(space, "Saved selections").unwrap();
+        for space in [space, other] {
+            attach_root(&mut store, space, &root).unwrap();
+        }
+        let opened = register_expected_text(
+            &mut store,
+            space,
+            &root,
+            Path::new("original.md"),
+            file_identity(&old),
+            Some(collection),
+            &cancel,
+        )
+        .unwrap();
+        register_text(&mut store, other, &root, Path::new("original.md"), &cancel).unwrap();
+        let offset = body.rfind("chosen quote").unwrap();
+        let range = offset..offset + "chosen quote".len();
+        let excerpt = capture_selection(
+            &mut store,
+            space,
+            &opened,
+            CaptureSelection {
+                request_id: CAPTURE_ID,
+                range: range.clone(),
+                comment: "Retain the second occurrence",
+                markdown_hint: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            excerpt.anchor.resolve(SourceText::Updated(&body)),
+            AnchorResolution::Ambiguous { .. }
+        ));
+        let captured = store.version(excerpt.version).unwrap().unwrap();
+        let (_, source_key) = store.document_binding(space, NOTE_ID).unwrap().unwrap();
+        let strong = source_key.len() == LocalIdentity::KEY_BYTES
+            && source_key[16] == 1
+            && local_source::root_identity(&root)
+                .unwrap()
+                .birth_time
+                .is_some();
+        fs::rename(&old, &renamed).unwrap();
+        let reopened = reopen_excerpt(&mut store, space, &excerpt, &cancel).unwrap();
+        if !strong {
+            assert!(reopened.source.is_none());
+            assert_eq!(
+                store.document_binding(space, NOTE_ID).unwrap().unwrap().0,
+                old
+            );
+            return;
+        }
+        let restored = reopened.source.unwrap();
+        assert_eq!(restored.path(), renamed);
+        assert_eq!(restored.recovered_from(), Some(old.as_path()));
+        assert_eq!(
+            reopened.resolution,
+            AnchorResolution::Exact(range.clone().into())
+        );
+        assert_ne!(restored.version(), excerpt.version);
+        assert_eq!(captured.captured_path, old);
+        assert_eq!(store.version(excerpt.version).unwrap().unwrap(), captured);
+        assert_eq!(
+            store
+                .version(restored.version())
+                .unwrap()
+                .unwrap()
+                .captured_path,
+            renamed
+        );
+        assert_eq!(
+            store.documents(space, Some(collection)).unwrap()[0].path,
+            renamed
+        );
+        assert_eq!(store.documents(other, None).unwrap()[0].path, renamed);
+        assert_eq!(
+            store.locate_excerpt(&excerpt.id).unwrap().unwrap().document,
+            NOTE_ID
+        );
+        assert_eq!(
+            store.excerpts(space, NOTE_ID).unwrap(),
+            std::slice::from_ref(&excerpt)
+        );
+
+        let again = reopen_excerpt(&mut store, space, &excerpt, &cancel).unwrap();
+        assert_eq!(again.resolution, AnchorResolution::Exact(range.into()));
+        assert!(again.source.unwrap().recovered_from().is_none());
+    }
+
+    #[test]
+    fn does_not_claim_a_rename_destination_already_registered_to_another_document() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let old = root.join("old.txt");
+        let occupied = root.join("occupied.txt");
+        fs::write(&old, "old body").unwrap();
+        fs::write(&occupied, "other body").unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Research").unwrap();
+        attach_root(&mut store, space, &root).unwrap();
+        let first = register_text(&mut store, space, &root, Path::new("old.txt"), &cancel).unwrap();
+        let other =
+            register_text(&mut store, space, &root, Path::new("occupied.txt"), &cancel).unwrap();
+        fs::rename(&old, &occupied).unwrap();
+        assert!(open_text(&mut store, space, first.document_id(), &cancel).is_err());
+        assert_eq!(
+            store
+                .document_binding(space, first.document_id())
+                .unwrap()
+                .unwrap()
+                .0,
+            old
+        );
+        assert_eq!(
+            store
+                .document_binding(space, other.document_id())
+                .unwrap()
+                .unwrap()
+                .0,
+            occupied
+        );
     }
 }

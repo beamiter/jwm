@@ -218,6 +218,9 @@ pub(crate) struct ReferenceTargets {
 
 pub struct Store(Connection);
 
+mod rename;
+pub(crate) use rename::RenameBinding;
+
 mod export;
 pub use export::ExportSummary;
 

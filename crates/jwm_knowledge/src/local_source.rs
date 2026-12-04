@@ -1,5 +1,7 @@
 //! Verified local sources for the knowledge workspace.
 
+pub(crate) mod rename;
+
 use jwm_content_core::FileVersion;
 use jwm_file_core::{
     Cancellation, FileIdentity, PreviewError, PreviewSource, open_indexed_preview,
@@ -395,6 +397,22 @@ impl PinnedFile<'_> {
         Ok(content)
     }
 
+    pub(crate) fn read_text(
+        &self,
+        max_bytes: usize,
+        cancel: &Cancellation,
+    ) -> Result<LocalText, LocalSourceError> {
+        let content = self.read_bytes(max_bytes, cancel)?;
+        if content.contains(&0) {
+            return Err(LocalSourceError::NotText);
+        }
+        Ok(LocalText {
+            identity: self.identity(),
+            version: self.version(),
+            text: String::from_utf8(content).map_err(|_| LocalSourceError::NotText)?,
+        })
+    }
+
     /// Recheck both the held descriptor and the current named route before publishing data.
     pub(crate) fn verify(&self, cancel: &Cancellation) -> Result<(), LocalSourceError> {
         self.source.verify(cancel)?;
@@ -474,15 +492,7 @@ fn read(
     cancel: &Cancellation,
 ) -> Result<LocalText, LocalSourceError> {
     let pinned = pin(root, expected_root, relative, binding, max_bytes, cancel)?;
-    let content = pinned.read_bytes(max_bytes, cancel)?;
-    if content.contains(&0) {
-        return Err(LocalSourceError::NotText);
-    }
-    Ok(LocalText {
-        identity: pinned.identity(),
-        version: pinned.version(),
-        text: String::from_utf8(content).map_err(|_| LocalSourceError::NotText)?,
-    })
+    pinned.read_text(max_bytes, cancel)
 }
 
 #[cfg(test)]
