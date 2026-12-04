@@ -1174,6 +1174,27 @@ the current result.
 The [filename-search benchmark](file-workspace-search-benchmark.md) includes
 both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.
 
+### Text knowledge workspace
+
+Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
+returns to the tab's directory view and selection.
+
+1. Choose **加入知识空间…** in a local directory's context menu. Select a
+   space or enter a name and choose **新建空间**, then confirm with **加入空间**.
+2. Select a Markdown or plain-text file under an attached directory in Files.
+   Choose **加入集合…**, select the destination space, and choose **收藏文件**.
+   Select or create a collection before confirming to include the file there.
+   The workspace records a reference to the original file.
+3. Select a document to read it. Highlight text, enter an optional comment and
+   choose **保存选区摘录**. Activate an excerpt to highlight its saved location
+   or the unique match in a verified newer version. The original quotation and
+   comment stay in the excerpt when the source is missing, replaced, or ambiguous.
+
+The reader handles complete UTF-8 Markdown and plain-text files up to 8 MiB.
+Spaces, source references, collections, and excerpts are stored in
+`$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
+`~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
+
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 标签页 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current

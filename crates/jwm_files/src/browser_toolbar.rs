@@ -82,6 +82,7 @@ fn view_menu(
     preferences.append(Some("显示图片缩略图"), Some("win.grid-thumbnails"));
     menu.append_section(None, &preferences);
     let layout = gio::Menu::new();
+    layout.append(Some("知识库"), Some("win.knowledge"));
     layout.append(Some("显示侧栏"), Some("win.show-sidebar"));
     menu.append_section(None, &layout);
 

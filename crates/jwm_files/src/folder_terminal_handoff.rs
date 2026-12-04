@@ -149,7 +149,11 @@ pub(super) fn install(window: &gtk4::ApplicationWindow, state: &Shared, status: 
         };
         let (path, identity, tab) = {
             let browser = state.borrow();
-            if browser.pending.is_some() || browser.dialog_open || pending.get() {
+            if browser.pending.is_some()
+                || browser.dialog_open
+                || browser.in_knowledge()
+                || pending.get()
+            {
                 return;
             }
             let Some(identity) = browser.parent.as_ref().map(|parent| parent.identity()) else {

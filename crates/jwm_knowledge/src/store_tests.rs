@@ -124,6 +124,14 @@ fn conflicts_leave_existing_documents_and_permissions_intact() {
         Err(StoreError::RootNotAuthorized)
     ));
     store.allow_root(space, root, b"authorized root").unwrap();
+    let another = store.create_space("Another space").unwrap();
+    let unrelated = store.create_collection(another, "Unrelated").unwrap();
+    assert!(
+        store
+            .register_file_in_collection(space, unrelated, observation(original, b"first"))
+            .is_err()
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
     let (document, first) = store
         .register_file(space, observation(original, b"first"))
         .unwrap();

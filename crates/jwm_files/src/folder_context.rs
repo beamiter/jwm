@@ -28,6 +28,7 @@ fn create_menu(
         ("new-file", "新建文件…", &create_section),
         ("new-symlink", "新建符号链接…", &create_section),
         ("folder-terminal", "在此处打开终端", &tools_section),
+        ("knowledge-add-root", "加入知识空间…", &tools_section),
         ("refresh", "刷新", &tools_section),
     ];
     for &(name, label, section) in entries {

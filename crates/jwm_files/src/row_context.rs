@@ -79,7 +79,7 @@ fn show_anchored(
     pointer: Option<Rc<PointerAnchor>>,
 ) {
     let selected = selection.selection().copy();
-    let (scope, kind, can_duplicate, can_open_tabs, archive_actions) = {
+    let (scope, kind, knowledge_text, can_duplicate, can_open_tabs, archive_actions) = {
         let browser = state.borrow();
         let Some(scope) = Scope::observe(&browser, model) else {
             return;
@@ -93,6 +93,7 @@ fn show_anchored(
         (
             Rc::new(scope),
             browser.entries[selected.minimum() as usize].kind,
+            crate::knowledge_ui::supports_text(&browser.entries[selected.minimum() as usize].name),
             selected.size() <= jwm_file_core::COPY_BATCH_LIMIT as u64
                 && crate::selection::positions(&selected).all(|position| {
                     let entry = &browser.entries[position as usize];
@@ -131,6 +132,14 @@ fn show_anchored(
     if single && matches!(kind, FileKind::Regular | FileKind::Symlink) {
         names.push("open-with");
         open.append(Some("打开方式…"), Some("row.open-with"));
+    }
+    if single && kind == FileKind::Regular && knowledge_text {
+        names.push("knowledge-add-file");
+        open.append(Some("加入集合…"), Some("row.knowledge-add-file"));
+    }
+    if single && kind == FileKind::Directory {
+        names.push("knowledge-add-folder");
+        open.append(Some("加入知识空间…"), Some("row.knowledge-add-folder"));
     }
     if single && kind == FileKind::Symlink {
         names.push("reveal-symlink-target");

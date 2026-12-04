@@ -307,7 +307,17 @@ impl Store {
         space: SpaceId,
         observation: FileObservation<'_>,
     ) -> Result<(String, VersionId)> {
-        self.observe_file(space, None, observation)
+        self.observe_file(space, None, None, observation)
+    }
+
+    /// Register the source and add it to a collection in a single transaction.
+    pub fn register_file_in_collection(
+        &mut self,
+        space: SpaceId,
+        collection: CollectionId,
+        observation: FileObservation<'_>,
+    ) -> Result<(String, VersionId)> {
+        self.observe_file(space, None, Some(collection), observation)
     }
 
     /// Record a version of an existing document if its membership and binding
@@ -318,7 +328,7 @@ impl Store {
         document: &str,
         observation: FileObservation<'_>,
     ) -> Result<VersionId> {
-        self.observe_file(space, Some(document), observation)
+        self.observe_file(space, Some(document), None, observation)
             .map(|(_, version)| version)
     }
 
@@ -326,6 +336,7 @@ impl Store {
         &mut self,
         space: SpaceId,
         expected_document: Option<&str>,
+        collection: Option<CollectionId>,
         observation: FileObservation<'_>,
     ) -> Result<(String, VersionId)> {
         let root = absolute_path(observation.root_path)?;
@@ -420,6 +431,9 @@ impl Store {
             "INSERT INTO space_documents(space_id, document_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params![space.0, document],
         )?;
+        if let Some(collection) = collection {
+            tx.execute(ADD_MEMBERSHIP, params![space.0, collection.0, document])?;
+        }
         tx.execute(
             "INSERT INTO versions(document_id, fingerprint, captured_path) VALUES (?, ?, ?)
              ON CONFLICT DO NOTHING",
@@ -442,8 +456,7 @@ impl Store {
         member: bool,
     ) -> Result<()> {
         let sql = if member {
-            "INSERT INTO memberships(space_id, collection_id, document_id)
-             VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+            ADD_MEMBERSHIP
         } else {
             "DELETE FROM memberships WHERE space_id = ? AND collection_id = ? AND document_id = ?"
         };
@@ -621,6 +634,9 @@ impl Store {
         .collect()
     }
 }
+
+const ADD_MEMBERSHIP: &str = "INSERT INTO memberships(space_id, collection_id, document_id)
+                            VALUES (?, ?, ?) ON CONFLICT DO NOTHING";
 
 fn label(value: &str) -> Result<&str> {
     let value = value.trim();

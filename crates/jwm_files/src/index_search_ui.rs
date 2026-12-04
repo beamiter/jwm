@@ -150,6 +150,9 @@ pub(super) fn install(
         ) else {
             return;
         };
+        if state.borrow().in_knowledge() {
+            return;
+        }
         if let Some(ui) = panel_ref.borrow().upgrade().filter(|ui| !ui.closed.get())
             && let Some(panel) = ui.window.upgrade()
         {

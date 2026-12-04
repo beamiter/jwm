@@ -279,7 +279,7 @@ pub(super) fn install(
         ) else {
             return;
         };
-        if comparison::has_focus(&window) {
+        if comparison::has_focus(&window) || state.borrow().in_knowledge() {
             return;
         }
         let request = match Request::begin(&state, &status, &selection) {

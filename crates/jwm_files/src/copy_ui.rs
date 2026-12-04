@@ -2840,6 +2840,9 @@ pub(super) fn install(
             let Some(window) = weak_window.upgrade() else {
                 return;
             };
+            if name != "cancel-file-copy" && state.borrow().in_knowledge() {
+                return;
+            }
             match action.name().as_str() {
                 "copy-file" if remote.location().is_some() => {
                     if remote.copy_files(&window.clipboard()) {
@@ -2945,8 +2948,15 @@ pub(super) fn install(
     let primary = local.downgrade();
     let remote_pane = remote.pane().downgrade();
     let buffer = buffer.clone();
+    let browser = Rc::downgrade(state);
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         use gtk::gdk::{Key, ModifierType};
+        if browser
+            .upgrade()
+            .is_some_and(|browser| browser.borrow().in_knowledge())
+        {
+            return glib::Propagation::Proceed;
+        }
         let delete = matches!(key, Key::Delete | Key::KP_Delete)
             && (modifiers - ModifierType::LOCK_MASK).is_empty();
         if !delete

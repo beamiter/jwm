@@ -466,6 +466,7 @@ struct GroupScope {
 impl GroupScope {
     fn current(&self, browser: &crate::Browser, selection: &gtk::MultiSelection) -> bool {
         browser.pending.is_none()
+            && !browser.in_knowledge()
             && browser.parent.is_some()
             && browser.tabs.active_id() == self.tab
             && browser.comparison_scan_epoch == self.scan_epoch
@@ -516,7 +517,7 @@ pub(super) fn install(
         let Some(app) = window.application() else {
             return;
         };
-        if crate::comparison::has_focus(&window) {
+        if crate::comparison::has_focus(&window) || state.borrow().in_knowledge() {
             return;
         }
         cancel_read(&read);

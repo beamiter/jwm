@@ -1,0 +1,1117 @@
+//! The tab's knowledge view and user-initiated collection and reading actions.
+
+use crate::{Browser, Shared, TabId, device_release, tabs::Tabs};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_file_core::{Cancellation, FileIdentity, FileKind};
+use jwm_knowledge::{
+    anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
+    markdown,
+    store::{CollectionId, Document, Excerpt, Root, SpaceId, Store},
+    text_workspace::{self, CaptureSelection, OpenText},
+};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    sync::Arc,
+};
+
+#[derive(Clone, Default)]
+pub(super) struct TabState {
+    pub(super) active: bool,
+    space: Option<SpaceId>,
+    collection: Option<CollectionId>,
+    root: Option<PathBuf>,
+    document: Option<String>,
+    intake: Option<Intake>,
+}
+
+#[derive(Clone)]
+enum Intake {
+    Root(PathBuf, FileIdentity),
+    File(PathBuf, FileIdentity),
+}
+
+impl Intake {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Root(path, _) | Self::File(path, _) => path,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Catalog {
+    spaces: Vec<(SpaceId, String)>,
+    collections: Vec<(CollectionId, String)>,
+    roots: Vec<Root>,
+    documents: Vec<Document>,
+}
+
+enum Job {
+    Read,
+    Write,
+}
+
+enum Pending {
+    Read(Cancellation),
+    Write,
+}
+
+pub(super) struct FileWidgets<'a> {
+    pub(super) header: &'a gtk::Box,
+    pub(super) finder: &'a gtk::Revealer,
+    pub(super) status: &'a gtk::Box,
+    pub(super) views: &'a gtk::Stack,
+    pub(super) selection: &'a gtk::MultiSelection,
+}
+
+pub(super) struct View {
+    browser: Weak<RefCell<Browser>>,
+    modes: glib::WeakRef<gtk::Stack>,
+    header: glib::WeakRef<gtk::Box>,
+    finder: glib::WeakRef<gtk::Revealer>,
+    directory_status: glib::WeakRef<gtk::Box>,
+    files: glib::WeakRef<gtk::Stack>,
+    spaces: gtk::ComboBoxText,
+    collections: gtk::ComboBoxText,
+    roots: gtk::ComboBoxText,
+    space_name: gtk::Entry,
+    create_space: gtk::Button,
+    collection_name: gtk::Entry,
+    create_collection: gtk::Button,
+    intake: gtk::Label,
+    add: gtk::Button,
+    documents: gtk::ListBox,
+    reader: gtk::TextView,
+    title: gtk::Label,
+    comment: gtk::Entry,
+    capture: gtk::Button,
+    excerpts: gtk::ListBox,
+    status: gtk::Label,
+    requested: Cell<Option<TabId>>,
+    displayed: Cell<Option<TabId>>,
+    epoch: Cell<u64>,
+    pending: RefCell<Option<Pending>>,
+    rebuilding: Cell<bool>,
+    catalog: RefCell<Catalog>,
+    open: RefCell<Option<Arc<OpenText>>>,
+    saved_excerpts: RefCell<Vec<Excerpt>>,
+}
+
+impl View {
+    pub(super) fn install(
+        window: &gtk::ApplicationWindow,
+        modes: &gtk::Stack,
+        browser: &Shared,
+        files: FileWidgets<'_>,
+    ) -> Rc<Self> {
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        panel.set_widget_name("jwm-files-knowledge");
+        panel.set_margin_top(8);
+        panel.set_margin_bottom(8);
+        panel.set_margin_start(10);
+        panel.set_margin_end(10);
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let back = gtk::Button::with_label("文件");
+        back.set_action_name(Some("win.files-mode"));
+        toolbar.append(&back);
+        toolbar.append(&heading("知识库"));
+        let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh.set_tooltip_text(Some("刷新知识库（F5）"));
+        refresh.set_action_name(Some("win.knowledge-refresh"));
+        toolbar.append(&refresh);
+        panel.append(&toolbar);
+
+        let navigation = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        navigation.set_margin_end(8);
+        let spaces = combo("jwm-knowledge-spaces", "知识空间");
+        navigation.append(&heading("空间"));
+        navigation.append(&spaces);
+        let (space_name, create_space) = name_field(&navigation, "新空间名称", "新建空间");
+        let collections = combo("jwm-knowledge-collections", "集合");
+        navigation.append(&heading("集合"));
+        navigation.append(&collections);
+        let (collection_name, create_collection) =
+            name_field(&navigation, "新集合名称", "新建集合");
+        let roots = combo("jwm-knowledge-roots", "来源目录");
+        navigation.append(&heading("来源目录"));
+        navigation.append(&roots);
+        let intake = gtk::Label::builder().wrap(true).xalign(0.0).build();
+        navigation.append(&intake);
+        let add = gtk::Button::with_label("添加来源");
+        add.set_widget_name("jwm-knowledge-add");
+        navigation.append(&add);
+
+        let documents = gtk::ListBox::new();
+        documents.set_widget_name("jwm-knowledge-documents");
+        documents.set_activate_on_single_click(false);
+        let document_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        document_column.set_margin_start(8);
+        document_column.set_margin_end(8);
+        document_column.append(&heading("资料"));
+        document_column.append(&scroll(&documents));
+
+        let reader = gtk::TextView::builder()
+            .editable(false)
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(6)
+            .right_margin(6)
+            .build();
+        reader.set_widget_name("jwm-knowledge-reader");
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        title.add_css_class("heading");
+        let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        reader_column.set_margin_start(8);
+        reader_column.append(&title);
+        reader_column.append(&scroll(&reader));
+        let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
+        capture.set_widget_name("jwm-knowledge-capture");
+        reader_column.append(&heading("摘录"));
+        let excerpts = gtk::ListBox::new();
+        excerpts.set_widget_name("jwm-knowledge-excerpts");
+        excerpts.set_activate_on_single_click(false);
+        let excerpt_scroll = gtk::ScrolledWindow::builder()
+            .min_content_height(82)
+            .child(&excerpts)
+            .build();
+        reader_column.append(&excerpt_scroll);
+
+        let content = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&document_column)
+            .end_child(&reader_column)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(200)
+            .build();
+        let layout = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&scroll(&navigation))
+            .end_child(&content)
+            .resize_start_child(false)
+            .position(180)
+            .vexpand(true)
+            .build();
+        panel.append(&layout);
+        let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
+        status.set_widget_name("jwm-knowledge-status");
+        panel.append(&status);
+        modes.add_named(&panel, Some("knowledge"));
+        let view = Rc::new(Self {
+            browser: Rc::downgrade(browser),
+            modes: modes.downgrade(),
+            header: files.header.downgrade(),
+            finder: files.finder.downgrade(),
+            directory_status: files.status.downgrade(),
+            files: files.views.downgrade(),
+            spaces,
+            collections,
+            roots,
+            space_name,
+            create_space,
+            collection_name,
+            create_collection,
+            intake,
+            add,
+            documents,
+            reader,
+            title,
+            comment,
+            capture,
+            excerpts,
+            status,
+            requested: Cell::new(None),
+            displayed: Cell::new(None),
+            epoch: Cell::new(0),
+            pending: RefCell::new(None),
+            rebuilding: Cell::new(false),
+            catalog: RefCell::default(),
+            open: RefCell::default(),
+            saved_excerpts: RefCell::default(),
+        });
+        view.connect(window, files.selection);
+        view
+    }
+
+    fn connect(self: &Rc<Self>, window: &gtk::ApplicationWindow, selection: &gtk::MultiSelection) {
+        for (name, mode) in [("knowledge", true), ("files-mode", false)] {
+            let action = gio::SimpleAction::new(name, None);
+            let view = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(view) = view.upgrade() {
+                    view.show(mode, None);
+                }
+            });
+            window.add_action(&action);
+        }
+        for name in [
+            "knowledge-add-root",
+            "knowledge-add-folder",
+            "knowledge-add-file",
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let (view, selection) = (Rc::downgrade(self), selection.downgrade());
+            action.connect_activate(move |_, _| {
+                if let (Some(view), Some(selection)) = (view.upgrade(), selection.upgrade())
+                    && let Some(source) = view.intake_from_files(name, &selection)
+                {
+                    view.show(true, Some(source));
+                }
+            });
+            window.add_action(&action);
+        }
+        let refresh = gio::SimpleAction::new("knowledge-refresh", None);
+        let weak = Rc::downgrade(self);
+        refresh.connect_activate(move |_, _| {
+            if let Some(view) = weak
+                .upgrade()
+                .filter(|view| view.pending.borrow().is_none())
+                && let Some(state) = view.current()
+            {
+                view.status.set_text("");
+                view.refresh(state);
+            }
+        });
+        window.add_action(&refresh);
+        for (control, field) in [(&self.spaces, 0), (&self.collections, 1), (&self.roots, 2)] {
+            let view = Rc::downgrade(self);
+            control.connect_changed(move |combo| {
+                if let Some(view) = view.upgrade().filter(|view| !view.rebuilding.get()) {
+                    view.filter(field, combo.active().map(|position| position as usize));
+                }
+            });
+        }
+        for (button, callback) in [
+            (&self.create_space, Self::create_space as fn(&Rc<Self>)),
+            (&self.create_collection, Self::create_collection),
+            (&self.add, Self::collect),
+            (&self.capture, Self::capture_selection),
+        ] {
+            let view = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(view) = view.upgrade() {
+                    callback(&view);
+                }
+            });
+        }
+        let view = Rc::downgrade(self);
+        self.documents.connect_row_selected(move |_, row| {
+            if let Some(view) = view.upgrade().filter(|view| !view.rebuilding.get()) {
+                let document = row.and_then(|row| {
+                    view.catalog
+                        .borrow()
+                        .documents
+                        .get(row.index() as usize)
+                        .map(|doc| doc.id.clone())
+                });
+                view.open_document(document);
+            }
+        });
+        let view = Rc::downgrade(self);
+        self.excerpts.connect_row_activated(move |_, row| {
+            if let Some(view) = view.upgrade() {
+                let excerpt = view
+                    .saved_excerpts
+                    .borrow()
+                    .get(row.index() as usize)
+                    .cloned();
+                if let Some(excerpt) = excerpt {
+                    view.reopen(excerpt);
+                }
+            }
+        });
+        let view = Rc::downgrade(self);
+        self.reader.buffer().connect_has_selection_notify(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.sync_controls();
+            }
+        });
+    }
+
+    pub(super) fn sync(self: &Rc<Self>, tabs: &Tabs) {
+        let shown = tabs.active().knowledge.active.then(|| tabs.active_id());
+        if self.requested.replace(shown) == shown {
+            return;
+        }
+        self.cancel();
+        let view = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(view) = view.upgrade().filter(|view| view.requested.get() == shown) else {
+                return;
+            };
+            let Some(browser) = view.browser.upgrade() else {
+                return;
+            };
+            let (state, local, current) = {
+                let browser = browser.borrow();
+                let tab = browser.tabs.active();
+                (
+                    tab.knowledge.clone(),
+                    tab.remote.is_none(),
+                    tab.knowledge.active.then(|| browser.tabs.active_id()),
+                )
+            };
+            if current == shown {
+                view.show_page(state, local, shown);
+            }
+        });
+    }
+
+    fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
+        self.displayed.set(shown);
+        self.rebuilding.set(true);
+        self.clear_reader();
+        for widget in [
+            self.header
+                .upgrade()
+                .map(|widget| widget.upcast::<gtk::Widget>()),
+            self.finder
+                .upgrade()
+                .map(|widget| widget.upcast::<gtk::Widget>()),
+            self.directory_status
+                .upgrade()
+                .map(|widget| widget.upcast::<gtk::Widget>()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            widget.set_visible(shown.is_none());
+        }
+        if let Some(modes) = self.modes.upgrade() {
+            modes.set_visible_child_name(if shown.is_some() {
+                "knowledge"
+            } else {
+                "files"
+            });
+        }
+        self.rebuilding.set(false);
+        if shown.is_some() {
+            self.catalog.replace(Catalog::default());
+            self.render_catalog(&state);
+            self.refresh(state);
+            self.spaces.grab_focus();
+        } else if local {
+            crate::focus_current_view(&self.files);
+        } else if let Some(browser) = self.browser.upgrade() {
+            let remote = browser.borrow().remote_view.clone();
+            remote.focus();
+        }
+    }
+
+    fn show(self: &Rc<Self>, active: bool, intake: Option<Intake>) {
+        let Some(browser) = self.browser.upgrade() else {
+            return;
+        };
+        {
+            let mut browser = browser.borrow_mut();
+            if browser.dialog_open {
+                return;
+            }
+            if active && let Some(request) = browser.activation.take() {
+                request.cancel.cancel();
+            }
+            let tab = &mut browser.tabs.active_mut().knowledge;
+            tab.active = active;
+            if let Some(intake) = intake {
+                tab.intake = Some(intake);
+            }
+        }
+        self.sync(&browser.borrow().tabs);
+    }
+
+    fn intake_from_files(&self, action: &str, selection: &gtk::MultiSelection) -> Option<Intake> {
+        let browser = self.browser.upgrade()?;
+        let browser = browser.borrow();
+        let parent = browser.parent.as_ref()?;
+        if browser.tabs.active().remote.is_some()
+            || browser.tabs.active().knowledge.active
+            || browser.pending.is_some()
+            || browser.dialog_open
+            || device_release::is_preparing(browser.path())
+        {
+            return None;
+        }
+        if action == "knowledge-add-root" {
+            return Some(Intake::Root(browser.path().clone(), parent.identity()));
+        }
+        let selected = selection.selection();
+        if selected.size() != 1
+            || !selection
+                .model()
+                .and_downcast::<crate::row_model::FileRowModel>()
+                .is_some_and(|model| model.represents(&browser.entries))
+        {
+            return None;
+        }
+        let entry = browser.entries.get(selected.minimum() as usize)?;
+        let path = browser.path().join(&entry.name);
+        let identity = entry.identity?;
+        match (action, entry.kind) {
+            ("knowledge-add-folder", FileKind::Directory) => Some(Intake::Root(path, identity)),
+            ("knowledge-add-file", FileKind::Regular) if supports_text(path.as_os_str()) => {
+                Some(Intake::File(path, identity))
+            }
+            _ => None,
+        }
+    }
+
+    fn current(&self) -> Option<TabState> {
+        let browser = self.browser.upgrade()?;
+        let browser = browser.borrow();
+        let current = Some(browser.tabs.active_id());
+        (self.displayed.get() == current
+            && self.requested.get() == current
+            && browser.in_knowledge())
+        .then(|| browser.tabs.active().knowledge.clone())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut TabState)) -> Option<TabState> {
+        let browser = self.browser.upgrade()?;
+        let mut browser = browser.borrow_mut();
+        let current = Some(browser.tabs.active_id());
+        if self.displayed.get() != current
+            || self.requested.get() != current
+            || !browser.in_knowledge()
+        {
+            return None;
+        }
+        let state = &mut browser.tabs.active_mut().knowledge;
+        change(state);
+        Some(state.clone())
+    }
+
+    fn cancel(&self) {
+        if let Some(Pending::Read(cancel)) = self.pending.take() {
+            cancel.cancel();
+        }
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+
+    fn run<T: Send + 'static>(
+        self: &Rc<Self>,
+        job: Job,
+        hold: Option<device_release::TransferGuard>,
+        work: impl FnOnce(Store, Cancellation) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&Rc<Self>, T) + 'static,
+    ) {
+        self.cancel();
+        let epoch = self.epoch.get();
+        let cancel = Cancellation::default();
+        self.pending.replace(Some(match job {
+            Job::Read => Pending::Read(cancel.clone()),
+            Job::Write => Pending::Write,
+        }));
+        self.sync_controls();
+        let view = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let result = gio::spawn_blocking(move || {
+                let store = Store::from_environment().map_err(error_text)?;
+                cancel.check().map_err(error_text)?;
+                work(store, cancel)
+            })
+            .await;
+            let Some(view) = view.upgrade().filter(|view| view.epoch.get() == epoch) else {
+                return;
+            };
+            view.pending.take();
+            match result {
+                Ok(Ok(value)) => done(&view, value),
+                Ok(Err(message)) => view.status.set_text(&message),
+                Err(_) => view.status.set_text("知识库操作失败。"),
+            }
+            view.sync_controls();
+        });
+    }
+
+    fn sync_controls(&self) {
+        let idle = self.pending.borrow().is_none();
+        let space = self.spaces.active().is_some();
+        self.create_space.set_sensitive(idle);
+        self.create_collection.set_sensitive(idle && space);
+        self.add.set_sensitive(idle && space);
+        self.capture.set_sensitive(
+            idle && self.reader.buffer().has_selection() && self.open.borrow().is_some(),
+        );
+    }
+
+    fn refresh(self: &Rc<Self>, state: TabState) {
+        self.rebuilding.set(true);
+        clear_rows(&self.documents);
+        self.documents.set_sensitive(false);
+        self.collections.set_sensitive(false);
+        self.roots.set_sensitive(false);
+        self.rebuilding.set(false);
+        let space = state.space;
+        let collection = state.collection;
+        let root = state.root.clone();
+        self.run(
+            Job::Read,
+            None,
+            move |store, _| {
+                let spaces = store.spaces().map_err(error_text)?;
+                let space = space
+                    .filter(|space| spaces.iter().any(|(id, _)| id == space))
+                    .or_else(|| spaces.first().map(|(id, _)| *id));
+                let mut catalog = Catalog {
+                    spaces,
+                    ..Catalog::default()
+                };
+                let Some(space) = space else {
+                    return Ok((None, None, None, catalog));
+                };
+                catalog.collections = store.collections(space).map_err(error_text)?;
+                catalog.roots = store.roots(space).map_err(error_text)?;
+                let collection = collection.filter(|collection| {
+                    catalog.collections.iter().any(|(id, _)| id == collection)
+                });
+                let root = root.filter(|path| catalog.roots.iter().any(|root| &root.path == path));
+                catalog.documents = store.documents(space, collection).map_err(error_text)?;
+                if let Some(root) = &root {
+                    catalog.documents.retain(|doc| doc.path.starts_with(root));
+                }
+                Ok((Some(space), collection, root, catalog))
+            },
+            |view, (space, collection, root, catalog)| {
+                view.catalog.replace(catalog);
+                let Some(state) = view.update(|state| {
+                    state.space = space;
+                    state.collection = collection;
+                    state.root = root;
+                    if state.document.as_ref().is_some_and(|id| {
+                        !view
+                            .catalog
+                            .borrow()
+                            .documents
+                            .iter()
+                            .any(|doc| &doc.id == id)
+                    }) {
+                        state.document = None;
+                    }
+                }) else {
+                    return;
+                };
+                view.render_catalog(&state);
+                if let Some(id) = state.document {
+                    let stale = view
+                        .open
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|open| open.document_id() != id);
+                    if stale {
+                        view.open_document(Some(id));
+                    }
+                }
+            },
+        );
+    }
+
+    fn render_catalog(&self, state: &TabState) {
+        self.rebuilding.set(true);
+        let catalog = self.catalog.borrow();
+        self.spaces.remove_all();
+        for (_, name) in &catalog.spaces {
+            self.spaces.append_text(name);
+        }
+        self.spaces.set_active(
+            catalog
+                .spaces
+                .iter()
+                .position(|(id, _)| Some(*id) == state.space)
+                .map(|index| index as u32),
+        );
+        self.collections.remove_all();
+        self.collections.append_text("全部资料");
+        for (_, name) in &catalog.collections {
+            self.collections.append_text(name);
+        }
+        self.collections.set_active(Some(
+            catalog
+                .collections
+                .iter()
+                .position(|(id, _)| Some(*id) == state.collection)
+                .map_or(0, |index| index as u32 + 1),
+        ));
+        self.roots.remove_all();
+        self.roots.append_text("全部来源");
+        for root in &catalog.roots {
+            self.roots.append_text(&display_path(&root.path));
+        }
+        self.roots.set_active(Some(
+            catalog
+                .roots
+                .iter()
+                .position(|root| Some(&root.path) == state.root.as_ref())
+                .map_or(0, |index| index as u32 + 1),
+        ));
+        clear_rows(&self.documents);
+        for doc in &catalog.documents {
+            let row = list_row(&display_path(&doc.path));
+            self.documents.append(&row);
+            if state.document.as_deref() == Some(doc.id.as_str()) {
+                self.documents.select_row(Some(&row));
+            }
+        }
+        drop(catalog);
+        let (label, action) = match &state.intake {
+            Some(intake @ Intake::Root(_, _)) => (display_path(intake.path()), "加入空间"),
+            Some(intake @ Intake::File(_, _)) => (display_path(intake.path()), "收藏文件"),
+            None => (String::new(), "添加来源"),
+        };
+        self.intake.set_text(&label);
+        self.intake.set_visible(state.intake.is_some());
+        self.add.set_label(action);
+        self.add.set_visible(state.intake.is_some());
+        self.collections.set_sensitive(state.space.is_some());
+        self.roots.set_sensitive(state.space.is_some());
+        self.documents.set_sensitive(state.space.is_some());
+        self.rebuilding.set(false);
+        self.sync_controls();
+    }
+
+    fn filter(self: &Rc<Self>, field: u8, position: Option<usize>) {
+        let Some(view) = self.update(|state| {
+            let catalog = self.catalog.borrow();
+            match field {
+                0 => {
+                    state.space = position
+                        .and_then(|position| catalog.spaces.get(position).map(|(id, _)| *id));
+                    state.collection = None;
+                    state.root = None;
+                }
+                1 => {
+                    state.collection = position
+                        .and_then(|position| position.checked_sub(1))
+                        .and_then(|position| catalog.collections.get(position).map(|(id, _)| *id))
+                }
+                _ => {
+                    state.root = position
+                        .and_then(|position| position.checked_sub(1))
+                        .and_then(|position| {
+                            catalog.roots.get(position).map(|root| root.path.clone())
+                        })
+                }
+            }
+            state.document = None;
+        }) else {
+            return;
+        };
+        self.clear_reader();
+        self.refresh(view);
+    }
+
+    fn create_space(self: &Rc<Self>) {
+        let name = self.space_name.text().trim().to_owned();
+        if name.is_empty() || self.current().is_none() || self.pending.borrow().is_some() {
+            return;
+        }
+        self.run(
+            Job::Write,
+            None,
+            move |store, _| store.create_space(&name).map_err(error_text),
+            |view, space| {
+                view.space_name.set_text("");
+                if let Some(state) = view.update(|state| {
+                    state.space = Some(space);
+                    state.collection = None;
+                    state.root = None;
+                    state.document = None;
+                }) {
+                    view.clear_reader();
+                    view.refresh(state);
+                }
+            },
+        );
+    }
+
+    fn create_collection(self: &Rc<Self>) {
+        let name = self.collection_name.text().trim().to_owned();
+        let Some(space) = self.current().and_then(|state| state.space) else {
+            return;
+        };
+        if name.is_empty() || self.pending.borrow().is_some() {
+            return;
+        }
+        self.run(
+            Job::Write,
+            None,
+            move |store, _| store.create_collection(space, &name).map_err(error_text),
+            |view, collection| {
+                view.collection_name.set_text("");
+                if let Some(state) = view.update(|state| {
+                    state.collection = Some(collection);
+                    state.document = None;
+                }) {
+                    view.clear_reader();
+                    view.refresh(state);
+                }
+            },
+        );
+    }
+
+    fn collect(self: &Rc<Self>) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current() else { return };
+        let (Some(space), Some(intake)) = (state.space, state.intake) else {
+            return;
+        };
+        let Some(hold) = self.hold(intake.path()) else {
+            return;
+        };
+        let collection = state.collection;
+        self.run(
+            Job::Write,
+            Some(hold),
+            move |mut store, cancel| match intake {
+                Intake::Root(path, identity) => {
+                    text_workspace::attach_expected_root(&mut store, space, &path, identity)
+                        .map_err(error_text)?;
+                    Ok(None)
+                }
+                Intake::File(path, identity) => {
+                    let root = store
+                        .roots(space)
+                        .map_err(error_text)?
+                        .into_iter()
+                        .filter(|root| path.starts_with(&root.path))
+                        .max_by_key(|root| root.path.components().count())
+                        .ok_or("请先将该文件所在目录加入这个知识空间。")?;
+                    let relative = path.strip_prefix(&root.path).map_err(error_text)?;
+                    let open = text_workspace::register_expected_text(
+                        &mut store, space, &root.path, relative, identity, collection, &cancel,
+                    )
+                    .map_err(error_text)?;
+                    Ok(Some(open.document_id().to_owned()))
+                }
+            },
+            |view, document| {
+                view.status.set_text(if document.is_some() {
+                    "已收藏文件。"
+                } else {
+                    "已加入来源目录。"
+                });
+                if let Some(state) = view.update(|state| {
+                    state.intake = None;
+                    if document.is_some() {
+                        state.root = None;
+                        state.document = document;
+                    }
+                }) {
+                    view.refresh(state);
+                }
+            },
+        );
+    }
+
+    fn clear_reader(&self) {
+        self.open.take();
+        self.comment.set_text("");
+        self.reader.buffer().set_text("");
+        self.title.set_text("选择资料以阅读原文");
+        self.capture.set_sensitive(false);
+        self.show_excerpts(Vec::new());
+    }
+
+    fn open_document(self: &Rc<Self>, document: Option<String>) {
+        let Some(state) = self.update(|state| state.document = document.clone()) else {
+            return;
+        };
+        self.cancel();
+        self.clear_reader();
+        let (Some(space), Some(document)) = (state.space, document) else {
+            return;
+        };
+        let Some(hold) = self.hold_document(&document) else {
+            return;
+        };
+        self.status.set_text("正在核对来源…");
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                let excerpts = store.excerpts(space, &document).map_err(error_text)?;
+                let open = text_workspace::open_text(&mut store, space, &document, &cancel)
+                    .map_err(error_text);
+                Ok((excerpts, open))
+            },
+            |view, (excerpts, open)| {
+                view.show_excerpts(excerpts);
+                match open {
+                    Ok(open) => {
+                        view.title.set_text(&display_path(open.path()));
+                        view.reader.buffer().set_text(open.text());
+                        view.open.replace(Some(Arc::new(open)));
+                        view.status.set_text("");
+                    }
+                    Err(message) => view.status.set_text(&message),
+                }
+            },
+        );
+    }
+
+    fn show_excerpts(&self, excerpts: Vec<Excerpt>) {
+        clear_rows(&self.excerpts);
+        for excerpt in &excerpts {
+            let quote = excerpt.anchor.quote().lines().next().unwrap_or_default();
+            let caption = if excerpt.comment.is_empty() {
+                quote.to_owned()
+            } else {
+                format!("{} · {quote}", excerpt.comment)
+            };
+            self.excerpts.append(&list_row(&caption));
+        }
+        self.saved_excerpts.replace(excerpts);
+    }
+
+    fn capture_selection(self: &Rc<Self>) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(space) = self.current().and_then(|state| state.space) else {
+            return;
+        };
+        let Some(open) = self.open.borrow().clone() else {
+            return;
+        };
+        let Some((start, end)) = self.reader.buffer().selection_bounds() else {
+            return;
+        };
+        let Some(start) = byte_offset(open.text(), start.offset()) else {
+            return;
+        };
+        let Some(end) = byte_offset(open.text(), end.offset()) else {
+            return;
+        };
+        let Ok(request_id) = markdown::new_id() else {
+            self.status.set_text("无法生成摘录编号。");
+            return;
+        };
+        let comment = self.comment.text().to_string();
+        let original_comment = comment.clone();
+        self.run(
+            Job::Write,
+            None,
+            move |mut store, _| {
+                text_workspace::capture_selection(
+                    &mut store,
+                    space,
+                    &open,
+                    CaptureSelection {
+                        request_id: &request_id,
+                        range: start..end,
+                        comment: &comment,
+                        markdown_hint: None,
+                    },
+                )
+                .map_err(error_text)?;
+                store
+                    .excerpts(space, open.document_id())
+                    .map_err(error_text)
+            },
+            move |view, excerpts| {
+                if view.comment.text().as_str() == original_comment {
+                    view.comment.set_text("");
+                }
+                view.show_excerpts(excerpts);
+                view.status.set_text("摘录已保存。");
+            },
+        );
+    }
+
+    fn reopen(self: &Rc<Self>, excerpt: Excerpt) {
+        let Some(state) = self.current() else { return };
+        let (Some(space), Some(document)) = (state.space, state.document) else {
+            return;
+        };
+        let Some(hold) = self.hold_document(&document) else {
+            return;
+        };
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                text_workspace::reopen_excerpt(&mut store, space, &excerpt, &cancel)
+                    .map_err(error_text)
+            },
+            |view, reopened| {
+                view.open.take();
+                view.capture.set_sensitive(false);
+                if let Some(source) = reopened.source {
+                    let source = Arc::new(source);
+                    view.title.set_text(&display_path(source.path()));
+                    view.reader.buffer().set_text(source.text());
+                    view.open.replace(Some(source.clone()));
+                    match reopened.resolution {
+                        AnchorResolution::Exact(range) => {
+                            view.highlight(source.text(), range, "已定位摘录原文。")
+                        }
+                        AnchorResolution::Updated(range) => {
+                            view.highlight(source.text(), range, "来源已更新，已重新定位摘录。")
+                        }
+                        AnchorResolution::Ambiguous { .. } => {
+                            view.status.set_text("找到多个可能位置，请核对原文。")
+                        }
+                        AnchorResolution::Unavailable(reason) => {
+                            view.status.set_text(unavailable(reason))
+                        }
+                    }
+                } else {
+                    view.reader.buffer().set_text("");
+                    if let AnchorResolution::Unavailable(reason) = reopened.resolution {
+                        view.status.set_text(unavailable(reason));
+                    }
+                }
+            },
+        );
+    }
+
+    fn hold(&self, path: &Path) -> Option<device_release::TransferGuard> {
+        match device_release::hold_transfer(&[path]) {
+            Ok(held) => Some(held),
+            Err(message) => {
+                self.status.set_text(message);
+                None
+            }
+        }
+    }
+
+    fn hold_document(&self, document: &str) -> Option<device_release::TransferGuard> {
+        let catalog = self.catalog.borrow();
+        self.hold(
+            &catalog
+                .documents
+                .iter()
+                .find(|candidate| candidate.id == document)?
+                .path,
+        )
+    }
+
+    fn highlight(&self, text: &str, range: TextRange, status: &str) {
+        let Some(range) = range.as_range() else {
+            return;
+        };
+        let (Some(before), Some(selection)) = (text.get(..range.start), text.get(range)) else {
+            return;
+        };
+        let start = before.chars().count() as i32;
+        let end = start + selection.chars().count() as i32;
+        let buffer = self.reader.buffer();
+        let mut start = buffer.iter_at_offset(start);
+        buffer.select_range(&start, &buffer.iter_at_offset(end));
+        self.reader.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
+        self.status.set_text(status);
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub(super) fn supports_text(name: &OsStr) -> bool {
+    text_workspace::supports_text(Path::new(name))
+}
+
+fn error_text(error: impl std::fmt::Display) -> String {
+    format!("知识库操作失败：{error}")
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    crate::trash_ui::display_path(path.as_os_str())
+}
+
+fn unavailable(reason: AnchorUnavailable) -> &'static str {
+    match reason {
+        AnchorUnavailable::Source(SourceUnavailable::Missing) => "来源文件已失效。",
+        AnchorUnavailable::Source(SourceUnavailable::Offline) => "来源目录暂不可用。",
+        AnchorUnavailable::Source(SourceUnavailable::Replaced) => "来源已被替换。",
+        AnchorUnavailable::Source(SourceUnavailable::IdentityConflict) => {
+            "来源的 Notes 文档身份冲突。"
+        }
+        AnchorUnavailable::Source(SourceUnavailable::Unverified) => "无法核对原文身份。",
+        AnchorUnavailable::QuoteNotFound => "当前版本中未找到摘录原文。",
+        AnchorUnavailable::MarkdownBlockUnavailable => "原 Markdown 块暂无法定位。",
+        AnchorUnavailable::CapturedRangeMismatch | AnchorUnavailable::InvalidAnchor => {
+            "无法定位摘录。"
+        }
+    }
+}
+
+fn byte_offset(text: &str, characters: i32) -> Option<usize> {
+    let characters = usize::try_from(characters).ok()?;
+    text.char_indices()
+        .map(|(offset, _)| offset)
+        .chain([text.len()])
+        .nth(characters)
+}
+
+fn heading(caption: &str) -> gtk::Label {
+    let text = gtk::Label::new(Some(caption));
+    text.add_css_class("heading");
+    text.set_xalign(0.0);
+    text
+}
+
+fn combo(name: &str, caption: &str) -> gtk::ComboBoxText {
+    let combo = gtk::ComboBoxText::new();
+    combo.set_widget_name(name);
+    crate::browser_chrome::accessible_text(&combo, caption, None);
+    combo
+}
+
+fn name_field(parent: &gtk::Box, placeholder: &str, label: &str) -> (gtk::Entry, gtk::Button) {
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("linked");
+    let field = gtk::Entry::builder()
+        .placeholder_text(placeholder)
+        .width_chars(10)
+        .hexpand(true)
+        .build();
+    let action = gtk::Button::with_label(label);
+    group.append(&field);
+    group.append(&action);
+    parent.append(&group);
+    (field, action)
+}
+
+fn scroll(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .child(content)
+        .vexpand(true)
+        .hexpand(true)
+        .build()
+}
+
+fn clear_rows(rows: &gtk::ListBox) {
+    while let Some(row) = rows.row_at_index(0) {
+        rows.remove(&row);
+    }
+}
+
+fn list_row(text: &str) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .margin_top(5)
+        .margin_bottom(5)
+        .margin_start(6)
+        .margin_end(6)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build();
+    gtk::ListBoxRow::builder()
+        .child(&label)
+        .tooltip_text(text)
+        .build()
+}
+
+#[cfg(test)]
+mod tests;

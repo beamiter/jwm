@@ -41,6 +41,9 @@ pub(super) fn install(
         let Some(window) = weak_window.upgrade() else {
             return;
         };
+        if state.borrow().in_knowledge() {
+            return;
+        }
         if crate::comparison::has_focus(&window) {
             copy_ui::notice(&status, "请从主文件列表选择项目。");
             return;

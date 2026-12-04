@@ -731,11 +731,27 @@ dependencies = [
  "jwm_file_core",
  "jwm_file_index",
  "jwm_file_ops",
+ "jwm_knowledge",
  "jwm_markdown",
  "libc",
  "rusqlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "jwm_knowledge"
+version = "0.1.0"
+dependencies = [
+ "jwm_content_core",
+ "jwm_file_core",
+ "jwm_markdown",
+ "libc",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]

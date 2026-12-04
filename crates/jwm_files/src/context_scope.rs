@@ -15,6 +15,7 @@ impl Scope {
         let parent = browser.parent.as_ref()?;
         if browser.pending.is_some()
             || browser.dialog_open
+            || browser.in_knowledge()
             || device_release::is_preparing(browser.path())
             || !model.represents(&browser.entries)
         {

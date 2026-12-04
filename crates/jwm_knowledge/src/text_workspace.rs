@@ -9,7 +9,7 @@ use crate::{
     },
     local_source::{self, LocalIdentity, LocalSourceError, LocalText},
     markdown,
-    store::{Excerpt, FileObservation, Root, SpaceId, Store, StoreError, VersionId},
+    store::{CollectionId, Excerpt, FileObservation, Root, SpaceId, Store, StoreError, VersionId},
 };
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
@@ -82,23 +82,6 @@ impl From<StoreError> for TextWorkspaceError {
 
 type Result<T> = std::result::Result<T, TextWorkspaceError>;
 
-/// The verified text and the route from which it was read.
-#[derive(Debug)]
-pub struct ReadingText {
-    path: PathBuf,
-    text: String,
-}
-
-impl ReadingText {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-}
-
 /// A specific version of a registered document, ready for display and capture.
 #[derive(Debug)]
 pub struct OpenText {
@@ -106,7 +89,8 @@ pub struct OpenText {
     document_id: String,
     version: VersionId,
     fingerprint: [u8; FINGERPRINT_BYTES],
-    source: ReadingText,
+    path: PathBuf,
+    text: String,
 }
 
 impl OpenText {
@@ -115,11 +99,11 @@ impl OpenText {
     }
 
     pub fn path(&self) -> &Path {
-        self.source.path()
+        &self.path
     }
 
     pub fn text(&self) -> &str {
-        self.source.text()
+        &self.text
     }
 
     pub fn version(&self) -> VersionId {
@@ -137,7 +121,7 @@ pub struct CaptureSelection<'a> {
 #[derive(Debug)]
 pub struct ReopenedExcerpt {
     pub resolution: AnchorResolution,
-    pub source: Option<ReadingText>,
+    pub source: Option<OpenText>,
 }
 
 /// Attaches a directory after the user explicitly selects it for this space.
@@ -177,7 +161,7 @@ pub fn register_text(
     relative: &Path,
     cancel: &Cancellation,
 ) -> Result<OpenText> {
-    register(store, space, root, relative, None, cancel)
+    register(store, space, root, relative, None, None, cancel)
 }
 
 /// Registers the Files view's selected file using its observed file identity.
@@ -187,9 +171,18 @@ pub fn register_expected_text(
     root: &Path,
     relative: &Path,
     expected: FileIdentity,
+    collection: Option<CollectionId>,
     cancel: &Cancellation,
 ) -> Result<OpenText> {
-    register(store, space, root, relative, Some(expected), cancel)
+    register(
+        store,
+        space,
+        root,
+        relative,
+        Some(expected),
+        collection,
+        cancel,
+    )
 }
 
 fn register(
@@ -198,6 +191,7 @@ fn register(
     root: &Path,
     relative: &Path,
     expected: Option<FileIdentity>,
+    collection: Option<CollectionId>,
     cancel: &Cancellation,
 ) -> Result<OpenText> {
     require_text(relative)?;
@@ -222,7 +216,12 @@ fn register(
         None => local_source::read_text(root, root_identity, relative, MAX_TEXT_BYTES, cancel),
     }?;
     let verified = VerifiedText::new(root, root_identity, relative, source)?;
-    let (document_id, version) = store.register_file(space, verified.observation())?;
+    let (document_id, version) = match collection {
+        Some(collection) => {
+            store.register_file_in_collection(space, collection, verified.observation())
+        }
+        None => store.register_file(space, verified.observation()),
+    }?;
     Ok(verified.into_open(space, document_id, version))
 }
 
@@ -332,7 +331,7 @@ pub fn reopen_excerpt(
     };
     Ok(ReopenedExcerpt {
         resolution: excerpt.anchor.resolve(text),
-        source: Some(opened.source),
+        source: Some(opened),
     })
 }
 
@@ -343,12 +342,22 @@ fn unavailable(reason: SourceUnavailable) -> ReopenedExcerpt {
     }
 }
 
+/// Whether the file name is a supported Markdown or plain-text source type.
+pub fn supports_text(path: &Path) -> bool {
+    is_markdown(path)
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+    })
+}
+
 fn require_text(path: &Path) -> Result<()> {
-    if path.extension().is_some_and(|extension| {
-        ["md", "markdown", "txt"]
-            .iter()
-            .any(|suffix| extension.eq_ignore_ascii_case(suffix))
-    }) {
+    if supports_text(path) {
         Ok(())
     } else {
         Err(TextWorkspaceError::UnsupportedFormat)
@@ -411,8 +420,12 @@ impl<'a> VerifiedText<'a> {
         relative: &'a Path,
         source: LocalText,
     ) -> Result<Self> {
-        let notes_id = markdown::document_id(&source.text)
-            .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::IdentityConflict))?;
+        let notes_id = if is_markdown(relative) {
+            markdown::document_id(&source.text)
+                .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::IdentityConflict))?
+        } else {
+            None
+        };
         let mut fingerprint = [0; FINGERPRINT_BYTES];
         fingerprint[..METADATA_BYTES].copy_from_slice(&source.version.cache_key_bytes());
         fingerprint[METADATA_BYTES..].copy_from_slice(&Sha256::digest(source.text.as_bytes()));
@@ -448,10 +461,8 @@ impl<'a> VerifiedText<'a> {
             document_id,
             version,
             fingerprint: self.fingerprint,
-            source: ReadingText {
-                path: self.root.join(self.relative),
-                text: self.text,
-            },
+            path: self.root.join(self.relative),
+            text: self.text,
         }
     }
 }
@@ -519,14 +530,15 @@ mod tests {
         let range = start..start + "证据".len();
         let selected = file_identity(&path);
         assert!(matches!(
-            register_expected_text(&mut store, space, &root, relative, selected, &cancel),
+            register_expected_text(&mut store, space, &root, relative, selected, None, &cancel),
             Err(TextWorkspaceError::Unavailable(
                 SourceUnavailable::Unverified
             ))
         ));
         attach_expected_root(&mut store, space, &root, file_identity(&root)).unwrap();
         let opened =
-            register_expected_text(&mut store, space, &root, relative, selected, &cancel).unwrap();
+            register_expected_text(&mut store, space, &root, relative, selected, None, &cancel)
+                .unwrap();
         assert_eq!(opened.document_id(), NOTE_ID);
         assert_eq!(opened.path(), &path);
         assert_eq!(opened.text(), original);
@@ -602,7 +614,8 @@ mod tests {
         let root = fixture.source_dir();
         let relative = Path::new("experiment.txt");
         let path = root.join(relative);
-        fs::write(&path, "Evidence from trial A").unwrap();
+        let contents = format!("Evidence from trial A\n<!-- jwm-document-id: {NOTE_ID} -->\n");
+        fs::write(&path, &contents).unwrap();
         let selected = file_identity(&path);
         let cancel = Cancellation::default();
         let mut store = fixture.store();
@@ -615,6 +628,7 @@ mod tests {
         attach_root(&mut store, space, &root).unwrap();
         let opened = register_text(&mut store, space, &root, relative, &cancel).unwrap();
         let doc = opened.document_id();
+        assert!(store.documents(space, None).unwrap()[0].notes_id.is_none());
         let captured = capture_selection(
             &mut store,
             space,
@@ -634,9 +648,9 @@ mod tests {
         );
         assert!(outside.source.is_none());
         fs::rename(&path, root.join("held.txt")).unwrap();
-        fs::write(&path, "Evidence from trial A").unwrap();
+        fs::write(&path, contents).unwrap();
         assert!(matches!(
-            register_expected_text(&mut store, space, &root, relative, selected, &cancel),
+            register_expected_text(&mut store, space, &root, relative, selected, None, &cancel),
             Err(TextWorkspaceError::Source(LocalSourceError::Changed))
         ));
         let replaced = reopen_excerpt(&mut store, space, &captured, &cancel).unwrap();
