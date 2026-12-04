@@ -96,6 +96,7 @@ enum Action {
 }
 pub(crate) enum Effect {
     OpenNote(PathBuf),
+    OpenResearchExcerpt(String),
     SaveAs(PathBuf, bool),
     KeepConflictCopy(u64),
     Notebook,
@@ -642,18 +643,22 @@ impl App {
             );
         }
         if matches!(&self.document, Document::Notes(n) if n.managed) {
-            for (x, label, action) in [
-                (488., "反向链接", Action::Backlinks),
-                (610., "打开链接", Action::FollowLink),
-            ] {
-                self.text_button(
-                    cr,
-                    Rect::new(x, ui::header() + 6., 110., ui::tools() - 12.),
-                    label,
-                    action,
-                    false,
-                );
-            }
+            self.text_button(
+                cr,
+                Rect::new(488., ui::header() + 6., 110., ui::tools() - 12.),
+                "反向链接",
+                Action::Backlinks,
+                false,
+            );
+        }
+        if matches!(&self.document, Document::Notes(_)) {
+            self.text_button(
+                cr,
+                Rect::new(610., ui::header() + 6., 110., ui::tools() - 12.),
+                "打开链接",
+                Action::FollowLink,
+                false,
+            );
         }
         if matches!(&self.document, Document::Notes(n) if n.managed) {
             self.text_button(
@@ -1679,6 +1684,24 @@ impl App {
         }
     }
 
+    fn follow_note_link(&mut self) -> Result<(), String> {
+        let Document::Notes(notes) = &mut self.document else {
+            return Ok(());
+        };
+        if let Some(id) = notes.excerpt_at_caret() {
+            self.effects
+                .push(Effect::OpenResearchExcerpt(id.to_owned()));
+        } else if notes.open_attachment()? {
+            if let Some(preview) = notes.attachment_ready.take() {
+                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
+            }
+        } else {
+            notes.follow_knowledge_link()?;
+            self.focus = Focus::Editor;
+        }
+        Ok(())
+    }
+
     fn action(&mut self, action: Action) {
         if let Action::Note(path, generation) = &action
             && !matches!(&self.document, Document::Notes(n)
@@ -1774,24 +1797,8 @@ impl App {
                 }
             }
             Action::FollowLink => {
-                if let Document::Notes(notes) = &mut self.document {
-                    match notes.open_attachment() {
-                        Ok(true) => {
-                            if let Some(preview) = notes.attachment_ready.take() {
-                                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
-                            }
-                            return;
-                        }
-                        Err(error) => {
-                            self.error(error);
-                            return;
-                        }
-                        Ok(false) => (),
-                    }
-                    match notes.follow_knowledge_link() {
-                        Ok(()) => self.focus = Focus::Editor,
-                        Err(error) => self.error(error),
-                    }
+                if let Err(error) = self.follow_note_link() {
+                    self.error(error);
                 }
             }
             Action::Palette => {
@@ -2728,16 +2735,7 @@ impl App {
                 Some(if event.repeat {
                     Ok(())
                 } else {
-                    match notes.open_attachment() {
-                        Ok(true) => {
-                            if let Some(preview) = notes.attachment_ready.take() {
-                                self.dialog = Some(Dialog::Attachment(Box::new(preview)));
-                            }
-                            Ok(())
-                        }
-                        Ok(false) => notes.follow_knowledge_link(),
-                        Err(error) => Err(error),
-                    }
+                    self.follow_note_link()
                 })
             } else {
                 None
@@ -3171,6 +3169,58 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_citation_follow_uses_the_caret_and_keeps_the_note_open() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let cited = jwm_markdown::references::excerpt_reference(id).unwrap();
+        let text = format!("> 示例 {cited}\n\n笔记 😀 {cited}\n");
+        let path =
+            std::env::temp_dir().join(format!("jwm-follow-citation-{}.md", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        assert!(!notes.managed);
+        notes.editor.cursor = text.find("来源").unwrap();
+        notes.editor.anchor = notes.editor.cursor;
+        assert!(!notes.has_followable_link());
+        notes.editor.cursor = text.rfind("来源").unwrap();
+        notes.editor.anchor = notes.editor.cursor;
+        assert!(notes.has_followable_link());
+        app.ime("文献".into(), true);
+        app.action(Action::FollowLink);
+        assert!(
+            matches!(app.effects.pop(), Some(Effect::OpenResearchExcerpt(target)) if target == id)
+        );
+
+        app.action(Action::Palette);
+        let Some(Dialog::Palette(palette)) = &app.dialog else {
+            panic!()
+        };
+        let index = palette
+            .catalog
+            .iter()
+            .position(|entry| entry.id == Action::FollowLink)
+            .unwrap();
+        app.action(Action::PaletteExecute(
+            index,
+            palette.session,
+            palette.query.revision,
+        ));
+        assert!(
+            matches!(app.effects.pop(), Some(Effect::OpenResearchExcerpt(target)) if target == id)
+        );
+
+        let Document::Notes(notes) = &app.document else {
+            panic!()
+        };
+        assert!(notes.dirty);
+        assert!(notes.editor.text.contains("文献"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn palette_save_retains_external_conflict_guard() {

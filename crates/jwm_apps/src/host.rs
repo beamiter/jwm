@@ -9,7 +9,10 @@ use gio::prelude::*;
 use jwm_knowledge::notes_member::NotesMemberVersion;
 use std::{
     collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs,
     num::NonZeroU32,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -20,12 +23,16 @@ use winit::{
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::ModifiersState,
-    platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11},
+    platform::{
+        wayland::{EventLoopExtWayland, WindowAttributesExtWayland},
+        x11::{EventLoopExtX11, WindowAttributesExtX11},
+    },
     window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId},
 };
 
 enum UserEvent {
     NotesSearchReady(WindowId),
+    ExcerptLaunchFailed(WindowId),
     #[cfg(feature = "accessibility")]
     Accessibility(accesskit_winit::Event),
 }
@@ -63,12 +70,94 @@ struct Host {
     clipboard: Option<arboard::Clipboard>,
     failure: Option<String>,
     requests: std::sync::mpsc::Receiver<OpenRequest>,
+    files_display: Option<FilesDisplay>,
 }
 
 #[derive(Default)]
 struct OpenRequest {
     paths: Vec<PathBuf>,
     expected: Option<[u8; 56]>,
+}
+
+enum FilesDisplay {
+    X11(OsString),
+    Wayland {
+        name: OsString,
+        runtime: Option<OsString>,
+        socket: PathBuf,
+        identity: (u64, u64),
+    },
+}
+
+impl FilesDisplay {
+    fn named_wayland() -> Option<Self> {
+        let name = std::env::var_os("WAYLAND_DISPLAY").filter(|name| !name.is_empty())?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let name_path = Path::new(&name);
+        let socket = if name_path.is_absolute() {
+            name_path.to_owned()
+        } else {
+            let directory = Path::new(runtime.as_ref()?);
+            if !directory.is_absolute() {
+                return None;
+            }
+            directory.join(name_path)
+        };
+        let identity = socket_identity(&socket)?;
+        Some(Self::Wayland {
+            name,
+            runtime,
+            socket,
+            identity,
+        })
+    }
+
+    fn spawn(&self, id: &str) -> Result<gio::Subprocess, String> {
+        let uri = jwm_markdown::references::excerpt_uri(id).ok_or("摘录编号无效。")?;
+        let executable = std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("jwm-files");
+        let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
+        launcher.unsetenv("WAYLAND_SOCKET");
+        match self {
+            Self::X11(display) => {
+                launcher.setenv("GDK_BACKEND", "x11", true);
+                launcher.setenv("DISPLAY", display, true);
+                launcher.unsetenv("WAYLAND_DISPLAY");
+            }
+            Self::Wayland {
+                name,
+                runtime,
+                socket,
+                identity,
+            } => {
+                if socket_identity(socket) != Some(*identity) {
+                    return Err("当前 Wayland 显示会话已改变，无法打开摘录。".into());
+                }
+                launcher.setenv("GDK_BACKEND", "wayland", true);
+                launcher.setenv("WAYLAND_DISPLAY", name, true);
+                launcher.unsetenv("DISPLAY");
+                if let Some(runtime) = runtime {
+                    launcher.setenv("XDG_RUNTIME_DIR", runtime, true);
+                }
+            }
+        }
+        launcher
+            .spawn(&[
+                executable.as_os_str(),
+                OsStr::new("--open-anchor"),
+                OsStr::new(&uri),
+            ])
+            .map_err(|error| format!("无法启动 Files：{error}"))
+    }
+}
+
+fn socket_identity(socket: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(socket).ok()?;
+    metadata
+        .file_type()
+        .is_socket()
+        .then(|| (metadata.dev(), metadata.ino()))
 }
 
 pub(crate) fn run(
@@ -96,7 +185,8 @@ pub(crate) fn run(
     // it owns no widgets. Pump its context beside the native event loop.
     let scoped_id = notebook.as_ref().map(|scope| scope.application_id(id));
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
-    if notebook.is_some() && std::env::var_os("WAYLAND_SOCKET").is_some() {
+    let inherited_wayland = std::env::var_os("WAYLAND_SOCKET").is_some();
+    if notebook.is_some() && inherited_wayland {
         // The inherited socket number describes this process, not its compositor.
         flags |= gio::ApplicationFlags::NON_UNIQUE;
     }
@@ -142,7 +232,25 @@ pub(crate) fn run(
             .flush_sync(gio::Cancellable::NONE)?;
         return Ok(());
     }
+    // Wayland consumes the inherited descriptor while connecting. A connection
+    // made that way does not prove which named socket another app should open.
+    let named_wayland = if notes && !inherited_wayland {
+        FilesDisplay::named_wayland()
+    } else {
+        None
+    };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let files_display = if !notes {
+        None
+    } else if event_loop.is_x11() {
+        std::env::var_os("DISPLAY")
+            .filter(|display| !display.is_empty())
+            .map(FilesDisplay::X11)
+    } else if event_loop.is_wayland() {
+        named_wayland
+    } else {
+        None
+    };
     let mut host = Host {
         proxy: event_loop.create_proxy(),
         id: id.into(),
@@ -154,6 +262,7 @@ pub(crate) fn run(
         clipboard: arboard::Clipboard::new().ok(),
         failure: None,
         requests,
+        files_display,
     };
     event_loop.run_app(&mut host)?;
     if let Some(error) = host.failure {
@@ -383,6 +492,28 @@ impl Host {
                         native.app.show_error(error.to_string());
                     }
                 }
+                Effect::OpenResearchExcerpt(excerpt) => {
+                    let result = self
+                        .files_display
+                        .as_ref()
+                        .ok_or_else(|| "无法重新连接当前显示会话以打开摘录。".to_owned())
+                        .and_then(|display| display.spawn(&excerpt));
+                    match result {
+                        Ok(child) => {
+                            let proxy = self.proxy.clone();
+                            child.wait_check_async(gio::Cancellable::NONE, move |result| {
+                                if result.is_err() {
+                                    let _ = proxy.send_event(UserEvent::ExcerptLaunchFailed(id));
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            if let Some(native) = self.windows.get_mut(&id) {
+                                native.app.show_error(error);
+                            }
+                        }
+                    }
+                }
                 Effect::SaveAs(path, close) => self.save_as(id, &path, close),
                 Effect::KeepConflictCopy(revision) => self.keep_conflict_copy(id, revision),
                 Effect::Notebook => {
@@ -463,6 +594,12 @@ impl ApplicationHandler<UserEvent> for Host {
                 {
                     native.app.apply_knowledge_clipboard(&mut self.clipboard);
                     native.window.set_title(&native.app.title());
+                    native.window.request_redraw();
+                }
+            }
+            UserEvent::ExcerptLaunchFailed(id) => {
+                if let Some(native) = self.windows.get_mut(&id) {
+                    native.app.show_error("Files 无法打开知识摘录。".into());
                     native.window.request_redraw();
                 }
             }
@@ -746,5 +883,34 @@ impl NativeWindow {
         self.window
             .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(2., 20.));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod files_display_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn refuses_renamed_wayland_socket_after_display_capture() {
+        let directory =
+            std::env::temp_dir().join(format!("jwm-notes-display-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let socket = directory.join("wayland-0");
+        let original = UnixListener::bind(&socket).unwrap();
+        let display = FilesDisplay::Wayland {
+            name: "wayland-0".into(),
+            runtime: Some(directory.as_os_str().to_owned()),
+            identity: socket_identity(&socket).unwrap(),
+            socket: socket.clone(),
+        };
+        fs::rename(&socket, directory.join("original")).unwrap();
+        let replacement = UnixListener::bind(&socket).unwrap();
+        let error = display
+            .spawn("0123456789abcdef0123456789abcdef")
+            .unwrap_err();
+        assert_eq!(error, "当前 Wayland 显示会话已改变，无法打开摘录。");
+        drop((original, replacement));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

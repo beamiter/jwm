@@ -1227,6 +1227,11 @@ filename, location, and a stable excerpt reference. The saved quotation and
 citation can be copied while the source is offline. Double-click an excerpt
 in Files to resolve its location against the current source.
 
+In Notes, put the caret on a pasted excerpt link and use **打开链接** or
+`Ctrl+Enter`. From Vim, pass the link destination to `jwm-files --open-anchor`
+as one argument. Files opens the excerpt's owning space on the current display
+and verifies the original source before highlighting the saved text or PDF page.
+
 After pasting a citation into a Markdown note, save the note in an attached
 source directory and update that directory's index. Select the cited document
 and choose **查看反向引用** to see where its saved excerpts or Notes document ID

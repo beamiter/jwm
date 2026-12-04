@@ -100,6 +100,10 @@ Ctrl+Enter with the caret inside it to open its target. Ctrl+Shift+B shows notes
 that contain links to the current document in the result list. Enter opens a
 selected result. Markdown bytes preceding the added footer are preserved.
 
+Files excerpt citations also open with Ctrl+Enter or **打开链接**. Notes sends
+the citation to Files on the current display, where the saved excerpt opens
+in its owning knowledge space. Any unsaved edits stay in the Notes editor.
+
 Document IDs travel with Markdown through renames, moves and version control.
 Targets must remain within the notebook root, including its subfolders. A copied
 note with the same ID creates an explicit ambiguity error. Remove the copied
@@ -138,7 +142,7 @@ and 1024 objects. Stored objects are retained for history and external links.
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+L | Copy stable wiki link, adding document metadata on first use |
-| Ctrl+Enter | Open the stable wiki link or attachment link at the caret |
+| Ctrl+Enter | Open the wiki link, attachment, or Files excerpt citation at the caret |
 | Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+Shift+A | Import a managed notebook attachment |
 | Ctrl+Shift+D | Open today's managed daily note |

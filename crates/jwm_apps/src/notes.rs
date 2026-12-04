@@ -1839,6 +1839,15 @@ impl Notes {
         self.request_knowledge(KnowledgeAction::Follow { id, block })
     }
 
+    pub(crate) fn excerpt_at_caret(&self) -> Option<&str> {
+        use jwm_markdown::references::{Kind, links};
+
+        links(&self.editor.text)
+            .into_iter()
+            .find(|link| link.kind == Kind::Excerpt && link.range.contains(&self.editor.cursor))
+            .map(|link| link.id)
+    }
+
     pub(crate) fn show_backlinks(&mut self) -> Result<(), String> {
         self.knowledge_scope()?;
         let id = knowledge::document_id(&self.editor.text)?
@@ -2005,6 +2014,12 @@ impl Notes {
             .is_some()
     }
     pub(crate) fn has_followable_link(&self) -> bool {
+        if self.excerpt_at_caret().is_some() {
+            return true;
+        }
+        if !self.managed {
+            return false;
+        }
         if knowledge::links(&self.editor.text)
             .iter()
             .any(|(range, _)| range.start <= self.editor.cursor && self.editor.cursor <= range.end)

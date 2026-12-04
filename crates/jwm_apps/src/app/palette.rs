@@ -198,14 +198,6 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         None,
                     ),
                 ]);
-                if notes.has_followable_link() {
-                    result.push(command(
-                        Action::FollowLink,
-                        "打开光标处链接",
-                        &["follow", "link", "attachment", "链接"],
-                        Some("Ctrl+Enter"),
-                    ));
-                }
                 if notes.has_backlinks_identity() {
                     result.push(command(
                         Action::Backlinks,
@@ -235,6 +227,14 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         None,
                     ),
                 ]);
+            }
+            if notes.has_followable_link() {
+                result.push(command(
+                    Action::FollowLink,
+                    "打开光标处链接",
+                    &["follow", "link", "attachment", "链接"],
+                    Some("Ctrl+Enter"),
+                ));
             }
         }
         Document::Image(viewer) => {
