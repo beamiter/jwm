@@ -1,7 +1,3 @@
-DELETE FROM docs
-WHERE root_id = (SELECT id FROM research_stage_root)
-  AND relative NOT IN (SELECT relative FROM research_stage);
-
 INSERT INTO docs (root_id,relative,parent,item,version,kind,title,detail,folded,enriched)
 SELECT (SELECT id FROM research_stage_root), relative,parent,item,version,kind,title,detail,folded,enriched
 FROM research_stage WHERE folded IS NOT NULL

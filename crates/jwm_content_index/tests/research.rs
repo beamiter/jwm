@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
 
-use jwm_content_index::{Kind, PdfCoverage, Root, SEARCH_RESULT_LIMIT, Store, research_terms};
-use jwm_file_core::{Cancellation, FileIdentity};
+use jwm_content_index::{
+    Kind, PdfCoverage, ResearchWork, Root, SEARCH_RESULT_LIMIT, Store, research_terms,
+};
+use jwm_file_core::{Cancellation, FileIdentity, IndexChildKey};
 use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -506,4 +508,47 @@ fn groups_pdf_page_matches_and_reports_unavailable_body_extraction() {
     let incremental = store.rebuild_research(&root, &cancel, || Ok(())).unwrap();
     assert_eq!((incremental.reused, incremental.pdf_text_pages), (2, 2));
     assert!(store.indexed_pdf_pages(&hits[0]).is_err());
+
+    let scope = store.scope_at(&root.path).unwrap().unwrap();
+    let pdf = store
+        .search_research_scope_page(&scope, "evidence", None, 2)
+        .unwrap()
+        .unwrap()
+        .hits
+        .pop()
+        .unwrap();
+    fs::rename(
+        root.path.join("reference.pdf"),
+        root.path.join("revised-reference.pdf"),
+    )
+    .unwrap();
+    let changes = ["reference.pdf", "revised-reference.pdf"].map(|name| IndexChildKey {
+        directory: PathBuf::new(),
+        directory_identity: root.identity,
+        name: name.into(),
+    });
+    store
+        .enqueue_research_files(&root, &changes, &cancel)
+        .unwrap();
+    assert!(store.indexed_pdf_pages(&pdf).is_err());
+    assert_eq!(
+        store.checkpoint_research_files(&root, &cancel).unwrap(),
+        ResearchWork::Advanced
+    );
+    assert_eq!(
+        store
+            .publish_research_files(&root, &cancel, || Ok(()))
+            .unwrap(),
+        ResearchWork::Advanced
+    );
+    let scope = store.scope_at(&root.path).unwrap().unwrap();
+    let new_hit = store
+        .search_research_scope_page(&scope, "evidence", None, 2)
+        .unwrap()
+        .unwrap()
+        .hits
+        .pop()
+        .unwrap();
+    assert_eq!(new_hit.relative_path(), Path::new("revised-reference.pdf"));
+    assert_eq!(store.indexed_pdf_pages(&new_hit).unwrap(), pages);
 }

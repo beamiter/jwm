@@ -2,8 +2,10 @@
 //! Journaled local content catalogs, scoped to roots the user has enabled.
 
 mod extract;
+mod research_work;
 pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 pub use jwm_markdown::references::Kind as ReferenceKind;
+pub use research_work::ResearchWork;
 
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexEntry, PreviewSource, WalkOptions, check_index_root,
@@ -51,7 +53,8 @@ const INDEX_LIMIT: WalkOptions = WalkOptions {
     depth: 12,
     show_hidden: false,
 };
-const RESEARCH_LIMIT: WalkOptions = WalkOptions {
+/// Traversal budget for a complete watched or explicit research rebuild.
+pub const RESEARCH_WALK_OPTIONS: WalkOptions = WalkOptions {
     entries: 160_000,
     directories: 8_192,
     depth: 24,
@@ -333,6 +336,13 @@ struct ResearchPayload {
     references: Option<Vec<StoredReference>>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ResearchPayloadSize {
+    total: i64,
+    pdf: i64,
+    references: Option<i64>,
+}
+
 struct StoredReference {
     kind: ReferenceKind,
     id: String,
@@ -348,6 +358,27 @@ fn is_markdown(path: &Path) -> bool {
 }
 
 impl ResearchPayload {
+    fn size(&self, relative: &[u8]) -> ResearchPayloadSize {
+        let pdf = self.pages.iter().map(|page| page.text.len()).sum::<usize>();
+        let references = self.references.as_ref().map(|references| {
+            // Charge the stamp and fixed-size fields as well as each target.
+            72 + references
+                .iter()
+                .map(|entry| entry.id.len() + 32)
+                .sum::<usize>()
+        });
+        ResearchPayloadSize {
+            total: (relative.len()
+                + self.title.len()
+                + self.detail.len()
+                + self.folded.len()
+                + pdf
+                + references.unwrap_or(0)) as i64,
+            pdf: pdf as i64,
+            references: references.map(|bytes| bytes as i64),
+        }
+    }
+
     fn extract(
         kind: Kind,
         relative: &Path,
@@ -536,31 +567,14 @@ impl<'conn> ResearchStage<'conn> {
             self.summary.skipped += 1;
             return Ok(());
         }
-        let mut pdf_bytes = 0;
-        let mut reference_bytes = None;
+        let mut size = ResearchPayloadSize::default();
         let coverage = if let Some((bytes, coverage)) = previous {
             self.bytes += bytes;
             self.summary.reused += 1;
             coverage
         } else if let Some(payload) = &payload {
-            pdf_bytes = payload
-                .pages
-                .iter()
-                .map(|page| page.text.len())
-                .sum::<usize>();
-            reference_bytes = payload.references.as_ref().map(|references| {
-                // Charge the stamp and fixed-size fields as well as each target.
-                72 + references
-                    .iter()
-                    .map(|entry| entry.id.len() + 32)
-                    .sum::<usize>()
-            });
-            self.bytes += payload.title.len()
-                + payload.detail.len()
-                + payload.folded.len()
-                + relative.len()
-                + pdf_bytes
-                + reference_bytes.unwrap_or(0);
+            size = payload.size(relative);
+            self.bytes += size.total as usize;
             payload.coverage
         } else {
             unreachable!("a verified research entry has a prior or staged payload");
@@ -603,8 +617,8 @@ impl<'conn> ResearchStage<'conn> {
             examined_pages,
             text_pages,
             truncated,
-            pdf_bytes as i64,
-            reference_bytes.map(|bytes| bytes as i64),
+            size.pdf,
+            size.references,
         ])?;
         if let Some(payload) = payload {
             for page in payload.pages {
@@ -703,6 +717,7 @@ impl Store {
         conn.busy_timeout(Duration::from_millis(750))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(include_str!("research-work.sql"))?;
         Ok(Self(conn))
     }
 
@@ -826,14 +841,21 @@ impl Store {
             .pragma_update(Some("temp"), "cache_size", -16 * 1024)?;
         limit_database(&self.0, "temp", MAX_RESEARCH_STAGE_BYTES)?;
         self.0.execute_batch(include_str!("research-stage.sql"))?;
-        let result = self.stage_research(&snapshot, cancel).and_then(|summary| {
-            let previous_limit = limit_database(&self.0, "main", MAX_RESEARCH_CATALOG_BYTES)?;
-            let published = self.publish_research(&snapshot, cancel, before_publish);
-            let _ = self
-                .0
-                .pragma_update(Some("main"), "max_page_count", previous_limit);
-            published.map(|()| summary)
-        });
+        let result = self
+            .stage_research(&snapshot, cancel)
+            .and_then(|(summary, bytes)| {
+                let previous_limit = limit_database(&self.0, "main", MAX_RESEARCH_CATALOG_BYTES)?;
+                let published = self.publish_research(
+                    &snapshot,
+                    (summary.indexed, bytes),
+                    cancel,
+                    before_publish,
+                );
+                let _ = self
+                    .0
+                    .pragma_update(Some("main"), "max_page_count", previous_limit);
+                published.map(|()| summary)
+            });
         // Staging is private to this connection and disposable after either outcome.
         let _ = self.0.execute_batch(
             "DROP TABLE temp.research_stage_pages;
@@ -844,7 +866,7 @@ impl Store {
         result
     }
 
-    fn stage_research(&mut self, snapshot: &Scope, cancel: &Cancellation) -> Result<Scan> {
+    fn stage_research(&mut self, snapshot: &Scope, cancel: &Cancellation) -> Result<(Scan, usize)> {
         let transaction = self.0.transaction()?;
         let summary = {
             let mut stage = ResearchStage::new(&transaction)?;
@@ -853,7 +875,7 @@ impl Store {
             let outcome = visit_local_index(
                 &snapshot.root.path,
                 snapshot.root.identity,
-                RESEARCH_LIMIT,
+                RESEARCH_WALK_OPTIONS,
                 &stop,
                 |entry| {
                     if let Err(error) = stage.observe(snapshot, entry, cancel) {
@@ -872,7 +894,7 @@ impl Store {
                         .into(),
                 );
             }
-            stage.summary
+            (stage.summary, stage.bytes)
         };
         transaction.commit()?;
         Ok(summary)
@@ -881,6 +903,7 @@ impl Store {
     fn publish_research(
         &mut self,
         snapshot: &Scope,
+        size: (usize, usize),
         cancel: &Cancellation,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -899,7 +922,20 @@ impl Store {
             "INSERT INTO research_stage_root(id,reference_extractor) VALUES (?,?)",
             params![snapshot.id, REFERENCE_EXTRACTOR_REVISION],
         )?;
+        tx.execute(
+            "DELETE FROM docs WHERE root_id=? AND relative NOT IN (SELECT relative FROM research_stage)",
+            [snapshot.id],
+        )?;
         tx.execute_batch(include_str!("research-publish.sql"))?;
+        tx.execute(
+            "INSERT INTO research_catalog_size(root_id,documents,payload_bytes)
+             VALUES (?,?,?) ON CONFLICT(root_id) DO UPDATE SET
+               documents=excluded.documents,payload_bytes=excluded.payload_bytes",
+            params![snapshot.id, size.0 as i64, size.1 as i64],
+        )?;
+        // A newer enqueue advances generation, so this full snapshot can only
+        // clear work that was already covered when its scan began.
+        tx.execute("DELETE FROM research_work WHERE root_id=?", [snapshot.id])?;
         check_index_root(&snapshot.root.path, snapshot.root.identity)?;
         cancel.check()?;
         before_publish()?;
@@ -1205,6 +1241,8 @@ impl Store {
              JOIN docs d ON d.id=rs.document_id AND d.version=rs.file_version
              JOIN roots r ON r.id=d.root_id
              WHERE r.id=? AND r.incarnation=? AND r.generation=? AND rs.extractor_version=?
+               AND NOT EXISTS (SELECT 1 FROM research_work w
+                               WHERE w.root_id=d.root_id AND w.relative=d.relative)
                AND d.kind=? AND ((ref.kind=? AND ref.target=?)",
         );
         let mut args = vec![
@@ -1328,6 +1366,12 @@ impl Store {
             args.push(Value::Integer(Kind::Note as i64));
             args.push(Value::Integer(Kind::Pdf as i64));
         }
+        if research {
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM research_work w
+                                  WHERE w.root_id=d.root_id AND w.relative=d.relative)",
+            );
+        }
         if let Some(scope) = research_scope {
             sql.push_str(" AND r.id=? AND r.incarnation=? AND r.generation=?");
             args.push(Value::Integer(scope.id));
@@ -1383,8 +1427,11 @@ impl Store {
         // the same folded text, so a full prefix page is already the exact page.
         let mut sql = format!(
             "WITH nearby AS MATERIALIZED (
-                SELECT id,relative FROM docs WHERE root_id=? AND relative>? AND kind IN (?,?)
-                ORDER BY relative LIMIT ?
+                SELECT d.id,d.relative FROM docs d
+                WHERE d.root_id=? AND d.relative>? AND d.kind IN (?,?)
+                  AND NOT EXISTS (SELECT 1 FROM research_work w
+                                  WHERE w.root_id=d.root_id AND w.relative=d.relative)
+                ORDER BY d.relative LIMIT ?
              )
              SELECT {HIT_COLUMNS} FROM nearby n JOIN docs d ON d.id=n.id
              JOIN roots r ON r.id=d.root_id LEFT JOIN research_pdf p ON p.document_id=d.id
@@ -1421,7 +1468,9 @@ impl Store {
         let root = &hit.scope.root;
         let verify = || -> Result<()> {
             validate_root(root)?;
-            if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope) {
+            if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope)
+                || self.hit_is_pending(hit.scope.id, &hit.relative)?
+            {
                 return Err("Content index result has expired".into());
             }
             Ok(())
@@ -1457,6 +1506,7 @@ impl Store {
         let root = &hit.scope.root;
         if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope)
             || Kind::of_path(&hit.relative) != Some(hit.kind)
+            || self.hit_is_pending(hit.scope.id, &hit.relative)?
         {
             return Err("Content index result has expired".into());
         }
@@ -1470,6 +1520,9 @@ impl Store {
         )?;
         if current.version().cache_key_bytes() != hit.version {
             return Err("Indexed content has changed".into());
+        }
+        if self.scope_at(&root.path)?.as_ref() != Some(&hit.scope) {
+            return Err("Content index result has expired".into());
         }
         Ok(current)
     }
