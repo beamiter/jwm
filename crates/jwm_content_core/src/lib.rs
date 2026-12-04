@@ -30,6 +30,11 @@ impl FileVersion {
         self.length
     }
 
+    /// Read the recorded length from a replaceable cache key.
+    pub fn cached_byte_len(key: &[u8; 56]) -> u64 {
+        u64::from_le_bytes(key.as_chunks::<8>().0[2])
+    }
+
     /// Stable little-endian key material for replaceable cache formats.
     pub fn cache_key_bytes(self) -> [u8; 56] {
         let words = [

@@ -1197,11 +1197,23 @@ fn hit_row(hit: &TextHit, evidence: Option<&SemanticEvidence>) -> gtk::ListBoxRo
         } else {
             format!("PDF · {page_count} 页已核对，{text_pages} 页有可检索正文")
         }),
-        None => match hit.kind() {
-            jwm_content_index::Kind::Code => Some(format!("代码 · {}", hit.detail())),
-            jwm_content_index::Kind::Log => Some(format!("日志 · {}", hit.detail())),
-            _ => None,
-        },
+        None => hit.text_body_is_truncated().map(|truncated| {
+            let detail = match hit.kind() {
+                jwm_content_index::Kind::Code => format!("代码 · {}", hit.detail()),
+                jwm_content_index::Kind::Log => format!("日志 · {}", hit.detail()),
+                _ => hit.detail().into(),
+            };
+            let coverage = if truncated {
+                format!("正文前缀 {} KiB", TEXT_BODY_INDEX_BYTES / 1024)
+            } else {
+                "正文已索引全文".into()
+            };
+            if detail.is_empty() {
+                coverage
+            } else {
+                format!("{coverage} · {detail}")
+            }
+        }),
     };
     let detail = coverage.as_deref().unwrap_or_else(|| hit.detail());
     let fields = hit

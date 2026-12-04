@@ -47,7 +47,8 @@ fn scoped_code_and_log_hits_open_and_capture_their_verified_sources() {
     let code = Path::new(OsStr::from_bytes(b"probe-\xff.rs"));
     let log = Path::new("compile.log");
     const LINE: &str = "##[error] pipeline-marker 链接失败";
-    let log_text = format!("build begin\r\n{LINE}\r\nbuild ended\r\n");
+    let tail = "build details\r\n".repeat(5_000);
+    let log_text = format!("build begin\r\n{LINE}\r\nbuild ended\r\n{tail}");
     let code_text = "// pipeline-marker\nfn main() {}\n";
     fs::write(source.join(code), code_text).unwrap();
     fs::write(source.join(log), &log_text).unwrap();
@@ -95,6 +96,8 @@ fn scoped_code_and_log_hits_open_and_capture_their_verified_sources() {
         .unwrap();
     assert_eq!(code_hit.relative_path(), code);
     assert_eq!(log_hit.relative_path(), log);
+    assert_eq!(code_hit.text_body_is_truncated(), Some(false));
+    assert_eq!(log_hit.text_body_is_truncated(), Some(true));
     assert!(matches!(
         index.confirm(&store, private, log_hit, &cancel),
         Err(TextIndexError::RootNotAuthorized)

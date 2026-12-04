@@ -1321,6 +1321,8 @@ The source index includes common source-code files and UTF-8 build logs
 Opening a match verifies the indexed source revision. Source code opens
 read-only and supports exact line citations. Logs open read-only and support
 selection excerpts with their original line endings.
+Text result rows report whether the index includes the full body or a
+64 KiB prefix. PDF rows report physical-page text coverage.
 
 Combine ordinary words or quoted phrases with these filters in Knowledge search.
 

@@ -1618,7 +1618,8 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     fs::write(&code, "const POSITION: &str = \"playlist-pos\";\n").unwrap();
     let log = source.join("ci.log");
     let failure = "链接失败";
-    let log_text = format!("Building player\n{failure}\n");
+    let tail = "build detail\n".repeat(6_000);
+    let log_text = format!("Building player\n{failure}\n{tail}");
     fs::write(&log, &log_text).unwrap();
     fs::write(other.join("secret.txt"), "Other space contains 研究证据.\n").unwrap();
     let space_name = format!("A Research {nonce}");
@@ -1811,6 +1812,13 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     assert!(!named("jwm-knowledge-edit-notes").is_visible());
 
     select_result("type:log 链接失败", &log);
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("正文前缀 64 KiB")
+        })
+        .is_some()
+    );
     collect.emit_clicked();
     until(
         || body() == log_text && selection().as_deref() == Some(failure),
@@ -1888,7 +1896,7 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let result = results.row_at_index(0).unwrap();
     assert!(
         find(result.upcast_ref(), &|label: &gtk::Label| {
-            label.text().contains("命中 标题")
+            label.text().contains("命中 标题") && label.text().contains("正文已索引全文")
         })
         .is_some()
     );

@@ -152,6 +152,14 @@ impl TextHit {
         self.hit.pdf_coverage()
     }
 
+    /// Whether this text hit's published body is limited to the indexed prefix.
+    pub fn text_body_is_truncated(&self) -> Option<bool> {
+        matches!(self.kind(), Kind::Note | Kind::Code | Kind::Log).then(|| {
+            jwm_content_core::FileVersion::cached_byte_len(&self.hit.version_key())
+                > TEXT_BODY_INDEX_BYTES as u64
+        })
+    }
+
     pub fn path(&self) -> PathBuf {
         self.hit.path()
     }
