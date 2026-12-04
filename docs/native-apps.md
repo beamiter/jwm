@@ -124,8 +124,10 @@ and document-ID metadata.
 
 In a managed notebook, **Ctrl+Shift+D** opens the note for the current local
 date under `Daily`. The first open creates the file and subsequent opens reuse
-it. Use **Ctrl+Shift+T** to choose a read-only Markdown template from
-`$XDG_CONFIG_HOME/jwm/notes/templates`. An optional `daily.md` template seeds
+it. Use **Ctrl+Shift+T** to select **研究记录**, **工程验证**, or a read-only
+Markdown template from `$XDG_CONFIG_HOME/jwm/notes/templates`. The built-in
+templates open a new draft at the research question or engineering claim.
+An optional `daily.md` template seeds
 new daily notes. Template drafts expand `{{date}}`, `{{time}}` and `{{cursor}}`
 and can use templates up to 256 KiB. **Ctrl+Shift+Q** saves a separate note under
 `Captures`, keeping the current document, edits and caret available.
@@ -146,7 +148,7 @@ and 1024 objects. Stored objects are retained for history and external links.
 | Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+Shift+A | Import a managed notebook attachment |
 | Ctrl+Shift+D | Open today's managed daily note |
-| Ctrl+Shift+T | Create a separate draft from a configured template |
+| Ctrl+Shift+T | Create a separate draft from a built-in or configured template |
 | Ctrl+Shift+Q | Capture a separate note without changing the current editor |
 | Ctrl+N | New note |
 | Ctrl+O | Open text file in another window |

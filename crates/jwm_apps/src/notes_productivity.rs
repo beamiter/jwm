@@ -16,6 +16,54 @@ use std::{
 
 const MAX_TEMPLATE: u64 = 256 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum EvidenceTemplate {
+    Research,
+    Engineering,
+}
+
+impl EvidenceTemplate {
+    pub(crate) const ALL: [Self; 2] = [Self::Research, Self::Engineering];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Research => "研究记录",
+            Self::Engineering => "工程验证",
+        }
+    }
+
+    pub(super) fn markdown(self) -> &'static str {
+        match self {
+            Self::Research => concat!(
+                "# 研究记录\n\n",
+                "## 研究问题\n\n{{cursor}}\n\n",
+                "## 当前结论\n\n\n",
+                "## 来源摘录\n\n\n",
+                "## 对应论文、代码与实验视频\n\n",
+                "### 论文\n\n\n",
+                "### 代码\n\n\n",
+                "### 实验视频\n\n\n",
+                "## 尚未解决的问题\n\n\n",
+                "## 下一步实验\n\n",
+            ),
+            Self::Engineering => concat!(
+                "# 工程验证记录\n\n",
+                "## 现象或主张\n\n{{cursor}}\n\n",
+                "## 对应源码版本\n\n\n",
+                "## 源码支持\n\n\n",
+                "## 失败日志\n\n\n",
+                "## 成功验证记录\n\n",
+                "### 隔离 CI 验证\n\n\n",
+                "### 真实桌面验证\n\n\n",
+                "## 环境与验证范围\n\n\n",
+                "## 待验证项\n\n\n",
+                "## 后续动作\n\n",
+            ),
+        }
+    }
+}
+
 pub(super) struct Notebook {
     pub root: PathBuf,
     pub identity: (u64, u64),

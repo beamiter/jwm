@@ -162,6 +162,25 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         Some("Ctrl+Shift+T"),
                     ),
                     command(
+                        Action::EvidenceTemplate(crate::notes::EvidenceTemplate::Research),
+                        "从研究模板新建记录",
+                        &["research", "template", "研究", "证据", "模板"],
+                        None,
+                    ),
+                    command(
+                        Action::EvidenceTemplate(crate::notes::EvidenceTemplate::Engineering),
+                        "从工程验证模板新建记录",
+                        &[
+                            "engineering",
+                            "verification",
+                            "template",
+                            "工程",
+                            "验证",
+                            "模板",
+                        ],
+                        None,
+                    ),
+                    command(
                         Action::QuickCapture,
                         "快速记录",
                         &["capture", "quick", "记录"],

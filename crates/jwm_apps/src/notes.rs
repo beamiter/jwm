@@ -7,6 +7,7 @@ mod history;
 mod knowledge_index;
 #[path = "notes_productivity.rs"]
 mod productivity;
+pub(crate) use productivity::EvidenceTemplate;
 #[path = "notes_search.rs"]
 mod search;
 #[path = "notes_storage.rs"]
@@ -2184,7 +2185,20 @@ impl Notes {
         time: &str,
     ) -> Result<(), String> {
         let bytes = productivity::template(templates, path)?;
-        let expanded = productivity::expand(&bytes, day, time)?;
+        self.create_template_draft(&bytes, day, time)
+    }
+    pub(crate) fn create_evidence_note(
+        &mut self,
+        template: EvidenceTemplate,
+    ) -> Result<(), String> {
+        if !self.managed {
+            return Err("请先打开笔记本。".into());
+        }
+        let (day, time) = Self::local_clock()?;
+        self.create_template_draft(template.markdown().as_bytes(), &day, &time)
+    }
+    fn create_template_draft(&mut self, bytes: &[u8], day: &str, time: &str) -> Result<(), String> {
+        let expanded = productivity::expand(bytes, day, time)?;
         self.persist().map_err(SaveError::message)?;
         let notebook = self.open_notebook()?;
         let created = notebook.draft(false, expanded.bytes.as_bytes())?;
@@ -2839,6 +2853,56 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(template).unwrap(),
             "Template {{date}}\n{{cursor}}tail"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn built_in_evidence_templates_create_independent_drafts_at_the_question() {
+        let dir = std::env::temp_dir().join(format!(
+            "jwm-notes-evidence-{}",
+            knowledge::new_id().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("current.md");
+        std::fs::write(&current, "# Existing record\n").unwrap();
+        let mut notes = Notes::new(Some(current.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+
+        notes
+            .create_evidence_note(EvidenceTemplate::Research)
+            .unwrap();
+        let research = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_eq!(
+            &notes.editor.text[..notes.editor.cursor],
+            "# 研究记录\n\n## 研究问题\n\n"
+        );
+        assert!(notes.editor.text.contains("## 来源摘录"));
+        assert!(notes.editor.text.contains("### 实验视频"));
+        notes.editor.insert("接触约束");
+        notes.edited();
+        notes
+            .create_evidence_note(EvidenceTemplate::Engineering)
+            .unwrap();
+        let engineering = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_ne!(research, engineering);
+        assert_eq!(
+            &notes.editor.text[..notes.editor.cursor],
+            "# 工程验证记录\n\n## 现象或主张\n\n"
+        );
+        assert!(notes.editor.text.contains("### 隔离 CI 验证"));
+        assert!(notes.editor.text.contains("### 真实桌面验证"));
+        assert!(notes.editor.text.contains("## 待验证项"));
+        assert!(
+            std::fs::read_to_string(research)
+                .unwrap()
+                .contains("接触约束")
+        );
+        assert_eq!(
+            std::fs::read_to_string(current).unwrap(),
+            "# Existing record\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

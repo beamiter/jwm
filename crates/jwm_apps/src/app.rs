@@ -5,7 +5,10 @@ mod photo_search;
 
 use crate::{
     editor::Editor,
-    notes::{AttachmentPreview, CaptureView, ConflictTarget, HistoryView, Notes, SaveError},
+    notes::{
+        AttachmentPreview, CaptureView, ConflictTarget, EvidenceTemplate, HistoryView, Notes,
+        SaveError,
+    },
     ui::{self, Icon, Rect},
     viewer::{GridMove, ImageMetadataView, PhotoSearch, Viewer},
 };
@@ -33,6 +36,7 @@ enum Action {
     CreateMenu,
     Daily,
     Template,
+    EvidenceTemplate(EvidenceTemplate),
     QuickCapture,
     SaveCapture,
     CaptureField,
@@ -1066,13 +1070,26 @@ impl App {
                     PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
                 };
+                let built_in = matches!(picker.mode, PickerMode::Template);
+                let heading_width = r.w - if built_in { 244. } else { 48. };
                 ui::text(
                     cr,
                     title,
-                    Rect::new(r.x + 24., r.y + 12., r.w - 48., 32.),
+                    Rect::new(r.x + 24., r.y + 12., heading_width, 32.),
                     16.,
                     ui::text_color(),
                 );
+                if built_in {
+                    for (index, template) in EvidenceTemplate::ALL.into_iter().enumerate() {
+                        self.text_button(
+                            cr,
+                            Rect::new(r.x + r.w - 220. + 100. * index as f64, r.y + 12., 92., 32.),
+                            template.label(),
+                            Action::EvidenceTemplate(template),
+                            false,
+                        );
+                    }
+                }
                 let field = Rect::new(r.x + 20., r.y + 56., r.w - 40., 38.);
                 ui::rounded(cr, field, ui::canvas());
                 self.hits.push(Hit {
@@ -1494,15 +1511,21 @@ impl App {
     }
     fn dialog_actions(&self) -> Vec<Action> {
         match &self.dialog {
-            Some(Dialog::Picker(p)) if !p.entries.is_empty() => {
-                vec![
-                    Action::PickerList,
-                    Action::Cancel,
-                    Action::Accept,
-                    Action::Parent,
-                ]
+            Some(Dialog::Picker(p)) => {
+                let mut actions = Vec::new();
+                if !p.entries.is_empty() {
+                    actions.push(Action::PickerList);
+                }
+                actions.extend([Action::Cancel, Action::Accept, Action::Parent]);
+                if matches!(p.mode, PickerMode::Template) {
+                    actions.extend(
+                        EvidenceTemplate::ALL
+                            .into_iter()
+                            .map(Action::EvidenceTemplate),
+                    );
+                }
+                actions
             }
-            Some(Dialog::Picker(_)) => vec![Action::Cancel, Action::Accept, Action::Parent],
             Some(Dialog::History(view)) if !view.versions.is_empty() => {
                 vec![Action::Cancel, Action::HistoryRestore(view.selected)]
             }
@@ -1856,6 +1879,15 @@ impl App {
                 }
             }
             Action::Template => self.picker(PickerMode::Template),
+            Action::EvidenceTemplate(template) => {
+                if let Document::Notes(notes) = &mut self.document {
+                    self.dialog = None;
+                    match notes.create_evidence_note(template) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
             Action::QuickCapture => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.capture_view() {
