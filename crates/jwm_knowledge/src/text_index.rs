@@ -7,6 +7,7 @@ mod refresh;
 #[cfg(feature = "semantic-index")]
 pub mod semantic;
 mod service;
+mod tag_rank;
 
 use crate::{
     local_source,
@@ -16,7 +17,7 @@ use crate::{
 };
 use jwm_content_index::{
     Hit, Kind, RankedResearchRequest, ResearchRank, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES,
-    SEARCH_RESULT_LIMIT, Scan, Scope, Store as Catalog, research_terms,
+    SEARCH_RESULT_LIMIT, Scan, Scope, Store as Catalog, literal_search_tag, research_terms,
 };
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
 use sha2::{Digest, Sha256};
@@ -141,7 +142,14 @@ impl TextHit {
     }
 
     pub fn is_exact_name_match(&self) -> bool {
-        self.rank != ResearchRank::Lexical
+        matches!(
+            self.rank,
+            ResearchRank::ExactTitle | ResearchRank::ExactFilename
+        )
+    }
+
+    pub fn ranks_before_saved_excerpts(&self) -> bool {
+        self.rank < ResearchRank::Lexical
     }
 
     pub fn kind(&self) -> Kind {
@@ -246,8 +254,11 @@ pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
 
 /// Whether editing a saved source record can change these search results.
 pub fn uses_saved_search_metadata(query: &str) -> bool {
-    query::parse(query)
-        .is_ok_and(|query| query.filters_metadata() || !query.metadata.tags.is_empty())
+    query::parse(query).is_ok_and(|query| {
+        query.filters_metadata()
+            || !query.metadata.tags.is_empty()
+            || literal_search_tag(&query.text).is_some()
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -545,8 +556,34 @@ impl TextIndex {
             });
         }
         let tags = &parsed.metadata.tags;
-        let metadata_revision = (parsed.filters_metadata() || !tags.is_empty())
-            .then(|| store.search_metadata_revision(space))
+        let exact_tag = literal_search_tag(&parsed.text);
+        let metadata_revision =
+            (parsed.filters_metadata() || !tags.is_empty() || exact_tag.is_some())
+                .then(|| store.search_metadata_revision(space))
+                .transpose()?;
+        let saved_exact_tag = if let Some(tag) = exact_tag.as_deref() {
+            Some(tag_rank::SavedTags {
+                store,
+                space,
+                key: tag,
+                cancel,
+                available: store.exact_search_tag_exists(space, tag)?,
+            })
+        } else {
+            None
+        };
+        let mut exact_tag_predicate = saved_exact_tag
+            .as_ref()
+            .filter(|tags| tags.available)
+            .map(|tags| {
+                store.search_metadata_predicate(
+                    space,
+                    &crate::store::SearchMetadataFilter {
+                        tags: vec![tags.key.to_owned()],
+                        ..Default::default()
+                    },
+                )
+            })
             .transpose()?;
         let mut reading_metadata = parsed.metadata.clone();
         reading_metadata.tags.clear();
@@ -598,18 +635,19 @@ impl TextIndex {
             let catalog = self
                 .existing_catalog(root)?
                 .ok_or(TextIndexError::CursorExpired)?;
-            let authored_tags =
-                if tags.is_empty() || parsed.kind.is_some_and(|kind| kind != Kind::Note) {
-                    false
-                } else {
-                    let ready = catalog
-                        .research_tags_current(scope)?
-                        .ok_or(TextIndexError::CursorExpired)?;
-                    if !ready {
-                        search.unindexed_tag_roots.push(root.clone());
-                    }
-                    ready
-                };
+            let authored_tags = if (tags.is_empty() && exact_tag.is_none())
+                || parsed.kind.is_some_and(|kind| kind != Kind::Note)
+            {
+                false
+            } else {
+                let ready = catalog
+                    .research_tags_current(scope)?
+                    .ok_or(TextIndexError::CursorExpired)?;
+                if !ready {
+                    search.unindexed_tag_roots.push(root.clone());
+                }
+                ready
+            };
             let names_ready = rank_names
                 && catalog
                     .research_relevance_current(scope)?
@@ -620,18 +658,21 @@ impl TextIndex {
             indexes.push((root, scope, catalog, authored_tags, names_ready));
         }
         let result_limit = limit;
-        let post_filter = predicate.is_some() || tagged_predicate.is_some();
         let key = cursor.and_then(|cursor| cursor.after.as_ref());
         'ranks: for rank in [
             ResearchRank::ExactTitle,
             ResearchRank::ExactFilename,
+            ResearchRank::ExactTag,
             ResearchRank::Lexical,
         ] {
             if key.is_some_and(|key| rank < key.rank) {
                 continue;
             }
             for (root, scope, catalog, authored_tags, names_ready) in &indexes {
-                if rank != ResearchRank::Lexical && !names_ready {
+                if (matches!(rank, ResearchRank::ExactTitle | ResearchRank::ExactFilename)
+                    && !names_ready)
+                    || (rank == ResearchRank::ExactTag && exact_tag.is_none())
+                {
                     continue;
                 }
                 check_active(cancel)?;
@@ -649,6 +690,10 @@ impl TextIndex {
                 } else {
                     None
                 };
+                let post_filter = predicate.is_some()
+                    || tagged_predicate.is_some()
+                    || rank == ResearchRank::ExactTag
+                    || (rank == ResearchRank::Lexical && exact_tag_predicate.is_some());
                 loop {
                     check_active(cancel)?;
                     let limit = if post_filter {
@@ -656,32 +701,38 @@ impl TextIndex {
                     } else {
                         (result_limit - search.hits.len()).max(1)
                     };
-                    let matches = catalog
-                        .search_research_rank_page(
-                            scope,
-                            RankedResearchRequest {
-                                query: &parsed.text,
-                                kind: parsed.kind,
-                                tags: if *authored_tags { tags } else { &[] },
-                                include_non_markdown: true,
-                                rank,
-                                after_relative: after.as_deref(),
-                                limit,
-                            },
-                        )?
-                        .ok_or(TextIndexError::CursorExpired)?;
-                    if post_filter && matches.has_more {
-                        after = Some(
-                            matches
-                                .hits
-                                .last()
-                                .ok_or(TextIndexError::CursorExpired)?
-                                .hit
-                                .relative_path()
-                                .to_path_buf(),
-                        );
-                    }
-                    for ranked in matches.hits {
+                    let request = RankedResearchRequest {
+                        query: &parsed.text,
+                        kind: parsed.kind,
+                        tags: if *authored_tags { tags } else { &[] },
+                        include_non_markdown: true,
+                        rank,
+                        after_relative: after.as_deref(),
+                        limit,
+                    };
+                    let (matches, next) = if rank == ResearchRank::ExactTag
+                        && let Some(saved) = &saved_exact_tag
+                    {
+                        saved.page(root, scope, catalog, request)?
+                    } else {
+                        let page = catalog
+                            .search_research_rank_page(scope, request)?
+                            .ok_or(TextIndexError::CursorExpired)?;
+                        let next = if page.has_more {
+                            Some(
+                                page.hits
+                                    .last()
+                                    .ok_or(TextIndexError::CursorExpired)?
+                                    .hit
+                                    .relative_path()
+                                    .to_path_buf(),
+                            )
+                        } else {
+                            None
+                        };
+                        (page.hits, next)
+                    };
+                    for ranked in matches {
                         let jwm_content_index::RankedResearchHit { hit, mut fields } = ranked;
                         let saved_tags = !tags.is_empty() && !hit.is_markdown();
                         if !tags.is_empty() && !saved_tags && !authored_tags {
@@ -706,6 +757,13 @@ impl TextIndex {
                                 continue;
                             }
                         }
+                        if rank == ResearchRank::Lexical
+                            && let Some(predicate) = &mut exact_tag_predicate
+                            && let Some(binding) = predicate.matches_path(&hit.path())?
+                            && matches_source_binding(root, &hit, &binding.source_identity, cancel)?
+                        {
+                            continue;
+                        }
                         if search.hits.len() == result_limit {
                             search.has_more = true;
                             break 'ranks;
@@ -721,13 +779,12 @@ impl TextIndex {
                             fields,
                         });
                     }
-                    if !matches.has_more {
-                        break;
-                    }
+                    let Some(next) = next else { break };
                     if !post_filter {
                         search.has_more = true;
                         break 'ranks;
                     }
+                    after = Some(next);
                 }
             }
         }
@@ -1108,6 +1165,169 @@ mod tests {
             cursor = page.next_cursor;
         }
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn bare_exact_tags_merge_authored_and_saved_paths_between_names_and_body() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let tag = "接触-ÉLAN";
+        let title = Path::new("z-title.md");
+        let filename = PathBuf::from(format!("{tag}.md"));
+        let authored = Path::new("a-authored.md");
+        let saved = Path::new(OsStr::from_bytes(b"b-\xff.log"));
+        let body = Path::new("0-body.txt");
+        let near = Path::new("z-similar.md");
+        for (path, text) in [
+            (title, format!("<!-- jwm-tags: {tag} -->\n\n# {tag}\n")),
+            (&filename, "Test filename\n".into()),
+            (
+                authored,
+                format!("<!-- jwm-tags: {tag} -->\n\nExperiment\n"),
+            ),
+            (
+                saved,
+                format!("A lexical match for {tag} on the same saved-tag document"),
+            ),
+            (body, format!("The recorded motion uses {tag} today")),
+            (
+                near,
+                format!("<!-- jwm-tags: {tag}-other -->\n\nSimilar tag\n"),
+            ),
+        ] {
+            fs::write(source.join(path), text).unwrap();
+        }
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Engineering").unwrap();
+        let other = store.create_space("Other project").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        attach_root(&mut store, other, &source).unwrap();
+        let doc = register_text(&mut store, space, &source, saved, &cancel).unwrap();
+        let other_doc = register_text(&mut store, other, &source, saved, &cancel).unwrap();
+        let (_, binding) = store
+            .document_binding(space, doc.document_id())
+            .unwrap()
+            .unwrap();
+        store
+            .set_document_tags(
+                space,
+                doc.document_id(),
+                doc.path(),
+                &binding,
+                &[tag.into()],
+            )
+            .unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+
+        let query = "接触-élan";
+        let first = index
+            .search_page(&store, space, query, None, 1, &cancel)
+            .unwrap();
+        assert_eq!(first.search.hits[0].relative_path(), title);
+        let initial_cursor = first.next_cursor.unwrap();
+        store
+            .set_document_tags(
+                other,
+                other_doc.document_id(),
+                other_doc.path(),
+                &binding,
+                &["elsewhere".into()],
+            )
+            .unwrap();
+        let mut cursor = Some(initial_cursor.clone());
+        for (path, field) in [
+            (filename.as_path(), MatchField::Filename),
+            (authored, MatchField::Tag),
+            (saved, MatchField::Tag),
+            (body, MatchField::Body),
+        ] {
+            let page = index
+                .search_page(&store, space, query, cursor.as_ref(), 1, &cancel)
+                .unwrap();
+            let [hit] = page.search.hits.as_slice() else {
+                panic!("expected {path:?}")
+            };
+            assert_eq!(hit.relative_path(), path);
+            assert!(hit.match_fields().contains(field));
+            cursor = page.next_cursor;
+        }
+        if let Some(cursor) = cursor {
+            let page = index
+                .search_page(&store, space, query, Some(&cursor), 1, &cancel)
+                .unwrap();
+            let [hit] = page.search.hits.as_slice() else {
+                panic!("expected the lexical tag prefix")
+            };
+            assert_eq!(hit.relative_path(), near);
+            assert!(!hit.match_fields().contains(MatchField::Tag));
+            assert!(page.next_cursor.is_none());
+        }
+        let explicit = index
+            .search(&store, space, &format!("tag:{tag} {query}"), &cancel)
+            .unwrap();
+        assert_eq!(
+            explicit
+                .hits
+                .iter()
+                .map(TextHit::relative_path)
+                .collect::<Vec<_>>(),
+            [title, authored, saved]
+        );
+        let other_hits = index
+            .search(&store, other, "type:log 接触-élan", &cancel)
+            .unwrap();
+        assert_eq!(other_hits.hits[0].relative_path(), saved);
+        assert!(!other_hits.hits[0].match_fields().contains(MatchField::Tag));
+        assert!(
+            index
+                .search(&store, space, "接触-élan missing", &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        store
+            .set_document_tags(
+                space,
+                doc.document_id(),
+                doc.path(),
+                &binding,
+                &["different".into()],
+            )
+            .unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, query, Some(&initial_cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+        store
+            .set_document_tags(
+                space,
+                doc.document_id(),
+                doc.path(),
+                &binding,
+                &[tag.into()],
+            )
+            .unwrap();
+        fs::rename(source.join(saved), fixture.0.join("replaced.log")).unwrap();
+        fs::write(
+            source.join(saved),
+            format!("Replacement contains {tag} in its body"),
+        )
+        .unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let replaced = index
+            .search(&store, space, "type:log 接触-élan", &cancel)
+            .unwrap();
+        let [hit] = replaced.hits.as_slice() else {
+            panic!("expected the replacement lexical hit")
+        };
+        assert_eq!(hit.relative_path(), saved);
+        assert!(!hit.match_fields().contains(MatchField::Tag));
     }
 
     #[test]

@@ -107,12 +107,12 @@ enum ResultRow<'a> {
 impl Session {
     fn rows(&self) -> impl Iterator<Item = ResultRow<'_>> {
         let hits = &self.page.search.hits;
-        let exact = hits
+        let preferred = hits
             .iter()
-            .take_while(|hit| hit.is_exact_name_match())
+            .take_while(|hit| hit.ranks_before_saved_excerpts())
             .count();
-        let (names, body) = hits.split_at(exact);
-        names
+        let (preferred, body) = hits.split_at(preferred);
+        preferred
             .iter()
             .map(ResultRow::Source)
             .chain(

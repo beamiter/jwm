@@ -8,7 +8,7 @@ pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 pub use jwm_markdown::references::Kind as ReferenceKind;
 pub use research_relevance::{
     MatchField, MatchFields, RankedResearchHit, RankedResearchPage, RankedResearchRequest,
-    ResearchRank,
+    ResearchRank, literal_search_tag,
 };
 pub use research_work::ResearchWork;
 
@@ -752,6 +752,7 @@ enum SearchMode<'a> {
     Research {
         filter: TagFilter<'a>,
         exclude_exact_key: Option<&'a str>,
+        exclude_exact_tag: Option<&'a str>,
     },
 }
 
@@ -769,6 +770,15 @@ impl<'a> SearchMode<'a> {
             Self::Research {
                 exclude_exact_key, ..
             } => exclude_exact_key,
+        }
+    }
+
+    fn excluded_tag(self) -> Option<&'a str> {
+        match self {
+            Self::Ordinary => None,
+            Self::Research {
+                exclude_exact_tag, ..
+            } => exclude_exact_tag,
         }
     }
 }
@@ -1394,6 +1404,7 @@ impl Store {
                     ..filter
                 },
                 exclude_exact_key: None,
+                exclude_exact_tag: None,
             },
         )
     }
@@ -1625,9 +1636,11 @@ impl Store {
             Some([scope]) if research => Some(scope),
             _ => None,
         };
+        let tag_prefilter =
+            terms.is_empty() && !filter.include_non_markdown && !filter.tags.is_empty();
         if let Some(scope) = research_scope
-            && !query.contains('\0')
-            && terms.iter().any(|term| term.chars().count() >= 3)
+            && (tag_prefilter
+                || (!query.contains('\0') && terms.iter().any(|term| term.chars().count() >= 3)))
         {
             let mut nearby = self.search_research_nearby(
                 scope,
@@ -1675,6 +1688,7 @@ impl Store {
         }
         append_tag_checks(&mut sql, &mut args, filter, tag_prefilter);
         research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
+        research_relevance::append_exact_tag_exclusion(&mut sql, &mut args, mode.excluded_tag());
         for term in short {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term));
@@ -1743,10 +1757,9 @@ impl Store {
         after: Option<&Path>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
-        // A broad trigram match otherwise reads its entire posting list to
-        // order by path. Try a bounded path prefix before using FTS for sparse
-        // queries. The case-sensitive trigram phrases are literal substrings of
-        // the same folded text, so a full prefix page is already the exact page.
+        // A broad trigram or exact tag match can read its entire posting list
+        // to order by path. A full bounded raw-path prefix is already the exact
+        // page; sparse queries fall back to the relevant posting index.
         let mut sql = format!(
             "WITH nearby AS MATERIALIZED (
                 SELECT d.id,d.relative FROM docs d
@@ -1777,6 +1790,7 @@ impl Store {
         }
         append_tag_checks(&mut sql, &mut args, mode.tag_filter(), false);
         research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
+        research_relevance::append_exact_tag_exclusion(&mut sql, &mut args, mode.excluded_tag());
         for term in terms {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term.clone()));

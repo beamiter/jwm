@@ -1891,6 +1891,14 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     );
     assert_eq!(fs::read_to_string(&log).unwrap(), log_text);
     select_result("type:log tag:ENGINEERING tag:编译 status:reading", &log);
+    select_result("编译", &log);
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("命中 标签")
+        })
+        .is_some()
+    );
     select_result("type:note tag:Engineering 研究证据", &note);
     select_result(r#"type:note "Active Research""#, &note);
     let result = results.row_at_index(0).unwrap();

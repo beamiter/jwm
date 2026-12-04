@@ -67,6 +67,49 @@ pub(super) fn is_markdown_path(path: &Path) -> bool {
 }
 
 impl Store {
+    #[cfg(feature = "text-index")]
+    pub(crate) fn exact_search_tag_exists(&self, space: SpaceId, tag: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare("SELECT EXISTS(SELECT 1 FROM document_tags WHERE space_id=? AND tag=?)")?
+            .query_row(params![space.0, tag], |row| row.get(0))?)
+    }
+
+    /// Fetch exact saved tag paths in one attached root. The caller verifies
+    /// their source identity and scope against its current catalog.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn exact_search_tag_paths(
+        &self,
+        space: SpaceId,
+        root: &Path,
+        tag: &str,
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut prefix = absolute_path(root)?.to_vec();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        let mut upper = prefix.clone();
+        // The raw byte after '/' bounds the whole path prefix.
+        *upper.last_mut().expect("absolute root prefix") = b'/' + 1;
+        let lower = after.map_or(prefix, |relative| {
+            root.join(relative).as_os_str().as_bytes().to_vec()
+        });
+        Ok(self
+            .0
+            .prepare(
+                "SELECT d.current_path, d.source_identity
+             FROM document_tags t JOIN documents d ON d.id=t.document_id
+             WHERE t.space_id=? AND t.tag=? AND d.current_path>? AND d.current_path<?
+             ORDER BY d.current_path LIMIT ?",
+            )?
+            .query_map(params![space.0, tag, lower, upper, limit as i64], |row| {
+                Ok((super::decode_path(row.get(0)?), row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Return the current reading state for one tracked document in this space.
     pub fn document_reading_state(
         &self,

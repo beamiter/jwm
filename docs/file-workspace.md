@@ -1345,14 +1345,15 @@ Use **保存当前查询…** to name a search in the active space. Choose it un
 **删除智能集合** removes the saved query.
 
 An exact source title ranks first, followed by an exact filename or filename
-stem. Other lexical results keep their raw path order. Search rows identify the
-fields that matched. Refresh a source if its summary reports pending ranking
-data from an older index.
+stem. A single term can also match a full authored or saved tag. Those tag
+matches appear after the exact names. Within each rank, lexical results follow
+raw path order. Search rows identify the fields that matched. Refresh a source
+if its summary reports pending ranking data from an older index.
 
 Search also matches saved quotations and comments from the current space.
-Matching excerpts appear after exact source names and before ordinary source
-matches. They remain searchable when the original is offline. Opening a result
-shows the saved excerpt and verifies its original when available.
+Matching excerpts appear after exact source names and tags, before ordinary
+source matches. They remain searchable when the original is offline. Opening a
+result shows the saved excerpt and verifies its original when available.
 
 Open **阅读状态和标签** beside a collected source to change its reading state
 and edit tags for PDF, code, logs, or other non-Markdown sources. Notes owns

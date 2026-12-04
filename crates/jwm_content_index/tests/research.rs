@@ -78,13 +78,13 @@ fn indexes_one_hundred_thousand_research_documents() {
     let filler = "A research note records observations on a local corpus and identifies the original source.\n"
         .repeat(10);
     for number in 0..DOCUMENTS {
-        let cjk = if number.is_multiple_of(2) {
-            "研究"
+        let (cjk, tags) = if number.is_multiple_of(2) {
+            ("研究", "<!-- jwm-tags: 位姿 -->\n\n")
         } else {
-            "实测"
+            ("实测", "")
         };
         let content = format!(
-            "# Catalog document {number:05}\nContact constraint review · jwm_core playlist-pos {cjk} archive-id-{number:05}\n{filler}"
+            "{tags}# Catalog document {number:05}\nContact constraint review · jwm_core playlist-pos {cjk} archive-id-{number:05}\n{filler}"
         );
         write_document(&root.path, number, &content);
     }
@@ -182,6 +182,7 @@ fn indexes_one_hundred_thousand_research_documents() {
             let mut ranks = [
                 ResearchRank::ExactTitle,
                 ResearchRank::ExactFilename,
+                ResearchRank::ExactTag,
                 ResearchRank::Lexical,
             ]
             .map(|rank| {
@@ -204,7 +205,7 @@ fn indexes_one_hundred_thousand_research_documents() {
             if sample > 0 {
                 ranked_timings.push(began.elapsed());
             }
-            assert!(ranks[..2].iter().all(|rank| rank.hits.is_empty()));
+            assert!(ranks[..3].iter().all(|rank| rank.hits.is_empty()));
             let ranked = ranks.last_mut().unwrap();
             assert_eq!(ranked.has_more, response.has_more);
             assert_eq!(ranked.hits.len(), response.hits.len());
@@ -219,6 +220,38 @@ fn indexes_one_hundred_thousand_research_documents() {
         p95_samples.push((query, p95));
         ranked_p95_samples.push((query, ranked_timings[(RUNS * 95).div_ceil(100) - 1]));
     }
+
+    let tag_request = RankedResearchRequest {
+        query: "位姿",
+        kind: Some(Kind::Note),
+        tags: &[],
+        include_non_markdown: false,
+        rank: ResearchRank::ExactTag,
+        after_relative: Some(&deep_start),
+        limit: SEARCH_RESULT_LIMIT,
+    };
+    let mut tag_timings = Vec::new();
+    for sample in 0..=RUNS {
+        let began = Instant::now();
+        let matches = store
+            .search_research_rank_page(&scope, tag_request)
+            .unwrap()
+            .unwrap();
+        if sample > 0 {
+            tag_timings.push(began.elapsed());
+        }
+        assert_eq!(matches.hits.len(), SEARCH_RESULT_LIMIT);
+        assert!(matches.has_more);
+        for (number, hit) in (DOCUMENTS - 244..).step_by(2).zip(&matches.hits) {
+            assert_eq!(hit.hit.relative_path(), relative(number));
+            assert!(hit.fields.contains(MatchField::Tag));
+        }
+    }
+    tag_timings.sort_unstable();
+    ranked_p95_samples.push((
+        "位姿 (deep tag seek)",
+        tag_timings[(RUNS * 95).div_ceil(100) - 1],
+    ));
 
     let renamed = root.path.join("shelf-999/renamed-research.txt");
     fs::rename(root.path.join(relative(DOCUMENTS - 3)), &renamed).unwrap();
