@@ -1307,6 +1307,13 @@ in the manifest, and its saved citations and comments stay in the backup.
 The command requires the destination's parent to exist and publishes the backup
 as a new directory. It excludes the derived search index.
 
+Run `jwm-files --export-notebook SOURCE DEST` to copy a whole managed Notes
+notebook into a new directory. The copy preserves relative note paths, adjacent
+legacy backups, managed attachments, and stored version history. Open the copy
+with `jwm-notes --notebook DEST` to use the original relative links and history.
+The export uses a private destination and checks that the original files stayed
+stable while it copied them.
+
 #### Optional local semantic search
 
 Enter a query for ordinary lexical search. To combine lexical matches with

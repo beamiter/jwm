@@ -4,6 +4,10 @@
 #[path = "export_tests.rs"]
 mod tests;
 
+#[path = "notebook_export.rs"]
+mod notebook;
+pub use notebook::{NotebookExportSummary, export_notebook};
+
 use super::{Result, Root, SpaceId, Store, StoreError, decode_path, valid_id};
 use crate::{local_source, markdown, text_workspace};
 use jwm_file_core::Cancellation;
@@ -411,9 +415,6 @@ struct PendingBundle<'a> {
 
 impl<'a> PendingBundle<'a> {
     fn new(destination: &'a Path) -> Result<Self> {
-        let name = destination
-            .file_name()
-            .ok_or(StoreError::Invalid("Choose a new backup directory"))?;
         let parent = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -422,6 +423,13 @@ impl<'a> PendingBundle<'a> {
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(parent)?;
+        Self::in_parent(destination, parent)
+    }
+
+    fn in_parent(destination: &'a Path, parent: File) -> Result<Self> {
+        let name = destination
+            .file_name()
+            .ok_or(StoreError::Invalid("Choose a new backup directory"))?;
         let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
         match fs::symlink_metadata(directory.join(name)) {
             Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),

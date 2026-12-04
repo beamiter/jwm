@@ -229,7 +229,7 @@ mod rename;
 pub(crate) use rename::RenameBinding;
 
 mod export;
-pub use export::ExportSummary;
+pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 
 #[cfg(feature = "text-index")]
 mod refresh_jobs;

@@ -4495,6 +4495,36 @@ fn export_knowledge(mut arguments: impl Iterator<Item = OsString>) -> glib::Exit
     }
 }
 
+fn export_notebook(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitCode {
+    let (Some(source), Some(destination), None) =
+        (arguments.next(), arguments.next(), arguments.next())
+    else {
+        eprintln!("Usage: jwm-files --export-notebook SOURCE DEST");
+        return glib::ExitCode::FAILURE;
+    };
+    let destination = Path::new(&destination);
+    match jwm_knowledge::store::export_notebook(
+        Path::new(&source),
+        destination,
+        &jwm_file_core::Cancellation::default(),
+    ) {
+        Ok(summary) => {
+            println!(
+                "Notebook saved to {} ({} notes, {} attachments, {} history versions)",
+                destination.display(),
+                summary.notes,
+                summary.attachments,
+                summary.history_versions,
+            );
+            glib::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Notebook export failed: {error}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
     let mut worker_args = std::env::args_os().skip(1);
     let first = worker_args.next();
@@ -4511,6 +4541,9 @@ fn main() -> glib::ExitCode {
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--export-knowledge")) {
         return export_knowledge(worker_args);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--export-notebook")) {
+        return export_notebook(worker_args);
     }
     if let Some(code) = folder_terminal_handoff::run_if_child() {
         return code;
@@ -4558,7 +4591,7 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals]: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
             );
             return glib::ExitCode::FAILURE;
         }
