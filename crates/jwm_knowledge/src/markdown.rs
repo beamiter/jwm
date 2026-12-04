@@ -2,6 +2,8 @@
 
 use std::{collections::HashMap, fs, io::Read};
 
+pub use jwm_markdown::references::{excerpt_reference, valid_id};
+
 const DOCUMENT_PREFIX: &str = "<!-- jwm-document-id: ";
 const TAG_PREFIX: &str = "<!-- jwm-tags: ";
 pub(crate) const BLOCK_PREFIX: &str = "<!-- jwm-block-id: ";
@@ -21,11 +23,6 @@ pub fn link(document_id: &str, block_id: Option<&str>, title: &str) -> String {
         Some(block_id) => format!("[[id:{document_id}#{block_id}|{title}]]"),
         None => format!("[[id:{document_id}|{title}]]"),
     }
-}
-
-/// A durable excerpt reference with no filesystem path or database row number.
-pub fn excerpt_reference(id: &str) -> Option<String> {
-    valid_id(id).then(|| format!("[来源](jwm-knowledge:excerpt/{id})"))
 }
 
 fn source_spans(text: &str) -> Vec<std::ops::Range<usize>> {
@@ -188,14 +185,6 @@ pub fn restore_identity(text: &str, identity: &str) -> Result<String, String> {
         return Err("此版本无法保留当前文档 ID，当前内容已保留。".into());
     }
     Ok(result)
-}
-
-/// Checks the 32-character lowercase hexadecimal wire format used by document and block IDs.
-pub fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 pub fn new_id() -> Result<String, String> {
