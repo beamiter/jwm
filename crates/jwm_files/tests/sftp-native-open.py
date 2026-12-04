@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from urllib.parse import quote
 
 
@@ -640,8 +641,9 @@ def process_table():
         try:
             fields = path.read_text().rsplit(")", 1)[1].split()
             table[int(path.parent.name)] = (int(fields[1]), fields[0], int(fields[19]))
-        except (FileNotFoundError, PermissionError, ValueError, IndexError):
-            pass
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            # A procfs entry can vanish after readdir with ENOENT or ESRCH.
+            continue
     return table
 
 
@@ -750,7 +752,7 @@ def execute_case(binary, case, output, display):
     temporary = tempfile.TemporaryDirectory(prefix="jwmsftp-", dir="/tmp")
     root = Path(temporary.name)
     daemon = proxy = restored_proxy = native = None
-    identities, native_identities, proxy_identities = {}, {}, {}
+    identities, native_identities, proxy_identities, restored_identities = {}, {}, {}, {}
     server_port = proxy_port = None
     control_socket_bytes = None
     try:
@@ -784,12 +786,12 @@ def execute_case(binary, case, output, display):
             command += ["--s2c-bytes-per-second", "524288"]
         with (root / "proxy.log").open("w", encoding="utf-8") as log:
             proxy = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
-        def proxy_ready(process, log_name):
+        def proxy_ready(process, log_name, tracked):
             assert process.poll() is None, "fixture TCP proxy exited"
-            observe_children(process.pid, proxy_identities)
+            observe_children(process.pid, tracked)
             lines = (root / log_name).read_text(encoding="utf-8").splitlines()
             return json.loads(lines[0])["listening"][1] if lines else None
-        proxy_port = wait_for(lambda: proxy_ready(proxy, "proxy.log"), "fixture TCP proxy did not start")
+        proxy_port = wait_for(lambda: proxy_ready(proxy, "proxy.log", proxy_identities), "fixture TCP proxy did not start")
         identity = (root / "host.pub").read_text(encoding="utf-8").split()[:2]
         known = root / "known_hosts"
         known.write_text("".join(f"[127.0.0.1]:{port} {' '.join(identity)}\n"
@@ -823,7 +825,7 @@ def execute_case(binary, case, output, display):
                 observe_children(proxy.pid, proxy_identities)
             if restored_proxy is not None:
                 assert restored_proxy.poll() is None, "replacement TCP proxy died early"
-                observe_children(restored_proxy.pid, proxy_identities)
+                observe_children(restored_proxy.pid, restored_identities)
             if (root / "disconnect.request").exists() and not (root / "disconnect.ack").exists():
                 stop_process(proxy)
                 assert port_closed(proxy_port), "proxy still accepting connections after disconnect"
@@ -841,7 +843,7 @@ def execute_case(binary, case, output, display):
                 restored_command = [*proxy_command, "--listen-host", "127.0.0.1", "--listen-port", str(proxy_port)]
                 with (root / "restored-proxy.log").open("w", encoding="utf-8") as log:
                     restored_proxy = subprocess.Popen(restored_command, stdout=log, stderr=log, start_new_session=True)
-                restored_port = wait_for(lambda: proxy_ready(restored_proxy, "restored-proxy.log"),
+                restored_port = wait_for(lambda: proxy_ready(restored_proxy, "restored-proxy.log", restored_identities),
                                          "replacement TCP proxy did not start")
                 assert restored_port == proxy_port
                 atomic_json(root / "reconnect.json",
@@ -857,6 +859,7 @@ def execute_case(binary, case, output, display):
         assert result["result"] == "passed", result
     except Exception as error:
         result["result"] = "failed"
+        (root / "runner-error.log").write_text(traceback.format_exc(), encoding="utf-8")
         diagnostic = f"{type(error).__name__}: {error}"
         if "error" in result:
             result["runner_error"] = diagnostic
@@ -868,7 +871,7 @@ def execute_case(binary, case, output, display):
         # Attempt every owned resource even when one teardown fails.
         for label, process, tracked, privileged in (
                 ("native", native, native_identities, False),
-                ("restored_proxy", restored_proxy, proxy_identities, False),
+                ("restored_proxy", restored_proxy, restored_identities, False),
                 ("proxy", proxy, proxy_identities, False),
                 ("sshd", daemon, identities, True)):
             try:
@@ -899,7 +902,7 @@ def execute_case(binary, case, output, display):
         # Explicit allowlist: private keys and SSH configuration are never artifacts.
         try:
             for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "restored-proxy.log", "native.log", "sway.log",
-                         "reconnect.json", "control-receipt.json",
+                         "reconnect.json", "runner-error.log", "control-receipt.json",
                          "control-launch.json", "case.json"):
                 source = root / name
                 if source.is_file():

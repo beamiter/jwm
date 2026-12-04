@@ -209,6 +209,18 @@ class ReceiptTests(unittest.TestCase):
 
 
 class ProcessOwnershipTests(unittest.TestCase):
+    def test_process_table_skips_procfs_exit_between_readdir_and_read(self):
+        def gone():
+            raise ProcessLookupError(errno.ESRCH, "process exited between readdir and stat read")
+
+        stat_fields = "R 33 " + " ".join(["0"] * 17) + " 123"
+        entries = [
+            SimpleNamespace(parent=SimpleNamespace(name="41"), read_text=gone),
+            SimpleNamespace(parent=SimpleNamespace(name="42"), read_text=lambda: f"42 (live helper) {stat_fields}"),
+        ]
+        with patch.object(native.Path, "glob", return_value=entries):
+            self.assertEqual(native.process_table(), {42: (33, "R", 123)})
+
     def child(self):
         proc = subprocess.Popen(["/usr/bin/python3", "-c", "import signal; signal.pause()"],
                                 start_new_session=True)
