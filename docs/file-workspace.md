@@ -1195,6 +1195,14 @@ Spaces, source references, collections, and excerpts are stored in
 `$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
 `~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
 
+Select a source directory and choose **更新所选来源索引** to make its text
+searchable. Enter a query and choose **搜索** to search the indexed sources
+within the active space. The results show which sources are unindexed or
+unavailable. The index covers the first 64 KiB of each document's body and
+the results list displays up to 120 hits. Use **收藏并阅读** to verify and
+collect a hit in the selected space and optional collection. If the indexed
+file or authorization has changed, refresh the source index and search again.
+
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 标签页 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current

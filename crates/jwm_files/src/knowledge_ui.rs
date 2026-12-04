@@ -17,6 +17,10 @@ use std::{
     sync::Arc,
 };
 
+mod search;
+
+const QUOTE_TAG: &str = "jwm-knowledge-quote";
+
 #[derive(Clone, Default)]
 pub(super) struct TabState {
     pub(super) active: bool,
@@ -25,6 +29,7 @@ pub(super) struct TabState {
     root: Option<PathBuf>,
     document: Option<String>,
     intake: Option<Intake>,
+    query: search::Query,
 }
 
 #[derive(Clone)]
@@ -51,11 +56,13 @@ struct Catalog {
 
 enum Job {
     Read,
+    Search,
     Write,
 }
 
 enum Pending {
     Read(Cancellation),
+    Search(Cancellation),
     Write,
 }
 
@@ -84,6 +91,7 @@ pub(super) struct View {
     intake: gtk::Label,
     add: gtk::Button,
     documents: gtk::ListBox,
+    search: search::Pane,
     reader: gtk::TextView,
     title: gtk::Label,
     comment: gtk::Entry,
@@ -151,7 +159,7 @@ impl View {
         document_column.set_margin_start(8);
         document_column.set_margin_end(8);
         document_column.append(&heading("资料"));
-        document_column.append(&scroll(&documents));
+        let search = search::Pane::new(&document_column, &navigation, &documents);
 
         let reader = gtk::TextView::builder()
             .editable(false)
@@ -161,6 +169,12 @@ impl View {
             .right_margin(6)
             .build();
         reader.set_widget_name("jwm-knowledge-reader");
+        let quote_tag = gtk::TextTag::builder()
+            .name(QUOTE_TAG)
+            .underline(gtk::pango::Underline::Single)
+            .weight(700)
+            .build();
+        reader.buffer().tag_table().add(&quote_tag);
         let title = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
@@ -220,6 +234,7 @@ impl View {
             intake,
             add,
             documents,
+            search,
             reader,
             title,
             comment,
@@ -236,6 +251,7 @@ impl View {
             saved_excerpts: RefCell::default(),
         });
         view.connect(window, files.selection);
+        view.search.connect(&view);
         view
     }
 
@@ -310,7 +326,7 @@ impl View {
                         .get(row.index() as usize)
                         .map(|doc| doc.id.clone())
                 });
-                view.open_document(document);
+                view.open_document(document, false);
             }
         });
         let view = Rc::downgrade(self);
@@ -367,6 +383,7 @@ impl View {
         self.displayed.set(shown);
         self.rebuilding.set(true);
         self.clear_reader();
+        self.search.restore(&state.query);
         for widget in [
             self.header
                 .upgrade()
@@ -487,7 +504,7 @@ impl View {
     }
 
     fn cancel(&self) {
-        if let Some(Pending::Read(cancel)) = self.pending.take() {
+        if let Some(Pending::Read(cancel) | Pending::Search(cancel)) = self.pending.take() {
             cancel.cancel();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -505,6 +522,7 @@ impl View {
         let cancel = Cancellation::default();
         self.pending.replace(Some(match job {
             Job::Read => Pending::Read(cancel.clone()),
+            Job::Search => Pending::Search(cancel.clone()),
             Job::Write => Pending::Write,
         }));
         self.sync_controls();
@@ -539,9 +557,14 @@ impl View {
         self.capture.set_sensitive(
             idle && self.reader.buffer().has_selection() && self.open.borrow().is_some(),
         );
+        self.search.sync_controls(
+            idle && space,
+            self.roots.is_sensitive() && self.roots.active().is_some_and(|position| position > 0),
+        );
     }
 
     fn refresh(self: &Rc<Self>, state: TabState) {
+        self.search.prepare(&state.query);
         self.rebuilding.set(true);
         clear_rows(&self.documents);
         self.documents.set_sensitive(false);
@@ -598,15 +621,16 @@ impl View {
                     return;
                 };
                 view.render_catalog(&state);
-                if let Some(id) = state.document {
-                    let stale = view
-                        .open
+                let stale = state.document.as_ref().is_some_and(|id| {
+                    view.open
                         .borrow()
                         .as_ref()
-                        .is_none_or(|open| open.document_id() != id);
-                    if stale {
-                        view.open_document(Some(id));
-                    }
+                        .is_none_or(|open| open.document_id() != id)
+                });
+                if stale {
+                    view.open_document(state.document, state.query.submitted);
+                } else if state.query.submitted {
+                    view.search_documents(state);
                 }
             },
         );
@@ -702,6 +726,9 @@ impl View {
         }) else {
             return;
         };
+        if field != 1 {
+            self.search.clear_index_status();
+        }
         self.clear_reader();
         self.refresh(view);
     }
@@ -723,6 +750,7 @@ impl View {
                     state.root = None;
                     state.document = None;
                 }) {
+                    view.search.clear_index_status();
                     view.clear_reader();
                     view.refresh(state);
                 }
@@ -820,7 +848,7 @@ impl View {
         self.show_excerpts(Vec::new());
     }
 
-    fn open_document(self: &Rc<Self>, document: Option<String>) {
+    fn open_document(self: &Rc<Self>, document: Option<String>, restore_search: bool) {
         let Some(state) = self.update(|state| state.document = document.clone()) else {
             return;
         };
@@ -842,19 +870,28 @@ impl View {
                     .map_err(error_text);
                 Ok((excerpts, open))
             },
-            |view, (excerpts, open)| {
+            move |view, (excerpts, open)| {
                 view.show_excerpts(excerpts);
                 match open {
                     Ok(open) => {
-                        view.title.set_text(&display_path(open.path()));
-                        view.reader.buffer().set_text(open.text());
-                        view.open.replace(Some(Arc::new(open)));
+                        view.display_document(open);
                         view.status.set_text("");
                     }
                     Err(message) => view.status.set_text(&message),
                 }
+                if restore_search
+                    && let Some(state) = view.current().filter(|state| state.query.submitted)
+                {
+                    view.search_documents(state);
+                }
             },
         );
+    }
+
+    fn display_document(&self, open: OpenText) {
+        self.title.set_text(&display_path(open.path()));
+        self.reader.buffer().set_text(open.text());
+        self.open.replace(Some(Arc::new(open)));
     }
 
     fn show_excerpts(&self, excerpts: Vec<Excerpt>) {
@@ -1005,7 +1042,9 @@ impl View {
         let end = start + selection.chars().count() as i32;
         let buffer = self.reader.buffer();
         let mut start = buffer.iter_at_offset(start);
-        buffer.select_range(&start, &buffer.iter_at_offset(end));
+        let end = buffer.iter_at_offset(end);
+        buffer.apply_tag_by_name(QUOTE_TAG, &start, &end);
+        buffer.select_range(&start, &end);
         self.reader.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
         self.status.set_text(status);
     }

@@ -207,14 +207,29 @@ impl TextIndex {
         query: &str,
         cancel: &Cancellation,
     ) -> Result<TextSearch> {
+        self.search_expected_roots(store, space, &store.roots(space)?, query, cancel)
+    }
+
+    /// Search an exact, previously observed set of space attachments. A caller
+    /// coordinating device removal can hold these roots for the whole job.
+    pub fn search_expected_roots(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        roots: &[Root],
+        query: &str,
+        cancel: &Cancellation,
+    ) -> Result<TextSearch> {
         if query.len() > SEARCH_QUERY_MAX_BYTES {
             return Err(TextIndexError::QueryTooLong);
         }
         check_active(cancel)?;
-        let roots = store.roots(space)?;
+        if store.roots(space)? != roots {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
         let mut result = TextSearch::default();
         let mut searched = Vec::new();
-        for root in &roots {
+        for root in roots {
             check_active(cancel)?;
             let Ok((_held, index_root)) = observe_root(root) else {
                 result.unavailable_roots.push(root.clone());
@@ -465,7 +480,12 @@ mod tests {
             index.confirm(&store, research, &hit_a, &cancel),
             Err(TextIndexError::HitExpired)
         ));
+        let held_roots = store.roots(engineering).unwrap();
         attach_root(&mut store, engineering, &a).unwrap();
+        assert!(matches!(
+            index.search_expected_roots(&store, engineering, &held_roots, query, &cancel),
+            Err(TextIndexError::RootNotAuthorized)
+        ));
         let shared = index.search(&store, engineering, query, &cancel).unwrap();
         assert_eq!(shared.hits.len(), 2);
         assert_eq!(shared.hits[0].root(), &root_a);
