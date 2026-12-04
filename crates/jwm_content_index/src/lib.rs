@@ -31,8 +31,14 @@ const SCHEMA: &str = include_str!("schema.sql");
 const MAX_ROOTS: i64 = 8;
 const MAX_DOCS: usize = 2048;
 const MAX_ROOT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RESEARCH_DOCS: usize = 20_000;
-const MAX_RESEARCH_BYTES: usize = 512 * 1024 * 1024;
+const MAX_RESEARCH_DOCS: usize = 120_000;
+const MAX_RESEARCH_BYTES: usize = 768 * 1024 * 1024;
+const MAX_RESEARCH_STAGE_BYTES: i64 = 1024 * 1024 * 1024;
+const MAX_RESEARCH_CATALOG_BYTES: i64 = 4 * 1024 * 1024 * 1024;
+const RESEARCH_NEARBY_DOCS: i64 = 512;
+const HIT_COLUMNS: &str = "r.id,r.incarnation,r.generation,r.path,r.identity,d.relative,
+    d.parent,d.item,d.version,d.kind,d.title,d.detail,d.id,
+    p.page_count,p.examined_pages,p.text_pages,p.truncated";
 pub const SEARCH_RESULT_LIMIT: usize = 120;
 pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
 pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
@@ -46,14 +52,26 @@ const INDEX_LIMIT: WalkOptions = WalkOptions {
     show_hidden: false,
 };
 const RESEARCH_LIMIT: WalkOptions = WalkOptions {
-    entries: 65_536,
-    directories: 4_096,
+    entries: 160_000,
+    directories: 8_192,
     depth: 24,
     show_hidden: false,
 };
 static ACTIVE_SCANS: AtomicUsize = AtomicUsize::new(0);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn limit_database(db: &Connection, schema: &str, bytes: i64) -> Result<i64> {
+    let page_size: i64 = db.pragma_query_value(Some(schema), "page_size", |row| row.get(0))?;
+    let original: i64 = db.pragma_query_value(Some(schema), "max_page_count", |row| row.get(0))?;
+    let limit = original.min(bytes / page_size);
+    let used: i64 = db.pragma_query_value(Some(schema), "page_count", |row| row.get(0))?;
+    if used > limit {
+        return Err("Research index database exceeds the size budget".into());
+    }
+    db.pragma_update(Some(schema), "max_page_count", limit)?;
+    Ok(original)
+}
 
 /// Fold literal research terms and complete, boundary-quoted phrases.
 pub fn research_terms(query: &str) -> Vec<String> {
@@ -785,9 +803,12 @@ impl Store {
         self.rebuild_scope(root, cancel, Some(Kind::Note), before_publish)
     }
 
-    /// Build a larger text and PDF research catalog with disk-backed staging.
-    /// Unchanged versions retain their existing fields. The published generation
-    /// remains queryable until enumeration, extraction and authorization finish.
+    /// Build a research catalog of up to 120,000 Markdown, text and PDF documents
+    /// under one root, visiting at most 160,000 names and 8,192 directories.
+    /// The indexed payload is capped at 768 MiB. SQLite database pages are capped
+    /// at 1 GiB for disposable staging and 4 GiB for the catalog. SQLite may also
+    /// use a journal while committing. A previous generation stays queryable
+    /// until the new generation passes enumeration, extraction and authorization.
     pub fn rebuild_research(
         &mut self,
         root: &Root,
@@ -801,10 +822,17 @@ impl Store {
             .filter(|scope| scope.root == *root)
             .ok_or("Enable the current content root before indexing")?;
         self.0.pragma_update(None, "temp_store", "FILE")?;
+        self.0
+            .pragma_update(Some("temp"), "cache_size", -16 * 1024)?;
+        limit_database(&self.0, "temp", MAX_RESEARCH_STAGE_BYTES)?;
         self.0.execute_batch(include_str!("research-stage.sql"))?;
         let result = self.stage_research(&snapshot, cancel).and_then(|summary| {
-            self.publish_research(&snapshot, cancel, before_publish)?;
-            Ok(summary)
+            let previous_limit = limit_database(&self.0, "main", MAX_RESEARCH_CATALOG_BYTES)?;
+            let published = self.publish_research(&snapshot, cancel, before_publish);
+            let _ = self
+                .0
+                .pragma_update(Some("main"), "max_page_count", previous_limit);
+            published.map(|()| summary)
         });
         // Staging is private to this connection and disposable after either outcome.
         let _ = self.0.execute_batch(
@@ -1246,6 +1274,25 @@ impl Store {
                 .map(str::to_owned)
                 .collect()
         };
+        let research_scope = match scopes {
+            Some([scope]) if research => Some(scope),
+            _ => None,
+        };
+        if let Some(scope) = research_scope
+            && !query.contains('\0')
+            && terms.iter().any(|term| term.chars().count() >= 3)
+        {
+            let mut nearby = self.search_research_nearby(
+                scope,
+                &terms,
+                after.map(|(_, relative)| relative),
+                limit + 1,
+            )?;
+            if nearby.len() > limit {
+                nearby.truncate(limit);
+                return Ok((nearby, true));
+            }
+        }
         let mut long = Vec::new();
         let mut short = Vec::new();
         for word in terms {
@@ -1262,10 +1309,7 @@ impl Store {
             "content_terms CROSS JOIN docs d ON d.id=content_terms.rowid"
         };
         let mut sql = format!(
-            "SELECT r.id,r.incarnation,r.generation,r.path,r.identity,d.relative,
-             d.parent,d.item,d.version,d.kind,d.title,d.detail,d.id,
-             p.page_count,p.examined_pages,p.text_pages,p.truncated
-             FROM {from} JOIN roots r ON r.id=d.root_id
+            "SELECT {HIT_COLUMNS} FROM {from} JOIN roots r ON r.id=d.root_id
              LEFT JOIN research_pdf p ON p.document_id=d.id WHERE 1"
         );
         if !long.is_empty() {
@@ -1284,7 +1328,12 @@ impl Store {
             args.push(Value::Integer(Kind::Note as i64));
             args.push(Value::Integer(Kind::Pdf as i64));
         }
-        if let Some(scopes) = scopes {
+        if let Some(scope) = research_scope {
+            sql.push_str(" AND r.id=? AND r.incarnation=? AND r.generation=?");
+            args.push(Value::Integer(scope.id));
+            args.push(Value::Blob(scope.incarnation.to_vec()));
+            args.push(Value::Integer(scope.generation));
+        } else if let Some(scopes) = scopes {
             sql.push_str(" AND (r.id,r.incarnation,r.generation) IN (VALUES ");
             for (position, scope) in scopes.iter().enumerate() {
                 if position > 0 {
@@ -1298,11 +1347,19 @@ impl Store {
             sql.push(')');
         }
         if let Some((root, relative)) = after {
-            sql.push_str(" AND (r.path,d.relative) > (?,?)");
-            args.push(Value::Blob(root.as_os_str().as_bytes().to_vec()));
+            if research {
+                sql.push_str(" AND d.relative > ?");
+            } else {
+                sql.push_str(" AND (r.path,d.relative) > (?,?)");
+                args.push(Value::Blob(root.as_os_str().as_bytes().to_vec()));
+            }
             args.push(Value::Blob(relative.as_os_str().as_bytes().to_vec()));
         }
-        sql.push_str(" ORDER BY r.path,d.relative LIMIT ?");
+        sql.push_str(if research {
+            " ORDER BY d.relative LIMIT ?"
+        } else {
+            " ORDER BY r.path,d.relative LIMIT ?"
+        });
         args.push(Value::Integer((limit + 1) as i64));
         let mut stmt = self.0.prepare(&sql)?;
         let mut hits = stmt
@@ -1311,6 +1368,48 @@ impl Store {
         let has_more = hits.len() > limit;
         hits.truncate(limit);
         Ok((hits, has_more))
+    }
+
+    fn search_research_nearby(
+        &self,
+        scope: &Scope,
+        terms: &[String],
+        after: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
+        // A broad trigram match otherwise reads its entire posting list to
+        // order by path. Try a bounded path prefix before using FTS for sparse
+        // queries. The case-sensitive trigram phrases are literal substrings of
+        // the same folded text, so a full prefix page is already the exact page.
+        let mut sql = format!(
+            "WITH nearby AS MATERIALIZED (
+                SELECT id,relative FROM docs WHERE root_id=? AND relative>? AND kind IN (?,?)
+                ORDER BY relative LIMIT ?
+             )
+             SELECT {HIT_COLUMNS} FROM nearby n JOIN docs d ON d.id=n.id
+             JOIN roots r ON r.id=d.root_id LEFT JOIN research_pdf p ON p.document_id=d.id
+             WHERE r.incarnation=? AND r.generation=?",
+        );
+        let mut args = vec![
+            Value::Integer(scope.id),
+            Value::Blob(after.map_or_else(Vec::new, |path| path.as_os_str().as_bytes().into())),
+            Value::Integer(Kind::Note as i64),
+            Value::Integer(Kind::Pdf as i64),
+            Value::Integer(RESEARCH_NEARBY_DOCS),
+            Value::Blob(scope.incarnation.to_vec()),
+            Value::Integer(scope.generation),
+        ];
+        for term in terms {
+            sql.push_str(" AND instr(d.folded,?) > 0");
+            args.push(Value::Text(term.clone()));
+        }
+        sql.push_str(" ORDER BY n.relative LIMIT ?");
+        args.push(Value::Integer(limit as i64));
+        Ok(self
+            .0
+            .prepare(&sql)?
+            .query_map(params_from_iter(args), hit)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Read bounded, cached PDF page text for the selected hit's catalog generation.

@@ -14,9 +14,11 @@ use std::{
 };
 
 const DOCUMENTS: usize = 10_000;
+const LARGE_DOCUMENTS: usize = 100_000;
 const WARMUPS: usize = 8;
 const SAMPLES: usize = 48;
 const MAX_P95: Duration = Duration::from_millis(200);
+const LARGE_MAX_P95: Duration = Duration::from_millis(500);
 
 struct Fixture(PathBuf);
 
@@ -27,21 +29,44 @@ impl Drop for Fixture {
 }
 
 struct Expectation {
-    query: &'static str,
+    query: String,
     title: String,
     first_path: String,
     last_path: String,
     count: i32,
+    viewport_rows: Vec<(String, String)>,
 }
 
 impl Expectation {
-    fn new(source: &Path, query: &'static str, first: usize, last: usize, count: usize) -> Self {
+    fn new(
+        source: &Path,
+        query: impl Into<String>,
+        first: usize,
+        last: usize,
+        count: usize,
+        check_viewport_tail: bool,
+    ) -> Self {
+        let viewport_rows = if check_viewport_tail {
+            let step = (last - first).checked_div(count - 1).unwrap_or(0);
+            (0..count)
+                .map(|index| {
+                    let number = first + index * step;
+                    (
+                        title(number),
+                        display_path(&source.join(relative_path(number))),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            query,
+            query: query.into(),
             title: title(first),
             first_path: display_path(&source.join(relative_path(first))),
             last_path: display_path(&source.join(relative_path(last))),
             count: count as i32,
+            viewport_rows,
         }
     }
 
@@ -59,24 +84,44 @@ impl Expectation {
         {
             return false;
         }
-        let Some(label) = first
-            .child()
-            .and_then(|body| body.first_child())
-            .and_downcast::<gtk::Label>()
-        else {
+        let Some(label) = visible_title(&first, viewport) else {
             return false;
         };
-        label.is_mapped()
-            && label.text() == self.title
-            && label.compute_bounds(viewport).is_some_and(|bounds| {
-                bounds.width() > 0.0
-                    && bounds.height() > 0.0
-                    && bounds.x() >= 0.0
-                    && bounds.y() >= 0.0
-                    && bounds.x() < viewport.width() as f32
-                    && bounds.y() + bounds.height() <= viewport.height() as f32
+        if label.text() != self.title {
+            return false;
+        }
+        if self.viewport_rows.len() <= 1 {
+            return true;
+        }
+        let visible_tail = (1..self.count)
+            .map_while(|index| {
+                let row = results.row_at_index(index)?;
+                let label = visible_title(&row, viewport)?;
+                Some((index as usize, row, label))
             })
+            .last();
+        visible_tail.is_some_and(|(index, row, label)| {
+            let (title, path) = &self.viewport_rows[index];
+            label.text() == *title && row.tooltip_text().as_deref() == Some(path.as_str())
+        })
     }
+}
+
+fn visible_title(row: &gtk::ListBoxRow, viewport: &gtk::ScrolledWindow) -> Option<gtk::Label> {
+    let label = row
+        .child()
+        .and_then(|body| body.first_child())
+        .and_downcast::<gtk::Label>()?;
+    let visible = label.is_mapped()
+        && label.compute_bounds(viewport).is_some_and(|bounds| {
+            bounds.width() > 0.0
+                && bounds.height() > 0.0
+                && bounds.x() >= 0.0
+                && bounds.y() >= 0.0
+                && bounds.x() < viewport.width() as f32
+                && bounds.y() + bounds.height() <= viewport.height() as f32
+        });
+    visible.then_some(label)
 }
 
 fn title(number: usize) -> String {
@@ -95,12 +140,12 @@ fn relative_path(number: usize) -> PathBuf {
     ))
 }
 
-fn write_corpus(source: &Path) -> usize {
+fn write_corpus(source: &Path, documents: usize) -> usize {
     let filler =
         "A baseline text document keeps enough repeated surrounding words for lexical retrieval.\n"
             .repeat(11);
     let mut corpus_bytes = 0;
-    for number in 0..DOCUMENTS {
+    for number in 0..documents {
         let path = source.join(relative_path(number));
         if number.is_multiple_of(100) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -160,6 +205,17 @@ fn wait_for_ready(mut ready: impl FnMut() -> bool) {
 #[test]
 #[ignore = "requires an isolated native display, XDG directories and a 10,000-document fixture"]
 fn native_knowledge_research_10k_warm_first_paint() {
+    measure_first_paint(DOCUMENTS, MAX_P95);
+}
+
+#[test]
+#[ignore = "requires an isolated native display, XDG directories and a 100,000-document fixture"]
+fn native_knowledge_research_100k_warm_first_paint() {
+    measure_first_paint(LARGE_DOCUMENTS, LARGE_MAX_P95);
+}
+
+fn measure_first_paint(documents: usize, max_p95: Duration) {
+    let check_viewport_tail = documents == LARGE_DOCUMENTS;
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
     let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").expect("isolated XDG_STATE_HOME"));
     assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
@@ -169,17 +225,29 @@ fn native_knowledge_research_10k_warm_first_paint() {
         .as_nanos();
     let fixture = Fixture(data.join(format!("knowledge-first-paint-{nonce}")));
     let source = fixture.0.join("Documents");
-    let corpus_bytes = write_corpus(&source);
+    let started = Instant::now();
+    let corpus_bytes = write_corpus(&source, documents);
+    let corpus_elapsed = started.elapsed();
     let mut store = Store::from_environment().unwrap();
-    let space_name = format!("Research 10k {nonce}");
+    let space_name = format!("Research {}k {nonce}", documents / 1000);
     let space = store.create_space(&space_name).unwrap();
     text_workspace::attach_root(&mut store, space, &source).unwrap();
     let root = store.roots(space).unwrap().remove(0);
     let index = TextIndex::from_environment().unwrap();
+    let started = Instant::now();
     let scan = index
         .rebuild(&store, space, &root, &Cancellation::default())
         .unwrap();
-    assert_eq!((scan.indexed, scan.skipped), (DOCUMENTS, 0));
+    if check_viewport_tail {
+        eprintln!(
+            "knowledge-search-setup documents={documents} corpus_ms={:.3} index_ms={:.3} indexed={} skipped={}",
+            millis(corpus_elapsed),
+            millis(started.elapsed()),
+            scan.indexed,
+            scan.skipped,
+        );
+    }
+    assert_eq!((scan.indexed, scan.skipped), (documents, 0));
 
     gtk::init().unwrap();
     gtk::Settings::default()
@@ -198,6 +266,19 @@ fn native_knowledge_research_10k_warm_first_paint() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    if check_viewport_tail {
+        let display = gtk::prelude::WidgetExt::display(&window);
+        assert!(
+            matches!(
+                (
+                    std::env::var("GDK_BACKEND").as_deref(),
+                    display.type_().name()
+                ),
+                (Ok("x11"), "GdkX11Display") | (Ok("wayland"), "GdkWaylandDisplay")
+            ),
+            "100k measurement requires an explicitly selected native GDK backend"
+        );
+    }
     let widget = window.upcast_ref::<gtk::Widget>();
     let find = |name| named(widget, name).unwrap();
     let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
@@ -229,6 +310,7 @@ fn native_knowledge_research_10k_warm_first_paint() {
             0,
             (SEARCH_RESULT_LIMIT - 1) * 2,
             SEARCH_RESULT_LIMIT,
+            check_viewport_tail,
         ),
         Expectation::new(
             &source,
@@ -236,6 +318,7 @@ fn native_knowledge_research_10k_warm_first_paint() {
             1,
             (SEARCH_RESULT_LIMIT - 1) * 3 + 1,
             SEARCH_RESULT_LIMIT,
+            check_viewport_tail,
         ),
         Expectation::new(
             &source,
@@ -243,8 +326,16 @@ fn native_knowledge_research_10k_warm_first_paint() {
             3,
             (SEARCH_RESULT_LIMIT - 1) * 5 + 3,
             SEARCH_RESULT_LIMIT,
+            check_viewport_tail,
         ),
-        Expectation::new(&source, "archive-id-09999", DOCUMENTS - 1, DOCUMENTS - 1, 1),
+        Expectation::new(
+            &source,
+            format!("archive-id-{:05}", documents - 1),
+            documents - 1,
+            documents - 1,
+            1,
+            check_viewport_tail,
+        ),
     ]);
     let pending = Rc::new(Cell::new(None::<(usize, Instant)>));
     let painted = Rc::new(Cell::new(None::<Duration>));
@@ -256,6 +347,7 @@ fn native_knowledge_research_10k_warm_first_paint() {
         let event_loop = event_loop.clone();
         let submit = submit.clone();
         let results = results.clone();
+        let viewport = viewport.clone();
         move |_| {
             let frame = Instant::now();
             if let Some((query, submitted)) = pending.get()
@@ -270,9 +362,10 @@ fn native_knowledge_research_10k_warm_first_paint() {
     });
 
     let mut samples = Vec::with_capacity(SAMPLES);
+    let mut by_query = [const { Vec::new() }; 4];
     for attempt in 0..WARMUPS + SAMPLES {
         let query = attempt % queries.len();
-        entry.set_text(queries[query].query);
+        entry.set_text(&queries[query].query);
         wait_for_ready(|| submit.is_sensitive());
         assert!(results.row_at_index(0).is_none());
         let timeout_loop = event_loop.clone();
@@ -290,6 +383,18 @@ fn native_knowledge_research_10k_warm_first_paint() {
         if painted.get().is_none() {
             event_loop.run();
         }
+        if timed_out.get() && check_viewport_tail {
+            eprintln!(
+                "knowledge-search-timeout query={:?} first={:?} expected_first={:?} viewport={}x{} results={}x{}",
+                queries[query].query,
+                results.row_at_index(0).and_then(|row| row.tooltip_text()),
+                queries[query].first_path,
+                viewport.width(),
+                viewport.height(),
+                results.width(),
+                results.height(),
+            );
+        }
         assert!(
             !timed_out.get(),
             "No matching after-paint for {:?}",
@@ -301,30 +406,52 @@ fn native_knowledge_research_10k_warm_first_paint() {
             .unwrap_or_else(|| panic!("No matching after-paint for {:?}", queries[query].query));
         if attempt >= WARMUPS {
             samples.push(elapsed);
+            if check_viewport_tail {
+                by_query[query].push(elapsed);
+            }
         }
     }
     clock.disconnect(handler);
     window.destroy();
 
     samples.sort_unstable();
-    let nearest_rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
-    let p95 = nearest_rank(95);
-    let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;
+    let p95 = nearest_rank(&samples, 95);
     println!(
-        "knowledge-search-first-paint documents={DOCUMENTS} corpus_bytes={corpus_bytes} backend={} gtk={}.{}.{} release={} warmups={WARMUPS} samples={SAMPLES} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        "knowledge-search-first-paint documents={documents} corpus_bytes={corpus_bytes} backend={} gtk={}.{}.{} release={} warmups={WARMUPS} samples={SAMPLES} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
         std::env::var("GDK_BACKEND").unwrap_or_else(|_| "default".into()),
         gtk::major_version(),
         gtk::minor_version(),
         gtk::micro_version(),
         !cfg!(debug_assertions),
-        millis(nearest_rank(50)),
+        millis(nearest_rank(&samples, 50)),
         millis(p95),
         millis(*samples.last().unwrap())
     );
+    if check_viewport_tail {
+        for (expectation, samples) in queries.iter().zip(&mut by_query) {
+            samples.sort_unstable();
+            println!(
+                "knowledge-search-query query={:?} samples={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+                expectation.query,
+                samples.len(),
+                millis(nearest_rank(samples, 50)),
+                millis(nearest_rank(samples, 95)),
+                millis(*samples.last().unwrap()),
+            );
+        }
+    }
     if !cfg!(debug_assertions) {
         assert!(
-            p95 <= MAX_P95,
-            "warm GTK result first paint P95 {p95:?} exceeded {MAX_P95:?}"
+            p95 <= max_p95,
+            "warm GTK result first paint P95 {p95:?} exceeded {max_p95:?}"
         );
     }
+}
+
+fn nearest_rank(samples: &[Duration], percent: usize) -> Duration {
+    samples[(samples.len() * percent).div_ceil(100) - 1]
+}
+
+fn millis(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64() * 1000.0
 }

@@ -6,7 +6,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct Fixture(PathBuf);
@@ -62,6 +62,193 @@ fn write_document(root: &Path, number: usize, body: &str) -> usize {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, body).unwrap();
     body.len()
+}
+
+#[test]
+#[ignore = "independent 100,000-document research acceptance; run by name in release"]
+fn indexes_one_hundred_thousand_research_documents() {
+    const DOCUMENTS: usize = 100_000;
+    const RUNS: usize = 32;
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let began = Instant::now();
+    let filler = "A research note records observations on a local corpus and identifies the original source.\n"
+        .repeat(10);
+    for number in 0..DOCUMENTS {
+        let cjk = if number.is_multiple_of(2) {
+            "研究"
+        } else {
+            "实测"
+        };
+        let content = format!(
+            "# Catalog document {number:05}\nContact constraint review · jwm_core playlist-pos {cjk} archive-id-{number:05}\n{filler}"
+        );
+        write_document(&root.path, number, &content);
+    }
+    let fixture_time = began.elapsed();
+
+    let state = fixture.0.join("catalog");
+    let cancel = Cancellation::default();
+    let mut store = Store::at(&state).unwrap();
+    store.enable(&root).unwrap();
+    let began = Instant::now();
+    let cold = store.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+    let cold_time = began.elapsed();
+    assert_eq!((cold.indexed, cold.reused, cold.skipped), (DOCUMENTS, 0, 0));
+    let scope = store.scope_at(&root.path).unwrap().unwrap();
+
+    let mut after: Option<PathBuf> = None;
+    let mut seen = 0;
+    let began = Instant::now();
+    loop {
+        let response = store
+            .search_research_scope_page(&scope, "", after.as_deref(), SEARCH_RESULT_LIMIT)
+            .unwrap()
+            .unwrap();
+        for hit in &response.hits {
+            assert_eq!(hit.relative_path(), relative(seen));
+            assert_eq!(hit.kind, Kind::Note);
+            seen += 1;
+        }
+        if !response.has_more {
+            break;
+        }
+        after = response.hits.last().map(|hit| hit.relative_path().into());
+    }
+    let traversal_time = began.elapsed();
+    assert_eq!(seen, DOCUMENTS);
+
+    let deep_start = relative(DOCUMENTS - 246);
+    let mut deep_after = deep_start.clone();
+    let mut seen = DOCUMENTS - 245;
+    for expected_size in [SEARCH_RESULT_LIMIT, SEARCH_RESULT_LIMIT, 5] {
+        let response = store
+            .search_research_scope_page(
+                &scope,
+                "\"contact constraint\"",
+                Some(&deep_after),
+                SEARCH_RESULT_LIMIT,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.hits.len(), expected_size);
+        assert_eq!(response.has_more, expected_size == SEARCH_RESULT_LIMIT);
+        for hit in &response.hits {
+            assert_eq!(hit.relative_path(), relative(seen));
+            seen += 1;
+        }
+        deep_after = response.hits.last().unwrap().relative_path().into();
+    }
+    assert_eq!(seen, DOCUMENTS);
+    let short_tail = store
+        .search_research_scope_page(&scope, "研究", Some(&deep_start), SEARCH_RESULT_LIMIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(short_tail.hits.len(), 120);
+    assert!(short_tail.has_more);
+    for (number, hit) in (DOCUMENTS - 244..).step_by(2).zip(&short_tail.hits) {
+        assert_eq!(hit.relative_path(), relative(number));
+    }
+
+    let mut p95_samples = Vec::new();
+    for (query, expected_first, expected_count) in [
+        ("\"contact constraint\"", 0, SEARCH_RESULT_LIMIT),
+        ("jwm_core playlist-pos", 0, SEARCH_RESULT_LIMIT),
+        ("研究", 0, SEARCH_RESULT_LIMIT),
+        ("实测", 1, SEARCH_RESULT_LIMIT),
+        ("archive-id-99999", DOCUMENTS - 1, 1),
+        ("缺席", 0, 0),
+    ] {
+        let mut timings = Vec::new();
+        for sample in 0..=RUNS {
+            let began = Instant::now();
+            let response = store
+                .search_research_scope_page(&scope, query, None, SEARCH_RESULT_LIMIT)
+                .unwrap()
+                .unwrap();
+            if sample > 0 {
+                timings.push(began.elapsed());
+            }
+            assert_eq!(response.hits.len(), expected_count);
+            if let Some(first) = response.hits.first() {
+                assert_eq!(first.relative_path(), relative(expected_first));
+            }
+        }
+        timings.sort_unstable();
+        let p95 = timings[(RUNS * 95).div_ceil(100) - 1];
+        p95_samples.push((query, p95));
+    }
+
+    let renamed = root.path.join("shelf-999/renamed-research.txt");
+    fs::rename(root.path.join(relative(DOCUMENTS - 3)), &renamed).unwrap();
+    fs::remove_file(root.path.join(relative(DOCUMENTS - 2))).unwrap();
+    write_document(
+        &root.path,
+        DOCUMENTS - 1,
+        "Changed edition revised-example\n",
+    );
+    let began = Instant::now();
+    let incremental = store.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+    let incremental_time = began.elapsed();
+    assert_eq!(
+        (incremental.indexed, incremental.reused, incremental.skipped),
+        (DOCUMENTS - 1, DOCUMENTS - 3, 0)
+    );
+    assert!(
+        store
+            .search_research_scope_page(&scope, "研究", Some(&deep_start), SEARCH_RESULT_LIMIT)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    let store = Store::open_existing(&state).unwrap().unwrap();
+    let scope = store.scope_at(&root.path).unwrap().unwrap();
+    for (query, expected) in [
+        ("archive-id-99997", Some(renamed.as_path())),
+        ("archive-id-99998", None),
+        ("archive-id-99999", None),
+        (
+            "revised-example",
+            Some(root.path.join(relative(DOCUMENTS - 1)).as_path()),
+        ),
+    ] {
+        let response = store
+            .search_research_scope_page(&scope, query, None, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.hits.len(), usize::from(expected.is_some()));
+        assert_eq!(
+            response.hits.first().map(|hit| hit.path()).as_deref(),
+            expected
+        );
+    }
+
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let peak_kib: usize = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let catalog_bytes: u64 = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    eprintln!(
+        "100k research core: fixture {fixture_time:?}; cold {cold_time:?}; all keysets {traversal_time:?}; \
+         incremental {incremental_time:?}; process peak RSS {peak_kib} KiB; catalog files {catalog_bytes} bytes; \
+         warm engine P95 {p95_samples:?}"
+    );
+    assert!(peak_kib < 320 * 1024, "peak RSS was {peak_kib} KiB");
+    for (query, p95) in p95_samples {
+        assert!(
+            p95 <= Duration::from_millis(250),
+            "{query:?} had P95 {p95:?}"
+        );
+    }
 }
 
 #[test]
