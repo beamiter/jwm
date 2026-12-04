@@ -1451,15 +1451,18 @@ Use the same **加入集合…** action to collect a local PDF in the active kno
 space. The reader shows the rendered page and its extractable text. Use
 **上一页** and **下一页** to navigate, or **查找本页文本** and **查找下一处**
 to locate a phrase. Select text and choose **保存选区摘录** to save a quotation
-with the page number, source revision, and page position. Activating an
-excerpt opens and highlights its verified location. If there are multiple
-matches or only part of the revised PDF can be checked, the reader reports
-that it could not confirm a unique location.
+with its physical page number, embedded page label when available, source
+revision, and page position. The label also appears in copied citations.
+Activating an excerpt opens and highlights its verified location. If there are
+multiple matches or only part of the revised PDF can be checked, the reader
+reports that it could not confirm a unique location.
 
 PDF reading uses the Poppler tools supplied by `poppler-utils` on Debian and
 Ubuntu and supports inputs up to 256 MiB. The reader shows scanned pages as
-images and indicates when a page has no selectable text. It uses physical
-page numbers. Password-protected PDFs require an unlocked copy.
+images and indicates when a page has no selectable text. Navigation and
+reopening use physical page numbers. Install the optional `qpdf` package to
+show embedded PDF page labels alongside them. Password-protected PDFs require
+an unlocked copy.
 
 #### Media time references
 

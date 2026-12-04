@@ -1,7 +1,8 @@
-"""Regenerate the original fixtures using ReportLab, Pillow and pypdf."""
+"""Regenerate the fixtures using ReportLab, Pillow, pypdf and qpdf."""
 
 from io import BytesIO
 from pathlib import Path
+import subprocess
 
 from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
@@ -42,6 +43,11 @@ def main():
     writer.pages[1].cropbox.upper_right = (280, 200)
     writer.pages[1].rotate(90)
     writer.write(output / "layout.pdf")
+    subprocess.run(
+        ["qpdf", "--static-id", "--set-page-labels", "1:r", "3:D/7/附录-［",
+         "--", output / "layout.pdf", output / "labeled.pdf"],
+        check=True,
+    )
 
     protected = PdfWriter()
     protected.add_page(writer.pages[0])

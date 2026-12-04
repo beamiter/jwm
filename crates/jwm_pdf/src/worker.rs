@@ -22,6 +22,7 @@ pub(crate) const INPUT: &str = "/proc/self/fd/0";
 #[derive(Clone, Copy)]
 pub(crate) enum Tool {
     Info,
+    Labels,
     Text,
     Render,
 }
@@ -30,6 +31,7 @@ impl Tool {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Info => "pdfinfo",
+            Self::Labels => "qpdf",
             Self::Text => "pdftotext",
             Self::Render => "pdftoppm",
         }

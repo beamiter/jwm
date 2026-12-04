@@ -55,6 +55,8 @@ impl Pane {
         next.set_widget_name("jwm-knowledge-pdf-next");
         let page_label = gtk::Label::new(None);
         page_label.set_widget_name("jwm-knowledge-pdf-page");
+        page_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        page_label.set_max_width_chars(36);
         let reload = gtk::Button::from_icon_name("view-refresh-symbolic");
         reload.set_widget_name("jwm-knowledge-pdf-reload");
         reload.set_tooltip_text(Some("重新打开 PDF 当前页"));
@@ -233,6 +235,7 @@ impl Pane {
         self.picture.set_paintable(Option::<&gdk::Paintable>::None);
         self.text.buffer().set_text("");
         self.page_label.set_text("");
+        self.page_label.set_tooltip_text(None);
         self.no_text.set_visible(false);
         self.find_from.set(0);
         self.highlight_boxes.take();
@@ -255,11 +258,15 @@ impl Pane {
             .set_paintable(Some(&gdk::Texture::for_pixbuf(&bitmap)));
         self.text.buffer().set_text(page.text());
         self.no_text.set_visible(page.text().trim().is_empty());
-        self.page_label.set_text(&format!(
-            "{} / {}",
-            page.page_number(),
-            page.document().page_count()
-        ));
+        let count = page.document().page_count();
+        let number = page.page_number();
+        let position = match page.display_label() {
+            Some(label) => format!("{number} / {count} · 页标 {label}"),
+            None => format!("{number} / {count}"),
+        };
+        self.page_label.set_text(&position);
+        self.page_label
+            .set_tooltip_text(page.display_label().map(|_| position.as_str()));
         self.shown.replace(Some(Arc::new(page)));
         Ok(())
     }

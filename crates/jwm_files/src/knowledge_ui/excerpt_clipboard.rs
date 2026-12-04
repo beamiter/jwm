@@ -131,13 +131,17 @@ fn citation(excerpt: &SavedExcerpt, path: &Path) -> Option<String> {
                 ),
             )
         }
-        SavedExcerpt::Pdf(excerpt) => (
-            &excerpt.comment,
-            format!(
+        SavedExcerpt::Pdf(excerpt) => {
+            let mut location = format!(
                 "PDF 第 {} 页（物理页码）",
                 u64::from(excerpt.anchor.page_index()) + 1
-            ),
-        ),
+            );
+            if let Some(label) = excerpt.anchor.display_label() {
+                location.push_str(" · 页标 ");
+                markdown_name(&mut location, label);
+            }
+            (&excerpt.comment, location)
+        }
         SavedExcerpt::Image(excerpt) => (&excerpt.comment, image::describe(excerpt.anchor)),
         SavedExcerpt::Media(excerpt) => (&excerpt.comment, media::describe(excerpt.anchor)),
     };

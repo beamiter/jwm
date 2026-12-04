@@ -81,7 +81,7 @@ jobs:
           toolchain: '1.92.0'
           components: rustfmt, clippy
       - name: Install image and PDF worker dependencies
-        run: bash scripts/ci-install-deps.sh libjpeg-dev poppler-utils
+        run: bash scripts/ci-install-deps.sh libjpeg-dev poppler-utils qpdf
       - name: Exercise the shared bounded image decoder and cache
         run: |
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
@@ -115,6 +115,8 @@ jobs:
           cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
             --test research groups_pdf_page_matches_and_reports_unavailable_body_extraction -- --exact --ignored
           cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge \
+            --test pages reads_embedded_page_labels_from_the_pinned_pdf -- --exact --ignored
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
             pdf_workspace::tests::collects_renders_captures_and_reopens_a_verified_pdf -- --exact --ignored
@@ -168,7 +170,7 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_markdown
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf
       - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
         run: |

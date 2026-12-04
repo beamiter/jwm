@@ -378,6 +378,7 @@ dependencies = [
  "jwm_content_core",
  "libc",
  "roxmltree",
+ "serde_json",
 ]
 
 [[package]]

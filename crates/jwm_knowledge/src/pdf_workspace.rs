@@ -169,6 +169,10 @@ impl OpenPdfPage {
         self.layout.page
     }
 
+    pub fn display_label(&self) -> Option<&str> {
+        self.layout.display_label.as_deref()
+    }
+
     pub fn text(&self) -> &str {
         &self.layout.text
     }
@@ -282,7 +286,7 @@ pub fn read_page(
         cancel,
         |store, pdf| {
             let cancelled = || cancel.check().is_err();
-            let layout = pdf.layout(page, &cancelled)?;
+            let layout = pdf.labeled_layout(page, &cancelled)?;
             let rendered = pdf.rendered(&layout, render_dimension, &cancelled)?;
             let document = pdf.publish(store, opened.space, opened.document_id(), cancel)?;
             if document.version() != opened.version() {
@@ -563,6 +567,12 @@ impl<'a> VerifiedPdf<'a> {
         PageLayout::new(text)
     }
 
+    fn labeled_layout(&self, page: u32, cancelled: &impl Fn() -> bool) -> Result<PageLayout> {
+        let mut layout = self.layout(page, cancelled)?;
+        layout.display_label = self.pdf.page_label(page, cancelled)?;
+        Ok(layout)
+    }
+
     fn rendered(
         &self,
         page: &PageLayout,
@@ -591,9 +601,14 @@ impl<'a> VerifiedPdf<'a> {
                 None,
             ));
         };
-        let layout = self.layout(page, cancelled)?;
+        let mut layout = self.labeled_layout(page, cancelled)?;
         let resolution = anchor.resolve(PdfSource::Unchanged(&layout.anchor_page()?));
-        let selected = matches!(resolution, PdfResolution::Exact(_)).then_some(layout);
+        let selected = if let PdfResolution::Exact(location) = &resolution {
+            layout.display_label.clone_from(&location.display_label);
+            Some(layout)
+        } else {
+            None
+        };
         Ok((resolution, selected))
     }
 
@@ -647,14 +662,19 @@ impl<'a> VerifiedPdf<'a> {
             .iter()
             .map(PageLayout::anchor_page)
             .collect::<Result<Vec<_>>>()?;
-        let resolution = anchor.resolve(PdfSource::Updated {
+        let mut resolution = anchor.resolve(PdfSource::Updated {
             pages: &witnesses,
             page_count: count,
         });
-        let selected = if let PdfResolution::Updated(location) = &resolution {
-            pages
+        let selected = if let PdfResolution::Updated(location) = &mut resolution {
+            let mut selected = pages
                 .into_iter()
-                .find(|page| page.page - 1 == location.page_index)
+                .find(|page| page.page - 1 == location.page_index);
+            if let Some(page) = &mut selected {
+                page.display_label = self.pdf.page_label(page.page, cancelled)?;
+                location.display_label.clone_from(&page.display_label);
+            }
+            selected
         } else {
             None
         };
@@ -704,6 +724,7 @@ fn digest(file: &PinnedFile<'_>, cancel: &Cancellation) -> Result<[u8; 32]> {
 #[derive(Debug)]
 struct PageLayout {
     page: u32,
+    display_label: Option<String>,
     size: PdfPageSize,
     text: String,
     words: Vec<PdfWordBox>,
@@ -728,6 +749,7 @@ impl PageLayout {
             .collect::<Result<_>>()?;
         let page = Self {
             page: text.page,
+            display_label: None,
             size,
             text: text.text,
             words,
@@ -741,8 +763,14 @@ impl PageLayout {
             .page
             .checked_sub(1)
             .ok_or(PdfWorkspaceError::InvalidLayout)?;
-        PdfPageText::new(index, None, self.size, &self.text, &self.words)
-            .ok_or(PdfWorkspaceError::InvalidLayout)
+        PdfPageText::new(
+            index,
+            self.display_label.as_deref(),
+            self.size,
+            &self.text,
+            &self.words,
+        )
+        .ok_or(PdfWorkspaceError::InvalidLayout)
     }
 }
 

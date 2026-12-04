@@ -2,17 +2,19 @@
 //! Version-checked PDF page extraction and rendering through Poppler utilities.
 //! Call these functions on a worker with an already authorized file descriptor.
 
+mod labels;
 mod layout;
 mod worker;
 
 use jwm_content_core::FileVersion;
-use std::{fmt, fs::File, io, ops::Range, os::fd::AsRawFd};
+use std::{fmt, fs::File, io, ops::Range, os::fd::AsRawFd, sync::OnceLock};
 use worker::{INPUT, Tool};
 
 pub const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RENDER_DIMENSION: u32 = 2048;
 pub const MAX_EXTRACT_PAGE_BATCH: u32 = 16;
 const MAX_INFO_BYTES: usize = 256 * 1024;
+const MAX_LABEL_DATA_BYTES: usize = 512 * 1024;
 const MAX_LAYOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PNG_BYTES: usize = 20 * 1024 * 1024;
 
@@ -127,6 +129,7 @@ pub struct PdfDocument {
     file: File,
     version: FileVersion,
     page_count: u32,
+    page_labels: OnceLock<labels::PageLabels>,
 }
 
 impl PdfDocument {
@@ -152,6 +155,7 @@ impl PdfDocument {
             file,
             version,
             page_count: 0,
+            page_labels: OnceLock::new(),
         };
         let info = document.info(None, cancel)?;
         document.page_count = parse_count(&info)?;
@@ -164,6 +168,42 @@ impl PdfDocument {
 
     pub fn version(&self) -> FileVersion {
         self.version
+    }
+
+    /// Return the embedded display label of a one-based physical page, when
+    /// it can be read with the optional qpdf worker.
+    pub fn page_label(
+        &self,
+        page: u32,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Option<String>, PdfError> {
+        let index = page
+            .checked_sub(1)
+            .filter(|index| *index < self.page_count)
+            .ok_or(PdfError::InvalidPage {
+                page,
+                page_count: self.page_count,
+            })?;
+        active(cancel)?;
+        self.verify()?;
+        let labels = if let Some(labels) = self.page_labels.get() {
+            labels
+        } else {
+            let labels = match self.command(
+                Tool::Labels,
+                &["--json=2", "--json-key=pagelabels", INPUT],
+                MAX_LABEL_DATA_BYTES,
+                cancel,
+            ) {
+                Ok(output) => {
+                    labels::PageLabels::parse(&output.body, self.page_count).unwrap_or_default()
+                }
+                Err(error @ (PdfError::Cancelled | PdfError::SourceChanged)) => return Err(error),
+                Err(_) => labels::PageLabels::default(),
+            };
+            self.page_labels.get_or_init(|| labels)
+        };
+        Ok(labels.label(index))
     }
 
     /// Confirm that this descriptor still represents the revision opened above.

@@ -21,6 +21,35 @@ fn still_active() -> bool {
 }
 
 #[test]
+#[ignore = "requires qpdf and Poppler CLI tools"]
+fn reads_embedded_page_labels_from_the_pinned_pdf() {
+    let pdf =
+        PdfDocument::open(File::open(fixture("labeled.pdf")).unwrap(), &still_active).unwrap();
+    assert_eq!(pdf.page_count(), 3);
+    for (page, label) in [(1, "i"), (2, "ii"), (3, "附录-［7")] {
+        assert_eq!(
+            pdf.page_label(page, &still_active).unwrap().as_deref(),
+            Some(label)
+        );
+    }
+    let text = pdf.extract_page(2, &still_active).unwrap();
+    assert_eq!((text.page, text.text.as_str()), (2, "Rotated evidence"));
+    assert_eq!(pdf.render_page(2, 360, &still_active).unwrap().page, 2);
+    assert!(matches!(
+        pdf.page_label(4, &still_active),
+        Err(PdfError::InvalidPage { .. })
+    ));
+    assert!(matches!(
+        pdf.page_label(2, &|| true),
+        Err(PdfError::Cancelled)
+    ));
+
+    let plain =
+        PdfDocument::open(File::open(fixture("layout.pdf")).unwrap(), &still_active).unwrap();
+    assert_eq!(plain.page_label(2, &still_active).unwrap(), None);
+}
+
+#[test]
 fn extracts_visible_utf8_words_and_renders_the_same_cropped_page_space() {
     let pdf = PdfDocument::open(File::open(fixture("layout.pdf")).unwrap(), &still_active).unwrap();
     assert_eq!(pdf.page_count(), 3);

@@ -395,7 +395,7 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
 }
 
 #[test]
-#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+#[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
 fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     use std::os::unix::fs::MetadataExt;
 
@@ -477,7 +477,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     let pdf_path = source.join("paper.pdf");
     fs::write(
         &pdf_path,
-        include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf"),
+        include_bytes!("../../../jwm_pdf/tests/fixtures/labeled.pdf"),
     )
     .unwrap();
     let metadata = fs::metadata(&pdf_path).unwrap();
@@ -497,6 +497,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     let page = pdf_workspace::read_page(&mut store, &pdf, 2, 360, &cancel).unwrap();
     let pdf_quote = "Rotated evidence";
     assert_eq!(page.text(), pdf_quote);
+    assert_eq!(page.display_label(), Some("ii"));
     let pdf_excerpt = pdf_workspace::capture_selection(
         &mut store,
         owner,
@@ -597,7 +598,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         || status.text() == "已定位 PDF 摘录原文。" && picture.paintable().is_some(),
         "the referenced PDF excerpt rendered",
     );
-    assert_eq!(page.text(), "2 / 3");
+    assert_eq!(page.text(), "2 / 3 · 页标 ii");
     assert_eq!(text(&reader), pdf_quote);
     highlighted(&reader, pdf_quote, 0, pdf_quote);
     linked.destroy();
@@ -1012,7 +1013,7 @@ fn native_code_citation_reopens_a_committed_revision_after_edit() {
 }
 
 #[test]
-#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+#[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
 fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     use std::os::unix::fs::MetadataExt;
 
@@ -1057,7 +1058,7 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     let path = source.join(pdf_name);
     fs::write(
         &path,
-        include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf"),
+        include_bytes!("../../../jwm_pdf/tests/fixtures/labeled.pdf"),
     )
     .unwrap();
     let metadata = fs::metadata(&path).unwrap();
@@ -1088,6 +1089,8 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
         },
     )
     .unwrap();
+    assert_eq!(pdf_excerpt.anchor.page_index(), 1);
+    assert_eq!(pdf_excerpt.anchor.display_label(), Some("ii"));
     // The test copies a real saved PDF excerpt with its original source offline.
     fs::rename(&path, source.join("offline-copy.pdf")).unwrap();
 
@@ -1165,6 +1168,12 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
         "the offline PDF's persisted excerpt remains visible",
     );
     let offline_status = status.text();
+    let excerpt_row = excerpts.row_at_index(0).unwrap();
+    let excerpt_label: gtk::Label = find(excerpt_row.upcast_ref(), &|_: &gtk::Label| true).unwrap();
+    assert_eq!(
+        excerpt_label.text(),
+        "第 2 页（页标 ii） · Rotated evidence"
+    );
     excerpts.select_row(excerpts.row_at_index(0).as_ref());
     assert!(plain.is_sensitive() && rich.is_sensitive());
     plain.emit_clicked();
@@ -1174,7 +1183,7 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     assert_eq!(
         read(),
         format!(
-            "~~~\n{pdf_quote}\n~~~\n\n原始来源：{pdf_name} · PDF 第 2 页（物理页码） · [来源](jwm-knowledge:excerpt/{})\n",
+            "~~~\n{pdf_quote}\n~~~\n\n原始来源：{pdf_name} · PDF 第 2 页（物理页码） · 页标 ii · [来源](jwm-knowledge:excerpt/{})\n",
             pdf_excerpt.id
         )
     );
