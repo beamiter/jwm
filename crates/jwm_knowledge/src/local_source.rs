@@ -17,6 +17,9 @@ const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
+pub(crate) const METADATA_BYTES: usize = 56;
+pub(crate) const FINGERPRINT_BYTES: usize = METADATA_BYTES + 32;
+
 /// A filesystem observation, separate from a persistent knowledge document ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalIdentity {
@@ -46,6 +49,37 @@ impl LocalIdentity {
             device: self.device,
             inode: self.inode,
         }
+    }
+}
+
+pub(crate) fn source_fingerprint(
+    version: FileVersion,
+    digest: [u8; 32],
+) -> [u8; FINGERPRINT_BYTES] {
+    let mut fingerprint = [0; FINGERPRINT_BYTES];
+    fingerprint[..METADATA_BYTES].copy_from_slice(&version.cache_key_bytes());
+    fingerprint[METADATA_BYTES..].copy_from_slice(&digest);
+    fingerprint
+}
+
+/// Bind to the exact fingerprint when the filesystem cannot distinguish inode reuse.
+pub(crate) fn source_key(
+    identity: LocalIdentity,
+    fingerprint: &[u8; FINGERPRINT_BYTES],
+) -> Vec<u8> {
+    let mut key = identity.key_bytes().to_vec();
+    if identity.birth_time.is_none() {
+        key.extend_from_slice(fingerprint);
+    }
+    key
+}
+
+pub(crate) fn split_source_key(encoded: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let (identity, suffix) = encoded.split_at_checked(LocalIdentity::KEY_BYTES)?;
+    match suffix.len() {
+        0 => Some((identity, None)),
+        FINGERPRINT_BYTES => Some((identity, Some(suffix))),
+        _ => None,
     }
 }
 

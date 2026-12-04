@@ -9,7 +9,9 @@ use crate::{
         AnchorResolution, AnchorUnavailable, MarkdownHint, SourceText, SourceUnavailable,
         TextAnchor,
     },
-    local_source::{self, LocalIdentity, LocalSourceError, LocalText},
+    local_source::{
+        self, FINGERPRINT_BYTES, LocalIdentity, LocalSourceError, LocalText, METADATA_BYTES,
+    },
     markdown,
     store::{CollectionId, Excerpt, FileObservation, Root, SpaceId, Store, StoreError, VersionId},
 };
@@ -23,8 +25,6 @@ use std::{
 
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const IDENTITY_BYTES: usize = LocalIdentity::KEY_BYTES;
-const METADATA_BYTES: usize = 56;
-const FINGERPRINT_BYTES: usize = METADATA_BYTES + 32;
 
 #[derive(Debug)]
 pub enum TextWorkspaceError {
@@ -280,7 +280,9 @@ pub fn open_text(
         .strip_prefix(&root.path)
         .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
     let root_identity = verify_root(&root)?;
-    let (identity_key, fallback) = split_source_key(&identity)?;
+    let (identity_key, fallback) = local_source::split_source_key(&identity).ok_or(
+        TextWorkspaceError::Unavailable(SourceUnavailable::Unverified),
+    )?;
     let source = local_source::read_bound_text(
         &root.path,
         root_identity,
@@ -418,20 +420,6 @@ fn classify_read_error(error: LocalSourceError) -> TextWorkspaceError {
     TextWorkspaceError::Unavailable(reason)
 }
 
-fn split_source_key(encoded: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    if encoded.len() >= IDENTITY_BYTES {
-        let (identity, suffix) = encoded.split_at(IDENTITY_BYTES);
-        match suffix.len() {
-            0 => return Ok((identity, None)),
-            FINGERPRINT_BYTES => return Ok((identity, Some(suffix))),
-            _ => {}
-        }
-    }
-    Err(TextWorkspaceError::Unavailable(
-        SourceUnavailable::Unverified,
-    ))
-}
-
 struct VerifiedText<'a> {
     root: &'a Path,
     relative: &'a Path,
@@ -455,13 +443,11 @@ impl<'a> VerifiedText<'a> {
         } else {
             None
         };
-        let mut fingerprint = [0; FINGERPRINT_BYTES];
-        fingerprint[..METADATA_BYTES].copy_from_slice(&source.version.cache_key_bytes());
-        fingerprint[METADATA_BYTES..].copy_from_slice(&Sha256::digest(source.text.as_bytes()));
-        let mut source_key = source.identity.key_bytes().to_vec();
-        if source.identity.birth_time.is_none() {
-            source_key.extend_from_slice(&fingerprint);
-        }
+        let fingerprint = local_source::source_fingerprint(
+            source.version,
+            Sha256::digest(source.text.as_bytes()).into(),
+        );
+        let source_key = local_source::source_key(source.identity, &fingerprint);
         Ok(Self {
             root,
             relative,
