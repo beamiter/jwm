@@ -118,6 +118,8 @@ jobs:
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
             pdf_workspace::tests::collects_renders_captures_and_reopens_a_verified_pdf -- --exact --ignored
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
+            text_index::tests::backlinks_follow_saved_pdf_citations_when_the_source_is_offline -- --exact --ignored
 
       - name: Check the isolated durable operation service
         working-directory: crates/jwm_file_ops
@@ -199,6 +201,7 @@ jobs:
                       knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
                       knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
                       knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
+                      knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
                       knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
                       knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page; do
             knowledge_root=$(mktemp -d)

@@ -40,6 +40,201 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 }
 
 #[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_contextual_backlinks_verify_and_highlight_citing_note() {
+    use jwm_knowledge::text_index::TextIndex;
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-backlink-acceptance-{}", std::process::id()));
+    let source = fixture.join("space");
+    let other_source = fixture.join("other-space");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&other_source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("A Reference workspace").unwrap();
+    let other_space = store.create_space("B Other workspace").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    text_workspace::attach_root(&mut store, other_space, &other_source).unwrap();
+    let cancel = Cancellation::default();
+    let original = "已收藏的来源证据。\n";
+    fs::write(source.join("a source.txt"), original).unwrap();
+    let target = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("a source.txt"),
+        &cancel,
+    )
+    .unwrap();
+    let excerpt = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &target,
+        CaptureSelection {
+            request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            range: 0..original.trim_end().len(),
+            comment: "",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    fs::write(source.join("z other.txt"), "A different source.\n").unwrap();
+    text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("z other.txt"),
+        &cancel,
+    )
+    .unwrap();
+    let reference = markdown::excerpt_reference(&excerpt.id).unwrap();
+    let nearby = "方法和上下文。";
+    let citing = source.join("analysis.md");
+    let note = format!("# 研究笔记\n\n{nearby}\n{reference}\n结论。\n");
+    fs::write(&citing, &note).unwrap();
+    fs::write(
+        other_source.join("outside.md"),
+        format!("# Other space\n\n{reference}\n"),
+    )
+    .unwrap();
+    let index = TextIndex::from_environment().unwrap();
+    let root = store.roots(space).unwrap().remove(0);
+    index.rebuild(&store, space, &root, &cancel).unwrap();
+    let other_root = store.roots(other_space).unwrap().remove(0);
+    index
+        .rebuild(&store, other_space, &other_root, &cancel)
+        .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ContextualBacklinkAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let open: gtk::Button = named("jwm-knowledge-backlinks-open").downcast().unwrap();
+    let pane = named("jwm-knowledge-backlinks");
+    let hits: gtk::ListBox = named("jwm-knowledge-backlinks-results").downcast().unwrap();
+    let summary: gtk::Label = named("jwm-knowledge-backlinks-summary").downcast().unwrap();
+    let detail: gtk::Label = named("jwm-knowledge-backlinks-location")
+        .downcast()
+        .unwrap();
+    let context: gtk::TextView = named("jwm-knowledge-backlinks-context").downcast().unwrap();
+    let read = |view: &gtk::TextView| {
+        let buffer = view.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
+    };
+    let activate_hit =
+        || hits.emit_by_name::<()>("row-activated", &[&hits.row_at_index(0).unwrap()]);
+
+    action("win.knowledge");
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "the space shows its two collected sources",
+    );
+    assert!(!open.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || open.is_mapped() && read(&reader) == original,
+        "the target reader and its explicit backlinks action are ready",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    until(
+        || hits.row_at_index(0).is_some(),
+        "the authorized note cites the captured source",
+    );
+    assert!(hits.row_at_index(1).is_none());
+    assert!(summary.text().contains("找到 1 条反向引用"));
+    activate_hit();
+    until(
+        || context.is_mapped() && read(&context).contains(nearby),
+        "opening the hit shows nearby text in the citing note",
+    );
+    let location = detail.text();
+    assert!(location.contains("研究笔记"));
+    assert!(location.contains(citing.to_str().unwrap()));
+    assert!(location.contains("第 4 行"));
+    let buffer = context.buffer();
+    let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+    let mut start = buffer.start_iter();
+    if !start.starts_tag(Some(&tag)) {
+        assert!(start.forward_to_tag_toggle(Some(&tag)));
+    }
+    let mut end = start;
+    end.forward_to_tag_toggle(Some(&tag));
+    assert_eq!(buffer.text(&start, &end, false), reference);
+    assert_eq!(read(&reader), original);
+    assert_eq!(store.documents(space, None).unwrap().len(), 2);
+
+    fs::rename(&citing, fixture.join("archived.md")).unwrap();
+    fs::write(&citing, "# An unrelated replacement\n").unwrap();
+    activate_hit();
+    until(
+        || detail.text().contains("引用已过期"),
+        "an obsolete hit cannot open a replacement file",
+    );
+    assert!(!context.is_mapped());
+    assert!(read(&context).is_empty());
+    assert_eq!(read(&reader), original);
+    index.rebuild(&store, space, &root, &cancel).unwrap();
+    open.emit_clicked();
+    until(
+        || summary.text().contains("未找到反向引用"),
+        "explicit refresh discards results from the old index",
+    );
+    assert!(hits.row_at_index(0).is_none());
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || read(&reader) == "A different source.\n",
+        "a new selected document keeps its own reader state",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    until(
+        || pane.is_mapped(),
+        "backlinks opened for the second source",
+    );
+    action("win.new-tab");
+    until(
+        || !pane.is_mapped(),
+        "tab change clears the backlink surface",
+    );
+    action("win.previous-tab");
+    until(
+        || open.is_mapped() && read(&reader) == "A different source.\n",
+        "original tab restores its reader",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    spaces.set_active(Some(1));
+    until(
+        || !pane.is_mapped() && !open.is_mapped() && documents.is_sensitive(),
+        "a space change clears both backlink context and its target",
+    );
+    window.destroy();
+}
+
+#[test]
 #[ignore = "requires Poppler and an isolated native display and XDG data directory"]
 fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     use std::os::unix::fs::MetadataExt;

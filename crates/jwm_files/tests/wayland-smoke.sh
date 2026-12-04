@@ -231,6 +231,7 @@ for test_name in \
   knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
   knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
   knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
+  knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
   knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
   knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \

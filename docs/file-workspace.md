@@ -1227,6 +1227,14 @@ filename, location, and a stable excerpt reference. The saved quotation and
 citation can be copied while the source is offline. Double-click an excerpt
 in Files to resolve its location against the current source.
 
+After pasting a citation into a Markdown note, save the note in an attached
+source directory and update that directory's index. Select the cited document
+and choose **查看反向引用** to see where its saved excerpts or Notes document ID
+are referenced. Selecting a result verifies the citing note and highlights
+the reference in context with its source line number. The list shows up to
+120 occurrences from indexed Markdown in the active space. Refresh the source
+index after editing citing notes, then reopen the list to see the changes.
+
 #### 10,000-document search measurement
 
 The opt-in test builds an isolated catalog of 10,000 Markdown and plain-text

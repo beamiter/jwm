@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+mod backlinks;
 mod excerpt_clipboard;
 mod notes;
 mod pdf;
@@ -106,6 +107,7 @@ pub(super) struct View {
     reader: gtk::TextView,
     pdf: pdf::Pane,
     editors: notes::Editors,
+    backlinks: backlinks::Pane,
     title: gtk::Label,
     comment: gtk::Entry,
     capture: gtk::Button,
@@ -185,13 +187,17 @@ impl View {
         reader.set_widget_name("jwm-knowledge-reader");
         add_quote_tag(&reader.buffer());
         let title = gtk::Label::builder()
+            .hexpand(true)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         title.add_css_class("heading");
         let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
         reader_column.set_margin_start(8);
-        reader_column.append(&title);
+        let reader_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        reader_toolbar.append(&title);
+        let backlinks = backlinks::Pane::new(&reader_toolbar);
+        reader_column.append(&reader_toolbar);
         let editors = notes::Editors::new(&reader_column);
         let reader_stack = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -213,6 +219,7 @@ impl View {
             .build();
         reader_column.append(&excerpt_scroll);
         let excerpt_clipboard = excerpt_clipboard::Actions::new(&reader_column);
+        backlinks.mount(&reader_column);
 
         let content = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -257,6 +264,7 @@ impl View {
             reader,
             pdf,
             editors,
+            backlinks,
             title,
             comment,
             capture,
@@ -276,6 +284,7 @@ impl View {
         view.search.connect(&view);
         view.pdf.connect(&view);
         view.editors.connect(&view);
+        view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
         view
     }
@@ -382,6 +391,7 @@ impl View {
         if self.requested.replace(shown) == shown {
             return;
         }
+        self.backlinks.cancel();
         self.cancel();
         let view = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -733,6 +743,7 @@ impl View {
         self.roots.set_sensitive(state.space.is_some());
         self.documents.set_sensitive(state.space.is_some());
         self.rebuilding.set(false);
+        self.set_backlink_scope(state);
         self.sync_controls();
     }
 
@@ -889,6 +900,7 @@ impl View {
     }
 
     fn clear_reader(&self) {
+        self.backlinks.clear();
         self.open.take();
         self.editors.sync_controls(false, false);
         self.pdf.clear();
@@ -917,6 +929,7 @@ impl View {
         let Some(path) = self.document_path(&document) else {
             return;
         };
+        self.set_backlink_scope(&state);
         if pdf::supports(&path) {
             self.open_pdf_document(
                 space,
