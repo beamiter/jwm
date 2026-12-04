@@ -23,6 +23,7 @@ pub const PHOTO_WORKER_ARGUMENT: &str = "--jwm-content-index-photo-worker";
 #[derive(Default)]
 pub(crate) struct Fields {
     pub title: String,
+    pub source_title: String,
     pub detail: String,
     pub body: String,
     pub enriched: bool,
@@ -98,18 +99,34 @@ pub(crate) fn research_markdown(
 fn text_fields(kind: Kind, text: &str) -> Fields {
     let body = bounded(text, TEXT_BODY_INDEX_BYTES);
     let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
-    let (title, first_detail) = if kind == Kind::Note {
-        let title = lines()
-            .find(|line| !line.starts_with("<!--"))
-            .map(|line| line.trim_start_matches('#').trim())
-            .map_or_else(String::new, |line| label(line, 180));
-        (title, lines().find(|line| !line.starts_with(['#', '<'])))
+    let (title, source_title, first_detail) = if kind == Kind::Note {
+        let line = body.split_inclusive('\n').find(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("<!--")
+        });
+        let title = line
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        let source_title =
+            if line.is_some_and(|line| line.ends_with('\n') || body.len() == text.len()) {
+                title.to_owned()
+            } else {
+                String::new()
+            };
+        (
+            label(title, 180),
+            source_title,
+            lines().find(|line| !line.starts_with(['#', '<'])),
+        )
     } else {
-        (String::new(), lines().next())
+        (String::new(), String::new(), lines().next())
     };
     let detail = first_detail.map_or_else(String::new, |line| label(line, 240));
     Fields {
         title,
+        source_title,
         detail,
         body,
         enriched: true,
@@ -209,8 +226,8 @@ fn probe(file: File, kind: Kind, cancel: &Cancellation) -> Option<Fields> {
     Some(Fields {
         title: tag("title").unwrap_or_default(),
         detail,
-        body: String::new(),
         enriched: true,
+        ..Fields::default()
     })
 }
 

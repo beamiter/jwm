@@ -13,8 +13,8 @@ use crate::{
     store::{Root, SpaceId, Store, StoreError},
 };
 use jwm_content_index::{
-    Hit, Kind, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES, SEARCH_RESULT_LIMIT, Scan, Scope,
-    Store as Catalog, research_terms,
+    Hit, Kind, RankedResearchRequest, ResearchRank, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES,
+    SEARCH_RESULT_LIMIT, Scan, Scope, Store as Catalog, research_terms,
 };
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ use std::{
 };
 
 pub use backlinks::{Backlink, BacklinkContext, BacklinkPage};
-pub use jwm_content_index::{PdfCoverage, TEXT_BODY_INDEX_BYTES};
+pub use jwm_content_index::{MatchField, MatchFields, PdfCoverage, TEXT_BODY_INDEX_BYTES};
 pub use live::{LiveIndexUpdate, LiveIndexWatch};
 pub use refresh::IndexRefreshOutcome;
 pub use service::run_index_service;
@@ -119,9 +119,25 @@ pub struct TextHit {
     space: SpaceId,
     root: Root,
     hit: Hit,
+    rank: ResearchRank,
+    fields: MatchFields,
 }
 
 impl TextHit {
+    fn from_catalog(space: SpaceId, root: Root, hit: Hit) -> Self {
+        Self {
+            space,
+            root,
+            hit,
+            rank: ResearchRank::Lexical,
+            fields: MatchFields::default(),
+        }
+    }
+
+    pub fn match_fields(&self) -> &MatchFields {
+        &self.fields
+    }
+
     pub fn kind(&self) -> Kind {
         self.hit.kind
     }
@@ -158,6 +174,7 @@ pub struct TextSearch {
     pub unindexed_roots: Vec<Root>,
     pub unavailable_roots: Vec<Root>,
     pub unindexed_tag_roots: Vec<Root>,
+    pub unranked_roots: Vec<Root>,
 }
 
 /// A bounded batch associated with one search snapshot.
@@ -197,6 +214,7 @@ struct SearchSnapshot {
 
 #[derive(Clone, Debug)]
 struct PageKey {
+    rank: ResearchRank,
     root: PathBuf,
     relative: PathBuf,
 }
@@ -485,32 +503,20 @@ impl TextIndex {
             generations.push(generation);
         }
 
+        let mut indexes = Vec::new();
+        let rank_names = !parsed.text.trim().is_empty();
         for generation in generations
             .iter()
             .filter(|root| root.state == RootState::Indexed)
         {
             check_active(cancel)?;
             let root = &generation.root;
-            let after = if let Some(key) = cursor.and_then(|cursor| cursor.after.as_ref()) {
-                match root
-                    .path
-                    .as_os_str()
-                    .as_bytes()
-                    .cmp(key.root.as_os_str().as_bytes())
-                {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => Some(key.relative.clone()),
-                    std::cmp::Ordering::Greater => None,
-                }
-            } else {
-                None
-            };
-            let catalog = self
-                .existing_catalog(root)?
-                .ok_or(TextIndexError::CursorExpired)?;
             let scope = generation
                 .scope
                 .as_ref()
+                .ok_or(TextIndexError::CursorExpired)?;
+            let catalog = self
+                .existing_catalog(root)?
                 .ok_or(TextIndexError::CursorExpired)?;
             let authored_tags =
                 if tags.is_empty() || parsed.kind.is_some_and(|kind| kind != Kind::Note) {
@@ -524,81 +530,125 @@ impl TextIndex {
                     }
                     ready
                 };
-            let post_filter = predicate.is_some() || tagged_predicate.is_some();
-            let mut after = after;
-            loop {
+            let names_ready = rank_names
+                && catalog
+                    .research_relevance_current(scope)?
+                    .ok_or(TextIndexError::CursorExpired)?;
+            if rank_names && !names_ready {
+                search.unranked_roots.push(root.clone());
+            }
+            indexes.push((root, scope, catalog, authored_tags, names_ready));
+        }
+        let result_limit = limit;
+        let post_filter = predicate.is_some() || tagged_predicate.is_some();
+        let key = cursor.and_then(|cursor| cursor.after.as_ref());
+        'ranks: for rank in [
+            ResearchRank::ExactTitle,
+            ResearchRank::ExactFilename,
+            ResearchRank::Lexical,
+        ] {
+            if key.is_some_and(|key| rank < key.rank) {
+                continue;
+            }
+            for (root, scope, catalog, authored_tags, names_ready) in &indexes {
+                if rank != ResearchRank::Lexical && !names_ready {
+                    continue;
+                }
                 check_active(cancel)?;
-                let batch_size = if post_filter {
-                    SEARCH_RESULT_LIMIT
-                } else {
-                    (limit - search.hits.len()).max(1)
-                };
-                let matches = if authored_tags {
-                    catalog.search_research_scope_page_with_tag_candidates(
-                        scope,
-                        &parsed.text,
-                        parsed.kind,
-                        tags,
-                        after.as_deref(),
-                        batch_size,
-                    )?
-                } else {
-                    catalog.search_research_scope_page_kind(
-                        scope,
-                        &parsed.text,
-                        parsed.kind,
-                        after.as_deref(),
-                        batch_size,
-                    )?
-                }
-                .ok_or(TextIndexError::CursorExpired)?;
-                if post_filter && matches.has_more {
-                    after = Some(
-                        matches
-                            .hits
-                            .last()
-                            .ok_or(TextIndexError::CursorExpired)?
-                            .relative_path()
-                            .to_path_buf(),
-                    );
-                }
-                for hit in matches.hits {
-                    let candidate_filter = if tags.is_empty() || hit.is_markdown() {
-                        if !tags.is_empty() && !authored_tags {
-                            continue;
-                        }
-                        &mut predicate
-                    } else {
-                        &mut tagged_predicate
-                    };
-                    if let Some(predicate) = candidate_filter {
-                        check_active(cancel)?;
-                        let Some(binding) = predicate.matches_path(&hit.path())? else {
-                            continue;
-                        };
-                        if !matches_source_binding(root, &hit, &binding.source_identity, cancel)? {
-                            continue;
-                        }
+                let mut after = if let Some(key) = key.filter(|key| key.rank == rank) {
+                    match root
+                        .path
+                        .as_os_str()
+                        .as_bytes()
+                        .cmp(key.root.as_os_str().as_bytes())
+                    {
+                        std::cmp::Ordering::Less => continue,
+                        std::cmp::Ordering::Equal => Some(key.relative.clone()),
+                        std::cmp::Ordering::Greater => None,
                     }
-                    if search.hits.len() == limit {
-                        search.has_more = true;
+                } else {
+                    None
+                };
+                loop {
+                    check_active(cancel)?;
+                    let limit = if post_filter {
+                        SEARCH_RESULT_LIMIT
+                    } else {
+                        (result_limit - search.hits.len()).max(1)
+                    };
+                    let matches = catalog
+                        .search_research_rank_page(
+                            scope,
+                            RankedResearchRequest {
+                                query: &parsed.text,
+                                kind: parsed.kind,
+                                tags: if *authored_tags { tags } else { &[] },
+                                include_non_markdown: true,
+                                rank,
+                                after_relative: after.as_deref(),
+                                limit,
+                            },
+                        )?
+                        .ok_or(TextIndexError::CursorExpired)?;
+                    if post_filter && matches.has_more {
+                        after = Some(
+                            matches
+                                .hits
+                                .last()
+                                .ok_or(TextIndexError::CursorExpired)?
+                                .hit
+                                .relative_path()
+                                .to_path_buf(),
+                        );
+                    }
+                    for ranked in matches.hits {
+                        let jwm_content_index::RankedResearchHit { hit, mut fields } = ranked;
+                        let saved_tags = !tags.is_empty() && !hit.is_markdown();
+                        if !tags.is_empty() && !saved_tags && !authored_tags {
+                            continue;
+                        }
+                        let candidate_filter = if saved_tags {
+                            &mut tagged_predicate
+                        } else {
+                            &mut predicate
+                        };
+                        if let Some(predicate) = candidate_filter {
+                            check_active(cancel)?;
+                            let Some(binding) = predicate.matches_path(&hit.path())? else {
+                                continue;
+                            };
+                            if !matches_source_binding(
+                                root,
+                                &hit,
+                                &binding.source_identity,
+                                cancel,
+                            )? {
+                                continue;
+                            }
+                        }
+                        if search.hits.len() == result_limit {
+                            search.has_more = true;
+                            break 'ranks;
+                        }
+                        if saved_tags {
+                            fields.insert(MatchField::Tag);
+                        }
+                        search.hits.push(TextHit {
+                            space,
+                            root: (*root).clone(),
+                            hit,
+                            rank,
+                            fields,
+                        });
+                    }
+                    if !matches.has_more {
                         break;
                     }
-                    search.hits.push(TextHit {
-                        space,
-                        root: root.clone(),
-                        hit,
-                    });
+                    if !post_filter {
+                        search.has_more = true;
+                        break 'ranks;
+                    }
                 }
-                if !post_filter {
-                    search.has_more |= matches.has_more;
-                }
-                if search.has_more || !matches.has_more {
-                    break;
-                }
-            }
-            if search.has_more {
-                break;
             }
         }
 
@@ -629,6 +679,7 @@ impl TextIndex {
                     })
                 }),
                 after: Some(PageKey {
+                    rank: last.rank,
                     root: last.root.path.clone(),
                     relative: last.relative_path().to_path_buf(),
                 }),
@@ -934,6 +985,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ranked_pages_prioritize_title_then_filename_across_distinct_authorized_roots() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let first = fixture.0.join("a");
+        let second = fixture.0.join("b");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let title = second.join("paper.md");
+        let name = first.join("Contact constraint.md");
+        let body = first.join("a-encounter.md");
+        fs::write(&title, "# Contact constraint\n\nAbout events").unwrap();
+        fs::write(&name, "# Early notes\n\nLab setup").unwrap();
+        fs::write(&body, "# Experiment\n\nThe contact constraint changed").unwrap();
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Research").unwrap();
+        attach_root(&mut store, space, &first).unwrap();
+        attach_root(&mut store, space, &second).unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        for root in store.roots(space).unwrap() {
+            index.rebuild(&store, space, &root, &cancel).unwrap();
+        }
+        let query = "type:note \"contact constraint\"";
+        let mut cursor = None;
+        for (path, field) in [
+            (title, MatchField::Title),
+            (name, MatchField::Filename),
+            (body, MatchField::Body),
+        ] {
+            let page = index
+                .search_page(&store, space, query, cursor.as_ref(), 1, &cancel)
+                .unwrap();
+            let [hit] = page.search.hits.as_slice() else {
+                panic!("expected a ranked hit");
+            };
+            assert_eq!(hit.path(), path);
+            assert!(hit.match_fields().contains(field));
+            cursor = page.next_cursor;
+        }
+        assert!(cursor.is_none());
     }
 
     #[test]

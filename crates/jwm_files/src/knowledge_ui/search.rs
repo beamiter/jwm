@@ -22,8 +22,8 @@ use jwm_knowledge::{
     },
     store::{Excerpt, PdfExcerpt, Root, SpaceId},
     text_index::{
-        PdfCoverage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextPageRequest,
-        TextSearchCursor, TextSearchPage,
+        MatchField, PdfCoverage, TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError,
+        TextPageRequest, TextSearchCursor, TextSearchPage,
     },
     text_workspace::{self, OpenText, TextWorkspaceError},
 };
@@ -209,9 +209,7 @@ impl Pane {
 
         let rebuild = gtk::Button::with_label("更新所选来源索引");
         rebuild.set_widget_name("jwm-knowledge-index-rebuild");
-        rebuild.set_tooltip_text(Some(
-            "选择一个来源目录，再更新其中 Markdown、文本和 PDF 的索引",
-        ));
+        rebuild.set_tooltip_text(Some("选择来源目录，更新其中笔记、PDF、代码和日志的索引"));
         navigation.append(&rebuild);
         let index_status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         index_status.set_widget_name("jwm-knowledge-index-status");
@@ -483,6 +481,7 @@ impl Pane {
             (&search.unindexed_roots, "尚未索引"),
             (&search.unavailable_roots, "暂不可用"),
             (&search.unindexed_tag_roots, "标签待更新索引"),
+            (&search.unranked_roots, "排序待更新索引"),
         ] {
             if !excluded.is_empty() {
                 summary.push_str(&format!(" {} 个来源{reason}。", excluded.len()));
@@ -1037,6 +1036,21 @@ fn hit_row(hit: &TextHit, evidence: Option<&SemanticEvidence>) -> gtk::ListBoxRo
         },
     };
     let detail = coverage.as_deref().unwrap_or_else(|| hit.detail());
+    let fields = hit
+        .match_fields()
+        .iter()
+        .map(|field| match field {
+            MatchField::Title => "标题",
+            MatchField::Filename => "文件名",
+            MatchField::Path => "路径",
+            MatchField::Body => "正文",
+            MatchField::Tag => "标签",
+            MatchField::Detail => "预览",
+        })
+        .collect::<Vec<_>>();
+    let explanation =
+        (!fields.is_empty()).then(|| format!("命中 {} · {detail}", fields.join("、")));
+    let detail = explanation.as_deref().unwrap_or(detail);
     let detail = match evidence {
         Some(evidence) => {
             let position = evidence

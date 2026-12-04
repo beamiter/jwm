@@ -1,10 +1,15 @@
 DROP TABLE IF EXISTS temp.research_stage_pages;
 DROP TABLE IF EXISTS temp.research_stage_references;
 DROP TABLE IF EXISTS temp.research_stage_tags;
+DROP TABLE IF EXISTS temp.research_stage_names;
 DROP TABLE IF EXISTS temp.research_stage;
 DROP TABLE IF EXISTS temp.research_stage_root;
 
-CREATE TEMP TABLE research_stage_root (id INTEGER NOT NULL, reference_extractor INTEGER NOT NULL);
+CREATE TEMP TABLE research_stage_root (
+    id INTEGER NOT NULL,
+    reference_extractor INTEGER NOT NULL,
+    relevance_extractor INTEGER NOT NULL
+);
 
 CREATE TEMP TABLE research_stage (
     relative BLOB PRIMARY KEY,
@@ -44,4 +49,11 @@ CREATE TEMP TABLE research_stage_tags (
     relative BLOB NOT NULL,
     tag TEXT NOT NULL,
     PRIMARY KEY (relative, tag)
+) WITHOUT ROWID;
+
+CREATE TEMP TABLE research_stage_names (
+    relative BLOB NOT NULL,
+    field INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    PRIMARY KEY (relative,field,key)
 ) WITHOUT ROWID;

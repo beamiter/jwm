@@ -61,6 +61,25 @@ CREATE TABLE IF NOT EXISTS research_tags (
     PRIMARY KEY (document_id, tag)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS research_tag_lookup ON research_tags(tag, document_id);
+CREATE TABLE IF NOT EXISTS research_relevance_roots (
+    root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    extractor_version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_key_sets (
+    document_id INTEGER PRIMARY KEY REFERENCES docs(id) ON DELETE CASCADE,
+    file_version BLOB NOT NULL,
+    payload_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_name_keys (
+    root_id INTEGER NOT NULL,
+    field INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    relative BLOB NOT NULL,
+    document_id INTEGER NOT NULL REFERENCES research_key_sets(document_id) ON DELETE CASCADE,
+    PRIMARY KEY (root_id,field,key,relative)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS research_name_keys_document ON research_name_keys(document_id,key);
 CREATE VIRTUAL TABLE IF NOT EXISTS content_terms USING fts5(
     folded, content='docs', content_rowid='id', tokenize='trigram case_sensitive 1'
 );

@@ -650,7 +650,7 @@ impl<'a> SemanticIndex<'a> {
             })
             .ok_or(TextIndexError::HitExpired)?;
         let evidence = SemanticEvidence {
-            hit: TextHit { space, root, hit },
+            hit: TextHit::from_catalog(space, root, hit),
             part: locator.part.clone(),
         };
         let text = self.read_evidence(store, space, &evidence, cancel)?;
@@ -1053,11 +1053,7 @@ impl SearchContext<'_> {
             .ok_or(TextIndexError::NotIndexed)?;
         Ok(catalog
             .research_hit_at(scope, &key.relative)?
-            .map(|hit| TextHit {
-                space: self.space,
-                root: generation.root.clone(),
-                hit,
-            }))
+            .map(|hit| TextHit::from_catalog(self.space, generation.root.clone(), hit)))
     }
 }
 

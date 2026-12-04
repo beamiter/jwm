@@ -98,7 +98,8 @@ fn research_backfills_reuses_and_replaces_exact_reference_occurrences() {
     );
 
     let backfill = store.rebuild_research(&root, &cancel, || Ok(())).unwrap();
-    assert_eq!((backfill.indexed, backfill.reused), (4, 1));
+    // Both Markdown and plain-text name keys need their first research extraction.
+    assert_eq!((backfill.indexed, backfill.reused), (4, 0));
     assert!(
         store
             .research_references(&legacy, Some(NOTE), &[EXCERPT], 16)

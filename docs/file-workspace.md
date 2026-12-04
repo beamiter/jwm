@@ -1336,6 +1336,11 @@ A query can consist entirely of filters. Filtered searches use lexical
 retrieval. If saved reading records change between pages, refresh the results
 to continue in the new snapshot.
 
+An exact source title ranks first, followed by an exact filename or filename
+stem. Other lexical results keep their raw path order. Search rows identify the
+fields that matched. Refresh a source if its summary reports pending ranking
+data from an older index.
+
 Open **阅读状态和标签** beside a collected source to change its reading state
 and edit tags for PDF, code, logs, or other non-Markdown sources. Notes owns
 the tags in each Markdown file. When the search summary reports that a root's

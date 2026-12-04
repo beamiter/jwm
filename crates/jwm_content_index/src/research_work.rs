@@ -4,8 +4,9 @@
 use super::{
     Cancellation, FileIdentity, FileKind, Kind, MAX_RESEARCH_BYTES, MAX_RESEARCH_CATALOG_BYTES,
     MAX_RESEARCH_DOCS, PdfCoverage, Permit, PreviewSource, REFERENCE_EXTRACTOR_REVISION,
-    RESEARCH_WALK_OPTIONS, ResearchPayload, ResearchPayloadSize, Result, Root, Scope, Store, bytes,
-    identity, limit_database, open_indexed_preview, path, reference_kind_sql, stamp, validate_root,
+    RELEVANCE_EXTRACTOR_REVISION, RESEARCH_WALK_OPTIONS, ResearchPayload, ResearchPayloadSize,
+    Result, Root, Scope, Store, bytes, identity, limit_database, open_indexed_preview, path,
+    reference_kind_sql, stamp, validate_root,
 };
 use jwm_file_core::{IndexChildKey, IndexChildState, observe_index_child};
 use rusqlite::{Transaction, TransactionBehavior, params};
@@ -16,9 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Advance when checkpointed text, PDF extraction limits or coverage change.
-// Reference revisions independently invalidate the baseline.
-const EXTRACTOR_REVISION: i64 = 4;
+// Advance when the checkpoint payload changes. Root-wide extractor revisions
+// independently invalidate the baseline.
+const EXTRACTOR_REVISION: i64 = 5;
 const MAX_PENDING: i64 = 8192;
 const BATCH_FILES: i64 = 32;
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;
@@ -266,6 +267,11 @@ impl Store {
              WHERE root_id=? AND generation=?",
             params![scope.id, scope.generation],
         )?;
+        tx.execute(
+            "UPDATE research_relevance_roots SET generation=generation+1
+             WHERE root_id=? AND generation=?",
+            params![scope.id, scope.generation],
+        )?;
         validate_root(&scope.root)?;
         cancel.check()?;
         tx.commit()?;
@@ -296,8 +302,15 @@ impl Store {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM research_catalog_size s
                JOIN research_reference_roots m ON m.root_id=s.root_id
-               WHERE s.root_id=? AND m.generation=? AND m.extractor_version=?)",
-            params![scope.id, scope.generation, REFERENCE_EXTRACTOR_REVISION],
+               JOIN research_relevance_roots k ON k.root_id=s.root_id
+               WHERE s.root_id=? AND m.generation=? AND m.extractor_version=?
+                 AND k.generation=m.generation AND k.extractor_version=?)",
+            params![
+                scope.id,
+                scope.generation,
+                REFERENCE_EXTRACTOR_REVISION,
+                RELEVANCE_EXTRACTOR_REVISION
+            ],
             |row| row.get(0),
         )?)
     }
@@ -478,6 +491,7 @@ impl Store {
              DROP TABLE temp.research_stage_pages;
              DROP TABLE temp.research_stage_references;
              DROP TABLE temp.research_stage_tags;
+             DROP TABLE temp.research_stage_names;
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
@@ -516,8 +530,8 @@ impl Store {
             return Ok(ResearchWork::Advanced);
         }
         tx.execute(
-            "INSERT INTO research_stage_root(id,reference_extractor) VALUES (?,?)",
-            params![scope.id, REFERENCE_EXTRACTOR_REVISION],
+            "INSERT INTO research_stage_root(id,reference_extractor,relevance_extractor) VALUES (?,?,?)",
+            params![scope.id, REFERENCE_EXTRACTOR_REVISION, RELEVANCE_EXTRACTOR_REVISION],
         )?;
         {
             let mut select = tx.prepare(
@@ -584,12 +598,14 @@ fn update_catalog_size(tx: &Transaction<'_>, root: i64) -> Result<bool> {
         "SELECT count(s.folded),coalesce(sum(s.payload_bytes),0),count(d.id),
                 coalesce(sum(length(CAST(d.title AS BLOB)) + length(CAST(d.detail AS BLOB))
                   + length(CAST(d.folded AS BLOB)) + length(d.relative)
-                  + coalesce(p.text_bytes,0) + coalesce(ref.payload_bytes,0)),0)
+                  + coalesce(p.text_bytes,0) + coalesce(ref.payload_bytes,0)
+                  + coalesce(ks.payload_bytes,0)),0)
          FROM research_batch b JOIN research_ready s ON s.relative=b.relative AND s.root_id=?1
          LEFT JOIN docs d ON d.root_id=?1 AND d.relative=b.relative
          LEFT JOIN research_pdf p ON p.document_id=d.id
          LEFT JOIN research_reference_sets ref ON ref.document_id=d.id
-           AND ref.file_version=d.version AND ref.extractor_version=?2",
+           AND ref.file_version=d.version AND ref.extractor_version=?2
+         LEFT JOIN research_key_sets ks ON ks.document_id=d.id AND ks.file_version=d.version",
         params![root, REFERENCE_EXTRACTOR_REVISION],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
@@ -669,6 +685,12 @@ fn save_checkpoint(
             tx.prepare("INSERT INTO research_ready_tags(root_id,relative,tag) VALUES (?,?,?)")?;
         for tag in payload.tags {
             tags.execute(params![root, relative, tag])?;
+        }
+        let mut names = tx.prepare(
+            "INSERT INTO research_ready_names(root_id,relative,field,key) VALUES (?,?,?,?)",
+        )?;
+        for name in payload.names {
+            names.execute(params![root, relative, name.field as i64, name.key])?;
         }
     }
     Ok(())

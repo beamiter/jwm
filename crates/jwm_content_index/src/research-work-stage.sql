@@ -20,6 +20,10 @@ INSERT INTO research_stage_tags(relative,tag)
 SELECT t.relative,t.tag FROM research_ready_tags t JOIN research_stage s USING(relative)
 WHERE t.root_id=(SELECT id FROM research_stage_root);
 
+INSERT INTO research_stage_names(relative,field,key)
+SELECT n.relative,n.field,n.key FROM research_ready_names n JOIN research_stage s USING(relative)
+WHERE n.root_id=(SELECT id FROM research_stage_root);
+
 DELETE FROM docs WHERE root_id=(SELECT id FROM research_stage_root) AND relative IN (
     SELECT relative FROM research_batch WHERE relative NOT IN (SELECT relative FROM research_stage)
 );

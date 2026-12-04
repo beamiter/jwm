@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use jwm_content_index::{
-    Kind, PdfCoverage, ResearchWork, Root, SEARCH_RESULT_LIMIT, Store, research_terms,
+    Kind, MatchField, PdfCoverage, RankedResearchRequest, ResearchRank, ResearchWork, Root,
+    SEARCH_RESULT_LIMIT, Store, research_terms,
 };
 use jwm_file_core::{Cancellation, FileIdentity, IndexChildKey};
 use std::{
@@ -153,6 +154,7 @@ fn indexes_one_hundred_thousand_research_documents() {
     }
 
     let mut p95_samples = Vec::new();
+    let mut ranked_p95_samples = Vec::new();
     for (query, expected_first, expected_count) in [
         ("\"contact constraint\"", 0, SEARCH_RESULT_LIMIT),
         ("jwm_core playlist-pos", 0, SEARCH_RESULT_LIMIT),
@@ -162,6 +164,7 @@ fn indexes_one_hundred_thousand_research_documents() {
         ("缺席", 0, 0),
     ] {
         let mut timings = Vec::new();
+        let mut ranked_timings = Vec::new();
         for sample in 0..=RUNS {
             let began = Instant::now();
             let response = store
@@ -175,10 +178,46 @@ fn indexes_one_hundred_thousand_research_documents() {
             if let Some(first) = response.hits.first() {
                 assert_eq!(first.relative_path(), relative(expected_first));
             }
+            let began = Instant::now();
+            let mut ranks = [
+                ResearchRank::ExactTitle,
+                ResearchRank::ExactFilename,
+                ResearchRank::Lexical,
+            ]
+            .map(|rank| {
+                store
+                    .search_research_rank_page(
+                        &scope,
+                        RankedResearchRequest {
+                            query,
+                            kind: None,
+                            tags: &[],
+                            include_non_markdown: false,
+                            rank,
+                            after_relative: None,
+                            limit: SEARCH_RESULT_LIMIT,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap()
+            });
+            if sample > 0 {
+                ranked_timings.push(began.elapsed());
+            }
+            assert!(ranks[..2].iter().all(|rank| rank.hits.is_empty()));
+            let ranked = ranks.last_mut().unwrap();
+            assert_eq!(ranked.has_more, response.has_more);
+            assert_eq!(ranked.hits.len(), response.hits.len());
+            for (hit, ordinary) in ranked.hits.iter().zip(&response.hits) {
+                assert_eq!(hit.hit.relative_path(), ordinary.relative_path());
+                assert!(hit.fields.contains(MatchField::Body));
+            }
         }
         timings.sort_unstable();
+        ranked_timings.sort_unstable();
         let p95 = timings[(RUNS * 95).div_ceil(100) - 1];
         p95_samples.push((query, p95));
+        ranked_p95_samples.push((query, ranked_timings[(RUNS * 95).div_ceil(100) - 1]));
     }
 
     let renamed = root.path.join("shelf-999/renamed-research.txt");
@@ -242,10 +281,10 @@ fn indexes_one_hundred_thousand_research_documents() {
     eprintln!(
         "100k research core: fixture {fixture_time:?}; cold {cold_time:?}; all keysets {traversal_time:?}; \
          incremental {incremental_time:?}; process peak RSS {peak_kib} KiB; catalog files {catalog_bytes} bytes; \
-         warm engine P95 {p95_samples:?}"
+         warm engine P95 {p95_samples:?}; warm all-ranks P95 {ranked_p95_samples:?}"
     );
     assert!(peak_kib < 320 * 1024, "peak RSS was {peak_kib} KiB");
-    for (query, p95) in p95_samples {
+    for (query, p95) in p95_samples.into_iter().chain(ranked_p95_samples) {
         assert!(
             p95 <= Duration::from_millis(250),
             "{query:?} had P95 {p95:?}"
@@ -468,9 +507,38 @@ fn groups_pdf_page_matches_and_reports_unavailable_body_extraction() {
             scan.pdf_partial,
             scan.pdf_text_pages
         ),
-        (3, 1, 1, 0, 2)
+        (3, 0, 1, 0, 2)
     );
     let scope = store.scope_at(&root.path).unwrap().unwrap();
+    let filename = RankedResearchRequest {
+        query: "reference.pdf",
+        kind: Some(Kind::Pdf),
+        tags: &[],
+        include_non_markdown: false,
+        rank: ResearchRank::ExactFilename,
+        after_relative: None,
+        limit: 1,
+    };
+    let known_pdf = store
+        .search_research_rank_page(&scope, filename)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        known_pdf.hits[0].fields.iter().collect::<Vec<_>>(),
+        [MatchField::Filename, MatchField::Path]
+    );
+    let exact_title = RankedResearchRequest {
+        rank: ResearchRank::ExactTitle,
+        ..filename
+    };
+    assert!(
+        store
+            .search_research_rank_page(&scope, exact_title)
+            .unwrap()
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     let hits = store
         .search_research_scope_page(&scope, "evidence", None, 10)
         .unwrap()

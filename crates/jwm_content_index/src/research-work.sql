@@ -57,3 +57,11 @@ CREATE TABLE IF NOT EXISTS research_ready_tags (
     PRIMARY KEY (root_id,relative,tag),
     FOREIGN KEY (root_id,relative) REFERENCES research_ready(root_id,relative) ON DELETE CASCADE
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS research_ready_names (
+    root_id INTEGER NOT NULL,
+    relative BLOB NOT NULL,
+    field INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    PRIMARY KEY (root_id,relative,field,key),
+    FOREIGN KEY (root_id,relative) REFERENCES research_ready(root_id,relative) ON DELETE CASCADE
+) WITHOUT ROWID;

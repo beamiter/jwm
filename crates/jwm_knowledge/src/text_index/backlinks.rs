@@ -114,11 +114,7 @@ impl TextIndex {
                 } in hits
                 {
                     let backlink = Backlink {
-                        hit: TextHit {
-                            space,
-                            root: root.clone(),
-                            hit,
-                        },
+                        hit: TextHit::from_catalog(space, root.clone(), hit),
                         document: document.to_owned(),
                         authorization,
                         kind,

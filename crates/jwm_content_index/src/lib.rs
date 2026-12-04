@@ -2,9 +2,14 @@
 //! Journaled local content catalogs, scoped to roots the user has enabled.
 
 mod extract;
+mod research_relevance;
 mod research_work;
 pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 pub use jwm_markdown::references::Kind as ReferenceKind;
+pub use research_relevance::{
+    MatchField, MatchFields, RankedResearchHit, RankedResearchPage, RankedResearchRequest,
+    ResearchRank,
+};
 pub use research_work::ResearchWork;
 
 use jwm_content_core::text_formats::{supports_code, supports_log};
@@ -52,6 +57,7 @@ pub const REFERENCE_SEARCH_LIMIT: usize = 256;
 pub const REFERENCE_TARGET_LIMIT: usize = 1024;
 // This version covers the authored references and tags published in one set.
 const REFERENCE_EXTRACTOR_REVISION: i64 = 2;
+const RELEVANCE_EXTRACTOR_REVISION: i64 = 1;
 const INDEX_LIMIT: WalkOptions = WalkOptions {
     entries: 8192,
     directories: 512,
@@ -361,14 +367,22 @@ fn search_fields(relative: &Path, fields: extract::Fields) -> (String, String, S
     } else {
         fields.title
     };
-    let folded = format!(
-        "{filename}\n{}\n{title}\n{}\n{}",
-        relative.to_string_lossy(),
-        fields.detail,
-        fields.body
-    )
-    .to_lowercase();
+    let folded = folded_search_text(relative, &filename, &title, &fields.detail, &fields.body);
     (title, fields.detail, folded, fields.enriched)
+}
+
+fn folded_search_text(
+    relative: &Path,
+    filename: &str,
+    title: &str,
+    detail: &str,
+    body: &str,
+) -> String {
+    format!(
+        "{filename}\n{}\n{title}\n{detail}\n{body}",
+        relative.to_string_lossy()
+    )
+    .to_lowercase()
 }
 
 struct ResearchPayload {
@@ -380,6 +394,7 @@ struct ResearchPayload {
     pages: Vec<extract::pdf::PdfPage>,
     references: Option<Vec<StoredReference>>,
     tags: BTreeSet<String>,
+    names: Vec<research_relevance::NameKey>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -424,6 +439,11 @@ impl ResearchPayload {
                 + self.detail.len()
                 + self.folded.len()
                 + pdf
+                + self
+                    .names
+                    .iter()
+                    .map(|name| 2 * relative.len() + 2 * name.key.len() + 64)
+                    .sum::<usize>()
                 + references.unwrap_or(0)) as i64,
             pdf: pdf as i64,
             references: references.map(|bytes| bytes as i64),
@@ -496,6 +516,7 @@ impl ResearchPayload {
                 })
                 .collect()
         });
+        let names = research_relevance::name_keys(relative, &fields.source_title);
         let (title, detail, folded, enriched) = search_fields(relative, fields);
         Some(Self {
             title,
@@ -506,6 +527,7 @@ impl ResearchPayload {
             pages,
             references,
             tags,
+            names,
         })
     }
 }
@@ -516,6 +538,7 @@ struct ResearchStage<'conn> {
     write_page: Statement<'conn>,
     write_reference: Statement<'conn>,
     write_tag: Statement<'conn>,
+    write_name: Statement<'conn>,
     eligible: usize,
     bytes: usize,
     summary: Scan,
@@ -527,11 +550,14 @@ impl<'conn> ResearchStage<'conn> {
             previous: db.prepare(
                 "SELECT length(CAST(d.title AS BLOB)) + length(CAST(d.detail AS BLOB))
                         + length(CAST(d.folded AS BLOB)) + length(d.relative)
-                        + COALESCE(p.text_bytes, 0) + COALESCE(rs.payload_bytes, 0),
+                        + COALESCE(p.text_bytes, 0) + COALESCE(rs.payload_bytes, 0) + ks.payload_bytes,
                         p.page_count,p.examined_pages,p.text_pages,p.truncated
                  FROM docs d LEFT JOIN research_pdf p ON p.document_id=d.id
                  LEFT JOIN research_reference_sets rs ON rs.document_id=d.id
                       AND rs.file_version=d.version AND rs.extractor_version=?
+                 JOIN research_key_sets ks ON ks.document_id=d.id AND ks.file_version=d.version
+                 JOIN research_relevance_roots rr ON rr.root_id=d.root_id
+                      AND rr.extractor_version=? AND rr.generation=?
                  WHERE d.root_id=? AND d.relative=? AND d.version=? AND d.kind=? AND d.enriched=1
                  AND (d.kind!=5 OR p.page_count IS NOT NULL)
                  AND (?=0 OR rs.document_id IS NOT NULL)",
@@ -547,6 +573,7 @@ impl<'conn> ResearchStage<'conn> {
                  VALUES (?,?,?,?,?)",
             )?,
             write_tag: db.prepare("INSERT INTO research_stage_tags(relative,tag) VALUES (?,?)")?,
+            write_name: db.prepare("INSERT INTO research_stage_names(relative,field,key) VALUES (?,?,?)")?,
             eligible: 0,
             bytes: 0,
             summary: Scan::default(),
@@ -592,6 +619,8 @@ impl<'conn> ResearchStage<'conn> {
             .query_row(
                 params![
                     REFERENCE_EXTRACTOR_REVISION,
+                    RELEVANCE_EXTRACTOR_REVISION,
+                    snapshot.generation,
                     snapshot.id,
                     relative,
                     version.as_slice(),
@@ -700,6 +729,11 @@ impl<'conn> ResearchStage<'conn> {
                 cancel.check()?;
                 self.write_tag.execute(params![relative, tag])?;
             }
+            for name in payload.names {
+                cancel.check()?;
+                self.write_name
+                    .execute(params![relative, name.field as i64, name.key])?;
+            }
         }
         self.summary.indexed += 1;
         Ok(())
@@ -711,14 +745,26 @@ pub struct Store(Connection);
 #[derive(Clone, Copy)]
 enum SearchMode<'a> {
     Ordinary,
-    Research(TagFilter<'a>),
+    Research {
+        filter: TagFilter<'a>,
+        exclude_exact_key: Option<&'a str>,
+    },
 }
 
 impl<'a> SearchMode<'a> {
     fn tag_filter(self) -> TagFilter<'a> {
         match self {
             Self::Ordinary => TagFilter::default(),
-            Self::Research(filter) => filter,
+            Self::Research { filter, .. } => filter,
+        }
+    }
+
+    fn excluded_name(self) -> Option<&'a str> {
+        match self {
+            Self::Ordinary => None,
+            Self::Research {
+                exclude_exact_key, ..
+            } => exclude_exact_key,
         }
     }
 }
@@ -946,6 +992,7 @@ impl Store {
             "DROP TABLE temp.research_stage_pages;
              DROP TABLE temp.research_stage_references;
              DROP TABLE temp.research_stage_tags;
+             DROP TABLE temp.research_stage_names;
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
@@ -1005,8 +1052,8 @@ impl Store {
             return Err("Content index authorization or generation changed".into());
         }
         tx.execute(
-            "INSERT INTO research_stage_root(id,reference_extractor) VALUES (?,?)",
-            params![snapshot.id, REFERENCE_EXTRACTOR_REVISION],
+            "INSERT INTO research_stage_root(id,reference_extractor,relevance_extractor) VALUES (?,?,?)",
+            params![snapshot.id, REFERENCE_EXTRACTOR_REVISION, RELEVANCE_EXTRACTOR_REVISION],
         )?;
         tx.execute(
             "DELETE FROM docs WHERE root_id=? AND relative NOT IN (SELECT relative FROM research_stage)",
@@ -1330,40 +1377,20 @@ impl Store {
         limit: usize,
         filter: TagFilter<'_>,
     ) -> Result<Option<Search>> {
-        if kind.is_some_and(|kind| !Kind::RESEARCH.contains(&(kind as i64))) {
-            return Err("Unsupported research source format".into());
-        }
-        if filter.tags.len() > 64
-            || filter
-                .tags
-                .iter()
-                .any(|tag| tag.len() > 512 || !jwm_markdown::metadata::valid_tag(tag))
-        {
-            return Err("Invalid authored tag query".into());
-        }
-        let tags: BTreeSet<_> = filter.tags.iter().map(|tag| tag.to_lowercase()).collect();
-        if tags
-            .iter()
-            .any(|tag| !jwm_markdown::metadata::valid_tag(tag))
-        {
-            return Err("Invalid authored tag query".into());
-        }
-        let tags: Vec<_> =
-            if filter.include_non_markdown && kind.is_some_and(|kind| kind != Kind::Note) {
-                Vec::new()
-            } else {
-                tags.into_iter().collect()
-            };
+        let tags = normalized_tags(kind, filter)?;
         self.search_scope(
             scope,
             query,
             kind,
             after_relative,
             limit,
-            SearchMode::Research(TagFilter {
-                tags: &tags,
-                ..filter
-            }),
+            SearchMode::Research {
+                filter: TagFilter {
+                    tags: &tags,
+                    ..filter
+                },
+                exclude_exact_key: None,
+            },
         )
     }
 
@@ -1579,7 +1606,7 @@ impl Store {
         if scopes.is_some_and(|scopes| scopes.is_empty()) {
             return Ok((Vec::new(), false));
         }
-        let research = matches!(mode, SearchMode::Research(_));
+        let research = matches!(mode, SearchMode::Research { .. });
         let filter = mode.tag_filter();
         let terms = if research {
             research_terms(query)
@@ -1602,7 +1629,7 @@ impl Store {
                 scope,
                 &terms,
                 kind,
-                filter,
+                mode,
                 after.map(|(_, relative)| relative),
                 limit + 1,
             )?;
@@ -1643,6 +1670,7 @@ impl Store {
             args.push(Value::Text(filter.tags[0].clone()));
         }
         append_tag_checks(&mut sql, &mut args, filter, tag_prefilter);
+        research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
         for term in short {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term));
@@ -1707,7 +1735,7 @@ impl Store {
         scope: &Scope,
         terms: &[String],
         kind: Option<Kind>,
-        filter: TagFilter<'_>,
+        mode: SearchMode<'_>,
         after: Option<&Path>,
         limit: usize,
     ) -> Result<Vec<Hit>> {
@@ -1743,7 +1771,8 @@ impl Store {
             sql.push_str(" AND d.kind=?");
             args.push(Value::Integer(kind as i64));
         }
-        append_tag_checks(&mut sql, &mut args, filter, false);
+        append_tag_checks(&mut sql, &mut args, mode.tag_filter(), false);
+        research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
         for term in terms {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term.clone()));
@@ -1825,6 +1854,31 @@ impl Store {
         }
         Ok(current)
     }
+}
+
+fn normalized_tags(kind: Option<Kind>, filter: TagFilter<'_>) -> Result<Vec<String>> {
+    if kind.is_some_and(|kind| !Kind::RESEARCH.contains(&(kind as i64))) {
+        return Err("Unsupported research source format".into());
+    }
+    if filter.tags.len() > 64
+        || filter
+            .tags
+            .iter()
+            .any(|tag| tag.len() > 512 || !jwm_markdown::metadata::valid_tag(tag))
+    {
+        return Err("Invalid authored tag query".into());
+    }
+    let tags: BTreeSet<_> = filter.tags.iter().map(|tag| tag.to_lowercase()).collect();
+    if tags
+        .iter()
+        .any(|tag| !jwm_markdown::metadata::valid_tag(tag))
+    {
+        return Err("Invalid authored tag query".into());
+    }
+    if filter.include_non_markdown && kind.is_some_and(|kind| kind != Kind::Note) {
+        return Ok(Vec::new());
+    }
+    Ok(tags.into_iter().collect())
 }
 
 fn append_tag_checks(

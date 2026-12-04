@@ -50,3 +50,25 @@ SELECT r.id,r.generation,s.reference_extractor
 FROM roots r JOIN research_stage_root s ON r.id=s.id WHERE true
 ON CONFLICT(root_id) DO UPDATE SET
     generation=excluded.generation,extractor_version=excluded.extractor_version;
+
+DELETE FROM research_key_sets WHERE document_id IN (
+    SELECT d.id FROM docs d JOIN research_stage s ON d.relative=s.relative
+    WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.folded IS NOT NULL
+);
+
+INSERT INTO research_key_sets(document_id,file_version,payload_bytes)
+SELECT d.id,d.version,SUM(2*length(n.relative)+2*length(CAST(n.key AS BLOB))+64)
+FROM research_stage_names n JOIN docs d ON d.relative=n.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root)
+GROUP BY d.id;
+
+INSERT INTO research_name_keys(root_id,field,key,relative,document_id)
+SELECT d.root_id,n.field,n.key,n.relative,d.id
+FROM research_stage_names n JOIN docs d ON d.relative=n.relative
+WHERE d.root_id=(SELECT id FROM research_stage_root);
+
+INSERT INTO research_relevance_roots(root_id,generation,extractor_version)
+SELECT r.id,r.generation,s.relevance_extractor
+FROM roots r JOIN research_stage_root s ON r.id=s.id WHERE true
+ON CONFLICT(root_id) DO UPDATE SET
+    generation=excluded.generation,extractor_version=excluded.extractor_version;
