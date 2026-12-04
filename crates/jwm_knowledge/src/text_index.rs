@@ -744,6 +744,7 @@ mod tests {
     fn refresh_requests_survive_reopening_coalesce_and_check_the_writer() {
         use jwm_file_core::ScopedFlock;
         use rustix::fs::FlockOperation;
+        use std::os::unix::fs::OpenOptionsExt;
 
         let fixture = Fixture::new();
         let source = fixture.0.join("source");
@@ -775,7 +776,13 @@ mod tests {
             IndexRefreshOutcome::Superseded
         ));
 
-        let writer = fs::File::open(state.join("refresh-writer.lock")).unwrap();
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(state.join("refresh-writer.lock"))
+            .unwrap();
         let held = ScopedFlock::lock(writer, FlockOperation::NonBlockingLockExclusive).unwrap();
         fs::write(source.join("revision.md"), "current project phrase").unwrap();
         assert!(matches!(
