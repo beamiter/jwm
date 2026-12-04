@@ -1,105 +1,90 @@
-name: Files native SFTP tab
+name: Files SFTP X11 reconnect diagnosis
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [master]
-    paths:
-      - '.github/workflows/files-sftp-native.yml'
-      - 'crates/jwm_files/tests/docker-native-open.py'
-      - 'crates/jwm_files/tests/sftp-native-open.py'
-      - 'crates/jwm_files/tests/test-sftp-native-open.py'
-      - 'scripts/remote-fault-proxy.py'
-      - 'scripts/test-remote-fault-proxy.py'
-      - 'crates/jwm_files/src/remote_ssh.rs'
-      - 'crates/jwm_files/src/remote_download*'
-      - 'crates/jwm_files/src/remote_open*'
-      - 'crates/jwm_files/src/remote_transfer.rs'
-      - 'crates/jwm_files/src/remote_location.rs'
-      - 'crates/jwm_files/src/remote_view.rs'
-      - 'crates/jwm_files/src/remote_workspace.rs'
-      - 'crates/jwm_file_core/src/copy/streamed.rs'
   push:
-    # Exercise the exact candidate before advancing master, without a desktop session.
-    branches: [master, 'ci/files-sftp-lifecycle-*']
-    paths:
-      - '.github/workflows/files-sftp-native.yml'
-      - 'crates/jwm_files/tests/docker-native-open.py'
-      - 'crates/jwm_files/tests/sftp-native-open.py'
-      - 'crates/jwm_files/tests/test-sftp-native-open.py'
-      - 'scripts/remote-fault-proxy.py'
-      - 'scripts/test-remote-fault-proxy.py'
-      - 'crates/jwm_files/src/remote_ssh.rs'
-      - 'crates/jwm_files/src/remote_download*'
-      - 'crates/jwm_files/src/remote_open*'
-      - 'crates/jwm_files/src/remote_transfer.rs'
-      - 'crates/jwm_files/src/remote_location.rs'
-      - 'crates/jwm_files/src/remote_view.rs'
-      - 'crates/jwm_files/src/remote_workspace.rs'
-      - 'crates/jwm_file_core/src/copy/streamed.rs'
+    branches: [ci/files-sftp-diagnose-20261204]
 
 permissions:
   contents: read
 
 jobs:
-  sftp-open:
-    name: GTK4 SFTP document lifecycle (${{ matrix.display }})
-    strategy:
-      fail-fast: false
-      matrix:
-        display: [x11, wayland]
+  same-host-reconnect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 24
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '1'
       RUSTUP_TOOLCHAIN: '1.92.0'
+      BASELINE: '95d4db7f6e85825d5ea520707cd4f8e093c22dfe'
+      CANDIDATE: 'c42fbcaf889f612f7f4d163bb7fe04cd8a1d1b04'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
-          components: rustfmt, clippy
-      - name: Install native GVfs, SFTP and GTK dependencies
+      - name: Install native GTK, GVfs, SFTP and diagnostic dependencies
         run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi desktop-file-utils gvfs gvfs-backends openssh-server
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi desktop-file-utils gvfs gvfs-backends openssh-server gdb
           sudo install -d -m 0755 /run/sshd
-      - name: Install headless native Wayland input dependencies
-        if: matrix.display == 'wayland'
-        run: bash scripts/ci-install-deps.sh sway wtype
-      - name: Build Files
-        working-directory: crates/jwm_files
+      - name: Build baseline and candidate on the same runner
         run: |
-          /usr/bin/python3 -m py_compile tests/docker-native-open.py tests/sftp-native-open.py tests/test-sftp-native-open.py
-          /usr/bin/python3 tests/test-sftp-native-open.py -v
-          /usr/bin/python3 ../../scripts/test-remote-fault-proxy.py -v
-          bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
-          cargo test --locked remote_open_storage::tests
-          cargo test --locked remote_ssh::tests::sftp_listing
-          cargo build --locked
-      - name: Test native SFTP document open with a private default application
-        if: matrix.display == 'x11'
-        working-directory: crates/jwm_files
-        run: /usr/bin/python3 tests/docker-native-open.py --sftp "$PWD/target/debug/jwm-files"
-      - name: Test native SFTP clipboard upload without replacing a same-name file
-        if: matrix.display == 'x11'
-        working-directory: crates/jwm_files
-        run: /usr/bin/python3 tests/docker-native-open.py --sftp-upload "$PWD/target/debug/jwm-files"
-      - name: Verify exact SFTP open, cancellation, disconnect and cleanup
-        working-directory: crates/jwm_files
-        timeout-minutes: 7
-        env:
-          DISPLAY_MODE: ${{ matrix.display }}
+          set -euo pipefail
+          git diff --quiet "$CANDIDATE" HEAD -- . ':(exclude).github/workflows/files-sftp-native.yml' ':(exclude)crates/jwm_files/tests/sftp-native-open.py'
+          git fetch --no-tags --depth=1 origin "$BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/sftp-baseline" "$BASELINE"
+          test "$(git -C "$RUNNER_TEMP/sftp-baseline" rev-parse HEAD)" = "$BASELINE"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/sftp-target"
+          mkdir -p "$RUNNER_TEMP/sftp-binaries" "$RUNNER_TEMP/sftp-diag"
+          /usr/bin/python3 -m py_compile crates/jwm_files/tests/sftp-native-open.py
+          (cd "$RUNNER_TEMP/sftp-baseline/crates/jwm_files"; cargo build --locked)
+          cp "$CARGO_TARGET_DIR/debug/jwm-files" "$RUNNER_TEMP/sftp-binaries/baseline"
+          (cd crates/jwm_files; cargo build --locked)
+          cp "$CARGO_TARGET_DIR/debug/jwm-files" "$RUNNER_TEMP/sftp-binaries/candidate"
+          {
+            printf 'baseline=%s\ncandidate=%s\ndiagnostic_harness=%s\n' "$BASELINE" "$CANDIDATE" "$(git rev-parse HEAD)"
+            sha256sum "$RUNNER_TEMP/sftp-binaries/"* crates/jwm_files/tests/sftp-native-open.py
+            dpkg-query -W libgtk-4-1 libglib2.0-0t64 gvfs gvfs-backends libgl1-mesa-dri
+          } | tee "$RUNNER_TEMP/sftp-diag/provenance.txt"
+      - name: Alternate X11 reconnect on both binaries
+        timeout-minutes: 9
         run: |
-          /usr/bin/python3 tests/sftp-native-open.py \
-            --binary "$PWD/target/debug/jwm-files" --display "$DISPLAY_MODE" \
-            --output "$RUNNER_TEMP/files-sftp-lifecycle"
-      - name: Upload SFTP lifecycle receipts and diagnostics
+          set -euo pipefail
+          ulimit -c 524288
+          crash_dir=$(mktemp -d "$RUNNER_TEMP/sftp-core.XXXXXX")
+          receipt_dir="$RUNNER_TEMP/sftp-diag"
+          old_pattern=$(cat /proc/sys/kernel/core_pattern)
+          cleanup() {
+            sudo sysctl -q -w "kernel.core_pattern=$old_pattern"
+            rm -rf -- "$crash_dir"
+          }
+          trap cleanup EXIT
+          sudo sysctl -q -w "kernel.core_pattern=$crash_dir/core.%e.%p"
+          shopt -s nullglob
+          for run in 1 2 3; do
+            if [ "$run" -eq 2 ]; then order=(candidate baseline); else order=(baseline candidate); fi
+            for arm in "${order[@]}"; do
+              binary="$RUNNER_TEMP/sftp-binaries/$arm"
+              output="$receipt_dir/$arm-$run"
+              rc=0
+              /usr/bin/python3 crates/jwm_files/tests/sftp-native-open.py --binary "$binary" --display x11 --case reconnect --output "$output" || rc=$?
+              printf '%s %s exit=%s\n' "$arm" "$run" "$rc" | tee -a "$receipt_dir/runs.txt"
+              for core in "$crash_dir"/core.*; do
+                # Read a stack only from this case's Files PID. Do not upload core memory.
+                pid=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("files_pid", ""))' "$output/reconnect-case.json" 2>/dev/null || true)
+                if [[ -n "$pid" && "$core" == *."$pid" ]]; then
+                  gdb -nx -nh --batch -ex 'set auto-load off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none' -ex 'thread apply all bt 26' "$binary" "$core" >"$output/files-stack.txt" 2>&1 || true
+                fi
+                rm -f -- "$core"
+              done
+            done
+          done
+      - name: Upload only text receipts and stacks
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ matrix.display == 'x11' && 'files-sftp-lifecycle' || 'files-sftp-lifecycle-wayland' }}
-          path: ${{ runner.temp }}/files-sftp-lifecycle
-          if-no-files-found: ignore
-          retention-days: 14
+          name: files-sftp-x11-same-host-diagnosis
+          path: ${{ runner.temp }}/sftp-diag
+          if-no-files-found: warn
+          retention-days: 7

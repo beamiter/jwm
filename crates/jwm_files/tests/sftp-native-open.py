@@ -457,13 +457,19 @@ def inside(binary, root, case, location, wayland):
     for launch in (root / "receipts").glob("launch-*.json"):
         launch.rename(root / "control-launch.json")
 
+    reconnect_trace = []
+
+    def mark_reconnect(step):
+        reconnect_trace.append({"step": step, "monotonic_ns": time.monotonic_ns()})
+
     with (root / "files.log").open("w", encoding="utf-8") as output:
         process_env = {**os.environ, "WAYLAND_DEBUG": "client"} if wayland is not None else None
         proc = subprocess.Popen([binary, location], env=process_env, stdout=output, stderr=output)
         closed = False
         try:
             def observed(call):
-                assert proc.poll() is None, "Files exited unexpectedly"
+                returncode = proc.poll()
+                assert returncode is None, f"Files exited unexpectedly (return code {returncode})"
                 try:
                     return call()
                 except GLib.Error:
@@ -517,15 +523,20 @@ def inside(binary, root, case, location, wayland):
                 outcome["failed_operation_handoffs"] = len(launches(root))
                 if case == "reconnect":
                     assert observed(lambda: RECONNECT_SENTINEL not in shared.report_visible(Atspi, proc.pid))
+                    mark_reconnect("before_relay_restart")
                     (root / "reconnect.request").touch(exist_ok=False)
                     wait_for((root / "reconnect.json").is_file, "the same TCP endpoint did not return")
                     reconnect = json.loads((root / "reconnect.json").read_text(encoding="utf-8"))
                     assert reconnect["port_closed_before_restart"] and reconnect["same_port"]
                     assert reconnect["original_proxy_pid"] != reconnect["new_proxy_pid"]
+                    mark_reconnect("same_port_relay_restored")
                     assert launches(root) == [] and receipts(root) == [], "unexpected automatic reopen"
+                    mark_reconnect("before_f5")
                     press_key("F5")
+                    mark_reconnect("after_f5")
                     wait_for(lambda: observed(lambda: RECONNECT_SENTINEL in shared.report_visible(Atspi, proc.pid)),
                              "same-tab F5 did not display the new server-side entry", seconds=20)
+                    mark_reconnect("fresh_entry_seen")
                     assert observed(lambda: location in shared.report_visible(Atspi, proc.pid)), \
                         "original remote URI is not visible after refresh"
                     outcome["reconnect"] = {**reconnect, "fresh_listing": RECONNECT_SENTINEL,
@@ -580,6 +591,10 @@ def inside(binary, root, case, location, wayland):
             outcome["result"] = "passed"
         except Exception as error:
             outcome["error"] = f"{type(error).__name__}: {error}"
+            outcome["files_pid"] = proc.pid
+            outcome["files_exit_before_cleanup"] = proc.poll()
+            if reconnect_trace:
+                outcome["reconnect_trace"] = reconnect_trace
             try:
                 outcome["visible_labels"] = shared.report_visible(Atspi, proc.pid)
             except GLib.Error:
