@@ -197,11 +197,14 @@ fn vim_member(
         return Err(bad_request());
     }
     let name = relative.file_name().ok_or_else(bad_request)?.to_owned();
-    let mut parent = fs::File::open(held_root)?;
+    let mut parent = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(held_root)?;
     for part in relative.parent().ok_or_else(bad_request)?.components() {
         parent = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(
                 PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
                     .join(part.as_os_str()),
@@ -434,12 +437,14 @@ mod tests {
         assert!(decode_path(OsStr::new("2f00")).is_err());
         assert!(decode_path(OsStr::new("6162")).is_err());
 
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o100)).unwrap();
         let (pinned, leaf) = vim_member(&held, &root, &file, version).unwrap();
         assert_eq!(leaf, name);
         assert_eq!(
             FileVersion::from(&pinned.metadata().unwrap()).identity(),
             FileVersion::from(&fs::metadata(&nested).unwrap()).identity()
         );
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&file, "same inode, changed revision with different length").unwrap();
         assert!(vim_member(&held, &root, &file, version).is_err());
         let updated = NotesMemberVersion {
