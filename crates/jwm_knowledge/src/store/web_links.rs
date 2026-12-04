@@ -4,16 +4,6 @@ use super::{Result, SpaceId, Store, StoreError};
 use rusqlite::{Row, params};
 use url::{Host, Url};
 
-pub(super) const SCHEMA_V11: &str = "
-CREATE TABLE IF NOT EXISTS web_links (
-    space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
-    url TEXT NOT NULL,
-    id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
-        CHECK (length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
-    description TEXT NOT NULL,
-    PRIMARY KEY (space_id, url)
-) STRICT, WITHOUT ROWID;";
-
 const MAX_URL_BYTES: usize = 4096;
 const MAX_DESCRIPTION_BYTES: usize = 2048;
 

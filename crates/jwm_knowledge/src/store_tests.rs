@@ -30,6 +30,45 @@ fn observation<'a>(relative_path: &'a Path, fingerprint: &'a [u8]) -> FileObserv
     }
 }
 
+#[cfg(not(feature = "web-links"))]
+#[test]
+fn local_profiles_keep_web_link_schema_and_exports_without_url_parsing() {
+    let data = DataDirectory::new();
+    let store = Store::at(&data.0).unwrap();
+    let space = store.create_space("Research").unwrap();
+    store
+        .0
+        .execute_batch("DROP TABLE web_links; PRAGMA user_version=10;")
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    let url = "https://example.test/guide#citation";
+    store
+        .0
+        .execute(
+            "INSERT INTO web_links(space_id, url, description) VALUES (?, ?, ?)",
+            params![space.0, url, "Saved citation"],
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Store::at(&data.0).unwrap();
+    let backup = data.0.join("links-backup");
+    store
+        .export_bundle(&backup, false, &jwm_file_core::Cancellation::default())
+        .unwrap();
+    let manifest = fs::read_to_string(backup.join("records.jsonl")).unwrap();
+    assert!(manifest.lines().any(|entry| {
+        let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+        entry["record"] == "web_link"
+            && entry["space_id"] == space.0
+            && entry["url"] == url
+            && entry["description"] == "Saved citation"
+    }));
+}
+
+#[cfg(feature = "web-links")]
 #[test]
 fn migrates_stores_and_exports_web_links_in_their_own_spaces() {
     let data = DataDirectory::new();
@@ -98,6 +137,7 @@ fn migrates_stores_and_exports_web_links_in_their_own_spaces() {
     );
 }
 
+#[cfg(feature = "web-links")]
 #[test]
 fn web_links_require_an_explicit_web_authority_without_credentials_or_controls() {
     let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();

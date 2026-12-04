@@ -23,6 +23,16 @@ use std::{
 const SCHEMA_VERSION: i64 = 12;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
+// Every local profile supports migration and export of saved link records.
+const WEB_LINKS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS web_links (
+    space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
+        CHECK (length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+    description TEXT NOT NULL,
+    PRIMARY KEY (space_id, url)
+) STRICT, WITHOUT ROWID;";
 const ROOT_REVISION_TRIGGERS: &str = "
 CREATE TRIGGER space_root_inserted AFTER INSERT ON space_roots
 BEGIN
@@ -265,7 +275,9 @@ pub use tags::normalize_search_tag;
 mod smart_collections;
 pub use smart_collections::SmartCollection;
 
+#[cfg(feature = "web-links")]
 mod web_links;
+#[cfg(feature = "web-links")]
 pub use web_links::WebLink;
 
 #[cfg(feature = "text-index")]
@@ -404,7 +416,7 @@ impl Store {
             tx.execute_batch(smart_collections::SCHEMA_V10)?;
         }
         if version < 11 {
-            tx.execute_batch(web_links::SCHEMA_V11)?;
+            tx.execute_batch(WEB_LINKS_SCHEMA)?;
         }
         if version < 12 {
             tx.execute_batch(draft::SCHEMA_V12)?;
