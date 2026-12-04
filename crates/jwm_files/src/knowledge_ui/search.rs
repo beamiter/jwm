@@ -120,7 +120,13 @@ impl Pane {
         let results = gtk::ListBox::new();
         results.set_widget_name("jwm-knowledge-search-results");
         results.set_activate_on_single_click(false);
-        let summary = gtk::Label::builder().wrap(true).xalign(0.0).build();
+        // The unallocated pane measures this column at the initial divider
+        // width. Keep the summary's minimum height independent of width.
+        let summary = gtk::Label::builder()
+            .single_line_mode(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .xalign(0.0)
+            .build();
         summary.set_widget_name("jwm-knowledge-search-summary");
         let results_scroll = scroll(&results);
         let previous = gtk::Button::with_label("上一页");
@@ -269,8 +275,7 @@ impl Pane {
         self.session.take();
         clear_rows(&self.results);
         self.pages.set_visible(false);
-        self.summary.set_tooltip_text(None);
-        self.summary.set_text(if query.submitted {
+        self.set_summary(if query.submitted {
             "正在搜索知识空间…"
         } else {
             ""
@@ -315,6 +320,12 @@ impl Pane {
         self.index_status.set_text("");
     }
 
+    fn set_summary(&self, message: &str) {
+        self.summary.set_text(message);
+        self.summary
+            .set_tooltip_text((!message.is_empty()).then_some(message));
+    }
+
     fn hit(&self, index: i32) -> Option<TextHit> {
         let session = self.session.borrow();
         session
@@ -352,7 +363,7 @@ impl Pane {
         self.refresh.set_visible(session.expired);
 
         if session.expired {
-            self.summary.set_text("搜索结果已过期，请刷新后继续浏览。");
+            self.set_summary("搜索结果已过期，请刷新后继续浏览。");
             return;
         }
         let coverage = format!(
@@ -383,9 +394,11 @@ impl Pane {
                 );
             }
         }
-        self.summary.set_text(&summary);
-        self.summary
-            .set_tooltip_text((!roots.is_empty()).then(|| roots.join("\n")).as_deref());
+        self.set_summary(&summary);
+        if !roots.is_empty() {
+            self.summary
+                .set_tooltip_text(Some(&format!("{summary}\n{}", roots.join("\n"))));
+        }
     }
 }
 
@@ -417,7 +430,7 @@ impl View {
     pub(super) fn search_documents(self: &Rc<Self>, state: TabState) {
         let Some(space) = state.space else {
             self.search.prepare(&state.query);
-            self.search.summary.set_text("先选择一个知识空间。");
+            self.search.set_summary("先选择一个知识空间。");
             return;
         };
         let roots: Arc<[Root]> = self.catalog.borrow().roots.clone().into();
@@ -437,7 +450,7 @@ impl View {
         }
         self.search.prepare(&state.query);
         if roots.is_empty() {
-            self.search.summary.set_text("此空间尚无来源目录。");
+            self.search.set_summary("此空间尚无来源目录。");
             return;
         }
         self.request_search_page(space, roots, state.query, None);
@@ -483,12 +496,12 @@ impl View {
         let hold = match device_release::hold_transfer(&paths) {
             Ok(held) => held,
             Err(message) => {
-                self.search.summary.set_text(message);
+                self.search.set_summary(message);
                 return;
             }
         };
         if movement.is_some() {
-            self.search.summary.set_text("正在加载搜索结果…");
+            self.search.set_summary("正在加载搜索结果…");
         }
         let submitted = query.draft.trim().to_owned();
         let cursor = movement.as_ref().map(|(_, cursor)| cursor.clone());
@@ -552,7 +565,7 @@ impl View {
                             view.expire_search_page(session);
                         }
                     }
-                    Err(error) => view.search.summary.set_text(&index_error(error)),
+                    Err(error) => view.search.set_summary(&index_error(error)),
                 }
             },
         );
@@ -1083,6 +1096,14 @@ mod tests {
         until(
             || page.text() == "第 1 页" && next.is_sensitive(),
             "first search page",
+        );
+        assert_eq!(
+            summary.measure(gtk::Orientation::Vertical, -1).0,
+            summary.measure(gtk::Orientation::Vertical, 170).0,
+        );
+        assert_eq!(
+            summary.tooltip_text().as_deref(),
+            Some(summary.text().as_str()),
         );
         assert!(results.row_at_index((limit - 1) as i32).is_some());
         assert!(results.row_at_index(limit as i32).is_none());
