@@ -19,6 +19,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -146,13 +147,39 @@ pub struct TextSearchPage {
 /// Cloning a cursor allows a worker to retry reading the same batch.
 #[derive(Clone, Debug)]
 pub struct TextSearchCursor {
+    snapshot: Arc<SearchSnapshot>,
+    after: Option<PageKey>,
+}
+
+impl TextSearchCursor {
+    /// Return to the first batch of the same snapshot after validating it again.
+    pub fn rewind(&self) -> Self {
+        Self {
+            snapshot: self.snapshot.clone(),
+            after: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SearchSnapshot {
     directory: PathBuf,
     space: SpaceId,
     query: String,
     authorization: i64,
     roots: Vec<RootGeneration>,
-    after_root: PathBuf,
-    after_relative: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct PageKey {
+    root: PathBuf,
+    relative: PathBuf,
+}
+
+pub struct TextPageRequest<'a> {
+    pub query: &'a str,
+    pub cursor: Option<&'a TextSearchCursor>,
+    pub limit: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -347,6 +374,43 @@ impl TextIndex {
         limit: usize,
         cancel: &Cancellation,
     ) -> Result<TextSearchPage> {
+        self.search_page_for(
+            store,
+            space,
+            None,
+            TextPageRequest {
+                query,
+                cursor,
+                limit,
+            },
+            cancel,
+        )
+    }
+
+    /// Page through the exact root attachments held by the caller's worker job.
+    pub fn search_page_expected_roots(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        roots: &[Root],
+        request: TextPageRequest<'_>,
+        cancel: &Cancellation,
+    ) -> Result<TextSearchPage> {
+        self.search_page_for(store, space, Some(roots), request, cancel)
+    }
+
+    fn search_page_for(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        expected_roots: Option<&[Root]>,
+        TextPageRequest {
+            query,
+            cursor,
+            limit,
+        }: TextPageRequest<'_>,
+        cancel: &Cancellation,
+    ) -> Result<TextSearchPage> {
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err(TextIndexError::InvalidPageSize);
         }
@@ -355,12 +419,20 @@ impl TextIndex {
         }
         check_active(cancel)?;
         let (authorization, roots) = store.root_authorization(space)?;
-        if cursor.is_some_and(|cursor| {
-            cursor.directory != self.0
-                || cursor.space != space
-                || cursor.query != query
-                || cursor.authorization != authorization
-                || !cursor.roots.iter().map(|root| &root.root).eq(&roots)
+        if expected_roots.is_some_and(|expected| expected != roots) {
+            return Err(if cursor.is_some() {
+                TextIndexError::CursorExpired
+            } else {
+                TextIndexError::RootNotAuthorized
+            });
+        }
+        let snapshot = cursor.map(|cursor| &cursor.snapshot);
+        if snapshot.is_some_and(|snapshot| {
+            snapshot.directory != self.0
+                || snapshot.space != space
+                || snapshot.query != query
+                || snapshot.authorization != authorization
+                || !snapshot.roots.iter().map(|root| &root.root).eq(&roots)
         }) {
             return Err(TextIndexError::CursorExpired);
         }
@@ -370,7 +442,7 @@ impl TextIndex {
         for (index, root) in roots.iter().enumerate() {
             check_active(cancel)?;
             let generation =
-                self.root_generation(root, cursor.map(|cursor| &cursor.roots[index]))?;
+                self.root_generation(root, snapshot.map(|snapshot| &snapshot.roots[index]))?;
             match generation.state {
                 RootState::Unavailable => search.unavailable_roots.push(root.clone()),
                 RootState::Unindexed => search.unindexed_roots.push(root.clone()),
@@ -385,15 +457,15 @@ impl TextIndex {
         {
             check_active(cancel)?;
             let root = &generation.root;
-            let after = if let Some(cursor) = cursor {
+            let after = if let Some(key) = cursor.and_then(|cursor| cursor.after.as_ref()) {
                 match root
                     .path
                     .as_os_str()
                     .as_bytes()
-                    .cmp(cursor.after_root.as_os_str().as_bytes())
+                    .cmp(key.root.as_os_str().as_bytes())
                 {
                     std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => Some(cursor.after_relative.as_path()),
+                    std::cmp::Ordering::Equal => Some(key.relative.as_path()),
                     std::cmp::Ordering::Greater => None,
                 }
             } else {
@@ -440,13 +512,19 @@ impl TextIndex {
         let next_cursor = if search.has_more {
             let last = search.hits.last().ok_or(TextIndexError::CursorExpired)?;
             Some(TextSearchCursor {
-                directory: self.0.clone(),
-                space,
-                query: query.to_owned(),
-                authorization,
-                roots: generations,
-                after_root: last.root.path.clone(),
-                after_relative: last.relative_path().to_path_buf(),
+                snapshot: snapshot.cloned().unwrap_or_else(|| {
+                    Arc::new(SearchSnapshot {
+                        directory: self.0.clone(),
+                        space,
+                        query: query.to_owned(),
+                        authorization,
+                        roots: generations,
+                    })
+                }),
+                after: Some(PageKey {
+                    root: last.root.path.clone(),
+                    relative: last.relative_path().to_path_buf(),
+                }),
             })
         } else {
             None
@@ -866,6 +944,41 @@ mod tests {
         assert_eq!(initial.search.hits.len(), 100);
         assert_eq!(initial.search.unindexed_roots, &roots[2..]);
         assert!(initial.search.unavailable_roots.is_empty());
+        assert!(matches!(
+            index.search_page_expected_roots(
+                &store,
+                space,
+                &roots[..2],
+                TextPageRequest {
+                    query,
+                    cursor: None,
+                    limit: 100
+                },
+                &cancel,
+            ),
+            Err(TextIndexError::RootNotAuthorized)
+        ));
+        let rewind = first_cursor.rewind();
+        let rewound = index
+            .search_page_expected_roots(
+                &store,
+                space,
+                &roots,
+                TextPageRequest {
+                    query,
+                    cursor: Some(&rewind),
+                    limit: 100,
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            rewound.search.hits.iter().map(TextHit::path).eq(initial
+                .search
+                .hits
+                .iter()
+                .map(TextHit::path))
+        );
         let mut page = initial;
         let mut actual = Vec::new();
         loop {
@@ -948,8 +1061,8 @@ mod tests {
 
         let before_replacement = fresh();
         assert_eq!(
-            before_replacement.roots[1].scope,
-            before_copy.roots[1].scope
+            before_replacement.snapshot.roots[1].scope,
+            before_copy.snapshot.roots[1].scope
         );
         let previous_root = fixture.0.join("previous-b");
         fs::rename(&second, &previous_root).unwrap();

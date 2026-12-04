@@ -5,15 +5,64 @@ use crate::device_release;
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::{
     local_source::LocalSourceError,
-    text_index::{TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextSearch},
+    store::{Root, SpaceId},
+    text_index::{
+        TEXT_BODY_INDEX_BYTES, TextHit, TextIndex, TextIndexError, TextPageRequest,
+        TextSearchCursor, TextSearchPage,
+    },
     text_workspace::{self, TextWorkspaceError},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
     draft: String,
     pub(super) submitted: bool,
+    session: Option<Arc<Session>>,
+}
+
+impl PartialEq for Query {
+    fn eq(&self, other: &Self) -> bool {
+        self.draft == other.draft
+            && self.submitted == other.submitted
+            && match (&self.session, &other.session) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Previous,
+    Next,
+}
+
+#[derive(Clone)]
+struct Session {
+    space: SpaceId,
+    roots: Arc<[Root]>,
+    page: Arc<TextSearchPage>,
+    /// Starting cursor for each page after the first, up to the displayed page.
+    trail: Vec<TextSearchCursor>,
+    expired: bool,
+}
+
+impl Session {
+    fn cursor(&self, direction: Direction) -> Option<TextSearchCursor> {
+        if self.expired {
+            return None;
+        }
+        match direction {
+            Direction::Next => self.page.next_cursor.clone(),
+            Direction::Previous => match self.trail.as_slice() {
+                [] => None,
+                [second] => Some(second.rewind()),
+                [.., previous, _] => Some(previous.clone()),
+            },
+        }
+    }
 }
 
 pub(super) struct Pane {
@@ -21,11 +70,17 @@ pub(super) struct Pane {
     submit: gtk::Button,
     display: gtk::Stack,
     results: gtk::ListBox,
+    results_scroll: gtk::ScrolledWindow,
     summary: gtk::Label,
+    pages: gtk::Box,
+    previous: gtk::Button,
+    page_label: gtk::Label,
+    next: gtk::Button,
+    refresh: gtk::Button,
     collect: gtk::Button,
     rebuild: gtk::Button,
     index_status: gtk::Label,
-    hits: RefCell<Vec<TextHit>>,
+    session: RefCell<Option<Arc<Session>>>,
 }
 
 impl Pane {
@@ -54,11 +109,27 @@ impl Pane {
         results.set_activate_on_single_click(false);
         let summary = gtk::Label::builder().wrap(true).xalign(0.0).build();
         summary.set_widget_name("jwm-knowledge-search-summary");
+        let results_scroll = scroll(&results);
+        let previous = gtk::Button::with_label("上一页");
+        previous.set_widget_name("jwm-knowledge-search-previous");
+        let page_label = gtk::Label::builder().hexpand(true).build();
+        page_label.set_widget_name("jwm-knowledge-search-page");
+        let next = gtk::Button::with_label("下一页");
+        next.set_widget_name("jwm-knowledge-search-next");
+        let refresh = gtk::Button::with_label("刷新结果");
+        refresh.set_widget_name("jwm-knowledge-search-refresh");
+        let pages = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        pages.append(&previous);
+        pages.append(&page_label);
+        pages.append(&next);
+        pages.append(&refresh);
+        pages.set_visible(false);
         let collect = gtk::Button::with_label("收藏并阅读");
         collect.set_widget_name("jwm-knowledge-search-collect");
         let search_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         search_page.append(&summary);
-        search_page.append(&scroll(&results));
+        search_page.append(&results_scroll);
+        search_page.append(&pages);
         search_page.append(&collect);
         let display = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -81,11 +152,17 @@ impl Pane {
             submit,
             display,
             results,
+            results_scroll,
             summary,
+            pages,
+            previous,
+            page_label,
+            next,
+            refresh,
             collect,
             rebuild,
             index_status,
-            hits: RefCell::default(),
+            session: RefCell::default(),
         }
     }
 
@@ -96,7 +173,7 @@ impl Pane {
                 && let Some(state) = view.update(|state| {
                     state.query = Query {
                         draft: entry.text().to_string(),
-                        submitted: false,
+                        ..Query::default()
                     };
                 })
             {
@@ -120,6 +197,23 @@ impl Pane {
                 view.submit_search();
             }
         });
+        let weak = Rc::downgrade(view);
+        self.refresh.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.submit_search();
+            }
+        });
+        for (button, direction) in [
+            (&self.previous, Direction::Previous),
+            (&self.next, Direction::Next),
+        ] {
+            let weak = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.move_search_page(direction);
+                }
+            });
+        }
         let weak = Rc::downgrade(view);
         self.results.connect_row_selected(move |_, _| {
             if let Some(view) = weak.upgrade() {
@@ -155,8 +249,9 @@ impl Pane {
     }
 
     pub(super) fn prepare(&self, query: &Query) {
-        self.hits.borrow_mut().clear();
+        self.session.take();
         clear_rows(&self.results);
+        self.pages.set_visible(false);
         self.summary.set_tooltip_text(None);
         self.summary.set_text(if query.submitted {
             "正在搜索知识空间…"
@@ -181,6 +276,21 @@ impl Pane {
                     .is_some_and(|row| self.hit(row.index()).is_some()),
         );
         self.rebuild.set_sensitive(space && selected_root);
+        let session = self.session.borrow();
+        self.previous.set_sensitive(
+            space
+                && session
+                    .as_ref()
+                    .is_some_and(|session| !session.expired && !session.trail.is_empty()),
+        );
+        self.next.set_sensitive(
+            space
+                && session
+                    .as_ref()
+                    .is_some_and(|session| !session.expired && session.page.next_cursor.is_some()),
+        );
+        self.refresh
+            .set_sensitive(space && session.as_ref().is_some_and(|session| session.expired));
     }
 
     pub(super) fn clear_index_status(&self) {
@@ -188,19 +298,51 @@ impl Pane {
     }
 
     fn hit(&self, index: i32) -> Option<TextHit> {
-        self.hits
-            .borrow()
+        let session = self.session.borrow();
+        session
+            .as_ref()
+            .filter(|session| !session.expired)?
+            .page
+            .search
+            .hits
             .get(usize::try_from(index).ok()?)
             .cloned()
     }
 
-    fn publish(&self, search: TextSearch, roots_count: usize) {
+    fn publish(&self, session: &Arc<Session>) {
+        let different_page = self
+            .session
+            .borrow()
+            .as_ref()
+            .is_none_or(|shown| !Arc::ptr_eq(&shown.page, &session.page));
+        self.session.replace(Some(session.clone()));
+        let search = &session.page.search;
+        if different_page {
+            clear_rows(&self.results);
+            for hit in &search.hits {
+                self.results.append(&hit_row(hit));
+            }
+            let adjustment = self.results_scroll.vadjustment();
+            adjustment.set_value(adjustment.lower());
+        }
+        self.display.set_visible_child_name("results");
+        self.pages.set_visible(
+            session.expired || !session.trail.is_empty() || session.page.next_cursor.is_some(),
+        );
+        self.page_label
+            .set_text(&format!("第 {} 页", session.trail.len() + 1));
+        self.refresh.set_visible(session.expired);
+
+        if session.expired {
+            self.summary.set_text("搜索结果已过期，请刷新后继续浏览。");
+            return;
+        }
         let coverage = format!("每份资料索引前 {} KiB 正文", TEXT_BODY_INDEX_BYTES / 1024);
         let excluded = search.unindexed_roots.len() + search.unavailable_roots.len();
-        let mut summary = if excluded == roots_count {
+        let mut summary = if excluded == session.roots.len() {
             format!("此空间暂无可搜索的索引。{coverage}。")
-        } else if search.has_more {
-            format!("已显示前 {} 个命中。{coverage}。", search.hits.len())
+        } else if search.has_more || !session.trail.is_empty() {
+            format!("本页 {} 个命中。{coverage}。", search.hits.len())
         } else if search.hits.is_empty() {
             format!("已索引来源没有命中。{coverage}。")
         } else {
@@ -223,10 +365,6 @@ impl Pane {
         self.summary.set_text(&summary);
         self.summary
             .set_tooltip_text((!roots.is_empty()).then(|| roots.join("\n")).as_deref());
-        self.hits.replace(search.hits);
-        for hit in self.hits.borrow().iter() {
-            self.results.append(&hit_row(hit));
-        }
     }
 }
 
@@ -235,28 +373,88 @@ impl View {
         if self.pending.borrow().is_some() {
             return;
         }
-        let Some(state) =
-            self.update(|state| state.query.submitted = !state.query.draft.trim().is_empty())
-        else {
+        let mut refresh_roots = false;
+        let Some(state) = self.update(|state| {
+            refresh_roots = state
+                .query
+                .session
+                .take()
+                .is_some_and(|session| session.expired);
+            state.query.submitted = !state.query.draft.trim().is_empty();
+        }) else {
             return;
         };
         if state.query.submitted {
-            self.search_documents(state);
+            if refresh_roots {
+                self.refresh(state);
+            } else {
+                self.search_documents(state);
+            }
         }
     }
 
     pub(super) fn search_documents(self: &Rc<Self>, state: TabState) {
-        self.search.prepare(&state.query);
         let Some(space) = state.space else {
+            self.search.prepare(&state.query);
             self.search.summary.set_text("先选择一个知识空间。");
             return;
         };
-        let roots = self.catalog.borrow().roots.clone();
+        let roots: Arc<[Root]> = self.catalog.borrow().roots.clone().into();
+        if let Some(session) = state
+            .query
+            .session
+            .as_ref()
+            .filter(|session| session.space == space)
+        {
+            if session.roots != roots && !session.expired {
+                self.expire_search_page(session);
+            } else {
+                self.search.publish(session);
+                self.sync_controls();
+            }
+            return;
+        }
+        self.search.prepare(&state.query);
         if roots.is_empty() {
             self.search.summary.set_text("此空间尚无来源目录。");
             return;
         }
-        let roots_count = roots.len();
+        self.request_search_page(space, roots, state.query, None);
+    }
+
+    fn move_search_page(self: &Rc<Self>, direction: Direction) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current().filter(|state| state.query.submitted) else {
+            return;
+        };
+        let Some(session) = state
+            .query
+            .session
+            .as_ref()
+            .filter(|session| state.space == Some(session.space))
+        else {
+            return;
+        };
+        let Some(cursor) = session.cursor(direction) else {
+            return;
+        };
+        self.request_search_page(
+            session.space,
+            session.roots.clone(),
+            state.query,
+            Some((direction, cursor)),
+        );
+    }
+
+    fn request_search_page(
+        self: &Rc<Self>,
+        space: SpaceId,
+        roots: Arc<[Root]>,
+        query: Query,
+        movement: Option<(Direction, TextSearchCursor)>,
+    ) {
         let paths = roots
             .iter()
             .map(|root| root.path.as_path())
@@ -268,28 +466,91 @@ impl View {
                 return;
             }
         };
-        let query = state.query.clone();
+        if movement.is_some() {
+            self.search.summary.set_text("正在加载搜索结果…");
+        }
+        let submitted = query.draft.trim().to_owned();
+        let cursor = movement.as_ref().map(|(_, cursor)| cursor.clone());
+        let held_roots = roots.clone();
         self.run(
             Job::Search,
             Some(hold),
             move |store, cancel| {
-                let index_query = state.query.draft.trim();
                 Ok(TextIndex::from_environment().and_then(|index| {
-                    index.search_expected_roots(&store, space, &roots, index_query, &cancel)
+                    index.search_page_expected_roots(
+                        &store,
+                        space,
+                        &held_roots,
+                        TextPageRequest {
+                            query: &submitted,
+                            cursor: cursor.as_ref(),
+                            limit: jwm_content_index::SEARCH_RESULT_LIMIT,
+                        },
+                        &cancel,
+                    )
                 }))
             },
             move |view, result| {
-                if view
+                if !view
                     .current()
                     .is_some_and(|state| state.query == query && state.space == Some(space))
                 {
-                    match result {
-                        Ok(result) => view.search.publish(result, roots_count),
-                        Err(error) => view.search.summary.set_text(&index_error(error)),
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let page = Arc::new(page);
+                        let session = if let Some((direction, cursor)) = movement {
+                            let Some(existing) = query.session else {
+                                return;
+                            };
+                            let mut session = (*existing).clone();
+                            match direction {
+                                Direction::Previous => {
+                                    session.trail.pop();
+                                }
+                                Direction::Next => session.trail.push(cursor),
+                            }
+                            session.page = page;
+                            session
+                        } else {
+                            Session {
+                                space,
+                                roots,
+                                page,
+                                trail: Vec::new(),
+                                expired: false,
+                            }
+                        };
+                        view.show_search_page(Arc::new(session));
                     }
+                    Err(TextIndexError::CursorExpired | TextIndexError::RootNotAuthorized)
+                        if movement.is_some() =>
+                    {
+                        if let Some(session) = &query.session {
+                            view.expire_search_page(session);
+                        }
+                    }
+                    Err(error) => view.search.summary.set_text(&index_error(error)),
                 }
             },
         );
+    }
+
+    fn show_search_page(&self, session: Arc<Session>) {
+        if self
+            .update(|state| state.query.session = Some(session.clone()))
+            .is_some()
+        {
+            self.search.publish(&session);
+            self.sync_controls();
+        }
+    }
+
+    fn expire_search_page(&self, session: &Arc<Session>) {
+        let mut expired = (**session).clone();
+        expired.expired = true;
+        self.show_search_page(Arc::new(expired));
     }
 
     fn rebuild_search_index(self: &Rc<Self>) {
@@ -315,7 +576,6 @@ impl View {
         };
         self.search.index_status.set_text("正在更新来源索引…");
         if state.query.submitted {
-            self.search.prepare(&state.query);
             self.search
                 .summary
                 .set_text("正在更新索引，完成后会重新搜索。");
@@ -333,7 +593,10 @@ impl View {
                         "已索引 {} 项，复用 {} 项，跳过 {} 项。",
                         scan.indexed, scan.reused, scan.skipped,
                     ));
-                    if let Some(state) = view.current().filter(|state| state.query.submitted) {
+                    if let Some(state) = view
+                        .update(|state| state.query.session = None)
+                        .filter(|state| state.query.submitted)
+                    {
                         view.search_documents(state);
                     }
                 }
@@ -428,6 +691,7 @@ impl View {
 fn index_error(error: TextIndexError) -> String {
     match error {
         TextIndexError::HitExpired => "搜索命中已过期，请更新来源索引后重试。".into(),
+        TextIndexError::CursorExpired => "搜索结果已过期，请刷新后继续浏览。".into(),
         TextIndexError::RootNotAuthorized => "来源授权已变更，请刷新知识空间后重试。".into(),
         TextIndexError::RootUnavailable => "来源目录已变化或暂不可用。".into(),
         TextIndexError::NotIndexed => "此来源尚无可用索引，请更新来源索引。".into(),
@@ -465,4 +729,196 @@ fn hit_row(hit: &TextHit) -> gtk::ListBoxRow {
         .child(&body)
         .tooltip_text(display_path(&path))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk::{gio, glib};
+    use jwm_file_core::Cancellation;
+    use jwm_knowledge::store::Store;
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    fn named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if widget.widget_name() == name {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = named(&widget, name) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !ready() {
+            assert!(Instant::now() < deadline, "search test timed out: {reason}");
+            for _ in 0..16 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native display and XDG directories"]
+    fn native_knowledge_search_retains_a_page_until_explicit_refresh() {
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+        gtk::init().unwrap();
+        gtk::Settings::default()
+            .unwrap()
+            .set_property("gtk-enable-animations", false);
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let source = data.join(format!("jwm-paged-knowledge-{nonce}"));
+        fs::create_dir_all(&source).unwrap();
+        let limit = jwm_content_index::SEARCH_RESULT_LIMIT;
+        for number in 0..limit + 2 {
+            fs::write(
+                source.join(format!("document-{number:03}.md")),
+                "# Pager evidence\nShared phrase\n",
+            )
+            .unwrap();
+        }
+        let mut store = Store::from_environment().unwrap();
+        let space_name = format!("Paged research {nonce}");
+        let space = store.create_space(&space_name).unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::from_environment().unwrap();
+        let cancel = Cancellation::default();
+        assert_eq!(
+            index
+                .rebuild(&store, space, &root, &cancel)
+                .unwrap()
+                .indexed,
+            limit + 2
+        );
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.KnowledgePagingAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &source,
+            &source,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let window = app.active_window().unwrap();
+        let widget = window.upcast_ref::<gtk::Widget>();
+        let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+        let find = |name| named(widget, name).unwrap();
+        let panel = find("jwm-files-knowledge");
+        let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
+        let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+        let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
+        let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+        let previous: gtk::Button = find("jwm-knowledge-search-previous").downcast().unwrap();
+        let next: gtk::Button = find("jwm-knowledge-search-next").downcast().unwrap();
+        let refresh: gtk::Button = find("jwm-knowledge-search-refresh").downcast().unwrap();
+        let page: gtk::Label = find("jwm-knowledge-search-page").downcast().unwrap();
+        let collect: gtk::Button = find("jwm-knowledge-search-collect").downcast().unwrap();
+
+        action("win.knowledge");
+        until(
+            || spaces.active_text().as_deref() == Some(space_name.as_str()),
+            "workspace ready",
+        );
+        entry.set_text("shared phrase");
+        entry.emit_activate();
+        until(
+            || page.text() == "第 1 页" && next.is_sensitive(),
+            "first search page",
+        );
+        assert!(results.row_at_index((limit - 1) as i32).is_some());
+        assert!(results.row_at_index(limit as i32).is_none());
+        assert!(!previous.is_sensitive());
+        next.emit_clicked();
+        next.emit_clicked();
+        until(
+            || page.text() == "第 2 页" && previous.is_sensitive(),
+            "second search page",
+        );
+        assert!(!next.is_sensitive());
+        assert!(results.row_at_index(2).is_none());
+        assert!(
+            results
+                .row_at_index(0)
+                .unwrap()
+                .tooltip_text()
+                .unwrap()
+                .ends_with(&format!("document-{limit:03}.md"))
+        );
+        previous.emit_clicked();
+        until(
+            || page.text() == "第 1 页" && next.is_sensitive(),
+            "validated previous page",
+        );
+        assert!(
+            results
+                .row_at_index(0)
+                .unwrap()
+                .tooltip_text()
+                .unwrap()
+                .ends_with("document-000.md")
+        );
+        next.emit_clicked();
+        until(
+            || page.text() == "第 2 页" && previous.is_sensitive(),
+            "return to second page",
+        );
+
+        action("win.new-tab");
+        until(|| !panel.is_mapped(), "new tab uses file mode");
+        action("win.previous-tab");
+        until(
+            || panel.is_mapped() && page.text() == "第 2 页" && previous.is_sensitive(),
+            "original tab retains its page",
+        );
+
+        let selected = results.row_at_index(0).unwrap();
+        results.select_row(Some(&selected));
+        assert!(collect.is_sensitive());
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        previous.emit_clicked();
+        until(
+            || {
+                refresh.is_visible()
+                    && refresh.is_sensitive()
+                    && summary.text().contains("结果已过期")
+            },
+            "stale cursor needs refresh",
+        );
+        assert_eq!(page.text(), "第 2 页");
+        assert_eq!(results.row_at_index(0).as_ref(), Some(&selected));
+        assert_eq!(results.selected_row().as_ref(), Some(&selected));
+        assert!(!previous.is_sensitive() && !next.is_sensitive() && !collect.is_sensitive());
+        collect.emit_clicked();
+        assert!(store.documents(space, None).unwrap().is_empty());
+
+        refresh.emit_clicked();
+        until(
+            || page.text() == "第 1 页" && next.is_sensitive() && !refresh.is_visible(),
+            "explicit refresh restarts paging",
+        );
+        window.destroy();
+    }
 }

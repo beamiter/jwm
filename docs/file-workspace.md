@@ -1199,9 +1199,10 @@ Select a source directory and choose **更新所选来源索引** to make its te
 searchable. Enter a query and choose **搜索** to search the indexed sources
 within the active space. The results show which sources are unindexed or
 unavailable. The index covers the first 64 KiB of each document's body and
-the results list displays up to 120 hits. Use **收藏并阅读** to verify and
-collect a hit in the selected space and optional collection. If the indexed
-file or authorization has changed, refresh the source index and search again.
+each page displays up to 120 hits. Use **上一页** and **下一页** to browse the
+results. If the index or source authorization changes, the current page stays
+visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to verify and
+collect a hit in the selected space and optional collection.
 
 #### PDF pages
 

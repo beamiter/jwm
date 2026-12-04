@@ -229,6 +229,7 @@ for test_name in \
   tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
   knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
   knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
+  knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
   navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows \
   tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \
