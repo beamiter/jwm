@@ -2,7 +2,7 @@
 
 use super::scroll;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_knowledge::text_workspace::OpenText;
+use jwm_knowledge::{code_workspace, text_workspace::OpenText};
 use jwm_markdown::source_outline;
 use std::{
     cell::{Cell, RefCell},
@@ -31,6 +31,7 @@ pub(super) struct Pane {
     headings: gtk::ListBox,
     heading_offsets: RefCell<Vec<i32>>,
     generation: Cell<u64>,
+    code: Cell<bool>,
 }
 
 impl Pane {
@@ -96,6 +97,7 @@ impl Pane {
             headings,
             heading_offsets: RefCell::default(),
             generation: Cell::new(0),
+            code: Cell::new(false),
         });
         pane.connect(&page, popup);
         pane
@@ -158,6 +160,7 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.code.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.toolbar.set_visible(false);
         self.query.set_text("");
@@ -173,6 +176,7 @@ impl Pane {
 
     pub(super) fn show(self: &Rc<Self>, source: Arc<OpenText>) {
         self.clear();
+        self.code.set(code_workspace::supports_code(source.path()));
         self.toolbar.set_visible(true);
         let markdown = source.path().extension().is_some_and(|extension| {
             [OsStr::new("md"), OsStr::new("markdown")]
@@ -195,6 +199,17 @@ impl Pane {
                 pane.install_outline(outline);
             }
         });
+    }
+
+    pub(super) fn show_code_snapshot(&self) {
+        self.clear();
+        self.code.set(true);
+        self.toolbar.set_visible(true);
+        self.reader.set_monospace(true);
+    }
+
+    pub(super) fn is_code(&self) -> bool {
+        self.code.get()
     }
 
     fn install_outline(&self, outline: Outline) {

@@ -72,9 +72,16 @@ impl Editors {
         });
     }
 
-    pub(super) fn sync_controls(&self, text: bool, idle: bool) {
-        self.row.set_visible(text);
-        self.row.set_sensitive(idle && text);
+    pub(super) fn sync_controls(&self, readable: bool, editable: bool, idle: bool) {
+        self.row.set_visible(readable);
+        self.row.set_sensitive(idle && readable);
+        self.notes.set_visible(editable);
+        self.vim.set_visible(editable);
+        self.reread.set_tooltip_text(Some(if editable {
+            "重新读取原文"
+        } else {
+            "重新读取工作区代码"
+        }));
     }
 }
 
@@ -138,12 +145,10 @@ impl View {
             return;
         }
         let Some(state) = self.current() else { return };
-        let Some(opened) = self
-            .open
-            .borrow()
-            .clone()
-            .filter(|opened| state.document.as_deref() == Some(opened.document_id()))
-        else {
+        let Some(opened) = self.open.borrow().clone().filter(|opened| {
+            state.document.as_deref() == Some(opened.document_id())
+                && text_workspace::supports_text(opened.path())
+        }) else {
             return;
         };
         let Some(hold) = self.hold(opened.path()) else {

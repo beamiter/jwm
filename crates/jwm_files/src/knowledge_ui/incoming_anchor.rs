@@ -6,10 +6,11 @@ use super::{
 };
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
+    code_workspace::{self, CodeSource, ReopenedCode},
     image_workspace::{self, ReopenedImageExcerpt},
     pdf_workspace::{self, ReopenedPdfExcerpt},
     store::{LocatedExcerpt, Store},
-    text_workspace::{self, ReopenedExcerpt},
+    text_workspace::{self, OpenText, ReopenedExcerpt},
 };
 use std::{path::Path, rc::Rc};
 
@@ -35,6 +36,7 @@ struct Receipt {
 
 enum Reopened {
     Text(ReopenedExcerpt),
+    Code(ReopenedCode),
     Pdf(Box<ReopenedPdfExcerpt>),
     Image(ReopenedImageExcerpt),
     Media(media::Reopened),
@@ -97,6 +99,7 @@ impl View {
                 }) {
                     match reopened {
                         Reopened::Text(reopened) => view.display_reopened_text(reopened),
+                        Reopened::Code(reopened) => view.display_reopened_code(reopened),
                         Reopened::Pdf(reopened) => view.display_reopened_pdf(Ok(*reopened)),
                         Reopened::Image(reopened) => view.display_reopened_image(reopened),
                         Reopened::Media(reopened) => view.display_reopened_media(reopened),
@@ -170,15 +173,31 @@ fn reopen(
     verify_receipt(store, target, &target.path)?;
     let accepts = |path: &Path, document: &str| path == target.path && document == target.document;
     let reopened = match &target.excerpt {
+        SavedExcerpt::Text(excerpt) if excerpt.anchor.code().is_some() => {
+            let result = code_workspace::reopen_excerpt(store, target.space, excerpt, cancel)
+                .map_err(error_text)?;
+            match result.source.as_ref() {
+                Some(CodeSource::Workspace(source)) => verify_text_source(target, source)?,
+                Some(CodeSource::Git { path, .. }) => {
+                    if !store
+                        .version(excerpt.version)
+                        .map_err(error_text)?
+                        .is_some_and(|version| {
+                            version.document_id == target.document && &version.captured_path == path
+                        })
+                    {
+                        return Err(CHANGED.into());
+                    }
+                }
+                None => {}
+            }
+            Reopened::Code(result)
+        }
         SavedExcerpt::Text(excerpt) => {
             let result = text_workspace::reopen_excerpt(store, target.space, excerpt, cancel)
                 .map_err(error_text)?;
-            if result.source.as_ref().is_some_and(|source| {
-                source.document_id() != target.document
-                    || (source.path() != target.path
-                        && source.recovered_from() != Some(target.path.as_path()))
-            }) {
-                return Err(CHANGED.into());
+            if let Some(source) = &result.source {
+                verify_text_source(target, source)?;
             }
             Reopened::Text(result)
         }
@@ -230,10 +249,24 @@ fn reopen(
             .source
             .as_ref()
             .map_or(target.path.as_path(), |source| source.path()),
+        Reopened::Code(ReopenedCode {
+            source: Some(CodeSource::Workspace(source)),
+            ..
+        }) => source.path(),
         _ => &target.path,
     };
     verify_receipt(store, target, path)?;
     Ok(reopened)
+}
+
+fn verify_text_source(target: &LocatedExcerpt, source: &OpenText) -> Result<(), String> {
+    if source.document_id() == target.document
+        && (source.path() == target.path || source.recovered_from() == Some(target.path.as_path()))
+    {
+        Ok(())
+    } else {
+        Err(CHANGED.into())
+    }
 }
 
 fn verify_receipt(store: &Store, target: &LocatedExcerpt, path: &Path) -> Result<(), String> {

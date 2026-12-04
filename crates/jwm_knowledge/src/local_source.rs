@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
+pub(crate) const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
@@ -148,7 +148,7 @@ impl From<PreviewError> for LocalSourceError {
     }
 }
 
-fn file_identity(file: &File, version: FileVersion) -> LocalIdentity {
+pub(crate) fn file_identity(file: &File, version: FileVersion) -> LocalIdentity {
     let (device, inode) = version.identity();
     let birth_time = fs::statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)
         .ok()
@@ -161,7 +161,7 @@ fn file_identity(file: &File, version: FileVersion) -> LocalIdentity {
     }
 }
 
-fn open_root(root: &Path) -> Result<(File, LocalIdentity), LocalSourceError> {
+pub(crate) fn open_root(root: &Path) -> Result<(File, LocalIdentity), LocalSourceError> {
     let tail = root
         .as_os_str()
         .as_bytes()

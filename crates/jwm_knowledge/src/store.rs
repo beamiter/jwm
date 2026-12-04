@@ -689,24 +689,57 @@ impl Store {
 
     /// Capture once per caller-supplied request ID, including across restarts.
     pub fn capture(&mut self, space: SpaceId, excerpt: &Excerpt) -> Result<()> {
-        self.capture_record(space, excerpt, "text", excerpt.anchor.is_valid())
+        self.capture_record(
+            space,
+            excerpt,
+            "text",
+            excerpt.anchor.is_valid() && excerpt.anchor.code().is_none(),
+            None,
+        )
+    }
+
+    pub(crate) fn capture_code(
+        &mut self,
+        space: SpaceId,
+        excerpt: &Excerpt,
+        root_revision: i64,
+    ) -> Result<()> {
+        self.capture_record(
+            space,
+            excerpt,
+            "text",
+            excerpt.anchor.is_valid() && excerpt.anchor.code().is_some(),
+            Some(root_revision),
+        )
     }
 
     /// Capture page-local PDF evidence with the same idempotency as text excerpts.
     pub fn capture_pdf(&mut self, space: SpaceId, excerpt: &PdfExcerpt) -> Result<()> {
-        self.capture_record(space, excerpt, "pdf-page", excerpt.anchor.is_valid())
+        self.capture_record(space, excerpt, "pdf-page", excerpt.anchor.is_valid(), None)
     }
 
     /// Capture an image selection with the same idempotency as text excerpts.
     #[cfg(feature = "image-reader")]
     pub fn capture_image(&mut self, space: SpaceId, excerpt: &ImageExcerpt) -> Result<()> {
-        self.capture_record(space, excerpt, "image-region", excerpt.anchor.is_valid())
+        self.capture_record(
+            space,
+            excerpt,
+            "image-region",
+            excerpt.anchor.is_valid(),
+            None,
+        )
     }
 
     /// Capture a media point or range with the same idempotency as text excerpts.
     #[cfg(feature = "media-reader")]
     pub fn capture_media(&mut self, space: SpaceId, excerpt: &MediaExcerpt) -> Result<()> {
-        self.capture_record(space, excerpt, "media-time", excerpt.anchor.is_valid())
+        self.capture_record(
+            space,
+            excerpt,
+            "media-time",
+            excerpt.anchor.is_valid(),
+            None,
+        )
     }
 
     fn capture_record<A: Serialize + DeserializeOwned + PartialEq>(
@@ -715,6 +748,7 @@ impl Store {
         excerpt: &ExcerptRecord<A>,
         kind: &str,
         valid: bool,
+        root_revision: Option<i64>,
     ) -> Result<()> {
         if !valid_id(&excerpt.id) {
             return Err(StoreError::Invalid("Invalid capture request ID"));
@@ -726,6 +760,15 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(revision) = root_revision
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM spaces WHERE id=? AND root_revision=?)",
+                params![space.0, revision],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::RootNotAuthorized);
+        }
         let previous = tx
             .query_row(
                 "SELECT space_id, version_id, anchor_json, comment, anchor_kind FROM excerpts WHERE id = ?",

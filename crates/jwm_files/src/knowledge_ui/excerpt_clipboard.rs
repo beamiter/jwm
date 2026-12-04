@@ -1,6 +1,6 @@
 //! Explicit clipboard actions for captured excerpts.
 
-use super::{Job, SavedExcerpt, View, error_text, image, media};
+use super::{Job, SavedExcerpt, View, code, display_path, error_text, image, media};
 use gtk4::{self as gtk, gdk, prelude::*};
 use jwm_knowledge::markdown;
 use std::{fmt::Write as _, path::Path, rc::Rc};
@@ -109,6 +109,18 @@ impl View {
 
 fn citation(excerpt: &SavedExcerpt, path: &Path) -> Option<String> {
     let (comment, location) = match excerpt {
+        SavedExcerpt::Text(excerpt) if excerpt.anchor.code().is_some() => {
+            let anchor = excerpt.anchor.code()?;
+            let mut location = code::location(anchor);
+            if let Some(revision) = anchor.git() {
+                write!(&mut location, " · Git {} · ", revision.commit()).ok()?;
+                let path = revision.repository_path().join(revision.path());
+                markdown_name(&mut location, &display_path(&path));
+            } else {
+                location.push_str(" · 工作区版本");
+            }
+            (&excerpt.comment, location)
+        }
         SavedExcerpt::Text(excerpt) => {
             let range = excerpt.anchor.range().as_range()?;
             (

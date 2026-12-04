@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const IDENTITY_BYTES: usize = LocalIdentity::KEY_BYTES;
 
 #[derive(Debug)]
@@ -107,6 +107,14 @@ pub struct OpenText {
 }
 
 impl OpenText {
+    pub(crate) fn space(&self) -> SpaceId {
+        self.space
+    }
+
+    pub(crate) fn fingerprint(&self) -> &[u8; FINGERPRINT_BYTES] {
+        &self.fingerprint
+    }
+
     pub fn document_id(&self) -> &str {
         &self.document_id
     }
@@ -272,7 +280,7 @@ pub fn register_indexed_text(
     cancel: &Cancellation,
 ) -> Result<OpenText> {
     let relative = hit.relative_path();
-    require_text(relative)?;
+    require_readable(relative)?;
     let root = hit.root();
     let descriptor = index
         .confirm(store, space, hit, cancel)
@@ -298,7 +306,7 @@ fn register(
     collection: Option<CollectionId>,
     cancel: &Cancellation,
 ) -> Result<OpenText> {
-    require_text(relative)?;
+    require_readable(relative)?;
     let authorized = store
         .roots(space)?
         .into_iter()
@@ -330,7 +338,7 @@ pub fn open_text(
     cancel: &Cancellation,
 ) -> Result<OpenText> {
     let (path, identity, root) = saved_source(store, space, document_id)?;
-    require_text(&path)?;
+    require_readable(&path)?;
     let relative = path
         .strip_prefix(&root.path)
         .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
@@ -398,7 +406,11 @@ fn recover_renamed_text(
     )
     .map_err(recovery_error)?
     .ok_or_else(unverified)?;
-    if !supports_text(route.relative()) || is_markdown(route.relative()) != is_markdown(relative) {
+    require_readable(route.relative()).map_err(|_| unverified())?;
+    if crate::code_workspace::supports_code(route.relative())
+        != crate::code_workspace::supports_code(relative)
+        || is_markdown(route.relative()) != is_markdown(relative)
+    {
         return Err(unverified());
     }
     let pinned = route.pin(MAX_TEXT_BYTES, cancel).map_err(recovery_error)?;
@@ -437,7 +449,7 @@ fn recovery_error(error: LocalSourceError) -> TextWorkspaceError {
     }
 }
 
-fn saved_source(
+pub(crate) fn saved_source(
     store: &Store,
     space: SpaceId,
     document_id: &str,
@@ -462,6 +474,7 @@ pub fn capture_selection(
     displayed: &OpenText,
     selection: CaptureSelection<'_>,
 ) -> Result<Excerpt> {
+    require_text(displayed.path())?;
     if space != displayed.space {
         return Err(TextWorkspaceError::Unavailable(
             SourceUnavailable::Unverified,
@@ -490,6 +503,9 @@ pub fn reopen_excerpt(
     excerpt: &Excerpt,
     cancel: &Cancellation,
 ) -> Result<ReopenedExcerpt> {
+    if excerpt.anchor.code().is_some() {
+        return Ok(unavailable(SourceUnavailable::Unverified));
+    }
     let Some(captured) = store.version(excerpt.version)? else {
         return Ok(unavailable(SourceUnavailable::Missing));
     };
@@ -524,10 +540,11 @@ fn unavailable(reason: SourceUnavailable) -> ReopenedExcerpt {
 
 /// Whether the file name is a supported Markdown or plain-text source type.
 pub fn supports_text(path: &Path) -> bool {
-    is_markdown(path)
-        || path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+    !crate::code_workspace::supports_code(path)
+        && (is_markdown(path)
+            || path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")))
 }
 
 fn is_markdown(path: &Path) -> bool {
@@ -544,7 +561,14 @@ fn require_text(path: &Path) -> Result<()> {
     }
 }
 
-fn verify_root(saved: &Root) -> Result<LocalIdentity> {
+fn require_readable(path: &Path) -> Result<()> {
+    if crate::code_workspace::supports_code(path) {
+        return Ok(());
+    }
+    require_text(path)
+}
+
+pub(crate) fn verify_root(saved: &Root) -> Result<LocalIdentity> {
     let observed = local_source::root_identity(&saved.path).map_err(|error| match error {
         LocalSourceError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
             TextWorkspaceError::Unavailable(SourceUnavailable::Offline)
@@ -557,7 +581,7 @@ fn verify_root(saved: &Root) -> Result<LocalIdentity> {
     Ok(observed)
 }
 
-fn classify_read_error(error: LocalSourceError) -> TextWorkspaceError {
+pub(crate) fn classify_read_error(error: LocalSourceError) -> TextWorkspaceError {
     let reason = match error {
         LocalSourceError::Changed | LocalSourceError::NotRegular => SourceUnavailable::Replaced,
         LocalSourceError::Io(error) if error.kind() == io::ErrorKind::NotFound => {

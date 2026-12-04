@@ -2,12 +2,15 @@
 
 pub mod anchors;
 pub mod blocks;
+pub mod code_anchors;
 pub mod image_anchors;
 pub mod markdown;
 pub mod media_anchors;
 pub mod notes_member;
 pub mod pdf_anchors;
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub mod code_workspace;
 #[cfg(all(target_os = "linux", feature = "image-reader"))]
 pub mod image_workspace;
 #[cfg(all(target_os = "linux", feature = "local"))]

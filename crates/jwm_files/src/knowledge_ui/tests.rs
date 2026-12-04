@@ -832,6 +832,186 @@ fn native_contextual_backlinks_verify_and_highlight_citing_note() {
 }
 
 #[test]
+#[ignore = "requires native GTK, isolated XDG data and a local Git sandbox"]
+fn native_code_citation_reopens_a_committed_revision_after_edit() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-code-citation-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&source)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Code Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let original = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
+    let quote = "    let answer = 42;\n    println!(\"{answer}\");\n";
+    let path = source.join("main.rs");
+    git(&["init", "-q"]);
+    fs::write(&path, original).unwrap();
+    git(&["add", "--", "main.rs"]);
+    git(&["commit", "-qm", "Original code"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Code evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CodeCitationAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &source, &[], &copy_buffer);
+    let window = app.active_window().unwrap();
+    let named = |window: &gtk::Window, name: &str| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let selection = find(window.upcast_ref(), &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let title = crate::browser_title(source.as_os_str());
+    until(
+        || selection.n_items() == 1 && window.title().as_deref() == Some(title.as_str()),
+        "source code is listed in Files",
+    );
+    assert!(selection.select_item(0, true));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-add-file", None).unwrap();
+    let collect: gtk::Button = named(&window, "jwm-knowledge-add").downcast().unwrap();
+    until(
+        || collect.is_mapped() && collect.is_sensitive(),
+        "source code can be collected",
+    );
+    collect.emit_clicked();
+
+    let reader: gtk::TextView = named(&window, "jwm-knowledge-reader").downcast().unwrap();
+    let buffer = reader.buffer();
+    let read = |buffer: &gtk::TextBuffer| {
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    until(|| read(&buffer) == original, "the read-only code is opened");
+    assert!(!reader.is_editable() && reader.is_monospace());
+    assert!(!named(&window, "jwm-knowledge-edit-notes").is_visible());
+    assert!(!named(&window, "jwm-knowledge-edit-vim").is_visible());
+    assert!(named(&window, "jwm-knowledge-reread-text").is_visible());
+    let save: gtk::Button = named(&window, "jwm-knowledge-capture").downcast().unwrap();
+    assert_eq!(save.label().as_deref(), Some("保存代码行"));
+    buffer.select_range(
+        &buffer.iter_at_offset(original.find("answer =").unwrap() as i32),
+        &buffer.iter_at_offset(original.find("println!").unwrap() as i32 + 3),
+    );
+    assert!(save.is_sensitive());
+    save.emit_clicked();
+    let excerpts: gtk::ListBox = named(&window, "jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved code lines are listed",
+    );
+    let store = Store::from_environment().unwrap();
+    let documents = store.documents(space, None).unwrap();
+    let records = store.excerpts(space, &documents[0].id).unwrap();
+    let [excerpt] = records.as_slice() else {
+        panic!("expected one code citation")
+    };
+    let anchor = excerpt.anchor.code().unwrap();
+    assert_eq!(anchor.lines(), CodeLineRange::new(2, 3).unwrap());
+    assert_eq!(anchor.git().unwrap().commit(), commit);
+    assert_eq!(excerpt.anchor.quote(), quote);
+    drop(store);
+
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    let rich: gtk::Button = named(&window, "jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    assert!(rich.is_sensitive());
+    let clipboard = window.clipboard();
+    clipboard.set_text("");
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "the code citation was copied");
+    let copied = Rc::new(RefCell::new(None));
+    let result = copied.clone();
+    clipboard.read_text_async(None::<&gio::Cancellable>, move |value| {
+        result.replace(value.unwrap().map(|text| text.to_string()));
+    });
+    until(
+        || copied.borrow().is_some(),
+        "native clipboard data is available",
+    );
+    let citation = copied.take().unwrap();
+    assert!(citation.contains("代码第 2–3 行"));
+    assert!(citation.contains(&commit));
+    let uri = jwm_markdown::references::excerpt_uri(&excerpt.id).unwrap();
+    assert!(citation.contains(&uri));
+
+    fs::write(
+        &path,
+        "fn main() { println!(\"different working tree\"); }\n",
+    )
+    .unwrap();
+    let existing = app.windows();
+    crate::launch_directory(&source, ["--open-anchor".into(), uri.into()])
+        .unwrap()
+        .open(&app, &source, &[], &copy_buffer);
+    let linked = app
+        .windows()
+        .into_iter()
+        .find(|window| !existing.contains(window))
+        .unwrap();
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status").downcast().unwrap();
+    until(
+        || status.text() == "已定位保存提交中的代码行。",
+        "the URI opens the original commit",
+    );
+    let linked_reader: gtk::TextView = named(&linked, "jwm-knowledge-reader").downcast().unwrap();
+    let linked_buffer = linked_reader.buffer();
+    assert_eq!(read(&linked_buffer), original);
+    let (start, end) = linked_buffer.selection_bounds().unwrap();
+    assert_eq!(linked_buffer.text(&start, &end, false), quote);
+    assert!(!named(&linked, "jwm-knowledge-capture").is_sensitive());
+    for window in app.windows() {
+        window.destroy();
+    }
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
 #[ignore = "requires Poppler and an isolated native display and XDG data directory"]
 fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     use std::os::unix::fs::MetadataExt;

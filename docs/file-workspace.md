@@ -1272,6 +1272,19 @@ A text citation can follow a file renamed in the same folder when Files can
 verify a single matching file identity. The saved citation keeps its original
 filename and captured version.
 
+#### Code line references
+
+Collect UTF-8 source code with **加入集合…** and open it in the read-only reader.
+Select text and choose **保存代码行** to save the complete lines it touches. The
+citation retains the one-based inclusive line range, original text, and exact
+source revision. Use the same **查找原文** controls to navigate the file.
+
+Files records a full Git commit and repository-relative path when it can verify
+that the displayed source equals the committed blob. That citation can reopen
+the original code after HEAD or the working file changes. Uncommitted files
+use the verified working-copy revision. The **重新读取工作区代码** control
+returns from a historical citation to the current file.
+
 After pasting a citation into a Markdown note, save the note in an attached
 source directory and update that directory's index. Select the cited document
 and choose **查看反向引用** to see where its saved excerpts or Notes document ID

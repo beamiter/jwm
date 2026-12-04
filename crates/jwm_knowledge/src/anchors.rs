@@ -43,6 +43,8 @@ pub struct TextAnchor {
     suffix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     markdown: Option<MarkdownHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<crate::code_anchors::CodeAnchor>,
 }
 
 /// Describes the relationship of the supplied text to the captured source.
@@ -97,6 +99,7 @@ impl TextAnchor {
             suffix: text[range.end..suffix_end].to_owned(),
             range: range.into(),
             markdown: None,
+            code: None,
         })
     }
 
@@ -125,12 +128,27 @@ impl TextAnchor {
         self.markdown.as_ref()
     }
 
+    #[cfg(all(target_os = "linux", feature = "local"))]
+    pub(crate) fn capture_code(text: &str, code: crate::code_anchors::CodeAnchor) -> Option<Self> {
+        let mut anchor = Self::capture(text, code.lines().byte_range(text)?)?;
+        anchor.code = Some(code);
+        Some(anchor)
+    }
+
+    pub fn code(&self) -> Option<&crate::code_anchors::CodeAnchor> {
+        self.code.as_ref()
+    }
+
     /// Validates the captured selector's structure before using persisted data.
     pub fn is_valid(&self) -> bool {
         !self.quote.is_empty()
             && self.range.end.checked_sub(self.range.start) == Some(self.quote.len() as u64)
             && self.prefix.len() <= CONTEXT_BYTES
             && self.suffix.len() <= CONTEXT_BYTES
+            && self
+                .code
+                .as_ref()
+                .is_none_or(|code| self.markdown.is_none() && code.is_valid())
     }
 
     pub fn resolve(&self, source: SourceText<'_>) -> AnchorResolution {
@@ -145,7 +163,17 @@ impl TextAnchor {
             return AnchorResolution::Unavailable(AnchorUnavailable::InvalidAnchor);
         }
         if !unchanged {
+            if self.code.is_some() {
+                return AnchorResolution::Unavailable(AnchorUnavailable::CapturedRangeMismatch);
+            }
             return self.relocate(text);
+        }
+        if self
+            .code
+            .as_ref()
+            .is_some_and(|code| code.lines().byte_range(text) != self.range.as_range())
+        {
+            return AnchorResolution::Unavailable(AnchorUnavailable::CapturedRangeMismatch);
         }
         if self.range.as_range().is_some_and(|range| {
             text.get(range.clone()) == Some(self.quote.as_str())

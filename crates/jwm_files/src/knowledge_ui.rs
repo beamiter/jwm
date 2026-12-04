@@ -5,6 +5,8 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
+    code_anchors::CodeLineRange,
+    code_workspace::{self, CodeSelection},
     image_workspace, markdown, media_workspace, pdf_workspace,
     store::{CollectionId, Document, Excerpt, Root, SavedExcerpt, SpaceId, Store},
     text_workspace::{self, CaptureSelection, OpenText},
@@ -18,6 +20,7 @@ use std::{
 };
 
 mod backlinks;
+mod code;
 mod excerpt_clipboard;
 mod image;
 mod incoming_anchor;
@@ -625,10 +628,16 @@ impl View {
         self.pdf.sync_controls(idle && show_pdf);
         self.image.sync_controls(idle && show_image);
         self.media.sync_controls(idle && show_media);
-        self.editors.sync_controls(
-            !show_pdf && !show_image && !show_media && self.open.borrow().is_some(),
-            idle,
-        );
+        let show_text = !show_pdf && !show_image && !show_media;
+        let editable = show_text
+            && self
+                .open
+                .borrow()
+                .as_ref()
+                .is_some_and(|open| text_workspace::supports_text(open.path()));
+        let readable_code = show_text && self.text_reader.is_code();
+        self.editors
+            .sync_controls(editable || readable_code, editable, idle);
         self.excerpt_clipboard.sync_controls(self, idle);
         let has_selection = if show_pdf {
             self.pdf.has_selection()
@@ -926,6 +935,12 @@ impl View {
                         )
                         .map_err(media::error)?;
                         Ok(Some(open.document_id().to_owned()))
+                    } else if code_workspace::supports_code(relative) {
+                        let open = code_workspace::register_expected_code(
+                            &mut store, space, &root.path, relative, identity, collection, &cancel,
+                        )
+                        .map_err(error_text)?;
+                        Ok(Some(open.document_id().to_owned()))
                     } else {
                         let open = text_workspace::register_expected_text(
                             &mut store, space, &root.path, relative, identity, collection, &cancel,
@@ -959,7 +974,7 @@ impl View {
         self.backlinks.clear();
         self.open.take();
         self.text_reader.clear();
-        self.editors.sync_controls(false, false);
+        self.editors.sync_controls(false, false, false);
         self.pdf.clear();
         self.image.clear();
         self.media.clear();
@@ -967,6 +982,7 @@ impl View {
         self.comment.set_text("");
         self.reader.buffer().set_text("");
         self.title.set_text("选择资料以阅读原文");
+        self.capture.set_label("保存选区摘录");
         self.capture.set_sensitive(false);
         self.show_excerpts(Vec::new());
     }
@@ -1047,6 +1063,12 @@ impl View {
         self.title.set_text(&display_path(source.path()));
         self.reader.buffer().set_text(source.text());
         self.open.replace(Some(source.clone()));
+        self.capture
+            .set_label(if code_workspace::supports_code(source.path()) {
+                "保存代码行"
+            } else {
+                "保存选区摘录"
+            });
         self.text_reader.show(source);
     }
 
@@ -1057,6 +1079,19 @@ impl View {
     fn show_saved_excerpts(&self, excerpts: Vec<SavedExcerpt>) {
         clear_rows(&self.excerpts);
         for excerpt in &excerpts {
+            if let SavedExcerpt::Text(excerpt) = excerpt
+                && let Some(anchor) = excerpt.anchor.code()
+            {
+                let position = code::location(anchor);
+                let quote = excerpt.anchor.quote().lines().next().unwrap_or_default();
+                let caption = [position.as_str(), &excerpt.comment, quote]
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                self.excerpts.append(&list_row(&caption));
+                continue;
+            }
             let (quote, comment, page) = match excerpt {
                 SavedExcerpt::Text(excerpt) => (excerpt.anchor.quote(), &excerpt.comment, None),
                 SavedExcerpt::Pdf(excerpt) => (
@@ -1127,6 +1162,22 @@ impl View {
         let Some(range) = selected_range(&self.reader.buffer(), open.text()) else {
             return;
         };
+        let code_lines = if code_workspace::supports_code(open.path()) {
+            let Some(lines) = CodeLineRange::covering(open.text(), range.clone()) else {
+                return;
+            };
+            Some(lines)
+        } else {
+            None
+        };
+        let hold = if code_lines.is_some() {
+            let Some(hold) = self.hold(open.path()) else {
+                return;
+            };
+            Some(hold)
+        } else {
+            None
+        };
         let Ok(request_id) = markdown::new_id() else {
             self.status.set_text("无法生成摘录编号。");
             return;
@@ -1135,19 +1186,33 @@ impl View {
         let original_comment = comment.clone();
         self.run(
             Job::Write,
-            None,
-            move |mut store, _| {
-                text_workspace::capture_selection(
-                    &mut store,
-                    space,
-                    &open,
-                    CaptureSelection {
-                        request_id: &request_id,
-                        range,
-                        comment: &comment,
-                        markdown_hint: None,
-                    },
-                )
+            hold,
+            move |mut store, cancel| {
+                if let Some(lines) = code_lines {
+                    code_workspace::capture_lines(
+                        &mut store,
+                        space,
+                        &open,
+                        CodeSelection {
+                            request_id: &request_id,
+                            lines,
+                            comment: &comment,
+                        },
+                        &cancel,
+                    )
+                } else {
+                    text_workspace::capture_selection(
+                        &mut store,
+                        space,
+                        &open,
+                        CaptureSelection {
+                            request_id: &request_id,
+                            range,
+                            comment: &comment,
+                            markdown_hint: None,
+                        },
+                    )
+                }
                 .map_err(error_text)?;
                 store
                     .excerpts(space, open.document_id())
@@ -1171,6 +1236,18 @@ impl View {
         let Some(hold) = self.hold_document(&document) else {
             return;
         };
+        if excerpt.anchor.code().is_some() {
+            self.run(
+                Job::Read,
+                Some(hold),
+                move |mut store, cancel| {
+                    code_workspace::reopen_excerpt(&mut store, space, &excerpt, &cancel)
+                        .map_err(error_text)
+                },
+                |view, reopened| view.display_reopened_code(reopened),
+            );
+            return;
+        }
         self.run(
             Job::Read,
             Some(hold),
@@ -1272,6 +1349,7 @@ impl Drop for View {
 pub(super) fn supports_source(name: &OsStr) -> bool {
     let path = Path::new(name);
     text_workspace::supports_text(path)
+        || code_workspace::supports_code(path)
         || pdf::supports(path)
         || image_workspace::supports_image(path)
         || media_workspace::supports_media(path)
