@@ -67,6 +67,15 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
         std::slice::from_ref(&text)
     );
     assert!(store.pdf_excerpts(space, &text_id).unwrap().is_empty());
+    assert_eq!(
+        store.locate_excerpt(&text.id).unwrap(),
+        Some(LocatedExcerpt {
+            space,
+            document: text_id,
+            path: PathBuf::from("/research/notes.md"),
+            excerpt: SavedExcerpt::Text(text.clone()),
+        })
+    );
 
     let mut document = observation(Path::new("article.pdf"), b"article-v1");
     document.notes_id = None;
@@ -100,10 +109,156 @@ fn migrates_existing_text_captures_and_persists_pdf_page_captures() {
 
     let store = Store::at(&data.0).unwrap();
     let saved = store.pdf_excerpts(space, &pdf_id).unwrap();
-    assert_eq!(saved, [pdf]);
+    assert_eq!(saved, std::slice::from_ref(&pdf));
     assert_eq!(saved[0].anchor.page_index(), 1);
     assert_eq!(saved[0].anchor.display_label(), Some("ii"));
     assert!(store.excerpts(space, &pdf_id).unwrap().is_empty());
+    assert_eq!(
+        store.locate_excerpt(&pdf.id).unwrap(),
+        Some(LocatedExcerpt {
+            space,
+            document: pdf_id,
+            path: PathBuf::from("/research/article.pdf"),
+            excerpt: SavedExcerpt::Pdf(pdf.clone()),
+        })
+    );
+}
+
+#[test]
+fn locates_excerpts_in_the_exact_owning_membership_and_captured_version() {
+    let mut store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let space = store.create_space("Research").unwrap();
+    let other = store.create_space("Other research").unwrap();
+    let root = Path::new("/research");
+    for member in [space, other] {
+        store.allow_root(member, root, b"authorized root").unwrap();
+    }
+    let source = Path::new("source.md");
+    let (document, first) = store
+        .register_file(space, observation(source, b"first"))
+        .unwrap();
+    let (_, second) = store
+        .register_file(other, observation(source, b"second"))
+        .unwrap();
+    let first_excerpt = Excerpt {
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        version: first,
+        anchor: TextAnchor::capture("Original text", 0..8).unwrap(),
+        comment: "First review".into(),
+    };
+    let second_excerpt = Excerpt {
+        id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        version: second,
+        anchor: TextAnchor::capture("Revised text", 0..7).unwrap(),
+        comment: "Another review".into(),
+    };
+    store.capture(space, &first_excerpt).unwrap();
+    store.capture(other, &second_excerpt).unwrap();
+    let current_path = b"/research/moved-\xff.md";
+    store
+        .0
+        .execute(
+            "UPDATE documents SET current_path=? WHERE id=?",
+            params![current_path.as_slice(), document],
+        )
+        .unwrap();
+    for (space, excerpt) in [(space, &first_excerpt), (other, &second_excerpt)] {
+        assert_eq!(
+            store.locate_excerpt(&excerpt.id).unwrap(),
+            Some(LocatedExcerpt {
+                space,
+                document: document.clone(),
+                path: decode_path(current_path.to_vec()),
+                excerpt: SavedExcerpt::Text(excerpt.clone()),
+            })
+        );
+        assert_eq!(
+            store
+                .version(excerpt.version)
+                .unwrap()
+                .unwrap()
+                .captured_path,
+            root.join(source)
+        );
+    }
+
+    store.remove_document(space, &document).unwrap();
+    assert!(store.locate_excerpt(&first_excerpt.id).unwrap().is_none());
+    assert_eq!(
+        store
+            .locate_excerpt(&second_excerpt.id)
+            .unwrap()
+            .unwrap()
+            .space,
+        other
+    );
+    assert!(matches!(
+        store.locate_excerpt("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(
+        store
+            .locate_excerpt("cccccccccccccccccccccccccccccccc")
+            .unwrap()
+            .is_none()
+    );
+
+    store
+        .0
+        .execute(
+            "UPDATE excerpts SET anchor_kind='pdf-page' WHERE id=?",
+            [&second_excerpt.id],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.locate_excerpt(&second_excerpt.id),
+        Err(StoreError::Anchor(_))
+    ));
+    store
+        .0
+        .execute(
+            "UPDATE excerpts SET anchor_kind='text', anchor_json=? WHERE id=?",
+            params![
+                r#"{"range":{"start":0,"end":9},"quote":"short","prefix":"","suffix":""}"#,
+                second_excerpt.id
+            ],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.locate_excerpt(&second_excerpt.id),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn profile_directory_witness_requires_private_directory_metadata() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let data = DataDirectory::new();
+    let profile = data.0.join("knowledge");
+    let first = private_profile_directory(&profile).unwrap();
+    assert_eq!(first.mode() & 0o777, 0o700);
+    Store::at(&profile).unwrap();
+    let current = fs::symlink_metadata(&profile).unwrap();
+    assert_eq!((first.dev(), first.ino()), (current.dev(), current.ino()));
+
+    let old = data.0.join("previous");
+    fs::rename(&profile, &old).unwrap();
+    symlink(&old, &profile).unwrap();
+    assert!(private_profile_directory(&profile).is_err());
+    assert!(Store::at(&profile).is_err());
+
+    fs::remove_file(&profile).unwrap();
+    let replacement = private_profile_directory(&profile).unwrap();
+    assert_ne!(
+        (first.dev(), first.ino()),
+        (replacement.dev(), replacement.ino())
+    );
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        private_profile_directory(&profile),
+        Err(StoreError::Invalid(_))
+    ));
 }
 
 #[test]

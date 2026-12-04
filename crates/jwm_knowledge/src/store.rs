@@ -146,6 +146,20 @@ pub struct ExcerptRecord<Anchor> {
 pub type Excerpt = ExcerptRecord<TextAnchor>;
 pub type PdfExcerpt = ExcerptRecord<PdfAnchor>;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SavedExcerpt {
+    Text(Excerpt),
+    Pdf(PdfExcerpt),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocatedExcerpt {
+    pub space: SpaceId,
+    pub document: String,
+    pub path: PathBuf,
+    pub excerpt: SavedExcerpt,
+}
+
 #[cfg(feature = "text-index")]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ReferenceTargets {
@@ -157,31 +171,21 @@ pub struct Store(Connection);
 
 impl Store {
     pub fn from_environment() -> Result<Self> {
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|path| path.join(".local/share"))
-            })
-            .ok_or(StoreError::Invalid("No absolute user data directory"))?;
-        Self::at(&data.join("jwm/knowledge"))
+        Self::at(&profile_directory_from_environment()?)
+    }
+
+    /// Identify the current private profile for same-session request routing.
+    /// Explicit callers can initialize the directory before a store is opened.
+    pub fn profile_witness_from_environment() -> Result<(u64, u64)> {
+        let metadata = private_profile_directory(&profile_directory_from_environment()?)?;
+        Ok((metadata.dev(), metadata.ino()))
     }
 
     pub fn at(directory: &Path) -> Result<Self> {
         use OpenFlags as Flags;
 
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
+        private_profile_directory(directory)?;
         let owner = unsafe { libc::geteuid() };
-        let metadata = fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
-            return Err(StoreError::Invalid("Knowledge directory must be private"));
-        }
         let path = directory.join("knowledge.sqlite");
         let file = OpenOptions::new()
             .write(true)
@@ -686,6 +690,74 @@ impl Store {
         self.excerpt_records(space, document, "pdf-page")
     }
 
+    /// Resolve the saved excerpt and the current path of its owning membership.
+    /// The caller still verifies source identity and version before using its anchor.
+    pub fn locate_excerpt(&self, id: &str) -> Result<Option<LocatedExcerpt>> {
+        if !valid_id(id) {
+            return Err(StoreError::Invalid("Invalid excerpt ID"));
+        }
+        let Some((space, document, path, version, kind, anchor, comment)) = self
+            .0
+            .query_row(
+                "SELECT e.space_id,d.id,d.current_path,e.version_id,e.anchor_kind,e.anchor_json,e.comment
+                 FROM excerpts e
+                 JOIN versions v ON v.id=e.version_id
+                 JOIN documents d ON d.id=v.document_id
+                 JOIN space_documents sd ON sd.space_id=e.space_id AND sd.document_id=d.id
+                 WHERE e.id=?",
+                [id],
+                |row| {
+                    Ok((
+                        SpaceId(row.get(0)?),
+                        row.get(1)?,
+                        decode_path(row.get(2)?),
+                        VersionId(row.get(3)?),
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        absolute_path(&path)?;
+        let excerpt = match kind.as_str() {
+            "text" => {
+                let anchor: TextAnchor = serde_json::from_str(&anchor)?;
+                if !anchor.is_valid() {
+                    return Err(StoreError::Invalid("Invalid saved text anchor"));
+                }
+                SavedExcerpt::Text(Excerpt {
+                    id: id.into(),
+                    version,
+                    anchor,
+                    comment,
+                })
+            }
+            "pdf-page" => {
+                let anchor: PdfAnchor = serde_json::from_str(&anchor)?;
+                if !anchor.is_valid() {
+                    return Err(StoreError::Invalid("Invalid saved PDF anchor"));
+                }
+                SavedExcerpt::Pdf(PdfExcerpt {
+                    id: id.into(),
+                    version,
+                    anchor,
+                    comment,
+                })
+            }
+            _ => return Err(StoreError::Invalid("Invalid saved anchor kind")),
+        };
+        Ok(Some(LocatedExcerpt {
+            space,
+            document,
+            path,
+            excerpt,
+        }))
+    }
+
     /// Resolve only the IDs available to a member of this space. The Notes
     /// ID is an alias and can differ from the knowledge document's ID.
     #[cfg(feature = "text-index")]
@@ -752,6 +824,33 @@ impl Store {
 
 const ADD_MEMBERSHIP: &str = "INSERT INTO memberships(space_id, collection_id, document_id)
                             VALUES (?, ?, ?) ON CONFLICT DO NOTHING";
+
+fn profile_directory_from_environment() -> Result<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/share"))
+        })
+        .ok_or(StoreError::Invalid("No absolute user data directory"))?;
+    Ok(data.join("jwm/knowledge"))
+}
+
+fn private_profile_directory(directory: &Path) -> Result<fs::Metadata> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let owner = unsafe { libc::geteuid() };
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(StoreError::Invalid("Knowledge directory must be private"));
+    }
+    Ok(metadata)
+}
 
 fn label(value: &str) -> Result<&str> {
     let value = value.trim();

@@ -30,9 +30,20 @@ pub fn valid_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Extracts a stable excerpt ID from its canonical URI.
+pub fn excerpt_id(uri: &str) -> Option<&str> {
+    uri.strip_prefix(EXCERPT_DESTINATION)
+        .filter(|id| valid_id(id))
+}
+
+/// Formats the canonical URI of a saved excerpt.
+pub fn excerpt_uri(id: &str) -> Option<String> {
+    valid_id(id).then(|| format!("{EXCERPT_DESTINATION}{id}"))
+}
+
 /// A durable excerpt reference with no filesystem path or database row number.
 pub fn excerpt_reference(id: &str) -> Option<String> {
-    valid_id(id).then(|| format!("[来源]({EXCERPT_DESTINATION}{id})"))
+    excerpt_uri(id).map(|uri| format!("[来源]({uri})"))
 }
 
 /// Read live inline excerpt citations and Notes wiki links in source order.
@@ -105,26 +116,28 @@ fn reference<'a>(
     source: &'a str,
     range: Range<usize>,
 ) -> Option<Link<'a>> {
-    let (kind, id, block_id) = match link_type {
-        LinkType::Inline => (
-            Kind::Excerpt,
-            destination.strip_prefix(EXCERPT_DESTINATION)?,
-            None,
-        ),
+    let (id, block_id) = match link_type {
+        LinkType::Inline => {
+            return Some(Link {
+                kind: Kind::Excerpt,
+                id: excerpt_id(destination)?,
+                block_id: None,
+                range,
+            });
+        }
         LinkType::WikiLink { .. } => {
             let syntax = source[range.clone()]
                 .strip_prefix(NOTE_SYNTAX)?
                 .strip_suffix("]]")?;
             let target = syntax.split_once('|').map_or(syntax, |(target, _)| target);
-            let (id, block_id) = target
+            target
                 .split_once('#')
-                .map_or((target, None), |(id, block_id)| (id, Some(block_id)));
-            (Kind::Note, id, block_id)
+                .map_or((target, None), |(id, block_id)| (id, Some(block_id)))
         }
         _ => return None,
     };
     (valid_id(id) && block_id.is_none_or(valid_id)).then_some(Link {
-        kind,
+        kind: Kind::Note,
         id,
         block_id,
         range,
@@ -229,5 +242,9 @@ mod tests {
         assert_eq!(&source[found[0].range.clone()], acceptable);
         assert_eq!(&source[found[1].range.clone()], excerpt);
         assert!(excerpt_reference(&upper).is_none());
+        let uri = excerpt_uri(ID).unwrap();
+        assert_eq!(excerpt_id(&uri), Some(ID));
+        assert!(excerpt_id(&format!("{uri}/elsewhere")).is_none());
+        assert!(excerpt_id(&uri.replace("jwm-knowledge:", "JWM-knowledge:")).is_none());
     }
 }
