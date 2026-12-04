@@ -46,12 +46,14 @@ struct Permit;
 
 impl Permit {
     fn acquire() -> Result<Self, PdfError> {
-        ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_ACTIVE).then_some(active + 1)
-            })
-            .map(|_| Self)
-            .map_err(|_| PdfError::Busy)
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update; preserve the bounded atomic update"
+        )]
+        let acquired = ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < MAX_ACTIVE).then_some(active + 1)
+        });
+        acquired.map(|_| Self).map_err(|_| PdfError::Busy)
     }
 }
 

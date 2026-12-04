@@ -235,12 +235,14 @@ struct ProbePermit;
 
 impl ProbePermit {
     fn acquire() -> Option<Self> {
-        PROBES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < 4).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self)
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update; preserve the bounded atomic update"
+        )]
+        let acquired = PROBES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 4).then_some(count + 1)
+        });
+        acquired.ok().map(|_| Self)
     }
 }
 

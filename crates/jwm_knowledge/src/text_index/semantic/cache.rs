@@ -209,14 +209,11 @@ pub(super) fn nearest(
         if bytes.len() != size_of_val(query) {
             return Err(SemanticError::InvalidCache);
         }
-        let similarity = bytes
-            .chunks_exact(4)
+        let (values, _) = bytes.as_chunks();
+        let similarity = values
+            .iter()
             .zip(query)
-            .map(|(value, query)| {
-                f64::from(f32::from_le_bytes(
-                    value.try_into().expect("four-byte vector element"),
-                )) * f64::from(*query)
-            })
+            .map(|(value, query)| f64::from(f32::from_le_bytes(*value)) * f64::from(*query))
             .sum::<f64>();
         if !similarity.is_finite() {
             return Err(SemanticError::InvalidCache);

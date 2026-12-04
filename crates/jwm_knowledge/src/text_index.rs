@@ -1298,7 +1298,7 @@ mod tests {
         let store = Store::at(&data).unwrap();
         assert_eq!(
             store.pending_index_refreshes(space).unwrap(),
-            [latest.clone()]
+            std::slice::from_ref(&latest)
         );
         assert!(matches!(
             index.run_index_refresh(&store, &first, &cancel).unwrap(),
@@ -1335,7 +1335,7 @@ mod tests {
         ));
         assert_eq!(
             store.pending_index_refreshes(space).unwrap(),
-            [latest.clone()]
+            std::slice::from_ref(&latest)
         );
         assert!(matches!(
             index.run_index_refresh(&store, &latest, &cancel).unwrap(),

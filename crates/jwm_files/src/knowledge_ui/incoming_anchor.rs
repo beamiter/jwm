@@ -178,18 +178,17 @@ fn reopen(
                 .map_err(error_text)?;
             match result.source.as_ref() {
                 Some(CodeSource::Workspace(source)) => verify_text_source(target, source)?,
-                Some(CodeSource::Git { path, .. }) => {
+                Some(CodeSource::Git { path, .. })
                     if !store
                         .version(excerpt.version)
                         .map_err(error_text)?
                         .is_some_and(|version| {
                             version.document_id == target.document && &version.captured_path == path
-                        })
-                    {
-                        return Err(CHANGED.into());
-                    }
+                        }) =>
+                {
+                    return Err(CHANGED.into());
                 }
-                None => {}
+                Some(CodeSource::Git { .. }) | None => {}
             }
             Reopened::Code(result)
         }

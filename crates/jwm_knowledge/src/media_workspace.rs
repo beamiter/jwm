@@ -680,7 +680,7 @@ mod tests {
         let store = Store::at(&fixture.profile).unwrap();
         assert_eq!(
             store.media_excerpts(space, &document).unwrap(),
-            [excerpt.clone()]
+            std::slice::from_ref(&excerpt)
         );
         assert!(store.media_excerpts(other, &document).unwrap().is_empty());
         assert!(matches!(
@@ -778,7 +778,7 @@ mod tests {
         }
         assert_eq!(
             store.media_excerpts(space, open.document_id()).unwrap(),
-            [excerpt.clone()]
+            std::slice::from_ref(&excerpt)
         );
         store.revoke_root(space, &fixture.root).unwrap();
         assert!(matches!(

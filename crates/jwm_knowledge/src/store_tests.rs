@@ -212,7 +212,7 @@ fn schema_five_retains_existing_images_when_media_anchors_are_added() {
     let mut store = Store::at(&data.0).unwrap();
     assert_eq!(
         store.image_excerpts(space, &image_id).unwrap(),
-        [image.clone()]
+        std::slice::from_ref(&image)
     );
     assert_eq!(
         store

@@ -333,10 +333,14 @@ struct Permit;
 
 impl Permit {
     fn acquire() -> Result<Self> {
-        ACTIVE_SCANS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < 2).then_some(active + 1)
-            })
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update; preserve the bounded atomic update"
+        )]
+        let acquired = ACTIVE_SCANS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < 2).then_some(active + 1)
+        });
+        acquired
             .map(|_| Self)
             .map_err(|_| "Content indexing workers are busy".into())
     }
