@@ -1,0 +1,17 @@
+[package]
+name = "jwm_pdf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jwm_content_core = { path = "../jwm_content_core" }
+libc = "0.2"
+roxmltree = "=0.21.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+png = "=0.18.1"

@@ -32,6 +32,7 @@ on:
       - 'scripts/test-shared-image-disk-cache.py'
       - 'crates/jwm_markdown/**'
       - 'crates/jwm_knowledge/**'
+      - 'crates/jwm_pdf/**'
   push:
     branches: [master, ci/rust-preflight]
     # Both integration refs require a receipt for every candidate SHA.
@@ -79,8 +80,8 @@ jobs:
         with:
           toolchain: '1.92.0'
           components: rustfmt, clippy
-      - name: Install the native JPEG development library
-        run: bash scripts/ci-install-deps.sh libjpeg-dev
+      - name: Install image and PDF worker dependencies
+        run: bash scripts/ci-install-deps.sh libjpeg-dev poppler-utils
       - name: Exercise the shared bounded image decoder and cache
         run: |
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
@@ -109,6 +110,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge
           cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
 
       - name: Check the isolated durable operation service
@@ -158,7 +160,7 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_markdown
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils
       - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
         run: |
