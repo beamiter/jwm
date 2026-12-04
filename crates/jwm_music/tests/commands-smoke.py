@@ -9,6 +9,7 @@ import time
 
 import pyatspi
 from gi.repository import Gio, GLib
+from gtk_controls import activate_button, slider_labeled
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
@@ -79,8 +80,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
         raise AssertionError("Effects state not observed\n" + log.read() + "\n" + str([(node.getRoleName(), node.name, node.description) for node in nodes()]))
 
     def button(name):
-        node = wait(lambda: next((node for node in nodes() if node.name == name and node.getRoleName() in ("push button", "toggle button", "radio button", "check box")), None))
-        assert node.queryAction().doAction(0)
+        activate_button(name, nodes, wait, process.pid)
 
     def status_contains(text):
         return any(node.getRoleName() == "label" and text in node.name for node in nodes())
@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
         palette("Show audio effects")
         key("Return")
         sliders = wait(lambda: [node for node in nodes() if node.getRoleName() == "slider" and node.queryValue().minimumValue == -24 and node.queryValue().maximumValue == 12])
-        bass = next(node for node in sliders if node.description == "Bass (100 Hz)")
+        bass = wait(lambda: slider_labeled(sliders, "Bass (100 Hz)"))
         bass.queryValue().currentValue = 6.0
         wait(lambda: bass.queryValue().currentValue == 6.0)
         key("Escape")
@@ -138,7 +138,15 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
         key("Escape")
         palette("Search music library")
         key("Return")
-        wait(lambda: any(node.getRoleName() in ("text", "entry") and node.getState().contains(pyatspi.STATE_FOCUSED) for node in nodes()))
+        wait(lambda: not any(node.getRoleName() == "dialog" for node in nodes()))
+        # With no window manager, restore the X11 window focus after closing the
+        # palette. The command must still choose the receiving GTK widget.
+        subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True)
+        wait(lambda: any(
+            node.getRoleName() == "entry" and node.name == "Search music"
+            and node.getState().contains(pyatspi.STATE_FOCUSED)
+            for node in nodes()
+        ))
         call("org.mpris.MediaPlayer2", "Quit")
         assert process.wait(timeout=8) == 0
         print("PASS Music Ctrl+K typed keyword search, Return transport/effects actions, Escape cancellation, and library focus")

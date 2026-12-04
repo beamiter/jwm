@@ -9,6 +9,7 @@ import time
 
 import pyatspi
 from gi.repository import Gio, GLib
+from gtk_controls import activate_button, slider_labeled
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
@@ -79,8 +80,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-effects-") as temporary:
         raise AssertionError("Effects state not observed\n" + log.read() + "\n" + str([(node.getRoleName(), node.name, node.description) for node in nodes()]))
 
     def button(name):
-        node = wait(lambda: next((node for node in nodes() if node.name == name and node.getRoleName() in ("push button", "toggle button", "radio button", "check box")), None))
-        assert node.queryAction().doAction(0)
+        activate_button(name, nodes, wait, process.pid)
 
     def status_contains(text):
         return any(node.getRoleName() == "label" and text in node.name for node in nodes())
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-effects-") as temporary:
         choose_mode(1)
         wait(lambda: status_contains("Track gain -6.0 dB"))
         call("org.freedesktop.DBus.Properties", "Set", GLib.Variant("(ssv)", (player, "Volume", GLib.Variant("d", 0.4))))
-        bass = next(node for node in sliders if node.description == "Bass (100 Hz)")
+        bass = wait(lambda: slider_labeled(sliders, "Bass (100 Hz)"))
         bass.queryValue().currentValue = 6.0
         wait(lambda: bass.queryValue().currentValue == 6.0)
         assert abs(prop("Volume") - 0.4) < 0.001
