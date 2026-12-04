@@ -230,6 +230,10 @@ pub struct EvidenceLocator {
 }
 
 impl EvidenceLocator {
+    pub fn root_path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.root_path))
+    }
+
     pub fn relative_path(&self) -> &Path {
         Path::new(OsStr::from_bytes(&self.relative))
     }
@@ -248,11 +252,15 @@ impl EvidenceLocator {
             && self.revision.len() == 56
             && self.part.page() != Some(0)
             && range.end <= TEXT_BODY_INDEX_BYTES
-            && range.end.checked_sub(range.start).is_some_and(|len| (1..=CHUNK_BYTES).contains(&len))
+            && range
+                .end
+                .checked_sub(range.start)
+                .is_some_and(|len| (1..=CHUNK_BYTES).contains(&len))
             && !self.relative.is_empty()
-            && self.relative.split(|byte| *byte == b'/').all(|part| {
-                !matches!(part, b"" | b"." | b"..") && !part.contains(&0)
-            })
+            && self
+                .relative
+                .split(|byte| *byte == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b"..") && !part.contains(&0))
     }
 }
 
@@ -610,15 +618,29 @@ impl<'a> SemanticIndex<'a> {
         if locator.space != space.cache_key() || locator.authorization != authorization {
             return Err(TextIndexError::RootNotAuthorized);
         }
-        let root = roots.into_iter().find(|root| {
-            root.path.as_os_str().as_bytes() == locator.root_path && root.identity == locator.root_identity
-        }).ok_or(TextIndexError::RootNotAuthorized)?;
+        let root = roots
+            .into_iter()
+            .find(|root| {
+                root.path.as_os_str().as_bytes() == locator.root_path
+                    && root.identity == locator.root_identity
+            })
+            .ok_or(TextIndexError::RootNotAuthorized)?;
         let generation = self.0.root_generation(&root, None)?;
-        let scope = generation.scope.as_ref().filter(|scope| scope.is_indexed()).ok_or(TextIndexError::NotIndexed)?;
-        let catalog = self.0.existing_catalog(&root)?.ok_or(TextIndexError::NotIndexed)?;
-        let hit = catalog.research_hit_at(scope, locator.relative_path())?
-            .filter(|hit| hit.version_key().as_slice() == locator.version_key()
-                && (hit.kind == Kind::Pdf) == locator.part.page().is_some())
+        let scope = generation
+            .scope
+            .as_ref()
+            .filter(|scope| scope.is_indexed())
+            .ok_or(TextIndexError::NotIndexed)?;
+        let catalog = self
+            .0
+            .existing_catalog(&root)?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let hit = catalog
+            .research_hit_at(scope, locator.relative_path())?
+            .filter(|hit| {
+                hit.version_key().as_slice() == locator.version_key()
+                    && (hit.kind == Kind::Pdf) == locator.part.page().is_some()
+            })
             .ok_or(TextIndexError::HitExpired)?;
         let evidence = SemanticEvidence {
             hit: TextHit { space, root, hit },
@@ -646,16 +668,30 @@ impl<'a> SemanticIndex<'a> {
         for (page, text) in &parts {
             collect_passages(&mut passages, *page, text, MAX_DOCUMENT_CHUNKS);
         }
-        let best = passages.into_iter().enumerate().max_by_key(|(index, passage)| {
-            let text = passage.text.to_lowercase();
-            (terms.iter().filter(|term| text.contains(term.as_str())).count(), std::cmp::Reverse(*index))
-        });
+        let best = passages
+            .into_iter()
+            .enumerate()
+            .max_by_key(|(index, passage)| {
+                let text = passage.text.to_lowercase();
+                (
+                    terms
+                        .iter()
+                        .filter(|term| text.contains(term.as_str()))
+                        .count(),
+                    std::cmp::Reverse(*index),
+                )
+            });
         Ok(best.map(|(_, passage)| SemanticEvidence {
             hit: hit.clone(),
             part: if passage.page == 0 {
-                SemanticPart::Text { byte_range: passage.range }
+                SemanticPart::Text {
+                    byte_range: passage.range,
+                }
             } else {
-                SemanticPart::Pdf { page: passage.page, byte_range: passage.range }
+                SemanticPart::Pdf {
+                    page: passage.page,
+                    byte_range: passage.range,
+                }
             },
         }))
     }

@@ -9,6 +9,8 @@ pub mod media_anchors;
 pub mod notes_member;
 pub mod pdf_anchors;
 
+#[cfg(all(target_os = "linux", feature = "semantic-index"))]
+pub mod answer;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub mod code_workspace;
 #[cfg(all(target_os = "linux", feature = "image-reader"))]

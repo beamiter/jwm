@@ -749,6 +749,10 @@ fn observe_root(root: &Root) -> Result<(DirectoryHandle, IndexRoot)> {
     Ok((held, index_root))
 }
 
+// Test fixtures share the process-wide content-index worker budget.
+#[cfg(test)]
+pub(crate) static INDEX_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,9 +761,6 @@ mod tests {
         text_workspace::{CaptureSelection, attach_root, capture_selection, register_text},
     };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-
-    // Test fixtures share the process-wide content-index worker budget.
-    static INDEX_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct Fixture(PathBuf);
 
