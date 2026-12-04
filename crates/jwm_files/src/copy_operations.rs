@@ -5,14 +5,15 @@ use jwm_file_core::{
     DirectoryHandle, DurableCopyEvidence, open_files_operation_state_root,
 };
 use jwm_file_ops::{
-    CancellationOrigin, JournaledMutation, LocalCopyError, LocalCopyFilesystemOutcome,
+    CancellationOrigin, EffectState, JournaledMutation, LocalCopyError, LocalCopyFilesystemOutcome,
     LocalCopyJournalPaths, LocalCopyOutcome, LocalCopyRequest, LocalCopyReview,
     MutationAdmissionError, MutationCheckpoint, MutationExecution, NamespaceOutput,
-    NamespaceReview, OperationId, OperationIntent, OperationRecord, OperationService,
-    OperationState, OperationStore, PreparedRecovery, PreparedReversal, RecentReversal,
-    RecoveryApplied, ReversalApplied, ReversalDirection, ReversibleMutationResult,
+    NamespaceReview, OperationId, OperationIntent, OperationKind, OperationRecord,
+    OperationService, OperationState, OperationStore, PreparedRecovery, PreparedReversal,
+    RecentReversal, RecoveryApplied, ReversalApplied, ReversalDirection, ReversibleMutationResult,
     TerminalRetention,
 };
+use jwm_knowledge::store::{SourceMove, Store, StoreError};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -50,6 +51,39 @@ impl CopyFailure {
             Self::Unavailable(message) | Self::NeedsReview(message) => message,
         }
     }
+}
+
+fn apply_knowledge_receipt(
+    store: &mut Store,
+    record: &OperationRecord,
+) -> Result<bool, StoreError> {
+    if record.state != OperationState::Completed
+        || record.effect != EffectState::Confirmed
+        || !matches!(
+            record.intent.kind,
+            OperationKind::Move | OperationKind::Rename
+        )
+    {
+        return Ok(false);
+    }
+    let ([source], Some(destination), Some(output), Some(proof)) = (
+        record.intent.sources.as_slice(),
+        &record.intent.destination,
+        &record.namespace_output,
+        record.reversal_evidence,
+    ) else {
+        return Ok(false);
+    };
+    if source.identity != output.identity || proof.output.metadata.file != output.identity {
+        return Ok(false);
+    }
+    store.retarget_moved_source(SourceMove {
+        previous: &source.path,
+        current: &destination.directory.path.join(&output.name),
+        previous_parent: proof.original_parent,
+        current_parent: destination.directory.identity,
+        output: proof.output,
+    })
 }
 
 impl Client {
@@ -133,6 +167,20 @@ impl Client {
             service.list(after, limit)
         };
         result.map_err(|error| error.to_string())
+    }
+
+    /// Knowledge follows exact confirmed renames without changing Files' result.
+    pub(super) fn retarget_knowledge(&self, id: OperationId) {
+        let Ok(Some(mut store)) = Store::existing_from_environment() else {
+            return;
+        };
+        let Ok(Some(reader)) = self.reader() else {
+            return;
+        };
+        let Ok(Some(record)) = reader.get(id) else {
+            return;
+        };
+        let _ = apply_knowledge_receipt(&mut store, &record);
     }
 
     pub(super) fn review(&self, id: OperationId) -> Result<LocalCopyReview, String> {

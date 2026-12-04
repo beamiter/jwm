@@ -241,6 +241,9 @@ pub struct Store(Connection);
 mod rename;
 pub(crate) use rename::RenameBinding;
 
+mod source_move;
+pub use source_move::SourceMove;
+
 mod export;
 pub use export::{ExportSummary, NotebookExportSummary, export_notebook};
 
@@ -276,18 +279,36 @@ impl Store {
     }
 
     pub fn at(directory: &Path) -> Result<Self> {
-        use OpenFlags as Flags;
-
         private_profile_directory(directory)?;
-        let owner = unsafe { libc::geteuid() };
         let path = directory.join("knowledge.sqlite");
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
+        let file = database_options().create(true).mode(0o600).open(&path)?;
+        Self::open_private_database(&path, file, false)?.ok_or(StoreError::SourceChanged)
+    }
+
+    /// Access a profile from a Files operation that did not opt into Knowledge.
+    pub fn existing_from_environment() -> Result<Option<Self>> {
+        Self::open_existing(&profile_directory_from_environment()?)
+    }
+
+    fn open_existing(directory: &Path) -> Result<Option<Self>> {
+        match check_private_profile_directory(directory) {
+            Ok(_) => {}
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let path = directory.join("knowledge.sqlite");
+        let file = match database_options().open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Self::open_private_database(&path, file, true)
+    }
+
+    fn open_private_database(path: &Path, file: fs::File, existing: bool) -> Result<Option<Self>> {
+        let owner = unsafe { libc::geteuid() };
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.uid() != owner
@@ -296,11 +317,21 @@ impl Store {
         {
             return Err(StoreError::Invalid("Knowledge database must be private"));
         }
+        if existing && metadata.len() == 0 {
+            return Ok(None);
+        }
         let connection = Connection::open_with_flags(
             path,
-            Flags::SQLITE_OPEN_READ_WRITE | Flags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        Self::initialize(connection)
+        if existing {
+            let application = connection
+                .pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?;
+            if application != APPLICATION_ID {
+                return Err(StoreError::Invalid("File is not a JWM knowledge database"));
+            }
+        }
+        Self::initialize(connection).map(Some)
     }
 
     fn initialize(mut connection: Connection) -> Result<Self> {
@@ -1070,12 +1101,25 @@ fn private_profile_directory(directory: &Path) -> Result<fs::Metadata> {
         .recursive(true)
         .mode(0o700)
         .create(directory)?;
+    check_private_profile_directory(directory)
+}
+
+fn check_private_profile_directory(directory: &Path) -> Result<fs::Metadata> {
     let owner = unsafe { libc::geteuid() };
     let metadata = fs::symlink_metadata(directory)?;
     if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
         return Err(StoreError::Invalid("Knowledge directory must be private"));
     }
     Ok(metadata)
+}
+
+fn database_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options
 }
 
 fn label(value: &str) -> Result<&str> {

@@ -744,7 +744,9 @@ impl Mutation {
             }
             Self::NewFile => create_node(operations, parent, path, name, CreatedNodeKind::File),
             Self::Rename {
-                source, identity, ..
+                source,
+                identity,
+                kind,
             } => {
                 let intent = rename_undo_ui::intent_for(parent, source, *identity, name)?;
                 let execution = rename_undo_ui::journal_forward(
@@ -767,11 +769,19 @@ impl Mutation {
                     },
                 )?;
                 match execution.result {
-                    Ok(receipt) => Ok(MutationOutcome::Rename {
-                        receipt,
-                        notice: execution.notice,
-                        operation: execution.id,
-                    }),
+                    Ok(receipt) => {
+                        if *kind == FileKind::Regular
+                            && receipt.is_some()
+                            && execution.notice.is_none()
+                        {
+                            operations.retarget_knowledge(execution.id);
+                        }
+                        Ok(MutationOutcome::Rename {
+                            receipt,
+                            notice: execution.notice,
+                            operation: execution.id,
+                        })
+                    }
                     Err(error) => {
                         let mut message = format_rename_error(error);
                         if let Some(notice) = execution.notice {

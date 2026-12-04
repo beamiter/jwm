@@ -1641,6 +1641,11 @@ fn move_selected_item(
                     result.id.0, result.execution.detail,
                 ));
             }
+            if kind == FileKind::Regular
+                && matches!(&result.execution.value, BatchStatus::PublishedMove { staging_remains: None, entry } if entry.identity == source.identity)
+            {
+                operations.retarget_knowledge(result.id);
+            }
             match result.execution.value {
                 BatchStatus::Uncertain(detail) => {
                     BatchStatus::Uncertain(format!("操作 #{}：{detail}", result.id.0))
