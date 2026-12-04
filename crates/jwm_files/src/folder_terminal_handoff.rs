@@ -1,13 +1,23 @@
 //! Launch a terminal from Files with a held native directory, never a shell command string.
 use crate::Shared;
 use gtk4::{gio, glib, prelude::*};
+use jwm_content_core::FileVersion;
 use jwm_file_core::{FileIdentity, TerminalChildSetup, TerminalHandoff, TerminalLocator};
+use jwm_knowledge::{local_source, notes_member::NotesMemberVersion, text_workspace::NotesLaunch};
 use std::{
     cell::Cell,
     ffi::{OsStr, OsString},
+    fmt::Write as _,
     fs, io,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
+    path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
     time::Duration,
@@ -21,10 +31,17 @@ struct Launcher {
     safe_path: OsString,
 }
 
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     path.is_absolute()
         && fs::metadata(path)
             .is_ok_and(|stat| stat.is_file() && stat.permissions().mode() & 0o111 != 0)
+}
+
+pub(super) fn find_executable(configured_path: &OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(configured_path)
+        .filter(|path| path.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| executable(path))
 }
 
 fn pick_launcher(configured_path: &OsStr) -> io::Result<Launcher> {
@@ -51,7 +68,13 @@ fn pick_launcher(configured_path: &OsStr) -> io::Result<Launcher> {
     ))
 }
 
-fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> io::Result<Child> {
+fn spawn_launcher(
+    launcher: &Launcher,
+    helper: &Path,
+    pin: &TerminalHandoff,
+    payload: &[String],
+    configure: impl FnOnce(&mut Command),
+) -> io::Result<Child> {
     let locator = pin.locator();
     let args = [
         locator.owner.to_string(),
@@ -69,9 +92,15 @@ fn spawn_launcher(launcher: &Launcher, helper: &Path, pin: &TerminalHandoff) -> 
     if launcher.needs_execute_flag {
         command.arg("-e");
     }
+    configure(&mut command);
     // The desktop terminal only sees a trusted absolute executable and
-    // numeric arguments, never a folder pathname it can re-resolve.
-    command.arg(helper).arg(CHILD_FLAG).args(args).spawn()
+    // encoded arguments. The helper decodes the paths after terminal startup.
+    command
+        .arg(helper)
+        .arg(CHILD_FLAG)
+        .args(args)
+        .args(payload)
+        .spawn()
 }
 
 fn bad_request() -> io::Error {
@@ -111,21 +140,181 @@ fn configured_shell() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+fn encode_path(path: &Path) -> String {
+    let bytes = path.as_os_str().as_bytes();
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    encoded
+}
+
+fn decode_path(value: &OsStr) -> io::Result<PathBuf> {
+    let text = value.to_str().ok_or_else(bad_request)?;
+    if text.is_empty()
+        || !text.len().is_multiple_of(2)
+        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(bad_request());
+    }
+    let mut raw = Vec::with_capacity(text.len() / 2);
+    for offset in (0..text.len()).step_by(2) {
+        let byte = u8::from_str_radix(&text[offset..offset + 2], 16).map_err(|_| bad_request())?;
+        if byte == 0 {
+            return Err(bad_request());
+        }
+        raw.push(byte);
+    }
+    let path = PathBuf::from(OsString::from_vec(raw));
+    if !path.is_absolute() {
+        return Err(bad_request());
+    }
+    Ok(path)
+}
+
+/// Verify an editor member under the held root before the terminal helper execs.
+/// Vim uses the held parent as cwd and owns normal editing after handoff.
+fn vim_member(
+    held_root: &Path,
+    root: &Path,
+    file: &Path,
+    verification: NotesMemberVersion,
+) -> io::Result<(fs::File, OsString)> {
+    let changed = || io::Error::other("the selected notebook or text revision has changed");
+    let observed = local_source::root_identity(root).map_err(io::Error::other)?;
+    if (observed.device, observed.inode) != verification.root
+        || FileVersion::from(&fs::metadata(held_root)?).identity() != verification.root
+        || !jwm_knowledge::text_workspace::supports_text(file)
+    {
+        return Err(changed());
+    }
+    let relative = file.strip_prefix(root).map_err(|_| bad_request())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(bad_request());
+    }
+    let name = relative.file_name().ok_or_else(bad_request)?.to_owned();
+    let mut parent = fs::File::open(held_root)?;
+    for part in relative.parent().ok_or_else(bad_request)?.components() {
+        parent = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(
+                PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+                    .join(part.as_os_str()),
+            )?;
+    }
+    let anchored = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(&name);
+    for observed in [fs::symlink_metadata(anchored)?, fs::symlink_metadata(file)?] {
+        if !observed.is_file()
+            || FileVersion::from(&observed).cache_key_bytes() != verification.file
+        {
+            return Err(changed());
+        }
+    }
+    Ok((parent, name))
+}
+
+pub(super) fn launch_vim(
+    handoff: NotesLaunch,
+    configure: impl FnOnce(&mut Command) + Send + 'static,
+) -> io::Result<()> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("jwm-files-vim-launch".into())
+        .spawn(move || {
+            let launch = (|| {
+                let search = std::env::var_os("PATH").unwrap_or_default();
+                let vim = find_executable(&search, "vim")
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Vim 程序。"))?;
+                let launcher = pick_launcher(&search)?;
+                let (device, inode) = handoff.verification.root;
+                let pin = TerminalHandoff::new(&handoff.root, FileIdentity { device, inode })?;
+                let payload = [
+                    "vim".to_owned(),
+                    encode_path(&vim),
+                    encode_path(&handoff.root),
+                    encode_path(&handoff.file),
+                    handoff.verification.encode(),
+                ];
+                let child = spawn_launcher(
+                    &launcher,
+                    &std::env::current_exe()?,
+                    &pin,
+                    &payload,
+                    configure,
+                )?;
+                Ok::<_, io::Error>((pin, child))
+            })();
+            match launch {
+                Ok((pin, mut child)) => {
+                    let result = pin.wait_for_child(Duration::from_secs(8)).map_err(|error| {
+                        io::Error::other(format!("Vim 启动未确认，文件版本可能已变更：{error}"))
+                    });
+                    let _ = send.send(result);
+                    let _ = child.wait();
+                }
+                Err(error) => {
+                    let _ = send.send(Err(error));
+                }
+            }
+        })?;
+    receive.recv().map_err(io::Error::other)?
+}
+
 /// Recognize before GTK/display initialization so this can be a terminal's child.
 pub(super) fn run_if_child() -> Option<glib::ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next()?.as_os_str() != CHILD_FLAG {
         return None;
     }
-    let args: Vec<_> = arguments.take(6).collect();
+    let args: Vec<_> = arguments.take(11).collect();
     let result = (|| -> io::Result<()> {
-        let setup = TerminalChildSetup::reopen(parse_locator(&args)?)?;
-        // Replace the helper itself: no wrapper keeps handling terminal
-        // signals or stands between the interactive shell and job control.
-        setup.prepared()?;
-        let error = Command::new(configured_shell())
-            .current_dir(setup.process_cwd())
-            .exec();
+        let (locator, payload) = args.split_at_checked(5).ok_or_else(bad_request)?;
+        let setup = TerminalChildSetup::reopen(parse_locator(locator)?)?;
+        // Replace the helper itself so the interactive program owns job control.
+        let error = match payload {
+            [] => {
+                setup.prepared()?;
+                Command::new(configured_shell())
+                    .current_dir(setup.process_cwd())
+                    .exec()
+            }
+            [mode, program, root, file, version] if mode == "vim" => {
+                let selected = (|| {
+                    let program = decode_path(program)?;
+                    if program.file_name() != Some(OsStr::new("vim")) || !executable(&program) {
+                        return Err(bad_request());
+                    }
+                    let root = decode_path(root)?;
+                    let file = decode_path(file)?;
+                    let verification = version
+                        .to_str()
+                        .and_then(NotesMemberVersion::decode)
+                        .ok_or_else(bad_request)?;
+                    let (parent, name) =
+                        vim_member(&setup.process_cwd(), &root, &file, verification)?;
+                    Ok::<_, io::Error>((program, parent, name))
+                })();
+                let (program, parent, name) = match selected {
+                    Ok(selected) => selected,
+                    Err(error) => {
+                        setup.reject_exec();
+                        return Err(error);
+                    }
+                };
+                setup.prepared()?;
+                Command::new(program)
+                    .current_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+                    .arg("--")
+                    .arg(name)
+                    .exec()
+            }
+            _ => return Err(bad_request()),
+        };
         setup.reject_exec();
         Err(error)
     })();
@@ -172,7 +361,8 @@ pub(super) fn install(window: &gtk4::ApplicationWindow, state: &Shared, status: 
                     let search = std::env::var_os("PATH").unwrap_or_default();
                     let launcher = pick_launcher(&search)?;
                     let pin = TerminalHandoff::new(&chosen, identity)?;
-                    let child = spawn_launcher(&launcher, &std::env::current_exe()?, &pin)?;
+                    let child =
+                        spawn_launcher(&launcher, &std::env::current_exe()?, &pin, &[], |_| {})?;
                     Ok::<_, io::Error>((pin, child))
                 })();
                 match launch {
@@ -212,4 +402,53 @@ pub(super) fn install(window: &gtk4::ApplicationWindow, state: &Shared, status: 
         });
     });
     window.add_action(&action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vim_member_rechecks_revision_under_held_parent_before_exec() {
+        let parent = std::env::temp_dir().join(format!(
+            "jwm-files-vim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = parent.join("source");
+        let nested = root.join("notes");
+        fs::create_dir_all(&nested).unwrap();
+        let name = OsString::from_vec(b"--- literal '%\x80.md".to_vec());
+        let file = nested.join(&name);
+        fs::write(&file, "original revision").unwrap();
+        let version = NotesMemberVersion {
+            root: FileVersion::from(&fs::metadata(&root).unwrap()).identity(),
+            file: FileVersion::from(&fs::metadata(&file).unwrap()).cache_key_bytes(),
+        };
+        let root_fd = fs::File::open(&root).unwrap();
+        let held = PathBuf::from(format!("/proc/self/fd/{}", root_fd.as_raw_fd()));
+        assert_eq!(decode_path(OsStr::new(&encode_path(&file))).unwrap(), file);
+        assert!(decode_path(OsStr::new("2f00")).is_err());
+        assert!(decode_path(OsStr::new("6162")).is_err());
+
+        let (pinned, leaf) = vim_member(&held, &root, &file, version).unwrap();
+        assert_eq!(leaf, name);
+        assert_eq!(
+            FileVersion::from(&pinned.metadata().unwrap()).identity(),
+            FileVersion::from(&fs::metadata(&nested).unwrap()).identity()
+        );
+        fs::write(&file, "same inode, changed revision with different length").unwrap();
+        assert!(vim_member(&held, &root, &file, version).is_err());
+        let updated = NotesMemberVersion {
+            root: FileVersion::from(&fs::metadata(&root).unwrap()).identity(),
+            file: FileVersion::from(&fs::metadata(&file).unwrap()).cache_key_bytes(),
+        };
+        fs::rename(&nested, root.join("original")).unwrap();
+        std::os::unix::fs::symlink("original", &nested).unwrap();
+        assert!(vim_member(&held, &root, &file, updated).is_err());
+        fs::remove_dir_all(&parent).unwrap();
+    }
 }

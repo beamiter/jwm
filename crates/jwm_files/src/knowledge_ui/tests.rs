@@ -41,6 +41,182 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
 
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
+fn native_text_knowledge_hands_off_verified_notes_member() {
+    use std::{
+        ffi::OsString,
+        os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::PermissionsExt,
+        },
+    };
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    assert!(matches!(
+        std::env::var("GDK_BACKEND").as_deref(),
+        Ok("x11" | "wayland")
+    ));
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-editor-acceptance-{}", std::process::id()));
+    let source = fixture.join("notebook");
+    fs::create_dir_all(&source).unwrap();
+    let name = OsString::from_vec(b"--- raw%\x80.md".to_vec());
+    let file = source.join(&name);
+    let original = "# Original\n\nRead this exact revision.\n";
+    fs::write(&file, original).unwrap();
+    let program = fixture.join("jwm-notes");
+    let receipt = fixture.join("receipt");
+    fs::write(
+        &program,
+        r#"#!/usr/bin/python3
+import os
+import sys
+
+values = sys.argv[1:] + [
+    os.environ.get("DISPLAY", ""),
+    os.environ.get("WAYLAND_DISPLAY", ""),
+    os.environ.get("WAYLAND_SOCKET", ""),
+    os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+]
+location = os.path.join(os.path.dirname(sys.argv[0]), "receipt")
+with open(location + ".new", "wb") as stream:
+    stream.write(b'\0'.join(map(os.fsencode, values)))
+os.rename(location + ".new", location)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    notes::TEST_NOTES_PROGRAM.with(|path| path.replace(Some(program)));
+
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Editor acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let registered = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new(&name),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let expected =
+        text_workspace::prepare_notes_launch(&store, &registered, &Cancellation::default())
+            .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.EditorHandoffAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let root = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let launch: gtk::Button = named("jwm-knowledge-edit-notes").downcast().unwrap();
+    let vim: gtk::Button = named("jwm-knowledge-edit-vim").downcast().unwrap();
+    let reread: gtk::Button = named("jwm-knowledge-reread-text").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let shown_text = || {
+        let buffer = reader.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+    };
+    let display = gtk::prelude::WidgetExt::display(&window);
+    let check_receipt = |expected: &text_workspace::NotesLaunch| {
+        let raw = fs::read(&receipt).unwrap();
+        let fields: Vec<_> = raw.split(|byte| *byte == 0).collect();
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[0], b"--notebook");
+        assert_eq!(fields[1], source.as_os_str().as_bytes());
+        assert_eq!(fields[2], b"--expect-member");
+        assert_eq!(fields[3], expected.verification.encode().as_bytes(),);
+        assert_eq!(fields[4], b"--");
+        assert_eq!(fields[5], file.as_os_str().as_bytes());
+        let expected_display = display.name();
+        if display.type_().name() == "GdkX11Display" {
+            assert_eq!(fields[6], expected_display.as_bytes());
+            assert!(fields[7].is_empty());
+        } else {
+            assert!(fields[6].is_empty());
+            assert_eq!(fields[7], expected_display.as_bytes());
+        }
+        assert!(fields[8].is_empty());
+        assert_eq!(
+            fields[9],
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                .unwrap_or_default()
+                .as_bytes()
+        );
+        fs::remove_file(&receipt).unwrap();
+    };
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(0).is_some() && documents.is_sensitive(),
+        "registered note appears in the knowledge catalog",
+    );
+    assert!(!launch.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || shown_text() == original && launch.is_mapped() && launch.is_sensitive(),
+        "reading the registered note enables both editor actions",
+    );
+    assert!(vim.is_mapped() && vim.is_sensitive());
+    launch.emit_clicked();
+    until(
+        || receipt.exists() && launch.is_sensitive(),
+        "Notes receives the raw, version-bound launch request",
+    );
+    check_receipt(&expected);
+
+    let revised = "# Edited\n\nLonger text in the current revision.\n";
+    fs::write(&file, revised).unwrap();
+    launch.emit_clicked();
+    until(
+        || status.text().contains("请重新打开资料后再编辑") && launch.is_sensitive(),
+        "an edited source cannot launch from the stale reader",
+    );
+    assert!(!receipt.exists());
+    assert_eq!(shown_text(), original);
+    reread.emit_clicked();
+    until(
+        || shown_text() == revised && launch.is_sensitive(),
+        "reread explicitly loads the current revision",
+    );
+    let current = text_workspace::open_text(
+        &mut store,
+        space,
+        registered.document_id(),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let latest =
+        text_workspace::prepare_notes_launch(&store, &current, &Cancellation::default()).unwrap();
+    assert_ne!(expected.verification.file, latest.verification.file);
+    launch.emit_clicked();
+    until(
+        || receipt.exists() && launch.is_sensitive(),
+        "Notes receives the reread version",
+    );
+    check_receipt(&latest);
+    window.destroy();
+    notes::TEST_NOTES_PROGRAM.with(|path| path.replace(None));
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
 fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     let isolated = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

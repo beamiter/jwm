@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+mod notes;
 mod pdf;
 mod search;
 
@@ -103,6 +104,7 @@ pub(super) struct View {
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
     pdf: pdf::Pane,
+    editors: notes::Editors,
     title: gtk::Label,
     comment: gtk::Entry,
     capture: gtk::Button,
@@ -188,6 +190,7 @@ impl View {
         let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
         reader_column.set_margin_start(8);
         reader_column.append(&title);
+        let editors = notes::Editors::new(&reader_column);
         let reader_stack = gtk::Stack::builder()
             .hhomogeneous(false)
             .vhomogeneous(false)
@@ -250,6 +253,7 @@ impl View {
             reader_stack,
             reader,
             pdf,
+            editors,
             title,
             comment,
             capture,
@@ -267,6 +271,7 @@ impl View {
         view.connect(window, files.selection);
         view.search.connect(&view);
         view.pdf.connect(&view);
+        view.editors.connect(&view);
         view
     }
 
@@ -573,6 +578,8 @@ impl View {
         self.add.set_sensitive(idle && space);
         let show_pdf = self.is_pdf();
         self.pdf.sync_controls(idle && show_pdf);
+        self.editors
+            .sync_controls(!show_pdf && self.open.borrow().is_some(), idle);
         let has_selection = if show_pdf {
             self.pdf.has_selection()
         } else {
@@ -877,6 +884,7 @@ impl View {
 
     fn clear_reader(&self) {
         self.open.take();
+        self.editors.sync_controls(false, false);
         self.pdf.clear();
         self.reader_stack.set_visible_child_name("text");
         self.comment.set_text("");
