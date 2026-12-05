@@ -97,7 +97,8 @@ def main():
     try:
         with (out / "browser.log").open("wb") as err, trace.open("wb") as messages:
             monitor = subprocess.Popen(["stdbuf", "-oL", "dbus-monitor", "--session",
-                                        "type='method_call',interface='org.freedesktop.portal.FileChooser',member='OpenFile'"],
+                                        "type='method_call',interface='org.freedesktop.portal.FileChooser',member='OpenFile'",
+                                        "type='signal',interface='org.freedesktop.portal.Request',member='Response'"],
                                        stdout=messages, stderr=messages)
             wait_for(lambda: trace.stat().st_size, "private bus monitor did not start")
             process = subprocess.Popen([chrome, "--no-first-run", "--no-default-browser-check", "--disable-sync",
@@ -155,21 +156,37 @@ def main():
                 window = wait_for(dialog, "GTK provider did not show the browser chooser")
                 xdo("windowsize", window, "950", "680")
                 xdo("windowmove", window, "56", "64")
+                # With no window manager, focusing the native window alone
+                # does not unstack it from behind the browser's X11 surface.
+                xdo("windowraise", window)
                 xdo("windowfocus", "--sync", window)
+                assert xdo("getwindowfocus", capture_output=True, text=True).stdout.strip() == window
                 subprocess.run(("import", "-window", window, str(out / f"browser-{field}.png")),
                                check=True, timeout=5)
                 if field == "choose":
                     xdo("key", "--clearmodifiers", "ctrl+l")
                     subprocess.run(("xclip", "-selection", "clipboard", "-in"), input=os.fsencode(desired),
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=4)
-                    xdo("key", "--clearmodifiers", "ctrl+v", "Return")
+                    xdo("key", "--clearmodifiers", "ctrl+v")
+                    subprocess.run(("import", "-window", window, str(out / "browser-choose-entry.png")),
+                                   check=True, timeout=5)
+                    xdo("key", "--clearmodifiers", "Return")
                     expected = {"id": field, "type": "change", "count": 1, "name": desired.name,
                                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
                 else:
                     xdo("key", "--clearmodifiers", "Escape")
                     expected = {"id": field, "type": "cancel", "count": 0}
-                event = wait_for(lambda: evaluate(f'events.findLast(e => e.id === "{field}")'),
-                                 "browser did not publish the expected file input event")
+                try:
+                    event = wait_for(lambda: evaluate(f'events.findLast(e => e.id === "{field}")'),
+                                     field + ": browser did not publish the expected file input event")
+                except AssertionError:
+                    print("browser inputs at timeout:", evaluate(
+                        "Array.from(document.querySelectorAll('input'), el => [el.id,el.files.length])"),
+                        flush=True)
+                    if window in visible(gtk_pid):
+                        subprocess.run(("import", "-window", window, str(out / f"browser-{field}-timeout.png")),
+                                       check=False, timeout=5)
+                    raise
                 assert event == expected, (event, expected)
                 assert owner_pid(bus, "org.freedesktop.portal.Desktop") == pid
                 receipt = {"browser": version, "browser_main_pid": process.pid, "portal_sender_pid": caller,
