@@ -18,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const INSERT_TRIGGER: &str = include_str!("entries_insert_trigger.sql");
+const DELETE_TRIGGER: &str = include_str!("entries_delete_trigger.sql");
 const PAGE_SIZE: usize = 50;
 const MAX_QUERY_BYTES: usize = jwm_file_core::NameQuery::MAX_BYTES;
 const MAX_INDEXED_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -99,19 +100,81 @@ pub struct SearchPage {
 pub struct NameIndex {
     connection: Connection,
     characters: query::CharacterSet,
+    root_budget: i64,
+    trigrams_ready: bool,
 }
 
 impl NameIndex {
     /// A process-local index; this entry point never creates a database file.
     pub fn memory() -> Result<Self, IndexError> {
+        Self::memory_with_trigrams(true, MAX_REGISTERED_ROOTS)
+    }
+
+    /// A single-root index with exact scans until explicitly materialized.
+    /// The base generation, watcher discipline, and query cursors are unchanged.
+    pub fn memory_deferred_trigrams() -> Result<Self, IndexError> {
+        Self::memory_with_trigrams(false, 1)
+    }
+
+    fn memory_with_trigrams(trigrams_ready: bool, root_budget: i64) -> Result<Self, IndexError> {
         let connection = Connection::open_in_memory()?;
         query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
-        connection.execute_batch(INSERT_TRIGGER)?;
+        if trigrams_ready {
+            connection.execute_batch(INSERT_TRIGGER)?;
+            connection.execute_batch(DELETE_TRIGGER)?;
+        }
         Ok(Self {
             connection,
             characters: query::CharacterSet::default(),
+            root_budget,
+            trigrams_ready,
         })
+    }
+
+    pub fn trigrams_ready(&self) -> bool {
+        self.trigrams_ready
+    }
+
+    /// Materialize a completed single-root generation on the owning thread.
+    /// Cancellation or SQL failure leaves exact scans and the same scope usable.
+    pub fn materialize_trigrams(
+        &mut self,
+        id: i64,
+        scope: IndexScope,
+        cancel: &Cancellation,
+    ) -> Result<(), IndexError> {
+        cancel.check().map_err(IndexError::Walk)?;
+        self.completed_root(id, scope)?;
+        if self.trigrams_ready {
+            return Ok(());
+        }
+        let active = cancel.clone();
+        self.connection
+            .progress_handler(1000, Some(move || active.check().is_err()))?;
+        let result =
+            self.materialize_trigrams_checked(id, || cancel.check().map_err(IndexError::Walk));
+        self.connection.progress_handler(0, None::<fn() -> bool>)?;
+        if result.is_err() {
+            cancel.check().map_err(IndexError::Walk)?;
+        }
+        result
+    }
+
+    fn materialize_trigrams_checked(
+        &mut self,
+        id: i64,
+        mut check: impl FnMut() -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_rebuild_trigrams(&tx, id, &mut check)?;
+        tx.execute_batch(DELETE_TRIGGER)?;
+        check()?;
+        tx.commit()?;
+        self.trigrams_ready = true;
+        Ok(())
     }
 
     pub fn register(
@@ -131,7 +194,7 @@ impl NameIndex {
         let roots: i64 = self
             .connection
             .query_row("SELECT count(*) FROM roots", [], |row| row.get(0))?;
-        if roots >= MAX_REGISTERED_ROOTS {
+        if roots >= self.root_budget {
             return Err(IndexError::RootBudget);
         }
         let encoded = encode_identity(identity);
@@ -205,7 +268,9 @@ impl NameIndex {
         // The delete trigger retires the previous names above. Batch new
         // trigrams only during this full rebuild; incremental updates keep
         // both triggers. SQLite rolls back schema and data together.
-        tx.execute_batch("DROP TRIGGER entries_insert")?;
+        if self.trigrams_ready {
+            tx.execute_batch("DROP TRIGGER entries_insert")?;
+        }
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
@@ -241,7 +306,9 @@ impl NameIndex {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
-        write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
+        if self.trigrams_ready {
+            write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
+        }
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",
@@ -457,6 +524,156 @@ mod tests {
             depth: 3,
             show_hidden: false,
         }
+    }
+
+    #[test]
+    fn deferred_materialization_needs_a_completed_single_root_and_keeps_empty_scope_stable() {
+        let f = Fixture::new();
+        let other = Fixture::new();
+        let mut index = NameIndex::memory_deferred_trigrams().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        assert!(matches!(
+            index.register(2, &other.0, other.identity()),
+            Err(IndexError::RootBudget)
+        ));
+        assert!(matches!(
+            index.materialize_trigrams(1, initial, &cancel),
+            Err(IndexError::Incomplete)
+        ));
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        assert!(matches!(
+            index.materialize_trigrams(1, initial, &cancel),
+            Err(IndexError::StaleScope)
+        ));
+        assert!(!index.trigrams_ready());
+        index.materialize_trigrams(1, scope, &cancel).unwrap();
+        index.materialize_trigrams(1, scope, &cancel).unwrap();
+        assert!(index.trigrams_ready());
+        let page = index.search_page(1, scope, "absent", None).unwrap();
+        assert_eq!(page.scope, Some(scope));
+        assert!(page.paths.is_empty());
+    }
+
+    #[test]
+    fn deferred_materialization_preserves_cursors_and_rolls_back_cancelled_postings_and_triggers() {
+        let f = Fixture::new();
+        for i in 0..80 {
+            f.file(format!("same-note-{i:03}").as_bytes());
+        }
+        let mut index = NameIndex::memory_deferred_trigrams().unwrap();
+        let cancel = Cancellation::default();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let opts = WalkOptions {
+            entries: 90,
+            ..options()
+        };
+        let (scope, _) = index.rebuild(1, initial, opts, &cancel).unwrap();
+        let first = index.search_page(1, scope, "same", None).unwrap();
+        let cursor = first.next.as_ref().unwrap();
+        let tail = index.search_page(1, scope, "same", Some(cursor)).unwrap();
+        assert_eq!(tail.paths.len(), 30);
+        let mut checks = 0;
+        let err = index.materialize_trigrams_checked(1, || {
+            checks += 1;
+            if checks == 4 {
+                Err(IndexError::Walk(ListError::Cancelled))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(err, Err(IndexError::Walk(ListError::Cancelled))));
+        assert!(!index.trigrams_ready());
+        let count = |index: &NameIndex, sql| {
+            index
+                .connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count(
+                &index,
+                "SELECT count(*) FROM names WHERE names MATCH 'same'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &index,
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='entries'"
+            ),
+            0
+        );
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(matches!(
+            index.materialize_trigrams(1, scope, &cancelled),
+            Err(IndexError::Walk(ListError::Cancelled))
+        ));
+        index.materialize_trigrams(1, scope, &cancel).unwrap();
+        assert!(index.trigrams_ready());
+        assert_eq!(
+            count(
+                &index,
+                "SELECT count(*) FROM names WHERE names MATCH 'same'"
+            ),
+            80
+        );
+        assert_eq!(
+            count(
+                &index,
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='entries'"
+            ),
+            2
+        );
+        let transitioned = index.search_page(1, scope, "same", Some(cursor)).unwrap();
+        assert_eq!(transitioned.scope, Some(scope));
+        assert_eq!(transitioned.paths, tail.paths);
+        assert_eq!(transitioned.items, tail.items);
+        assert!(transitioned.next.is_none());
+    }
+
+    #[test]
+    fn deferred_directory_delta_before_and_after_materialization_stays_exact() {
+        let f = Fixture::new();
+        f.file(b"original-name");
+        let mut index = NameIndex::memory_deferred_trigrams().unwrap();
+        let cancel = Cancellation::default();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let item = index
+            .observed_regular(1, scope, b"original-name")
+            .unwrap()
+            .unwrap();
+        let delta = |key: &str| DirectoryDelta {
+            namespace_changed: true,
+            parent: PathBuf::new(),
+            identity: f.identity(),
+            entries: vec![(PathBuf::from(key), item)],
+        };
+        fs::rename(f.0.join("original-name"), f.0.join("before-name")).unwrap();
+        let before = index
+            .update_directories(1, scope, &[delta("before-name")], options(), &cancel)
+            .unwrap();
+        assert!(index.search(1, before, "original").unwrap().is_empty());
+        assert_eq!(
+            index.search(1, before, "before").unwrap(),
+            [b"before-name".to_vec()]
+        );
+        index.materialize_trigrams(1, before, &cancel).unwrap();
+        fs::rename(f.0.join("before-name"), f.0.join("after-name")).unwrap();
+        let after = index
+            .update_directories(1, before, &[delta("after-name")], options(), &cancel)
+            .unwrap();
+        assert!(index.search(1, after, "before").unwrap().is_empty());
+        assert_eq!(
+            index.search(1, after, "after").unwrap(),
+            [b"after-name".to_vec()]
+        );
+        assert_eq!(
+            index.observed_regular(1, after, b"after-name").unwrap(),
+            Some(item)
+        );
     }
 
     #[test]
