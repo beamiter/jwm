@@ -88,24 +88,28 @@ impl RebuildRow {
     }
 }
 
+pub(super) fn prepare_rebuild_batch<'a>(
+    tx: &'a Transaction<'_>,
+    row_count: usize,
+) -> Result<Statement<'a>, IndexError> {
+    assert!((1..=REBUILD_ROW_BATCH).contains(&row_count));
+    let sql = format!(
+        "INSERT INTO entries(root_id,raw_key,parent_key,depth,folded,item_identity,parent_identity,regular,directory) VALUES {}",
+        std::iter::repeat_n("(?1,?,?,?,?,?,?,?,?)", row_count)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    Ok(tx.prepare(&sql)?)
+}
+
 pub(super) fn insert_rebuild_batch(
-    tx: &Transaction<'_>,
+    stmt: &mut Statement<'_>,
     root: i64,
     rows: &[RebuildRow],
     cancel: &Cancellation,
 ) -> Result<(), IndexError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
     cancel.check().map_err(IndexError::Walk)?;
-    assert!(rows.len() <= REBUILD_ROW_BATCH);
     use rusqlite::ToSql;
-    let sql = format!(
-        "INSERT INTO entries(root_id,raw_key,parent_key,depth,folded,item_identity,parent_identity,regular,directory) VALUES {}",
-        std::iter::repeat_n("(?1,?,?,?,?,?,?,?,?)", rows.len())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
     let mut bindings: Vec<&dyn ToSql> = Vec::with_capacity(1 + rows.len() * 8);
     bindings.push(&root);
     for row in rows {
@@ -120,8 +124,7 @@ pub(super) fn insert_rebuild_batch(
             &row.directory,
         ]);
     }
-    tx.prepare_cached(&sql)?
-        .execute(rusqlite::params_from_iter(bindings))?;
+    stmt.execute(rusqlite::params_from_iter(bindings))?;
     Ok(())
 }
 

@@ -33,8 +33,10 @@ jobs:
           cat /etc/os-release > "$dir/os-release.txt"
           rustc --version --verbose > "$dir/toolchain.txt"
           sed -n '/^model name/{p;q;}' /proc/cpuinfo > "$dir/cpu-model.txt"
-          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml \
-            --bin jwm-files --no-run --message-format=json > "$dir/build.jsonl"
+          if ! cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml \
+            --bin jwm-files --no-run --message-format=json-render-diagnostics > "$dir/build.jsonl"; then
+            exit 1
+          fi
           python3 - "$dir/build.jsonl" <<'PY' > "$dir/binary.txt"
           import json,sys
           from pathlib import Path
