@@ -1213,7 +1213,7 @@ impl SearchPanel {
         crate::browser_chrome::accessible_text(
             &self.preview_text,
             &format!("只读文本预览：{display_path}"),
-            None,
+            Some("Shift+Tab 返回结果并保留预览，Esc 关闭预览。"),
         );
         self.preview_info.set_text("正在读取文本预览…");
         self.preview_area.set_visible(true);
@@ -1614,7 +1614,7 @@ fn show(
     open.set_tooltip_text(Some("结果列表中按 Enter 打开选中的文件"));
     let preview = page_button("预览文本", "jwm-files-index-preview");
     preview.set_tooltip_text(Some(
-        "空格预览，↑/↓ 浏览结果，Tab 阅读正文，Esc 返回选中的结果",
+        "空格预览，↑/↓ 浏览结果，Tab 阅读正文，Shift+Tab 返回结果，Esc 关闭预览",
     ));
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     reveal.set_tooltip_text(Some("Ctrl+Enter 在新标签页中显示，Ctrl+Shift+F 返回搜索"));
@@ -1798,7 +1798,16 @@ fn show(
         let Some(ui) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        if !(modifiers & gtk::accelerator_get_default_mod_mask()).is_empty() {
+        let keyboard_modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        if keyboard_modifiers == gtk::gdk::ModifierType::SHIFT_MASK
+            && matches!(key, gtk::gdk::Key::ISO_Left_Tab | gtk::gdk::Key::Tab)
+            && ui.preview_area.is_visible()
+            && ui.preview_text.has_focus()
+            && ui.list.selected_row().is_some_and(|row| row.grab_focus())
+        {
+            return glib::Propagation::Stop;
+        }
+        if !keyboard_modifiers.is_empty() {
             return glib::Propagation::Proceed;
         }
         if key == gtk::gdk::Key::Escape && ui.preview_area.is_visible() && !ui.querying.get() {

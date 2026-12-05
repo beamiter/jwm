@@ -619,6 +619,27 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             },
             "Down in the preview body remains a text-navigation key",
         );
+        let reads_before_return = crate::index_search_ui::test_preview_started_count();
+        send_key("Shift+Tab");
+        until(
+            || {
+                alpha.has_focus()
+                    && results.selected_row().as_ref() == Some(&alpha)
+                    && preview_path.text().as_str() == "sub/alpha/same-preview.txt"
+                    && read_preview().as_str() == "alpha preview"
+            },
+            "Shift+Tab returns to the exact result without closing the preview",
+        );
+        assert_eq!(
+            crate::index_search_ui::test_preview_started_count(),
+            reads_before_return
+        );
+        send_key("Tab");
+        until(
+            || preview_text.has_focus() && read_preview().as_str() == "alpha preview",
+            "Tab re-enters the retained preview",
+        );
+        println!("GTK4 {backend} search: Shift+Tab returned to the exact row without rereading");
         send_key("Escape");
         until(
             || read_preview().is_empty() && alpha.has_focus(),

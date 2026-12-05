@@ -1172,8 +1172,9 @@ it in the default application. Press **Space** to preview it in the search panel
 With the preview open and a result row focused, **↑/↓** follow the next
 or previous result on the current page, without wrapping. Selecting a
 folder closes the text preview. **Tab** moves into the preview body,
-where arrow keys navigate text instead; **Esc** closes the preview and
-returns to the selected result. Returning from an external application
+where arrow keys navigate text instead. **Shift+Tab** returns to the
+selected row without closing or rereading the preview. **Esc** closes
+the preview and returns to the selected result. Returning from an external application
 keeps the query, page, selection and scroll position.
 
 Select **复制完整路径** to copy the path as text, or as a lossless local
