@@ -1118,6 +1118,38 @@ impl SearchPanel {
             })
     }
 
+    fn move_preview_row(self: &Rc<Self>, step: i32) -> bool {
+        if !self.preview_area.is_visible()
+            || !self.selected_row_has_focus()
+            || !self.idle()
+            || self.stale.get()
+            || !current(&self.browser)
+        {
+            return false;
+        }
+        let scope = self.pages.borrow().scope;
+        if scope.is_none_or(|scope| self.index_changed(scope)) {
+            return false;
+        }
+        let Some(selected) = self.list.selected_row() else {
+            return false;
+        };
+        let Some(target) = self.list.row_at_index(selected.index() + step) else {
+            // Keep the current preview at the first and last row; no wrap.
+            return true;
+        };
+        if !target.grab_focus() {
+            return false;
+        }
+        if self.list.selected_row().as_ref() != Some(&target) {
+            self.list.select_row(Some(&target));
+        }
+        // The row-selection handler cancels the old request before this
+        // starts the new one. A directory has no text preview to start.
+        self.preview_selected();
+        true
+    }
+
     fn dismiss_preview(&self) {
         self.clear_preview();
         self.controls();
@@ -1582,7 +1614,7 @@ fn show(
     open.set_tooltip_text(Some("结果列表中按 Enter 打开选中的文件"));
     let preview = page_button("预览文本", "jwm-files-index-preview");
     preview.set_tooltip_text(Some(
-        "结果列表中按空格预览，Tab 阅读正文，Esc 返回选中的结果",
+        "空格预览，↑/↓ 浏览结果，Tab 阅读正文，Esc 返回选中的结果",
     ));
     let reveal = page_button("在所在目录中显示", "jwm-files-index-reveal");
     reveal.set_tooltip_text(Some("Ctrl+Enter 在新标签页中显示，Ctrl+Shift+F 返回搜索"));
@@ -1773,6 +1805,11 @@ fn show(
             ui.dismiss_preview();
             if let Some(row) = ui.list.selected_row() {
                 row.grab_focus();
+            }
+        } else if matches!(key, gtk::gdk::Key::Up | gtk::gdk::Key::Down) {
+            let step = if key == gtk::gdk::Key::Up { -1 } else { 1 };
+            if !ui.move_preview_row(step) {
+                return glib::Propagation::Proceed;
             }
         } else if key == gtk::gdk::Key::Tab
             && ui.preview_area.is_visible()

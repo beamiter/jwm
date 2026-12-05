@@ -1163,8 +1163,12 @@ passed 8 of 16 runs and the root-scoped implementation passed all 16.
 
 With a regular result focused, press **Enter** or click **打开文件** to open
 it in the default application. Press **Space** to preview it in the search panel.
-Returning from the external application keeps the query, page, selection and
-scroll position.
+With the preview open and a result row focused, **↑/↓** follow the next
+or previous result on the current page, without wrapping. Selecting a
+folder closes the text preview. **Tab** moves into the preview body,
+where arrow keys navigate text instead; **Esc** closes the preview and
+returns to the selected result. Returning from an external application
+keeps the query, page, selection and scroll position.
 
 Select **复制完整路径** to copy the path as text, or as a lossless local
 file URI for names unsuitable for single-line UTF-8. For a regular file or
