@@ -29,6 +29,12 @@ def main():
     cmd = [str(a.test_binary), "index_worker::tests::search_build_breakdown", "--exact",
            "--ignored", "--nocapture", "--test-threads=1"]
     rows = []
+    first_failure = None
+    expected_queries = [
+        ("sparse-path", 1), ("sparse-rank", 1), ("miss", 1),
+        ("dense-path", 1), ("dense-path", 2), ("dense-rank", 1), ("dense-rank", 2),
+        ("directory", 1), ("directory", 2),
+    ]
     for pair in range(1, 33):
         order = ("indexed", "direct-scan") if pair % 2 else ("direct-scan", "indexed")
         for mode in order:
@@ -46,9 +52,12 @@ def main():
                         "checksum": checksum.decode()} for label, page, ms, checksum in re.findall(
                 rb"search-strategy-query ([a-z-]+) page=(\d+) ms=([0-9.]+) checksum=([0-9a-f]{16})", raw)]
             row["queries"] = queries
-            if len(queries) != 9:
+            if [(q["name"], q["page"]) for q in queries] != expected_queries:
                 row["outcome"] = "failed"
                 row["attach_ms"] = None
+            if row["outcome"] != "passed" and first_failure is None:
+                first_failure = name
+                print(f"first invalid sample {name}: {raw[-3000:].decode(errors='replace')}", flush=True)
             rows.append(row)
             with (a.output / "trials.jsonl").open("a", encoding="utf-8") as out:
                 out.write(json.dumps(row) + "\n")
@@ -58,7 +67,7 @@ def main():
             raise ValueError(f"mismatched page identity for pair {a1['pair']}")
     summary = {"manifest_sha256":hashlib.sha256(manifest_raw).hexdigest(),
                "test_binary_sha256":hashlib.sha256(a.test_binary.read_bytes()).hexdigest(),
-               "file_count":n, "protocol":"warm corpus; alternate fresh worker process; component attach only",
+               "file_count":n, "protocol":"warm corpus; alternate fresh worker process; time attach and nine ordered query pages",
                "groups":{}}
     for mode in ("indexed","direct-scan"):
         samples=[r["attach_ms"] for r in rows if r["mode"]==mode and r["attach_ms"] is not None]

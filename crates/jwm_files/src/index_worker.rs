@@ -720,6 +720,7 @@ mod tests {
                     ("directory", "group-", SearchOrder::Path, SearchKind::Directory, true),
                 ] {
                     let mut after = None;
+                    let mut first_paths = Vec::new();
                     for n in 1..=if follow { 2 } else { 1 } {
                         let begin = Instant::now();
                         let page = context
@@ -733,7 +734,16 @@ mod tests {
                             assert!(page.paths.is_empty());
                         } else {
                             assert_eq!(page.paths.len(), 50);
-                            assert!(page.next.is_some());
+                            let has_next = !(label == "directory" && files == 10_000 && n == 2);
+                            assert_eq!(page.next.is_some(), has_next, "{label} page {n}");
+                            if n == 1 {
+                                first_paths = page.paths.clone();
+                            } else {
+                                assert!(
+                                    page.paths.iter().all(|path| !first_paths.contains(path)),
+                                    "{label} repeated results across the cursor",
+                                );
+                            }
                         }
                         let mut checksum = DefaultHasher::new();
                         page.paths.hash(&mut checksum);
