@@ -103,7 +103,8 @@ def prepare_flatpak(work, env, log, source):
                                 env=env, timeout=timeout)
         with log.open("a", encoding="utf-8") as f:
             f.write(f"{argv!r} rc={result.returncode}\n{result.stdout}{result.stderr}\n")
-        require(result.returncode == 0, f"sandbox fixture command failed: {argv[0]}")
+        require(result.returncode == 0,
+                f"sandbox fixture command failed: {argv[:2]}: {result.stderr[-500:].strip()}")
         return result.stdout.strip()
 
     arch = tool("flatpak", "--default-arch")
@@ -377,7 +378,13 @@ def run(args, out, report):
                 con.signal_unsubscribe(ident)
             report["phase"] = "flatpak-setup"
             save()
-            app_id, app_sha = prepare_flatpak(work, native, out / "flatpak-build.log", args.flatpak_source)
+            # Stock Flatpak checks the runner's system bus before installing an
+            # app. Keep the runtime app isolated using its permissions, not a
+            # fictitious system bus address in the Flatpak CLI environment.
+            flatpak_env = {key: value for key, value in native.items()
+                           if key not in ("DBUS_SYSTEM_BUS_ADDRESS", "G_MESSAGES_DEBUG")}
+            app_id, app_sha = prepare_flatpak(work, flatpak_env, out / "flatpak-build.log",
+                                             args.flatpak_source)
             documents = "org.freedesktop.portal.Documents"
             document_path = "/org/freedesktop/portal/documents"
             call(documents, document_path, documents, "GetMountPoint", None, "(ay)")
@@ -412,7 +419,7 @@ def run(args, out, report):
                 previous_grants = app_documents()
                 title = "JWM Flatpak Wayland chooser " + mode
                 client = launch("sandbox-" + mode, "flatpak", "run", "--user", app_id,
-                                mode, folder, target.name, decoy.name, title, e=native)
+                                mode, folder, target.name, decoy.name, title, e=flatpak_env)
                 client_log = out / ("sandbox-" + mode + ".log")
                 def sandbox_denied():
                     require(client.poll() is None, "Flatpak client exited before consent: " + read(client_log)[-500:])
