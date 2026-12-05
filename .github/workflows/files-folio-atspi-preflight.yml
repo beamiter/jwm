@@ -1,4 +1,4 @@
-name: Preflight Folio accessible search results
+name: Preflight Folio selected search identity
 on:
   push:
     branches: [ci/files-folio-atspi-20261205]
@@ -12,8 +12,13 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 22
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        files: [10000, 100000]
     env:
+      CORPUS_FILES: ${{ matrix.files }}
       FOLIO_SOURCE: 155b807249958fdda04a0a4e924b8bc9cec195e2
     steps:
       - name: Prepare Git on disposable Arch runner
@@ -32,7 +37,8 @@ jobs:
           pacman -S --noconfirm --needed cmake ninja gcc make pkgconf glib2 fontconfig zlib \
             qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
             libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
-            noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils
+            noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils \
+            tesseract tesseract-data-eng
           useradd -M folio-test
       - name: Build frozen upstream Folio, not a distribution package
         run: |
@@ -54,14 +60,14 @@ jobs:
           dir="$RUNNER_TEMP/folio-atspi"
           chown folio-test "$dir"
           viewer="$GITHUB_WORKSPACE/crates/jwm_files/tests/search_benchmark_viewer.py"
-          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" <<'PRIVATE'
+          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" "$CORPUS_FILES" <<'PRIVATE'
           set -euo pipefail
           folio="$1"
           dir="$2"
           viewer="$3"
           profile=$(mktemp -d)
           trap 'rm -rf -- "$profile"' EXIT
-          /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files 10000 > "$dir/manifest.json"
+          /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files "$4" > "$dir/manifest.json"
           export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
           export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
           install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/applications" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
@@ -119,6 +125,8 @@ jobs:
             sleep .25
             import -window "$window" "$3/$candidate-before-open.png"
             python3 crates/jwm_files/tests/folio-atspi-preflight.py "$app" "$3/$candidate-atspi.json"
+            python3 crates/jwm_files/tests/folio-visual-preflight.py "$3/$candidate-before-open.png" \
+              "$candidate" "$3/$candidate-selection.json"
             xdotool key --clearmodifiers Return
             for attempt in $(seq 1 80); do
               if [[ -s "$JWM_SEARCH_VIEWER_EVENTS" ]] && (( $(wc -l < "$JWM_SEARCH_VIEWER_EVENTS") >= sequence )); then break; fi
@@ -158,7 +166,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-folio-atspi-preflight
+          name: files-folio-identity-preflight-${{ matrix.files }}
           path: ${{ runner.temp }}/folio-atspi
           if-no-files-found: warn
           retention-days: 7
