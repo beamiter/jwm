@@ -42,10 +42,12 @@ jobs:
         timeout-minutes: 8
         run: |
           set -euo pipefail
+          status=0
           /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
             --output "$PAIR_OUTPUT" --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
             --build-label release --apps jwm-files --files 10000 --surfaces fresh \
-            --samples 1 --max-attempts 1 --timeout-ms 30000 --post-validation-timeout-ms 30000
+            --samples 1 --max-attempts 1 --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
+          test "$status" = 1  # The formal validator must reject a one-pair sample.
           /usr/bin/python3 - "$PAIR_OUTPUT" <<'PY'
           import json
           from pathlib import Path
@@ -53,6 +55,15 @@ jobs:
           root = Path(sys.argv[1])
           [path] = list(root.glob("*/same-query-pair.json"))
           pair = json.loads(path.read_text())
+          [cohort] = json.loads((path.parent / "summary.json").read_text())["cohorts"]
+          assert set(cohort["comparative_issues"]) == {
+              "fewer-than-30-successful-observed-trials",
+              "fewer-than-15-successes-for-each-duplicate",
+          }, cohort
+          assert json.loads((path.parent / "native-completion.json").read_text())["returncode"] == 0
+          [trial] = (path.parent / "trials.jsonl").read_text().splitlines()
+          assert json.loads(trial)["outcome"] == "observed"
+          assert pair["second_selection"] in ("Up", "Down")
           assert len(pair["opens"]) == 2 and pair["timing_comparison"] is False
           for opened in pair["opens"]:
               print(Path(opened["opened_path"]).name, opened["opened_sha256"])

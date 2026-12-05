@@ -1059,10 +1059,11 @@ class Native:
                 result["geometry"] = dimensions
             return rows
 
-        rows = self.wait(matching_rows, "after first open: original result rows not ready")
-        self.click_result(rows[paths.index(target)], rows)
+        self.wait(matching_rows, "after first open: original result rows not ready")
+        direction = "Down" if paths.index(target) > paths.index(first_target) else "Up"
+        self.key(direction, "select the sibling using only the keyboard after returning")
         self.wait(lambda: self.retained_search(self.snapshot(panel), paths, target),
-                  "second result was not selected in the unchanged search")
+                  "keyboard selection did not reach the second result in the original search")
         offset = self.viewer_events.stat().st_size
         self.key("Return", "open the second result from the original query")
         opened = self.wait(lambda: self.opened_receipt(offset), "second open receipt missing")
@@ -1082,7 +1083,8 @@ class Native:
             raise RuntimeError("unexpected window or extra handler event after second open")
         proof = {"kind": "same-query-two-opens", "same_window": panel, "pid": pid,
                  "query": self.query, "result_paths": paths,
-                 "opens": [first, opened], "timing_comparison": False}
+                 "opens": [first, opened], "second_selection": direction,
+                 "timing_comparison": False}
         write_json(self.output / "same-query-pair.json", proof)
         self.event("same-query-two-opens", outside_task_clock=True, proof=proof)
 
