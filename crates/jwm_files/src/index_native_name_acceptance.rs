@@ -84,8 +84,12 @@ fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     found
 }
 
-fn until(mut ready: impl FnMut() -> bool, reason: &str) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn until(ready: impl FnMut() -> bool, reason: &str) {
+    until_timeout(ready, reason, Duration::from_secs(8));
+}
+
+fn until_timeout(mut ready: impl FnMut() -> bool, reason: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while !ready() {
         assert!(
             Instant::now() < deadline,
@@ -606,6 +610,27 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     );
                 }
                 external_preview_accessibility("preview", path, first_line);
+                if let Some(directory) = std::env::var_os("JWM_FILE_SEARCH_ORCA_HANDSHAKE") {
+                    assert_eq!(backend, "x11");
+                    let directory = PathBuf::from(directory);
+                    let name = if hold { "alpha" } else { "beta" };
+                    fs::write(
+                        directory.join(format!("{name}.ready.tmp")),
+                        std::process::id().to_string(),
+                    )
+                    .unwrap();
+                    fs::rename(
+                        directory.join(format!("{name}.ready.tmp")),
+                        directory.join(format!("{name}.ready")),
+                    )
+                    .unwrap();
+                    until_timeout(
+                        || directory.join(format!("{name}.observed")).is_file(),
+                        "the independent Orca probe released the preview",
+                        Duration::from_secs(25),
+                    );
+                    assert!(preview_text.has_focus());
+                }
                 send_key("Escape");
                 until(
                     || read_preview().is_empty() && row.has_focus(),
