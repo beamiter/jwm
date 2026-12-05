@@ -3764,7 +3764,7 @@ fn open_window_for_tabs(
                         && snapshot.skipped_entries == 0
                         && browser.parent.is_some()
                     {
-                        browser.empty_folder.show(browser.show_hidden);
+                        browser.empty_folder.show(snapshot.hidden_entries);
                     }
                     let (mut dirs, mut regulars, mut links, mut others) =
                         (0usize, 0usize, 0usize, 0usize);
@@ -3790,7 +3790,13 @@ fn open_window_for_tabs(
                         breakdown.push(format!("{others} 个其他项"));
                     }
                     if breakdown.is_empty() {
-                        status.set_tooltip_text(Some("当前目录没有可见项目"));
+                        status.set_tooltip_text(Some(if snapshot.skipped_entries > 0 {
+                            "当前目录没有可见项目"
+                        } else if snapshot.hidden_entries > 0 {
+                            "当前目录只有隐藏项目"
+                        } else {
+                            "此文件夹为空"
+                        }));
                     } else {
                         status.set_tooltip_text(Some(&format!(
                             "共 {} 项（{}）",

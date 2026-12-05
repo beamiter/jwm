@@ -55,13 +55,14 @@ impl EmptyFolder {
         self.panel.set_visible(false);
     }
 
-    pub(super) fn show(&self, includes_hidden: bool) {
-        self.title.set_text(if includes_hidden {
-            "此文件夹为空"
+    pub(super) fn show(&self, hidden_entries: usize) {
+        if hidden_entries == 0 {
+            self.title.set_text("此文件夹为空");
         } else {
-            "没有可见项目"
-        });
-        self.show_hidden.set_visible(!includes_hidden);
+            self.title
+                .set_text(&format!("此文件夹只有 {hidden_entries} 个隐藏项"));
+        }
+        self.show_hidden.set_visible(hidden_entries > 0);
         self.panel.set_visible(true);
     }
 }
