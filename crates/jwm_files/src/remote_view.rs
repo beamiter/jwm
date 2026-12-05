@@ -1763,7 +1763,7 @@ mod tests {
             })
         };
         until(|| window.is_mapped() && view.entries.n_items() == 121 && search_has_focus());
-        stdfs::write(receipt.join("ready"), b"").unwrap();
+        std::fs::write(receipt.join("ready"), b"").unwrap();
         let native_wait = |label, predicate: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(15);
             while !predicate() {
@@ -1787,7 +1787,7 @@ mod tests {
         );
         assert_eq!(view.search_entry.text(), "target");
         assert_eq!(view.entries.n_items(), 121);
-        stdfs::write(receipt.join("escape-checked"), b"").unwrap();
+        std::fs::write(receipt.join("escape-checked"), b"").unwrap();
         native_wait("plain Escape did not close the remote filter", &|| {
             !view.search_bar.is_visible() && view.entries.n_items() == 122 && !search_has_focus()
         });
