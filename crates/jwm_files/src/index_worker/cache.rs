@@ -15,6 +15,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// Observed names include directories. This isolated candidate keeps small
+// trees and limited-monitoring roots on the synchronous readiness path.
+const DEFER_AT_NAMES: usize = 50_000;
+
 pub(super) struct RootIndex {
     root: PathBuf,
     identity: FileIdentity,
@@ -30,6 +34,7 @@ pub(super) struct RootIndex {
     next_retry: Instant,
     mounts: Option<Vec<u8>>,
     next_mount_check: Instant,
+    expansion_failed: bool,
 }
 
 impl RootIndex {
@@ -56,6 +61,7 @@ impl RootIndex {
             next_retry: Instant::now(),
             mounts: None,
             next_mount_check: Instant::now(),
+            expansion_failed: false,
         })
     }
 
@@ -66,7 +72,7 @@ impl RootIndex {
         // quota; rebuild_due prevents the old snapshot being presented as fresh.
         self.watches = None;
         let before = mount_table::read(&self.root);
-        let mut db = NameIndex::memory()?;
+        let mut db = NameIndex::memory_deferred_trigrams()?;
         let base = db.register(ROOT_SLOT, &self.root, self.identity)?;
         let mut watches = IndexWatchSet::new().ok();
         let mut result = if let Some(watch) = &mut watches {
@@ -81,10 +87,14 @@ impl RootIndex {
             result = db.rebuild(ROOT_SLOT, base, self.options, cancel);
         }
         let (scope, summary) = result?;
+        if summary.observed_names < DEFER_AT_NAMES || watches.is_none() || before.is_none() {
+            db.materialize_trigrams(ROOT_SLOT, scope, cancel)?;
+        }
         let after = mount_table::read(&self.root);
         if before != after {
             return Err(IndexError::Incomplete);
         }
+        self.expansion_failed = false;
         self.mounts = after;
         self.next_mount_check = Instant::now() + Duration::from_secs(2);
         self.db = db;
@@ -232,6 +242,27 @@ impl RootIndex {
 
     pub fn published_scope(&self) -> Option<IndexScope> {
         (!self.rebuild_due).then_some(self.scope)
+    }
+
+    #[cfg(test)]
+    pub fn trigrams_ready_for_test(&self) -> bool {
+        self.db.trigrams_ready()
+    }
+
+    pub fn can_expand_trigrams(&self) -> bool {
+        !self.rebuild_due
+            && !self.limited_monitoring()
+            && !self.expansion_failed
+            && !self.db.trigrams_ready()
+    }
+
+    pub fn expand_trigrams(&mut self, cancel: &Cancellation) {
+        if self.can_expand_trigrams() {
+            match self.db.materialize_trigrams(ROOT_SLOT, self.scope, cancel) {
+                Ok(()) | Err(IndexError::Walk(ListError::Cancelled)) => {}
+                Err(_) => self.expansion_failed = true,
+            }
+        }
     }
 
     pub fn maintain(&mut self) {
