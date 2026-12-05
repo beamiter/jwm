@@ -428,7 +428,9 @@ fn walk_from(
             // Opt-in synthetic diagnostic only. No ordinary walk, caller
             // or published index can take this branch in a release build.
             #[cfg(test)]
-            if name_prefilter_diagnostic::skip(entry.file_type(), OsStr::from_bytes(raw)) {
+            if name_prefilter_diagnostic::capture_hint(entry.file_type(), &path, expected_dir)
+                || name_prefilter_diagnostic::skip(entry.file_type(), OsStr::from_bytes(raw))
+            {
                 continue;
             }
             let candidate = match open(fd.as_fd(), name) {

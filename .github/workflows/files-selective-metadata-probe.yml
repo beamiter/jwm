@@ -1,4 +1,4 @@
-name: Files single-use selective search guard proof
+name: Files watched name-hint catalogue guard proof
 on:
   push:
     branches: [ci/files-selective-metadata-probe-dec5]
@@ -61,6 +61,14 @@ jobs:
           grep -F 'selective-snapshot exact=projects/alpha/records/机房交接.txt' "$dir/one-shot.log"
           grep -F 'selective-snapshot exact=projects/beta/records/机房交接.txt' "$dir/one-shot.log"
           grep -F 'selective-snapshot stable-miss' "$dir/one-shot.log"
+          runuser -u files-test -- env JWM_PREFILTER_FIXTURE="$data/corpus/search-root" \
+            "$(cat "$dir/binary.txt")" \
+            index_walk::name_prefilter_diagnostic::hint_catalogue_same_scope_repeated_selective_receipts \
+            --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$dir/hint-catalogue.log"
+          grep -F 'hint-catalogue phase=repeat matched=2' "$dir/hint-catalogue.log"
+          grep -F 'hint-catalogue phase=miss matched=0' "$dir/hint-catalogue.log"
+          grep -F 'hint-catalogue phase=dense fallback=true' "$dir/hint-catalogue.log"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -654,3 +654,368 @@ fn one_shot_real_mount_witness_and_sparse_unicode_results() {
     assert!(miss.hits.is_empty());
     println!("selective-snapshot stable-miss");
 }
+
+// Deliberately separate from the persistent index: these are lexical hints.
+// The only returned rows come from newly resolved children, not from d_type.
+struct CatalogHint {
+    relative: PathBuf,
+    folded: String,
+    parent_identity: FileIdentity,
+}
+
+struct HintBuilder {
+    hints: Vec<CatalogHint>,
+    bytes: usize,
+    max_bytes: usize,
+    overflow: bool,
+}
+
+impl HintBuilder {
+    fn record(&mut self, relative: &Path, parent_identity: FileIdentity) {
+        if self.overflow {
+            return;
+        }
+        let folded = crate::display_native_name(relative.file_name().unwrap()).to_lowercase();
+        self.bytes = self
+            .bytes
+            .saturating_add(relative.as_os_str().as_bytes().len())
+            .saturating_add(folded.len())
+            .saturating_add(std::mem::size_of::<CatalogHint>());
+        if self.bytes > self.max_bytes || self.hints.len() == MAX_ENTRIES {
+            self.overflow = true;
+            return;
+        }
+        self.hints.push(CatalogHint {
+            relative: relative.to_owned(),
+            folded,
+            parent_identity,
+        });
+    }
+}
+
+thread_local! {
+    static HINTS: RefCell<Option<HintBuilder>> = const { RefCell::new(None) };
+}
+
+pub(super) fn capture_hint(hint: FileType, path: &Path, parent_identity: FileIdentity) -> bool {
+    if hint != FileType::RegularFile {
+        return false;
+    }
+    HINTS.with_borrow_mut(|slot| {
+        if let Some(builder) = slot {
+            builder.record(path, parent_identity);
+            return true;
+        }
+        false
+    })
+}
+
+struct CatalogueMatch {
+    owner: u64,
+    query_epoch: u64,
+    checked: CheckedName,
+}
+
+struct WatchedHints {
+    owner: u64,
+    query_epoch: u64,
+    root: PathBuf,
+    identity: FileIdentity,
+    mounts: Vec<u8>,
+    watch: crate::IndexWatchSet,
+    summary: WalkSummary,
+    hints: Vec<CatalogHint>,
+    logical_bytes: usize,
+    invalidated: bool,
+}
+
+impl WatchedHints {
+    fn build(
+        root: &Path,
+        identity: FileIdentity,
+        options: WalkOptions,
+        max_bytes: usize,
+        cancel: &Cancellation,
+        mut mount: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<Self, Unservable> {
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        let before = mount().ok_or(Unservable::Fallback)?;
+        let mut watch = crate::IndexWatchSet::new().map_err(|_| Unservable::Fallback)?;
+        HINTS.with_borrow_mut(|slot| {
+            assert!(slot.is_none());
+            *slot = Some(HintBuilder {
+                hints: Vec::new(),
+                bytes: 0,
+                max_bytes,
+                overflow: false,
+            });
+        });
+        let summary =
+            visit_watched_local_index(root, identity, options, cancel, &mut watch, |entry| {
+                // A DT_UNKNOWN entry that really was a regular file reaches here.
+                if entry.kind == FileKind::Regular {
+                    HINTS.with_borrow_mut(|slot| {
+                        slot.as_mut()
+                            .unwrap()
+                            .record(entry.relative, entry.parent_identity)
+                    });
+                }
+            });
+        let mut builder = HINTS.with_borrow_mut(|slot| slot.take()).unwrap();
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        let summary = summary.map_err(|_| Unservable::Fallback)?;
+        if builder.overflow
+            || mount().as_ref() != Some(&before)
+            || !accepts_unchanged_watch(&mut watch, &summary)
+            || check_index_root(root, identity).is_err()
+        {
+            return Err(Unservable::Fallback);
+        }
+        builder.hints.sort_unstable_by(|a, b| {
+            a.relative
+                .as_os_str()
+                .as_bytes()
+                .cmp(b.relative.as_os_str().as_bytes())
+        });
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let owner = NEXT.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            owner,
+            query_epoch: 0,
+            root: root.to_owned(),
+            identity,
+            mounts: before,
+            watch,
+            summary,
+            hints: builder.hints,
+            logical_bytes: builder.bytes,
+            invalidated: false,
+        })
+    }
+
+    fn check_scope(
+        &mut self,
+        mount: &mut impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<(), Unservable> {
+        if self.invalidated
+            || mount().as_ref() != Some(&self.mounts)
+            || !accepts_unchanged_watch(&mut self.watch, &self.summary)
+            || check_index_root(&self.root, self.identity).is_err()
+        {
+            self.invalidated = true;
+            return Err(Unservable::Invalidated);
+        }
+        Ok(())
+    }
+
+    fn query(
+        &mut self,
+        raw: &str,
+        cancel: &Cancellation,
+        mut mount: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<Vec<CatalogueMatch>, Unservable> {
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        if raw.is_empty() || raw.len() > 256 || raw.contains('\0') {
+            return Err(Unservable::Fallback);
+        }
+        self.query_epoch = self
+            .query_epoch
+            .checked_add(1)
+            .ok_or(Unservable::Fallback)?;
+        self.check_scope(&mut mount)?;
+        let term = crate::fold_display_query(raw);
+        let mut found = Vec::with_capacity(ONE_PAGE);
+        for hint in &self.hints {
+            cancel.check().map_err(|_| Unservable::Cancelled)?;
+            if !crate::display_contains(&hint.folded, &term) {
+                continue;
+            }
+            if found.len() == ONE_PAGE {
+                return Err(Unservable::Fallback);
+            }
+            let key = IndexChildKey {
+                directory: hint.relative.parent().unwrap().to_owned(),
+                directory_identity: hint.parent_identity,
+                name: hint.relative.file_name().unwrap().to_owned(),
+            };
+            let live = observe_index_child(&self.root, self.identity, &key, cancel);
+            let item = match live {
+                Ok(IndexChildState::Present {
+                    kind: FileKind::Regular,
+                    identity,
+                }) => identity,
+                Err(ListError::Cancelled) => return Err(Unservable::Cancelled),
+                _ => {
+                    self.invalidated = true;
+                    return Err(Unservable::Invalidated);
+                }
+            };
+            found.push(CatalogueMatch {
+                owner: self.owner,
+                query_epoch: self.query_epoch,
+                checked: CheckedName {
+                    relative: hint.relative.clone(),
+                    item,
+                    parent: key.directory_identity,
+                },
+            });
+        }
+        self.check_scope(&mut mount)?;
+        Ok(found)
+    }
+
+    fn validate_selected(
+        &mut self,
+        receipt: &CatalogueMatch,
+        cancel: &Cancellation,
+        mut mount: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<(), Unservable> {
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        if receipt.owner != self.owner || receipt.query_epoch != self.query_epoch {
+            return Err(Unservable::Invalidated);
+        }
+        let hit = &receipt.checked;
+        self.check_scope(&mut mount)?;
+        match validate_indexed_entry(
+            &self.root,
+            self.identity,
+            &hit.relative,
+            hit.parent,
+            hit.item,
+            FileKind::Regular,
+            cancel,
+        ) {
+            Ok(()) => self.check_scope(&mut mount),
+            Err(ListError::Cancelled) => Err(Unservable::Cancelled),
+            Err(_) => {
+                self.invalidated = true;
+                Err(Unservable::Invalidated)
+            }
+        }
+    }
+}
+
+#[test]
+fn hint_catalogue_is_candidate_only_and_invalidates_on_directory_change() {
+    let root = Scratch::new();
+    let target = root.0.join("selected.txt");
+    std::fs::write(&target, b"original").unwrap();
+    std::fs::write(root.0.join("other.txt"), b"other").unwrap();
+    let id = DirectoryHandle::open(&root.0).unwrap().identity();
+    let cancel = Cancellation::default();
+    let mount = || Some(b"epoch".to_vec());
+    assert!(matches!(
+        WatchedHints::build(&root.0, id, supported_test_options(), 1, &cancel, mount),
+        Err(Unservable::Fallback)
+    ));
+    let mut c = WatchedHints::build(
+        &root.0,
+        id,
+        supported_test_options(),
+        32 * 1024 * 1024,
+        &cancel,
+        mount,
+    )
+    .unwrap();
+    assert_eq!(c.hints.len(), 2);
+    let a = c.query("selected", &cancel, mount).unwrap();
+    assert_eq!(a.len(), 1);
+    c.validate_selected(&a[0], &cancel, mount).unwrap();
+    assert!(c.query("absent", &cancel, mount).unwrap().is_empty());
+    assert_eq!(
+        c.validate_selected(&a[0], &cancel, mount),
+        Err(Unservable::Invalidated)
+    );
+    let b = c.query("selected", &cancel, mount).unwrap();
+    std::fs::rename(&target, root.0.join("old-original.txt")).unwrap();
+    std::fs::write(&target, b"replacement").unwrap();
+    assert_eq!(
+        c.validate_selected(&b[0], &cancel, mount),
+        Err(Unservable::Invalidated)
+    );
+    assert!(matches!(
+        c.query("other", &cancel, mount),
+        Err(Unservable::Invalidated)
+    ));
+}
+
+#[test]
+#[ignore = "requires a disposable canonical 100k fixture"]
+fn hint_catalogue_same_scope_repeated_selective_receipts() {
+    let root = PathBuf::from(std::env::var_os("JWM_PREFILTER_FIXTURE").unwrap());
+    let id = DirectoryHandle::open_without_symlinks(&root)
+        .unwrap()
+        .identity();
+    let cancel = Cancellation::default();
+    let t = Instant::now();
+    let mut c = WatchedHints::build(
+        &root,
+        id,
+        supported_test_options(),
+        32 * 1024 * 1024,
+        &cancel,
+        linux_mount_witness,
+    )
+    .unwrap();
+    let build = t.elapsed().as_micros();
+    assert_eq!(c.hints.len(), 100_000);
+    let mut receipts: Vec<(PathBuf, FileIdentity, FileIdentity)> = Vec::new();
+    for (label, query) in [
+        ("first", "机房交接"),
+        ("repeat", "机房交接.txt"),
+        ("miss", "absent-sentinel-test"),
+        ("dense", "entry-"),
+    ] {
+        let t = Instant::now();
+        let result = c.query(query, &cancel, linux_mount_witness);
+        let elapsed = t.elapsed().as_micros();
+        if label == "dense" {
+            assert!(matches!(result, Err(Unservable::Fallback)));
+            println!("hint-catalogue phase=dense fallback=true lookup_us={elapsed}");
+            continue;
+        }
+        let rows = result.unwrap();
+        if label == "miss" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 2);
+            for (row, (path, body)) in rows.iter().zip([
+                (
+                    "projects/alpha/records/机房交接.txt",
+                    b"alpha-proof-4701\n".as_slice(),
+                ),
+                (
+                    "projects/beta/records/机房交接.txt",
+                    b"beta-proof-7193\n".as_slice(),
+                ),
+            ]) {
+                assert_eq!(row.checked.relative, Path::new(path));
+                c.validate_selected(row, &cancel, linux_mount_witness)
+                    .unwrap();
+                assert_eq!(
+                    &std::fs::read(root.join(&row.checked.relative)).unwrap(),
+                    body
+                );
+            }
+            let observed: Vec<_> = rows
+                .iter()
+                .map(|r| (r.checked.relative.clone(), r.checked.item, r.checked.parent))
+                .collect();
+            if label == "first" {
+                receipts = observed
+            } else {
+                assert_eq!(observed, receipts)
+            }
+        }
+        println!(
+            "hint-catalogue phase={label} matched={} lookup_us={elapsed}",
+            rows.len()
+        );
+    }
+    println!(
+        "hint-catalogue names={} logical_bytes={} build_us={build}",
+        c.hints.len(),
+        c.logical_bytes
+    );
+}
