@@ -549,10 +549,75 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             || read_preview().as_str() == "alpha preview",
             "Space on the result opens the same scoped preview",
         );
+        send_key("Escape");
+        until(
+            || read_preview().is_empty(),
+            "clear the ready preview before holding a read",
+        );
+        let held = HeldPreview::new("sub/alpha/same-preview.txt");
+        send_key("space");
+        until(
+            || crate::index_search_ui::test_preview_completion_waiting_for(held.0),
+            "the alpha preview read is held before keyboard navigation",
+        );
+        send_key("Down");
+        until(
+            || {
+                beta.has_focus()
+                    && results.selected_row().as_ref() == Some(&beta)
+                    && preview_path.text().as_str() == "sub/beta/same-preview.txt"
+                    && read_preview().as_str() == "beta preview"
+            },
+            "Down renders the exact next preview without waiting for the old read",
+        );
+        drop(held);
+        until(
+            || {
+                !crate::index_search_ui::test_preview_completion_waiting_for(
+                    "sub/alpha/same-preview.txt",
+                )
+            },
+            "the canceled alpha preview completed without publication",
+        );
+        assert_eq!(preview_path.text().as_str(), "sub/beta/same-preview.txt");
+        assert_eq!(read_preview().as_str(), "beta preview");
+        send_key("Up");
+        until(
+            || {
+                alpha.has_focus()
+                    && results.selected_row().as_ref() == Some(&alpha)
+                    && preview_path.text().as_str() == "sub/alpha/same-preview.txt"
+                    && read_preview().as_str() == "alpha preview"
+            },
+            "Up restores the preceding row and its exact preview",
+        );
+        send_key("Up");
+        let boundary_pressed = Instant::now();
+        until(
+            || {
+                assert!(alpha.has_focus());
+                assert_eq!(results.selected_row().as_ref(), Some(&alpha));
+                assert_eq!(read_preview().as_str(), "alpha preview");
+                boundary_pressed.elapsed() >= Duration::from_millis(150)
+            },
+            "Up on the first row keeps the current preview and does not wrap",
+        );
+        println!("GTK4 {backend} search: Up/Down followed the exact text preview without wrapping");
         send_key("Tab");
         until(
             || preview_text.has_focus(),
             "Tab brings keyboard focus into the read-only preview",
+        );
+        send_key("Down");
+        let body_down = Instant::now();
+        until(
+            || {
+                assert!(preview_text.has_focus());
+                assert_eq!(results.selected_row().as_ref(), Some(&alpha));
+                assert_eq!(read_preview().as_str(), "alpha preview");
+                body_down.elapsed() >= Duration::from_millis(150)
+            },
+            "Down in the preview body remains a text-navigation key",
         );
         send_key("Escape");
         until(
