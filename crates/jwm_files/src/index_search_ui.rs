@@ -293,6 +293,7 @@ struct SearchPanel {
     queued: Cell<bool>,
     closed: Cell<bool>,
     entry: gtk::Entry,
+    entry_preedit: Cell<bool>,
     sort: gtk::CheckButton,
     kind: gtk::DropDown,
     show_hidden: gtk::CheckButton,
@@ -1067,6 +1068,42 @@ impl SearchPanel {
         self.preview_text.buffer().set_text("");
     }
 
+    fn focus_result_from_entry(&self) -> bool {
+        if self.closed.get()
+            || self.entry_preedit.get()
+            || !self.idle()
+            || !self.ready.get()
+            || self.stale.get()
+            || !current(&self.browser)
+        {
+            return false;
+        }
+        let Some(focus) = self
+            .window
+            .upgrade()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+        else {
+            return false;
+        };
+        if focus != *self.entry.upcast_ref::<gtk::Widget>() && !focus.is_ancestor(&self.entry) {
+            return false;
+        }
+        let scope = self.pages.borrow().scope;
+        if scope.is_none_or(|scope| self.index_changed(scope)) {
+            return false;
+        }
+        let Some(row) = self.list.selected_row().or_else(|| self.list.row_at_index(0)) else {
+            return false;
+        };
+        if !row.grab_focus() {
+            return false;
+        }
+        if self.list.selected_row().as_ref() != Some(&row) {
+            self.list.select_row(Some(&row));
+        }
+        true
+    }
+
     fn selected_row_has_focus(&self) -> bool {
         self.window
             .upgrade()
@@ -1574,6 +1611,7 @@ fn show(
         queued: Cell::new(false),
         closed: Cell::new(false),
         entry,
+        entry_preedit: Cell::new(true),
         sort,
         kind,
         show_hidden,
@@ -1644,6 +1682,21 @@ fn show(
             ui.submit(Direction::First);
         }
     });
+    // Alt-modified keys can bypass GTK's IM filter. Track the internal
+    // editable's preedit explicitly, and leave the shortcut off if unavailable.
+    if let Some(text) = ui.entry.delegate().and_downcast::<gtk::Text>() {
+        ui.entry_preedit.set(false);
+        ui.entry.set_tooltip_text(Some(
+            r"按显示名称查找，原始字节显示为 \xNN，字面反斜杠显示为 \\。Alt+↓ 转到查找结果。",
+        ));
+        let weak = Rc::downgrade(&ui);
+        text.connect_preedit_changed(move |_, value| {
+            if let Some(ui) = weak.upgrade() {
+                ui.entry_preedit.set(!value.is_empty());
+            }
+        });
+    }
+
     // Start work only on explicit activation. IME preedit never queues a query.
     let weak = Rc::downgrade(&ui);
     ui.entry.connect_changed(move |_| {
@@ -1671,6 +1724,12 @@ fn show(
                 return glib::Propagation::Proceed;
             }
             ui.entry.select_region(0, -1);
+        } else if key == gtk::gdk::Key::Down
+            && keyboard_modifiers == gtk::gdk::ModifierType::ALT_MASK
+        {
+            if !ui.focus_result_from_entry() {
+                return glib::Propagation::Proceed;
+            }
         } else if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
             && keyboard_modifiers == gtk::gdk::ModifierType::CONTROL_MASK
             && ui.reveal.is_sensitive()

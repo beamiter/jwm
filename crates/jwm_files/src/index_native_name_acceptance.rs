@@ -701,6 +701,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 samples_us[14], samples_us[28],
             );
         }
+        results.select_row(Some(&alpha));
         assert!(alpha.grab_focus());
         send_key("ctrl+f");
         until(
@@ -711,10 +712,36 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             },
             "Ctrl+F focuses the same search and selects the entire previous query",
         );
+        send_key("alt+Down");
+        until(
+            || alpha.has_focus() && results.selected_row().as_ref() == Some(&alpha),
+            "Alt+Down restores focus to the exact selected result",
+        );
+        assert!(read_preview().is_empty());
+        send_key("ctrl+f");
+        until(
+            || query.selection_bounds() == Some((0, query.text_length().into())),
+            "Ctrl+F can return to and select the previous query",
+        );
         send_key("k");
         until(
             || query.text().as_str() == "k" && results.row_at_index(0).is_none(),
             "typing replaces the query without running a new search",
+        );
+        send_key("alt+Down");
+        let entry_focused = || {
+            gtk::prelude::GtkWindowExt::focus(&first).is_some_and(|focus| {
+                focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+            })
+        };
+        let empty_key = Instant::now();
+        until(
+            || {
+                assert!(entry_focused());
+                assert!(results.row_at_index(0).is_none());
+                empty_key.elapsed() >= Duration::from_millis(150)
+            },
+            "Alt+Down is inert before new results exist",
         );
         send_key("Return");
         until(
@@ -726,6 +753,21 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         );
         assert_eq!(panel(&app).as_ref(), Some(&first));
         println!("GTK4 {backend} search: Ctrl+F reused the panel for a different query");
+
+        assert!(results.selected_row().is_none());
+        assert!(query.grab_focus());
+        let first_result = results.row_at_index(0).unwrap();
+        send_key("alt+Down");
+        until(
+            || {
+                first_result.has_focus() && results.selected_row().as_ref() == Some(&first_result)
+            },
+            "Alt+Down focuses the first displayed result when none was selected",
+        );
+        assert!(read_preview().is_empty());
+        println!(
+            "GTK4 {backend} search: Alt+Down focused selected or first result, not an empty query"
+        );
 
         assert!(query.grab_focus());
         send_key("space");
@@ -1689,7 +1731,44 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
         "the exact result settled with no duplicate search",
     );
     if shortcut_flow {
+        assert!(query.grab_focus());
+        let query_has_focus = || {
+            gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+                focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
+            })
+        };
         fs::write(receipt.join("result-ready"), b"").unwrap();
+        until(
+            || preedit.borrow().last().is_some_and(|text| !text.is_empty()),
+            "real Pinyin preedit started with the existing results still visible",
+        );
+        fs::write(receipt.join("result-preedit"), b"").unwrap();
+        until(
+            || receipt.join("result-preedit-shortcut-sent").is_file(),
+            "the driver pressed Alt+Down during preedit",
+        );
+        let shortcut_sent = Instant::now();
+        until(
+            || {
+                assert!(query_has_focus());
+                assert!(preedit.borrow().last().is_some_and(|text| !text.is_empty()));
+                assert_eq!(query.text().as_str(), "你好");
+                assert_eq!(row_names(&results), ["sub/你好.txt"]);
+                assert_eq!(count(), 1);
+                shortcut_sent.elapsed() >= Duration::from_millis(300)
+            },
+            "Alt+Down kept focus and existing results intact during composition",
+        );
+        fs::write(receipt.join("result-preedit-shortcut-checked"), b"").unwrap();
+        until(
+            || {
+                query_has_focus()
+                    && preedit.borrow().last().is_some_and(String::is_empty)
+                    && query.text().as_str() == "你好"
+            },
+            "Escape cleared the second preedit without committing or moving focus",
+        );
+        fs::write(receipt.join("result-preedit-cleared"), b"").unwrap();
         let row = results.row_at_index(0).unwrap();
         let row_has_focus = || {
             results.selected_row().as_ref() == Some(&row)
@@ -1699,7 +1778,7 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
         };
         until(
             row_has_focus,
-            "native Tab navigation selected and focused the exact result",
+            "native Alt+Down selected and focused the exact Unicode result",
         );
         assert!(read_preview().is_empty());
         fs::write(receipt.join("result-focused"), b"").unwrap();
