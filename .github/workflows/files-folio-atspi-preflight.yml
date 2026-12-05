@@ -1,4 +1,4 @@
-name: Preflight Folio selected search identity
+name: Same-host JWM and Folio search identity preflight
 on:
   push:
     branches: [ci/files-folio-atspi-20261205]
@@ -12,7 +12,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,8 @@ jobs:
             qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
             libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
             noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils \
-            tesseract tesseract-data-eng
+            tesseract tesseract-data-eng gtk4 glib2-devel libjpeg-turbo rust python-atspi python-pillow \
+            xorg-xprop
           useradd -M folio-test
       - name: Build frozen upstream Folio, not a distribution package
         run: |
@@ -53,6 +54,61 @@ jobs:
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
           cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
           sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
+      - name: Build JWM Files release in the same Arch runner
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          rustc --version --verbose >> "$dir/source.txt"
+          cat /proc/cpuinfo | sed -n '/^model name/{p;q;}' >> "$dir/source.txt"
+          test -x /usr/bin/python3
+          /usr/bin/python3 -c 'import gi,pyatspi'
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+          sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/jwm.sha256"
+      - name: Run the existing JWM correctness gate and freeze its warm corpus for Folio
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          bench="/tmp/j-p-$GITHUB_RUN_ID"
+          test ! -e "$bench"
+          install -d -m 0700 -o folio-test "$bench"
+          status=0
+          runuser -u folio-test -- /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$bench/j" --apps jwm-files --build-label release \
+            --jwm-binary "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --files "$CORPUS_FILES" --surfaces fresh reused --samples 2 --max-attempts 2 \
+            --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
+          /usr/bin/python3 - "$bench/j" "$dir" "$status" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+          run, out = map(Path, sys.argv[1:3])
+          output = out / "jwm-preflight"
+          output.mkdir()
+          for path in sorted(run.glob("*.json")):
+              shutil.copyfile(path, output / path.name)
+          for directory in sorted(run.glob("*-jwm-files-*")):
+              if not directory.is_dir():
+                  continue
+              target = output / directory.name
+              target.mkdir()
+              for path in directory.iterdir():
+                  if path.is_file() and (path.suffix in {".json", ".jsonl", ".log", ".png"}):
+                      shutil.copyfile(path, target / path.name)
+          index_path = run / "index.json"
+          index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+          cohorts = [a for state in index.get("states", [])
+                     for a in (state.get("summary") or {}).get("cohorts", [])]
+          passed = (int(sys.argv[3]) in (0, 1) and not index.get("unfinished_states")
+                    and len(cohorts) == 2 and all(a["passed"] == 2 and a["all_trials_passed"]
+                                                 for a in cohorts))
+          (out / "jwm-gate.json").write_text(json.dumps({
+              "passed": passed, "runner_status": int(sys.argv[3]), "corpus_identity": "shared",
+              "scope": "correctness only; imbalanced preflight order; no timing comparison"
+          }) + "\n")
+          if not passed:
+              raise SystemExit("JWM did not complete the two-target native preflight on both surfaces")
+          PY
       - name: Return to the same Folio window and open the other duplicate
         timeout-minutes: 6
         run: |
@@ -60,14 +116,17 @@ jobs:
           dir="$RUNNER_TEMP/folio-atspi"
           chown folio-test "$dir"
           viewer="$GITHUB_WORKSPACE/crates/jwm_files/tests/search_benchmark_viewer.py"
-          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" "$CORPUS_FILES" <<'PRIVATE'
+          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" "/tmp/j-p-$GITHUB_RUN_ID/j/corpora/$CORPUS_FILES" <<'PRIVATE'
           set -euo pipefail
           folio="$1"
           dir="$2"
           viewer="$3"
           profile=$(mktemp -d)
           trap 'rm -rf -- "$profile"' EXIT
-          /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files "$4" > "$dir/manifest.json"
+          corpus="$4"
+          test -d "$corpus/search-root"
+          cp "$corpus/manifest.json" "$dir/manifest.json"
+          sha256sum "$corpus/manifest.json" > "$dir/corpus.sha256"
           export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
           export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
           install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/applications" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
@@ -89,10 +148,10 @@ jobs:
           update-desktop-database "$XDG_DATA_HOME/applications"
           export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8 GSETTINGS_BACKEND=memory
           export QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
-          export JWM_SEARCH_PROFILE_ROOT="$profile" JWM_SEARCH_OUTPUT_ROOT="$dir" JWM_SEARCH_CORPUS_PARENT="$profile/corpus"
+          export JWM_SEARCH_PROFILE_ROOT="$profile" JWM_SEARCH_OUTPUT_ROOT="$dir" JWM_SEARCH_CORPUS_PARENT="$corpus"
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
           dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' bash -s -- \
-            "$folio" "$profile/corpus/search-root" "$dir" <<'SH'
+            "$folio" "$corpus/search-root" "$dir" <<'SH'
           set -euo pipefail
           export JWM_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
           dbus-update-activation-environment DISPLAY XAUTHORITY
@@ -166,7 +225,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-folio-identity-preflight-${{ matrix.files }}
+          name: files-dual-manager-identity-preflight-${{ matrix.files }}
           path: ${{ runner.temp }}/folio-atspi
           if-no-files-found: warn
           retention-days: 7
