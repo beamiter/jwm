@@ -261,13 +261,24 @@ def worker(args):
             with (output / "paired-trials.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
     observed = sum(row["outcome"] == "observed" for row in rows)
+    counts = {
+        app: {name: sum(r["app"] == app and r["expected_target"] == target
+                        and r["outcome"] == "observed" for r in rows)
+              for name, target in sorted(targets.items())}
+        for app in ("jwm-files", "folio")
+    }
+    formal = args.pairs == 32
+    complete = len(rows) == 2 * args.pairs
+    sufficient = complete and (all(n >= 15 for c in counts.values() for n in c.values())
+                               if formal else observed == 2 * args.pairs)
     (output / "paired-gate.json").write_text(json.dumps(
-        {"planned": 2 * args.pairs, "observed": observed,
+        {"planned": 2 * args.pairs, "observed": observed, "complete": complete,
+         "valid_by_app_and_target": counts, "comparison_eligible": sufficient and formal,
          "scope": "warm corpus; fresh processes; shared display, common after-paint endpoint",
-         "formal": False, "observer_cost_reported_separately": True,
+         "formal": formal, "observer_cost_reported_separately": True,
          "observers": "in-memory X11 pixel readiness for both; offline OCR and viewer hash",
          "negative_or_timeouts_retained": True}) + "\n")
-    return int(observed != 2 * args.pairs)
+    return int(not sufficient)
 
 
 def main():
@@ -276,7 +287,7 @@ def main():
         parser.add_argument("--" + key, type=Path)
     parser.add_argument("--pairs", default=4, type=int)
     args = parser.parse_args()
-    if not 1 <= args.pairs <= 30 or not args.folio or not args.folio.is_absolute():
+    if args.pairs not in (4, 32) or not args.folio or not args.folio.is_absolute():
         parser.error("require a bounded pair count and the absolute Folio binary")
     if args.config:
         return worker(args)
