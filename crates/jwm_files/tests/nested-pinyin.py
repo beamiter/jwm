@@ -379,13 +379,21 @@ def run(args, out, report):
                 save()
                 wait(lambda: (receipt / "result-ready").is_file() and files.poll() is None,
                      "explicit Return did not yield the sole Unicode result")
-                for _ in range(12):
-                    if (receipt / "result-focused").is_file():
-                        break
-                    key("Tab")
-                    time.sleep(0.18)
+                _, previous, _ = compose_pinyin()
+                wait(lambda: (receipt / "result-preedit").is_file() and files.poll() is None,
+                     "Files did not observe real preedit over the existing result")
+                key("alt+Down")
+                (receipt / "result-preedit-shortcut-sent").touch(exist_ok=False)
+                wait(lambda: (receipt / "result-preedit-shortcut-checked").is_file() and files.poll() is None,
+                     "Alt+Down disturbed composition or result selection")
+                key("Escape")
+                wait(lambda: (receipt / "result-preedit-cleared").is_file() and files.poll() is None,
+                     "Escape did not cancel the second composition")
+                require(not events(read(files_log)[previous:], "zwp_text_input_v3", "commit_string"),
+                        "the results shortcut or Escape unexpectedly committed second preedit")
+                key("alt+Down")
                 wait(lambda: (receipt / "result-focused").is_file() and files.poll() is None,
-                     "native Tab did not select and focus the exact result", seconds=2)
+                     "native Alt+Down did not select and focus the exact Unicode result", seconds=2)
                 key("space")
                 wait(lambda: (receipt / "preview-ready").is_file() and files.poll() is None,
                      "Space on the result did not open the exact read-only preview")

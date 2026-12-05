@@ -1136,6 +1136,10 @@ is 160,000 observed names (including directory and hidden names), 8,192
 directories, and depth 48. A failed or over-budget scan is reported explicitly.
 
 Press Enter in the query field or click **查找** to start at the first page.
+From the query field, **Alt+↓** focuses the selected result, or the first
+displayed result if none is selected. It does not open a file or rerun the
+query, and it leaves focus in the entry during input-method composition
+or when there are no current results. **Ctrl+F** returns to the query.
 Path order compares the original relative path bytes. Relevance puts exact names
 first, followed by prefixes and other substrings, with depth and raw path
 as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
