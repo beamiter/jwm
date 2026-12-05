@@ -1,4 +1,4 @@
-name: Files watched name-hint catalogue guard proof
+name: Files typed and ranked name-hint catalogue guard proof
 on:
   push:
     branches: [ci/files-selective-metadata-probe-dec5]

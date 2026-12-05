@@ -661,6 +661,8 @@ struct CatalogHint {
     relative: PathBuf,
     folded: String,
     parent_identity: FileIdentity,
+    kind: FileKind,
+    observed_identity: Option<FileIdentity>,
 }
 
 struct HintBuilder {
@@ -671,7 +673,13 @@ struct HintBuilder {
 }
 
 impl HintBuilder {
-    fn record(&mut self, relative: &Path, parent_identity: FileIdentity) {
+    fn record(
+        &mut self,
+        relative: &Path,
+        parent_identity: FileIdentity,
+        kind: FileKind,
+        observed_identity: Option<FileIdentity>,
+    ) {
         if self.overflow {
             return;
         }
@@ -689,6 +697,8 @@ impl HintBuilder {
             relative: relative.to_owned(),
             folded,
             parent_identity,
+            kind,
+            observed_identity,
         });
     }
 }
@@ -703,7 +713,7 @@ pub(super) fn capture_hint(hint: FileType, path: &Path, parent_identity: FileIde
     }
     HINTS.with_borrow_mut(|slot| {
         if let Some(builder) = slot {
-            builder.record(path, parent_identity);
+            builder.record(path, parent_identity, FileKind::Regular, None);
             return true;
         }
         false
@@ -714,6 +724,32 @@ struct CatalogueMatch {
     owner: u64,
     query_epoch: u64,
     checked: CheckedName,
+    kind: FileKind,
+    tier: u8,
+    depth: usize,
+}
+
+#[derive(Clone, Copy)]
+enum KindChoice {
+    Any,
+    Regular,
+    Directory,
+}
+
+impl KindChoice {
+    fn accepts(self, kind: FileKind) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Regular => kind == FileKind::Regular,
+            Self::Directory => kind == FileKind::Directory,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OrderChoice {
+    Path,
+    Relevance,
 }
 
 struct WatchedHints {
@@ -752,14 +788,16 @@ impl WatchedHints {
         });
         let summary =
             visit_watched_local_index(root, identity, options, cancel, &mut watch, |entry| {
-                // A DT_UNKNOWN entry that really was a regular file reaches here.
-                if entry.kind == FileKind::Regular {
-                    HINTS.with_borrow_mut(|slot| {
-                        slot.as_mut()
-                            .unwrap()
-                            .record(entry.relative, entry.parent_identity)
-                    });
-                }
+                // Securely observed directories, links, special files, and
+                // fallback entries retain their original kind and identity.
+                HINTS.with_borrow_mut(|slot| {
+                    slot.as_mut().unwrap().record(
+                        entry.relative,
+                        entry.parent_identity,
+                        entry.kind,
+                        Some(entry.identity),
+                    )
+                });
             });
         let mut builder = HINTS.with_borrow_mut(|slot| slot.take()).unwrap();
         cancel.check().map_err(|_| Unservable::Cancelled)?;
@@ -813,6 +851,17 @@ impl WatchedHints {
         &mut self,
         raw: &str,
         cancel: &Cancellation,
+        mount: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<Vec<CatalogueMatch>, Unservable> {
+        self.query_as(raw, KindChoice::Regular, OrderChoice::Path, cancel, mount)
+    }
+
+    fn query_as(
+        &mut self,
+        raw: &str,
+        choice: KindChoice,
+        order: OrderChoice,
+        cancel: &Cancellation,
         mut mount: impl FnMut() -> Option<Vec<u8>>,
     ) -> Result<Vec<CatalogueMatch>, Unservable> {
         cancel.check().map_err(|_| Unservable::Cancelled)?;
@@ -828,7 +877,7 @@ impl WatchedHints {
         let mut found = Vec::with_capacity(ONE_PAGE);
         for hint in &self.hints {
             cancel.check().map_err(|_| Unservable::Cancelled)?;
-            if !crate::display_contains(&hint.folded, &term) {
+            if !choice.accepts(hint.kind) || !crate::display_contains(&hint.folded, &term) {
                 continue;
             }
             if found.len() == ONE_PAGE {
@@ -841,10 +890,12 @@ impl WatchedHints {
             };
             let live = observe_index_child(&self.root, self.identity, &key, cancel);
             let item = match live {
-                Ok(IndexChildState::Present {
-                    kind: FileKind::Regular,
-                    identity,
-                }) => identity,
+                Ok(IndexChildState::Present { kind, identity })
+                    if kind == hint.kind
+                        && hint.observed_identity.is_none_or(|old| old == identity) =>
+                {
+                    identity
+                }
                 Err(ListError::Cancelled) => return Err(Unservable::Cancelled),
                 _ => {
                     self.invalidated = true;
@@ -854,6 +905,15 @@ impl WatchedHints {
             found.push(CatalogueMatch {
                 owner: self.owner,
                 query_epoch: self.query_epoch,
+                kind: hint.kind,
+                tier: if hint.folded == term {
+                    0
+                } else if hint.folded.starts_with(&term) {
+                    1
+                } else {
+                    2
+                },
+                depth: key.directory.components().count(),
                 checked: CheckedName {
                     relative: hint.relative.clone(),
                     item,
@@ -862,6 +922,15 @@ impl WatchedHints {
             });
         }
         self.check_scope(&mut mount)?;
+        if matches!(order, OrderChoice::Relevance) {
+            found.sort_unstable_by(|a, b| {
+                (a.tier, a.depth, a.checked.relative.as_os_str().as_bytes()).cmp(&(
+                    b.tier,
+                    b.depth,
+                    b.checked.relative.as_os_str().as_bytes(),
+                ))
+            });
+        }
         Ok(found)
     }
 
@@ -875,6 +944,9 @@ impl WatchedHints {
         if receipt.owner != self.owner || receipt.query_epoch != self.query_epoch {
             return Err(Unservable::Invalidated);
         }
+        if !matches!(receipt.kind, FileKind::Regular | FileKind::Directory) {
+            return Err(Unservable::Fallback);
+        }
         let hit = &receipt.checked;
         self.check_scope(&mut mount)?;
         match validate_indexed_entry(
@@ -883,7 +955,7 @@ impl WatchedHints {
             &hit.relative,
             hit.parent,
             hit.item,
-            FileKind::Regular,
+            receipt.kind,
             cancel,
         ) {
             Ok(()) => self.check_scope(&mut mount),
@@ -959,7 +1031,7 @@ fn hint_catalogue_same_scope_repeated_selective_receipts() {
     )
     .unwrap();
     let build = t.elapsed().as_micros();
-    assert_eq!(c.hints.len(), 100_000);
+    assert_eq!(c.hints.len(), 106_006);
     let mut receipts: Vec<(PathBuf, FileIdentity, FileIdentity)> = Vec::new();
     for (label, query) in [
         ("first", "机房交接"),
@@ -1018,4 +1090,111 @@ fn hint_catalogue_same_scope_repeated_selective_receipts() {
         c.hints.len(),
         c.logical_bytes
     );
+}
+
+#[test]
+fn catalogue_preserves_typed_ranked_visible_and_escaped_paths() {
+    let root = Scratch::new();
+    for path in ["report", "elsewhere"] {
+        std::fs::create_dir(root.0.join(path)).unwrap();
+    }
+    for path in [
+        "archive-report.txt",
+        "report-top.txt",
+        "elsewhere/report",
+        ".report-hidden",
+    ] {
+        std::fs::write(root.0.join(path), b"test").unwrap();
+    }
+    std::os::unix::fs::symlink("elsewhere/report", root.0.join("report-link")).unwrap();
+    std::fs::write(root.0.join(OsStr::from_bytes(b"item-\x80")), b"native").unwrap();
+    std::fs::write(root.0.join("item-\\x80"), b"literal").unwrap();
+    let id = DirectoryHandle::open(&root.0).unwrap().identity();
+    let cancel = Cancellation::default();
+    let mount = || Some(b"epoch".to_vec());
+    let mut c = WatchedHints::build(
+        &root.0,
+        id,
+        supported_test_options(),
+        32 * 1024 * 1024,
+        &cancel,
+        mount,
+    )
+    .unwrap();
+    let paths = |r: &[CatalogueMatch]| {
+        r.iter()
+            .map(|m| m.checked.relative.clone())
+            .collect::<Vec<_>>()
+    };
+    let ranked = c
+        .query_as(
+            "report",
+            KindChoice::Any,
+            OrderChoice::Relevance,
+            &cancel,
+            mount,
+        )
+        .unwrap();
+    assert_eq!(
+        paths(&ranked),
+        [
+            "report",
+            "elsewhere/report",
+            "report-link",
+            "report-top.txt",
+            "archive-report.txt"
+        ]
+        .map(PathBuf::from)
+    );
+    assert_eq!(ranked[2].kind, FileKind::Symlink);
+    assert_eq!(
+        c.validate_selected(&ranked[2], &cancel, mount),
+        Err(Unservable::Fallback)
+    );
+    let dirs = c
+        .query_as(
+            "report",
+            KindChoice::Directory,
+            OrderChoice::Path,
+            &cancel,
+            mount,
+        )
+        .unwrap();
+    assert_eq!(paths(&dirs), [PathBuf::from("report")]);
+    c.validate_selected(&dirs[0], &cancel, mount).unwrap();
+    let files = c
+        .query_as(
+            "report",
+            KindChoice::Regular,
+            OrderChoice::Path,
+            &cancel,
+            mount,
+        )
+        .unwrap();
+    assert_eq!(
+        paths(&files),
+        ["archive-report.txt", "elsewhere/report", "report-top.txt"].map(PathBuf::from)
+    );
+    let escaped = c.query(r"\x80", &cancel, mount).unwrap();
+    assert_eq!(
+        paths(&escaped),
+        [PathBuf::from(OsStr::from_bytes(b"item-\x80"))]
+    );
+    let literal = c.query(r"\\x80", &cancel, mount).unwrap();
+    assert_eq!(paths(&literal), [PathBuf::from("item-\\x80")]);
+    drop(c);
+    let mut hidden = WatchedHints::build(
+        &root.0,
+        id,
+        WalkOptions {
+            show_hidden: true,
+            ..supported_test_options()
+        },
+        32 * 1024 * 1024,
+        &cancel,
+        mount,
+    )
+    .unwrap();
+    let hidden = hidden.query("report-hidden", &cancel, mount).unwrap();
+    assert_eq!(paths(&hidden), [PathBuf::from(".report-hidden")]);
 }
