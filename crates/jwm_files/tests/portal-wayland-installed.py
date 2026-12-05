@@ -553,8 +553,14 @@ def main():
         p.error("requires an owned CI workspace and a fresh private D-Bus session")
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     lease = runtime.stat()
-    if lease.st_uid != os.getuid() or lease.st_mode & 0o077 or any(runtime.iterdir()):
-        p.error("requires a fresh owner-only canonical login runtime directory")
+    entries = sorted(entry.name for entry in runtime.iterdir())
+    print(f"fixture runtime owner={lease.st_uid} mode={lease.st_mode & 0o777:o} startup entries={entries}", flush=True)
+    # Shell already checked freshness before launching the private D-Bus.
+    # That bus may create an owned socket in XDG_RUNTIME_DIR before Python starts.
+    if (lease.st_uid != os.getuid() or lease.st_mode & 0o077
+            or any(entry == "doc" or entry == "jwm-ipc.sock" or entry.startswith("wayland-")
+                   for entry in entries)):
+        p.error("requires an owner-only runtime without an existing compositor or document mount")
     a.out.mkdir(parents=True, exist_ok=True)
     with a.jwm.open("rb") as file:
         report = {"jwm_sha256": hashlib.file_digest(file, "sha256").hexdigest(),

@@ -88,6 +88,7 @@ jobs:
           fi
           sudo install -d -m 0700 -o "$fixture" -g "$fixture" "$candidate"
           runtime="$candidate"
+          sudo -u "$fixture" test -z "$(sudo find "$runtime" -mindepth 1 -maxdepth 1 -print)"
           install -d -m 0700 "$root/home/.local/libexec" "$root/config/xdg-desktop-portal" "$root/data/dbus-1/services" \
             "$root/data/xdg-desktop-portal/portals" "$root/cache" "$root/state" "$root/bin"
           binary="$root/home/.local/libexec/jwm-portal"
