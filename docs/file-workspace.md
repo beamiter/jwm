@@ -1800,8 +1800,10 @@ breadcrumb focused, Menu or Shift+F10 opens the same actions. The ellipsis
 opens older ancestors when the path is deep. Labels may be shortened, but
 clicks use the underlying native path. **Ctrl+L** opens the address editor.
 With the cursor at the end of the path, **Tab** completes a matching local
-directory. Press it again to cycle through up to 32 matches. Relative
-paths, `~/`, and local file URIs are supported. Type a leading dot in
+directory. Press it again to cycle through up to 32 matches. Once multiple
+matches are available, **Shift+Tab** cycles backward through the same matches.
+Neither key opens the directory. Relative paths, `~/`, and local file URIs
+are supported. Type a leading dot in
 the last component to include hidden directories. Native names that
 require escaping are filled in as lossless file URIs. **Enter** opens the
 completed directory and **Esc** closes the editor. A failed address load
