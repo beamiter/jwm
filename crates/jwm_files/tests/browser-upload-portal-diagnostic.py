@@ -1,0 +1,192 @@
+"""Chrome file input through the real GTK portal on its own X11/session bus."""
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+from urllib.request import ProxyHandler, build_opener
+
+from gi.repository import Gio, GLib
+
+from browser_download_filemanager1 import Browser, stop, wait_for
+
+PAGE = b"""<!doctype html><meta charset=utf-8><title>Private Chromium file portal test</title>
+<style>input {display:block;margin:8px 30px 30px} label {display:inline-block;padding:12px;background:#dedede}</style>
+<label for=choose>Open fixture</label><input type=file id=choose>
+<label for=cancel>Cancel fixture</label><input type=file id=cancel>
+<script>
+window.events=[];
+for (const field of document.querySelectorAll('input')) {
+  field.addEventListener('change', async () => {
+    const file=field.files[0];
+    const event={id:field.id,type:'change',count:field.files.length};
+    if (file) {
+      const bytes=await file.arrayBuffer();
+      const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+      Object.assign(event,{name:file.name,size:bytes.byteLength,sha256:
+        Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('')});
+    }
+    events.push(event);
+  });
+  field.addEventListener('cancel', () => events.push({id:field.id,type:'cancel',count:field.files.length}));
+}
+</script>"""
+
+
+class Page(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(PAGE)))
+        self.end_headers()
+        self.wfile.write(PAGE)
+
+    def log_message(self, *_):
+        pass
+
+
+def xdo(*args, **kwargs):
+    return subprocess.run(("xdotool", *args), check=True, timeout=4, **kwargs)
+
+
+def owner_pid(bus, name):
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                         "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)),
+                         GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NONE, 4000, None).unpack()[0]
+
+
+def visible(pid):
+    found = subprocess.run(("xdotool", "search", "--onlyvisible", "--pid", str(pid)),
+                           capture_output=True, text=True, timeout=4, check=False)
+    return set(found.stdout.splitlines())
+
+
+def main():
+    root, out, pid, chrome = sys.argv[1:]
+    root, out, pid = Path(root).resolve(), Path(out).resolve(), int(pid)
+    assert os.environ["DISPLAY"] == os.environ["JWM_CHOOSER_PRIVATE_DISPLAY"]
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    assert Path(os.environ["HOME"]).resolve().is_relative_to(root)
+    assert Path(os.environ["XDG_RUNTIME_DIR"]).resolve().is_relative_to(root)
+    assert not os.environ.get("NO_CHROME_XDG_PORTAL_FILE_DIALOG")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    assert owner_pid(bus, "org.freedesktop.portal.Desktop") == pid
+    gtk_pid = owner_pid(bus, "org.freedesktop.impl.portal.desktop.gtk")
+    fixture = root / "browser fixture"
+    fixture.mkdir()
+    desired = fixture / "交接 % 浏览器.txt"
+    payload = b"selected native browser fixture\n"
+    desired.write_bytes(payload)
+    (fixture / "交接 % 浏览器副本.txt").write_bytes(b"do not read the sibling\n")
+    profile = root / "chrome-profile"
+    profile.mkdir(mode=0o700)
+    version = subprocess.check_output([chrome, "--version"], timeout=6, text=True).strip()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    port_path = profile / "DevToolsActivePort"
+    trace = out / "browser-bus.log"
+    browser = process = monitor = None
+    try:
+        with (out / "browser.log").open("wb") as err, trace.open("wb") as messages:
+            monitor = subprocess.Popen(["stdbuf", "-oL", "dbus-monitor", "--session",
+                                        "type='method_call',interface='org.freedesktop.portal.FileChooser',member='OpenFile'"],
+                                       stdout=messages, stderr=messages)
+            wait_for(lambda: trace.stat().st_size, "private bus monitor did not start")
+            process = subprocess.Popen([chrome, "--no-first-run", "--no-default-browser-check", "--disable-sync",
+                                        "--disable-background-networking", "--ozone-platform=x11",
+                                        "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                                        f"--user-data-dir={profile}", url], stdout=err, stderr=err,
+                                       start_new_session=True)
+            opener = build_opener(ProxyHandler({}))
+
+            def target():
+                assert process.poll() is None, "Chrome stopped; sandbox was not disabled"
+                if not port_path.exists():
+                    return None
+                port = port_path.read_text().splitlines()
+                if not port:
+                    return None
+                try:
+                    with opener.open(f"http://127.0.0.1:{int(port[0])}/json/list", timeout=2) as response:
+                        tabs = json.load(response)
+                except OSError:
+                    return None
+                return next((t["webSocketDebuggerUrl"] for t in tabs if t.get("url") == url), None)
+
+            browser = Browser(wait_for(target, "private browser tab unavailable", seconds=18))
+
+            def evaluate(expression):
+                return browser.call("Runtime.evaluate", expression=expression,
+                                    returnByValue=True).get("result", {}).get("value")
+
+            for field in ("choose", "cancel"):
+                before = visible(gtk_pid)
+                offset = trace.stat().st_size
+                browser.click(f'document.querySelector("label[for={field}]")', "native file input")
+
+                def sender():
+                    msg = trace.read_bytes()[offset:].decode(errors="replace")
+                    return re.search(r"sender=(:[\d.]+).*interface=org\.freedesktop\.portal\.FileChooser; member=OpenFile", msg)
+
+                match = wait_for(sender, "Chrome did not send public FileChooser.OpenFile")
+                caller = owner_pid(bus, match.group(1))
+                assert os.getpgid(caller) == process.pid, (caller, process.pid)
+
+                def dialog():
+                    windows = visible(gtk_pid) - before
+                    named = [x for x in windows
+                             if xdo("getwindowname", x, capture_output=True, text=True).stdout.strip()]
+                    assert len(named) <= 1, named
+                    return named[0] if named else None
+
+                window = wait_for(dialog, "GTK provider did not show the browser chooser")
+                xdo("windowsize", window, "950", "680")
+                xdo("windowmove", window, "56", "64")
+                xdo("windowfocus", "--sync", window)
+                subprocess.run(("import", "-window", window, str(out / f"browser-{field}.png")),
+                               check=True, timeout=5)
+                if field == "choose":
+                    xdo("key", "--clearmodifiers", "ctrl+l")
+                    subprocess.run(("xclip", "-selection", "clipboard", "-in"), input=os.fsencode(desired),
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=4)
+                    xdo("key", "--clearmodifiers", "ctrl+v", "Return")
+                    expected = {"id": field, "type": "change", "count": 1, "name": desired.name,
+                                "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+                else:
+                    xdo("key", "--clearmodifiers", "Escape")
+                    expected = {"id": field, "type": "cancel", "count": 0}
+                event = wait_for(lambda: evaluate(f'events.findLast(e => e.id === "{field}")'),
+                                 "browser did not publish the expected file input event")
+                assert event == expected, (event, expected)
+                assert owner_pid(bus, "org.freedesktop.portal.Desktop") == pid
+                receipt = {"browser": version, "browser_main_pid": process.pid, "portal_sender_pid": caller,
+                           "gtk_pid": gtk_pid, "window": window, "event": event}
+                with (out / "browser-upload.jsonl").open("a", encoding="utf-8") as saved:
+                    saved.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+                print(json.dumps(receipt, ensure_ascii=False), flush=True)
+            assert evaluate("events.length") == 2
+    finally:
+        if browser is not None:
+            browser.socket.close()
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            stop(process)
+        stop(monitor)
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
