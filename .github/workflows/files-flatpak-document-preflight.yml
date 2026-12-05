@@ -37,7 +37,7 @@ jobs:
           arch=$(flatpak --default-arch)
           platform=org.jwm.FilesProbe.Platform
           app=org.jwm.FilesProbe
-          install -d "$root/runtime/files/bin" "$root/runtime/files/lib" "$root/app/files/bin" "$root/app/export"
+          install -d "$root/runtime/files" "$root/runtime/usr/bin" "$root/runtime/usr/lib" "$root/app/files/bin" "$root/app/export"
           printf '[Runtime]\nname=%s\n' "$platform" > "$root/runtime/metadata"
           printf '[Application]\nname=%s\nruntime=%s/%s/probe\ncommand=probe\n' "$app" "$platform" "$arch" > "$root/app/metadata"
           cat > "$root/probe.c" <<'C'
@@ -79,7 +79,10 @@ jobs:
           flatpak install --user --noninteractive --assumeyes fixture "runtime/$platform/$arch/probe"
           flatpak install --user --noninteractive --assumeyes fixture "app/$app/$arch/probe"
           flatpak info --user --show-permissions "$app" > "$out/app-permissions.txt"
-          ! grep -Eq '(^filesystems=|^shared=.*network|^sockets=.*(session-bus|system-bus))' "$out/app-permissions.txt"
+          if grep -Eq '(^filesystems=|^shared=.*network|^sockets=.*(session-bus|system-bus))' "$out/app-permissions.txt"; then
+            echo 'Fixture unexpectedly requests broad sandbox permissions' >&2
+            exit 1
+          fi
           printf 'fixture not granted\n' > "$root/机房 100%.txt"
           test -s "$root/机房 100%.txt"
           timeout 15s gdbus call --session --dest org.freedesktop.portal.Documents --object-path /org/freedesktop/portal/documents \
