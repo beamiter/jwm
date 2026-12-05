@@ -1,0 +1,102 @@
+name: Files Flatpak document mount feasibility (isolated diagnostic)
+on:
+  push:
+    branches: [ci/files-flatpak-document-preflight-dec5]
+
+permissions:
+  contents: read
+
+jobs:
+  stock-flatpak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install stock Flatpak and document portal packages
+        run: bash scripts/ci-install-deps.sh flatpak xdg-desktop-portal dbus-x11 gcc libc6-dev fuse3
+      - name: Prove the stock sandbox denies the fixture and mounts its document portal
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/flatpak-document-preflight"
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/source.txt"
+          dpkg-query -W flatpak bubblewrap fuse3 xdg-desktop-portal > "$out/packages.txt"
+          ls -l /dev/fuse /usr/bin/fusermount3 > "$out/fuse-device.txt"
+          root=$(mktemp -d)
+          export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
+          export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          trap 'if mountpoint -q "$XDG_RUNTIME_DIR/doc"; then /usr/bin/fusermount3 -uz "$XDG_RUNTIME_DIR/doc" || true; fi; rm -rf -- "$root"' EXIT
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS XDG_DESKTOP_PORTAL_DIR
+          export PATH="/usr/bin:/bin"
+          timeout -k 5s 120s dbus-run-session -- bash -s -- "$root" "$out" <<'PRIVATE'
+          set -euo pipefail
+          root=$1 out=$2
+          arch=$(flatpak --default-arch)
+          platform=org.jwm.FilesProbe.Platform
+          app=org.jwm.FilesProbe
+          install -d "$root/runtime/files/bin" "$root/runtime/files/lib" "$root/app/files/bin" "$root/app/export"
+          printf '[Runtime]\nname=%s\n' "$platform" > "$root/runtime/metadata"
+          printf '[Application]\nname=%s\nruntime=%s/%s/probe\ncommand=probe\n' "$app" "$platform" "$arch" > "$root/app/metadata"
+          cat > "$root/probe.c" <<'C'
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdbool.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          int main(int argc, char **argv) {
+              if (argc != 2 || access("/.flatpak-info", R_OK) != 0)
+                  return 2;
+              int fd = open(argv[1], O_RDONLY);
+              int denied = errno;
+              if (fd >= 0) {
+                  close(fd);
+                  fputs("host fixture unexpectedly readable\n", stderr);
+                  return 3;
+              }
+              if (denied != ENOENT && denied != EACCES && denied != EPERM)
+                  return 4;
+              const char *runtime = getenv("XDG_RUNTIME_DIR");
+              char doc[4096];
+              int length = runtime ? snprintf(doc, sizeof doc, "%s/doc", runtime) : -1;
+              struct stat metadata;
+              bool mounted = length > 0 && (size_t)length < sizeof doc &&
+                             stat(doc, &metadata) == 0 && S_ISDIR(metadata.st_mode);
+              printf("flatpak-fixture: direct-access-denied=true document-mount-visible=%s\n", mounted ? "true" : "false");
+              return mounted ? 0 : 5;
+          }
+          C
+          gcc -static -O2 -Wall -Wextra -Werror "$root/probe.c" -o "$root/app/files/bin/probe"
+          sha256sum "$root/app/files/bin/probe" > "$out/probe-sha256.txt"
+          flatpak build-export --runtime "$root/repo" "$root/runtime" probe
+          flatpak build-export "$root/repo" "$root/app" probe
+          flatpak remote-add --user --no-gpg-verify --no-enumerate fixture "file://$root/repo"
+          flatpak install --user --noninteractive --assumeyes fixture "runtime/$platform/$arch/probe"
+          flatpak install --user --noninteractive --assumeyes fixture "app/$app/$arch/probe"
+          flatpak info --user --show-permissions "$app" > "$out/app-permissions.txt"
+          ! grep -Eq '(^filesystems=|^shared=.*network|^sockets=.*(session-bus|system-bus))' "$out/app-permissions.txt"
+          printf 'fixture not granted\n' > "$root/机房 100%.txt"
+          test -s "$root/机房 100%.txt"
+          timeout 15s gdbus call --session --dest org.freedesktop.portal.Documents --object-path /org/freedesktop/portal/documents \
+            --method org.freedesktop.portal.Documents.GetMountPoint > "$out/document-mount.txt" 2> "$out/document-mount.stderr"
+          deadline=$((SECONDS + 15))
+          until findmnt -n -o FSTYPE --mountpoint "$XDG_RUNTIME_DIR/doc" > "$out/document-fstype.txt"; do
+            (( SECONDS < deadline )) || exit 1
+            sleep .1
+          done
+          grep -Eq '^fuse(\.|$)' "$out/document-fstype.txt"
+          flatpak run --user "$app" "$root/机房 100%.txt" 2>&1 | tee "$out/sandbox-proof.txt"
+          grep -Fx 'flatpak-fixture: direct-access-denied=true document-mount-visible=true' "$out/sandbox-proof.txt"
+          PRIVATE
+      - name: Preserve failure or feasibility evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: flatpak-document-preflight
+          path: ${{ runner.temp }}/flatpak-document-preflight
+          retention-days: 7
