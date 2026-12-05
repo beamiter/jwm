@@ -430,7 +430,10 @@ mod tests {
         assert!(!wrap.is_active());
         assert_eq!(text.wrap_mode(), gtk::WrapMode::None);
 
-        for (active, mode) in [(true, gtk::WrapMode::WordChar), (false, gtk::WrapMode::None)] {
+        for (active, mode) in [
+            (true, gtk::WrapMode::WordChar),
+            (false, gtk::WrapMode::None),
+        ] {
             xdo(&["key", "--clearmodifiers", "space"]);
             wait(&|| wrap.is_active() == active && text.wrap_mode() == mode);
             assert!(window.is_visible() && !text.is_editable());
@@ -439,6 +442,8 @@ mod tests {
             assert_eq!(buffer.text(&start, &end, true).as_str(), content);
         }
         window.close();
-        println!("GTK4 X11 remote preview: native Space toggled wrap without closing or changing text");
+        println!(
+            "GTK4 X11 remote preview: native Space toggled wrap without closing or changing text"
+        );
     }
 }
