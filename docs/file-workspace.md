@@ -583,6 +583,11 @@ the same JWM Files window selects each exact item.
 This does not configure the system’s default file manager or test a
 particular browser build.
 
+The separate sandboxed Open/Save chooser uses the desktop portal's GTK
+backend, not FileManager1. See the
+[Wayland Flatpak chooser acceptance](files-wayland-flatpak-chooser.md)
+for the verified document handoff and its limits.
+
 ### Read-only file properties
 
 Select one to eight items in the main pane and choose **属性** or press
