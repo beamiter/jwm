@@ -427,7 +427,7 @@ fn walk_from(
             }
             // Opt-in synthetic diagnostic only. No ordinary walk, caller
             // or published index can take this branch in a release build.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "files-hint-validation"))]
             if name_prefilter_diagnostic::capture_hint(entry.file_type(), &path, expected_dir)
                 || name_prefilter_diagnostic::skip(entry.file_type(), OsStr::from_bytes(raw))
             {
@@ -1185,6 +1185,10 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "files-hint-validation"))]
 #[path = "index_walk_name_prefilter_diagnostic.rs"]
 mod name_prefilter_diagnostic;
+#[cfg(feature = "files-hint-validation")]
+pub use name_prefilter_diagnostic::{
+    HintBenchPhase, HintBenchReport, HintBenchWitness, benchmark_watched_hints,
+};

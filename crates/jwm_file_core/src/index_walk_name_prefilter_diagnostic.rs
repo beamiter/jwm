@@ -1198,3 +1198,82 @@ fn catalogue_preserves_typed_ranked_visible_and_escaped_paths() {
     let hidden = hidden.query("report-hidden", &cancel, mount).unwrap();
     assert_eq!(paths(&hidden), [PathBuf::from(".report-hidden")]);
 }
+
+// Validation-only cross-crate adapter. Ordinary Files release builds do
+// not enable or expose it; it deliberately does not drive GTK.
+#[cfg(feature = "files-hint-validation")]
+pub type HintBenchWitness = (Vec<u8>, FileIdentity, FileIdentity);
+
+#[cfg(feature = "files-hint-validation")]
+pub struct HintBenchPhase {
+    pub query_us: u128,
+    pub witnesses: Vec<HintBenchWitness>,
+}
+
+#[cfg(feature = "files-hint-validation")]
+pub struct HintBenchReport {
+    pub build_us: u128,
+    pub logical_bytes: usize,
+    pub first: HintBenchPhase,
+    pub repeat: HintBenchPhase,
+}
+
+#[cfg(feature = "files-hint-validation")]
+pub fn benchmark_watched_hints(
+    root: &Path,
+    identity: FileIdentity,
+    pause: std::time::Duration,
+) -> HintBenchReport {
+    let cancel = Cancellation::default();
+    let t = Instant::now();
+    let mut c = WatchedHints::build(
+        root,
+        identity,
+        supported_test_options(),
+        32 * 1024 * 1024,
+        &cancel,
+        linux_mount_witness,
+    )
+    .unwrap();
+    let build_us = t.elapsed().as_micros();
+    let mut phase = |q| {
+        let t = Instant::now();
+        let rows = c
+            .query_as(
+                q,
+                KindChoice::Regular,
+                OrderChoice::Path,
+                &cancel,
+                linux_mount_witness,
+            )
+            .unwrap();
+        let query_us = t.elapsed().as_micros();
+        assert_eq!(rows.len(), 2);
+        HintBenchPhase {
+            query_us,
+            witnesses: rows
+                .iter()
+                .map(|receipt| {
+                    c.validate_selected(receipt, &cancel, linux_mount_witness)
+                        .unwrap();
+                    let row = &receipt.checked;
+                    (
+                        row.relative.as_os_str().as_bytes().to_vec(),
+                        row.item,
+                        row.parent,
+                    )
+                })
+                .collect(),
+        }
+    };
+    let first = phase("机房交接");
+    std::thread::sleep(pause);
+    let repeat = phase("机房交接.txt");
+    assert_eq!(first.witnesses, repeat.witnesses);
+    HintBenchReport {
+        build_us,
+        logical_bytes: c.logical_bytes,
+        first,
+        repeat,
+    }
+}

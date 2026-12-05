@@ -906,6 +906,123 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
+    #[ignore = "requires a disposable canonical 10k or 100k fixture"]
+    fn compare_staged_worker_with_watched_hints() {
+        use jwm_file_core::{DirectoryHandle, FileKind, HintBenchPhase, HintBenchWitness};
+        use std::ffi::OsStr;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+        let mode = std::env::var("JWM_HINT_COMPARISON_MODE").unwrap();
+        let files = std::env::var("JWM_FILE_SEARCH_PROFILE_FILES")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(matches!(files, 10_000 | 100_000));
+        let identity = DirectoryHandle::open(&root).unwrap().identity();
+        let pause = Duration::from_millis(800);
+        let (build_us, logical_bytes, first, repeat) = match mode.as_str() {
+            "hint" => {
+                let r = jwm_file_core::benchmark_watched_hints(&root, identity, pause);
+                (r.build_us, r.logical_bytes, r.first, r.repeat)
+            }
+            "staged" => {
+                let context = gtk4::glib::MainContext::new();
+                let t = Instant::now();
+                let (worker, ready) = IndexWorker::start(root.clone(), identity).unwrap();
+                let summary = context.block_on(ready).unwrap().unwrap();
+                let elapsed = t.elapsed().as_micros();
+                assert!(!worker.limited_monitoring() && !summary.incomplete);
+                let check = Cancellation::default();
+                let phase = |query: &str| {
+                    let t = Instant::now();
+                    let page = context
+                        .block_on(
+                            worker
+                                .query(query.to_owned(), None, SearchOrder::Path)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let query_us = t.elapsed().as_micros();
+                    assert_eq!(page.paths.len(), 2);
+                    assert!(page.next.is_none());
+                    let witnesses = page
+                        .paths
+                        .into_iter()
+                        .zip(page.items)
+                        .map(|(raw, item)| {
+                            jwm_file_core::validate_indexed_entry(
+                                &root,
+                                identity,
+                                Path::new(OsStr::from_bytes(&raw)),
+                                item.parent_identity,
+                                item.identity,
+                                FileKind::Regular,
+                                &check,
+                            )
+                            .unwrap();
+                            (raw, item.identity, item.parent_identity)
+                        })
+                        .collect();
+                    (
+                        HintBenchPhase {
+                            query_us,
+                            witnesses,
+                        },
+                        page.scope,
+                    )
+                };
+                let (first, scope) = phase("机房交接");
+                thread::sleep(pause);
+                let (repeat, second_scope) = phase("机房交接.txt");
+                assert_eq!(scope, second_scope);
+                (elapsed, 0, first, repeat)
+            }
+            _ => panic!("expected hint or staged"),
+        };
+        let verify = |receipts: &[HintBenchWitness]| {
+            let mut digest = DefaultHasher::new();
+            assert_eq!(receipts.len(), 2);
+            for ((raw, item, parent), (name, wanted)) in receipts.iter().zip([
+                (
+                    "projects/alpha/records/机房交接.txt",
+                    b"alpha-proof-4701\n".as_slice(),
+                ),
+                (
+                    "projects/beta/records/机房交接.txt",
+                    b"beta-proof-7193\n".as_slice(),
+                ),
+            ]) {
+                assert_eq!(raw, name.as_bytes());
+                let bytes = std::fs::read(root.join(OsStr::from_bytes(raw))).unwrap();
+                assert_eq!(bytes, wanted);
+                (
+                    raw,
+                    item.device,
+                    item.inode,
+                    parent.device,
+                    parent.inode,
+                    bytes,
+                )
+                    .hash(&mut digest);
+            }
+            format!("{:016x}", digest.finish())
+        };
+        let first_exact = verify(&first.witnesses);
+        let repeat_exact = verify(&repeat.witnesses);
+        assert_eq!(first_exact, repeat_exact);
+        let row = serde_json::json!({
+            "mode":mode,"files":files,"build_us":build_us,"first_query_us":first.query_us,
+            "repeat_query_us":repeat.query_us,"first_paired_total_us":build_us + first.query_us,
+            "logical_hint_bytes":logical_bytes,"identity_digest":first_exact,"think_ms":800,
+        });
+        println!("watch-hint-ab {row}");
+    }
+
     #[test]
     #[ignore = "opt-in fresh-process search setup timing on a disposable corpus"]
     fn search_build_breakdown() {

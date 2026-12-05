@@ -9,6 +9,9 @@ publish = false
 
 [workspace]
 
+[features]
+files-hint-validation = ["jwm_file_core/files-hint-validation"]
+
 [[bin]]
 name = "jwm-files"
 path = "src/main.rs"
