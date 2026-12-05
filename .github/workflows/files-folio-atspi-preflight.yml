@@ -1,7 +1,7 @@
-name: Same-host JWM and Folio fresh search comparison
+name: Measure JWM 100K first-search worker phases
 on:
   push:
-    branches: [ci/files-folio-atspi-20261205]
+    branches: [ci/files-index-100k-phase-dec5]
 permissions:
   contents: read
 
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        files: [10000, 100000]
+        files: [100000]
     env:
       CORPUS_FILES: ${{ matrix.files }}
       FOLIO_SOURCE: 155b807249958fdda04a0a4e924b8bc9cec195e2
@@ -222,7 +222,7 @@ jobs:
           printf 'Same window and initial search only. Two correctness observations; no timing or rank.\n' > "$3/limitations.txt"
           SH
           PRIVATE
-      - name: Measure 32 interleaved fresh-process opens per manager
+      - name: Record four matched fresh opens and JWM worker phase logs
         timeout-minutes: 23
         run: |
           set -euo pipefail
@@ -232,7 +232,7 @@ jobs:
           runuser -u folio-test -- /usr/bin/python3 crates/jwm_files/tests/paired-folio-search-pilot.py \
             --output "$bench/p" --manifest "$bench/j/corpora/$CORPUS_FILES/manifest.json" \
             --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
-            --folio "$RUNNER_TEMP/folio-build/folio" --pairs 32
+            --folio "$RUNNER_TEMP/folio-build/folio" --pairs 4
           status=$?
           set -e
           install -d "$dir/common-clock-pilot"
@@ -243,7 +243,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-dual-manager-fresh-comparison-${{ matrix.files }}
+          name: files-index-phase-evidence-${{ matrix.files }}
           path: ${{ runner.temp }}/folio-atspi
           if-no-files-found: warn
           retention-days: 7

@@ -137,7 +137,13 @@ def jwm_visual_trial(native, target, number, audit):
     native.stop_app()
     try:
         # AT-SPI proves starting-directory readiness outside the trial.
-        native.start_app()
+        os.environ["JWM_FILES_BENCHMARK_PHASES"] = "1"
+        try:
+            native.start_app()
+        finally:
+            os.environ.pop("JWM_FILES_BENCHMARK_PHASES", None)
+        [ready] = [e for e in native.trace["events"] if e["event"] == "application-ready"]
+        row["phase_log"] = ready["log"]
         native.actions = 0
         captures = observer_ns = 0
 

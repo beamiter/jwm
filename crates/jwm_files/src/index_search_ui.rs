@@ -1,5 +1,5 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
-use crate::index_worker::{Busy, IndexWorker, Ready};
+use crate::index_worker::{Busy, IndexWorker, Ready, search_phase};
 use crate::{IndexedReveal, RevealRequest, Shared, native_path, tabs::TabId, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -623,6 +623,7 @@ impl SearchPanel {
             }
             match response {
                 Ok(Ok(summary)) => {
+                    search_phase("ui-ready-received");
                     ui.ready.set(true);
                     ui.stale.set(false);
                     let mut label = ready_label(summary);
@@ -801,6 +802,7 @@ impl SearchPanel {
                         } else {
                             ui.show_page(direction, target, page);
                         }
+                        search_phase("ui-rows-applied");
                     }
                     Ok(Ok(_)) | Ok(Err(IndexError::StaleScope)) => {
                         ui.mark_stale();

@@ -65,10 +65,12 @@ impl RootIndex {
         // Drop the old watch set first to avoid double-consuming the kernel's
         // quota; rebuild_due prevents the old snapshot being presented as fresh.
         self.watches = None;
+        super::search_phase("rebuild-started");
         let before = mount_table::read(&self.root);
         let mut db = NameIndex::memory()?;
         let base = db.register(ROOT_SLOT, &self.root, self.identity)?;
         let mut watches = IndexWatchSet::new().ok();
+        super::search_phase("rebuild-walk-and-transaction-started");
         let mut result = if let Some(watch) = &mut watches {
             db.rebuild_watched(ROOT_SLOT, base, self.options, cancel, watch)
         } else {
@@ -77,10 +79,12 @@ impl RootIndex {
         // A per-user watch limit can be below the Files directory budget.
         // Keep one complete unmonitored surface and rewalk it on the next attach.
         if result.is_err() && watches.as_ref().is_some_and(IndexWatchSet::unavailable) {
+            super::search_phase("rebuild-unwatched-fallback");
             watches = None;
             result = db.rebuild(ROOT_SLOT, base, self.options, cancel);
         }
         let (scope, summary) = result?;
+        super::search_phase("rebuild-walk-and-transaction-finished");
         let after = mount_table::read(&self.root);
         if before != after {
             return Err(IndexError::Incomplete);
@@ -93,6 +97,7 @@ impl RootIndex {
         self.watches = watches;
         self.built_at = Instant::now();
         self.rebuild_due = false;
+        super::search_phase("rebuild-published");
         Ok(())
     }
 
