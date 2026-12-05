@@ -664,3 +664,11 @@ The alpha delay is a reason to measure queueing separately, not a
 representative latency estimate. This pilot does not establish automatic
 body speech, bare KP 8 without Find, Wayland parity, or general
 accessibility readiness.
+
+### Staged index: eager versus staged release on the same host
+
+The [large-root search optimization report](benchmarks/files-search/2026-12-05/ci-47567860470/README.md)
+keeps 32 matched first-open and same-panel repeat pairs per size. It compares
+[#531](https://github.com/beamiter/jwm/pull/531) with its eager parent, not with
+Folio. Under the same-host 100K X11 fixture, first-open P50 was 1.569 → 1.421 s.
+See the separate repeat tails and compact painted-open receipts in the report.
