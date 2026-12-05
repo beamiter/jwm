@@ -22,6 +22,11 @@ use std::{
 
 const ATTRIBUTES: &str = "standard::name,standard::type,standard::size,time::modified,time::modified-usec,time::modified-nsec";
 const BATCH_SIZE: i32 = 128;
+const SFTP_ENUMERATION_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
@@ -177,24 +182,75 @@ fn error_message(error: glib::Error) -> String {
     error.to_string()
 }
 
+async fn enumerate_with_mount(
+    file: &gio::File,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+) -> Result<gio::FileEnumerator, glib::Error> {
+    match enumerate(file, cancel).await {
+        Err(error) if error.matches(gio::IOErrorEnum::NotMounted) => {
+            mount(file, parent, cancel).await?;
+            enumerate(file, cancel).await
+        }
+        result => result,
+    }
+}
+
+async fn retry_not_mounted<T, F, Fut>(
+    cancel: &gio::Cancellable,
+    delays: &[Duration],
+    mut attempt: F,
+) -> Result<T, glib::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, glib::Error>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(glib::Error::new(
+                gio::IOErrorEnum::Cancelled,
+                "已取消读取 SFTP 目录。",
+            ));
+        }
+        match attempt().await {
+            Err(error) if error.matches(gio::IOErrorEnum::NotMounted) && !cancel.is_cancelled() => {
+                let Some(&delay) = delays.next() else {
+                    return Err(error);
+                };
+                glib::timeout_future(delay).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn list_once(
+    file: &gio::File,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<RemoteEntry>, glib::Error> {
+    let enumerator = enumerate_with_mount(file, parent, cancel).await?;
+    let result = read_entries(&enumerator, cancel).await;
+    // Release the enumerator independently of the listing's cancellation token.
+    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+    result
+}
+
 pub(super) async fn list(
     uri: &str,
     parent: &gtk::ApplicationWindow,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<RemoteEntry>, String> {
     let file = gio::File::for_uri(uri);
-    let enumerator = match enumerate(&file, cancel).await {
-        Err(error) if error.matches(gio::IOErrorEnum::NotMounted) => {
-            mount(&file, parent, cancel).await.map_err(error_message)?;
-            enumerate(&file, cancel).await.map_err(error_message)?
-        }
-        result => result.map_err(error_message)?,
-    };
-    let result = read_entries(&enumerator, cancel).await;
-    // Release the enumerator on both success and cancellation, independently
-    // of the listing request's cancellation token.
-    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-    result.map_err(error_message)
+    // GVfs can keep a disconnected backend registered while it unmounts.
+    // Retry the read-only listing on NotMounted. Partial rows are discarded;
+    // this path never replays an open, write, or permission error.
+    retry_not_mounted(cancel, &SFTP_ENUMERATION_RETRY_DELAYS, || {
+        list_once(&file, parent, cancel)
+    })
+    .await
+    .map_err(error_message)
 }
 
 fn read_preview_on_worker(
@@ -1112,6 +1168,82 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sftp_listing_retries_only_the_bounded_unmount_window() {
+        use std::cell::Cell;
+
+        let cancel = gio::Cancellable::new();
+        let ctx = glib::MainContext::new();
+        let delays = [Duration::ZERO; SFTP_ENUMERATION_RETRY_DELAYS.len()];
+        let attempts = Cell::new(0);
+        let result = ctx.block_on(retry_not_mounted(&cancel, &delays, || {
+            let count = attempts.get() + 1;
+            attempts.set(count);
+            std::future::ready(if count <= 2 {
+                Err(glib::Error::new(gio::IOErrorEnum::NotMounted, "unmounting"))
+            } else {
+                Ok("fresh directory")
+            })
+        }));
+        assert_eq!(result.unwrap(), "fresh directory");
+        assert_eq!(attempts.get(), 3);
+
+        attempts.set(0);
+        let exhausted = ctx
+            .block_on(retry_not_mounted(&cancel, &delays, || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<(), _>(glib::Error::new(
+                    gio::IOErrorEnum::NotMounted,
+                    "unmounting",
+                )))
+            }))
+            .unwrap_err();
+        assert!(exhausted.matches(gio::IOErrorEnum::NotMounted));
+        assert_eq!(attempts.get(), delays.len() + 1);
+
+        for kind in [
+            gio::IOErrorEnum::PermissionDenied,
+            gio::IOErrorEnum::HostUnreachable,
+            gio::IOErrorEnum::Failed,
+            gio::IOErrorEnum::Cancelled,
+        ] {
+            attempts.set(0);
+            let error = ctx
+                .block_on(retry_not_mounted(&cancel, &delays, || {
+                    attempts.set(attempts.get() + 1);
+                    std::future::ready(Err::<(), _>(glib::Error::new(kind, "no retry")))
+                }))
+                .unwrap_err();
+            assert!(error.matches(kind));
+            assert_eq!(attempts.get(), 1);
+        }
+    }
+
+    #[test]
+    fn sftp_listing_unmount_retry_does_not_restart_after_cancellation() {
+        let cancel = gio::Cancellable::new();
+        let cancel_from_timer = cancel.clone();
+        let ctx = glib::MainContext::new();
+        let attempts = std::cell::Cell::new(0);
+        let error = ctx.block_on(async {
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(5)).await;
+                cancel_from_timer.cancel();
+            });
+            retry_not_mounted(&cancel, &[Duration::from_millis(40)], || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<(), _>(glib::Error::new(
+                    gio::IOErrorEnum::NotMounted,
+                    "unmounting",
+                )))
+            })
+            .await
+            .unwrap_err()
+        });
+        assert!(error.matches(gio::IOErrorEnum::Cancelled));
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]

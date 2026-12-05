@@ -31,6 +31,7 @@ route or fake SFTP provider is used.
 | Default application | Local `gio open` positive control succeeds in the same private MIME environment; exactly one remote-document receipt follows native activation | Invocation is recorded before reading; a failed late handler read cannot hide an erroneous launch |
 | Cancel during transfer | Real incomplete bytes are observed in a private open-slot file descriptor before the native cancel button is activated; cancellation status is visible | Zero handler invocations and zero completed handoffs; abandoned slot and staging bytes disappear; a subsequent open can succeed |
 | Disconnect during transfer | A real TCP relay is closed after incomplete staging is observed; the UI exposes an open failure | Zero handler invocations and zero completed handoffs; no partial published copy; abandoned slot disappears |
+| Same-tab recovery after disconnect | Wait until the initial failure hands off nothing. Restart the TCP relay on the same port; a native F5 on the same Files tab shows a new remote sentinel. Opening the original basename must deliver the replacement payload’s full SHA-256. | Reject stale listings, the old file’s bytes, an automatic reopen or a duplicate launch. |
 | Successful-copy lifetime | Complete sealed copy remains readable after Files closes | Do not delete a successfully handed-off file before a delayed default application can read it |
 | Fixture teardown | Private processes/listeners and temporary session data are gone after the run | Cleanup failures fail the run; fixture credentials are never uploaded as evidence |
 
@@ -107,6 +108,16 @@ The existing compatibility checks remain executable:
 /usr/bin/python3 tests/docker-native-open.py --sftp "$PWD/target/debug/jwm-files"
 /usr/bin/python3 tests/docker-native-open.py --sftp-upload "$PWD/target/debug/jwm-files"
 ```
+
+Use `--case reconnect` to run just the same-tab recovery case. Without a case
+filter, the suite runs open, cancel, disconnect and reconnect. The reconnect
+fixture deliberately replaces the remote file while the relay is stopped; it
+keeps the original OpenSSH server and identity unchanged. F5 and Return are
+explicit user actions, not claims of automatic network recovery. If GVfs is
+still unregistering the old mount, directory enumeration retries only typed
+`NotMounted` at most three times, with 100 / 250 / 500 ms waits. Cancellation
+stops retrying; permission, network, and other errors still surface normally.
+Document opens and mutations are never replayed by this mechanism.
 
 Use a fresh or empty `--output` directory. Reusing an output containing old results
 is rejected so a previous pass cannot masquerade as a current result. `--preflight`

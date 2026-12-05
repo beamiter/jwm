@@ -209,6 +209,18 @@ class ReceiptTests(unittest.TestCase):
 
 
 class ProcessOwnershipTests(unittest.TestCase):
+    def test_process_table_skips_procfs_exit_between_readdir_and_read(self):
+        def gone():
+            raise ProcessLookupError(errno.ESRCH, "process exited between readdir and stat read")
+
+        stat_fields = "R 33 " + " ".join(["0"] * 17) + " 123"
+        entries = [
+            SimpleNamespace(parent=SimpleNamespace(name="41"), read_text=gone),
+            SimpleNamespace(parent=SimpleNamespace(name="42"), read_text=lambda: f"42 (live helper) {stat_fields}"),
+        ]
+        with patch.object(native.Path, "glob", return_value=entries):
+            self.assertEqual(native.process_table(), {42: (33, "R", 123)})
+
     def child(self):
         proc = subprocess.Popen(["/usr/bin/python3", "-c", "import signal; signal.pause()"],
                                 start_new_session=True)
@@ -330,6 +342,18 @@ class WaylandEvidenceTests(unittest.TestCase):
                 native.verify_wayland_input(self.trace(()), case, batches + [["Return"]])
         with self.assertRaises(AssertionError):
             native.verify_wayland_input(self.trace(()), "cancel", [b for b in cancel_keys if b != ["space"]])
+
+    def test_reconnect_requires_f5_two_returns_and_distinct_replacement_bytes(self):
+        self.assertNotEqual(len(native.RECONNECTED), len(native.LARGE))
+        self.assertNotEqual(hashlib.sha256(native.RECONNECTED).digest(), hashlib.sha256(native.LARGE).digest())
+        keys = [["ctrl+f"], ["Escape", "Home"], ["Return"], ["F5"],
+                ["ctrl+f"], ["Escape", "Home"], ["Return"]]
+        self.assertTrue(native.verify_wayland_input(self.trace(()), "reconnect", keys)["xdg_toplevel_close"])
+        for drop in ("F5", "Return"):
+            bad_keys = keys.copy()
+            bad_keys.remove([drop])
+            with self.assertRaises(AssertionError):
+                native.verify_wayland_input(self.trace(()), "reconnect", bad_keys)
 
     def test_window_selection_ignores_xwayland_and_other_pids(self):
         exact = {"pid": 42, "app_id": "org.jwm.Files", "name": "JWM Files · real", "id": 2}

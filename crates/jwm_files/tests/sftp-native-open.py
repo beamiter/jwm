@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from urllib.parse import quote
 
 
@@ -46,6 +47,9 @@ LITERAL_ESCAPE_DISPLAY = r"JWM SFTP 文档 % cafe\\u{301}.txt"
 shared.NAME = DISPLAY_NAME
 SMALL = b"JWM real SFTP complete document, including the final byte.\n" * 4096
 LARGE = (SMALL * (8 * 1024 * 1024 // len(SMALL) + 1))[:8 * 1024 * 1024]
+RECONNECTED = ("新连接把完整文档交给默认应用。\n".encode() + b"new SFTP generation\n") * 4096
+RECONNECT_SENTINEL = "SFTP fresh listing after reconnect.txt"
+CASES = ("open", "cancel", "disconnect", "reconnect")
 DECOYS = {"000-wrong-document.txt": b"wrong first row\n",
           NAME + ".bak": b"wrong nearly-identical name\n",
           LITERAL_ESCAPE_NAME: b"wrong literal-backslash spelling\n",
@@ -237,9 +241,11 @@ def wayland_key_delivered(trace, keys):
 def verify_wayland_input(trace, case, batches):
     keys = [key for batch in batches for key in batch]
     assert {"ctrl+f", "Escape", "Home", "Return"}.issubset(keys), "missing Files key receipts"
-    assert keys.count("Return") == (2 if case == "cancel" else 1), "wrong activation count"
+    assert keys.count("Return") == (2 if case in ("cancel", "reconnect") else 1), "wrong activation count"
     if case == "cancel":
         assert {"Tab", "space"}.issubset(keys), "missing native cancel keys"
+    if case == "reconnect":
+        assert keys.count("F5") == 1, "missing exact native remote refresh"
     assert len(re.findall(r"xdg_toplevel@\d+\.close\(\)", trace)) == 1, \
         "did not receive exactly one native Wayland close"
     return {"keyboard_batches": batches, "xdg_toplevel_close": True}
@@ -457,7 +463,8 @@ def inside(binary, root, case, location, wayland):
         closed = False
         try:
             def observed(call):
-                assert proc.poll() is None, "Files exited unexpectedly"
+                returncode = proc.poll()
+                assert returncode is None, f"Files exited unexpectedly (return code {returncode})"
                 try:
                     return call()
                 except GLib.Error:
@@ -509,13 +516,30 @@ def inside(binary, root, case, location, wayland):
                                               "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
                 outcome["late_handoff_quiet_ms"] = quiet_no_handoff(root)
                 outcome["failed_operation_handoffs"] = len(launches(root))
-                if case == "cancel":
+                if case == "reconnect":
+                    assert observed(lambda: RECONNECT_SENTINEL not in shared.report_visible(Atspi, proc.pid))
+                    (root / "reconnect.request").touch(exist_ok=False)
+                    wait_for((root / "reconnect.json").is_file, "the same TCP endpoint did not return")
+                    reconnect = json.loads((root / "reconnect.json").read_text(encoding="utf-8"))
+                    assert reconnect["port_closed_before_restart"] and reconnect["same_port"]
+                    assert reconnect["original_proxy_pid"] != reconnect["new_proxy_pid"]
+                    assert launches(root) == [] and receipts(root) == [], "unexpected automatic reopen"
+                    press_key("F5")
+                    wait_for(lambda: observed(lambda: RECONNECT_SENTINEL in shared.report_visible(Atspi, proc.pid)),
+                             "same-tab F5 did not display the new server-side entry", seconds=20)
+                    assert observed(lambda: location in shared.report_visible(Atspi, proc.pid)), \
+                        "original remote URI is not visible after refresh"
+                    outcome["reconnect"] = {**reconnect, "fresh_listing": RECONNECT_SENTINEL,
+                                            "same_files_pid": proc.pid, "same_sftp_uri": True,
+                                            "expected_sha256": hashlib.sha256(RECONNECTED).hexdigest()}
+                    payload = RECONNECTED
+                if case in ("cancel", "reconnect"):
                     # Reopening through the same native Files/GVfs session
-                    # proves cancellation did not poison the next operation.
+                    # proves the original failure did not poison the next operation.
                     outcome["recovery_selection"] = select_exact(Atspi, proc.pid, press_key)
                     press_key("Return")
 
-            if case in ("open", "cancel"):
+            if case in ("open", "cancel", "reconnect"):
                 wait_for(lambda: len(receipts(root)) >= 1, "default handler never received the full document", seconds=35)
                 handoffs = receipts(root)
                 assert len(handoffs) == 1, "duplicate default-application launch"
@@ -538,7 +562,7 @@ def inside(binary, root, case, location, wayland):
             if wayland is not None:
                 outcome["native_protocol"] = verify_wayland_input(
                     (root / "files.log").read_text(encoding="utf-8", errors="replace"), case, wayland.batches)
-            if case in ("open", "cancel"):
+            if case in ("open", "cancel", "reconnect"):
                 validate_receipt(outcome["receipt"], runtime, NAME, payload)
                 outcome["accepted_copy_retained_after_close"] = True
                 assert len(receipts(root)) == 1 and len(launches(root)) == 1, "late duplicate application launch"
@@ -549,10 +573,15 @@ def inside(binary, root, case, location, wayland):
                 outcome["total_handoffs"] = 0
             assert read_document(root / "source" / NAME)["sha256"] == hashlib.sha256(payload).hexdigest()
             assert all((root / "source" / name).read_bytes() == data for name, data in DECOYS.items())
-            outcome["source_unchanged"] = True
+            if case == "reconnect":
+                assert (root / "source" / RECONNECT_SENTINEL).read_bytes() == b"fresh listing from restored host\n"
+                outcome["fixture_replacement_unchanged"] = True
+            else:
+                outcome["source_unchanged"] = True
             outcome["result"] = "passed"
         except Exception as error:
             outcome["error"] = f"{type(error).__name__}: {error}"
+            outcome["files_exit_before_cleanup"] = proc.poll()
             try:
                 outcome["visible_labels"] = shared.report_visible(Atspi, proc.pid)
             except GLib.Error:
@@ -614,8 +643,9 @@ def process_table():
         try:
             fields = path.read_text().rsplit(")", 1)[1].split()
             table[int(path.parent.name)] = (int(fields[1]), fields[0], int(fields[19]))
-        except (FileNotFoundError, PermissionError, ValueError, IndexError):
-            pass
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            # A procfs entry can vanish after readdir with ENOENT or ESRCH.
+            continue
     return table
 
 
@@ -723,8 +753,8 @@ def execute_case(binary, case, output, display):
     # root uniformly short so the socket fits Linux's 108-byte sun_path.
     temporary = tempfile.TemporaryDirectory(prefix="jwmsftp-", dir="/tmp")
     root = Path(temporary.name)
-    daemon = proxy = native = None
-    identities, native_identities, proxy_identities = {}, {}, {}
+    daemon = proxy = restored_proxy = native = None
+    identities, native_identities, proxy_identities, restored_identities = {}, {}, {}, {}
     server_port = proxy_port = None
     control_socket_bytes = None
     try:
@@ -751,18 +781,19 @@ def execute_case(binary, case, output, display):
             observe_children(daemon.pid, identities)
             return not port_closed(server_port)
         wait_for(server_ready, "fixture sshd did not start")
-        command = ["/usr/bin/python3", str(PROXY), "--upstream-host", "127.0.0.1",
+        proxy_command = ["/usr/bin/python3", str(PROXY), "--upstream-host", "127.0.0.1",
                    "--upstream-port", str(server_port), "--chunk-bytes", "8192", "--max-connections", "8"]
+        command = proxy_command.copy()
         if case != "open":
             command += ["--s2c-bytes-per-second", "524288"]
         with (root / "proxy.log").open("w", encoding="utf-8") as log:
             proxy = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
-        def proxy_ready():
-            assert proxy.poll() is None, "fixture TCP proxy exited"
-            observe_children(proxy.pid, proxy_identities)
-            lines = (root / "proxy.log").read_text(encoding="utf-8").splitlines()
+        def proxy_ready(process, log_name, tracked):
+            assert process.poll() is None, "fixture TCP proxy exited"
+            observe_children(process.pid, tracked)
+            lines = (root / log_name).read_text(encoding="utf-8").splitlines()
             return json.loads(lines[0])["listening"][1] if lines else None
-        proxy_port = wait_for(proxy_ready, "fixture TCP proxy did not start")
+        proxy_port = wait_for(lambda: proxy_ready(proxy, "proxy.log", proxy_identities), "fixture TCP proxy did not start")
         identity = (root / "host.pub").read_text(encoding="utf-8").split()[:2]
         known = root / "known_hosts"
         known.write_text("".join(f"[127.0.0.1]:{port} {' '.join(identity)}\n"
@@ -792,11 +823,34 @@ def execute_case(binary, case, output, display):
         while native.poll() is None:
             observe_children(daemon.pid, identities)
             observe_children(native.pid, native_identities)
-            observe_children(proxy.pid, proxy_identities)
+            if proxy.poll() is None:
+                observe_children(proxy.pid, proxy_identities)
+            if restored_proxy is not None:
+                assert restored_proxy.poll() is None, "replacement TCP proxy died early"
+                observe_children(restored_proxy.pid, restored_identities)
             if (root / "disconnect.request").exists() and not (root / "disconnect.ack").exists():
                 stop_process(proxy)
                 assert port_closed(proxy_port), "proxy still accepting connections after disconnect"
                 (root / "disconnect.ack").write_text("all proxy sessions closed\n", encoding="utf-8")
+            if case == "reconnect" and (root / "reconnect.request").is_file() and restored_proxy is None:
+                assert (root / "disconnect.ack").is_file() and proxy.poll() is not None
+                assert daemon.poll() is None and port_closed(proxy_port), "bad pre-reconnect process state"
+                replacement = root / "source" / ".reconnect-replacement.tmp"
+                replacement.write_bytes(RECONNECTED)
+                replacement.chmod(0o400)
+                replacement.replace(root / "source" / NAME)
+                sentinel = root / "source" / RECONNECT_SENTINEL
+                sentinel.write_bytes(b"fresh listing from restored host\n")
+                sentinel.chmod(0o400)
+                restored_command = [*proxy_command, "--listen-host", "127.0.0.1", "--listen-port", str(proxy_port)]
+                with (root / "restored-proxy.log").open("w", encoding="utf-8") as log:
+                    restored_proxy = subprocess.Popen(restored_command, stdout=log, stderr=log, start_new_session=True)
+                restored_port = wait_for(lambda: proxy_ready(restored_proxy, "restored-proxy.log", restored_identities),
+                                         "replacement TCP proxy did not start")
+                assert restored_port == proxy_port
+                atomic_json(root / "reconnect.json",
+                            {"same_port": True, "port_closed_before_restart": True, "port": proxy_port,
+                             "original_proxy_pid": proxy.pid, "new_proxy_pid": restored_proxy.pid})
             if time.monotonic() > deadline:
                 raise TimeoutError("private native session exceeded 110 seconds")
             time.sleep(0.05)
@@ -807,6 +861,7 @@ def execute_case(binary, case, output, display):
         assert result["result"] == "passed", result
     except Exception as error:
         result["result"] = "failed"
+        (root / "runner-error.log").write_text(traceback.format_exc(), encoding="utf-8")
         diagnostic = f"{type(error).__name__}: {error}"
         if "error" in result:
             result["runner_error"] = diagnostic
@@ -818,6 +873,7 @@ def execute_case(binary, case, output, display):
         # Attempt every owned resource even when one teardown fails.
         for label, process, tracked, privileged in (
                 ("native", native, native_identities, False),
+                ("restored_proxy", restored_proxy, restored_identities, False),
                 ("proxy", proxy, proxy_identities, False),
                 ("sshd", daemon, identities, True)):
             try:
@@ -847,7 +903,8 @@ def execute_case(binary, case, output, display):
                     errors.append(f"{label} loopback port remains open")
         # Explicit allowlist: private keys and SSH configuration are never artifacts.
         try:
-            for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "native.log", "sway.log", "control-receipt.json",
+            for name in ("files.log", "ssh.log", "sshd.log", "proxy.log", "restored-proxy.log", "native.log", "sway.log",
+                         "reconnect.json", "runner-error.log", "control-receipt.json",
                          "control-launch.json", "case.json"):
                 source = root / name
                 if source.is_file():
@@ -898,9 +955,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary")
     parser.add_argument("--display", choices=("x11", "wayland"), default="x11")
+    parser.add_argument("--case", dest="cases", action="append", choices=CASES,
+                        help="run only the named lifecycle case; may be repeated")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
+    if args.cases and len(set(args.cases)) != len(args.cases):
+        parser.error("--case values must be distinct")
     if args.output is not None:
         if args.output.exists() and any(args.output.iterdir()):
             parser.error("--output must be empty so an old successful summary cannot survive this run")
@@ -919,7 +980,7 @@ def main():
               "display": args.display, "source_commit": run("git", "-C", str(REPOSITORY), "rev-parse", "HEAD"),
               "tool_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
               "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(), "cases": []}
-    for case in ("open", "cancel", "disconnect"):
+    for case in args.cases or CASES:
         result = execute_case(binary, case, args.output, args.display)
         report["cases"].append(result)
         atomic_json(args.output / "summary.json", report)
