@@ -1374,6 +1374,7 @@ fn native_knowledge_creates_and_hands_off_a_markdown_note() {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
     assert!(data.starts_with(std::env::temp_dir()));
     gtk::init().unwrap();
+    fs::create_dir_all(&data).unwrap();
     let source = data.join(format!("jwm-create-note-{}", std::process::id()));
     fs::create_dir(&source).unwrap();
     let file = source.join("实验记录.md");
