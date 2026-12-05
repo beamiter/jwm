@@ -910,6 +910,208 @@ mod tests {
 
     #[cfg(feature = "files-hint-validation")]
     #[test]
+    fn bounded_hint_pagination_preserves_staged_order_cursor_and_kind() {
+        use jwm_file_core::{DirectoryHandle, FileKind, HintParityError, HintParityProbe};
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let _isolate = CACHE_TEST.lock().unwrap();
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "jwm-hint-page-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        for n in 0..65 {
+            let folder = root.0.join(format!("group{n:03}"));
+            fs::create_dir_all(folder.join("needle-directory")).unwrap();
+            fs::create_dir_all(folder.join("deep")).unwrap();
+            fs::write(folder.join("needle"), b"exact").unwrap();
+            fs::write(folder.join("deep/needle"), b"deep").unwrap();
+            fs::write(folder.join("needle-prefix"), b"prefix").unwrap();
+            fs::write(folder.join("inner-needle"), b"interior").unwrap();
+            fs::write(folder.join(".needle-hidden"), b"hidden").unwrap();
+            fs::write(folder.join(OsStr::from_bytes(b"needle-\x80")), b"byte").unwrap();
+            fs::write(folder.join("needle-\\x80"), b"literal").unwrap();
+            symlink("needle", folder.join("needle-link")).unwrap();
+        }
+        let id = DirectoryHandle::open(&root.0).unwrap().identity();
+        let cancel = Cancellation::default();
+        for show_hidden in [false, true] {
+            let mut probe = HintParityProbe::build(
+                &root.0,
+                id,
+                WalkOptions {
+                    show_hidden,
+                    ..OPTIONS
+                },
+                &cancel,
+            )
+            .unwrap();
+            let (worker, ready) =
+                IndexWorker::start_with_hidden(root.0.clone(), id, show_hidden).unwrap();
+            assert!(!receive(ready).unwrap().incomplete && !worker.limited_monitoring());
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                for (kind, native_kind) in [
+                    (SearchKind::Any, None),
+                    (SearchKind::Regular, Some(FileKind::Regular)),
+                    (SearchKind::Directory, Some(FileKind::Directory)),
+                ] {
+                    for query in ["NEEDLE", r"\x80", r"\\x80", "no-result"] {
+                        let relevance = order == SearchOrder::Relevance;
+                        let mut staged_cursor = None;
+                        let mut hint_cursor = None;
+                        let mut seen = 0;
+                        let mut first = None;
+                        let mut second = None;
+                        let mut after_first = None;
+                        loop {
+                            let hints = probe
+                                .query_page(
+                                    query,
+                                    native_kind,
+                                    relevance,
+                                    hint_cursor.as_ref(),
+                                    &cancel,
+                                )
+                                .unwrap();
+                            let normal = receive(
+                                worker
+                                    .query_filtered(query.to_owned(), staged_cursor, order, kind)
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                            let expected: Vec<_> = normal
+                                .paths
+                                .into_iter()
+                                .zip(normal.items)
+                                .map(|(raw, item)| {
+                                    (
+                                        (raw, item.identity, item.parent_identity),
+                                        item.reveal_kind(),
+                                    )
+                                })
+                                .collect();
+                            assert_eq!(
+                                hints.rows, expected,
+                                "{show_hidden} {order:?} {kind:?} {query}"
+                            );
+                            assert_eq!(hints.next.is_some(), normal.next.is_some());
+                            if first.is_none() {
+                                first = Some(hints.rows.clone());
+                                after_first = hints.next.clone();
+                            } else if second.is_none() {
+                                second = Some(hints.rows.clone());
+                            }
+                            seen += hints.rows.len();
+                            hint_cursor = hints.next;
+                            staged_cursor = normal.next;
+                            if hint_cursor.is_none() {
+                                break;
+                            }
+                            assert!(seen < 600, "cursor did not advance");
+                        }
+                        if query == "NEEDLE" {
+                            let per_group = match kind {
+                                SearchKind::Any => 8 + usize::from(show_hidden),
+                                SearchKind::Regular => 6 + usize::from(show_hidden),
+                                SearchKind::Directory => 1,
+                            };
+                            assert_eq!(seen, 65 * per_group);
+                        }
+                        if let Some(marker) = after_first {
+                            // A cached first-page cursor remains usable for Back/Next.
+                            let back = probe
+                                .query_page(query, native_kind, relevance, None, &cancel)
+                                .unwrap();
+                            assert_eq!(back.rows, first.unwrap());
+                            let next = probe
+                                .query_page(query, native_kind, relevance, Some(&marker), &cancel)
+                                .unwrap();
+                            assert_eq!(next.rows, second.unwrap());
+                            assert_eq!(
+                                probe
+                                    .query_page(
+                                        "other term",
+                                        native_kind,
+                                        relevance,
+                                        Some(&marker),
+                                        &cancel
+                                    )
+                                    .unwrap_err(),
+                                HintParityError::Invalidated
+                            );
+                            assert_eq!(
+                                probe
+                                    .query_page(
+                                        query,
+                                        native_kind,
+                                        !relevance,
+                                        Some(&marker),
+                                        &cancel
+                                    )
+                                    .unwrap_err(),
+                                HintParityError::Invalidated
+                            );
+                            let other_kind = if native_kind.is_none() {
+                                Some(FileKind::Regular)
+                            } else {
+                                None
+                            };
+                            assert_eq!(
+                                probe
+                                    .query_page(
+                                        query,
+                                        other_kind,
+                                        relevance,
+                                        Some(&marker),
+                                        &cancel
+                                    )
+                                    .unwrap_err(),
+                                HintParityError::Invalidated
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let build = || HintParityProbe::build(&root.0, id, OPTIONS, &cancel).unwrap();
+        let mut first_owner = build();
+        let mut other_owner = build();
+        let marker = first_owner
+            .query_page("needle", None, true, None, &cancel)
+            .unwrap()
+            .next
+            .unwrap();
+        assert_eq!(
+            other_owner
+                .query_page("needle", None, true, Some(&marker), &cancel)
+                .unwrap_err(),
+            HintParityError::Invalidated
+        );
+        // Even a correctly bound cursor cannot cross a real watched rename.
+        fs::rename(
+            root.0.join("group000/needle"),
+            root.0.join("group000/renamed"),
+        )
+        .unwrap();
+        assert_eq!(
+            first_owner
+                .query_page("needle", None, true, Some(&marker), &cancel)
+                .unwrap_err(),
+            HintParityError::Invalidated
+        );
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert_eq!(
+            other_owner
+                .query_page("needle", None, true, None, &cancelled)
+                .unwrap_err(),
+            HintParityError::Cancelled
+        );
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
     fn watched_hint_pages_match_staged_search_or_decline() {
         use jwm_file_core::{
             DirectoryHandle, FileKind, HintParityError, HintParityProbe, display_native_name,

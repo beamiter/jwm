@@ -26,7 +26,8 @@ mod directory_usage;
 mod index_walk;
 #[cfg(all(target_os = "linux", feature = "files-hint-validation"))]
 pub use index_walk::{
-    HintBenchPhase, HintBenchReport, HintBenchWitness, HintParityError, HintParityProbe,
+    HintBenchPhase, HintBenchReport, HintBenchWitness, HintPageMarker, HintParityError, HintParityProbe,
+    HintProbePage,
     benchmark_watched_hints,
 };
 #[cfg(target_os = "linux")]

@@ -934,6 +934,140 @@ impl WatchedHints {
         Ok(found)
     }
 
+    // Select exact names from the complete watched snapshot, but resolve
+    // identity only for the bounded page. The 51st row decides continuation.
+    #[cfg(feature = "files-hint-validation")]
+    fn query_page(
+        &mut self,
+        raw: &str,
+        kind: Option<FileKind>,
+        relevance: bool,
+        after: Option<&HintPageMarker>,
+        cancel: &Cancellation,
+    ) -> Result<HintProbePage, Unservable> {
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        if raw.is_empty() || raw.len() > 256 || raw.contains('\0') {
+            return Err(Unservable::Fallback);
+        }
+        if after.is_some_and(|cursor| {
+            cursor.owner != self.owner
+                || cursor.raw != raw
+                || cursor.kind != kind
+                || cursor.relevance != relevance
+        }) {
+            return Err(Unservable::Invalidated);
+        }
+        let choice = match kind {
+            None => KindChoice::Any,
+            Some(FileKind::Regular) => KindChoice::Regular,
+            Some(FileKind::Directory) => KindChoice::Directory,
+            _ => return Err(Unservable::Fallback),
+        };
+        self.query_epoch = self
+            .query_epoch
+            .checked_add(1)
+            .ok_or(Unservable::Fallback)?;
+        self.check_scope(&mut linux_mount_witness)?;
+        let term = crate::fold_display_query(raw);
+        let mut ranks = std::collections::BinaryHeap::with_capacity(ONE_PAGE + 1);
+        let start = if !relevance {
+            after.map_or(0, |cursor| {
+                self.hints.partition_point(|hint| {
+                    hint.relative.as_os_str().as_bytes() <= cursor.path.as_slice()
+                })
+            })
+        } else {
+            0
+        };
+        for (slot, hint) in self.hints.iter().enumerate().skip(start) {
+            cancel.check().map_err(|_| Unservable::Cancelled)?;
+            if !choice.accepts(hint.kind) || !crate::display_contains(&hint.folded, &term) {
+                continue;
+            }
+            let path = hint.relative.as_os_str().as_bytes();
+            let tier = if !relevance || hint.folded == term {
+                0
+            } else if hint.folded.starts_with(&term) {
+                1
+            } else {
+                2
+            };
+            let depth = if relevance {
+                hint.relative.components().count() - 1
+            } else {
+                0
+            };
+            if after.is_some_and(|cursor| {
+                (tier, depth, path) <= (cursor.tier, cursor.depth, cursor.path.as_slice())
+            }) {
+                continue;
+            }
+            let key = (tier, depth, path, slot);
+            if ranks.len() < ONE_PAGE + 1 {
+                ranks.push(key);
+            } else if key < *ranks.peek().expect("lookahead heap populated") {
+                *ranks.peek_mut().expect("lookahead heap populated") = key;
+            }
+            if !relevance && ranks.len() > ONE_PAGE {
+                break;
+            }
+        }
+        // Release borrows into the catalogue before checking its mutable watch.
+        let mut sorted = ranks.into_sorted_vec();
+        let more = sorted.len() > ONE_PAGE;
+        // Lookahead is also checked; it contributes no exposed result or token.
+        let mut rows = Vec::with_capacity(sorted.len().min(ONE_PAGE));
+        for (ordinal, (_, _, path, index)) in sorted.iter().enumerate() {
+            cancel.check().map_err(|_| Unservable::Cancelled)?;
+            let hint = &self.hints[*index];
+            let key = IndexChildKey {
+                directory: hint.relative.parent().expect("non-root entry").to_owned(),
+                directory_identity: hint.parent_identity,
+                name: hint
+                    .relative
+                    .file_name()
+                    .expect("entry basename")
+                    .to_owned(),
+            };
+            let item = match observe_index_child(&self.root, self.identity, &key, cancel) {
+                Ok(IndexChildState::Present { kind, identity })
+                    if kind == hint.kind
+                        && hint.observed_identity.is_none_or(|old| old == identity) =>
+                {
+                    identity
+                }
+                Err(ListError::Cancelled) => return Err(Unservable::Cancelled),
+                _ => {
+                    self.invalidated = true;
+                    return Err(Unservable::Invalidated);
+                }
+            };
+            if ordinal < ONE_PAGE {
+                let activatable = match hint.kind {
+                    kind @ (FileKind::Regular | FileKind::Directory) => Some(kind),
+                    _ => None,
+                };
+                rows.push(((path.to_vec(), item, hint.parent_identity), activatable));
+            }
+        }
+        sorted.truncate(ONE_PAGE);
+        let next = more.then(|| {
+            let (tier, depth, path, _) = *sorted.last().expect("lookahead requires a full page");
+            HintPageMarker {
+                owner: self.owner,
+                raw: raw.to_owned(),
+                kind,
+                relevance,
+                tier,
+                depth,
+                path: path.to_vec(),
+            }
+        });
+        self.check_scope(&mut linux_mount_witness)?;
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        Ok(HintProbePage { rows, next })
+    }
+
     fn validate_selected(
         &mut self,
         receipt: &CatalogueMatch,
@@ -1278,6 +1412,26 @@ pub fn benchmark_watched_hints(
     }
 }
 
+/// Opaque cursor for the validation-only ranked/name catalogue.
+#[cfg(feature = "files-hint-validation")]
+#[derive(Clone, Debug)]
+pub struct HintPageMarker {
+    owner: u64,
+    raw: String,
+    kind: Option<FileKind>,
+    relevance: bool,
+    tier: u8,
+    depth: usize,
+    path: Vec<u8>,
+}
+
+#[cfg(feature = "files-hint-validation")]
+#[derive(Debug)]
+pub struct HintProbePage {
+    pub rows: Vec<(HintBenchWitness, Option<FileKind>)>,
+    pub next: Option<HintPageMarker>,
+}
+
 /// Opaque diagnostic handle; not a product query or a released API.
 #[cfg(feature = "files-hint-validation")]
 pub struct HintParityProbe(WatchedHints);
@@ -1317,6 +1471,17 @@ impl HintParityProbe {
             cancel,
             linux_mount_witness,
         )?))
+    }
+
+    pub fn query_page(
+        &mut self,
+        literal: &str,
+        kind: Option<FileKind>,
+        relevance: bool,
+        after: Option<&HintPageMarker>,
+        cancel: &Cancellation,
+    ) -> Result<HintProbePage, HintParityError> {
+        Ok(self.0.query_page(literal, kind, relevance, after, cancel)?)
     }
 
     pub fn query(
