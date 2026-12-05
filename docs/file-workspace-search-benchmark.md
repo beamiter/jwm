@@ -497,3 +497,32 @@ count. Merely seeing two expected rows and a last-page label would otherwise
 miss an extra result outside the viewport. Receipt integrity checks do not
 interpret pixels: review saved screenshots for clipped or ellipsized path
 labels before treating a sample as a visual comparison.
+
+### Folio adapter smoke, not a comparison row
+
+[Omarchy 4.6](https://omarchy.org/news/2026/12/omarchy-4-6/) introduces
+Folio as its Files app. The initial probe built upstream [Folio v0.8.4 at
+`e759cc99`](https://github.com/omacom/folio/tree/e759cc99ce18edfa1c59a0c206d8f160019fb20c).
+That identifies the source under test, not the package from an installed
+Omarchy system.
+
+[Run 47486729213](https://github.com/beamiter/jwm/actions/runs/47486729213)
+used Arch Linux, Qt 6.12.1, a private X11 display, and the existing 10K
+duplicate-name corpus. The first Down selected the alpha result; a fresh
+window with two Down presses selected beta. Return handed both exact
+paths to the same isolated GTK benchmark viewer. Its frame-clock records
+verified the full SHA-256 and text against the fixture. The artifact
+includes pre-open and painted-viewer screenshots, independent receipts,
+and build and runtime provenance. The test did not use a copied or
+injected expected path to open the file.
+
+The two observations are a correctness smoke test, not a performance
+sample or evidence that Folio, JWM, Nemo or Nautilus is faster. The
+fixed waits, environment and app versions differ from the existing
+comparison; do not combine them. Before scoring Folio, run all managers
+on the same X11 host with a compatible Qt version, preserve exact
+selection and painted-open verification, and interleave at least 30
+observations per supported state and corpus size. Treat continuity
+after returning from an opened file as a separate task: prove that the
+original search surface and scope survive, then open the other result
+and verify its different digest without silently rerunning the search.
