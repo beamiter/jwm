@@ -63,7 +63,8 @@ desktop login. Use **下载选中文件…** to keep a file in a local folder.
 Select a regular file and press **Space** or choose **预览** for a quick
 preview of UTF‑8 text, static PNG, or JPEG. Text previews show the first
 128 KiB and indicate when more content is available. Long lines scroll
-horizontally. Preview data stays in memory. Close the preview or change
+horizontally by default; **自动换行** reflows the text already in memory
+without changing or rereading the file. Close the preview or change
 directories to cancel a read in progress.
 The preview also offers a direct download of the selected file.
 

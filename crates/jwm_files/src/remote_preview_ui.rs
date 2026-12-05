@@ -292,6 +292,26 @@ fn render(body: &gtk::Box, content: Content) -> String {
                 .vexpand(true)
                 .child(&text)
                 .build();
+            let wrap = gtk::ToggleButton::with_label("自动换行");
+            wrap.set_widget_name("jwm-files-remote-preview-wrap");
+            wrap.set_tooltip_text(Some("切换远程预览文本的自动换行，不改变文件"));
+            wrap.set_halign(gtk::Align::Start);
+            wrap.set_margin_start(12);
+            wrap.set_margin_top(6);
+            let (text, scroller) = (text.downgrade(), scroll.downgrade());
+            wrap.connect_toggled(move |button| {
+                let (Some(text), Some(scroller)) = (text.upgrade(), scroller.upgrade()) else {
+                    return;
+                };
+                let (mode, horizontal) = if button.is_active() {
+                    (gtk::WrapMode::WordChar, gtk::PolicyType::Never)
+                } else {
+                    (gtk::WrapMode::None, gtk::PolicyType::Automatic)
+                };
+                text.set_wrap_mode(mode);
+                scroller.set_policy(horizontal, gtk::PolicyType::Automatic);
+            });
+            body.append(&wrap);
             body.append(&scroll);
             if preview.truncated {
                 "大文件，仅显示开头（最多 128 KiB）。".into()
@@ -327,5 +347,98 @@ fn render(body: &gtk::Box, content: Content) -> String {
             body.append(&picture);
             description
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a private X11 display and xdotool"]
+    fn native_remote_text_preview_can_wrap_without_changing_content() {
+        gtk::init().unwrap();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = "超长的远程日志行：".repeat(400);
+        assert_eq!(
+            render(
+                &body,
+                Content::Text(TextPreview {
+                    text: content.clone(),
+                    truncated: true,
+                }),
+            ),
+            "大文件，仅显示开头（最多 128 KiB）。"
+        );
+        let wrap = body
+            .first_child()
+            .and_downcast::<gtk::ToggleButton>()
+            .unwrap();
+        let text = wrap
+            .next_sibling()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::TextView>()
+            .unwrap();
+        let window = gtk::Window::builder()
+            .title("JWM remote preview wrap fixture")
+            .default_width(420)
+            .default_height(320)
+            .child(&body)
+            .build();
+        bind_close_keys(&window);
+        window.present();
+        let wait = |condition: &dyn Fn() -> bool| {
+            let ctx = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                while ctx.iteration(false) {}
+                if condition() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "remote preview keyboard state"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&|| wrap.is_mapped());
+        let xdo = |args: &[&str]| {
+            let output = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let xid = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--name",
+            "^JWM remote preview wrap fixture$",
+        ]);
+        xdo(&["windowfocus", "--sync", xid.trim()]);
+        assert!(wrap.grab_focus());
+        wait(&|| wrap.has_focus());
+        assert!(!wrap.is_active());
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::None);
+
+        for (active, mode) in [(true, gtk::WrapMode::WordChar), (false, gtk::WrapMode::None)] {
+            xdo(&["key", "--clearmodifiers", "space"]);
+            wait(&|| wrap.is_active() == active && text.wrap_mode() == mode);
+            assert!(window.is_visible() && !text.is_editable());
+            let buffer = text.buffer();
+            let (start, end) = buffer.bounds();
+            assert_eq!(buffer.text(&start, &end, true).as_str(), content);
+        }
+        window.close();
+        println!("GTK4 X11 remote preview: native Space toggled wrap without closing or changing text");
     }
 }
