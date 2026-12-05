@@ -66,7 +66,15 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     let raw = base.join(std::ffi::OsStr::from_bytes(b"raw%\x80"));
     let lookalike = base.join("raw%�");
     let home_choice = home.join("home-choice");
-    for directory in [&unique, &alpha, &beta, &gamma, &raw, &lookalike, &home_choice] {
+    for directory in [
+        &unique,
+        &alpha,
+        &beta,
+        &gamma,
+        &raw,
+        &lookalike,
+        &home_choice,
+    ] {
         fs::create_dir_all(directory).unwrap();
         fs::write(directory.join("marker"), b"completion target marker").unwrap();
     }
