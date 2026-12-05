@@ -1,0 +1,208 @@
+{
+  "schema": "jwm-files-staged-index-x11-v1",
+  "run_id": 47567860470,
+  "eager_source": "da083fd376189b2fbcb580d6bb07aeeadee8e1c8",
+  "staged_validation_source": "dccaeae7119ce8a60e91b39c6bac66254437ee6f",
+  "product_merge": "bdc4498014e0cb51abc0c2b7b0889a729efd66a4",
+  "fixed_pause_outside_clocks_ms": 800,
+  "cohorts": {
+    "10000": {
+      "hashes": {
+        "eager": "0c1bd358076665fbb1cc96a1a225ea85bb7dd785e29164fa6acfda5a4b2527ab",
+        "staged": "5a47e5d181dc39eb8235c6392e34dba62396ceee9d777bfaef136cd047e2c421"
+      },
+      "cpu": "model name\t: AMD EPYC 7763 64-Core Processor",
+      "verified_phases": 128,
+      "groups": {
+        "eager": {
+          "fresh": {
+            "open": {
+              "p50": 528.8082925000001,
+              "p95": 555.477994
+            },
+            "submit_to_select": {
+              "p50": 113.1022985,
+              "p95": 116.233288
+            },
+            "observer": {
+              "p50": 7.941501000000001,
+              "p95": 8.390079
+            }
+          },
+          "repeat": {
+            "open": {
+              "p50": 424.8168325,
+              "p95": 431.206687
+            },
+            "submit_to_select": {
+              "p50": 52.7776955,
+              "p95": 54.496927
+            },
+            "observer": {
+              "p50": 5.884058,
+              "p95": 6.20596
+            }
+          }
+        },
+        "staged": {
+          "fresh": {
+            "open": {
+              "p50": 526.009373,
+              "p95": 537.1569
+            },
+            "submit_to_select": {
+              "p50": 111.4928155,
+              "p95": 116.020827
+            },
+            "observer": {
+              "p50": 7.8178155,
+              "p95": 8.230285
+            }
+          },
+          "repeat": {
+            "open": {
+              "p50": 426.66186,
+              "p95": 447.734818
+            },
+            "submit_to_select": {
+              "p50": 53.002776499999996,
+              "p95": 54.291875
+            },
+            "observer": {
+              "p50": 6.0026934999999995,
+              "p95": 6.39842
+            }
+          }
+        }
+      },
+      "paired": {
+        "fresh": {
+          "valid_pairs": 32,
+          "median_saved_ms": 7.007822500000032,
+          "wins": 24,
+          "paired_median_bootstrap_95": [
+            2.1614814999999794,
+            13.010974000000033
+          ],
+          "max_matched_slowdown_ms": 24.457187000000033
+        },
+        "repeat": {
+          "valid_pairs": 32,
+          "median_saved_ms": -2.579898500000013,
+          "wins": 13,
+          "paired_median_bootstrap_95": [
+            -6.711945499999985,
+            2.0164885000000083
+          ],
+          "max_matched_slowdown_ms": 30.84617800000001
+        }
+      },
+      "failures": [],
+      "job_id": 145823625838,
+      "artifact_id": 15953308971,
+      "artifact_sha256": "147add53bea1fe26f42cf38b7f3eda6baff23d7d436cf4128355c9f136a09bc3",
+      "compact_receipts_sha256": "c2a1223b6bea25ed1f0dd248bfb471bdcf3b6ac4b19308b2f240715d03362e77",
+      "original_receipts_sha256": "1bc9add42b2e45a251ed3fa350afa98932e32b1b98610eb1879c48f01801004d",
+      "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546"
+    },
+    "100000": {
+      "hashes": {
+        "eager": "0c1bd358076665fbb1cc96a1a225ea85bb7dd785e29164fa6acfda5a4b2527ab",
+        "staged": "5a47e5d181dc39eb8235c6392e34dba62396ceee9d777bfaef136cd047e2c421"
+      },
+      "cpu": "model name\t: AMD EPYC 9V74 80-Core Processor",
+      "verified_phases": 128,
+      "groups": {
+        "eager": {
+          "fresh": {
+            "open": {
+              "p50": 1569.2106979999999,
+              "p95": 1594.035149
+            },
+            "submit_to_select": {
+              "p50": 1203.0363714999999,
+              "p95": 1229.587322
+            },
+            "observer": {
+              "p50": 29.340255,
+              "p95": 31.476139
+            }
+          },
+          "repeat": {
+            "open": {
+              "p50": 349.3126045,
+              "p95": 384.871009
+            },
+            "submit_to_select": {
+              "p50": 20.393481,
+              "p95": 48.5239
+            },
+            "observer": {
+              "p50": 4.066375000000001,
+              "p95": 5.008065
+            }
+          }
+        },
+        "staged": {
+          "fresh": {
+            "open": {
+              "p50": 1421.4368064999999,
+              "p95": 1449.406632
+            },
+            "submit_to_select": {
+              "p50": 1058.6587885,
+              "p95": 1084.794427
+            },
+            "observer": {
+              "p50": 26.4474405,
+              "p95": 27.741743
+            }
+          },
+          "repeat": {
+            "open": {
+              "p50": 350.9032945,
+              "p95": 400.902382
+            },
+            "submit_to_select": {
+              "p50": 20.381963499999998,
+              "p95": 48.659433
+            },
+            "observer": {
+              "p50": 4.089961499999999,
+              "p95": 4.85164
+            }
+          }
+        }
+      },
+      "paired": {
+        "fresh": {
+          "valid_pairs": 32,
+          "median_saved_ms": 144.7710565,
+          "wins": 32,
+          "paired_median_bootstrap_95": [
+            134.18137949999993,
+            161.7890675
+          ],
+          "max_matched_slowdown_ms": 0
+        },
+        "repeat": {
+          "valid_pairs": 32,
+          "median_saved_ms": -0.9632044999999607,
+          "wins": 14,
+          "paired_median_bootstrap_95": [
+            -4.430225000000007,
+            3.09492400000002
+          ],
+          "max_matched_slowdown_ms": 57.26797400000004
+        }
+      },
+      "failures": [],
+      "job_id": 145823625543,
+      "artifact_id": 15952504871,
+      "artifact_sha256": "a12c770edee717b9a924ee21e6ae6b249b265a4c59e95d5fb0281e7b74b5bc54",
+      "compact_receipts_sha256": "c5a5ab670b96dd19096b69ac3f690a7eaf190779d8fdf78944213ddf9626c52d",
+      "original_receipts_sha256": "8b2dd89c99f7f911b1e32a3f8bccd89e411f607dec95a79de9ea0d4856cd9d5c",
+      "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70"
+    }
+  }
+}
