@@ -1,0 +1,83 @@
+name: Files Folio comparator smoke
+on:
+  push:
+    branches: [ci/files-folio-smoke-20261205]
+permissions:
+  contents: read
+
+jobs:
+  folio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      FOLIO_SOURCE: e759cc99ce18edfa1c59a0c206d8f160019fb20c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: omacom/folio
+          ref: e759cc99ce18edfa1c59a0c206d8f160019fb20c
+          path: folio-source
+          persist-credentials: false
+      - name: Install isolated Qt and native display dependencies
+        run: |
+          bash scripts/ci-install-deps.sh cmake ninja-build build-essential pkg-config qt6-base-dev \
+            qt6-declarative-dev qt6-declarative-dev-tools libfontconfig1-dev libglib2.0-dev zlib1g-dev \
+            qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtquick-controls \
+            qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtqml-models \
+            qml6-module-qtqml-workerscript qml6-module-qt-labs-folderlistmodel \
+            xvfb xauth xdotool xclip dbus-x11 fonts-noto-cjk imagemagick
+      - name: Build frozen upstream Folio, not a distribution package
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-smoke"
+          mkdir -p "$dir"
+          test "$(git -C folio-source rev-parse HEAD)" = "$FOLIO_SOURCE"
+          printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git rev-parse HEAD)" > "$dir/source.txt"
+          dpkg-query -W qt6-base-dev qt6-declarative-dev >> "$dir/source.txt"
+          cmake -S folio-source -B "$RUNNER_TEMP/folio-build" -G Ninja \
+            -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
+          cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
+          sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
+      - name: Capture a real recursive search on the shared 10K fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-smoke"
+          profile=$(mktemp -d)
+          trap 'rm -rf -- "$profile"' EXIT
+          /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files 10000 > "$dir/manifest.json"
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
+          export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
+          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' bash -s -- \
+            "$RUNNER_TEMP/folio-build/folio" "$profile/corpus/search-root" "$dir" <<'SH'
+          set -euo pipefail
+          "$1" "$2" > "$3/folio.log" 2>&1 &
+          app=$!
+          trap 'kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :' EXIT
+          window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
+          xdotool windowsize "$window" 1540 940
+          xdotool windowfocus --sync "$window"
+          xdotool getwindowname "$window" > "$3/window-title.txt"
+          import -window "$window" "$3/before.png"
+          xdotool key --clearmodifiers slash
+          printf '%s' '机房交接' | xclip -selection clipboard -in
+          xdotool key --clearmodifiers ctrl+v
+          sleep 2
+          import -window "$window" "$3/search.png"
+          xdotool key --clearmodifiers Down
+          import -window "$window" "$3/after-down.png"
+          printf 'Native capture only; no result identity, open receipt or comparison score asserted.\n' > "$3/limitations.txt"
+          SH
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-folio-smoke
+          path: ${{ runner.temp }}/folio-smoke
+          if-no-files-found: warn
+          retention-days: 7
