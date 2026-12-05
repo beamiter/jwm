@@ -565,7 +565,9 @@ focused the body with Tab, and used
 [Orca Find](https://gnome.pages.gitlab.gnome.org/orca/help/howto_orca_find.html)
 (desktop layout: KP Delete) with a substring of the body. After the Find
 dialog closed and speech settled, KP 8 requested the current review line.
-Both full body lines, not just the typed substring or the path, completed
+Find also announced no match in the trace; this is not proof that it
+successfully positioned the review cursor. Both full body lines, not just
+the typed substring or the path, nevertheless completed
 on Speech Dispatcher. The recorded PCM was non-silent; this is an
 utterance-lifecycle check, not audio transcription. Escape returned focus
 to the original result in both cases.
