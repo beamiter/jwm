@@ -1,0 +1,87 @@
+name: Files native staged-versus-eager index pilot
+on:
+  push:
+    branches: [ci/files-index-staged-native-dec5]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        files: [10000, 100000]
+    env:
+      CORPUS_FILES: ${{ matrix.files }}
+    steps:
+      - name: Prepare Git on disposable Arch runner
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: da083fd376189b2fbcb580d6bb07aeeadee8e1c8
+          path: eager-source
+          persist-credentials: false
+      - name: Install dependencies for the isolated X11 GTK benchmark
+        run: |
+          pacman -S --noconfirm --needed gcc make pkgconf glib2 fontconfig zlib xdg-utils mesa \
+            xorg-server-xvfb xorg-xauth xdotool xclip dbus noto-fonts-cjk imagemagick \
+            python python-gobject gtk3 at-spi2-core desktop-file-utils tesseract \
+            tesseract-data-eng gtk4 glib2-devel libjpeg-turbo rust python-atspi python-pillow xorg-xprop
+          useradd -M files-test
+      - name: Build two exact GTK releases on the same host
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/staged-native-evidence"
+          mkdir -m 0755 "$dir"
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD 'HEAD^{tree}' > "$dir/revision.txt"
+          cat /etc/os-release > "$dir/os-release.txt"
+          rustc --version --verbose > "$dir/toolchain.txt"
+          sed -n '/^model name/{p;q;}' /proc/cpuinfo > "$dir/cpu-model.txt"
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+          sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/staged.sha256"
+          git -c safe.directory="$GITHUB_WORKSPACE/eager-source" -C eager-source rev-parse HEAD 'HEAD^{tree}' > "$dir/eager-revision.txt"
+          grep -Fx da083fd376189b2fbcb580d6bb07aeeadee8e1c8 "$dir/eager-revision.txt"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/eager-target" cargo build --locked --release \
+            --manifest-path eager-source/crates/jwm_files/Cargo.toml
+          sha256sum "$RUNNER_TEMP/eager-target/release/jwm-files" > "$dir/eager.sha256"
+      - name: Alternate both releases and verify both distinct painted documents
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/staged-native-evidence"
+          bench="/tmp/j-n-$GITHUB_RUN_ID"
+          test ! -e "$bench"
+          install -d -m 0700 -o files-test "$bench"
+          chown files-test "$dir"
+          runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py \
+            "$bench/corpus" --files "$CORPUS_FILES" > "$dir/manifest-stdout.json"
+          cp "$bench/corpus/manifest.json" "$dir/manifest.json"
+          sha256sum "$bench/corpus/manifest.json" > "$dir/manifest.sha256"
+          set +e
+          runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/paired-staged-index-native.py \
+            --output "$bench/p" --manifest "$bench/corpus/manifest.json" \
+            --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --baseline "$RUNNER_TEMP/eager-target/release/jwm-files" --pairs 8
+          status=$?
+          set -e
+          if test -d "$bench/p"; then
+            find "$bench/p" -maxdepth 1 -type f -exec cp -t "$dir" {} +
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-index-staged-native-${{ matrix.files }}
+          path: ${{ runner.temp }}/staged-native-evidence
+          if-no-files-found: warn
+          retention-days: 7
