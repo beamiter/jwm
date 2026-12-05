@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Interleave paired fresh JWM/Folio opens with a common painted-viewer endpoint."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+from search_benchmark_native import Native, OPEN_FLOW, TITLE, private_session
+
+
+def schedule(pairs):
+    for i in range(pairs):
+        # Each four-pair block has AB and BA for both alpha and beta.
+        target = ("alpha", "beta")[i % 2]
+        order = ("jwm-files", "folio") if (i % 4) in (0, 3) else ("folio", "jwm-files")
+        yield i + 1, target, order
+
+
+def elapsed(start, receipt, root, relative, digest):
+    finish = receipt.get("after_paint_monotonic_ns")
+    if (receipt.get("event") != "visible-open"
+            or receipt.get("paint_boundary") != "gdk-frame-clock-after-paint"
+            or receipt.get("opened_path") != str(root / relative)
+            or receipt.get("opened_sha256") != digest
+            or not isinstance(start, int) or not isinstance(finish, int) or finish <= start):
+        raise ValueError("exact painted receipt or monotonic order failed")
+    return (finish - start) / 1e6
+
+
+def pixel_count(frame, x, y, width, height, yellow=False):
+    data = frame.get_pixels()
+    stride, channels = frame.get_rowstride(), frame.get_n_channels()
+    total = 0
+    for row in range(y, y + height):
+        offset = row * stride + x * channels
+        for _ in range(width):
+            r, g, b = data[offset:offset + 3]
+            total += (r > 170 and g > 130 and b < 80) if yellow else (r > 110 and g > 110 and b > 100)
+            offset += channels
+    return total
+
+
+def folio_trial(native, binary, target, number, audit):
+    native.actions = 0
+    native.trace = {}
+    row = {"app": "folio", "pair": number, "expected_target": target, "outcome": "failed"}
+    log = native.output / f"folio-{number:03d}.log"
+    frame_path = native.output / f"folio-{number:03d}-selected.png"
+    root = native.Gdk.get_default_root_window()
+    if root.get_width() != 1600 or root.get_height() != 1000:
+        raise RuntimeError("Folio pixel readiness requires the pinned 1600x1000 X11 framebuffer")
+    preview = None
+    captures = 0
+    observer_ns = 0
+
+    def grab(x, y, width, height):
+        nonlocal captures, observer_ns
+        started = time.monotonic_ns()
+        result = native.Gdk.pixbuf_get_from_window(root, x, y, width, height)
+        observer_ns += time.monotonic_ns() - started
+        captures += 1
+        return result
+
+    def icon_pair():
+        pix = grab(1025, 69, 18, 44)
+        return pix is not None and min(pixel_count(pix, 0, y, 18, 18) for y in (0, 26)) >= 30
+
+    def selected():
+        pic = grab(0, 0, 1540, 940)
+        if pic is None:
+            return None
+        selected_y, other_y = (66, 93) if target.split("/")[1] == "alpha" else (93, 66)
+        highlighted = pixel_count(pic, 1017, selected_y, 201, 21, yellow=True)
+        other = pixel_count(pic, 1017, other_y, 201, 21, yellow=True)
+        return pic if (highlighted > 100 and other < 60
+                       and pixel_count(pic, 1260, 104, 100, 16) > 100
+                       and pixel_count(pic, 1249, 306, 269, 22) > 500) else None
+
+    try:
+        with log.open("w") as stream:
+            env = dict(os.environ, QT_QPA_PLATFORM="xcb", QT_QUICK_BACKEND="software")
+            native.process = subprocess.Popen([str(binary), str(native.scope)],
+                env=env, stdout=stream, stderr=subprocess.STDOUT)
+            native.deadline = time.monotonic() + 20
+            window = native.wait(native.app_window, "Folio did not map its native X11 window")
+            native.run("xdotool", "windowsize", window, "1540", "940")
+            native.run("xdotool", "windowmove", window, "0", "0")
+            native.focus(window)
+            # Fresh app setup is excluded, as in the existing JWM adapter.
+            native.wait(lambda: native.run("xdotool", "getwindowname", window).stdout.strip()
+                        == native.scope.name, "starting native search scope not visible")
+            captures = observer_ns = 0
+            start = time.monotonic_ns()
+            row["search_start_monotonic_ns"] = start
+            native.deadline = time.monotonic() + 30
+            native.key("slash", "invoke scoped Folio search")
+            native.clipboard.set_text(native.query, -1)
+            native.pump()
+            native.key("ctrl+v", "paste filename query")
+            native.wait(icon_pair, "both candidate rows did not render in the pinned Folio columns")
+            x, y = (1110, 78 if target.split("/")[1] == "alpha" else 104)
+            native.action("select result row", "mousemove", str(x), str(y), "click", "1")
+            preview = native.wait(selected, "the selected visual Folio details did not render")
+            offset = native.viewer_events.stat().st_size
+            native.key("Return", "open selected result through the controlled text handler")
+            opened = native.wait(lambda: native.opened_receipt(offset), "no controlled viewer painted receipt")
+            row["open_ms"] = elapsed(start, opened, native.scope, target,
+                                      native.manifest["target_paths"][target]["sha256"])
+            row["viewer_receipt"] = opened
+            # Audit the immutable pre-open frame only after the measured paint.
+            preview.savev(str(frame_path), "png", [], [])
+            proof = audit(frame_path, target.split("/")[1])
+            row["preopen_selection"] = proof
+            if not proof["matches_expected_selection"]:
+                raise RuntimeError("opening was not preceded by an independently identified selection")
+            row["outcome"] = "observed"
+    except (RuntimeError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
+        row["reason"] = str(error)
+    finally:
+        row.update(actions=native.actions, visual_observer_captures=captures,
+                   visual_observer_ms=observer_ns / 1e6, actions_trace=native.trace)
+        native.stop_app()
+    return row
+
+
+def normalize_jwm(native, raw, pair, target):
+    row = {"app": "jwm-files", "pair": pair, "expected_target": target,
+           "outcome": raw["outcome"], "native_receipt": raw["receipt"],
+           "actions": raw.get("actions"), "atspi_observer_ms": raw.get("observer_snapshot_ms_total", 0)}
+    if raw["outcome"] != "observed":
+        row["reason"] = raw.get("reason")
+        return row
+    try:
+        trace_file = native.output / raw["receipt"]
+        if hashlib.sha256(trace_file.read_bytes()).hexdigest() != raw["receipt_sha256"]:
+            raise ValueError("JWM native receipt hash mismatch")
+        trace = json.loads(trace_file.read_text())
+        [start] = [e["monotonic_start_ns"] for e in trace["events"] if e["event"] == "search-invoked"]
+        [opened] = [e["receipt"] for e in trace["events"] if e["event"] == "viewer-observation"]
+        row.update(search_start_monotonic_ns=start, viewer_receipt=opened,
+                   open_ms=elapsed(start, opened, native.scope, target,
+                                   native.manifest["target_paths"][target]["sha256"]))
+    except (ValueError, KeyError) as error:
+        row.update(outcome="failed", reason=str(error))
+    return row
+
+
+def worker(args):
+    config = json.loads(args.config.read_text())
+    output = Path(config["output_dir"])
+    profile = output / "profile"
+    os.environ.update(JWM_SEARCH_PRIVATE_DISPLAY=os.environ["DISPLAY"],
+                      JWM_SEARCH_PROFILE_ROOT=str(profile), JWM_SEARCH_OUTPUT_ROOT=str(output),
+                      JWM_SEARCH_CORPUS_PARENT=str(Path(config["manifest"]).parent))
+    private_session(config)
+    audit = runpy.run_path(str(Path(__file__).with_name("folio-visual-preflight.py")))["audit"]
+    native = Native(config)
+    targets = {p.split("/")[1]: p for p in native.targets}
+    rows = []
+    for pair, name, order in schedule(args.pairs):
+        for app in order:
+            native.stop_app()
+            target = targets[name]
+            if app == "jwm-files":
+                row = normalize_jwm(native, native.trial(pair, target), pair, target)
+            else:
+                row = folio_trial(native, args.folio, target, pair, audit)
+            row["app_order"] = list(order)
+            rows.append(row)
+            with (output / "paired-trials.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+    observed = sum(row["outcome"] == "observed" for row in rows)
+    (output / "paired-gate.json").write_text(json.dumps(
+        {"planned": 2 * args.pairs, "observed": observed,
+         "scope": "warm corpus; fresh processes; shared display, common after-paint endpoint",
+         "formal": False, "observer_cost_reported_separately": True,
+         "negative_or_timeouts_retained": True}) + "\n")
+    return int(observed != 2 * args.pairs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("output", "manifest", "jwm", "folio", "config"):
+        parser.add_argument("--" + key, type=Path)
+    parser.add_argument("--pairs", default=4, type=int)
+    args = parser.parse_args()
+    if not 1 <= args.pairs <= 30 or not args.folio or not args.folio.is_absolute():
+        parser.error("require a bounded pair count and the absolute Folio binary")
+    if args.config:
+        return worker(args)
+    if not all(p and p.is_absolute() for p in (args.output, args.manifest, args.jwm)):
+        parser.error("absolute output, manifest and JWM paths required")
+    args.output.mkdir(mode=0o700)
+    r = runpy.run_path(str(Path(__file__).with_name("run-search-benchmark.py")))
+    profile, bus, env = r["private_profile"](args.output)
+    assert r["runtime_socket_budget"](profile)["available"]
+    config = {"app": "jwm-files", "binary": str(args.jwm), "manifest": str(args.manifest),
+              "output_dir": str(args.output), "surface": "fresh", "timeout_ms": 30000,
+              "post_validation_timeout_ms": 30000, "metadata": {"open_flow": OPEN_FLOW,
+                "surface": "fresh", "build": "release", "app": "JWM Files"}}
+    control = args.output / "paired-config.json"
+    control.write_text(json.dumps(config))
+    subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24 -nolisten tcp -noreset",
+                    "dbus-run-session", "--config-file=" + str(bus), "--", sys.executable,
+                    __file__, "--config", str(control), "--folio", str(args.folio),
+                    "--pairs", str(args.pairs)], env=env, check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
