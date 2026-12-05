@@ -92,7 +92,7 @@ def terminate(proc):
             proc.wait(timeout=4)
 
 
-def record(root, label, duration, action=lambda: None):
+def record(root, label, duration, action=lambda: None, done=None):
     raw = root / (label + ".pcm")
     with raw.open("wb") as stream, (root / (label + "-capture.log")).open("wb") as errors:
         capture = sp.Popen(["parec", "--raw", "--device=orca_sink.monitor", "--format=s16le",
@@ -100,7 +100,12 @@ def record(root, label, duration, action=lambda: None):
         try:
             until(lambda: raw.stat().st_size >= 800, "cannot capture from private sink")
             action()
-            time.sleep(duration)
+            if done is None:
+                time.sleep(duration)
+            else:
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline and not done():
+                    time.sleep(0.12)
         finally:
             terminate(capture)
     data = raw.read_bytes()
@@ -248,7 +253,7 @@ def find_in_review(root, label, phrase, owner_pid):
     run("xdotool", "key", "--clearmodifiers", "Return")
     until(lambda: run("xdotool", "getwindowfocus") == original,
           "Find did not return focus to the original window")
-    for attempt in range(1, 6):
+    for attempt in range(1, 17):
         quiet = record(root, f"{label}-after-find-{attempt}", 1.0)
         if quiet["frames"] >= 12000 and quiet["above_threshold"] < 64:
             break
@@ -266,7 +271,13 @@ def review_flat(root, trace, label, phrase):
         key_time.append(time.monotonic_ns())
         run("xdotool", "key", "--clearmodifiers", "KP_Up")
 
-    capture = record(root, label, 4.5, review)
+    def reviewed():
+        exact = correlate_speech(trace.snapshot(), phrase, key_time[0])
+        return any(row["events"] == [701, 702] and row["ordered"] for row in exact)
+
+    # Do not release the native preview on a fixed timer. Escape changes
+    # focus and cancels the queued full line before the dispatcher speaks it.
+    capture = record(root, label, 22.0, review, done=reviewed)
     events = trace.snapshot()
     matching = correlate_speech(events, phrase, key_time[0])
     return capture, events, matching, key_time[0]
