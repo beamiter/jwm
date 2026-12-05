@@ -7,7 +7,7 @@ permissions:
 jobs:
   native-installed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 35
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -21,7 +21,7 @@ jobs:
       - name: Install native packages on the ephemeral runner
         shell: bash
         run: |
-          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+          bash scripts/ci-install-deps.sh build-essential pkg-config git meson ninja-build clang libclang-dev libglib2.0-dev libcairo2-dev libpango1.0-dev \
             libudev-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxext-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libpipewire-0.3-dev \
@@ -39,6 +39,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: true
+      - name: Cache the private PipeWire prefix
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/jwm/pipewire-prefix
+          key: pipewire-prefix-${{ runner.os }}-1.6.10
+      - name: Ensure the required PipeWire >= 1.2 development metadata
+        run: bash scripts/ensure_pipewire.sh --env >> "$GITHUB_ENV"
       - name: Build the exact nested compositor and ScreenCast backend
         shell: bash
         run: |
