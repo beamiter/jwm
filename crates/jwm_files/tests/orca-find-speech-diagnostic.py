@@ -234,8 +234,6 @@ def find_in_review(root, label, phrase, owner_pid, trace):
     needle = word[1:-1]
     original = run("xdotool", "getwindowfocus")
     assert original.isdecimal() and needle.isalpha() and len(needle) >= 3
-    debug = root / "orca-debug.log"
-    debug_offset = debug.stat().st_size
     find = []
 
     def dialog_focused():
@@ -264,21 +262,35 @@ def find_in_review(root, label, phrase, owner_pid, trace):
             break
     else:
         raise RuntimeError("speech did not settle after Find")
-    def word_matched():
-        with debug.open("rb") as stream:
-            stream.seek(debug_offset)
-            lines = stream.read().decode(errors="replace").splitlines()
-        return any(
-            "FLAT REVIEW FINDER: Looking in WORD='" in line
-            and line.split("Looking in WORD='", 1)[1].split("'. Match:", 1)[0].strip() == word
-            and f"match='{needle}'" in line for line in lines
-        )
-
-    until(word_matched, "Orca did not positively match the unique preview word")
     assert not correlate_speech(trace.snapshot(), "string not found", submitted_ns)
-    print(json.dumps({"find_case": label, "needle": needle, "matched_word": word, "window": original,
-                      "dialog": find[0], "dialog_title": find[1], "orca_pid": owner_pid,
-                      "quiet": quiet}), flush=True)
+    case = {"find_case": label, "needle": needle, "expected_word": word, "window": original,
+            "dialog": find[0], "dialog_title": find[1], "orca_pid": owner_pid, "quiet": quiet}
+    with (root / "find-inputs.log").open("a", encoding="utf-8") as out:
+        out.write(json.dumps(case) + "\n")
+    print(json.dumps(case), flush=True)
+
+
+def verify_find_trace(root):
+    # Orca's debug stream can be buffered. Audit the recorded search after
+    # Orca exits instead of blocking the native input on live debug text.
+    cases = [json.loads(line) for line in (root / "find-inputs.log").read_text().splitlines()]
+    assert [case["find_case"] for case in cases] == ["stock-text", "files-alpha", "files-beta"]
+    lines = (root / "orca-debug.log").read_text(errors="replace").splitlines()
+    searches = [i for i, line in enumerate(lines) if "FLAT REVIEW FINDER: Searching for " in line]
+    assert len(searches) == len(cases), searches
+    for case, start, end in zip(cases, searches, searches[1:] + [len(lines)]):
+        needle, word = case["needle"], case["expected_word"]
+        assert f"Searching for '{needle}'" in lines[start], lines[start]
+        matches = [
+            line for line in lines[start:end]
+            if "FLAT REVIEW FINDER: Looking in WORD='" in line
+            and line.split("Looking in WORD='", 1)[1].split("'. Match:", 1)[0].strip() == word
+            and f"match='{needle}'" in line
+        ]
+        assert matches, case
+        case["word_match_evidence"] = matches[0]
+    (root / "find-receipt.json").write_text(json.dumps(cases, indent=2) + "\n")
+    print(json.dumps({"completed_orca_word_matches": cases}), flush=True)
 
 
 def review_flat(root, trace, label, phrase):
@@ -499,6 +511,8 @@ def main(root, files=None):
             assert stock_pcm["above_threshold"] >= 1600, stock_text
             terminate(proc)
             exercise_files(root, files, trace, orca_proc.pid)
+            terminate(orca_proc)
+            verify_find_trace(root)
     except Exception:
         for label in ("stock", "pulse", "orca", "speech-start"):
             log = root / (label + ".log")
