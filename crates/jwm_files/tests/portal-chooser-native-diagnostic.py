@@ -8,6 +8,7 @@ import sys
 import time
 from urllib.parse import unquote, urlsplit
 
+import pyatspi
 from gi.repository import Gio, GLib
 
 DEST = "org.freedesktop.portal.Desktop"
@@ -81,13 +82,46 @@ def main():
         assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
         run("xdotool", "key", "--clearmodifiers", *keys)
 
-    def one(case, method, expected=None, name=None, cancel=False):
+    def click_button(title, label, window, gtk_pid):
+        def shown_button():
+            frontier = [(node, False) for node in pyatspi.Registry.getDesktop(0)
+                        if node.get_process_id() == gtk_pid]
+            matches = []
+            for _ in range(2000):
+                if not frontier:
+                    break
+                node, in_dialog = frontier.pop()
+                if node is None:
+                    continue
+                in_dialog = in_dialog or node.name == title
+                if in_dialog and node.getRole() == pyatspi.ROLE_PUSH_BUTTON and node.name == label:
+                    states = node.getState()
+                    if states.contains(pyatspi.STATE_SHOWING) and states.contains(pyatspi.STATE_SENSITIVE):
+                        x, y, width, height = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                        if width > 0 and height > 0:
+                            matches.append((x + width // 2, y + height // 2))
+                frontier.extend((child, in_dialog) for child in node)
+            assert len(matches) <= 1
+            return matches[0] if matches else None
+
+        cx, cy = wait(shown_button, title + " " + label + " button")
+        rect = run("xdotool", "getwindowgeometry", "--shell", window,
+                   capture_output=True, text=True).stdout.splitlines()
+        dims = dict(line.split("=", 1) for line in rect if "=" in line)
+        x, y, width, height = (int(dims[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+        assert x <= cx < x + width and y <= cy < y + height
+        assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+        run("xdotool", "mousemove", str(cx), str(cy), "click", "1")
+
+    def one(case, method, expected=None, name=None, dismiss=None):
         print("request", case, flush=True)
         title = "JWM test chooser " + case
         options = {
             "handle_token": GLib.Variant("s", "proof_" + case.replace("-", "_")),
             "current_folder": GLib.Variant("ay", os.fsencode(corpus) + b"\0"),
         }
+        if method == "SaveFile":
+            options["accept_label"] = GLib.Variant("s", "JWM test save")
         if name is not None:
             options["current_name"] = GLib.Variant("s", name)
         handle, = call(DEST, PATH, CHOOSER, method, GLib.Variant("(ssa{sv})", ("", title, options)), "(o)")
@@ -96,7 +130,9 @@ def main():
         assert run("xdotool", "getwindowpid", window, capture_output=True, text=True).stdout.strip() == str(gtk_pid)
         run("xdotool", "windowfocus", "--sync", window)
         run("import", "-window", window, str(out / (case + ".png")), stdout=subprocess.DEVNULL)
-        if cancel:
+        if dismiss == "button":
+            click_button(title, "Cancel", window, gtk_pid)
+        elif dismiss == "escape":
             xkey(window, "Escape")
         elif method == "OpenFile":
             xkey(window, "ctrl+l")
@@ -105,7 +141,7 @@ def main():
             xkey(window, "ctrl+v")
             xkey(window, "Return")
         else:
-            xkey(window, "Return")
+            click_button(title, "JWM test save", window, gtk_pid)
         code, result = wait(lambda: responses.get(handle, [None])[0], case + " response")
         wait(lambda: True if x11_title(title) is None else None, case + " dialog closed")
         [actual] = responses[handle]
@@ -113,8 +149,9 @@ def main():
         uris = result.get("uris", [])
         receipt = {"case": case, "method": method, "status": code, "uris": uris, "gtk_pid": gtk_pid,
                    "window": window, "broker_pid": broker_pid}
-        if cancel:
-            assert code == 1 and not uris, receipt
+        if dismiss is not None:
+            receipt["dismissal"] = dismiss
+            assert code == {"button": 1, "escape": 2}[dismiss] and not uris, receipt
         else:
             assert code == 0 and len(uris) == 1, receipt
             uri = urlsplit(uris[0])
@@ -136,9 +173,10 @@ def main():
 
     try:
         one("open", "OpenFile", chosen)
-        one("open-cancel", "OpenFile", cancel=True)
+        one("open-cancel", "OpenFile", dismiss="button")
+        one("open-dismiss", "OpenFile", dismiss="escape")
         one("save", "SaveFile", saved, saved.name)
-        one("save-cancel", "SaveFile", name=cancelled.name, cancel=True)
+        one("save-cancel", "SaveFile", name=cancelled.name, dismiss="button")
         assert not cancelled.exists() and decoy.read_bytes() == b"do not select this file\n"
     finally:
         connection.signal_unsubscribe(subscription)

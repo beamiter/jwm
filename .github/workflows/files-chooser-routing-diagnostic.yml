@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install private display and real portal providers
-        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi
+        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi python3-pyatspi at-spi2-core
       - name: Verify loaded routing and shipped native OpenFile and SaveFile
         timeout-minutes: 5
         run: |
@@ -25,12 +25,12 @@ jobs:
           broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
           gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/portals/gtk\.portal$')
           test -x "$broker" && test -f "$gtk"
-          for mode in shipped explicit-gtk; do (
+          for mode in explicit-gtk shipped; do (
             set -euo pipefail
             root=$(mktemp -d)
             export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
             export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
-            export XDG_DESKTOP_PORTAL_DIR="$root/descriptors" XDG_CURRENT_DESKTOP=JWM GDK_BACKEND=x11
+            export XDG_DESKTOP_PORTAL_DIR="$root/descriptors" XDG_CURRENT_DESKTOP=JWM GDK_BACKEND=x11 LC_ALL=C.UTF-8 NO_AT_BRIDGE=0
             install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME" \
               "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_DESKTOP_PORTAL_DIR"
             trap 'if mountpoint -q "$XDG_RUNTIME_DIR/doc"; then timeout 3s fusermount3 -uz "$XDG_RUNTIME_DIR/doc"; fi; rm -rf -- "$root"' EXIT
