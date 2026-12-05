@@ -321,7 +321,8 @@ impl TreeSidebar {
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             use gtk::gdk::{Key, ModifierType};
             let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-            if !matches!(key, Key::Return | Key::KP_Enter) || modifiers != ModifierType::CONTROL_MASK
+            if !matches!(key, Key::Return | Key::KP_Enter)
+                || modifiers != ModifierType::CONTROL_MASK
             {
                 return glib::Propagation::Proceed;
             }
@@ -509,7 +510,10 @@ mod tests {
         navigated.borrow_mut().take();
         xdo(&["key", "--clearmodifiers", "ctrl+Return"]);
         spin_until(|| opened_in_tab.borrow().as_ref() == Some(&a));
-        assert!(navigated.borrow().is_none(), "current view must not navigate");
+        assert!(
+            navigated.borrow().is_none(),
+            "current view must not navigate"
+        );
         window.close();
         println!("GTK4 X11 tree: Ctrl+Return opened the exact raw path in a new tab");
         println!(
