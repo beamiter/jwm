@@ -551,3 +551,31 @@ the hosts, selection routes and observation overhead differ. A formal
 return-and-second-open comparison must interleave both target orders on
 one compatible host, define the second-open timing boundary, and tally
 failures as well as successes.
+
+### Orca preview speech pilot
+
+[Run 47506432657](https://github.com/beamiter/jwm/actions/runs/47506432657)
+used Orca 50.3, GTK 4.22.4 and an isolated X11/Openbox session with a
+private speech sink. It tested JWM master `eb67520` plus a test-only
+pause in the native Files fixture. It did not change the application.
+
+The stock GTK read-only text control passed first. For each of two
+same-name search results in JWM Files, the test opened the text preview,
+focused the body with Tab, and used
+[Orca Find](https://gnome.pages.gitlab.gnome.org/orca/help/howto_orca_find.html)
+(desktop layout: KP Delete) with a substring of the body. After the Find
+dialog closed and speech settled, KP 8 requested the current review line.
+Both full body lines, not just the typed substring or the path, completed
+on Speech Dispatcher. The recorded PCM was non-silent; this is an
+utterance-lifecycle check, not audio transcription. Escape returned focus
+to the original result in both cases.
+
+The [evidence artifact](https://github.com/beamiter/jwm/actions/runs/47506432657/artifacts/15927177523)
+contains the source revision, native focus receipts, Speech Dispatcher
+trace, exact completed message IDs (alpha 51, beta 75) and captured WAVs.
+In this single pair, the alpha body waited about 13.74 s from queueing to
+speech start; beta began immediately (under 1 ms at the observed boundary).
+The alpha delay is a reason to measure queueing separately, not a
+representative latency estimate. This pilot does not establish automatic
+body speech, bare KP 8 without Find, Wayland parity, or general
+accessibility readiness.
