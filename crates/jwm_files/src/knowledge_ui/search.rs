@@ -1751,6 +1751,7 @@ mod tests {
         let collect: gtk::Button = find("jwm-knowledge-search-collect").downcast().unwrap();
         let status: gtk::Label = find("jwm-knowledge-status").downcast().unwrap();
         let page: gtk::Label = find("jwm-knowledge-pdf-page").downcast().unwrap();
+        let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
         let paragraph: gtk::TextView = find("jwm-knowledge-pdf-text").downcast().unwrap();
 
         gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
@@ -1759,19 +1760,24 @@ mod tests {
             "PDF search workspace ready",
         );
         entry.set_text("\"Rotated evidence\"");
-        let select = || {
+        let select = |phase: &str| {
             entry.emit_activate();
-            until(
-                || results.row_at_index(0).is_some() && results.is_sensitive(),
-                "one PDF hit displayed",
-            );
+            let visible = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                until(|| results.row_at_index(0).is_some() && results.is_sensitive(), phase);
+            }));
+            if let Err(error) = visible {
+                eprintln!("PDF search phase={phase:?} query={:?} status={:?} summary={:?} row={:?} sensitive={}",
+                    entry.text(), status.text(), summary.text(),
+                    results.row_at_index(0).and_then(|row| row.tooltip_text()), results.is_sensitive());
+                std::panic::resume_unwind(error);
+            }
             let hit = results.row_at_index(0).unwrap();
             assert!(hit.tooltip_text().unwrap().ends_with("paper.pdf"));
             assert!(results.row_at_index(1).is_none());
             results.select_row(Some(&hit));
             assert!(collect.is_sensitive());
         };
-        select();
+        select("initial phrase hit");
         assert!(store.documents(space, None).unwrap().is_empty());
         let mut changed = PDF.to_vec();
         changed.extend_from_slice(b"\n% newer revision\n");
@@ -1784,7 +1790,7 @@ mod tests {
         assert!(store.documents(space, None).unwrap().is_empty());
 
         index.rebuild(&store, space, &root, &cancel).unwrap();
-        select();
+        select("phrase hit after source edit and rebuild");
         collect.emit_clicked();
         until(
             || page.text() == "2 / 3",
@@ -1798,7 +1804,7 @@ mod tests {
         assert_eq!(store.documents(space, None).unwrap()[0].path, paper);
 
         entry.set_text("type:pdf evidence");
-        select();
+        select("type-filtered hit after collection");
         let matches: gtk::Button = find("jwm-knowledge-search-pdf-matches").downcast().unwrap();
         assert!(matches.is_visible() && matches.is_sensitive());
         matches.emit_clicked();
