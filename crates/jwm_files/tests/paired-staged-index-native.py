@@ -199,23 +199,26 @@ def worker(args):
             with (output / "paired-trials.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
     observed = sum(row["outcome"] == "observed" for row in rows)
+    complete_pairs = sum(a["outcome"] == b["outcome"] == "observed"
+                         for a, b in zip(rows[::2], rows[1::2], strict=True))
     (output / "paired-gate.json").write_text(json.dumps({
         "planned": 2 * args.pairs, "observed": observed,
         "scope": "warm corpus, staged/eager releases, fresh plus repeat in original panel, X11 pixel readiness",
-        "pilot_only": True, "phases_per_trial": 2, "paint_endpoint": "gdk-frame-clock-after-paint",
+        "complete_pairs": complete_pairs, "minimum_complete_pairs": 30,
+        "pilot_only": False, "phases_per_trial": 2, "paint_endpoint": "gdk-frame-clock-after-paint",
         "observer_cost_reported_separately": True,
     }) + "\n")
-    return int(observed != 2 * args.pairs)
+    return int(complete_pairs < 30)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("output", "manifest", "jwm", "baseline", "config"):
         parser.add_argument("--" + key, type=Path)
-    parser.add_argument("--pairs", default=8, type=int)
+    parser.add_argument("--pairs", default=32, type=int)
     args = parser.parse_args()
-    if args.pairs != 8 or not args.baseline or not args.baseline.is_absolute():
-        parser.error("this pilot uses eight pairs and one explicit eager baseline")
+    if args.pairs != 32 or not args.baseline or not args.baseline.is_absolute():
+        parser.error("the expanded comparison uses 32 pairs and one explicit eager baseline")
     if args.config:
         return worker(args)
     if not all(p and p.is_absolute() for p in (args.output, args.manifest, args.jwm)):

@@ -1,4 +1,4 @@
-name: Files native staged-versus-eager index pilot
+name: Files native staged-versus-eager index comparison
 on:
   push:
     branches: [ci/files-index-staged-native-dec5]
@@ -71,7 +71,7 @@ jobs:
           runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/paired-staged-index-native.py \
             --output "$bench/p" --manifest "$bench/corpus/manifest.json" \
             --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
-            --baseline "$RUNNER_TEMP/eager-target/release/jwm-files" --pairs 8
+            --baseline "$RUNNER_TEMP/eager-target/release/jwm-files" --pairs 32
           status=$?
           set -e
           if test -d "$bench/p"; then
