@@ -1,0 +1,80 @@
+name: Installed Wayland chooser routing diagnostic
+on:
+  push:
+    branches: [ci/files-installed-wayland-chooser-dec5]
+permissions:
+  contents: read
+jobs:
+  native-installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+      - name: Install native packages on the ephemeral runner
+        shell: bash
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libudev-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxext-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libpipewire-0.3-dev \
+            xvfb xauth xdotool x11-utils xwayland dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk \
+            imagemagick python3-gi fuse3 fonts-noto-cjk
+          mkdir -p evidence
+          dpkg-query -W xdg-desktop-portal xdg-desktop-portal-gtk > evidence/packages.txt
+          script=crates/jwm_files/tests/portal-wayland-installed.py
+          /usr/bin/python3 -I -m py_compile "$script"
+          pkg=$(bash scripts/package-portal-metadata.sh "$RUNNER_TEMP/jwm-metadata-package")
+          # Normal distro-level discovery for a broker that lacks per-user .portal lookup.
+          sudo dpkg -i "$pkg"
+          cmp portal/dist/jwm.portal /usr/share/xdg-desktop-portal/portals/jwm.portal
+          dpkg-query -W jwm-portal-metadata >> evidence/packages.txt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: true
+      - name: Build the exact nested compositor and ScreenCast backend
+        shell: bash
+        run: |
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm
+          cargo build --locked --release --manifest-path portal/Cargo.toml --target-dir "$PWD/target"
+          git rev-parse HEAD HEAD^{tree} > evidence/source.txt
+          sha256sum target/release/{jwm,jwm-portal} > evidence/binaries.txt
+      - name: Verify native provider ownership and cancel without a URI
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          trap 'if mountpoint -q "$root/run/doc"; then /usr/bin/fusermount3 -uz "$root/run/doc" || true; fi; rm -rf -- "$root"' EXIT
+          install -d -m 0700 "$root/home/.local/libexec" "$root/config/xdg-desktop-portal" "$root/data/dbus-1/services" \
+            "$root/data/xdg-desktop-portal/portals" "$root/cache" "$root/state" "$root/run"
+          binary="$root/home/.local/libexec/jwm-portal"
+          install -m755 target/release/jwm-portal "$binary"
+          install -m644 portal/dist/jwm.portal "$root/data/xdg-desktop-portal/portals/jwm.portal"
+          install -m644 portal/dist/jwm-portals.conf "$root/config/xdg-desktop-portal/jwm-portals.conf"
+          install -m644 portal/dist/jwm-portals.conf "$root/config/xdg-desktop-portal/JWM-portals.conf"
+          sed "s|@JWM_PORTAL_EXEC@|$binary|" portal/dist/jwm-portal.service > \
+            "$root/data/dbus-1/services/org.freedesktop.impl.portal.desktop.jwm.service"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal-gtk$')
+          test -x "$broker" && test -x "$gtk"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$root/home" \
+            XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" \
+            XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"  XDG_CURRENT_DESKTOP=JWM \
+            JWM_INSTALLED_PORTAL_ISOLATED=1 GSETTINGS_BACKEND=memory \
+            timeout -k 10s 125s dbus-run-session -- /usr/bin/python3 -I \
+              crates/jwm_files/tests/portal-wayland-installed.py --root "$root" --out "$PWD/evidence/native" \
+              --jwm "$PWD/target/release/jwm" --broker "$broker" --gtk "$gtk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-installed-wayland-chooser
+          path: evidence
+          retention-days: 7
