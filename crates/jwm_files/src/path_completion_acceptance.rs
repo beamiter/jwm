@@ -62,10 +62,19 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     let unique = base.join("unique%20");
     let alpha = base.join("choice alpha");
     let beta = base.join("choice beta");
+    let gamma = base.join("choice gamma");
     let raw = base.join(std::ffi::OsStr::from_bytes(b"raw%\x80"));
     let lookalike = base.join("raw%�");
     let home_choice = home.join("home-choice");
-    for directory in [&unique, &alpha, &beta, &raw, &lookalike, &home_choice] {
+    for directory in [
+        &unique,
+        &alpha,
+        &beta,
+        &gamma,
+        &raw,
+        &lookalike,
+        &home_choice,
+    ] {
         fs::create_dir_all(directory).unwrap();
         fs::write(directory.join("marker"), b"completion target marker").unwrap();
     }
@@ -160,19 +169,19 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     let visit_base = || {
         edit(&crate::native_path::path_text(&base).0);
         entry.emit_activate();
-        at(&base, 6);
+        at(&base, 7);
     };
-    at(&base, 6);
+    at(&base, 7);
     let initial_title = browser.title();
+    let pointer = |arguments: &[&str]| {
+        let output = std::process::Command::new("xdotool")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
     if backend == "x11" {
-        let pointer = |arguments: &[&str]| {
-            let output = std::process::Command::new("xdotool")
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
         let xid = pointer(&[
             "search",
             "--onlyvisible",
@@ -214,16 +223,40 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     visit_base();
 
     edit(&format!("{}/choice", base.display()));
-    tab();
+    let cycle = |backward| {
+        if backend == "x11" {
+            let chord = if backward { "Shift+Tab" } else { "Tab" };
+            pointer(&["key", "--clearmodifiers", chord]);
+        } else if backward {
+            assert!(signal(
+                gtk::gdk::Key::ISO_Left_Tab,
+                gtk::gdk::ModifierType::SHIFT_MASK
+            ));
+        } else {
+            tab();
+        }
+    };
+    cycle(false);
     matched(&alpha);
     assert_eq!(browser.title(), initial_title);
-    tab();
+    cycle(true);
+    matched(&gamma);
+    cycle(true);
     matched(&beta);
-    assert_eq!(browser.title(), initial_title);
-    tab();
+    cycle(false);
+    matched(&gamma);
+    cycle(false);
     matched(&alpha);
-    entry.emit_activate();
+    assert_eq!(browser.title(), initial_title);
+    if backend == "x11" {
+        pointer(&["key", "--clearmodifiers", "Return"]);
+    } else {
+        entry.emit_activate();
+    }
     at(&alpha, 1);
+    println!(
+        "GTK4 {backend} location completion: Shift+Tab cycled backward through three exact paths"
+    );
     visit_base();
 
     edit("~/hom");

@@ -156,14 +156,14 @@ impl Completion {
             count.to_string()
         };
         self.feedback(format!(
-            "匹配目录 {}/{} · 再按 Tab 切换。",
+            "匹配目录 {}/{} · Tab 下一个，Shift+Tab 上一个。",
             cycle.index + 1,
             count
         ));
         self.state.borrow_mut().cycle = Some(cycle);
     }
 
-    fn tab(self: &Rc<Self>) -> bool {
+    fn tab(self: &Rc<Self>, backward: bool) -> bool {
         let Some(input) = self.input() else {
             return false;
         };
@@ -172,9 +172,22 @@ impl Completion {
             && cycle.scope == input.scope
             && cycle.matches.choices[cycle.index] == input.text
         {
-            cycle.index = (cycle.index + 1) % cycle.matches.choices.len();
+            let count = cycle.matches.choices.len();
+            if backward && count == 1 {
+                self.state.borrow_mut().cycle = Some(cycle);
+                return false;
+            }
+            cycle.index = if backward {
+                (cycle.index + count - 1) % count
+            } else {
+                (cycle.index + 1) % count
+            };
             self.apply_cycle(cycle);
             return true;
+        }
+        // Reverse completion never starts I/O or captures normal backward focus traversal.
+        if backward {
+            return false;
         }
         {
             let state = self.state.borrow();
@@ -313,10 +326,17 @@ pub(super) fn install(entry: &gtk::Entry, browser: &Shared, home: &Path, status:
     #[cfg(test)]
     keys.set_property("name", "jwm-files-location-completion-keys");
     keys.connect_key_pressed(move |_, key, _, modifiers| {
-        if key == gdk::Key::Tab
-            && (modifiers & gtk::accelerator_get_default_mod_mask()).is_empty()
-            && completion.tab()
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        let handled = if key == gdk::Key::Tab && modifiers.is_empty() {
+            completion.tab(false)
+        } else if matches!(key, gdk::Key::ISO_Left_Tab | gdk::Key::Tab)
+            && modifiers == gdk::ModifierType::SHIFT_MASK
         {
+            completion.tab(true)
+        } else {
+            false
+        };
+        if handled {
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
