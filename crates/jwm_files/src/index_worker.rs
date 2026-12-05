@@ -914,6 +914,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::hash::{DefaultHasher, Hash, Hasher};
         use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
 
         let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
         let mode = std::env::var("JWM_HINT_COMPARISON_MODE").unwrap();
