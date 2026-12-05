@@ -1,4 +1,4 @@
-name: Files selective metadata prefilter guard tests
+name: Files single-use selective search guard proof
 on:
   push:
     branches: [ci/files-selective-metadata-probe-dec5]
@@ -45,6 +45,22 @@ jobs:
           sha256sum "$(cat "$dir/binary.txt")" > "$dir/binary.sha256"
           runuser -u files-test -- "$(cat "$dir/binary.txt")" \
             index_walk::name_prefilter_diagnostic --nocapture --test-threads=1 2>&1 | tee "$dir/race-tests.log"
+      - name: Prove bounded single-use lookup on a real watched 100k scope
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/selective-prefilter-evidence"
+          data=$(mktemp -d /tmp/jwm-one-shot-probe.XXXXXX)
+          trap 'rm -rf -- "$data"' EXIT
+          chown files-test "$data"
+          runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py \
+            "$data/corpus" --files 100000 > "$dir/corpus.json"
+          runuser -u files-test -- env JWM_PREFILTER_FIXTURE="$data/corpus/search-root" \
+            "$(cat "$dir/binary.txt")" \
+            index_walk::name_prefilter_diagnostic::one_shot_real_mount_witness_and_sparse_unicode_results \
+            --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$dir/one-shot.log"
+          grep -F 'selective-snapshot exact=projects/alpha/records/机房交接.txt' "$dir/one-shot.log"
+          grep -F 'selective-snapshot exact=projects/beta/records/机房交接.txt' "$dir/one-shot.log"
+          grep -F 'selective-snapshot stable-miss' "$dir/one-shot.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

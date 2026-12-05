@@ -270,3 +270,387 @@ fn unknown_hint_and_candidate_kinds_never_skip_validation() {
         1
     );
 }
+
+// This product-shape probe stays test-only. It is a snapshot of one exact
+// regular-file query, not a persistent index or authorization to open by path.
+const ONE_PAGE: usize = 50;
+#[derive(Debug, PartialEq, Eq)]
+enum Unservable {
+    Fallback,
+    Invalidated,
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct CheckedName {
+    relative: PathBuf,
+    item: FileIdentity,
+    parent: FileIdentity,
+}
+
+struct SelectiveSnapshot {
+    root: PathBuf,
+    identity: FileIdentity,
+    mounts: Vec<u8>,
+    watch: crate::IndexWatchSet,
+    summary: WalkSummary,
+    hits: Vec<CheckedName>,
+    invalidated: bool,
+}
+
+struct FilterLease;
+
+impl FilterLease {
+    fn arm(term: String) -> Self {
+        ACTIVE.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "nested synthetic scan");
+            *slot = Some(Prefilter { term, skipped: 0 });
+        });
+        Self
+    }
+}
+
+impl Drop for FilterLease {
+    fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+fn expose_single_query(
+    root: &Path,
+    identity: FileIdentity,
+    raw_query: &str,
+    options: WalkOptions,
+    cancel: &Cancellation,
+    mut mount_witness: impl FnMut() -> Option<Vec<u8>>,
+) -> Result<SelectiveSnapshot, Unservable> {
+    cancel.check().map_err(|_| Unservable::Cancelled)?;
+    if raw_query.is_empty() || raw_query.len() > 256 || raw_query.contains('\0') {
+        return Err(Unservable::Fallback);
+    }
+    let term = crate::fold_display_query(raw_query);
+    let before = mount_witness().ok_or(Unservable::Fallback)?;
+    let mut watch = crate::IndexWatchSet::new().map_err(|_| Unservable::Fallback)?;
+    let mut hits = Vec::with_capacity(ONE_PAGE);
+    let mut overflow = false;
+    let filter = FilterLease::arm(term.clone());
+    let result = visit_watched_local_index(root, identity, options, cancel, &mut watch, |entry| {
+        if entry.kind == FileKind::Regular
+            && matches_name(entry.relative.file_name().unwrap(), &term)
+        {
+            if hits.len() == ONE_PAGE {
+                overflow = true;
+                return;
+            }
+            hits.push(CheckedName {
+                relative: entry.relative.to_owned(),
+                item: entry.identity,
+                parent: entry.parent_identity,
+            });
+        }
+    });
+    drop(filter);
+    cancel.check().map_err(|_| Unservable::Cancelled)?;
+    let summary = result.map_err(|_| Unservable::Fallback)?;
+    if overflow
+        || mount_witness().as_ref() != Some(&before)
+        || !accepts_unchanged_watch(&mut watch, &summary)
+        || check_index_root(root, identity).is_err()
+    {
+        return Err(Unservable::Fallback);
+    }
+    hits.sort_unstable_by(|a, b| {
+        a.relative
+            .as_os_str()
+            .as_bytes()
+            .cmp(b.relative.as_os_str().as_bytes())
+    });
+    for hit in &hits {
+        if let Err(error) = validate_indexed_entry(
+            root,
+            identity,
+            &hit.relative,
+            hit.parent,
+            hit.item,
+            FileKind::Regular,
+            cancel,
+        ) {
+            return Err(if matches!(error, ListError::Cancelled) {
+                Unservable::Cancelled
+            } else {
+                Unservable::Fallback
+            });
+        }
+    }
+    // Recheck after the last witness, so an event drained earlier cannot be
+    // silently forgotten while converting observations to selectable paths.
+    cancel.check().map_err(|_| Unservable::Cancelled)?;
+    if mount_witness().as_ref() != Some(&before)
+        || !accepts_unchanged_watch(&mut watch, &summary)
+        || check_index_root(root, identity).is_err()
+    {
+        return Err(Unservable::Fallback);
+    }
+    Ok(SelectiveSnapshot {
+        root: root.to_owned(),
+        identity,
+        mounts: before,
+        watch,
+        summary,
+        hits,
+        invalidated: false,
+    })
+}
+
+impl SelectiveSnapshot {
+    fn validate_selection(
+        &mut self,
+        selected: &Path,
+        cancel: &Cancellation,
+        mut mount_witness: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Result<(), Unservable> {
+        cancel.check().map_err(|_| Unservable::Cancelled)?;
+        if self.invalidated
+            || mount_witness().as_ref() != Some(&self.mounts)
+            || !accepts_unchanged_watch(&mut self.watch, &self.summary)
+        {
+            self.invalidated = true;
+            return Err(Unservable::Invalidated);
+        }
+        let hit = self
+            .hits
+            .iter()
+            .find(|h| h.relative == selected)
+            .ok_or(Unservable::Invalidated)?;
+        if let Err(error) = validate_indexed_entry(
+            &self.root,
+            self.identity,
+            &hit.relative,
+            hit.parent,
+            hit.item,
+            FileKind::Regular,
+            cancel,
+        ) {
+            if matches!(error, ListError::Cancelled) {
+                return Err(Unservable::Cancelled);
+            }
+            self.invalidated = true;
+            return Err(Unservable::Invalidated);
+        }
+        if mount_witness().as_ref() != Some(&self.mounts)
+            || !accepts_unchanged_watch(&mut self.watch, &self.summary)
+        {
+            self.invalidated = true;
+            return Err(Unservable::Invalidated);
+        }
+        cancel.check().map_err(|_| Unservable::Cancelled)
+    }
+}
+
+fn linux_mount_witness() -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX: u64 = 2 * 1024 * 1024;
+    let mut data = Vec::new();
+    std::fs::File::open("/proc/self/mountinfo")
+        .ok()?
+        .take(MAX + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (!data.is_empty() && data.len() <= MAX as usize).then_some(data)
+}
+
+fn supported_test_options() -> WalkOptions {
+    WalkOptions {
+        entries: 160_000,
+        directories: 8_192,
+        depth: 48,
+        show_hidden: false,
+    }
+}
+
+#[test]
+fn one_shot_snapshot_refuses_uncertain_mounts_and_incomplete_budgets() {
+    let root = Scratch::new();
+    std::fs::write(root.0.join("note-one.txt"), b"one").unwrap();
+    std::fs::write(root.0.join("note-two.txt"), b"two").unwrap();
+    let id = DirectoryHandle::open(&root.0).unwrap().identity();
+    let cancel = Cancellation::default();
+    let stable = || Some(b"epoch".to_vec());
+    let mut changed = 0;
+    let mount_changed = expose_single_query(
+        &root.0,
+        id,
+        "absent",
+        supported_test_options(),
+        &cancel,
+        || {
+            changed += 1;
+            Some(vec![changed])
+        },
+    );
+    assert!(matches!(mount_changed, Err(Unservable::Fallback)));
+    assert!(matches!(
+        expose_single_query(
+            &root.0,
+            id,
+            "absent",
+            supported_test_options(),
+            &cancel,
+            || None
+        ),
+        Err(Unservable::Fallback)
+    ));
+    let tiny = WalkOptions {
+        entries: 1,
+        ..supported_test_options()
+    };
+    assert!(matches!(
+        expose_single_query(&root.0, id, "absent", tiny, &cancel, stable),
+        Err(Unservable::Fallback)
+    ));
+    let empty = expose_single_query(
+        &root.0,
+        id,
+        "absent",
+        supported_test_options(),
+        &cancel,
+        stable,
+    )
+    .unwrap();
+    assert!(empty.hits.is_empty());
+    for i in 0..=ONE_PAGE {
+        std::fs::write(root.0.join(format!("dense-{i}.txt")), b"dense").unwrap();
+    }
+    assert!(matches!(
+        expose_single_query(
+            &root.0,
+            id,
+            "dense",
+            supported_test_options(),
+            &cancel,
+            stable
+        ),
+        Err(Unservable::Fallback)
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        expose_single_query(
+            &root.0,
+            id,
+            "note",
+            supported_test_options(),
+            &cancel,
+            stable
+        ),
+        Err(Unservable::Cancelled)
+    ));
+    assert!(ACTIVE.with_borrow(|slot| slot.is_none()));
+}
+
+#[test]
+fn one_shot_snapshot_keeps_file_identity_and_stays_invalid_after_change() {
+    let root = Scratch::new();
+    let one = root.0.join("selected.txt");
+    std::fs::write(&one, b"original").unwrap();
+    let id = DirectoryHandle::open(&root.0).unwrap().identity();
+    let cancel = Cancellation::default();
+    let mount = || Some(b"epoch".to_vec());
+    let mut page = expose_single_query(
+        &root.0,
+        id,
+        "selected",
+        supported_test_options(),
+        &cancel,
+        mount,
+    )
+    .unwrap();
+    assert_eq!(page.hits.len(), 1);
+    page.validate_selection(Path::new("selected.txt"), &cancel, mount)
+        .unwrap();
+    std::fs::rename(&one, root.0.join("retained-original.txt")).unwrap();
+    std::fs::write(&one, b"replacement").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            page.validate_selection(Path::new("selected.txt"), &cancel, mount),
+            Err(Unservable::Invalidated)
+        );
+    }
+    let mut fresh = expose_single_query(
+        &root.0,
+        id,
+        "selected",
+        supported_test_options(),
+        &cancel,
+        mount,
+    )
+    .unwrap();
+    assert_ne!(fresh.hits[0].item, page.hits[0].item);
+    fresh
+        .validate_selection(Path::new("selected.txt"), &cancel, mount)
+        .unwrap();
+    assert_eq!(
+        fresh.validate_selection(Path::new("selected.txt"), &cancel, || Some(
+            b"other mount".to_vec()
+        )),
+        Err(Unservable::Invalidated)
+    );
+    assert_eq!(
+        fresh.validate_selection(Path::new("selected.txt"), &cancel, mount),
+        Err(Unservable::Invalidated)
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable canonical 100k fixture"]
+fn one_shot_real_mount_witness_and_sparse_unicode_results() {
+    let root = PathBuf::from(std::env::var_os("JWM_PREFILTER_FIXTURE").unwrap());
+    let id = DirectoryHandle::open_without_symlinks(&root)
+        .unwrap()
+        .identity();
+    let cancel = Cancellation::default();
+    let t = Instant::now();
+    let mut snapshot = expose_single_query(
+        &root,
+        id,
+        "机房交接",
+        supported_test_options(),
+        &cancel,
+        linux_mount_witness,
+    )
+    .unwrap();
+    let snapshot_us = t.elapsed().as_micros();
+    assert_eq!(snapshot.summary.observed_names, 106_006);
+    assert_eq!(snapshot.hits.len(), 2);
+    for (path, body) in [
+        (
+            "projects/alpha/records/机房交接.txt",
+            b"alpha-proof-4701\n".as_slice(),
+        ),
+        (
+            "projects/beta/records/机房交接.txt",
+            b"beta-proof-7193\n".as_slice(),
+        ),
+    ] {
+        let t = Instant::now();
+        snapshot
+            .validate_selection(Path::new(path), &cancel, linux_mount_witness)
+            .unwrap();
+        let validate_us = t.elapsed().as_micros();
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), body);
+        println!(
+            "selective-snapshot exact={path} observed=106006 snapshot_us={snapshot_us} validate_us={validate_us}"
+        );
+    }
+    drop(snapshot);
+    let miss = expose_single_query(
+        &root,
+        id,
+        "no-such-sentinel-search",
+        supported_test_options(),
+        &cancel,
+        linux_mount_witness,
+    )
+    .unwrap();
+    assert!(miss.hits.is_empty());
+    println!("selective-snapshot stable-miss");
+}
