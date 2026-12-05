@@ -766,6 +766,72 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         text_path = renamed;
     }
 
+    let profile = fixture.join("operation-state");
+    let rename_clipboard = crate::copy_ui::ClipboardState::with_operations(
+        crate::copy_operations::Client::for_profile(&fixture, Some(profile)),
+    );
+    crate::open_window(&app, &source, &fixture, &[], &rename_clipboard);
+    let rename_window = app.active_window().unwrap();
+    let selection = find(rename_window.upcast_ref(), &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .and_then(|selection| selection.model())
+            .is_some_and(|model| model.is::<crate::row_model::FileRowModel>())
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let rows = selection
+        .model()
+        .and_downcast::<crate::row_model::FileRowModel>()
+        .unwrap();
+    let directory_status: gtk::Label = named(&rename_window, "jwm-files-directory-status");
+    let pdf_row = || {
+        (0..rows.n_items()).find(|&row| {
+            rows.native_name_at(row).as_deref() == Some(std::ffi::OsStr::new("paper.pdf"))
+        })
+    };
+    until(
+        || pdf_row().is_some() && directory_status.text() != "正在读取目录…",
+        "the PDF row loaded",
+    );
+    assert!(selection.select_item(pdf_row().unwrap(), true));
+    gtk::prelude::WidgetExt::activate_action(&rename_window, "win.rename", None).unwrap();
+    let rename_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.is_mapped() && dialog.title().as_deref() == Some("JWM Files · Rename")
+            })
+    };
+    until(|| rename_dialog().is_some(), "the PDF Rename dialog mapped");
+    let dialog = rename_dialog().unwrap();
+    let name = find(dialog.upcast_ref(), &|_: &gtk::Entry| true).unwrap();
+    name.set_text("renamed paper.pdf");
+    dialog.response(gtk::ResponseType::Accept);
+    let renamed_pdf = source.join("renamed paper.pdf");
+    let captured = store.version(pdf_excerpt.version).unwrap().unwrap();
+    until(
+        || {
+            store
+                .locate_excerpt(&pdf_excerpt.id)
+                .unwrap()
+                .is_some_and(|target| target.path == renamed_pdf)
+        },
+        "Files committed the new PDF location before trying the citation",
+    );
+    assert!(!pdf_path.exists());
+    assert_eq!(fs::metadata(&renamed_pdf).unwrap().ino(), metadata.ino());
+    let relocated = store.locate_excerpt(&pdf_excerpt.id).unwrap().unwrap();
+    assert_eq!(relocated.document, captured.document_id);
+    assert_eq!(
+        store.version(pdf_excerpt.version).unwrap().unwrap(),
+        captured
+    );
+    rename_window.destroy();
+
     let linked = open(&pdf_excerpt.id);
     let status: gtk::Label = named(&linked, "jwm-knowledge-status");
     let page: gtk::Label = named(&linked, "jwm-knowledge-pdf-page");
@@ -778,6 +844,28 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     assert_eq!(page.text(), "2 / 3 · 页标 ii");
     assert_eq!(text(&reader), pdf_quote);
     highlighted(&reader, pdf_quote, 0, pdf_quote);
+    linked.destroy();
+
+    let withdrawn_pdf = fixture.join("original-paper-outside-root.pdf");
+    fs::rename(&renamed_pdf, &withdrawn_pdf).unwrap();
+    fs::copy(&withdrawn_pdf, &renamed_pdf).unwrap();
+    assert_ne!(fs::metadata(&renamed_pdf).unwrap().ino(), metadata.ino());
+    assert_eq!(
+        fs::read(&renamed_pdf).unwrap(),
+        fs::read(&withdrawn_pdf).unwrap()
+    );
+    let linked = open(&pdf_excerpt.id);
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    let picture: gtk::Picture = named(&linked, "jwm-knowledge-pdf-picture");
+    let reader: gtk::TextView = named(&linked, "jwm-knowledge-pdf-text");
+    until(
+        || status.text() == "来源已被替换。",
+        "the same citation refused an identical replacement PDF",
+    );
+    assert!(picture.paintable().is_none());
+    assert!(text(&reader).is_empty());
+    let retained = store.locate_excerpt(&pdf_excerpt.id).unwrap().unwrap();
+    assert_eq!(retained.document, captured.document_id);
     linked.destroy();
 
     let linked = open("dddddddddddddddddddddddddddddddd");
