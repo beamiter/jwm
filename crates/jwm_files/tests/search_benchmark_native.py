@@ -1033,6 +1033,59 @@ class Native:
         self.event("native-search-retained-after-open", outside_task_clock=True,
                    validation_started_ns=started_ns, observed_tree=tree)
 
+    def verify_same_query_second_open(self, paths, first, trial):
+        """Diagnostic only: a second verified open without a query reset."""
+        panel = self.panel
+        pid = str(self.process.pid)
+        first_events = self.viewer_events.read_bytes().splitlines()
+        if len(first_events) != 1 or self.relative(Path(first["opened_path"])) not in paths:
+            raise RuntimeError("expected one unambiguous initial open receipt")
+        first_target = self.relative(Path(first["opened_path"]))
+        target, = [path for path in paths if path != first_target]
+
+        def matching_rows():
+            if self.windows(TITLE):
+                return None
+            if self.panel != panel or self.run("xdotool", "getwindowpid", panel).stdout.strip() != pid:
+                raise RuntimeError("the original search window/process changed")
+            tree = self.snapshot(panel)
+            if not self.retained_search(tree, paths, first_target):
+                return None
+            rows = self.result_rows(tree)
+            geometry = self.result_geometry(tree, rows)
+            if not all(item["ready"] for item in geometry):
+                return None
+            for result, dimensions in zip(rows, geometry):
+                result["geometry"] = dimensions
+            return rows
+
+        rows = self.wait(matching_rows, "after first open: original result rows not ready")
+        self.click_result(rows[paths.index(target)], rows)
+        self.wait(lambda: self.retained_search(self.snapshot(panel), paths, target),
+                  "second result was not selected in the unchanged search")
+        offset = self.viewer_events.stat().st_size
+        self.key("Return", "open the second result from the original query")
+        opened = self.wait(lambda: self.opened_receipt(offset), "second open receipt missing")
+        expected = self.manifest["target_paths"][target]
+        if (Path(opened["opened_path"]) != self.scope / target
+                or opened["opened_sha256"] != expected["sha256"]
+                or opened["opened_content"] != expected["content"]
+                or opened.get("paint_boundary") != "gdk-frame-clock-after-paint"
+                or opened["after_paint_monotonic_ns"] <= first["after_paint_monotonic_ns"]):
+            raise RuntimeError("second open did not verify the expected painted payload")
+        viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None),
+                           "second text viewer was not visible")
+        self.capture(trial + "-second-opened", self.snapshot(viewer))
+        self.verify_retained_search(paths, target)
+        if (self.panel != panel or self.run("xdotool", "getwindowpid", panel).stdout.strip() != pid
+                or len(self.viewer_events.read_bytes().splitlines()) != 2):
+            raise RuntimeError("unexpected window or extra handler event after second open")
+        proof = {"kind": "same-query-two-opens", "same_window": panel, "pid": pid,
+                 "query": self.query, "result_paths": paths,
+                 "opens": [first, opened], "timing_comparison": False}
+        write_json(self.output / "same-query-pair.json", proof)
+        self.event("same-query-two-opens", outside_task_clock=True, proof=proof)
+
     def trial(self, number, target, warmup=False):
         trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
         self.trace = {"schema": "jwm-search-native-trace-1", "trial": trial,
@@ -1131,6 +1184,8 @@ class Native:
             if self.app == "jwm-files":
                 row["post_validation_stage"] = "verify-retained-search"
                 self.verify_retained_search(paths, target)
+                row["post_validation_stage"] = "verify-same-query-second-open"
+                self.verify_same_query_second_open(paths, opened, trial)
                 row["post_validation_stage"] = "completed"
             else:
                 self.post_validate_results(trial, paths, row)
