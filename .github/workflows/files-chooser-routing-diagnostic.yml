@@ -1,0 +1,83 @@
+name: Files chooser routing diagnostic
+on:
+  push:
+    branches: [ci/files-chooser-routing-20261205]
+permissions:
+  contents: read
+jobs:
+  route-a-b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install private display and real portal providers
+        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk
+      - name: Observe FileChooser interface under shipped and explicit configurations
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/jwm-chooser-routing"
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/source.txt"
+          dpkg-query -W xdg-desktop-portal xdg-desktop-portal-gtk > "$out/versions.txt"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/portals/gtk\.portal$')
+          test -x "$broker" && test -f "$gtk"
+          for mode in shipped explicit-gtk; do (
+            set -euo pipefail
+            root=$(mktemp -d)
+            export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
+            export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+            export XDG_DESKTOP_PORTAL_DIR="$root/descriptors" XDG_CURRENT_DESKTOP=JWM GDK_BACKEND=x11
+            install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME" \
+              "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_DESKTOP_PORTAL_DIR"
+            trap 'if mountpoint -q "$XDG_RUNTIME_DIR/doc"; then timeout 3s fusermount3 -uz "$XDG_RUNTIME_DIR/doc"; fi; rm -rf -- "$root"' EXIT
+            cp "$gtk" portal/dist/jwm.portal "$XDG_DESKTOP_PORTAL_DIR/"
+            conf="$XDG_CONFIG_HOME/xdg-desktop-portal/jwm-portals.conf"
+            cp portal/dist/jwm-portals.conf "$conf"
+            if [[ "$mode" == explicit-gtk ]]; then
+              printf '\norg.freedesktop.impl.portal.FileChooser=gtk\n' >> "$conf"
+            fi
+            cp "$conf" "$out/$mode.conf"
+            unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+            timeout 35s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              dbus-run-session -- bash -s -- "$broker" "$out" "$mode" <<'SESSION'
+          set -euo pipefail
+          broker=$1 out=$2 mode=$3
+          "$broker" --verbose > "$out/$mode.broker.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          owner() {
+            timeout 2s gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+              --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.portal.Desktop
+          }
+          deadline=$((SECONDS + 15))
+          until [[ "$(owner 2>/dev/null || true)" == "(uint32 $pid,)" ]]; do
+            (( SECONDS < deadline )) || exit 1
+            sleep .1
+          done
+          timeout 3s gdbus introspect --session --xml --dest org.freedesktop.portal.Desktop \
+            --object-path /org/freedesktop/portal/desktop > "$out/$mode.xml"
+          grep -q 'org.freedesktop.portal.OpenURI' "$out/$mode.xml"
+          [[ "$(owner)" == "(uint32 $pid,)" ]]
+          if grep -q 'name="org.freedesktop.portal.FileChooser"' "$out/$mode.xml"; then
+            timeout 3s gdbus call --session --dest org.freedesktop.portal.Desktop \
+              --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+              org.freedesktop.portal.FileChooser version > "$out/$mode.version"
+            printf '%s FileChooser exported: %s\n' "$mode" "$(cat "$out/$mode.version")"
+          else
+            printf '%s FileChooser not exported\n' "$mode"
+            [[ "$mode" == shipped ]]
+          fi
+          SESSION
+          ); done
+          printf 'Interface availability only. No native chooser interaction or application sandbox test.\n' > "$out/limits.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: jwm-chooser-routing
+          path: ${{ runner.temp }}/jwm-chooser-routing
+          if-no-files-found: warn
+          retention-days: 7
