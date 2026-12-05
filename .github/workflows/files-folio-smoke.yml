@@ -92,6 +92,9 @@ jobs:
           grep -Fq org.jwm.SearchBenchmarkViewer.desktop "$3/default-handler.txt"
           app=
           trap 'if [[ -n "$app" ]]; then kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :; fi' EXIT
+          # The launcher inherits this once, at Folio startup; both opens append.
+          export JWM_SEARCH_VIEWER_EVENTS="$3/ordered-opens.jsonl"
+          test ! -e "$JWM_SEARCH_VIEWER_EVENTS"
           "$1" "$2" > "$3/folio.log" 2>&1 &
           app=$!
           window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
@@ -102,8 +105,9 @@ jobs:
           printf '%s' '机房交接' | xclip -selection clipboard -in
           xdotool key --clearmodifiers ctrl+v
           sleep 2
+          sequence=0
           for candidate in alpha beta; do
-            export JWM_SEARCH_VIEWER_EVENTS="$3/$candidate.jsonl"
+            sequence=$((sequence + 1))
             test "$(xdotool getwindowpid "$window")" = "$app"
             xdotool windowfocus --sync "$window"
             if [[ "$candidate" == beta ]]; then
@@ -114,16 +118,21 @@ jobs:
             import -window "$window" "$3/$candidate-before-open.png"
             xdotool key --clearmodifiers Return
             for attempt in $(seq 1 80); do
-              [[ -s "$JWM_SEARCH_VIEWER_EVENTS" ]] && break
+              if [[ -s "$JWM_SEARCH_VIEWER_EVENTS" ]] && (( $(wc -l < "$JWM_SEARCH_VIEWER_EVENTS") >= sequence )); then break; fi
               sleep .15
             done
-            python3 - "$2" "$3" "$candidate" <<'PY'
+            python3 - "$2" "$3" "$candidate" "$sequence" <<'PY'
           import json, sys
           from pathlib import Path
-          root, out, target = map(Path, sys.argv[1:])
+          root, out = map(Path, sys.argv[1:3])
+          target, sequence = sys.argv[3], int(sys.argv[4])
           candidate = f"projects/{target}/records/机房交接.txt"
           expected = json.loads((out / "manifest.json").read_text())["target_paths"][candidate]
-          [receipt] = list(map(json.loads, (out / f"{target}.jsonl").read_text().splitlines()))
+          receipts = list(map(json.loads, (out / "ordered-opens.jsonl").read_text().splitlines()))
+          assert len(receipts) == sequence, receipts
+          receipt = receipts[-1]
+          if sequence == 2:
+              assert receipts[0]["after_paint_monotonic_ns"] < receipt["after_paint_monotonic_ns"]
           assert receipt["event"] == "visible-open" and receipt["paint_boundary"] == "gdk-frame-clock-after-paint"
           assert Path(receipt["opened_path"]) == root / candidate, receipt
           assert receipt["opened_sha256"] == expected["sha256"] and receipt["opened_content"] == expected["content"]
@@ -139,6 +148,7 @@ jobs:
             done
             if xdotool getwindowname "$view" >/dev/null 2>&1; then exit 1; fi
           done
+          test "$(wc -l < "$JWM_SEARCH_VIEWER_EVENTS")" = 2
           printf 'Same window and initial search only. Two correctness observations; no timing or rank.\n' > "$3/limitations.txt"
           SH
           PRIVATE
