@@ -53,6 +53,8 @@ pub(crate) enum Busy {
 struct Published {
     scope: Option<IndexScope>,
     limited_monitoring: bool,
+    #[cfg(test)]
+    trigrams_ready: bool,
 }
 
 struct Service {
@@ -61,6 +63,92 @@ struct Service {
     show_hidden: bool,
     requests: SyncSender<Request>,
     published: Arc<Mutex<Published>>,
+    expansion: Arc<ExpansionGate>,
+}
+
+#[derive(Default)]
+struct ExpansionGate(Mutex<ExpansionState>);
+
+#[derive(Default)]
+struct ExpansionState {
+    owners: usize,
+    active: Option<Cancellation>,
+    #[cfg(test)]
+    pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+}
+
+enum ExpansionPoll<T> {
+    Request(T),
+    Armed(Cancellation),
+    Idle,
+    Disconnected,
+}
+
+impl ExpansionGate {
+    fn open(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).owners += 1;
+    }
+
+    fn close(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.owners -= 1;
+        if state.owners == 0
+            && let Some(cancel) = state.active.as_ref()
+        {
+            cancel.cancel();
+        }
+    }
+
+    fn send<T>(&self, channel: &SyncSender<T>, request: T) -> Result<(), TrySendError<T>> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = state.active.as_ref() {
+            cancel.cancel();
+        }
+        channel.try_send(request)
+    }
+
+    // The same short lock covers checking the queue and arming cancellation;
+    // neither SQLite, filesystem work nor a blocking receive holds this lock.
+    fn poll<T>(&self, channel: &mpsc::Receiver<T>) -> ExpansionPoll<T> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match channel.try_recv() {
+            Ok(request) => ExpansionPoll::Request(request),
+            Err(mpsc::TryRecvError::Disconnected) => ExpansionPoll::Disconnected,
+            Err(mpsc::TryRecvError::Empty) if state.owners == 0 => ExpansionPoll::Idle,
+            Err(mpsc::TryRecvError::Empty) => {
+                debug_assert!(state.active.is_none());
+                let cancel = Cancellation::default();
+                state.active = Some(cancel.clone());
+                ExpansionPoll::Armed(cancel)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_next(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (notice, armed) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pause = Some((notice, wait));
+        (armed, release)
+    }
+
+    #[cfg(test)]
+    fn pause_if_requested(&self) {
+        let pause = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause
+            .take();
+        if let Some((notice, wait)) = pause {
+            let _ = notice.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    fn finish(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).active = None;
+    }
 }
 
 // Retain both hidden-name modes for the most recently attached exact root.
@@ -75,6 +163,7 @@ static SERVICES: Mutex<Services> = Mutex::new(Services {
 });
 const MAX_ACTIVE_ROOTS: usize = 4;
 const IDLE: Duration = Duration::from_secs(30);
+const EXPANSION_QUIET: Duration = Duration::from_millis(400);
 const ROOT_SLOT: i64 = 1;
 const OPTIONS: WalkOptions = WalkOptions {
     entries: 160_000,
@@ -133,12 +222,14 @@ impl IndexWorker {
                 }
                 let (send, requests) = mpsc::sync_channel(8);
                 let published = Arc::new(Mutex::new(Published::default()));
+                let expansion = Arc::new(ExpansionGate::default());
                 let service = Arc::new(Service {
                     root: selected_root.clone(),
                     identity: expected_identity,
                     show_hidden,
                     requests: send,
                     published: published.clone(),
+                    expansion: expansion.clone(),
                 });
                 let token = Arc::downgrade(&service);
                 thread::Builder::new()
@@ -151,6 +242,7 @@ impl IndexWorker {
                             requests,
                             token,
                             published,
+                            expansion,
                         );
                     })?;
                 services.live.push(Arc::downgrade(&service));
@@ -162,6 +254,7 @@ impl IndexWorker {
             .retain(|recent| !Arc::ptr_eq(recent, &service));
         services.recent.push(service.clone());
         drop(services);
+        service.expansion.open();
         let worker = Self {
             service,
             cancel: Cancellation::default(),
@@ -265,8 +358,8 @@ impl IndexWorker {
 
     fn send(&self, request: Request) -> Result<(), Busy> {
         self.service
-            .requests
-            .try_send(request)
+            .expansion
+            .send(&self.service.requests, request)
             .map_err(|e| match e {
                 TrySendError::Full(_) => Busy::Pending,
                 TrySendError::Disconnected(_) => Busy::Stopped,
@@ -276,6 +369,7 @@ impl IndexWorker {
 
 impl Drop for IndexWorker {
     fn drop(&mut self) {
+        self.service.expansion.close();
         self.cancel_query();
         self.cancel.cancel();
     }
@@ -288,11 +382,14 @@ fn serve(
     requests: mpsc::Receiver<Request>,
     token: Weak<Service>,
     published: Arc<Mutex<Published>>,
+    expansion: Arc<ExpansionGate>,
 ) {
     let publish = |index: &cache::RootIndex| {
         *published.lock().unwrap_or_else(|e| e.into_inner()) = Published {
             scope: index.published_scope(),
             limited_monitoring: index.limited_monitoring(),
+            #[cfg(test)]
+            trigrams_ready: index.trigrams_ready_for_test(),
         };
     };
     let mut index: Option<cache::RootIndex> = None;
@@ -310,14 +407,31 @@ fn serve(
                         services.recent.remove(position);
                         return;
                     }
-                } else {
-                    drop(services);
-                    if let Some(index) = index.as_mut() {
-                        index.maintain();
+                    continue;
+                }
+                drop(services);
+                let Some(index) = index.as_mut() else {
+                    continue;
+                };
+                index.maintain();
+                publish(index);
+                if last_request.elapsed() < EXPANSION_QUIET || !index.can_expand_trigrams() {
+                    continue;
+                }
+                match expansion.poll(&requests) {
+                    ExpansionPoll::Request(request) => request,
+                    ExpansionPoll::Disconnected => return,
+                    ExpansionPoll::Idle => continue,
+                    ExpansionPoll::Armed(cancel) => {
+                        #[cfg(test)]
+                        expansion.pause_if_requested();
+                        index.expand_trigrams(&cancel);
+                        expansion.finish();
+                        #[cfg(test)]
                         publish(index);
+                        continue;
                     }
                 }
-                continue;
             }
         };
         last_request = Instant::now();
@@ -403,6 +517,158 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn expansion_gate_prioritizes_queued_and_racing_requests() {
+        let gate = Arc::new(ExpansionGate::default());
+        let (send, receive) = mpsc::sync_channel(1);
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Idle));
+        gate.open();
+        gate.send(&send, 17).unwrap();
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Request(17)));
+        let ExpansionPoll::Armed(cancel) = gate.poll(&receive) else {
+            panic!("expected idle stage")
+        };
+        let incoming = gate.clone();
+        thread::spawn(move || incoming.send(&send, 42).unwrap())
+            .join()
+            .unwrap();
+        assert!(cancel.check().is_err());
+        gate.finish();
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Request(42)));
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Disconnected));
+    }
+
+    #[test]
+    fn expansion_gate_cancels_only_when_last_owner_closes_and_can_reopen() {
+        let gate = ExpansionGate::default();
+        let (send, receive) = mpsc::sync_channel(1);
+        gate.open();
+        gate.open();
+        let ExpansionPoll::Armed(cancel) = gate.poll(&receive) else {
+            panic!("expected idle stage")
+        };
+        gate.close();
+        assert!(cancel.check().is_ok());
+        gate.close();
+        assert!(cancel.check().is_err());
+        gate.finish();
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Idle));
+        gate.open();
+        gate.send(&send, 13).unwrap();
+        assert!(matches!(gate.poll(&receive), ExpansionPoll::Request(13)));
+        gate.close();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable canonical 10k or 100k filename fixture"]
+    fn staged_index_repeated_queries_keep_scope_and_preempt_background_work() {
+        use jwm_file_core::DirectoryHandle;
+
+        let _cache = CACHE_TEST.lock().unwrap();
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+        let files = std::env::var("JWM_FILE_SEARCH_PROFILE_FILES")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let expect_staged = match files {
+            10_000 => false,
+            100_000 => true,
+            _ => panic!("expected canonical 10k or 100k fixture"),
+        };
+        let identity = DirectoryHandle::open(&root).unwrap().identity();
+        let (worker, ready) = IndexWorker::start(root.clone(), identity).unwrap();
+        let phase = || worker.service.published.lock().unwrap().trigrams_ready;
+        let hold = expect_staged.then(|| worker.service.expansion.pause_next());
+        let summary = receive(ready).unwrap();
+        assert!(!summary.incomplete);
+        assert!(!worker.limited_monitoring());
+        assert_eq!(phase(), !expect_staged);
+        let expected = [
+            "projects/alpha/records/机房交接.txt".as_bytes().to_vec(),
+            "projects/beta/records/机房交接.txt".as_bytes().to_vec(),
+        ];
+        let first = if let Some((armed, release)) = hold {
+            armed.recv_timeout(Duration::from_secs(10)).unwrap();
+            let foreground = worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap();
+            release.send(()).unwrap();
+            let result = receive(foreground).unwrap();
+            assert!(!phase(), "racing foreground must prevent staged commit");
+            println!("staged-index foreground query preempted an armed expansion");
+            result
+        } else {
+            receive(
+                worker
+                    .query("机房交接".into(), None, SearchOrder::Path)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(first.paths, expected);
+        let dense = receive(
+            worker
+                .query("entry-".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        let cursor = dense.next.unwrap();
+        let tail = receive(
+            worker
+                .query("entry-".into(), Some(cursor.clone()), SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tail.paths.len(), 50);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !phase() {
+            assert!(
+                Instant::now() < deadline,
+                "quiet expansion did not become ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let again = receive(
+            worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        let same_page = receive(
+            worker
+                .query("entry-".into(), Some(cursor), SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again.scope, first.scope);
+        assert_eq!(again.paths, first.paths);
+        assert_eq!(again.items, first.items);
+        assert_eq!(same_page.scope, tail.scope);
+        assert_eq!(same_page.paths, tail.paths);
+        assert_eq!(same_page.items, tail.items);
+        let changed = "projects/alpha/records/机房交接-变更.txt";
+        fs::rename(
+            root.join(std::str::from_utf8(&expected[0]).unwrap()),
+            root.join(changed),
+        )
+        .unwrap();
+        let latest = receive(
+            worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(latest.scope, first.scope);
+        assert_eq!(
+            latest.paths,
+            [changed.as_bytes().to_vec(), expected[1].clone()]
+        );
+        assert_eq!(latest.items, first.items);
+        println!(
+            "staged-index files={files} scoped-first-and-repeat exact, cursor stable, live rename fresh"
+        );
     }
 
     #[test]
