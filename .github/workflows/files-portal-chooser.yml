@@ -94,7 +94,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: jwm-chooser-routing
-          path: ${{ runner.temp }}/jwm-chooser-routing
-          if-no-files-found: warn
+          name: jwm-files-portal-chooser
+          path: ${{ runner.temp }}/jwm-files-portal-chooser
+          if-no-files-found: error
           retention-days: 14
