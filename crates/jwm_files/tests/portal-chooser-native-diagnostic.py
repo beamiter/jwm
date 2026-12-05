@@ -82,6 +82,19 @@ def main():
         assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
         run("xdotool", "key", "--clearmodifiers", *keys)
 
+    screen_w, screen_h = map(int, run("xdotool", "getdisplaygeometry",
+                                      capture_output=True, text=True).stdout.split())
+
+    def window_rect(window):
+        rect = run("xdotool", "getwindowgeometry", "--shell", window,
+                   capture_output=True, text=True).stdout.splitlines()
+        dims = dict(line.split("=", 1) for line in rect if "=" in line)
+        return tuple(int(dims[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+
+    def fully_visible(window):
+        x, y, w, h = window_rect(window)
+        return (x, y, w, h) if 0 <= x < x + w <= screen_w and 0 <= y < y + h <= screen_h else None
+
     def click_button(title, label, window, gtk_pid):
         def shown_button():
             frontier = [(node, False) for node in pyatspi.Registry.getDesktop(0)
@@ -105,11 +118,10 @@ def main():
             return matches[0] if matches else None
 
         cx, cy = wait(shown_button, title + " " + label + " button")
-        rect = run("xdotool", "getwindowgeometry", "--shell", window,
-                   capture_output=True, text=True).stdout.splitlines()
-        dims = dict(line.split("=", 1) for line in rect if "=" in line)
-        x, y, width, height = (int(dims[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+        x, y, width, height = wait(lambda: fully_visible(window), title + " visible bounds")
         assert x <= cx < x + width and y <= cy < y + height
+        assert 0 <= cx < screen_w and 0 <= cy < screen_h
+        print(f"XTEST {label!r} at {(cx, cy)} in {(x, y, width, height)}", flush=True)
         assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
         run("xdotool", "mousemove", str(cx), str(cy), "click", "1")
 
@@ -128,6 +140,11 @@ def main():
         window = wait(lambda: x11_title(title), case + " dialog")
         gtk_pid = bus_lookup("GetConnectionUnixProcessID", GTK, "(u)")
         assert run("xdotool", "getwindowpid", window, capture_output=True, text=True).stdout.strip() == str(gtk_pid)
+        # The portal creates a real modal dialog, but this isolated X server
+        # has no WM. GTK can initially place its decorated frame off screen.
+        run("xdotool", "windowsize", window, "960", "680")
+        run("xdotool", "windowmove", window, "56", "64")
+        assert wait(lambda: fully_visible(window), case + " unclipped window")
         run("xdotool", "windowfocus", "--sync", window)
         run("import", "-window", window, str(out / (case + ".png")), stdout=subprocess.DEVNULL)
         if dismiss == "button":

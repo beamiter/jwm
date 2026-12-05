@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install private display and real portal providers
-        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi python3-pyatspi at-spi2-core
+        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi python3-pyatspi at-spi2-core fonts-noto-cjk
       - name: Verify loaded routing and shipped native OpenFile and SaveFile
         timeout-minutes: 5
         run: |
@@ -45,7 +45,7 @@ jobs:
             cp "$conf" "$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf"
             driver="$GITHUB_WORKSPACE/crates/jwm_files/tests/portal-chooser-native-diagnostic.py"
             unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
-            timeout 95s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            timeout 95s xvfb-run -a -s '-screen 0 1440x1050x24 -nolisten tcp -noreset' \
               dbus-run-session -- bash -s -- "$broker" "$out" "$mode" "$root" "$driver" <<'SESSION'
           set -euo pipefail
           broker=$1 out=$2 mode=$3 root=$4 driver=$5
