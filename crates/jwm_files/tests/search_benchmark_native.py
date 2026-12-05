@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from urllib.parse import unquote, urlparse
 
 
@@ -1022,16 +1023,90 @@ class Native:
     def verify_retained_search(self, paths, target):
         started_ns = time.monotonic_ns()
         self.deadline = started_ns / 1e9 + self.config["post_validation_timeout_ms"] / 1000
-        self.close_viewers()
-        self.focus(self.panel)
+        viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None),
+                           "the text handler did not map a viewer window")
+
+        def has_real_focus(window):
+            return all(self.run("xdotool", command, check=False).stdout.strip() == str(window)
+                       for command in ("getactivewindow", "getwindowfocus"))
+
+        self.wait(lambda: has_real_focus(viewer), "JWM x11rb did not activate and focus the opened viewer")
+        self.event("natural-close-started", viewer_window=viewer, original_window=self.panel)
+        self.run("xdotool", "key", "--clearmodifiers", "ctrl+w")
+        self.wait(lambda: not self.windows(TITLE), "Ctrl+W did not close the focused viewer")
 
         def retained():
-            tree = self.snapshot()
+            if not has_real_focus(self.panel):
+                return None
+            tree = self.snapshot(self.panel)
             return tree if self.retained_search(tree, paths, target) else None
 
-        tree = self.wait(retained, "the original search window did not retain the query, result order and selection")
+        try:
+            tree = self.wait(retained, "JWM x11rb did not naturally refocus the original search with its selection")
+        except TimeoutError:
+            self.event("natural-focus-return-missing", expected_window=self.panel,
+                       active_window=self.run("xdotool", "getactivewindow", check=False).stdout.strip(),
+                       focused_window=self.run("xdotool", "getwindowfocus", check=False).stdout.strip(),
+                       main_window=self.window)
+            raise
         self.event("native-search-retained-after-open", outside_task_clock=True,
                    validation_started_ns=started_ns, observed_tree=tree)
+        self.event("natural-focus-restored", window=self.panel, target=target)
+
+    def verify_same_query_second_open(self, paths, first, trial):
+        """Diagnostic only: a second verified open without a query reset."""
+        panel = self.panel
+        pid = str(self.process.pid)
+        first_events = self.viewer_events.read_bytes().splitlines()
+        if len(first_events) != 1 or self.relative(Path(first["opened_path"])) not in paths:
+            raise RuntimeError("expected one unambiguous initial open receipt")
+        first_target = self.relative(Path(first["opened_path"]))
+        target, = [path for path in paths if path != first_target]
+
+        def matching_rows():
+            if self.windows(TITLE):
+                return None
+            if self.panel != panel or self.run("xdotool", "getwindowpid", panel).stdout.strip() != pid:
+                raise RuntimeError("the original search window/process changed")
+            tree = self.snapshot(panel)
+            if not self.retained_search(tree, paths, first_target):
+                return None
+            rows = self.result_rows(tree)
+            geometry = self.result_geometry(tree, rows)
+            if not all(item["ready"] for item in geometry):
+                return None
+            for result, dimensions in zip(rows, geometry):
+                result["geometry"] = dimensions
+            return rows
+
+        self.wait(matching_rows, "after first open: original result rows not ready")
+        direction = "Down" if paths.index(target) > paths.index(first_target) else "Up"
+        self.key(direction, "select the sibling using only the keyboard after returning")
+        self.wait(lambda: self.retained_search(self.snapshot(panel), paths, target),
+                  "keyboard selection did not reach the second result in the original search")
+        offset = self.viewer_events.stat().st_size
+        self.key("Return", "open the second result from the original query")
+        opened = self.wait(lambda: self.opened_receipt(offset), "second open receipt missing")
+        expected = self.manifest["target_paths"][target]
+        if (Path(opened["opened_path"]) != self.scope / target
+                or opened["opened_sha256"] != expected["sha256"]
+                or opened["opened_content"] != expected["content"]
+                or opened.get("paint_boundary") != "gdk-frame-clock-after-paint"
+                or opened["after_paint_monotonic_ns"] <= first["after_paint_monotonic_ns"]):
+            raise RuntimeError("second open did not verify the expected painted payload")
+        viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None),
+                           "second text viewer was not visible")
+        self.capture(trial + "-second-opened", self.snapshot(viewer))
+        self.verify_retained_search(paths, target)
+        if (self.panel != panel or self.run("xdotool", "getwindowpid", panel).stdout.strip() != pid
+                or len(self.viewer_events.read_bytes().splitlines()) != 2):
+            raise RuntimeError("unexpected window or extra handler event after second open")
+        proof = {"kind": "same-query-two-opens", "same_window": panel, "pid": pid,
+                 "query": self.query, "result_paths": paths,
+                 "opens": [first, opened], "first_selection": "alt+Down", "second_selection": direction,
+                 "timing_comparison": False}
+        write_json(self.output / "same-query-pair.json", proof)
+        self.event("same-query-two-opens", outside_task_clock=True, proof=proof)
 
     def trial(self, number, target, warmup=False):
         trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
@@ -1102,8 +1177,11 @@ class Native:
                 raise RuntimeError("the filename search returned a missing, extra or out-of-scope row")
             if first_ns is None or both_ns is None:
                 raise RuntimeError("both exact paths were never visibly observed")
-            selected = rows[paths.index(target)]
-            self.click_result(selected, rows)
+            if self.app != "jwm-files" or paths[0] != target:
+                raise RuntimeError("keyboard pilot requires the instructed first result in JWM Files")
+            self.key("alt+Down", "move from the query entry to the first result")
+            self.wait(lambda: self.retained_search(self.snapshot(self.panel), paths, target),
+                      "Alt+Down did not select the first result of the original query")
             offset = self.viewer_events.stat().st_size
             self.key("Return", "open the selected result through its text/plain handler")
             opened = self.wait(lambda: self.opened_receipt(offset), "text handler did not confirm reading and drawing the selected file")
@@ -1131,6 +1209,8 @@ class Native:
             if self.app == "jwm-files":
                 row["post_validation_stage"] = "verify-retained-search"
                 self.verify_retained_search(paths, target)
+                row["post_validation_stage"] = "verify-same-query-second-open"
+                self.verify_same_query_second_open(paths, opened, trial)
                 row["post_validation_stage"] = "completed"
             else:
                 self.post_validate_results(trial, paths, row)
@@ -1183,6 +1263,42 @@ class Native:
         return row
 
 
+def private_jwm(output):
+    binary = Path(__file__).resolve().parents[3] / "target/debug/jwm"
+    if not binary.is_file():
+        raise RuntimeError("the exact checkout's JWM binary was not built")
+    env = os.environ.copy()
+    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx")
+    command = [str(binary), "--backend", "x11rb"]
+    subprocess.run([*command, "--gen-config"], env=env, check=True, timeout=30)
+    settings = {"status_bar": {"show_bar": "false", "name": json.dumps("/bin/true")},
+                "desktop_shell": {"enabled": "false"},
+                "behavior": {"compositor": "false", "wallpaper_effect": '"off"'},
+                "animation": {"enabled": "false"}}
+    configs = sorted((Path(env["XDG_CONFIG_HOME"]) / "jwm").glob("config_*.toml"))
+    if not configs:
+        raise RuntimeError("native JWM did not generate the isolated configuration")
+    for config in configs:
+        lines = config.read_text(encoding="utf-8").splitlines()
+        section = ""
+        for i, line in enumerate(lines):
+            heading = re.match(r"^\[([^]]+)\]", line.strip())
+            if heading:
+                section = heading[1]
+            field = re.match(r"^\s*([a-z_]+)\s*=", line)
+            if field and field[1] in settings.get(section, {}):
+                lines[i] = f"{field[1]} = {settings[section][field[1]]}"
+        generated = "\n".join(lines) + "\n"
+        objects = tomllib.loads(generated)
+        if (objects.get("status_bar", {}).get("show_bar") is not False
+                or objects.get("behavior", {}).get("compositor") is not False):
+            raise RuntimeError("the isolated JWM configuration did not disable bar and compositor")
+        config.write_text(generated, encoding="utf-8")
+    subprocess.run([*command, "--check-config"], env=env, check=True, timeout=20)
+    with (output / "jwm-x11rb.log").open("w", encoding="utf-8") as log:
+        return subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+
 def main():
     config = parse_config()
     private_session(config)
@@ -1190,14 +1306,34 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     if (output / "trials.jsonl").exists():
         raise SystemExit("refusing to overwrite or append to an old trial run")
-    native = None
+    native = wm = None
     try:
+        wm = private_jwm(output)
+        deadline = time.monotonic() + 10
+        while True:
+            if wm.poll() is not None:
+                raise RuntimeError("the private JWM x11rb process exited before taking ownership")
+            check = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"],
+                                   capture_output=True, text=True, timeout=3, check=False)
+            owner = re.search(r"window id # (0x[0-9a-f]+)", check.stdout)
+            if owner and int(owner[1], 16):
+                name = subprocess.run(["xprop", "-id", owner[1], "_NET_WM_NAME"],
+                                      capture_output=True, text=True, timeout=3, check=False)
+                if '"jwm"' in name.stdout.casefold():
+                    binary = Path(__file__).resolve().parents[3] / "target/debug/jwm"
+                    write_json(output / "window-manager.json",
+                               {"name": "JWM", "backend": "x11rb", "binary_sha256": digest(binary),
+                                "pid": wm.pid, "support_window": owner[1], "private_display": os.environ["DISPLAY"]})
+                    break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("JWM x11rb did not register its EWMH support window")
+            time.sleep(POLL_SECONDS)
         native = Native(config)
         counts = Counter()
         failures = 0
         consecutive_failures = 0
         for number in range(1, config["max_attempts"] + 1):
-            target = native.targets[(number - 1) % 2]
+            target = sorted(native.targets)[(number - 1) % 2]
             if config["surface"] == "reused" and native.process is None:
                 warmup = native.trial(number, target, warmup=True)
                 if warmup["outcome"] != "observed":
@@ -1240,8 +1376,17 @@ def main():
         print(reason, file=sys.stderr)
         return 1
     finally:
-        if native is not None:
-            native.stop_app()
+        try:
+            if native is not None:
+                native.stop_app()
+        finally:
+            if wm is not None and wm.poll() is None:
+                wm.terminate()
+                try:
+                    wm.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    wm.kill()
+                    wm.wait(timeout=5)
 
 
 if __name__ == "__main__":
