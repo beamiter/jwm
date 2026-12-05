@@ -1,0 +1,100 @@
+name: Files natural search focus after closing a viewer
+on:
+  push:
+    branches: [ci/files-natural-refocus-dec5]
+
+permissions:
+  contents: read
+
+jobs:
+  native-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      PAIR_OUTPUT: /tmp/jwm-pair-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated runner dependencies
+        timeout-minutes: 15
+        env:
+          JWM_CI_PREFETCH_CJK: '1'
+        run: >-
+          bash scripts/ci-install-deps.sh
+          libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils
+          dbus-x11 at-spi2-core python3-gi python3-pyatspi python3-pil python3-xlib
+          gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-noto-cjk
+          desktop-file-utils openbox
+      - name: Cache the release dependency build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/jwm_files -> target
+          cache-on-failure: true
+      - name: Check diagnostic Python syntax
+        run: /usr/bin/python3 -m py_compile crates/jwm_files/tests/search_benchmark_native.py
+      - name: Build the release Files binary
+        run: cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+      - name: Verify two different duplicates using the original native search results
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          status=0
+          /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$PAIR_OUTPUT" --jwm-binary "$GITHUB_WORKSPACE/crates/jwm_files/target/release/jwm-files" \
+            --build-label release --apps jwm-files --files 10000 --surfaces fresh \
+            --samples 1 --max-attempts 1 --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
+          test "$status" = 1  # The formal validator must reject a one-pair sample.
+          /usr/bin/python3 - "$PAIR_OUTPUT" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          [path] = list(root.glob("*/same-query-pair.json"))
+          pair = json.loads(path.read_text())
+          [cohort] = json.loads((path.parent / "summary.json").read_text())["cohorts"]
+          assert set(cohort["comparative_issues"]) == {
+              "fewer-than-30-successful-observed-trials",
+              "fewer-than-15-successes-for-each-duplicate",
+          }, cohort
+          assert json.loads((path.parent / "native-completion.json").read_text())["returncode"] == 0
+          [trial] = (path.parent / "trials.jsonl").read_text().splitlines()
+          assert json.loads(trial)["outcome"] == "observed"
+          assert pair["first_selection"] == "alt+Down" and pair["second_selection"] == "Down"
+          [trace] = list(path.parent.glob("*.trace.json"))
+          events = json.loads(trace.read_text())["events"]
+          actions = [row for row in events if row["event"] == "xtest-action"]
+          returns = [row for row in events if row["event"] == "natural-focus-restored"]
+          closes = [row for row in events if row["event"] == "natural-close-started"]
+          assert len(returns) == len(closes) == 2, (returns, closes)
+          assert all(row["window"] == pair["same_window"] for row in returns), returns
+          assert all(row["original_window"] == pair["same_window"] for row in closes), closes
+          assert [row["target"] for row in returns] == pair["result_paths"], returns
+          assert json.loads((path.parent / "window-manager.json").read_text())["name"] == "Openbox"
+          print("Openbox naturally restored search focus twice:", [row["target"] for row in returns])
+          assert all(action["argv"][0] == "key" for action in actions), actions
+          keys = [action["argv"][-1] for action in actions]
+          assert keys == ["ctrl+shift+f", "ctrl+v", "Return", "alt+Down", "Return", "Down", "Return"], keys
+          print("ordered native actions:", keys)
+          assert len(pair["opens"]) == 2 and pair["timing_comparison"] is False
+          for opened in pair["opens"]:
+              print(Path(opened["opened_path"]).name, opened["opened_sha256"])
+          PY
+      - name: Preserve native proof including incomplete runs (not timing data)
+        if: always()
+        run: |
+          mkdir -p "$PAIR_OUTPUT"
+          git rev-parse HEAD > "$PAIR_OUTPUT/source-commit.txt"
+          printf '%s\n' 'Single diagnostic pair, private X11/Openbox. No explicit focus after viewer open/close. Not native JWM compositor evidence or a formal timing comparison.' > "$PAIR_OUTPUT/limitations.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-search-natural-refocus
+          path: ${{ env.PAIR_OUTPUT }}
+          if-no-files-found: warn
+          retention-days: 7
