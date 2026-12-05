@@ -1,4 +1,4 @@
-name: Files chooser routing diagnostic
+name: Files chooser native dialog diagnostic
 on:
   push:
     branches: [ci/files-chooser-routing-20261205]
@@ -13,9 +13,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install private display and real portal providers
-        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk
-      - name: Observe FileChooser interface under shipped and explicit configurations
-        timeout-minutes: 3
+        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi
+      - name: Verify loaded routing and shipped native OpenFile and SaveFile
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/jwm-chooser-routing"
@@ -41,11 +41,15 @@ jobs:
               printf '\norg.freedesktop.impl.portal.FileChooser=gtk\n' >> "$conf"
             fi
             cp "$conf" "$out/$mode.conf"
+            # xdg-desktop-portal 1.18.4 also takes config from this override.
+            cp "$conf" "$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf"
+            driver="$GITHUB_WORKSPACE/crates/jwm_files/tests/portal-chooser-native-diagnostic.py"
             unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
-            timeout 35s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              dbus-run-session -- bash -s -- "$broker" "$out" "$mode" <<'SESSION'
+            timeout 95s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              dbus-run-session -- bash -s -- "$broker" "$out" "$mode" "$root" "$driver" <<'SESSION'
           set -euo pipefail
-          broker=$1 out=$2 mode=$3
+          broker=$1 out=$2 mode=$3 root=$4 driver=$5
+          export JWM_CHOOSER_PRIVATE_DISPLAY="$DISPLAY"
           "$broker" --verbose > "$out/$mode.broker.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
@@ -60,6 +64,7 @@ jobs:
           done
           timeout 3s gdbus introspect --session --xml --dest org.freedesktop.portal.Desktop \
             --object-path /org/freedesktop/portal/desktop > "$out/$mode.xml"
+          grep -F "Using portal configuration file '$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf'" "$out/$mode.broker.log"
           grep -q 'org.freedesktop.portal.OpenURI' "$out/$mode.xml"
           [[ "$(owner)" == "(uint32 $pid,)" ]]
           if grep -q 'name="org.freedesktop.portal.FileChooser"' "$out/$mode.xml"; then
@@ -69,11 +74,14 @@ jobs:
             printf '%s FileChooser exported: %s\n' "$mode" "$(cat "$out/$mode.version")"
           else
             printf '%s FileChooser not exported\n' "$mode"
-            [[ "$mode" == shipped ]]
+            exit 1
+          fi
+          if [[ "$mode" == shipped ]]; then
+            /usr/bin/python3 "$driver" "$root" "$out" "$pid"
           fi
           SESSION
           ); done
-          printf 'Interface availability only. No native chooser interaction or application sandbox test.\n' > "$out/limits.txt"
+          printf 'Private X11 and real GTK portal with a synthetic, unsandboxed D-Bus caller. No application-sandbox or user-desktop proof.\n' > "$out/limits.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
