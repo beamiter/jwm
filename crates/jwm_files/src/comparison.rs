@@ -604,6 +604,9 @@ pub(super) fn install(
     let pane_controller = controller.clone();
     let active_check = check.clone();
     action.connect_activate(move |_, _| {
+        if source.borrow().in_knowledge() {
+            return;
+        }
         let Some(split) = split.upgrade() else { return };
         if pane_controller.pane.borrow().is_some() {
             pane_controller.close();

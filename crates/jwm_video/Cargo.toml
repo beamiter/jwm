@@ -16,12 +16,17 @@ jwm_mpris = { path = "../jwm_mpris" }
 jwm_content_core = { path = "../jwm_content_core" }
 jwm_content_ui = { path = "../jwm_content_ui" }
 jwm_content_recent = { path = "../jwm_content_recent" }
+jwm_knowledge = { path = "../jwm_knowledge" }
 libc = "0.2"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
 gtk = { package = "gtk4", version = "0.11.4" }
 gstreamer = { version = "0.25", features = ["v1_20"] }
 gstreamer-app = { version = "0.25", features = ["v1_20"] }
 gstreamer-video = { version = "0.25", features = ["v1_20"] }
+
+[dev-dependencies]
+jwm_file_core = { path = "../jwm_file_core" }
+jwm_knowledge = { path = "../jwm_knowledge", features = ["media-reader"] }
 
 [profile.dev]
 debug = 0

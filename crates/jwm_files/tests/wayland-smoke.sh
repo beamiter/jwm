@@ -227,6 +227,16 @@ for test_name in \
   operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit \
   tabs::tests::native_tabs_restore_selection_and_scroll_by_exact_view_context \
   tabs::tests::native_opens_selected_directory_in_new_tab_without_rebinding \
+  knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
+  knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
+  knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
+  knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
+  knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
+  knowledge_ui::tests::native_anchor_window_reopens_exact_text_and_pdf_without_fallback \
+  knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
+  knowledge_ui::search::tests::native_knowledge_restarts_a_queued_index_refresh \
+  knowledge_ui::search::tests::native_knowledge_follows_watched_edits_and_reconciles_a_window_gap \
+  knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page \
   navigation_history_acceptance::native_history_menu_uses_exact_tab_visits_and_rejects_stale_rows \
   navigation_history_acceptance::native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows \
   tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session \
@@ -244,7 +254,14 @@ for test_name in \
     # internal 20s waits and all native assertions remain independently bounded.
     test_timeout=60s
   fi
-  timeout "$test_timeout" cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  test_env=()
+  if [[ "$test_name" == knowledge_ui::* ]]; then
+    # Each Knowledge acceptance seeds its own DB and opens its initial space.
+    knowledge_root=$(mktemp -d "$fixture/knowledge.XXXXXX")
+    test_env=(env "XDG_DATA_HOME=$knowledge_root/data" "XDG_STATE_HOME=$knowledge_root/state"
+      "XDG_CONFIG_HOME=$knowledge_root/config" "XDG_CACHE_HOME=$knowledge_root/cache")
+  fi
+  timeout "$test_timeout" "${test_env[@]}" cargo test --locked "$test_name" -- --exact --ignored --nocapture
   if ! kill -0 "$weston_pid" 2>/dev/null; then
     echo "Weston exited after $test_name" >&2
     exit 1

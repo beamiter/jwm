@@ -3,6 +3,7 @@ use super::{
     MAX_TEXT_BYTES,
     storage::{anchored, rename},
 };
+use crate::notes_scope::NotebookScope;
 use jwm_content_core::FileVersion;
 use std::{
     fs::{self, File, OpenOptions},
@@ -15,10 +16,59 @@ use std::{
 
 const MAX_TEMPLATE: u64 = 256 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum EvidenceTemplate {
+    Research,
+    Engineering,
+}
+
+impl EvidenceTemplate {
+    pub(crate) const ALL: [Self; 2] = [Self::Research, Self::Engineering];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Research => "研究记录",
+            Self::Engineering => "工程验证",
+        }
+    }
+
+    pub(super) fn markdown(self) -> &'static str {
+        match self {
+            Self::Research => concat!(
+                "# 研究记录\n\n",
+                "## 研究问题\n\n{{cursor}}\n\n",
+                "## 当前结论\n\n\n",
+                "## 来源摘录\n\n\n",
+                "## 对应论文、代码与实验视频\n\n",
+                "### 论文\n\n\n",
+                "### 代码\n\n\n",
+                "### 实验视频\n\n\n",
+                "## 尚未解决的问题\n\n\n",
+                "## 下一步实验\n\n",
+            ),
+            Self::Engineering => concat!(
+                "# 工程验证记录\n\n",
+                "## 现象或主张\n\n{{cursor}}\n\n",
+                "## 对应源码版本\n\n\n",
+                "## 源码支持\n\n\n",
+                "## 失败日志\n\n\n",
+                "## 成功验证记录\n\n",
+                "### 隔离 CI 验证\n\n\n",
+                "### 真实桌面验证\n\n\n",
+                "## 环境与验证范围\n\n\n",
+                "## 待验证项\n\n\n",
+                "## 后续动作\n\n",
+            ),
+        }
+    }
+}
+
 pub(super) struct Notebook {
     pub root: PathBuf,
     pub identity: (u64, u64),
     directory: File,
+    scope: Option<NotebookScope>,
 }
 pub(super) struct Created {
     pub path: PathBuf,
@@ -29,13 +79,17 @@ pub(super) struct Created {
     root_identity: (u64, u64),
     parent: PathBuf,
     parent_identity: (u64, u64),
+    scope: Option<NotebookScope>,
 }
 impl Created {
     pub fn validate(&self) -> Result<(), String> {
         if FileVersion::from(&self.file.metadata().map_err(|e| e.to_string())?) != self.version {
             return Err("新笔记在载入期间已改变。".into());
         }
-        let named = super::search::open_member(&self.root, self.root_identity, &self.path)?;
+        let named = match &self.scope {
+            Some(scope) => super::search::open_scoped_member(scope, &self.path),
+            None => super::search::open_member(&self.root, self.root_identity, &self.path),
+        }?;
         if FileVersion::from(&named.metadata().map_err(|e| e.to_string())?) != self.version {
             return Err("新笔记路径已被替换。".into());
         }
@@ -64,9 +118,21 @@ impl Notebook {
             root: root.into(),
             identity,
             directory,
+            scope: None,
+        })
+    }
+    pub fn scoped(scope: NotebookScope) -> Result<Self, String> {
+        Ok(Self {
+            root: scope.root().to_path_buf(),
+            identity: scope.identity(),
+            directory: scope.directory()?,
+            scope: Some(scope),
         })
     }
     fn folder(&self, name: Option<&str>, create: bool) -> Result<(File, PathBuf), String> {
+        if let Some(scope) = &self.scope {
+            scope.verify()?;
+        }
         let named = fs::metadata(&self.root).map_err(|e| e.to_string())?;
         if !named.is_dir() || FileVersion::from(&named).identity() != self.identity {
             return Err("笔记本目录已被替换。".into());
@@ -125,6 +191,7 @@ impl Notebook {
             parent: parent_path,
             parent_identity: FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?)
                 .identity(),
+            scope: self.scope.clone(),
         };
         entry.validate()?;
         Ok(entry)

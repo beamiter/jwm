@@ -91,7 +91,7 @@ if [[ $package == jwm && $SCENARIO =~ ^(missing|repeated|ordinary|tee-cargo)$ ]]
     fi
 fi
 mkdir -p "$target/$profile"
-for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer jwm-files; do
+for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer jwm-files jwm-contentd; do
     [[ $SCENARIO != player-missing || $binary != jwm-player ]] || continue
     [[ $SCENARIO != apps-missing || $binary != jwm-image-viewer ]] || continue
     [[ $SCENARIO != files-missing || $binary != jwm-files ]] || continue
@@ -227,6 +227,7 @@ run_case() {
         done
         grep -Fq "build <--locked> <--manifest-path> <$REPO/crates/jwm_files/Cargo.toml> <--target-dir> <$resolved/files>" "$CASE_DIR/cargo.log" || fail 'Files standalone build missing'
         grep -Fq "install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files binary missing'
+        grep -Fq "install -m755 $resolved/files/$mode/jwm-contentd /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Knowledge index service binary missing'
         grep -Fq "install -m755 $REPO/crates/jwm_files/scripts/jwm-files-default /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files default helper missing'
         grep -Fq "install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.desktop /usr/local/share/applications/org.jwm.Files.desktop" "$CASE_DIR/system.log" || fail 'Files desktop entry missing'
         grep -Fq '69-jwm-touchpad-gestures.rules /usr/lib/udev/rules.d/69-jwm-touchpad-gestures.rules' "$CASE_DIR/system.log" || fail 'touchpad access rule not installed'

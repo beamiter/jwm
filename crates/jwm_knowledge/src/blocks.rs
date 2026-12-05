@@ -1,34 +1,29 @@
 //! Explicit portable anchors attached to the immediately following AST block.
-use super::knowledge;
+use crate::markdown::{BLOCK_PREFIX, new_id, valid_id};
 use std::{collections::HashMap, ops::Range};
-const PREFIX: &str = "<!-- jwm-block-id: ";
-
-fn valid(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
 
 type ParsedBlocks = (Vec<Range<usize>>, HashMap<String, Range<usize>>);
+
+/// Reads the ID from one complete block marker line, with or without a line ending.
+pub fn marker_id(line: &str) -> Option<&str> {
+    line.trim_end_matches(['\n', '\r'])
+        .strip_prefix(BLOCK_PREFIX)
+        .and_then(|value| value.strip_suffix(" -->"))
+        .filter(|id| valid_id(id))
+}
 
 fn parsed(text: &str) -> Result<ParsedBlocks, String> {
     let blocks = jwm_markdown::block_ranges(text, 256 * 1024).ok_or("块链接解析超出范围。")?;
     let mut anchors = HashMap::new();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
         // Markers in a parsed code/list/quote block are inert examples.
-        if trimmed.trim_start().starts_with("<!-- jwm-block-id:")
+        if line.trim_start().starts_with("<!-- jwm-block-id:")
             && !blocks
                 .get(blocks.partition_point(|block| block.end <= offset))
                 .is_some_and(|block| block.contains(&offset))
         {
-            let id = trimmed
-                .strip_prefix(PREFIX)
-                .and_then(|value| value.strip_suffix(" -->"))
-                .filter(|id| valid(id))
-                .ok_or("块标记格式无效，请保留完整独立注释行。")?;
+            let id = marker_id(line).ok_or("块标记格式无效，请保留完整独立注释行。")?;
             let start = offset + line.len();
             let block = blocks
                 .iter()
@@ -43,8 +38,9 @@ fn parsed(text: &str) -> Result<ParsedBlocks, String> {
     Ok((blocks, anchors))
 }
 
-pub(super) fn resolve(text: &str, id: &str) -> Result<Range<usize>, String> {
-    if !valid(id) {
+/// Returns the UTF-8 byte range of a uniquely identified Markdown block.
+pub fn resolve(text: &str, id: &str) -> Result<Range<usize>, String> {
+    if !valid_id(id) {
         return Err("块链接 ID 无效。".into());
     }
     parsed(text)?
@@ -53,7 +49,8 @@ pub(super) fn resolve(text: &str, id: &str) -> Result<Range<usize>, String> {
         .ok_or("块链接目标已不存在。".into())
 }
 
-pub(super) fn anchor(text: &str, cursor: usize) -> Result<(String, usize, String), String> {
+/// Inserts a marker if needed, returning the source, updated cursor, and block ID.
+pub fn anchor(text: &str, cursor: usize) -> Result<(String, usize, String), String> {
     let (blocks, anchors) = parsed(text)?;
     let block = blocks
         .into_iter()
@@ -62,8 +59,8 @@ pub(super) fn anchor(text: &str, cursor: usize) -> Result<(String, usize, String
     if let Some((id, _)) = anchors.iter().find(|(_, range)| **range == block) {
         return Ok((text.to_owned(), cursor, id.clone()));
     }
-    let id = knowledge::new_id()?;
-    let marker = format!("{PREFIX}{id} -->\n");
+    let id = new_id()?;
+    let marker = format!("{BLOCK_PREFIX}{id} -->\n");
     let mut output = text.to_owned();
     output.insert_str(block.start, &marker);
     resolve(&output, &id)?;
@@ -82,7 +79,10 @@ mod tests {
             assert!(anchor(&source, source.find("tags:").unwrap()).is_err());
             let (anchored, _, id) = anchor(&source, source.find("Body").unwrap()).unwrap();
             assert!(anchored.starts_with(&front));
-            assert_eq!(knowledge::tags(&anchored), knowledge::tags(&source));
+            assert_eq!(
+                crate::markdown::tags(&anchored),
+                crate::markdown::tags(&source)
+            );
             assert_eq!(
                 anchored[resolve(&anchored, &id).unwrap()].trim(),
                 "Body paragraph"
@@ -115,7 +115,6 @@ mod tests {
             "---\n",
         ] {
             let (anchored, cursor, id) = anchor(source, 1).unwrap();
-            assert_eq!(crate::note_title(&anchored), crate::note_title(source));
             let range = resolve(&anchored, &id).unwrap();
             assert_eq!(
                 anchored[range.clone()].trim_end_matches('\n'),

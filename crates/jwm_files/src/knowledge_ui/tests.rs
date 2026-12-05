@@ -1,0 +1,2642 @@
+use super::*;
+#[path = "layout_tests.rs"]
+mod layout_tests;
+#[path = "organize_tests.rs"]
+mod organize_tests;
+use std::{
+    fs,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[test]
+#[ignore = "requires an isolated native display, XDG profile, and default browser handler"]
+fn native_web_links_save_in_current_space_and_open_only_on_request() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    assert!(config.starts_with(std::env::temp_dir()));
+    let fixture = data.join(format!("jwm-web-link-acceptance-{}", std::process::id()));
+    let applications = data.join("applications");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::create_dir_all(&applications).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let recorder = fixture.join("record-browser-url");
+    let launched = fixture.join("browser-requests");
+    fs::write(
+        &recorder,
+        "#!/bin/sh\noutput=$1\nshift\nprintf '%s\\n' \"$@\" >> \"$output\"\n",
+    )
+    .unwrap();
+    fs::write(
+        applications.join("jwm-test-web-browser.desktop"),
+        format!("[Desktop Entry]\nType=Application\nName=Test Browser\nExec=/bin/sh \"{}\" \"{}\" %u\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n", recorder.display(), launched.display()),
+    )
+    .unwrap();
+    fs::write(
+        config.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/http=jwm-test-web-browser.desktop\nx-scheme-handler/https=jwm-test-web-browser.desktop\n",
+    )
+    .unwrap();
+
+    gtk::init().unwrap();
+    let store = Store::from_environment().unwrap();
+    let research = store.create_space("A Link research").unwrap();
+    let development = store.create_space("B Link development").unwrap();
+    store
+        .save_web_link(development, "https://private.example/", "Different space")
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.WebLinksAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &fixture,
+        &fixture,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let button: gtk::Button = find(window.upcast_ref(), &|widget: &gtk::Button| {
+        widget.widget_name() == "jwm-knowledge-web-links"
+    })
+    .unwrap();
+    let spaces: gtk::ComboBoxText = find(window.upcast_ref(), &|widget: &gtk::ComboBoxText| {
+        widget.widget_name() == "jwm-knowledge-spaces"
+    })
+    .unwrap();
+    let open_dialog = || {
+        until(
+            || button.is_mapped() && button.is_sensitive(),
+            "web links enabled",
+        );
+        button.emit_clicked();
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find(|window| {
+                window.widget_name() == "jwm-knowledge-web-links-dialog" && window.is_visible()
+            })
+            .unwrap()
+            .downcast::<gtk::Dialog>()
+            .unwrap()
+    };
+    let dialog = open_dialog();
+    let named = |name| {
+        find(dialog.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let url = named("jwm-knowledge-web-link-url")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let description = named("jwm-knowledge-web-link-description")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let status = named("jwm-knowledge-web-link-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let list = named("jwm-knowledge-web-link-list")
+        .downcast::<gtk::ListBox>()
+        .unwrap();
+    let save = named("jwm-knowledge-web-link-save")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    let open = named("jwm-knowledge-web-link-open")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    until(
+        || status.text() == "此空间暂无网页链接。",
+        "current space starts with an empty list",
+    );
+    url.set_text("https://name:password@example.test/");
+    save.emit_clicked();
+    until(
+        || status.text().contains("credentials"),
+        "userinfo is rejected in the dialog",
+    );
+    assert!(store.web_links(research).unwrap().is_empty());
+    assert!(!launched.exists());
+
+    let canonical = "https://example.test/guide?what=phase-one#reading";
+    url.set_text("HTTPS://EXAMPLE.TEST:443/guide?what=phase-one#reading");
+    description.set_text("采集记录");
+    save.emit_clicked();
+    until(
+        || status.text() == "网页链接已保存。",
+        "URL and description saved",
+    );
+    let saved = store.web_links(research).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].url(), canonical);
+    assert_eq!(saved[0].description, "采集记录");
+    let row = list.row_at_index(0).unwrap();
+    assert!(
+        find(row.upcast_ref(), &|label: &gtk::Label| label.text()
+            == canonical)
+        .is_some()
+    );
+    assert!(
+        find(row.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "采集记录")
+        .is_some()
+    );
+    assert!(list.row_at_index(1).is_none());
+    assert!(!launched.exists(), "saving a URL must not start a browser");
+    assert!(open.is_sensitive());
+    open.emit_clicked();
+    until(
+        || fs::read_to_string(&launched).is_ok_and(|text| text == format!("{canonical}\n")),
+        "default browser receives the exact URL",
+    );
+    dialog.destroy();
+
+    spaces.set_active(Some(1));
+    let dialog = open_dialog();
+    let list: gtk::ListBox = find(dialog.upcast_ref(), &|widget: &gtk::ListBox| {
+        widget.widget_name() == "jwm-knowledge-web-link-list"
+    })
+    .unwrap();
+    until(
+        || list.row_at_index(0).is_some(),
+        "other space's own URL appears",
+    );
+    assert!(
+        find(list.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "https://private.example/")
+        .is_some()
+    );
+    assert!(
+        find(list.upcast_ref(), &|label: &gtk::Label| label.text()
+            == canonical)
+        .is_none()
+    );
+    assert_eq!(
+        fs::read_to_string(&launched).unwrap(),
+        format!("{canonical}\n")
+    );
+    dialog.destroy();
+    window.destroy();
+}
+
+fn find<T: IsA<gtk::Widget> + Clone + 'static>(
+    widget: &gtk::Widget,
+    predicate: &impl Fn(&T) -> bool,
+) -> Option<T> {
+    if let Ok(widget) = widget.clone().downcast::<T>()
+        && predicate(&widget)
+    {
+        return Some(widget);
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find(&widget, predicate) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "knowledge acceptance timed out: {reason}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_markdown_reader_navigates_headings_and_finds_original_text() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-outline-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let text = concat!(
+        "---\nmeta: true\n---\n\n",
+        "# 目标 **概要**\n\n",
+        "早期证据\n\n",
+        "```rust\n# 字面标题\nlet value = 42;\n```\n\n",
+        "## 核验 `路径`\n\n",
+        "随后证据\n",
+    );
+    let plain = "Earlier checkpoint. Later checkpoint.\n";
+    fs::write(source.join("a-evidence.md"), text).unwrap();
+    fs::write(source.join("b-control.txt"), plain).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Outline and literal search").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    for relative in ["a-evidence.md", "b-control.txt"] {
+        text_workspace::register_text(&mut store, space, &source, Path::new(relative), &cancel)
+            .unwrap();
+    }
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.MarkdownOutlineAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let menu: gtk::MenuButton = named("jwm-knowledge-text-outline").downcast().unwrap();
+    let query: gtk::Entry = named("jwm-knowledge-text-find").downcast().unwrap();
+    let previous: gtk::Button = named("jwm-knowledge-text-previous").downcast().unwrap();
+    let capture: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    let result: gtk::Label = named("jwm-knowledge-text-find-status").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(1).is_some(),
+        "collected Markdown and TXT are visible",
+    );
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(|| menu.is_mapped(), "the Markdown outline is installed");
+    let headings = find(
+        menu.popover().unwrap().upcast_ref(),
+        &|list: &gtk::ListBox| list.widget_name() == "jwm-knowledge-text-headings",
+    )
+    .unwrap();
+    let labels = [0, 1].map(|index| {
+        headings
+            .row_at_index(index)
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+            .to_string()
+    });
+    assert_eq!(labels, ["目标 概要", "核验 路径"]);
+    assert!(headings.row_at_index(2).is_none());
+    assert!(!reader.is_monospace());
+
+    let buffer = reader.buffer();
+    let code = buffer
+        .tag_table()
+        .lookup("jwm-knowledge-markdown-code")
+        .unwrap();
+    let offset = |source: &str| text[..text.find(source).unwrap()].chars().count() as i32;
+    assert!(buffer.iter_at_offset(offset("let value")).has_tag(&code));
+    assert!(!buffer.iter_at_offset(offset("随后证据")).has_tag(&code));
+    let raw = || {
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    assert_eq!(raw(), text);
+
+    menu.popup();
+    let second = headings.row_at_index(1).unwrap();
+    headings.emit_by_name::<()>("row-activated", &[&second]);
+    assert_eq!(
+        buffer.iter_at_mark(&buffer.get_insert()).offset(),
+        offset("## 核验")
+    );
+    query.set_text("证据");
+    query.emit_activate();
+    let selected_offset = || {
+        buffer.selection_bounds().map(|(start, end)| {
+            assert_eq!(buffer.text(&start, &end, false), "证据");
+            start.offset()
+        })
+    };
+    assert_eq!(selected_offset(), Some(offset("随后证据") + 2));
+    query.emit_activate();
+    assert_eq!(selected_offset(), Some(offset("早期证据") + 2));
+    previous.emit_clicked();
+    assert_eq!(selected_offset(), Some(offset("随后证据") + 2));
+    assert!(capture.is_sensitive());
+    query.set_text("缺失关键词");
+    query.emit_activate();
+    assert_eq!(result.text(), "未找到匹配");
+    assert_eq!(raw(), text);
+
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || raw() == plain && query.is_mapped(),
+        "plain text reader is available",
+    );
+    assert!(reader.is_monospace());
+    assert!(!menu.is_visible());
+    assert!(query.text().is_empty());
+    query.set_text("CHECKPOINT");
+    query.emit_activate();
+    let (start, end) = buffer.selection_bounds().unwrap();
+    assert_eq!(buffer.text(&start, &end, false), "checkpoint");
+    window.destroy();
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
+    use jwm_knowledge::{image_anchors::ImageSelection, markdown};
+
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-image-acceptance-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let image = source.join("Microscope.jpg");
+    fs::write(
+        &image,
+        include_bytes!("../../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
+    )
+    .unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Image evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ImageAnchorAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &source, &[], &copy_buffer);
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let file_selection = find(widget, &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let title = crate::browser_title(source.as_os_str());
+    until(
+        || file_selection.n_items() == 1 && window.title().as_deref() == Some(title.as_str()),
+        "selected image listed in Files",
+    );
+    assert!(file_selection.select_item(0, true));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-add-file", None).unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    until(
+        || add.is_mapped() && add.is_sensitive(),
+        "image can be collected",
+    );
+    add.emit_clicked();
+    let picture: gtk::Picture = named("jwm-knowledge-image-picture").downcast().unwrap();
+    let overlay: gtk::DrawingArea = named("jwm-knowledge-image-overlay").downcast().unwrap();
+    let image_scroll: gtk::ScrolledWindow = named("jwm-knowledge-image-scroll").downcast().unwrap();
+    let zoom_in: gtk::Button = named("jwm-knowledge-image-zoom-in").downcast().unwrap();
+    let zoom_out: gtk::Button = named("jwm-knowledge-image-zoom-out").downcast().unwrap();
+    let zoom_fit: gtk::Button = named("jwm-knowledge-image-zoom-fit").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    until(
+        || picture.paintable().is_some() && overlay.is_mapped() && overlay.height() >= 64,
+        "EXIF-oriented image painted in the reader",
+    );
+    let texture = picture
+        .paintable()
+        .unwrap()
+        .downcast::<gtk::gdk::Texture>()
+        .unwrap();
+    assert_eq!((texture.width(), texture.height()), (32, 64));
+
+    let controllers = overlay.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .find_map(|index| controllers.item(index).and_downcast::<gtk::GestureDrag>())
+        .unwrap();
+    let vertical = image_scroll.vadjustment();
+    let fit_height = overlay.height();
+    assert!(!zoom_out.is_sensitive() && !zoom_fit.is_sensitive());
+    assert_eq!(vertical.value(), 0.0);
+    let select_region = |row: f64| {
+        let width = f64::from(overlay.width());
+        let height = f64::from(overlay.height());
+        let scale = (width / 32.0).min(height / 64.0);
+        let left = (width - 32.0 * scale) / 2.0;
+        let top = (height - 64.0 * scale) / 2.0;
+        let x = left + 4.25 * scale;
+        let y = top + row * scale;
+        let dx = 7.5 * scale;
+        let dy = 7.5 * scale;
+        assert!(y >= vertical.value() && y + dy <= vertical.value() + vertical.page_size());
+        drag.emit_by_name::<()>("drag-begin", &[&x, &y]);
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+    };
+    select_region(8.25);
+    until(|| save.is_sensitive(), "a region can be saved");
+
+    zoom_in.emit_clicked();
+    zoom_in.emit_clicked();
+    until(
+        || overlay.height() > fit_height && vertical.upper() > vertical.page_size(),
+        "zoom enlarges the actual canvas and makes it scrollable",
+    );
+    assert!(zoom_out.is_sensitive() && zoom_fit.is_sensitive());
+    assert!(
+        save.is_sensitive(),
+        "zoom preserves the already selected region"
+    );
+    vertical.set_value((vertical.upper() - vertical.page_size()) / 2.0);
+    assert!(vertical.value() > 0.0);
+    select_region(24.25);
+    assert!(save.is_sensitive());
+
+    let enlarged_height = overlay.height();
+    zoom_out.emit_clicked();
+    until(
+        || overlay.height() < enlarged_height,
+        "zoom out reduces the enlarged canvas",
+    );
+    assert!(overlay.height() > fit_height);
+    zoom_fit.emit_clicked();
+    until(
+        || {
+            vertical.value() == 0.0
+                && (vertical.upper() - vertical.page_size()).abs() <= 1.0
+                && (f64::from(overlay.height()) - vertical.page_size()).abs() <= 1.0
+        },
+        "Fit restores a viewport-sized canvas and scroll position",
+    );
+    assert!(
+        save.is_sensitive(),
+        "Fit preserves the region selected while zoomed"
+    );
+    assert!(!zoom_out.is_sensitive() && !zoom_fit.is_sensitive());
+
+    let comment = find(widget, &|entry: &gtk::Entry| {
+        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
+    })
+    .unwrap();
+    comment.set_text("Calibration mark");
+    save.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved image excerpt listed",
+    );
+    let document = &store.documents(space, None).unwrap()[0].id;
+    let records = store.image_excerpts(space, document).unwrap();
+    let [excerpt] = records.as_slice() else {
+        panic!("expected one image excerpt")
+    };
+    let ImageSelection::Region(region) = excerpt.anchor.selection() else {
+        panic!("expected an image region")
+    };
+    assert_eq!(region.bounds(), (4, 24, 12, 32));
+    assert_eq!(excerpt.anchor.frame().dimensions(), (32, 64));
+    assert_eq!(excerpt.comment, "Calibration mark");
+
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    let rich: gtk::Button = named("jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    let plain: gtk::Button = named("jwm-knowledge-copy-excerpt-text").downcast().unwrap();
+    assert!(!plain.is_sensitive());
+    until(|| rich.is_sensitive(), "image citation can be copied");
+    let clipboard = window.clipboard();
+    clipboard.set_text("");
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "image citation copied");
+    let copied = Rc::new(RefCell::new(None));
+    let callback = copied.clone();
+    clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+        callback.replace(result.unwrap().map(|value| value.to_string()));
+    });
+    until(|| copied.borrow().is_some(), "native clipboard readback");
+    let citation = copied.take().unwrap();
+    assert!(citation.contains("Calibration mark"));
+    assert!(citation.contains("Microscope.jpg"));
+    assert!(citation.contains(&markdown::excerpt_reference(&excerpt.id).unwrap()));
+
+    let existing = app.windows();
+    crate::open_window_for_anchor(&app, &source, &[], &copy_buffer, excerpt.id.clone());
+    let linked = app
+        .windows()
+        .into_iter()
+        .find(|window| !existing.contains(window))
+        .unwrap();
+    let reopened = find(linked.upcast_ref(), &|picture: &gtk::Picture| {
+        picture.widget_name() == "jwm-knowledge-image-picture"
+    })
+    .unwrap();
+    let status = find(linked.upcast_ref(), &|label: &gtk::Label| {
+        label.widget_name() == "jwm-knowledge-status"
+    })
+    .unwrap();
+    until(
+        || {
+            reopened.is_mapped()
+                && reopened.paintable().is_some()
+                && status.text() == "已定位图片摘录原文。"
+        },
+        "the citation reopens the verified image",
+    );
+    for window in app.windows() {
+        window.destroy();
+    }
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
+#[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
+fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
+    use std::os::unix::fs::MetadataExt;
+
+    fn named<T: IsA<gtk::Widget> + Clone + 'static>(window: &gtk::Window, name: &str) -> T {
+        find(window.upcast_ref(), &|widget: &T| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    }
+
+    fn text(reader: &gtk::TextView) -> String {
+        let buffer = reader.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    }
+
+    fn highlighted(reader: &gtk::TextView, text: &str, offset: usize, quote: &str) {
+        let start = text[..offset].chars().count() as i32;
+        let buffer = reader.buffer();
+        let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+        assert!(buffer.iter_at_offset(start).starts_tag(Some(&tag)));
+        assert!(
+            buffer
+                .iter_at_offset(start + quote.chars().count() as i32)
+                .ends_tag(Some(&tag))
+        );
+    }
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-anchor-acceptance-{}", std::process::id()));
+    let source = fixture.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    store.create_space("A Default space").unwrap();
+    let owner = store.create_space("B Anchor owner").unwrap();
+    text_workspace::attach_root(&mut store, owner, &source).unwrap();
+    let cancel = Cancellation::default();
+    let body = "第一次证据。\n这是不同的上下文。\n第二次证据。\n";
+    let quote = "证据";
+    let mut text_path = source.join("source.txt");
+    fs::write(&text_path, body).unwrap();
+    let target =
+        text_workspace::register_text(&mut store, owner, &source, Path::new("source.txt"), &cancel)
+            .unwrap();
+    let text_offset = body.rfind(quote).unwrap();
+    for (id, offset, comment) in [
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            body.find(quote).unwrap(),
+            "first occurrence",
+        ),
+        (
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            text_offset,
+            "linked occurrence",
+        ),
+    ] {
+        text_workspace::capture_selection(
+            &mut store,
+            owner,
+            &target,
+            CaptureSelection {
+                request_id: id,
+                range: offset..offset + quote.len(),
+                comment,
+                markdown_hint: None,
+            },
+        )
+        .unwrap();
+    }
+    let pdf_path = source.join("paper.pdf");
+    fs::write(
+        &pdf_path,
+        include_bytes!("../../../jwm_pdf/tests/fixtures/labeled.pdf"),
+    )
+    .unwrap();
+    let metadata = fs::metadata(&pdf_path).unwrap();
+    let pdf = pdf_workspace::register_expected_pdf(
+        &mut store,
+        owner,
+        &source,
+        Path::new("paper.pdf"),
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    let page = pdf_workspace::read_page(&mut store, &pdf, 2, 360, &cancel).unwrap();
+    let pdf_quote = "Rotated evidence";
+    assert_eq!(page.text(), pdf_quote);
+    assert_eq!(page.display_label(), Some("ii"));
+    let pdf_excerpt = pdf_workspace::capture_selection(
+        &mut store,
+        owner,
+        &page,
+        pdf_workspace::PdfSelection {
+            request_id: "cccccccccccccccccccccccccccccccc",
+            range: 0..pdf_quote.len(),
+            comment: "linked PDF page",
+        },
+    )
+    .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.AnchorWindowAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &fixture, &fixture, &[], &copy_buffer);
+    let files = app.active_window().unwrap();
+    let open = |id: &str| {
+        let existing = app.windows();
+        let uri = jwm_markdown::references::excerpt_uri(id).unwrap();
+        crate::launch_directory(&fixture, ["--open-anchor".into(), uri.into()])
+            .unwrap()
+            .open(&app, &fixture, &[], &copy_buffer);
+        app.windows()
+            .into_iter()
+            .find(|window| !existing.contains(window))
+            .expect("anchor request opened a dedicated window")
+    };
+
+    let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let panel: gtk::Box = named(&linked, "jwm-files-knowledge");
+    let spaces: gtk::ComboBoxText = named(&linked, "jwm-knowledge-spaces");
+    let documents: gtk::ListBox = named(&linked, "jwm-knowledge-documents");
+    let excerpts: gtk::ListBox = named(&linked, "jwm-knowledge-excerpts");
+    let reader: gtk::TextView = named(&linked, "jwm-knowledge-reader");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || panel.is_mapped() && status.text() == "已定位摘录原文。",
+        "the referenced text excerpt resolved",
+    );
+    assert_eq!(spaces.active_text().as_deref(), Some("B Anchor owner"));
+    assert_eq!(documents.selected_row().unwrap().index(), 1);
+    assert_eq!(excerpts.selected_row().unwrap().index(), 1);
+    assert_eq!(text(&reader), body);
+    highlighted(&reader, body, text_offset, quote);
+    assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
+    linked.destroy();
+
+    let (_, source_key) = store
+        .document_binding(owner, target.document_id())
+        .unwrap()
+        .unwrap();
+    if source_key.len() == 29
+        && source_key[16] == 1
+        && jwm_knowledge::local_source::root_identity(&source)
+            .unwrap()
+            .birth_time
+            .is_some()
+    {
+        let renamed = source.join("renamed source.txt");
+        fs::rename(&text_path, &renamed).unwrap();
+        let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let reader: gtk::TextView = named(&linked, "jwm-knowledge-reader");
+        let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+        until(
+            || reader.is_mapped() && status.text() == "已定位摘录原文。",
+            "the same citation reopened the renamed text",
+        );
+        assert_eq!(text(&reader), body);
+        highlighted(&reader, body, text_offset, quote);
+        let current = store
+            .locate_excerpt("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.path, renamed);
+        assert_eq!(current.document, target.document_id());
+        assert_eq!(
+            store
+                .version(target.version())
+                .unwrap()
+                .unwrap()
+                .captured_path,
+            text_path
+        );
+        linked.destroy();
+        text_path = renamed;
+    }
+
+    let linked = open(&pdf_excerpt.id);
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    let page: gtk::Label = named(&linked, "jwm-knowledge-pdf-page");
+    let reader: gtk::TextView = named(&linked, "jwm-knowledge-pdf-text");
+    let picture: gtk::Picture = named(&linked, "jwm-knowledge-pdf-picture");
+    until(
+        || status.text() == "已定位 PDF 摘录原文。" && picture.paintable().is_some(),
+        "the referenced PDF excerpt rendered",
+    );
+    assert_eq!(page.text(), "2 / 3 · 页标 ii");
+    assert_eq!(text(&reader), pdf_quote);
+    highlighted(&reader, pdf_quote, 0, pdf_quote);
+    linked.destroy();
+
+    let linked = open("dddddddddddddddddddddddddddddddd");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || status.text().contains("找不到此摘录"),
+        "an unknown citation reports failure",
+    );
+    assert!(text(&named(&linked, "jwm-knowledge-reader")).is_empty());
+    assert!(
+        named::<gtk::ListBox>(&linked, "jwm-knowledge-documents")
+            .selected_row()
+            .is_none()
+    );
+    linked.destroy();
+
+    fs::rename(&text_path, fixture.join("old-source.txt")).unwrap();
+    fs::write(&text_path, body).unwrap();
+    let linked = open("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status");
+    until(
+        || status.text() == "来源已被替换。",
+        "same-path replacement refused",
+    );
+    assert!(text(&named(&linked, "jwm-knowledge-reader")).is_empty());
+    assert_eq!(
+        named::<gtk::ListBox>(&linked, "jwm-knowledge-excerpts")
+            .selected_row()
+            .unwrap()
+            .index(),
+        1,
+    );
+    linked.destroy();
+    files.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_contextual_backlinks_verify_and_highlight_citing_note() {
+    use jwm_knowledge::text_index::TextIndex;
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-backlink-acceptance-{}", std::process::id()));
+    let source = fixture.join("space");
+    let other_source = fixture.join("other-space");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&other_source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("A Reference workspace").unwrap();
+    let other_space = store.create_space("B Other workspace").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    text_workspace::attach_root(&mut store, other_space, &other_source).unwrap();
+    let cancel = Cancellation::default();
+    let original = "已收藏的来源证据。\n";
+    fs::write(source.join("a source.txt"), original).unwrap();
+    let target = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("a source.txt"),
+        &cancel,
+    )
+    .unwrap();
+    let excerpt = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &target,
+        CaptureSelection {
+            request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            range: 0..original.trim_end().len(),
+            comment: "",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    fs::write(source.join("z other.txt"), "A different source.\n").unwrap();
+    text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("z other.txt"),
+        &cancel,
+    )
+    .unwrap();
+    let reference = markdown::excerpt_reference(&excerpt.id).unwrap();
+    let nearby = "方法和上下文。";
+    let citing = source.join("analysis.md");
+    let note = format!("# 研究笔记\n\n{nearby}\n{reference}\n结论。\n");
+    fs::write(&citing, &note).unwrap();
+    fs::write(
+        other_source.join("outside.md"),
+        format!("# Other space\n\n{reference}\n"),
+    )
+    .unwrap();
+    let index = TextIndex::from_environment().unwrap();
+    let root = store.roots(space).unwrap().remove(0);
+    index.rebuild(&store, space, &root, &cancel).unwrap();
+    let other_root = store.roots(other_space).unwrap().remove(0);
+    index
+        .rebuild(&store, other_space, &other_root, &cancel)
+        .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ContextualBacklinkAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let open: gtk::Button = named("jwm-knowledge-backlinks-open").downcast().unwrap();
+    let pane = named("jwm-knowledge-backlinks");
+    let hits: gtk::ListBox = named("jwm-knowledge-backlinks-results").downcast().unwrap();
+    let summary: gtk::Label = named("jwm-knowledge-backlinks-summary").downcast().unwrap();
+    let detail: gtk::Label = named("jwm-knowledge-backlinks-location")
+        .downcast()
+        .unwrap();
+    let context: gtk::TextView = named("jwm-knowledge-backlinks-context").downcast().unwrap();
+    let read = |view: &gtk::TextView| {
+        let buffer = view.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
+    };
+    let activate_hit =
+        || hits.emit_by_name::<()>("row-activated", &[&hits.row_at_index(0).unwrap()]);
+
+    action("win.knowledge");
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "the space shows its two collected sources",
+    );
+    assert!(!open.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || open.is_mapped() && read(&reader) == original,
+        "the target reader and its explicit backlinks action are ready",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    until(
+        || hits.row_at_index(0).is_some(),
+        "the authorized note cites the captured source",
+    );
+    assert!(hits.row_at_index(1).is_none());
+    assert!(summary.text().contains("找到 1 条反向引用"));
+    activate_hit();
+    until(
+        || context.is_mapped() && read(&context).contains(nearby),
+        "opening the hit shows nearby text in the citing note",
+    );
+    let location = detail.text();
+    assert!(location.contains("研究笔记"));
+    assert!(location.contains(citing.to_str().unwrap()));
+    assert!(location.contains("第 4 行"));
+    let buffer = context.buffer();
+    let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+    let mut start = buffer.start_iter();
+    if !start.starts_tag(Some(&tag)) {
+        assert!(start.forward_to_tag_toggle(Some(&tag)));
+    }
+    let mut end = start;
+    end.forward_to_tag_toggle(Some(&tag));
+    assert_eq!(buffer.text(&start, &end, false), reference);
+    assert_eq!(read(&reader), original);
+    assert_eq!(store.documents(space, None).unwrap().len(), 2);
+
+    fs::rename(&citing, fixture.join("archived.md")).unwrap();
+    fs::write(&citing, "# An unrelated replacement\n").unwrap();
+    activate_hit();
+    until(
+        || detail.text().contains("引用已过期"),
+        "an obsolete hit cannot open a replacement file",
+    );
+    assert!(!context.is_mapped());
+    assert!(read(&context).is_empty());
+    assert_eq!(read(&reader), original);
+    index.rebuild(&store, space, &root, &cancel).unwrap();
+    open.emit_clicked();
+    until(
+        || summary.text().contains("未找到反向引用"),
+        "explicit refresh discards results from the old index",
+    );
+    assert!(hits.row_at_index(0).is_none());
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || read(&reader) == "A different source.\n",
+        "a new selected document keeps its own reader state",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    until(
+        || pane.is_mapped(),
+        "backlinks opened for the second source",
+    );
+    action("win.new-tab");
+    until(
+        || !pane.is_mapped(),
+        "tab change clears the backlink surface",
+    );
+    action("win.previous-tab");
+    until(
+        || open.is_mapped() && read(&reader) == "A different source.\n",
+        "original tab restores its reader",
+    );
+    assert!(!pane.is_mapped());
+    open.emit_clicked();
+    spaces.set_active(Some(1));
+    until(
+        || !pane.is_mapped() && !open.is_mapped() && documents.is_sensitive(),
+        "a space change clears both backlink context and its target",
+    );
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires native GTK, isolated XDG data and a local Git sandbox"]
+fn native_code_citation_reopens_a_committed_revision_after_edit() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-code-citation-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&source)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Code Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let original = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n";
+    let quote = "    let answer = 42;\n    println!(\"{answer}\");\n";
+    let path = source.join("main.rs");
+    git(&["init", "-q"]);
+    fs::write(&path, original).unwrap();
+    git(&["add", "--", "main.rs"]);
+    git(&["commit", "-qm", "Original code"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Code evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CodeCitationAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &source, &[], &copy_buffer);
+    let window = app.active_window().unwrap();
+    let named = |window: &gtk::Window, name: &str| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let selection = find(window.upcast_ref(), &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let title = crate::browser_title(source.as_os_str());
+    until(
+        || selection.n_items() == 1 && window.title().as_deref() == Some(title.as_str()),
+        "source code is listed in Files",
+    );
+    assert!(selection.select_item(0, true));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-add-file", None).unwrap();
+    let collect: gtk::Button = named(&window, "jwm-knowledge-add").downcast().unwrap();
+    until(
+        || collect.is_mapped() && collect.is_sensitive(),
+        "source code can be collected",
+    );
+    collect.emit_clicked();
+
+    let reader: gtk::TextView = named(&window, "jwm-knowledge-reader").downcast().unwrap();
+    let buffer = reader.buffer();
+    let read = |buffer: &gtk::TextBuffer| {
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    until(|| read(&buffer) == original, "the read-only code is opened");
+    assert!(!reader.is_editable() && reader.is_monospace());
+    assert!(!named(&window, "jwm-knowledge-edit-notes").is_visible());
+    assert!(!named(&window, "jwm-knowledge-edit-vim").is_visible());
+    assert!(named(&window, "jwm-knowledge-reread-text").is_visible());
+    let save: gtk::Button = named(&window, "jwm-knowledge-capture").downcast().unwrap();
+    assert_eq!(save.label().as_deref(), Some("保存代码行"));
+    buffer.select_range(
+        &buffer.iter_at_offset(original.find("answer =").unwrap() as i32),
+        &buffer.iter_at_offset(original.find("println!").unwrap() as i32 + 3),
+    );
+    assert!(save.is_sensitive());
+    save.emit_clicked();
+    let excerpts: gtk::ListBox = named(&window, "jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved code lines are listed",
+    );
+    let store = Store::from_environment().unwrap();
+    let documents = store.documents(space, None).unwrap();
+    let records = store.excerpts(space, &documents[0].id).unwrap();
+    let [excerpt] = records.as_slice() else {
+        panic!("expected one code citation")
+    };
+    let anchor = excerpt.anchor.code().unwrap();
+    assert_eq!(anchor.lines(), CodeLineRange::new(2, 3).unwrap());
+    assert_eq!(anchor.git().unwrap().commit(), commit);
+    assert_eq!(excerpt.anchor.quote(), quote);
+    drop(store);
+
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    let rich: gtk::Button = named(&window, "jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    assert!(rich.is_sensitive());
+    let clipboard = window.clipboard();
+    clipboard.set_text("");
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "the code citation was copied");
+    let copied = Rc::new(RefCell::new(None));
+    let result = copied.clone();
+    clipboard.read_text_async(None::<&gio::Cancellable>, move |value| {
+        result.replace(value.unwrap().map(|text| text.to_string()));
+    });
+    until(
+        || copied.borrow().is_some(),
+        "native clipboard data is available",
+    );
+    let citation = copied.take().unwrap();
+    assert!(citation.contains("代码第 2–3 行"));
+    assert!(citation.contains(&commit));
+    let uri = jwm_markdown::references::excerpt_uri(&excerpt.id).unwrap();
+    assert!(citation.contains(&uri));
+
+    fs::write(
+        &path,
+        "fn main() { println!(\"different working tree\"); }\n",
+    )
+    .unwrap();
+    let existing = app.windows();
+    crate::launch_directory(&source, ["--open-anchor".into(), uri.into()])
+        .unwrap()
+        .open(&app, &source, &[], &copy_buffer);
+    let linked = app
+        .windows()
+        .into_iter()
+        .find(|window| !existing.contains(window))
+        .unwrap();
+    let status: gtk::Label = named(&linked, "jwm-knowledge-status").downcast().unwrap();
+    until(
+        || status.text() == "已定位保存提交中的代码行。",
+        "the URI opens the original commit",
+    );
+    let linked_reader: gtk::TextView = named(&linked, "jwm-knowledge-reader").downcast().unwrap();
+    let linked_buffer = linked_reader.buffer();
+    assert_eq!(read(&linked_buffer), original);
+    let (start, end) = linked_buffer.selection_bounds().unwrap();
+    assert_eq!(linked_buffer.text(&start, &end, false), quote);
+    assert!(!named(&linked, "jwm-knowledge-capture").is_sensitive());
+    for window in app.windows() {
+        window.destroy();
+    }
+    fs::remove_dir_all(&source).unwrap();
+}
+
+#[test]
+#[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
+fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
+    use std::os::unix::fs::MetadataExt;
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    let source = isolated.join(format!("jwm-clipboard-acceptance-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Clipboard acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    let text_name = "a [研究].txt";
+    let text_prefix = "前文\n\n";
+    let decoy = "cccccccccccccccccccccccccccccccc";
+    let quote =
+        format!("  原文\n~~~~~~\n[嵌入链接](jwm-knowledge:excerpt/{decoy})\n[[id:{decoy}|示例]]  ");
+    let text = format!("{text_prefix}{quote}\n后文。\n");
+    fs::write(source.join(text_name), &text).unwrap();
+    let opened =
+        text_workspace::register_text(&mut store, space, &source, Path::new(text_name), &cancel)
+            .unwrap();
+    let range = text_prefix.len()..text_prefix.len() + quote.len();
+    let text_excerpt = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &opened,
+        CaptureSelection {
+            request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            range: range.clone(),
+            comment: "研究评论",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    let pdf_name = "b reference.pdf";
+    let path = source.join(pdf_name);
+    fs::write(
+        &path,
+        include_bytes!("../../../jwm_pdf/tests/fixtures/labeled.pdf"),
+    )
+    .unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let pdf = pdf_workspace::register_expected_pdf(
+        &mut store,
+        space,
+        &source,
+        Path::new(pdf_name),
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    let page = pdf_workspace::read_page(&mut store, &pdf, 2, 360, &cancel).unwrap();
+    let pdf_quote = "Rotated evidence";
+    assert_eq!(page.text(), pdf_quote);
+    let pdf_excerpt = pdf_workspace::capture_selection(
+        &mut store,
+        space,
+        &page,
+        pdf_workspace::PdfSelection {
+            request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            range: 0..pdf_quote.len(),
+            comment: "",
+        },
+    )
+    .unwrap();
+    assert_eq!(pdf_excerpt.anchor.page_index(), 1);
+    assert_eq!(pdf_excerpt.anchor.display_label(), Some("ii"));
+    // The test copies a real saved PDF excerpt with its original source offline.
+    fs::rename(&path, source.join("offline-copy.pdf")).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ExcerptClipboardAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let plain: gtk::Button = named("jwm-knowledge-copy-excerpt-text").downcast().unwrap();
+    let rich: gtk::Button = named("jwm-knowledge-copy-excerpt-source")
+        .downcast()
+        .unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let clipboard = window.clipboard();
+    let read = || {
+        let value = Rc::new(RefCell::new(None));
+        let callback = value.clone();
+        clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+            callback.replace(Some(result.unwrap()));
+        });
+        until(|| value.borrow().is_some(), "native clipboard readback");
+        value.take().unwrap().unwrap().to_string()
+    };
+    clipboard.set_text("untouched");
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "both registered documents appear",
+    );
+    assert!(!plain.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "the stored text excerpt is visible",
+    );
+    assert!(!plain.is_sensitive() && !rich.is_sensitive());
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    assert!(plain.is_sensitive() && rich.is_sensitive());
+    assert_eq!(read(), "untouched");
+    plain.emit_clicked();
+    assert_eq!(read(), quote);
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "copied text citation");
+    let cited = read();
+    let expected = format!(
+        "~~~~~~~\n{quote}\n~~~~~~~\n\n评论：\n\n~~~\n研究评论\n~~~\n\n原始来源：a \\[研究\\].txt · UTF-8 字节 {}–{}（从 0 开始，左闭右开） · [来源](jwm-knowledge:excerpt/{})\n",
+        range.start, range.end, text_excerpt.id
+    );
+    assert_eq!(cited, expected);
+    assert!(markdown::links(&cited).is_empty());
+    assert!(!cited.contains(source.to_str().unwrap()));
+    excerpts.emit_by_name::<()>("row-activated", &[&excerpts.row_at_index(0).unwrap()]);
+    until(
+        || status.text() == "已定位摘录原文。",
+        "excerpt activation still opens and highlights source",
+    );
+    assert_eq!(read(), cited);
+
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || excerpts.row_at_index(0).is_some() && !status.text().is_empty(),
+        "the offline PDF's persisted excerpt remains visible",
+    );
+    let offline_status = status.text();
+    let excerpt_row = excerpts.row_at_index(0).unwrap();
+    let excerpt_label: gtk::Label = find(excerpt_row.upcast_ref(), &|_: &gtk::Label| true).unwrap();
+    assert_eq!(
+        excerpt_label.text(),
+        "第 2 页（页标 ii） · Rotated evidence"
+    );
+    excerpts.select_row(excerpts.row_at_index(0).as_ref());
+    assert!(plain.is_sensitive() && rich.is_sensitive());
+    plain.emit_clicked();
+    assert_eq!(read(), pdf_quote);
+    rich.emit_clicked();
+    until(|| rich.is_sensitive(), "copied offline PDF citation");
+    assert_eq!(
+        read(),
+        format!(
+            "~~~\n{pdf_quote}\n~~~\n\n原始来源：{pdf_name} · PDF 第 2 页（物理页码） · 页标 ii · [来源](jwm-knowledge:excerpt/{})\n",
+            pdf_excerpt.id
+        )
+    );
+    assert_eq!(status.text(), offline_status);
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_creates_and_hands_off_a_markdown_note() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let source = data.join(format!("jwm-create-note-{}", std::process::id()));
+    fs::create_dir(&source).unwrap();
+    let file = source.join("实验记录.md");
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Create Markdown acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CreateMarkdownAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let filename: gtk::Entry = named("jwm-knowledge-draft-name").downcast().unwrap();
+    let create: gtk::Button = named("jwm-knowledge-create-draft").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let notes: gtk::Button = named("jwm-knowledge-edit-notes").downcast().unwrap();
+    let vim: gtk::Button = named("jwm-knowledge-edit-vim").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(|| spaces.active().is_some(), "knowledge spaces loaded");
+    spaces.set_active(Some(
+        store
+            .spaces()
+            .unwrap()
+            .iter()
+            .position(|(id, _)| *id == space)
+            .unwrap() as u32,
+    ));
+    until(
+        || create.is_visible() && create.is_sensitive(),
+        "draft action in the attached root",
+    );
+    filename.set_text("实验记录");
+    filename.emit_activate();
+    until(
+        || file.is_file() && notes.is_mapped() && notes.is_sensitive() && vim.is_mapped(),
+        "new note opened in the existing editor handoff view",
+    );
+    let recorded = store.documents(space, None).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, file);
+    let bytes = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        jwm_knowledge::markdown::document_id(&bytes)
+            .unwrap()
+            .as_deref(),
+        Some(recorded[0].id.as_str())
+    );
+    let cancel = Cancellation::default();
+    let displayed = text_workspace::open_text(&mut store, space, &recorded[0].id, &cancel).unwrap();
+    assert_eq!(
+        text_workspace::prepare_notes_launch(&store, &displayed, &cancel)
+            .unwrap()
+            .file,
+        file
+    );
+    assert!(documents.row_at_index(0).is_some());
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_text_knowledge_hands_off_verified_notes_member() {
+    use std::{
+        ffi::OsString,
+        os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::PermissionsExt,
+        },
+    };
+
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    assert!(matches!(
+        std::env::var("GDK_BACKEND").as_deref(),
+        Ok("x11" | "wayland")
+    ));
+    gtk::init().unwrap();
+    let fixture = isolated.join(format!("jwm-editor-acceptance-{}", std::process::id()));
+    let source = fixture.join("notebook");
+    fs::create_dir_all(&source).unwrap();
+    let name = OsString::from_vec(b"--- raw%\x80.md".to_vec());
+    let file = source.join(&name);
+    let original = "# Original\n\nRead this exact revision.\n";
+    fs::write(&file, original).unwrap();
+    let program = fixture.join("jwm-notes");
+    let receipt = fixture.join("receipt");
+    fs::write(
+        &program,
+        r#"#!/usr/bin/python3
+import os
+import sys
+
+values = sys.argv[1:] + [
+    os.environ.get("DISPLAY", ""),
+    os.environ.get("WAYLAND_DISPLAY", ""),
+    os.environ.get("WAYLAND_SOCKET", ""),
+    os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+]
+location = os.path.join(os.path.dirname(sys.argv[0]), "receipt")
+with open(location + ".new", "wb") as stream:
+    stream.write(b'\0'.join(map(os.fsencode, values)))
+os.rename(location + ".new", location)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    notes::TEST_NOTES_PROGRAM.with(|path| path.replace(Some(program)));
+
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Editor acceptance").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let registered = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new(&name),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let expected =
+        text_workspace::prepare_notes_launch(&store, &registered, &Cancellation::default())
+            .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.EditorHandoffAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let root = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let launch: gtk::Button = named("jwm-knowledge-edit-notes").downcast().unwrap();
+    let vim: gtk::Button = named("jwm-knowledge-edit-vim").downcast().unwrap();
+    let reread: gtk::Button = named("jwm-knowledge-reread-text").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let shown_text = || {
+        let buffer = reader.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+    };
+    let display = gtk::prelude::WidgetExt::display(&window);
+    let check_receipt = |expected: &text_workspace::NotesLaunch| {
+        let raw = fs::read(&receipt).unwrap();
+        let fields: Vec<_> = raw.split(|byte| *byte == 0).collect();
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[0], b"--notebook");
+        assert_eq!(fields[1], source.as_os_str().as_bytes());
+        assert_eq!(fields[2], b"--expect-member");
+        assert_eq!(fields[3], expected.verification.encode().as_bytes(),);
+        assert_eq!(fields[4], b"--");
+        assert_eq!(fields[5], file.as_os_str().as_bytes());
+        let expected_display = display.name();
+        if display.type_().name() == "GdkX11Display" {
+            assert_eq!(fields[6], expected_display.as_bytes());
+            assert!(fields[7].is_empty());
+        } else {
+            assert!(fields[6].is_empty());
+            assert_eq!(fields[7], expected_display.as_bytes());
+        }
+        assert!(fields[8].is_empty());
+        assert_eq!(
+            fields[9],
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                .unwrap_or_default()
+                .as_bytes()
+        );
+        fs::remove_file(&receipt).unwrap();
+    };
+
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || documents.row_at_index(0).is_some() && documents.is_sensitive(),
+        "registered note appears in the knowledge catalog",
+    );
+    assert!(!launch.is_mapped());
+    documents.select_row(documents.row_at_index(0).as_ref());
+    until(
+        || shown_text() == original && launch.is_mapped() && launch.is_sensitive(),
+        "reading the registered note enables both editor actions",
+    );
+    assert!(vim.is_mapped() && vim.is_sensitive());
+    launch.emit_clicked();
+    until(
+        || receipt.exists() && launch.is_sensitive(),
+        "Notes receives the raw, version-bound launch request",
+    );
+    check_receipt(&expected);
+
+    let revised = "# Edited\n\nLonger text in the current revision.\n";
+    fs::write(&file, revised).unwrap();
+    launch.emit_clicked();
+    until(
+        || status.text().contains("请重新打开资料后再编辑") && launch.is_sensitive(),
+        "an edited source cannot launch from the stale reader",
+    );
+    assert!(!receipt.exists());
+    assert_eq!(shown_text(), original);
+    reread.emit_clicked();
+    until(
+        || shown_text() == revised && launch.is_sensitive(),
+        "reread explicitly loads the current revision",
+    );
+    let current = text_workspace::open_text(
+        &mut store,
+        space,
+        registered.document_id(),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let latest =
+        text_workspace::prepare_notes_launch(&store, &current, &Cancellation::default()).unwrap();
+    assert_ne!(expected.verification.file, latest.verification.file);
+    launch.emit_clicked();
+    until(
+        || receipt.exists() && launch.is_sensitive(),
+        "Notes receives the reread version",
+    );
+    check_receipt(&latest);
+    window.destroy();
+    notes::TEST_NOTES_PROGRAM.with(|path| path.replace(None));
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    assert!(matches!(
+        std::env::var("GDK_BACKEND").as_deref(),
+        Ok("x11" | "wayland")
+    ));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source = isolated.join(format!(
+        "jwm-knowledge-native-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&source).unwrap();
+    let note = source.join("research.md");
+    let original = "# Research\n\n读到研究证据。\n";
+    fs::write(&note, original).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let root = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let button = |label| {
+        find(root, &|button: &gtk::Button| {
+            button.label().as_deref() == Some(label)
+        })
+        .unwrap()
+    };
+    let entry = |placeholder| {
+        find(root, &|entry: &gtk::Entry| {
+            entry.placeholder_text().as_deref() == Some(placeholder)
+        })
+        .unwrap()
+    };
+    let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let panel = named("jwm-files-knowledge");
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
+    let file_list = find(root, &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap();
+    let file_selection = file_list
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    until(
+        || file_selection.n_items() == 1 && file_list.is_mapped(),
+        "the source directory",
+    );
+    assert!(file_selection.select_item(0, true));
+
+    action("win.knowledge-add-root");
+    until(
+        || panel.is_mapped(),
+        "the source intake switches to Knowledge",
+    );
+    let space_name = format!("Research {nonce}");
+    entry("新空间名称").set_text(&space_name);
+    // The operation is available after the initial catalog read completes.
+    until(
+        || {
+            button("新建空间").emit_clicked();
+            add.is_sensitive()
+        },
+        "created space",
+    );
+    add.emit_clicked();
+    until(
+        || status.text().as_str() == "已加入来源目录。" && !add.is_visible(),
+        "attached source root",
+    );
+    let collection_name = "Evidence";
+    entry("新集合名称").set_text(collection_name);
+    button("新建集合").emit_clicked();
+    until(
+        || collections.active_text().as_deref() == Some(collection_name),
+        "created collection",
+    );
+
+    action("win.rename");
+    action("win.move-to-home-trash");
+    action("win.new-folder");
+    assert_eq!(
+        app.windows().len(),
+        1,
+        "file actions must leave the hidden selection alone"
+    );
+    action("win.files-mode");
+    until(
+        || file_list.is_mapped() && !panel.is_mapped(),
+        "file view restoration",
+    );
+    assert!(file_selection.is_selected(0));
+    action("win.knowledge-add-file");
+    until(
+        || panel.is_mapped() && add.is_visible() && add.is_sensitive(),
+        "file intake",
+    );
+    add.emit_clicked();
+    let body = || {
+        let buffer = reader.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    until(
+        || body() == original,
+        "registered text visible in the selected collection",
+    );
+    let quote = "研究证据";
+    let start = original[..original.find(quote).unwrap()].chars().count() as i32;
+    let buffer = reader.buffer();
+    buffer.select_range(
+        &buffer.iter_at_offset(start),
+        &buffer.iter_at_offset(start + 4),
+    );
+    entry("摘录评论（可选）").set_text("source note");
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    assert!(save.is_sensitive());
+    save.emit_clicked();
+    until(|| excerpts.row_at_index(0).is_some(), "saved excerpt");
+    {
+        let store = Store::from_environment().unwrap();
+        let space = store
+            .spaces()
+            .unwrap()
+            .into_iter()
+            .find(|(_, name)| name == &space_name)
+            .unwrap()
+            .0;
+        let collection = store
+            .collections(space)
+            .unwrap()
+            .into_iter()
+            .find(|(_, name)| name == collection_name)
+            .unwrap()
+            .0;
+        let documents = store.documents(space, Some(collection)).unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].path, note);
+        let saved = store.excerpts(space, &documents[0].id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].anchor.quote(), quote);
+        assert_eq!(saved[0].comment, "source note");
+    }
+
+    action("win.new-tab");
+    until(
+        || file_list.is_mapped() && !panel.is_mapped(),
+        "new tab uses file mode",
+    );
+    action("win.previous-tab");
+    until(
+        || panel.is_mapped() && excerpts.row_at_index(0).is_some(),
+        "original tab retains its Knowledge view",
+    );
+
+    let reopen =
+        || excerpts.emit_by_name::<()>("row-activated", &[&excerpts.row_at_index(0).unwrap()]);
+    reopen();
+    until(
+        || status.text().as_str() == "已定位摘录原文。",
+        "reopened on the captured version",
+    );
+    let edited = format!("新的导言。\n\n{original}");
+    fs::write(&note, &edited).unwrap();
+    reopen();
+    until(
+        || status.text().as_str() == "来源已更新，已重新定位摘录。",
+        "relocated on the updated version",
+    );
+    assert_eq!(body(), edited);
+    let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+    let character = edited[..edited.find(quote).unwrap()].chars().count() as i32;
+    let start = buffer.iter_at_offset(character);
+    let end = buffer.iter_at_offset(character + quote.chars().count() as i32);
+    assert!(start.starts_tag(Some(&tag)));
+    assert!(end.ends_tag(Some(&tag)));
+    assert_eq!(buffer.text(&start, &end, false).as_str(), quote);
+
+    fs::rename(&note, source.join("previous.md")).unwrap();
+    fs::write(&note, "研究证据 in a different file").unwrap();
+    reopen();
+    until(
+        || status.text().as_str() == "来源已被替换。",
+        "same-path replacement blocked",
+    );
+    assert!(body().is_empty());
+    assert!(excerpts.row_at_index(0).is_some());
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data/state directories"]
+fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
+    let private_dir = |variable| {
+        let path = std::env::var_os(variable).map(PathBuf::from).unwrap();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "run with a private temporary {variable}"
+        );
+        path
+    };
+    let isolated = private_dir("XDG_DATA_HOME");
+    private_dir("XDG_STATE_HOME");
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source = isolated.join(format!("jwm-knowledge-query-{nonce}"));
+    let other = isolated.join(format!("jwm-knowledge-distinct-{nonce}"));
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let note = source.join("research.md");
+    let original = "# Active Research\n\n<!-- jwm-tags: Engineering -->\n\n读到研究证据。\n";
+    let query = "研究证据";
+    fs::write(&note, original).unwrap();
+    let code = source.join("player.rs");
+    fs::write(&code, "const POSITION: &str = \"playlist-pos\";\n").unwrap();
+    let log = source.join("ci.log");
+    let failure = "链接失败";
+    let tail = "build detail\n".repeat(6_000);
+    let log_text = format!("Building player\n{failure}\n{tail}");
+    fs::write(&log, &log_text).unwrap();
+    fs::write(other.join("secret.txt"), "Other space contains 研究证据.\n").unwrap();
+    let space_name = format!("A Research {nonce}");
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space(&space_name).unwrap();
+    let evidence = store.create_collection(space, "Evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let unrelated = store.create_space(&format!("Z Other {nonce}")).unwrap();
+    text_workspace::attach_root(&mut store, unrelated, &other).unwrap();
+    let index = jwm_knowledge::text_index::TextIndex::from_environment().unwrap();
+    index
+        .rebuild(
+            &store,
+            unrelated,
+            &store.roots(unrelated).unwrap()[0],
+            &Cancellation::default(),
+        )
+        .unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeSearchAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let panel = named("jwm-files-knowledge");
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let entry: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
+    let summary: gtk::Label = named("jwm-knowledge-search-summary").downcast().unwrap();
+    let index_status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    let results: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    let collect: gtk::Button = named("jwm-knowledge-search-collect").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let body = || {
+        let buffer = reader.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+
+    action("win.knowledge");
+    until(
+        || spaces.active_text().as_deref() == Some(space_name.as_str()),
+        "the research space",
+    );
+    entry.set_text(query);
+    until(|| submit.is_sensitive(), "search available");
+    entry.grab_focus();
+    entry.emit_activate();
+    until(
+        || summary.text().contains("尚未索引"),
+        "unindexed sources explained",
+    );
+    assert!(results.row_at_index(0).is_none());
+    assert!(
+        gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&entry))
+    );
+    assert!(
+        !rebuild.is_sensitive(),
+        "rebuilding requires an explicit source"
+    );
+
+    collections.set_active(Some(1));
+    until(
+        || roots.is_sensitive() && submit.is_sensitive(),
+        "selected collection",
+    );
+    roots.set_active(Some(1));
+    until(
+        || rebuild.is_sensitive(),
+        "selected source is ready to index",
+    );
+    rebuild.emit_clicked();
+    until(
+        || results.row_at_index(0).is_some() && submit.is_sensitive(),
+        "source indexed and current query rerun",
+    );
+    assert!(index_status.text().contains("已索引 3 项"));
+    assert!(summary.text().contains("64 KiB"));
+    assert!(
+        results.row_at_index(1).is_none(),
+        "the other space was already indexed but stays out of scope"
+    );
+    entry.set_text("superseded query");
+    entry.emit_activate();
+    entry.set_text(query);
+    entry.emit_activate();
+    until(
+        || summary.text().starts_with("1 个命中") && results.row_at_index(0).is_some(),
+        "latest query wins after a rapid edit",
+    );
+    results.select_row(results.row_at_index(0).as_ref());
+    assert!(collect.is_sensitive());
+    assert!(
+        store.documents(space, Some(evidence)).unwrap().is_empty(),
+        "selection alone does not collect"
+    );
+
+    let edited = format!("{original}\n新版本。\n");
+    fs::write(&note, &edited).unwrap();
+    collect.emit_clicked();
+    until(
+        || status.text().contains("命中已过期"),
+        "stale search hit refused",
+    );
+    assert!(body().is_empty());
+    assert!(store.documents(space, None).unwrap().is_empty());
+
+    let replaced_row = results.row_at_index(0);
+    rebuild.emit_clicked();
+    until(
+        || {
+            results
+                .row_at_index(0)
+                .is_some_and(|row| Some(row) != replaced_row)
+                && submit.is_sensitive()
+        },
+        "updated source indexed",
+    );
+    results.select_row(results.row_at_index(0).as_ref());
+    collect.emit_clicked();
+    until(
+        || body() == edited && status.text().as_str() == "已收藏并打开原文。",
+        "exact hit registered and opened",
+    );
+    let docs = store.documents(space, Some(evidence)).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].path, note);
+
+    action("win.new-tab");
+    until(|| !panel.is_mapped(), "new tab is a file tab");
+    action("win.knowledge");
+    until(
+        || panel.is_mapped() && entry.text().is_empty(),
+        "new tab has independent query",
+    );
+    action("win.previous-tab");
+    until(
+        || panel.is_mapped() && entry.text().as_str() == query && results.row_at_index(0).is_some(),
+        "switching back restores the query",
+    );
+
+    let select_result = |query: &str, path: &std::path::Path| {
+        until(
+            || submit.is_sensitive(),
+            "search is ready for the next filter",
+        );
+        entry.set_text(query);
+        entry.emit_activate();
+        let expected = display_path(path);
+        until(
+            || {
+                results
+                    .row_at_index(0)
+                    .is_some_and(|row| row.tooltip_text().as_deref() == Some(expected.as_str()))
+            },
+            &format!("filtered result shows {expected} for {query}"),
+        );
+        assert!(results.row_at_index(1).is_none());
+        results.select_row(results.row_at_index(0).as_ref());
+    };
+    let selection = || {
+        let buffer = reader.buffer();
+        buffer
+            .selection_bounds()
+            .map(|(start, end)| buffer.text(&start, &end, false))
+    };
+    select_result(r#"type:code "playlist-pos""#, &code);
+    collect.emit_clicked();
+    until(
+        || selection().as_deref() == Some("playlist-pos"),
+        "code hit highlights the original token",
+    );
+    assert!(!reader.is_editable() && reader.is_monospace());
+    assert!(!named("jwm-knowledge-edit-notes").is_visible());
+
+    select_result("type:log 链接失败", &log);
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("正文前缀 64 KiB")
+        })
+        .is_some()
+    );
+    collect.emit_clicked();
+    until(
+        || body() == log_text && selection().as_deref() == Some(failure),
+        "CI text is opened and the original Chinese match is selected",
+    );
+    assert!(!named("jwm-knowledge-edit-vim").is_visible());
+    let capture: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    until(|| capture.is_sensitive(), "log evidence can be saved");
+    capture.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some(),
+        "saved log evidence is visible",
+    );
+    let docs = store.documents(space, Some(evidence)).unwrap();
+    let saved = docs.iter().find(|doc| doc.path == log).unwrap();
+    let excerpts = store.excerpts(space, &saved.id).unwrap();
+    assert_eq!(excerpts[0].anchor.quote(), failure);
+    select_result(
+        "type:log collection:Evidence status:unread has:annotation",
+        &log,
+    );
+    let details: gtk::Button = named("jwm-knowledge-document-metadata").downcast().unwrap();
+    until(
+        || details.is_sensitive(),
+        "saved source metadata is available",
+    );
+    details.emit_clicked();
+    let metadata_window = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+            .find(|window| window.widget_name() == "jwm-knowledge-metadata-dialog")
+    };
+    until(|| metadata_window().is_some(), "metadata editor opens");
+    let editor = metadata_window().unwrap();
+    let control = |name| {
+        find(editor.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let tags: gtk::Entry = control("jwm-knowledge-metadata-tags").downcast().unwrap();
+    tags.set_text("Engineering, 编译");
+    let save_tags: gtk::Button = control("jwm-knowledge-metadata-save-tags")
+        .downcast()
+        .unwrap();
+    save_tags.emit_clicked();
+    let feedback: gtk::Label = control("jwm-knowledge-metadata-status").downcast().unwrap();
+    until(
+        || feedback.text() == "已保存标签。" && submit.is_sensitive(),
+        "tag save refreshes the source",
+    );
+    let states: gtk::ComboBoxText = control("jwm-knowledge-metadata-reading-state")
+        .downcast()
+        .unwrap();
+    states.set_active(Some(1));
+    let save_reading: gtk::Button = control("jwm-knowledge-metadata-save-reading")
+        .downcast()
+        .unwrap();
+    save_reading.emit_clicked();
+    until(
+        || feedback.text() == "已保存阅读状态。",
+        "reading state is saved",
+    );
+    editor.close();
+    assert_eq!(
+        store.document_tags(space, &saved.id).unwrap(),
+        ["engineering", "编译"]
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_text);
+    select_result("type:log tag:ENGINEERING tag:编译 status:reading", &log);
+    select_result("编译", &log);
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("命中 标签")
+        })
+        .is_some()
+    );
+    select_result("type:note tag:Engineering 研究证据", &note);
+    select_result(r#"type:note "Active Research""#, &note);
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("命中 标题") && label.text().contains("正文已索引全文")
+        })
+        .is_some()
+    );
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data/state directories"]
+fn native_saved_search_lists_scoped_offline_evidence_and_explains_the_match() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let source = data.join(format!("jwm-saved-source-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let path = source.join("offline.md");
+    let quote = "复查 Rust crate::Case 的技术边界";
+    fs::write(&path, quote).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Saved evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let open = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        std::path::Path::new("offline.md"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let saved = text_workspace::capture_selection(
+        &mut store,
+        space,
+        &open,
+        CaptureSelection {
+            request_id: "19283746556473829192837465564738",
+            range: 0..quote.len(),
+            comment: " 已完成台架核对 ",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.anchor.quote(), quote);
+    fs::rename(&source, source.with_extension("offline")).unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SavedSearchAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &data,
+        &data,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let entry: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    until(
+        || named("jwm-files-knowledge").is_mapped(),
+        "Knowledge is visible",
+    );
+    entry.set_text(r#""crate::Case" 台架核对 has:annotation"#);
+    until(
+        || submit.is_sensitive(),
+        "offline workspace can still search",
+    );
+    entry.emit_activate();
+    let results: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || results.row_at_index(0).is_some(),
+        "saved evidence is searchable without the source",
+    );
+    let result = results.row_at_index(0).unwrap();
+    assert!(
+        find(result.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("命中引文和评论")
+        })
+        .is_some()
+    );
+    results.select_row(Some(&result));
+    let open: gtk::Button = named("jwm-knowledge-search-collect").downcast().unwrap();
+    assert_eq!(open.label().as_deref(), Some("打开摘录原文"));
+    open.emit_clicked();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    until(
+        || excerpts.row_at_index(0).is_some() && status.text().contains("暂不可用"),
+        "opening the offline source keeps its saved evidence visible",
+    );
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_inbox_filters_references_and_smart_collections_rerun_searches() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-smart-collection-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let unread = "a-unread.md";
+    let organized = "b-organized.md";
+    fs::write(source.join(unread), "Unread evidence").unwrap();
+    fs::write(source.join(organized), "Organized evidence").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Smart collection evidence").unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let cancel = Cancellation::default();
+    for relative in [unread, organized] {
+        let opened =
+            text_workspace::register_text(&mut store, space, &source, Path::new(relative), &cancel)
+                .unwrap();
+        if relative == organized {
+            store
+                .set_reading_state(space, opened.document_id(), ReadingState::Organized)
+                .unwrap();
+        }
+    }
+    jwm_knowledge::text_index::TextIndex::from_environment()
+        .unwrap()
+        .rebuild(&store, space, &store.roots(space).unwrap()[0], &cancel)
+        .unwrap();
+    drop(store);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SmartCollectionsAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let row_has = |list: &gtk::ListBox, name: &str| {
+        list.row_at_index(0).is_some_and(|row| {
+            find(row.upcast_ref(), &|label: &gtk::Label| {
+                label.text().contains(name)
+            })
+            .is_some()
+        })
+    };
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let inbox: gtk::ToggleButton = named("jwm-knowledge-inbox").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || inbox.is_sensitive() && documents.row_at_index(1).is_some(),
+        "all references are visible",
+    );
+    inbox.set_active(true);
+    until(
+        || row_has(&documents, unread) && documents.row_at_index(1).is_none(),
+        "the inbox shows the unread reference",
+    );
+
+    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-smart-save").downcast().unwrap();
+    let picker: gtk::ComboBoxText = named("jwm-knowledge-smart-collections").downcast().unwrap();
+    let open: gtk::Button = named("jwm-knowledge-smart-open").downcast().unwrap();
+    let remove: gtk::Button = named("jwm-knowledge-smart-remove").downcast().unwrap();
+    query.set_text("status:organized");
+    save.emit_clicked();
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .find_map(|widget| {
+            (widget.widget_name() == "jwm-knowledge-smart-dialog")
+                .then(|| widget.downcast::<gtk::Dialog>().unwrap())
+        })
+        .unwrap();
+    let name = find(dialog.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-smart-name"
+    })
+    .unwrap();
+    name.set_text("已整理的资料");
+    dialog.response(gtk::ResponseType::Accept);
+    until(
+        || open.is_sensitive() && picker.active_id().as_deref() == Some("已整理的资料"),
+        "the saved query is selected",
+    );
+
+    query.set_text("unrelated text");
+    open.emit_clicked();
+    let results: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || row_has(&results, organized) && remove.is_sensitive(),
+        "the smart collection reruns its saved filter",
+    );
+    assert!(!inbox.is_active());
+    assert_eq!(query.text(), "status:organized");
+    assert!(results.row_at_index(1).is_none());
+    remove.emit_clicked();
+    until(
+        || picker.active_id().is_none() && !open.is_sensitive(),
+        "the saved query was removed",
+    );
+    assert!(row_has(&results, organized));
+    assert_eq!(
+        fs::read_to_string(source.join(organized)).unwrap(),
+        "Organized evidence"
+    );
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires Poppler and an isolated native display and XDG data directory"]
+fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
+    const FIXTURE: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
+    let isolated = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap();
+    assert!(
+        isolated.starts_with(std::env::temp_dir()),
+        "run with a private temporary XDG_DATA_HOME"
+    );
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source = isolated.join(format!("jwm-knowledge-pdf-{nonce}"));
+    fs::create_dir_all(&source).unwrap();
+    let path = source.join("Reference.PDF");
+    fs::write(&path, FIXTURE).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store
+        .create_space(&format!("PDF Research {nonce}"))
+        .unwrap();
+    text_workspace::attach_root(&mut store, space, &source).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgePdfAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let panel = named("jwm-files-knowledge");
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let page_label: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let previous: gtk::Button = named("jwm-knowledge-pdf-previous").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let find_text: gtk::Entry = named("jwm-knowledge-pdf-find").downcast().unwrap();
+    let no_text: gtk::Label = named("jwm-knowledge-pdf-no-text").downcast().unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let comment = find(widget, &|entry: &gtk::Entry| {
+        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
+    })
+    .unwrap();
+    let file_list = find(widget, &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap();
+    let file_selection = file_list
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap();
+    let directory_title = crate::browser_title(source.as_os_str());
+    until(
+        || {
+            file_selection.n_items() == 1
+                && window.title().as_deref() == Some(directory_title.as_str())
+        },
+        "PDF file listed in Files",
+    );
+    assert!(file_selection.select_item(0, true));
+    action("win.knowledge-add-file");
+    until(
+        || panel.is_mapped() && add.is_visible() && add.is_sensitive(),
+        "PDF collected through its native file selection",
+    );
+    add.emit_clicked();
+    let page = || page_label.text().to_string();
+    let read = |view: &gtk::TextView| {
+        let buffer = view.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    };
+    until(
+        || page() == "1 / 3" && picture.paintable().is_some() && next.is_sensitive(),
+        "rendered first PDF page",
+    );
+    assert!(pdf_panel.is_mapped());
+    let original = read(&pdf_text);
+    let quote = "Café evidence";
+    assert!(original.contains(quote));
+    assert!(!original.contains("Outside the crop"));
+    assert!(!previous.is_sensitive());
+    let check_tag = |text: &str, phrase: &str| {
+        let buffer = pdf_text.buffer();
+        let start = text[..text.find(phrase).unwrap()].chars().count() as i32;
+        let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+        assert!(buffer.iter_at_offset(start).starts_tag(Some(&tag)));
+        assert!(
+            buffer
+                .iter_at_offset(start + phrase.chars().count() as i32)
+                .ends_tag(Some(&tag))
+        );
+    };
+    find_text.set_text("Café");
+    find_text.emit_activate();
+    assert_eq!(status.text().as_str(), "已定位本页匹配文本。");
+    check_tag(&original, "Café");
+
+    let buffer = pdf_text.buffer();
+    let start = original[..original.find(quote).unwrap()].chars().count() as i32;
+    buffer.select_range(
+        &buffer.iter_at_offset(start),
+        &buffer.iter_at_offset(start + quote.chars().count() as i32),
+    );
+    comment.set_text("Exact PDF evidence");
+    assert!(save.is_sensitive());
+    save.emit_clicked();
+    until(
+        || excerpts.row_at_index(0).is_some() && next.is_sensitive(),
+        "PDF excerpt saved",
+    );
+    let saved = store.documents(space, None).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].path, path);
+    let saved_excerpts = store.pdf_excerpts(space, &saved[0].id).unwrap();
+    assert_eq!(saved_excerpts.len(), 1);
+    assert_eq!(saved_excerpts[0].anchor.quote(), quote);
+    assert_eq!(saved_excerpts[0].anchor.page_index(), 0);
+    assert_eq!(saved_excerpts[0].anchor.rectangles().len(), 2);
+    assert_eq!(saved_excerpts[0].comment, "Exact PDF evidence");
+
+    next.emit_clicked();
+    until(
+        || page() == "2 / 3" && next.is_sensitive(),
+        "rotated PDF page",
+    );
+    assert_eq!(read(&pdf_text), "Rotated evidence");
+    action("win.new-tab");
+    until(
+        || !panel.is_mapped(),
+        "new file tab preserves independent mode",
+    );
+    action("win.previous-tab");
+    until(
+        || page() == "2 / 3" && next.is_sensitive(),
+        "tab restores PDF page",
+    );
+    next.emit_clicked();
+    until(
+        || page() == "3 / 3" && no_text.is_visible(),
+        "image-only PDF page",
+    );
+    assert!(picture.paintable().is_some());
+    assert!(!find_text.is_sensitive());
+    assert!(!save.is_sensitive());
+    assert!(!next.is_sensitive());
+
+    let reopen =
+        || excerpts.emit_by_name::<()>("row-activated", &[&excerpts.row_at_index(0).unwrap()]);
+    reopen();
+    until(
+        || page() == "1 / 3" && status.text().as_str() == "已定位 PDF 摘录原文。",
+        "exact PDF excerpt reopened",
+    );
+    check_tag(&original, quote);
+    let mut revision = FIXTURE.to_vec();
+    let old_order = b"/Kids [ 3 0 R 7 0 R 9 0 R ]";
+    let new_order = b"/Kids [ 7 0 R 3 0 R 9 0 R ]";
+    let offset = revision
+        .windows(old_order.len())
+        .position(|window| window == old_order)
+        .unwrap();
+    revision[offset..offset + old_order.len()].copy_from_slice(new_order);
+    fs::write(&path, &revision).unwrap();
+    next.emit_clicked();
+    until(
+        || status.text().contains("PDF 版本或来源授权已变化"),
+        "turning pages refuses a changed revision",
+    );
+    assert!(picture.paintable().is_none());
+    reopen();
+    until(
+        || page() == "2 / 3" && status.text().as_str() == "PDF 已更新，已重新定位摘录。",
+        "verified excerpt moves to its current PDF page",
+    );
+    check_tag(&read(&pdf_text), quote);
+    assert_eq!(
+        store.pdf_excerpts(space, &saved[0].id).unwrap(),
+        saved_excerpts
+    );
+
+    fs::rename(&path, source.join("archived.pdf")).unwrap();
+    fs::write(&path, &revision).unwrap();
+    reopen();
+    until(
+        || status.text().as_str() == "来源已被替换。",
+        "same-path PDF replacement refused",
+    );
+    assert!(picture.paintable().is_none());
+    assert!(read(&pdf_text).is_empty());
+    assert!(excerpts.row_at_index(0).is_some());
+
+    let plain = "Text reader stays available after PDFs.";
+    fs::write(source.join("plain.txt"), plain).unwrap();
+    text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("plain.txt"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    action("win.knowledge-refresh");
+    until(
+        || documents.row_at_index(1).is_some() && documents.is_sensitive(),
+        "catalog refreshed with plain text",
+    );
+    documents.select_row(documents.row_at_index(1).as_ref());
+    until(
+        || read(&reader) == plain && !pdf_panel.is_mapped(),
+        "plain text reader restored",
+    );
+    window.destroy();
+}

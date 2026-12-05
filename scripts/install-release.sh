@@ -125,6 +125,7 @@ valid_stable_path() {
         usr/local/bin/jwm-notes|\
         usr/local/bin/jwm-image-viewer|\
         usr/local/bin/jwm-files|\
+        usr/local/bin/jwm-contentd|\
         usr/local/bin/jwm-files-default|\
         usr/local/bin/jwm-shell|\
         usr/local/bin/jwm-toggle-sidebar-mode|\

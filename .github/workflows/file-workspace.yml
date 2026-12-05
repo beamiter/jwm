@@ -19,6 +19,7 @@ on:
       - 'scripts/ci-install-deps.sh'
       - 'crates/jwm_content_core/**'
       - 'crates/jwm_content_image/**'
+      - 'crates/jwm_content_index/**'
       - 'crates/jwm_apps/src/viewer.rs'
       - 'crates/jwm_apps/src/viewer/**'
       - 'crates/jwm_apps/Cargo.toml'
@@ -30,6 +31,8 @@ on:
       - 'scripts/test-files-terminal-wayland.py'
       - 'scripts/test-shared-image-disk-cache.py'
       - 'crates/jwm_markdown/**'
+      - 'crates/jwm_knowledge/**'
+      - 'crates/jwm_pdf/**'
   push:
     branches: [master, ci/rust-preflight]
     # Both integration refs require a receipt for every candidate SHA.
@@ -77,8 +80,8 @@ jobs:
         with:
           toolchain: '1.92.0'
           components: rustfmt, clippy
-      - name: Install the native JPEG development library
-        run: bash scripts/ci-install-deps.sh libjpeg-dev
+      - name: Install image and PDF worker dependencies
+        run: bash scripts/ci-install-deps.sh libjpeg-dev poppler-utils qpdf
       - name: Exercise the shared bounded image decoder and cache
         run: |
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
@@ -101,6 +104,26 @@ jobs:
         run: |
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_index
           cargo test --locked
+
+      - name: Check scoped content indexing and knowledge sources
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
+            extract::pdf::tests::retains_canonical_pages_and_accounts_for_textless_and_bounded_prefixes -- --exact --ignored
+          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
+            --test research groups_pdf_page_matches_and_reports_unavailable_body_extraction -- --exact --ignored
+          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge \
+            --test pages reads_embedded_page_labels_from_the_pinned_pdf -- --exact --ignored
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
+            pdf_workspace::tests::collects_renders_captures_and_reopens_a_verified_pdf -- --exact --ignored
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
+            store::source_move::tests::moved_pdf_with_identical_bytes_uses_the_captured_physical_page -- --exact --ignored
+          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
+            text_index::tests::backlinks_follow_saved_pdf_citations_when_the_source_is_offline -- --exact --ignored
 
       - name: Check the isolated durable operation service
         working-directory: crates/jwm_file_ops
@@ -149,7 +172,7 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_markdown
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf
       - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
         run: |
@@ -169,6 +192,10 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
           cargo test --locked
           cargo build --locked
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked --test content_service files_starts_contentd_and_indexing_survives_files_exit -- --exact --ignored --nocapture
+          dbus-run-session -- python3 tests/knowledge-anchor-scope.py "$PWD/target/debug/jwm-files"
           xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             bash tests/x11-smoke.sh "$PWD/target/debug/jwm-files"
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
@@ -177,6 +204,32 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+          for test in knowledge_ui::tests::native_web_links_save_in_current_space_and_open_only_on_request \
+                      knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
+                      knowledge_ui::tests::native_markdown_reader_navigates_headings_and_finds_original_text \
+                      knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
+                      knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
+                      knowledge_ui::tests::native_image_knowledge_captures_oriented_region_and_reopens_a_citation \
+                      knowledge_ui::tests::native_text_knowledge_hands_off_verified_notes_member \
+                      knowledge_ui::tests::native_knowledge_creates_and_hands_off_a_markdown_note \
+                      knowledge_ui::tests::native_saved_excerpts_copy_exact_quote_and_durable_source \
+                      knowledge_ui::tests::native_contextual_backlinks_verify_and_highlight_citing_note \
+                      knowledge_ui::tests::native_inbox_filters_references_and_smart_collections_rerun_searches \
+                      knowledge_ui::tests::native_anchor_window_reopens_exact_text_and_pdf_without_fallback \
+                      knowledge_ui::tests::layout_tests::native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize \
+                      knowledge_ui::tests::organize_tests::native_virtual_removals_keep_originals_and_scope_excerpt_links \
+                      rename_batch_acceptance::native_knowledge_follows_single_rename_and_same_mount_cut_paste \
+                      knowledge_ui::search::tests::native_knowledge_search_retains_a_page_until_explicit_refresh \
+                      knowledge_ui::search::tests::native_knowledge_restarts_a_queued_index_refresh \
+                      knowledge_ui::search::tests::native_knowledge_follows_watched_edits_and_reconciles_a_window_gap \
+                      knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page; do
+            knowledge_root=$(mktemp -d)
+            XDG_DATA_HOME="$knowledge_root/data" XDG_STATE_HOME="$knowledge_root/state" \
+              XDG_CONFIG_HOME="$knowledge_root/config" XDG_CACHE_HOME="$knowledge_root/cache" \
+              GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked "$test" -- --exact --ignored --nocapture
+          done
       - name: Verify ordinary X11 launches share the browser on the same display
         working-directory: crates/jwm_files
         timeout-minutes: 2

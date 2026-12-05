@@ -1,21 +1,25 @@
 pub use jwm_content_mermaid::worker_entry as mermaid_worker_entry;
 #[path = "notes_attachments.rs"]
 mod attachments;
-#[path = "notes_blocks.rs"]
-mod blocks;
 #[path = "notes_history.rs"]
 mod history;
 #[path = "notes_knowledge.rs"]
-mod knowledge;
+mod knowledge_index;
 #[path = "notes_productivity.rs"]
 mod productivity;
+pub(crate) use productivity::EvidenceTemplate;
 #[path = "notes_search.rs"]
 mod search;
 #[path = "notes_storage.rs"]
 mod storage;
-use crate::{editor::Editor, note_title};
+use crate::{
+    editor::Editor,
+    note_title,
+    notes_scope::{NotebookScope, descriptor_path},
+};
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
+use jwm_knowledge::{blocks, markdown as knowledge};
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -338,6 +342,7 @@ fn recovery_name(path: &Path, index: usize) -> Result<std::ffi::OsString, String
 fn publish_recovery(
     source: &Path,
     encoded: &[u8],
+    pinned_parent: Option<&std::fs::File>,
     reserved: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
     use std::{
@@ -348,6 +353,7 @@ fn publish_recovery(
     };
 
     let parent = source.parent().ok_or("无法找到原文件的目录。")?;
+    let destination = pinned_parent.map_or_else(|| parent.to_path_buf(), descriptor_path);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| error.to_string())?
@@ -361,7 +367,7 @@ fn publish_recovery(
     }
     let mut staging = None;
     for i in 0..16 {
-        let path = parent.join(format!(".jwm-notes-{}-{stamp}-{i}", std::process::id()));
+        let path = destination.join(format!(".jwm-notes-{}-{stamp}-{i}", std::process::id()));
         match DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => {
                 staging = Some(Staging(path));
@@ -385,13 +391,14 @@ fn publish_recovery(
     drop(file);
 
     for index in 1..=64 {
-        let path = parent.join(recovery_name(source, index)?);
+        let name = recovery_name(source, index)?;
+        let path = parent.join(&name);
         if reserved(&path) {
             continue;
         }
         // Publish only complete bytes. Never replace a file or follow a
         // symlink occupying a candidate name, even if it appeared mid-save.
-        match fs::hard_link(&draft, &path) {
+        match fs::hard_link(&draft, destination.join(name)) {
             Ok(()) => {
                 // Remove the staging name before the caller records ctime.
                 drop(staging);
@@ -480,6 +487,14 @@ enum KnowledgeAction {
     Follow { id: String, block: Option<String> },
     Backlinks(String),
 }
+impl KnowledgeAction {
+    fn lookup(&self) -> (&str, bool) {
+        match self {
+            Self::Copy { id, .. } | Self::Follow { id, .. } => (id, false),
+            Self::Backlinks(id) => (id, true),
+        }
+    }
+}
 struct KnowledgeRequest {
     action: KnowledgeAction,
     source: PathBuf,
@@ -489,7 +504,7 @@ struct KnowledgeRequest {
 }
 struct KnowledgeWorker {
     request: KnowledgeRequest,
-    result: Receiver<Result<knowledge::Index, String>>,
+    result: Receiver<Result<knowledge_index::Index, String>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -578,6 +593,7 @@ impl HistoryView {
 }
 
 pub(crate) struct Notes {
+    notebook: Option<NotebookScope>,
     pub document: Option<TextFile>,
     history_scope: Option<(PathBuf, (u64, u64))>,
     pub editor: Editor,
@@ -616,6 +632,27 @@ pub(crate) struct Notes {
 
 impl Notes {
     pub fn new(path: Option<PathBuf>) -> Result<Self, String> {
+        Self::new_in(path, None, None)
+    }
+
+    pub(crate) fn new_scoped(
+        scope: NotebookScope,
+        path: Option<PathBuf>,
+        expected: Option<[u8; 56]>,
+    ) -> Result<Self, String> {
+        scope.verify()?;
+        Self::new_in(path, Some(scope), expected)
+    }
+
+    fn new_in(
+        path: Option<PathBuf>,
+        notebook: Option<NotebookScope>,
+        expected: Option<[u8; 56]>,
+    ) -> Result<Self, String> {
+        let directory = notebook.as_ref().map_or_else(
+            || glib::user_data_dir().join("jwm/notes"),
+            |scope| scope.root().to_path_buf(),
+        );
         let mut this = Self {
             document: None,
             history_scope: None,
@@ -623,7 +660,7 @@ impl Notes {
             preview: crate::preview::Preview::default(),
             search: Editor::default(),
             find: crate::find::Find::default(),
-            directory: glib::user_data_dir().join("jwm/notes"),
+            directory,
             rows: vec![],
             row_versions: HashMap::new(),
             row_scope: None,
@@ -643,7 +680,8 @@ impl Notes {
             knowledge_clipboard: None,
             knowledge_focus: None,
             backlinks_target: None,
-            managed: path.is_none(),
+            managed: notebook.is_some() || path.is_none(),
+            notebook,
             dirty: false,
             due: None,
             status: "自动保存已开启 · Ctrl+N 新建 · Ctrl+F 搜索".into(),
@@ -652,23 +690,77 @@ impl Notes {
             refreshes: 0,
         };
         if let Some(path) = path {
-            this.load(path)?;
+            if let Some(scope) = &this.notebook {
+                let (document, text) = Self::load_scoped_member(scope, &path, expected)?;
+                this.adopt_document(document, text);
+                this.refresh();
+            } else {
+                this.load(path)?;
+            }
         } else {
             this.refresh();
-            let path = this
-                .rows
-                .first()
-                .map(|row| row.0.clone())
-                .map(Ok)
-                .unwrap_or_else(|| create_note(&this.directory))?;
-            this.load(path)?;
+            if let Some((path, _)) = this.rows.first() {
+                this.load(path.clone())?;
+            } else {
+                this.create_blank()?;
+            }
         }
         Ok(this)
     }
     pub fn load(&mut self, path: PathBuf) -> Result<(), String> {
-        let (document, text) = TextFile::load(gio::File::for_path(path))?;
+        let (document, text) = match &self.notebook {
+            Some(scope) => Self::load_scoped_member(scope, &path, None)?,
+            None => TextFile::load(gio::File::for_path(path))?,
+        };
         self.adopt_document(document, text);
         Ok(())
+    }
+
+    pub(crate) fn scoped_member_version(
+        scope: &NotebookScope,
+        path: &Path,
+    ) -> Result<FileVersion, String> {
+        let path = scope.member_path(path)?;
+        let file = search::open_scoped_member(scope, &path)?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if metadata.len() > MAX_TEXT_BYTES {
+            return Err("请选择不超过 8 MiB 的 UTF-8 文本文件。".into());
+        }
+        Ok(FileVersion::from(&metadata))
+    }
+
+    pub(crate) fn open_version(&self) -> Option<FileVersion> {
+        self.document.as_ref().map(|document| document.stamp)
+    }
+
+    fn document_version(&self, document: &TextFile) -> Result<FileVersion, String> {
+        match &self.notebook {
+            Some(scope) => {
+                let path = document.file.path().ok_or("没有打开的笔记。")?;
+                Self::scoped_member_version(scope, &path)
+            }
+            None => local_file_version(&document.file),
+        }
+    }
+
+    fn load_scoped_member(
+        scope: &NotebookScope,
+        path: &Path,
+        expected: Option<[u8; 56]>,
+    ) -> Result<(TextFile, String), String> {
+        let path = scope.member_path(path)?;
+        let file = search::open_scoped_member(scope, &path)?;
+        let version = FileVersion::from(&file.metadata().map_err(|error| error.to_string())?);
+        if expected.is_some_and(|expected| version.cache_key_bytes() != expected) {
+            return Err("笔记在启动期间已更改，请重新打开。".into());
+        }
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let (mut document, text) = TextFile::load(gio::File::for_path(pinned))?;
+        if document.stamp != version || Self::scoped_member_version(scope, &path)? != version {
+            return Err("笔记在读取期间已被更改或替换。".into());
+        }
+        document.file = gio::File::for_path(&path);
+        Ok((document, text))
     }
 
     fn adopt_document(&mut self, document: TextFile, text: String) {
@@ -680,6 +772,8 @@ impl Notes {
         self.backlinks_target = None;
         if !self.managed {
             self.history_scope = None;
+        } else if let Some(scope) = &self.notebook {
+            self.history_scope = Some((scope.root().to_path_buf(), scope.identity()));
         } else if let Some(path) = document.file.path() {
             let retained = self.history_scope.as_ref().is_some_and(|(root, identity)| {
                 path.starts_with(root)
@@ -816,7 +910,14 @@ impl Notes {
             .document
             .as_ref()
             .ok_or_else(|| SaveError::Other("没有可保存的文件。".into()))?;
-        if local_file_version(&document.file).map_err(SaveError::Other)? != document.stamp {
+        let version = self.document_version(document).map_err(|error| {
+            if self.notebook.is_some() {
+                SaveError::Conflict
+            } else {
+                SaveError::Other(error)
+            }
+        })?;
+        if version != document.stamp {
             return Err(SaveError::Conflict);
         }
         if self.managed {
@@ -840,11 +941,7 @@ impl Notes {
                 .capture(&primary, &legacy, &source.bytes, reason)
                 .map_err(SaveError::Other)?;
             // Pin the predecessor inode through the final publication guard.
-            let result = self
-                .document
-                .as_mut()
-                .expect("document")
-                .save_encoded(&encoded, sync_saved_note);
+            let result = self.save_managed_encoded(&encoded);
             drop(source.file);
             result?;
         } else {
@@ -856,6 +953,36 @@ impl Notes {
         self.dirty = false;
         self.status = "已保存".into();
         Ok(true)
+    }
+
+    fn save_managed_encoded(&mut self, encoded: &str) -> Result<(), SaveError> {
+        let document = self.document.as_mut().expect("document");
+        let Some(scope) = &self.notebook else {
+            return document.save_encoded(encoded, sync_saved_note);
+        };
+        let path = document.file.path().ok_or(SaveError::Conflict)?;
+        let name = path.file_name().ok_or(SaveError::Conflict)?;
+        let parent = scope
+            .member_parent(&path)
+            .map_err(|_| SaveError::Conflict)?;
+        let pinned = descriptor_path(&parent).join(name);
+        let metadata = std::fs::symlink_metadata(&pinned).map_err(|_| SaveError::Conflict)?;
+        if !metadata.is_file()
+            || FileVersion::from(&metadata) != document.stamp
+            || Self::scoped_member_version(scope, &path).ok() != Some(document.stamp)
+        {
+            return Err(SaveError::Conflict);
+        }
+        let original = std::mem::replace(&mut document.file, gio::File::for_path(pinned));
+        let result = document.save_encoded(encoded, |saved, version, bytes| {
+            sync_saved_note(saved, version, bytes)?;
+            if Self::scoped_member_version(scope, &path).ok() != Some(version) {
+                return Err(SaveError::Conflict);
+            }
+            Ok(())
+        });
+        document.file = original;
+        result
     }
     fn history_source(&self) -> Result<HistorySource, SaveError> {
         let document = self
@@ -878,8 +1005,11 @@ impl Notes {
                     })
             })
             .ok_or(SaveError::Conflict)?;
-        let source =
-            search::open_member(&root, identity, &path).map_err(|_| SaveError::Conflict)?;
+        let source = match &self.notebook {
+            Some(scope) => search::open_scoped_member(scope, &path),
+            None => search::open_member(&root, identity, &path),
+        }
+        .map_err(|_| SaveError::Conflict)?;
         if FileVersion::from(&source.metadata().map_err(|_| SaveError::Conflict)?) != document.stamp
         {
             return Err(SaveError::Conflict);
@@ -960,7 +1090,7 @@ impl Notes {
             && self.document.as_ref().is_some_and(|document| {
                 document.file.path().as_ref() == Some(&target.path)
                     && document.stamp == target.stamp
-                    && local_file_version(&document.file).ok() == Some(target.stamp)
+                    && self.document_version(document).ok() == Some(target.stamp)
             })
             && std::fs::metadata(&target.root)
                 .ok()
@@ -1319,17 +1449,35 @@ impl Notes {
         let original = source.file.path().ok_or("请选择本地文件。")?;
         let (bom, crlf) = (source.bom, source.crlf);
         let bytes = encode_text(&self.editor.text, bom, crlf)?;
-        let path = publish_recovery(&original, bytes.as_bytes(), reserved)?;
+        let parent = self
+            .notebook
+            .as_ref()
+            .map(|scope| scope.member_parent(&original))
+            .transpose()?;
+        let path = publish_recovery(&original, bytes.as_bytes(), parent.as_ref(), reserved)?;
+        let read_path = match &parent {
+            Some(parent) => {
+                descriptor_path(parent).join(path.file_name().ok_or("副本文件名无效。")?)
+            }
+            None => path.clone(),
+        };
         // Verify the bytes and stamp the new inode after removing its staging
         // hard link. Keep the editor's encoding rules and in-memory content.
-        let (mut document, _) = TextFile::load_with_reader(gio::File::for_path(&path), |stream| {
-            let read = read_limited(stream.into_read())?;
-            if read != bytes.as_bytes() {
-                return Err("副本已发生变化，当前编辑内容仍保留。".into());
-            }
-            Ok(read)
-        })
-        .map_err(|error| format!("副本已写入 {}，但无法切换：{error}", path.display()))?;
+        let (mut document, _) =
+            TextFile::load_with_reader(gio::File::for_path(read_path), |stream| {
+                let read = read_limited(stream.into_read())?;
+                if read != bytes.as_bytes() {
+                    return Err("副本已发生变化，当前编辑内容仍保留。".into());
+                }
+                Ok(read)
+            })
+            .map_err(|error| format!("副本已写入 {}，但无法切换：{error}", path.display()))?;
+        if let Some(scope) = &self.notebook
+            && Self::scoped_member_version(scope, &path).ok() != Some(document.stamp)
+        {
+            return Err("笔记本已变化，当前编辑内容仍保留。请另存为。".into());
+        }
+        document.file = gio::File::for_path(&path);
         document.bom = bom;
         document.crlf = crlf;
         self.document = Some(document);
@@ -1382,11 +1530,14 @@ impl Notes {
         self.advance_query();
         self.pending_search = None;
         self.cancel_scan();
-        match search::direct(
-            &self.directory,
-            &self.search.text.to_lowercase(),
-            &AtomicBool::new(false),
-        ) {
+        let query = self.search.text.to_lowercase();
+        let cancelled = AtomicBool::new(false);
+        let result = if let Some(scope) = &self.notebook {
+            search::direct_in(&self.directory, Some(scope), &query, &cancelled)
+        } else {
+            search::direct(&self.directory, &query, &cancelled)
+        };
+        match result {
             Ok(snapshot) => self.publish_snapshot(snapshot),
             Err(error) => {
                 self.publish_rows(Vec::new());
@@ -1477,6 +1628,7 @@ impl Notes {
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
         let directory = self.directory.clone();
+        let notebook = self.notebook.clone();
         let cache = self.search_cache_directory();
         #[cfg(test)]
         let cache_lease = self.search_test_cache.clone();
@@ -1486,7 +1638,11 @@ impl Notes {
             .spawn(move || {
                 #[cfg(test)]
                 let _cache_lease = cache_lease;
-                let rows = search::scan(&directory, &cache, &query, worker_flag);
+                let rows = if let Some(scope) = &notebook {
+                    search::scan_in(&directory, Some(scope), &cache, &query, worker_flag)
+                } else {
+                    search::scan(&directory, &cache, &query, worker_flag)
+                };
                 // Publish before waking the event loop. A closed window owns no receiver.
                 let _ = tx.send(rows);
                 wake();
@@ -1528,6 +1684,13 @@ impl Notes {
     }
 
     fn publish_snapshot(&mut self, snapshot: search::Snapshot) {
+        if let Some(scope) = &self.notebook
+            && (snapshot.root_identity != scope.identity() || scope.verify().is_err())
+        {
+            self.publish_rows(Vec::new());
+            self.status = crate::notes_scope::CHANGED.into();
+            return;
+        }
         let error = snapshot.index_error.clone();
         self.publish_rows(snapshot.rows);
         self.row_versions = snapshot.versions;
@@ -1555,6 +1718,16 @@ impl Notes {
             .ok_or("搜索结果已过期，请刷新。")?;
         let identity = self.row_scope.ok_or("搜索目录已过期，请刷新。")?;
         self.persist().map_err(SaveError::message)?;
+        if let Some(scope) = &self.notebook {
+            if identity != scope.identity() {
+                return Err(crate::notes_scope::CHANGED.into());
+            }
+            let (document, text) =
+                Self::load_scoped_member(scope, &path, Some(expected.cache_key_bytes()))?;
+            self.adopt_document(document, text);
+            self.refresh_notebook();
+            return Ok(());
+        }
         let opened = search::open_member(&self.directory, identity, &path)?;
         if FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?) != expected {
             return Err("搜索结果已被修改或替换，请刷新。".into());
@@ -1596,11 +1769,14 @@ impl Notes {
         if !self.managed {
             return Err("请先在笔记本中打开笔记。".into());
         }
-        let path = self
-            .document
-            .as_ref()
-            .and_then(|doc| doc.file.path())
-            .ok_or("没有打开的笔记。")?;
+        let document = self.document.as_ref().ok_or("没有打开的笔记。")?;
+        let path = document.file.path().ok_or("没有打开的笔记。")?;
+        if let Some(scope) = &self.notebook {
+            if Self::scoped_member_version(scope, &path)? != document.stamp {
+                return Err("笔记已被其他程序修改，请重新打开。".into());
+            }
+            return Ok(());
+        }
         let root = std::fs::canonicalize(&self.directory).map_err(|e| e.to_string())?;
         let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if !metadata.is_file()
@@ -1628,10 +1804,7 @@ impl Notes {
         }
         self.persist().map_err(SaveError::message)?;
         let id = knowledge::document_id(&self.editor.text)?.ok_or("没有文档 ID。")?;
-        let link = format!(
-            "[[id:{id}|{}]]",
-            self.title().replace(['|', '[', ']', '\n', '\r'], " ")
-        );
+        let link = knowledge::link(&id, None, &self.title());
         self.request_knowledge(KnowledgeAction::Copy { id, link })?;
         Ok(self.knowledge_clipboard.take().unwrap_or_default())
     }
@@ -1658,10 +1831,7 @@ impl Notes {
             self.edited();
         }
         self.persist().map_err(SaveError::message)?;
-        let link = format!(
-            "[[id:{id}#{block}|{}]]",
-            self.title().replace(['|', '[', ']', '\n', '\r'], " ")
-        );
+        let link = knowledge::link(&id, Some(&block), &self.title());
         self.request_knowledge(KnowledgeAction::Copy { id, link })?;
         Ok(self.knowledge_clipboard.take().unwrap_or_default())
     }
@@ -1676,6 +1846,15 @@ impl Notes {
             .ok_or("请将光标放在 [[id:…|标题]] 链接中。")?;
         self.persist().map_err(SaveError::message)?;
         self.request_knowledge(KnowledgeAction::Follow { id, block })
+    }
+
+    pub(crate) fn excerpt_at_caret(&self) -> Option<&str> {
+        use jwm_markdown::references::{Kind, links};
+
+        links(&self.editor.text)
+            .into_iter()
+            .find(|link| link.kind == Kind::Excerpt && link.range.contains(&self.editor.cursor))
+            .map(|link| link.id)
     }
 
     pub(crate) fn show_backlinks(&mut self) -> Result<(), String> {
@@ -1696,8 +1875,16 @@ impl Notes {
             query: self.search.text.clone(),
         };
         if self.search_wake.is_none() {
-            let index = knowledge::Index::rebuild(&self.directory)?;
-            return self.apply_knowledge(request, index);
+            let (id, backlinks) = request.action.lookup();
+            let result = knowledge_index::Index::refresh(
+                &self.directory,
+                self.notebook.as_ref(),
+                &self.knowledge_cache_directory(),
+                id,
+                backlinks,
+                || false,
+            );
+            return self.finish_knowledge(request, result);
         }
         self.cancel_knowledge();
         self.knowledge_pending = Some(request);
@@ -1715,6 +1902,17 @@ impl Notes {
         }
     }
 
+    fn knowledge_cache_directory(&self) -> PathBuf {
+        #[cfg(test)]
+        {
+            self.search_test_cache.0.join("knowledge")
+        }
+        #[cfg(not(test))]
+        {
+            glib::user_cache_dir().join("jwm/notes-knowledge")
+        }
+    }
+
     fn start_knowledge(&mut self) {
         if self.knowledge_active.is_some() {
             return;
@@ -1726,14 +1924,28 @@ impl Notes {
             return;
         };
         let directory = self.directory.clone();
+        let notebook = self.notebook.clone();
+        let cache = self.knowledge_cache_directory();
+        #[cfg(test)]
+        let cache_lease = self.search_test_cache.clone();
+        let (id, backlinks) = request.action.lookup();
+        let id = id.to_owned();
         let flag = Arc::new(AtomicBool::new(false));
         let cancelled = flag.clone();
         let (send, result) = mpsc::channel();
         match std::thread::Builder::new()
             .name("jwm-notes-knowledge".into())
             .spawn(move || {
-                let index =
-                    knowledge::Index::refresh(&directory, || cancelled.load(Ordering::Relaxed));
+                #[cfg(test)]
+                let _cache_lease = cache_lease;
+                let index = knowledge_index::Index::refresh(
+                    &directory,
+                    notebook.as_ref(),
+                    &cache,
+                    &id,
+                    backlinks,
+                    || cancelled.load(Ordering::Relaxed),
+                );
                 let _ = send.send(index);
                 wake();
             }) {
@@ -1751,28 +1963,31 @@ impl Notes {
     fn apply_knowledge(
         &mut self,
         request: KnowledgeRequest,
-        index: knowledge::Index,
+        index: knowledge_index::Index,
     ) -> Result<(), String> {
+        if let Some(scope) = &self.notebook {
+            scope.verify()?;
+        }
         let current = self.document.as_ref().ok_or("当前笔记已关闭。")?;
         if self.dirty
             || current.file.path().as_ref() != Some(&request.source)
             || current.stamp != request.stamp
             || self.editor.revision != request.revision
             || self.search.text != request.query
-            || local_file_version(&current.file)? != request.stamp
+            || self.document_version(current)? != request.stamp
         {
             return Err("知识索引请求已过期，当前编辑内容已保留，请重试。".into());
         }
         match request.action {
-            KnowledgeAction::Copy { id, link } => {
-                if index.resolve(&id)? != request.source {
+            KnowledgeAction::Copy { link, .. } => {
+                if index.resolve(self.notebook.as_ref())? != request.source {
                     return Err("当前笔记的身份与索引不符。".into());
                 }
                 self.knowledge_clipboard = Some(link);
                 self.status = "稳定链接已复制 · Ctrl+Enter 打开链接 · Ctrl+Shift+B 反向链接".into();
             }
             KnowledgeAction::Follow { id, block } => {
-                let (document, text) = index.open(&id)?;
+                let (document, text) = index.open(&id, self.notebook.as_ref())?;
                 let target = block
                     .as_deref()
                     .map(|block| blocks::resolve(&text, block))
@@ -1785,27 +2000,44 @@ impl Notes {
                 self.knowledge_focus = Some(false);
             }
             KnowledgeAction::Backlinks(id) => {
-                index.resolve(&id)?;
+                index.resolve(self.notebook.as_ref())?;
                 self.cancel_scan();
                 self.search_active = None;
                 self.pending_search = None;
                 self.search = Editor::new(format!("[[id:{id}"));
                 self.backlinks_target = Some(id.clone());
                 self.advance_query();
-                self.publish_rows(index.backlinks(&id));
-                self.row_versions = index.backlink_versions(&id);
-                self.row_scope = Some(
-                    FileVersion::from(
-                        &std::fs::metadata(&self.directory).map_err(|e| e.to_string())?,
-                    )
-                    .identity(),
-                );
+                self.publish_rows(index.rows);
+                self.row_versions = index.versions;
+                self.row_scope = Some(index.root_identity);
                 self.list_scroll = 0.;
                 self.status = format!("{} 篇笔记链接到当前文档 · Ctrl+F 搜索", self.rows.len());
                 self.knowledge_focus = Some(true);
             }
         }
         Ok(())
+    }
+
+    fn finish_knowledge(
+        &mut self,
+        request: KnowledgeRequest,
+        result: Result<knowledge_index::Index, String>,
+    ) -> Result<(), String> {
+        let owns_backlinks = matches!(&request.action, KnowledgeAction::Backlinks(id)
+            if self.backlinks_target.as_ref() == Some(id))
+            && self.editor.revision == request.revision
+            && self.search.text == request.query
+            && self
+                .document
+                .as_ref()
+                .and_then(|document| document.file.path())
+                .as_ref()
+                == Some(&request.source);
+        let result = result.and_then(|index| self.apply_knowledge(request, index));
+        if owns_backlinks && result.is_err() {
+            self.publish_rows(Vec::new());
+        }
+        result
     }
 
     pub(crate) fn poll_knowledge(&mut self) -> bool {
@@ -1819,7 +2051,7 @@ impl Notes {
         };
         let active = self.knowledge_active.take().expect("knowledge worker");
         if !active.cancelled.load(Ordering::Relaxed)
-            && let Err(error) = result.and_then(|index| self.apply_knowledge(active.request, index))
+            && let Err(error) = self.finish_knowledge(active.request, result)
         {
             self.status = error;
         }
@@ -1834,6 +2066,12 @@ impl Notes {
             .is_some()
     }
     pub(crate) fn has_followable_link(&self) -> bool {
+        if self.excerpt_at_caret().is_some() {
+            return true;
+        }
+        if !self.managed {
+            return false;
+        }
         if knowledge::links(&self.editor.text)
             .iter()
             .any(|(range, _)| range.start <= self.editor.cursor && self.editor.cursor <= range.end)
@@ -1894,7 +2132,7 @@ impl Notes {
         if !self.managed {
             return Err("请先打开笔记本。".into());
         }
-        let notebook = productivity::Notebook::open(&self.directory)?;
+        let notebook = self.open_notebook()?;
         let path = self.directory.join("Daily").join(format!("{day}.md"));
         if self
             .document
@@ -1947,9 +2185,22 @@ impl Notes {
         time: &str,
     ) -> Result<(), String> {
         let bytes = productivity::template(templates, path)?;
-        let expanded = productivity::expand(&bytes, day, time)?;
+        self.create_template_draft(&bytes, day, time)
+    }
+    pub(crate) fn create_evidence_note(
+        &mut self,
+        template: EvidenceTemplate,
+    ) -> Result<(), String> {
+        if !self.managed {
+            return Err("请先打开笔记本。".into());
+        }
+        let (day, time) = Self::local_clock()?;
+        self.create_template_draft(template.markdown().as_bytes(), &day, &time)
+    }
+    fn create_template_draft(&mut self, bytes: &[u8], day: &str, time: &str) -> Result<(), String> {
+        let expanded = productivity::expand(bytes, day, time)?;
         self.persist().map_err(SaveError::message)?;
-        let notebook = productivity::Notebook::open(&self.directory)?;
+        let notebook = self.open_notebook()?;
         let created = notebook.draft(false, expanded.bytes.as_bytes())?;
         self.adopt_created(created, Some(expanded.cursor))
     }
@@ -1962,7 +2213,7 @@ impl Notes {
         Ok(CaptureView {
             editor: Editor::default(),
             error: None,
-            notebook: productivity::Notebook::open(&self.directory)?,
+            notebook: self.open_notebook()?,
         })
     }
     pub(crate) fn save_capture(&mut self, view: &CaptureView) -> Result<PathBuf, String> {
@@ -1988,7 +2239,7 @@ impl Notes {
         // obsolete filter on success. A new filter must hide the previous
         // rows until its worker settles, even when they were painted.
         let saved = self.persist().map_err(SaveError::message)?;
-        if let Err(error) = create_note(&self.directory).and_then(|path| self.load(path)) {
+        if let Err(error) = self.create_blank() {
             if saved {
                 self.refresh_notebook();
             }
@@ -1999,12 +2250,35 @@ impl Notes {
         self.update_query();
         Ok(())
     }
+
+    fn open_notebook(&self) -> Result<productivity::Notebook, String> {
+        match &self.notebook {
+            Some(scope) => productivity::Notebook::scoped(scope.clone()),
+            None => productivity::Notebook::open(&self.directory),
+        }
+    }
+
+    fn create_blank(&mut self) -> Result<(), String> {
+        if let Some(scope) = &self.notebook {
+            let notebook = productivity::Notebook::scoped(scope.clone())?;
+            self.adopt_created(notebook.draft(false, b"")?, None)
+        } else {
+            let path = create_note(&self.directory)?;
+            self.load(path)
+        }
+    }
+
     pub fn trash(&mut self) -> Result<(), String> {
         self.save()?;
         if let Some(doc) = &self.document {
-            doc.file
-                .trash(gio::Cancellable::NONE)
-                .map_err(|e| e.to_string())?;
+            if let Some(scope) = &self.notebook {
+                let path = doc.file.path().ok_or("没有打开的笔记。")?;
+                Self::trash_scoped(scope, &path, doc.stamp, &glib::user_data_dir())?;
+            } else {
+                doc.file
+                    .trash(gio::Cancellable::NONE)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         self.document = None;
         self.refresh();
@@ -2014,6 +2288,60 @@ impl Notes {
             self.new_note()?;
         }
         Ok(())
+    }
+
+    fn trash_scoped(
+        scope: &NotebookScope,
+        path: &Path,
+        version: FileVersion,
+        data_home: &Path,
+    ) -> Result<(), String> {
+        use jwm_file_core::{
+            Cancellation, DirectoryHandle, FileIdentity, FileKind, HomeTrashWriteError,
+            HomeTrashWriteOutcome, RegularMoveSource, TrashLocation, trash_item_at,
+        };
+        use std::os::unix::fs::DirBuilderExt as _;
+        let parent = scope.member_parent(path)?;
+        let held =
+            DirectoryHandle::open(&descriptor_path(&parent)).map_err(|error| error.to_string())?;
+        let displayed_parent = path.parent().ok_or("找不到笔记所在目录。")?;
+        let name = path.file_name().ok_or("笔记文件名无效。")?;
+        let cancel = Cancellation::default();
+        if Self::scoped_member_version(scope, path)? != version {
+            return Err("笔记已被其他程序修改，请重新打开。".into());
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(data_home)
+            .map_err(|error| error.to_string())?;
+        let data_home = std::fs::canonicalize(data_home).map_err(|error| error.to_string())?;
+        let trash =
+            TrashLocation::resolve_for_directory(&data_home, displayed_parent, &held, &cancel)
+                .map_err(|error| error.to_string())?;
+        let timestamp = glib::DateTime::now_local()
+            .and_then(|now| now.format("%Y-%m-%dT%H:%M:%S"))
+            .map_err(|error| error.to_string())?;
+        if Self::scoped_member_version(scope, path)? != version {
+            return Err("笔记已被其他程序修改，请重新打开。".into());
+        }
+        let (device, inode) = version.identity();
+        let source = RegularMoveSource {
+            parent: &held,
+            displayed_parent,
+            name,
+            identity: FileIdentity { device, inode },
+        };
+        match trash_item_at(&trash, source, FileKind::Regular, &timestamp, &cancel) {
+            Ok(HomeTrashWriteOutcome::Moved { .. }) => Ok(()),
+            Ok(HomeTrashWriteOutcome::MovedUnverified { .. }) => {
+                Err("无法确认移至回收站的结果，请检查回收站。".into())
+            }
+            Err(HomeTrashWriteError::Refused(error)) => Err(error.to_string()),
+            Err(HomeTrashWriteError::SidecarMayRemain { cause, .. }) => {
+                Err(format!("无法确认回收站记录是否已清除：{cause}"))
+            }
+        }
     }
 }
 
@@ -2028,6 +2356,146 @@ impl Drop for Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ScopedNotebookFixture(PathBuf);
+
+    impl ScopedNotebookFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "jwm-scoped-notebook-{}",
+                knowledge::new_id().unwrap()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScopedNotebookFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn scoped_notebook_reuses_managed_saves_history_and_stable_links() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let fixture = ScopedNotebookFixture::new();
+        let root = fixture.0.join("research");
+        let nested = root.join("archive");
+        std::fs::create_dir_all(&nested).unwrap();
+        let raw = std::ffi::OsString::from_vec(b"\xff.md".to_vec());
+        let path = nested.join(&raw);
+        let original = "\u{feff}# Evidence\r\n\r\nA cited paragraph\r\n";
+        std::fs::write(&path, original).unwrap();
+        let scope = NotebookScope::open(&root).unwrap();
+        let expected = Notes::scoped_member_version(&scope, &path)
+            .unwrap()
+            .cache_key_bytes();
+        let mut notes = Notes::new_scoped(
+            scope,
+            Some(PathBuf::from("archive").join(raw)),
+            Some(expected),
+        )
+        .unwrap();
+        assert!(notes.managed);
+        assert_eq!(notes.document.as_ref().unwrap().file.path().unwrap(), path);
+        assert_eq!(notes.rows[0].0, path);
+        notes.editor.cursor = notes.editor.text.find("cited").unwrap();
+        assert!(notes.copy_block_link().unwrap().contains('#'));
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.starts_with("\u{feff}# Evidence\r\n"));
+        assert!(stored.contains("jwm-block-id:"));
+        assert_eq!(notes.history_view().unwrap().versions.len(), 1);
+        let standalone = Notes::new(Some(path)).unwrap();
+        assert!(!standalone.managed);
+        assert!(standalone.rows.is_empty());
+        assert!(standalone.knowledge_scope().is_err());
+    }
+
+    #[test]
+    fn scoped_notebook_rejects_escape_symlinks_stale_launch_and_replaced_root() {
+        use std::os::unix::fs::symlink;
+        let fixture = ScopedNotebookFixture::new();
+        let root = fixture.0.join("research");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("note.md");
+        let outside = fixture.0.join("outside.md");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        symlink(&path, root.join("alias.md")).unwrap();
+        symlink(&root, fixture.0.join("alias-root")).unwrap();
+        symlink(&fixture.0, root.join("alias-dir")).unwrap();
+        let scope = NotebookScope::open(&root).unwrap();
+        assert!(NotebookScope::open(&fixture.0.join("alias-root")).is_err());
+        for invalid in [
+            "../outside.md",
+            "alias.md",
+            "alias-dir/outside.md",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(Notes::new_scoped(scope.clone(), Some(invalid.into()), None).is_err());
+        }
+        let expected = Notes::scoped_member_version(&scope, &path)
+            .unwrap()
+            .cache_key_bytes();
+        std::fs::write(&path, "newer version").unwrap();
+        assert!(Notes::new_scoped(scope.clone(), Some(path.clone()), Some(expected)).is_err());
+        let mut notes = Notes::new_scoped(scope, Some(path.clone()), None).unwrap();
+        notes.editor.select_all();
+        notes.editor.insert("unsaved draft");
+        notes.edited();
+        let original_root = fixture.0.join("moved-notebook");
+        std::fs::rename(&root, &original_root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(matches!(
+            notes.save_with_refresh(),
+            Err(SaveError::Conflict)
+        ));
+        assert!(notes.keep_conflict_copy(|_| false).is_err());
+        assert!(notes.new_note().is_err());
+        assert!(notes.trash().is_err());
+        notes.refresh();
+        assert!(notes.rows.is_empty());
+        assert!(notes.dirty);
+        assert_eq!(notes.editor.text, "unsaved draft");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(original_root.join("note.md")).unwrap(),
+            "newer version"
+        );
+    }
+
+    #[test]
+    fn scoped_trash_records_the_real_notebook_path() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let fixture = ScopedNotebookFixture::new();
+        let root = fixture.0.join("notes");
+        let data = fixture.0.join("data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let path = root.join("safe.md");
+        std::fs::write(&path, "keep me in Trash").unwrap();
+        let scope = NotebookScope::open(&root).unwrap();
+        let version = Notes::scoped_member_version(&scope, &path).unwrap();
+        Notes::trash_scoped(&scope, &path, version, &data).unwrap();
+        assert!(!path.exists());
+        let mut files = std::fs::read_dir(data.join("Trash/files")).unwrap();
+        let payload = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        assert_eq!(
+            std::fs::read_to_string(payload.path()).unwrap(),
+            "keep me in Trash"
+        );
+        let mut sidecar = payload.file_name();
+        sidecar.push(".trashinfo");
+        let bytes = std::fs::read(data.join("Trash/info").join(sidecar)).unwrap();
+        let info = jwm_file_core::parse_home_trash_info(&bytes, &data).unwrap();
+        assert_eq!(info.original, path);
+    }
 
     #[test]
     fn saved_note_sync_rejects_replacement_and_failed_sync_allows_retry() {
@@ -2184,26 +2652,21 @@ mod tests {
         .unwrap();
         restarted.refresh_notebook();
         assert_eq!(restarted.rows, vec![(source.clone(), "Source".into())]);
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join(".jwm-knowledge-index.json")).unwrap())
-                .unwrap();
-        assert_eq!(snapshot["entries"].as_array().unwrap().len(), 3);
+        assert!(!dir.join(".jwm-knowledge-index.json").exists());
+        let id = knowledge::document_id(&saved).unwrap().unwrap();
+        let cache = restarted.knowledge_cache_directory();
+        let refresh = || knowledge_index::Index::refresh(&dir, None, &cache, &id, true, || false);
         std::fs::copy(&moved, dir.join("duplicate.md")).unwrap();
-        assert!(
-            knowledge::Index::rebuild(&dir)
-                .err()
-                .unwrap()
-                .contains("重复")
-        );
+        assert!(refresh().err().unwrap().contains("重复"));
         std::fs::remove_file(dir.join("duplicate.md")).unwrap();
         std::os::unix::fs::symlink(&moved, dir.join("ignored.md")).unwrap();
-        knowledge::Index::rebuild(&dir).unwrap();
+        refresh().unwrap();
         std::fs::write(
             dir.join("malformed.md"),
             "<!-- jwm-document-id: invalid -->",
         )
         .unwrap();
-        assert!(knowledge::Index::rebuild(&dir).is_err());
+        assert!(refresh().is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2241,6 +2704,79 @@ mod tests {
         assert!(notes.knowledge_clipboard.is_none() && notes.knowledge_focus.is_none());
         drop(notes);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_knowledge_worker_resolves_ten_thousand_notes_and_refuses_distant_duplicate() {
+        use std::time::Duration;
+
+        fn finish(notes: &mut Notes, ready: &Receiver<()>) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while notes.knowledge_active.is_some() {
+                ready
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                notes.poll_knowledge();
+            }
+        }
+
+        let fixture = ScopedNotebookFixture::new();
+        let root = fixture.0.join("research");
+        std::fs::create_dir(&root).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let wiki = knowledge::link(id, None, "Research target");
+        for folder in 0..200 {
+            let path = root.join(format!("folder-{folder:03}"));
+            std::fs::create_dir(&path).unwrap();
+            for entry in 0..50 {
+                let path = path.join(format!("entry-{entry:02}.md"));
+                std::fs::write(path, "# Background note\n").unwrap();
+            }
+        }
+        let target = root.join("folder-000/entry-00.md");
+        let source = root.join("folder-199/entry-49.md");
+        std::fs::write(&target, knowledge::with_identity("Research target", id)).unwrap();
+        std::fs::write(&source, format!("Research source\n\n{wiki}")).unwrap();
+        let scope = NotebookScope::open(&root).unwrap();
+        let mut notes = Notes::new_scoped(scope, Some(source.clone()), None).unwrap();
+        let (send, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        notes.editor.cursor = notes.editor.text.find("[[id:").unwrap();
+        notes.editor.anchor = notes.editor.cursor;
+        notes.follow_knowledge_link().unwrap();
+        assert!(notes.knowledge_active.is_some());
+        finish(&mut notes, &ready);
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            target
+        );
+
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert_eq!(notes.rows, vec![(source.clone(), "Research source".into())]);
+        assert!(notes.row_versions.contains_key(&source));
+
+        let last = root.join("folder-200");
+        std::fs::create_dir(&last).unwrap();
+        let duplicate = last.join("distant-clone.md");
+        std::fs::copy(&target, &duplicate).unwrap();
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert!(notes.status.contains("重复"), "{}", notes.status);
+        assert!(notes.rows.is_empty());
+        assert_eq!(
+            notes.document.as_ref().unwrap().file.path().unwrap(),
+            target
+        );
+
+        std::fs::remove_file(duplicate).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        notes.show_backlinks().unwrap();
+        finish(&mut notes, &ready);
+        assert!(notes.rows.is_empty());
+        assert!(notes.status.starts_with("0 篇"), "{}", notes.status);
     }
 
     #[test]
@@ -2317,6 +2853,56 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(template).unwrap(),
             "Template {{date}}\n{{cursor}}tail"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn built_in_evidence_templates_create_independent_drafts_at_the_question() {
+        let dir = std::env::temp_dir().join(format!(
+            "jwm-notes-evidence-{}",
+            knowledge::new_id().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("current.md");
+        std::fs::write(&current, "# Existing record\n").unwrap();
+        let mut notes = Notes::new(Some(current.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.refresh();
+
+        notes
+            .create_evidence_note(EvidenceTemplate::Research)
+            .unwrap();
+        let research = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_eq!(
+            &notes.editor.text[..notes.editor.cursor],
+            "# 研究记录\n\n## 研究问题\n\n"
+        );
+        assert!(notes.editor.text.contains("## 来源摘录"));
+        assert!(notes.editor.text.contains("### 实验视频"));
+        notes.editor.insert("接触约束");
+        notes.edited();
+        notes
+            .create_evidence_note(EvidenceTemplate::Engineering)
+            .unwrap();
+        let engineering = notes.document.as_ref().unwrap().file.path().unwrap();
+        assert_ne!(research, engineering);
+        assert_eq!(
+            &notes.editor.text[..notes.editor.cursor],
+            "# 工程验证记录\n\n## 现象或主张\n\n"
+        );
+        assert!(notes.editor.text.contains("### 隔离 CI 验证"));
+        assert!(notes.editor.text.contains("### 真实桌面验证"));
+        assert!(notes.editor.text.contains("## 待验证项"));
+        assert!(
+            std::fs::read_to_string(research)
+                .unwrap()
+                .contains("接触约束")
+        );
+        assert_eq!(
+            std::fs::read_to_string(current).unwrap(),
+            "# Existing record\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

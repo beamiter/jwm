@@ -48,6 +48,16 @@ come from the first nonempty line. Changes save after
 700 ms of inactivity, and before switching notes or closing. Search matches the
 full text. Delete moves a note to the system trash after confirmation.
 
+Run `jwm-notes --notebook DIR` to open an existing local directory as a managed
+notebook. To open a particular member, use `jwm-notes --notebook DIR -- FILE`.
+`FILE` may be relative to `DIR` or an absolute path within it. Notes checks the
+directory identity and accepts member paths through real directories. Each
+notebook has its own search, attachments, and history. Repeated launches of the
+same notebook use its Notes instance on the current display. If the notebook
+directory is replaced while editing, Notes keeps pending edits for recovery.
+Moving a scoped note to the trash requires a source directory controlled by
+the current user.
+
 Save As preserves an opened Markdown file’s extension and defaults new managed
 notes to `.md`. External plain text files default to `.txt`.
 
@@ -90,18 +100,22 @@ Ctrl+Enter with the caret inside it to open its target. Ctrl+Shift+B shows notes
 that contain links to the current document in the result list. Enter opens a
 selected result. Markdown bytes preceding the added footer are preserved.
 
+Files excerpt citations also open with Ctrl+Enter or **打开链接**. Notes sends
+the citation to Files on the current display, where the saved excerpt opens
+in its owning knowledge space. Any unsaved edits stay in the Notes editor.
+
 Document IDs travel with Markdown through renames, moves and version control.
 Targets must remain within the notebook root, including its subfolders. A copied
 note with the same ID creates an explicit ambiguity error. Remove the copied
 note’s ID footer and generate a fresh link for its new identity. Missing targets,
-malformed IDs and incomplete indexes produce errors. The explicit actions rebuild
-and persist `.jwm-knowledge-index.json`, bounded to 2048 notes, 32 MiB of text,
-8192 directory entries and 16 subfolder levels. Symlinks are excluded. The snapshot
-is derived data. Each action enumerates the current scope on a bounded background
-worker. The persisted snapshot reuses parsed IDs and links only for files whose
-device, inode, length, modification time and change time match. Changed, added,
-removed and moved notes are reconciled on the next action. Invalid JSON or older
-snapshots are rebuilt. One knowledge worker and one latest pending request are
+malformed IDs and incomplete indexes produce errors. The explicit actions use a
+private SQLite cache under `$XDG_CACHE_HOME/jwm/notes-knowledge` and leave any
+legacy notebook cache in place. The background worker supports notebooks such as
+the tested 10,000-note fixture, checks up to 250,000 directory entries and 32
+subfolder levels, and reads each eligible note up to 8 MiB. Symlinks are excluded.
+It reuses parsed IDs and links when the file version matches and reconciles
+changed, added, removed and moved notes on the next action. One knowledge worker
+and one latest pending request are
 allowed. Editing, navigation or closing cancels obsolete requests, and results
 are checked against the current document version and editor revision before
 changing navigation or the clipboard. Saves keep their existing ordered durability
@@ -110,8 +124,10 @@ and document-ID metadata.
 
 In a managed notebook, **Ctrl+Shift+D** opens the note for the current local
 date under `Daily`. The first open creates the file and subsequent opens reuse
-it. Use **Ctrl+Shift+T** to choose a read-only Markdown template from
-`$XDG_CONFIG_HOME/jwm/notes/templates`. An optional `daily.md` template seeds
+it. Use **Ctrl+Shift+T** to select **研究记录**, **工程验证**, or a read-only
+Markdown template from `$XDG_CONFIG_HOME/jwm/notes/templates`. The built-in
+templates open a new draft at the research question or engineering claim.
+An optional `daily.md` template seeds
 new daily notes. Template drafts expand `{{date}}`, `{{time}}` and `{{cursor}}`
 and can use templates up to 256 KiB. **Ctrl+Shift+Q** saves a separate note under
 `Captures`, keeping the current document, edits and caret available.
@@ -128,11 +144,11 @@ and 1024 objects. Stored objects are retained for history and external links.
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+L | Copy stable wiki link, adding document metadata on first use |
-| Ctrl+Enter | Open the stable wiki link or attachment link at the caret |
+| Ctrl+Enter | Open the wiki link, attachment, or Files excerpt citation at the caret |
 | Ctrl+Shift+B | Show backlinks in notebook results |
 | Ctrl+Shift+A | Import a managed notebook attachment |
 | Ctrl+Shift+D | Open today's managed daily note |
-| Ctrl+Shift+T | Create a separate draft from a configured template |
+| Ctrl+Shift+T | Create a separate draft from a built-in or configured template |
 | Ctrl+Shift+Q | Capture a separate note without changing the current editor |
 | Ctrl+N | New note |
 | Ctrl+O | Open text file in another window |

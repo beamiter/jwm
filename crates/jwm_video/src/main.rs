@@ -1,3 +1,4 @@
+mod knowledge_launch;
 mod palette;
 mod timeline;
 use gtk::prelude::*;
@@ -6,10 +7,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Clone)]
 enum OpenTarget {
     Local(std::path::PathBuf),
     Url(String),
+    Verified(knowledge_launch::Launch),
 }
 fn main() -> gtk::glib::ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
@@ -43,9 +44,29 @@ fn main() -> gtk::glib::ExitCode {
             }
         };
     }
+    let verified = args
+        .get(1)
+        .is_some_and(|arg| arg == knowledge_launch::OPTION);
+    let launch = if verified {
+        match knowledge_launch::Launch::parse(&args[2..]) {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                eprintln!("{error}");
+                return gtk::glib::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let mut flags = gtk::gio::ApplicationFlags::HANDLES_OPEN;
+    if verified {
+        // The descriptor belongs to this process and cannot be forwarded by
+        // GApplication's ordinary Open path to a different display instance.
+        flags |= gtk::gio::ApplicationFlags::NON_UNIQUE;
+    }
     let application = gtk::Application::builder()
         .application_id("org.jwm.Video")
-        .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
+        .flags(flags)
         .build();
     let weak_application = application.downgrade();
     let controls = Rc::new(jwm_video::mpris::MediaControls::new(move || {
@@ -75,10 +96,17 @@ fn main() -> gtk::glib::ExitCode {
     });
     let activated_controls = controls.clone();
     let activated_service = service.clone();
+    let launch = RefCell::new(launch);
     application.connect_activate(move |application| {
+        let targets = launch
+            .borrow_mut()
+            .take()
+            .map(OpenTarget::Verified)
+            .into_iter()
+            .collect();
         open_window(
             application,
-            Vec::new(),
+            targets,
             activated_controls.clone(),
             activated_service.borrow().clone(),
         )
@@ -113,7 +141,11 @@ fn main() -> gtk::glib::ExitCode {
             }
         }
     });
-    let status = application.run();
+    let status = if verified {
+        application.run_with_args(&["jwm-video"])
+    } else {
+        application.run()
+    };
     jwm_content_recent::flush_pending();
     status
 }
@@ -859,28 +891,32 @@ fn open_window(
             (Id::ResetSubtitleDelay, reset_delay.clone()),
         ],
     );
-    if let Some(target) = targets.first() {
+    let mut targets = targets.into_iter();
+    if let Some(target) = targets.next() {
         let result = match target {
-            OpenTarget::Local(path) => engine.open(path),
-            OpenTarget::Url(url) => engine.open_url(url),
+            OpenTarget::Local(path) => engine.open(&path),
+            OpenTarget::Url(url) => engine.open_url(&url),
+            OpenTarget::Verified(launch) => engine
+                .open_verified_media(
+                    launch.input,
+                    &launch.display_path,
+                    launch.expected_version,
+                    launch.anchor,
+                )
+                .map(|_| ()),
         };
         if let Err(error) = result {
             status.set_text(&error);
         }
-        let rest = targets
-            .iter()
-            .skip(1)
-            .filter_map(|target| match target {
-                OpenTarget::Local(path) => Some(path.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if targets
-            .iter()
-            .skip(1)
-            .any(|target| matches!(target, OpenTarget::Url(_)))
-        {
-            status.set_text("Open one network URL at a time");
+        let mut rest = Vec::new();
+        for target in targets {
+            match target {
+                OpenTarget::Local(path) => rest.push(path),
+                OpenTarget::Url(_) => status.set_text("Open one network URL at a time"),
+                OpenTarget::Verified(_) => {
+                    status.set_text("Open one saved media request at a time")
+                }
+            }
         }
         if !rest.is_empty()
             && let Err(error) = engine.enqueue(&rest)
@@ -971,6 +1007,8 @@ fn open_window(
             checkpoint_at = std::time::Instant::now();
         }
         play.set_label(if engine.is_playing() { "Pause" } else { "Play" });
+        let opening_anchor = engine.knowledge_media_pending();
+        play.set_sensitive(!opening_anchor);
         let duration = engine.duration();
         update_seek.set(true);
         seek_source.set(engine.source_generation());
@@ -1038,8 +1076,8 @@ fn open_window(
         );
         speed.set_tooltip_text(timeline_error.as_deref().or(Some("Playback speed")));
         seek.set_tooltip_text(timeline_error.as_deref());
-        speed.set_sensitive(timeline);
-        seek.set_sensitive(timeline && duration > 0.);
+        speed.set_sensitive(timeline && !opening_anchor);
+        seek.set_sensitive(timeline && duration > 0. && !opening_anchor);
         let (a, b) = engine.repeat_markers();
         let marker = |value: Option<f64>| {
             value
@@ -1047,10 +1085,16 @@ fn open_window(
                 .unwrap_or_else(|| "—".into())
         };
         repeat_state.set_text(&format!("A {} · B {}", marker(a), marker(b)));
-        mark_a.set_sensitive(timeline && (engine.is_playing() || engine.is_paused()));
-        mark_b
-            .set_sensitive(timeline && a.is_some() && (engine.is_playing() || engine.is_paused()));
-        clear_repeat.set_sensitive(a.is_some() || b.is_some());
+        mark_a.set_sensitive(
+            timeline && !opening_anchor && (engine.is_playing() || engine.is_paused()),
+        );
+        mark_b.set_sensitive(
+            timeline
+                && !opening_anchor
+                && a.is_some()
+                && (engine.is_playing() || engine.is_paused()),
+        );
+        clear_repeat.set_sensitive(!opening_anchor && (a.is_some() || b.is_some()));
         update_seek.set(false);
         for event in engine.events() {
             match event {

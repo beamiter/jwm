@@ -1148,6 +1148,157 @@ fn native_batch_rename_and_undo_locate_only_verified_names() {
 
 #[test]
 #[ignore = "requires a private native display; run in its own process"]
+fn native_knowledge_follows_single_rename_and_same_mount_cut_paste() {
+    use jwm_file_core::Cancellation;
+    use jwm_knowledge::{
+        anchors::AnchorResolution,
+        store::Store,
+        text_workspace::{
+            CaptureSelection, attach_root, capture_selection, register_text, reopen_excerpt,
+        },
+    };
+
+    const CHILD: &str = "JWM_KNOWLEDGE_MOVE_NATIVE_CHILD";
+    let fixture = Fixture::new();
+    if std::env::var_os(CHILD).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "rename_batch_acceptance::native_knowledge_follows_single_rename_and_same_mount_cut_paste",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", &fixture.0)
+            .status()
+            .unwrap();
+        assert!(run.success());
+        return;
+    }
+
+    gtk::init().unwrap();
+    let source = fixture.0.join("source");
+    let target = fixture.0.join("target");
+    for path in [&source, &target] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let original = source.join("origin.txt");
+    let renamed = source.join("renamed.txt");
+    let moved = target.join("renamed.txt");
+    fs::write(&original, "A stable excerpt for the move test.\n").unwrap();
+    let cancel = Cancellation::default();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Research").unwrap();
+    attach_root(&mut store, space, &fixture.0).unwrap();
+    let saved = register_text(
+        &mut store,
+        space,
+        &fixture.0,
+        Path::new("source/origin.txt"),
+        &cancel,
+    )
+    .unwrap();
+    let excerpt = capture_selection(
+        &mut store,
+        space,
+        &saved,
+        CaptureSelection {
+            request_id: "abcdef1234567890abcdef1234567890",
+            range: 2..16,
+            comment: "Verified move",
+            markdown_hint: None,
+        },
+    )
+    .unwrap();
+    let capture = store.version(excerpt.version).unwrap().unwrap();
+    let stored_path = || store.locate_excerpt(&excerpt.id).unwrap().unwrap().path;
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeMoveAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &operation_clipboard(&fixture),
+    );
+    let window = app.active_window().unwrap();
+    let selection = primary_selection(&window);
+    let rows = selection.model().and_downcast::<FileRowModel>().unwrap();
+    let directory_status: gtk::Label = widget(&window, "jwm-files-directory-status");
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    until(
+        || rows.n_items() == 1 && directory_status.text() != "正在读取目录…",
+        "source loaded",
+    );
+    selection.select_item(0, true);
+    action("win.rename");
+    until(
+        || {
+            gtk::Window::list_toplevels().iter().any(|popup| {
+                popup.is_mapped()
+                    && popup.downcast_ref::<gtk::Dialog>().is_some_and(|dialog| {
+                        dialog.title().as_deref() == Some("JWM Files · Rename")
+                    })
+            })
+        },
+        "rename dialog mapped",
+    );
+    let popup = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|popup| popup.downcast::<gtk::Dialog>().ok())
+        .find(|popup| popup.is_mapped() && popup.title().as_deref() == Some("JWM Files · Rename"))
+        .unwrap();
+    let name = descendants(popup.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    name.set_text("renamed.txt");
+    popup.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            stored_path() == renamed
+                && rows.native_name_at(0).as_deref() == Some(OsStr::new("renamed.txt"))
+        },
+        "rename was observed and committed before any citation reopen",
+    );
+
+    selection.select_item(0, true);
+    action("win.cut-file");
+    action("win.location");
+    let address = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(&target).0);
+    address.emit_activate();
+    until(
+        || {
+            window.title().as_deref() == Some(crate::browser_title(target.as_os_str()).as_str())
+                && rows.n_items() == 0
+                && directory_status.text() != "正在读取目录…"
+        },
+        "destination loaded",
+    );
+    action("win.paste-file");
+    until(
+        || stored_path() == moved && rows.n_items() == 1,
+        "move bound the new authorized path",
+    );
+    assert!(!original.exists());
+    assert!(!renamed.exists());
+    assert_eq!(store.version(excerpt.version).unwrap().unwrap(), capture);
+    let reopened = reopen_excerpt(&mut store, space, &excerpt, &cancel).unwrap();
+    assert_eq!(reopened.resolution, AnchorResolution::Exact((2..16).into()));
+    assert_eq!(reopened.source.unwrap().path(), moved);
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private native display; run in its own process"]
 fn native_single_rename_and_undo_journal_exact_native_identities() {
     gtk::init().unwrap();
     let fixture = Fixture::new();

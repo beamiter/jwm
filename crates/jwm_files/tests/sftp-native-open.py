@@ -463,7 +463,8 @@ def inside(binary, root, case, location, wayland):
         closed = False
         try:
             def observed(call):
-                assert proc.poll() is None, "Files exited unexpectedly"
+                returncode = proc.poll()
+                assert returncode is None, f"Files exited unexpectedly (return code {returncode})"
                 try:
                     return call()
                 except GLib.Error:
@@ -580,6 +581,7 @@ def inside(binary, root, case, location, wayland):
             outcome["result"] = "passed"
         except Exception as error:
             outcome["error"] = f"{type(error).__name__}: {error}"
+            outcome["files_exit_before_cleanup"] = proc.poll()
             try:
                 outcome["visible_labels"] = shared.report_visible(Atspi, proc.pid)
             except GLib.Error:

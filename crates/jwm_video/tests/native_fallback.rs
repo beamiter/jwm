@@ -6,9 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 #[test]
-#[ignore = "owned GTK display with GST_GL_WINDOW=invalid to exercise error recovery"]
+#[ignore = "owned GTK display with GST_GL_PLATFORM=invalid to exercise error recovery"]
 fn failed_gl_setup_recovers_to_real_host_pixels() {
-    assert_eq!(std::env::var("GST_GL_WINDOW").as_deref(), Ok("invalid"));
+    // A dummy window can still support a surfaceless EGL context. Reject the
+    // GStreamer context platform after GTK has set up its own GL context.
+    assert_eq!(std::env::var("GST_GL_PLATFORM").as_deref(), Ok("invalid"));
     gtk::init().unwrap();
     let root = std::env::temp_dir().join(format!("jwm-native-fallback-{}", std::process::id()));
     std::fs::DirBuilder::new()
@@ -41,7 +43,14 @@ fn failed_gl_setup_recovers_to_real_host_pixels() {
             .success()
     );
     let engine = Engine::new_native(true).unwrap();
-    let picture = gtk::Picture::for_paintable(&engine.paintable().unwrap());
+    let paintable = engine.paintable().unwrap();
+    assert!(
+        paintable
+            .property::<Option<gtk::gdk::GLContext>>("gl-context")
+            .is_some(),
+        "the fallback test requires a realized GTK GL context"
+    );
+    let picture = gtk::Picture::for_paintable(&paintable);
     let window = gtk::Window::builder().child(&picture).build();
     window.present();
     engine.open(&path).unwrap();
@@ -88,12 +97,11 @@ fn failed_gl_setup_recovers_to_real_host_pixels() {
             .any(|error| error.contains("retrying system memory")),
         "GL error recovery must be explicit: {errors:?}"
     );
+    let caps = engine.native_caps().unwrap();
     assert!(
-        !engine
-            .native_caps()
-            .unwrap()
-            .features(0)
-            .is_some_and(|features| features.contains("memory:GLMemory"))
+        caps.features(0)
+            .is_some_and(|features| features.contains("memory:SystemMemory")),
+        "fallback must negotiate host memory: {caps}"
     );
     println!(
         "HOST_FALLBACK_PIXEL {pixel:?} memory={:?} errors={errors:?}",

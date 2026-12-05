@@ -1,0 +1,35 @@
+[package]
+name = "jwm_knowledge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite", "dep:rustix", "dep:serde_json", "dep:sha2"]
+text-index = ["local", "dep:jwm_content_index"]
+semantic-index = ["text-index", "dep:ureq"]
+pdf-reader = ["local", "dep:jwm_pdf"]
+image-reader = ["local"]
+media-reader = ["local"]
+web-links = ["local", "dep:url"]
+
+[dependencies]
+jwm_markdown = { path = "../jwm_markdown" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jwm_content_core = { path = "../jwm_content_core", optional = true }
+jwm_content_index = { path = "../jwm_content_index", optional = true }
+jwm_file_core = { path = "../jwm_file_core", optional = true }
+jwm_pdf = { path = "../jwm_pdf", optional = true }
+libc = { version = "0.2", optional = true }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["backup", "bundled"], optional = true }
+rustix = { version = "=1.1.5", features = ["fs"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "=0.11.1", default-features = false, optional = true }
+ureq = { version = "=3.4.2", default-features = false, optional = true }
+url = { version = "=2.5.9", optional = true }

@@ -1174,6 +1174,345 @@ the current result.
 The [filename-search benchmark](file-workspace-search-benchmark.md) includes
 both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot.
 
+### Knowledge workspace
+
+Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
+returns to the tab's directory view and selection.
+In a narrow window, the toolbar switches between reading and the source list.
+The selected source, text selection, and scroll positions stay available when
+you return. Widen the window to see all three panes.
+
+1. Choose **加入知识空间…** in a local directory's context menu. Select a
+   space or enter a name and choose **新建空间**, then confirm with **加入空间**.
+2. Select a Markdown or plain-text file under an attached directory in Files.
+   Choose **加入集合…**, select the destination space, and choose **收藏文件**.
+   Select or create a collection before confirming to include the file there.
+   The workspace records a reference to the original file.
+   New references begin in **收件箱**. Open **阅读状态和标签** to keep a source in
+   the inbox, mark it as being read, or mark it organized.
+3. Select a document to read it. Highlight text, enter an optional comment and
+   choose **保存选区摘录**. Activate an excerpt to highlight its saved location
+   or the unique match in a verified newer version. The original quotation and
+   comment stay in the excerpt when the source is missing, replaced, or ambiguous.
+
+The reader handles complete UTF-8 Markdown and plain-text files up to 8 MiB.
+Use **目录** to jump to a Markdown heading. Code blocks use a fixed-width font.
+Use **查找原文** to select a matching passage in the displayed Markdown or text.
+Enter advances to the next match, and the arrow buttons navigate in both
+directions. The matched text can be saved as an excerpt.
+
+Files also opens PDFs and static PNG and JPEG files collected from an attached
+source. Drag across an image to select a rectangular region, or choose
+**选择整图**. Use the zoom controls to enlarge the image, scroll to a detail,
+or return to the fitted view. Add an optional comment and choose **保存选区摘录**.
+A region's coordinates refer to the full, orientation-corrected image at any
+zoom. Files highlights the saved area when it can verify the
+captured revision. The saved citation and comment remain available if the
+image changed or is offline.
+
+Spaces, source references, collections, and excerpts are stored in
+`$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
+`~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
+
+Select a source directory and choose **更新所选来源索引** to make its text
+searchable. Enter a query and choose **搜索** to search the indexed sources
+within the active space. The results show which sources are unindexed or
+unavailable. The index covers the first 64 KiB of Markdown and plain-text
+documents. PDF results report how many pages were checked and whether their
+text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
+subject to an extraction time limit. A PDF appears once even when several
+pages match. Enclose a phrase in quotation marks to match it literally.
+
+A source can index up to 120,000 documents and 768 MiB of derived text and
+metadata. A refresh reuses unchanged entries and publishes its results only
+after the scan finishes and source authorization is rechecked.
+
+Each explicit refresh is saved as a request for the attached source. Requests
+for the same source in the space are coalesced. Retry scans reuse previously
+published file versions when they still match. The last published index stays
+searchable while a request runs.
+
+When a knowledge space has a published index or a pending refresh, Files starts
+the installed `jwm-contentd` service for the current XDG data profile. The
+service watches opted-in local sources and publishes updates after Files exits.
+Run `jwm-contentd` to start the same service from a terminal or a login session.
+Startup reconciles changes made while the service was stopped and resumes
+pending requests. An open Files window handles its active space if the service
+executable is unavailable.
+
+Changes to individual files enter a durable work queue. A newer event for the
+same file supersedes earlier work. Extraction checkpoints are tied to the
+verified file version and can be published after a restart. Changes to directory
+structure, mount changes, and gaps in the event stream request a full
+reconciliation. Newly submitted searches skip files with pending work until
+they are verified and published.
+
+Each page displays up to 120 document hits. Use **上一页** and **下一页** to
+browse. If the index or source authorization changes, the current page stays
+visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to verify and
+collect a hit in the selected space and optional collection. A PDF hit opens
+on the first verified page that contains the complete search, or on page one
+if the index has no single matching page.
+Choose **查看匹配页** beside a selected PDF hit to see context from each indexed
+page containing the search terms. Choose a page to verify the source and open
+that physical page directly.
+
+For Markdown or plain text, **在 Notes 中编辑** opens the member in a scoped
+notebook on the current display. **在 Vim 中编辑** uses the configured terminal
+and a local Vim installation. Both launches check that the displayed revision
+is still current. Use **重新读取原文** after external edits. Vim handles subsequent
+saves using its normal editor behavior.
+
+Select an attached source directory, enter a filename, and choose **新建笔记**
+to create a Markdown note inside that directory. The note starts with a stable
+Notes document ID and opens in the reader, where the Notes and Vim actions are
+available. If creation is interrupted, retry the same name in the same scope
+to resume the request. Files checks birth time to verify the created file and
+preserves any other file at the chosen name.
+
+Select a text or PDF excerpt and choose **复制文本** for the captured text.
+For any saved excerpt, **复制带来源的摘录** copies Markdown with the captured
+filename, location, optional comment, and a stable excerpt reference. Text
+and PDF citations also include the original quotation. Saved content can be
+copied while the source is offline. Double-click an excerpt in Files to resolve
+its location against the current source.
+
+In Notes, put the caret on a pasted excerpt link and use **打开链接** or
+`Ctrl+Enter`. From Vim, pass the link destination to `jwm-files --open-anchor`
+as one argument. Files opens the excerpt's owning space on the current display
+and verifies the original source. It highlights the saved text, PDF page, or
+image region, or opens the saved time in the media player.
+
+Files updates a collected regular file's location after a verified single-file
+rename or same-mount cut and paste. The old and new locations must belong to
+authorized sources in every space that shares the document. The document ID,
+captured path, and captured version stay with the citation. Opening it still
+checks the version required by that format. PDF pages and image regions can
+reopen at the exact location after a move when the original bytes still match.
+Text citations can also follow an external same-folder rename when Files
+verifies a single matching file identity.
+
+#### Code line references
+
+Collect UTF-8 source code with **加入集合…** and open it in the read-only reader.
+Select text and choose **保存代码行** to save the complete lines it touches. The
+citation retains the one-based inclusive line range, original text, and exact
+source revision. Use the same **查找原文** controls to navigate the file.
+
+Files records a full Git commit and repository-relative path when it can verify
+that the displayed source equals the committed blob. That citation can reopen
+the original code after HEAD or the working file changes. Uncommitted files
+use the verified working-copy revision. The **重新读取工作区代码** control
+returns from a historical citation to the current file.
+
+After pasting a citation into a Markdown note, save the note in an attached
+source directory and update that directory's index. Select the cited document
+and choose **查看反向引用** to see where its saved excerpts or Notes document ID
+are referenced. Selecting a result verifies the citing note and highlights
+the reference in context with its source line number. The list shows up to
+120 occurrences from indexed Markdown in the active space. Refresh the source
+index after editing citing notes, then reopen the list to see the changes.
+
+Run `jwm-files --export-knowledge DEST` to back up the current user's Knowledge
+profile into a new directory. The backup works with Files closed and includes
+the SQLite database and a `records.jsonl` manifest of spaces, collections,
+memberships, saved queries, reading states, source versions, and saved excerpts.
+The manifest uses hexadecimal strings for raw path bytes, so it preserves
+Linux filenames that contain non-UTF-8 bytes.
+
+The export copies verified collected Markdown and plain-text files under
+`sources/`. Add `--include-originals` to copy other verified collected sources.
+Each copy has a SHA-256 entry in the manifest. An unavailable original is listed
+in the manifest, and its saved citations and comments stay in the backup.
+The command requires the destination's parent to exist and publishes the backup
+as a new directory. It excludes the derived search index.
+
+Run `jwm-files --export-notebook SOURCE DEST` to copy a whole managed Notes
+notebook into a new directory. The copy preserves relative note paths, adjacent
+legacy backups, managed attachments, and stored version history. Open the copy
+with `jwm-notes --notebook DEST` to use the original relative links and history.
+The export uses a private destination and checks that the original files stayed
+stable while it copied them.
+
+#### Search source types and saved reading records
+
+The source index includes common source-code files and UTF-8 build logs
+(`.log`, `.out`, `.err`, `stdout`, and `stderr`) under attached roots.
+Opening a match verifies the indexed source revision. Source code opens
+read-only and supports exact line citations. Logs open read-only and support
+selection excerpts with their original line endings.
+Text result rows report whether the index includes the full body or a
+64 KiB prefix. PDF rows report physical-page text coverage.
+
+Combine ordinary words or quoted phrases with these filters in Knowledge search.
+
+| Filter | Example | Matches |
+| --- | --- | --- |
+| Source type | `type:code "playlist-pos"` | Indexed `note`, `pdf`, `code`, or `log` sources |
+| Tag | `tag:retarget type:pdf` | Exact tags in this space or authored in Markdown. Repeat `tag:` to require several tags |
+| Collection | `collection:"接触约束"` | Sources already collected under this exact name in the current space |
+| Reading state | `status:unread` | Tracked sources in `unread` (inbox), `reading`, or `organized` state |
+| Saved annotation | `has:annotation` | Sources with any saved excerpt in the current space |
+
+A query can consist entirely of filters. Filtered searches use lexical
+retrieval. If saved reading records change between pages, refresh the results
+to continue in the new snapshot.
+
+Use **保存当前查询…** to name a search in the active space. Choose it under
+**智能集合** and use **打开智能集合** to run it against the current index.
+**删除智能集合** removes the saved query.
+
+An exact source title ranks first, followed by an exact filename or filename
+stem. A single term can also match a full authored or saved tag. Those tag
+matches appear after the exact names. Within each rank, lexical results follow
+raw path order. Search rows identify the fields that matched. Refresh a source
+if its summary reports pending ranking data from an older index.
+
+Search also matches saved quotations and comments from the current space.
+Matching excerpts appear after exact source names and tags, before ordinary
+source matches. They remain searchable when the original is offline. Opening a
+result shows the saved excerpt and verifies its original when available.
+
+Open **阅读状态和标签** beside a collected source to change its reading state
+and edit tags for PDF, code, logs, or other non-Markdown sources. The same dialog
+can remove a source from its selected collection or from the current space.
+Removing it from the space clears that space's memberships, state, and tags.
+Its excerpts and original file remain. Re-collecting the same verified source
+restores its excerpt links. **删除摘录…** permanently deletes the selected excerpt
+and its comment. Notes links to that excerpt then stop opening.
+
+Notes owns the tags in each Markdown file. When the search summary reports
+that a root's tags need indexing, update that source index.
+
+#### Optional local semantic search
+
+Enter a query for ordinary lexical search. To combine lexical matches with
+meaning-based matches, select **本地语义搜索** and choose **构建语义索引** for the
+current space. The build uses the space's previously indexed, authorized text
+and PDF content. The result summary reports the model and coverage. Opening a
+semantic result rechecks the source revision and takes you to the matching
+passage or physical PDF page.
+
+Use a loopback Ollama server in local-only mode and install
+`qwen3-embedding:0.6b` with the `ac6da0dfba84` model digest. Files uses port 11434
+unless `JWM_KNOWLEDGE_OLLAMA_PORT` is set in the Files process. It displays
+lexical results when the model or the current semantic index is unavailable.
+[Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features),
+[Qwen3 embedding model](https://ollama.com/library/qwen3-embedding%3A0.6b).
+
+If the source index changes, use **构建语义索引** again to include the new
+revisions. To browse additional lexical pages, clear **本地语义搜索**.
+
+#### Answers and draft metadata from sources
+
+Enter a question and run a search, then choose **从资料回答**. Files checks the
+retrieved passages before sending them to an explicitly configured local model.
+Each answer statement quotes a verified source. Choose **核对引用** to reread
+its surrounding passage at the recorded text range or physical PDF page.
+
+Select a search result and choose **建议标签与摘要** for a draft based on its
+matched passage. The draft stays in the answer window. Tag suggestions include
+the source passage that supports them.
+
+Set `JWM_ANSWER_OLLAMA_MODEL` and `JWM_ANSWER_OLLAMA_DIGEST` to the installed
+local generation model's tag and full digest. Set `JWM_ANSWER_OLLAMA_PORT` when
+it uses a loopback port other than 11434. The same Ollama local-only setting
+applies. With no configured generation model, the answer window displays
+verified source passages. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+
+#### Large-catalog search measurement
+
+The opt-in tests each build an isolated catalog of Markdown and plain-text
+documents. After eight warmups each records 48 submissions, from pressing
+Enter in the search field to GTK painting the expected visible result. They
+exercise a literal phrase, technical tokens, a short Chinese term, and a unique
+match near the end of the catalog. The optimized tests check a 200 ms P95 target
+for 10,000 documents and a 500 ms target for 100,000 documents.
+
+Run the X11 measurement from the repository root with a private display and
+temporary data and state directories. Allow about 1.5 GiB of temporary disk
+space for the 100,000-document fixture and index.
+
+```sh
+knowledge_bench_dir=$(mktemp -d)
+env XDG_DATA_HOME="$knowledge_bench_dir/data" XDG_STATE_HOME="$knowledge_bench_dir/state" \
+  XDG_CONFIG_HOME="$knowledge_bench_dir/config" XDG_CACHE_HOME="$knowledge_bench_dir/cache" \
+  GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
+  cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
+  knowledge_ui::search::paint_acceptance::native_knowledge_research_100k_warm_first_paint \
+  -- --exact --ignored --nocapture
+```
+
+Run the independently timed indexing and query check with
+`cargo test --release --locked --manifest-path crates/jwm_content_index/Cargo.toml --test research indexes_one_hundred_thousand_research_documents -- --exact --ignored --nocapture`.
+It also checks complete path-ordered pagination and reconciliation after edits,
+renames, and deletion.
+
+For the smaller GTK fixture, use the test name
+`knowledge_ui::search::paint_acceptance::native_knowledge_research_10k_warm_first_paint`.
+
+Use the same private display command with
+`knowledge_ui::search::paint_acceptance::native_knowledge_warm_space_switch_and_excerpt_first_paint`
+to measure the first paint after switching to an indexed space and restoring the
+active query, or activating a saved excerpt whose source is warm. The release
+test checks P95 budgets of 200 ms for the space switch and 300 ms for the excerpt
+hop.
+
+Measure idle save-to-search latency separately with the actual background
+service. This test starts the daemon without a display and measures 32 new,
+in-place, and atomic-replacement saves until the updated file appears in search.
+
+```sh
+cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml \
+  --test content_service saved_lightweight_files_become_searchable_within_two_seconds_when_idle \
+  -- --exact --ignored --nocapture
+```
+
+#### Web links
+
+Choose **网页链接…** in a Knowledge space, enter an HTTP or HTTPS address and
+an optional description, then choose **保存链接**. The dialog lists links in
+the current space. Saving the same address in that space updates its
+description.
+
+Select a saved link and choose **在浏览器中打开** to hand it to the system
+browser. An exported knowledge bundle includes the saved address and
+description.
+
+#### PDF pages
+
+Use the same **加入集合…** action to collect a local PDF in the active knowledge
+space. The reader shows the rendered page and its extractable text. Use
+**上一页** and **下一页** to navigate, or **查找本页文本** and **查找下一处**
+to locate a phrase. Select text and choose **保存选区摘录** to save a quotation
+with its physical page number, embedded page label when available, source
+revision, and page position. The label also appears in copied citations.
+Activating an excerpt opens and highlights its verified location. If there are
+multiple matches or only part of the revised PDF can be checked, the reader
+reports that it could not confirm a unique location.
+
+PDF reading uses the Poppler tools supplied by `poppler-utils` on Debian and
+Ubuntu and supports inputs up to 256 MiB. The reader shows scanned pages as
+images and indicates when a page has no selectable text. Navigation and
+reopening use physical page numbers. Install the optional `qpdf` package to
+show embedded PDF page labels alongside them. Password-protected PDFs require
+an unlocked copy.
+
+#### Media time references
+
+Collect a local audio or video file with **加入集合…**. Files checks its
+duration and embedded tracks with the installed JWM player. Enter the start
+in seconds, including decimal fractions if needed. Leave the end blank for
+a point, or enter an end to capture a range. Choose an embedded audio or
+subtitle track if the citation needs to preserve that choice.
+
+Use **在播放器中打开** to preview the file or the selected time. Choose
+**保存选区摘录** to save the time and an optional comment. Opening the saved
+citation starts a player at the saved point or range after verifying the file
+version and the media timeline. The saved citation stays available if the
+source changed or is offline.
+
 ### Save and restore tabs (opt-in)
 
 Use **操作 → 标签页 → 保存此窗口标签页** (**Ctrl+Alt+S**) to save the current

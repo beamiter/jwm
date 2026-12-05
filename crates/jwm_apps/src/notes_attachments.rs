@@ -78,7 +78,8 @@ impl Store {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(create)
+            // A portable notebook contains the objects without a runtime lock.
+            .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
@@ -484,6 +485,39 @@ mod tests {
         let opened = preview(&fixture.0, fixture.identity(), &digest, "owned".into()).unwrap();
         assert_eq!(opened.body, String::from_utf8(body.to_vec()).unwrap());
     }
+
+    #[test]
+    fn previews_portable_attachment_before_any_import() {
+        let fixture = Fixture::new();
+        let body = b"Exported notebook attachment\n";
+        let digest = format!("{:x}", Sha256::digest(body));
+        let directory = fixture.0.join(DIRECTORY);
+        assert!(preview(&fixture.0, fixture.identity(), &digest, "exported".into()).is_err());
+        assert!(!directory.exists());
+
+        // A portable notebook ships its private digest object and relative
+        // link, with the lock left for the first Notes session to create.
+        let root = File::open(&fixture.0).unwrap();
+        let objects = child(&root, DIRECTORY, true).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(anchored(&objects, &digest))
+            .unwrap()
+            .write_all(body)
+            .unwrap();
+        let lock = directory.join(".lock");
+        assert!(!lock.exists());
+        let note = fixture.0.join("Field Notes/experiment.md");
+        let link = markdown(&fixture.0, &note, &digest, "exported [record]").unwrap();
+        let (digest, title) = reference(&fixture.0, &note, &link, link.len()).unwrap();
+        let opened = preview(&fixture.0, fixture.identity(), &digest, title).unwrap();
+        assert_eq!(opened.title, "exported [record]");
+        assert_eq!(opened.body.as_bytes(), body);
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn substitutions_and_in_place_source_mutation_are_rejected() {
         let fixture = Fixture::new();

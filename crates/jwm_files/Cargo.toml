@@ -3,6 +3,7 @@ name = "jwm_files"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
+default-run = "jwm-files"
 license = "MIT"
 publish = false
 
@@ -11,6 +12,10 @@ publish = false
 [[bin]]
 name = "jwm-files"
 path = "src/main.rs"
+
+[[bin]]
+name = "jwm-contentd"
+path = "src/bin/jwm-contentd.rs"
 
 [dependencies]
 futures-channel = "=0.3.34"
@@ -22,6 +27,7 @@ jwm_content_recent = { path = "../jwm_content_recent" }
 jwm_content_index = { path = "../jwm_content_index" }
 jwm_file_index = { path = "../jwm_file_index" }
 jwm_file_ops = { path = "../jwm_file_ops" }
+jwm_knowledge = { path = "../jwm_knowledge", features = ["image-reader", "media-reader", "pdf-reader", "semantic-index", "text-index", "web-links"] }
 jwm_markdown = { path = "../jwm_markdown" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

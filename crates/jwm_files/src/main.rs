@@ -49,6 +49,7 @@ mod gtk_bookmarks;
 mod index_native_name_acceptance;
 mod index_search_ui;
 mod index_worker;
+mod knowledge_ui;
 mod listing_preview;
 mod move_intent_ui;
 mod native_path;
@@ -217,6 +218,10 @@ struct Browser {
 }
 
 impl Browser {
+    fn in_knowledge(&self) -> bool {
+        self.tabs.active().knowledge.active
+    }
+
     fn cancel_remote(&mut self) {
         self.remote_opener.cancel();
         if let Some(cancel) = self.remote_pending.take() {
@@ -739,7 +744,9 @@ impl Mutation {
             }
             Self::NewFile => create_node(operations, parent, path, name, CreatedNodeKind::File),
             Self::Rename {
-                source, identity, ..
+                source,
+                identity,
+                kind,
             } => {
                 let intent = rename_undo_ui::intent_for(parent, source, *identity, name)?;
                 let execution = rename_undo_ui::journal_forward(
@@ -762,11 +769,19 @@ impl Mutation {
                     },
                 )?;
                 match execution.result {
-                    Ok(receipt) => Ok(MutationOutcome::Rename {
-                        receipt,
-                        notice: execution.notice,
-                        operation: execution.id,
-                    }),
+                    Ok(receipt) => {
+                        if *kind == FileKind::Regular
+                            && receipt.is_some()
+                            && execution.notice.is_none()
+                        {
+                            operations.retarget_knowledge(execution.id);
+                        }
+                        Ok(MutationOutcome::Rename {
+                            receipt,
+                            notice: execution.notice,
+                            operation: execution.id,
+                        })
+                    }
                     Err(error) => {
                         let mut message = format_rename_error(error);
                         if let Some(notice) = execution.notice {
@@ -1448,6 +1463,18 @@ fn open_window(
     open_window_with_reveal(app, initial, home, special, copy_buffer, None);
 }
 
+fn open_window_for_anchor(
+    app: &gtk::Application,
+    home: &Path,
+    special: &[(glib::UserDirectory, Option<PathBuf>)],
+    copy_buffer: &copy_ui::CopyBuffer,
+    id: String,
+) {
+    let mut tabs = Tabs::new(home.to_path_buf());
+    tabs.active_mut().knowledge = knowledge_ui::TabState::for_excerpt(id);
+    open_window_with_tabs(app, tabs, home, special, copy_buffer, None);
+}
+
 type RevealCallback = Box<dyn FnOnce(Result<(), &'static str>)>;
 enum RevealPlacement {
     Current,
@@ -1856,9 +1883,16 @@ fn open_window_for_tabs(
         ("show-grid", true, "<Control>2"),
     ] {
         let action = gio::SimpleAction::new(name, None);
-        let (toggle, app_ref, views) =
-            (view_toggle.downgrade(), app.downgrade(), views.downgrade());
+        let (toggle, app_ref, views, header) = (
+            view_toggle.downgrade(),
+            app.downgrade(),
+            views.downgrade(),
+            header.downgrade(),
+        );
         action.connect_activate(move |_, _| {
+            if header.upgrade().is_some_and(|header| !header.is_visible()) {
+                return;
+            }
             if let Some(toggle) = toggle.upgrade() {
                 toggle.set_active(active);
                 focus_current_view(&views);
@@ -1911,7 +1945,13 @@ fn open_window_for_tabs(
     panes.set_end_child(Some(&workspace_stack));
     panes.set_position(180);
     panes.set_resize_start_child(false);
-    layout.append(&panes);
+    let modes = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .vexpand(true)
+        .build();
+    modes.add_named(&panes, Some("files"));
+    layout.append(&modes);
 
     let show_sidebar = gio::SimpleAction::new_stateful("show-sidebar", None, &true.to_variant());
     show_sidebar.connect_change_state({
@@ -2042,6 +2082,18 @@ fn open_window_for_tabs(
         reload_due: None,
         dialog_open: false,
     }));
+    tabs.set_knowledge(knowledge_ui::View::install(
+        &window,
+        &modes,
+        &state,
+        knowledge_ui::FileWidgets {
+            header: &header,
+            finder: &find_bar,
+            status: &directory_status,
+            views: &views,
+            selection: &selection,
+        },
+    ));
     selection_summary::install(&summary, &state, &selection, &model, &status);
     let open_report_destination: batch_copy_result::OpenDestination = {
         let (state, address, status) = (
@@ -2448,6 +2500,9 @@ fn open_window_for_tabs(
         let action = gio::SimpleAction::new("up", None);
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
+            if state.borrow().in_knowledge() {
+                return;
+            }
             if let Some(location) = remote.displayed_location() {
                 if let Some(parent) = location.parent() {
                     remote.visit(parent, None);
@@ -2466,7 +2521,18 @@ fn open_window_for_tabs(
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let action = gio::SimpleAction::new("refresh", None);
         let remote = remote.clone();
+        let window_ref = window.downgrade();
         action.connect_activate(move |_, _| {
+            if state.borrow().in_knowledge() {
+                if let Some(window) = window_ref.upgrade() {
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &window,
+                        "win.knowledge-refresh",
+                        None,
+                    );
+                }
+                return;
+            }
             if remote.refresh() {
                 return;
             }
@@ -2587,11 +2653,12 @@ fn open_window_for_tabs(
     path_completion_ui::install(&address, &state, home, &status);
     {
         let selection_status = status.downgrade();
+        let open_state = Rc::downgrade(&state);
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let activate = move |index| {
             let row = {
                 let browser = state.borrow();
-                if browser.pending.is_some() {
+                if browser.pending.is_some() || browser.in_knowledge() {
                     return;
                 }
                 browser
@@ -2611,6 +2678,12 @@ fn open_window_for_tabs(
         let (parent, selection) = (window.downgrade(), selection.downgrade());
         let remote = remote.clone();
         open.connect_activate(move |_, _| {
+            if open_state
+                .upgrade()
+                .is_some_and(|state| state.borrow().in_knowledge())
+            {
+                return;
+            }
             if remote.open_selection() {
                 return;
             }
@@ -2640,7 +2713,14 @@ fn open_window_for_tabs(
     app.set_accels_for_action("win.open-with", &["<Control><Alt>o"]);
     let action = gtk::gio::SimpleAction::new("location", None);
     let (weak, weak_bar) = (address.downgrade(), location_bar.downgrade());
+    let location_state = Rc::downgrade(&state);
     action.connect_activate(move |_, _| {
+        if location_state
+            .upgrade()
+            .is_some_and(|state| state.borrow().in_knowledge())
+        {
+            return;
+        }
         if let (Some(address), Some(bar)) = (weak.upgrade(), weak_bar.upgrade()) {
             bar.set_visible_child_name("entry");
             address.grab_focus();
@@ -2658,6 +2738,9 @@ fn open_window_for_tabs(
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         let remote = remote.clone();
         action.connect_activate(move |_, _| {
+            if state.borrow().in_knowledge() {
+                return;
+            }
             if remote.history(is_back) {
                 return;
             }
@@ -2715,6 +2798,9 @@ fn open_window_for_tabs(
     let remote_for_mkdir = remote.clone();
     let remote_mkdir_writer = remote_writer.clone();
     mkdir_action.connect_activate(move |_, _| {
+        if mkdir_state.borrow().in_knowledge() {
+            return;
+        }
         if remote_for_mkdir.location().is_some() {
             remote_mkdir_writer.create_directory();
             return;
@@ -2732,6 +2818,7 @@ fn open_window_for_tabs(
     let (mkfile_state, mkfile_status) = (state.clone(), status.clone());
     mkfile_action.connect_activate(move |_, _| {
         if let Some(window) = weak_window.upgrade()
+            && !mkfile_state.borrow().in_knowledge()
             && !comparison::has_focus(&window)
         {
             show_name_dialog(&window, &mkfile_state, &mkfile_status, Mutation::NewFile);
@@ -2745,6 +2832,7 @@ fn open_window_for_tabs(
         let (state, status, selection) = (state.clone(), status.clone(), selection.clone());
         symlink_action.connect_activate(move |_, _| {
             if let Some(window) = weak_window.upgrade()
+                && !state.borrow().in_knowledge()
                 && !comparison::has_focus(&window)
             {
                 let prefill = if selection.selection().size() == 1 {
@@ -2868,7 +2956,7 @@ fn open_window_for_tabs(
         let Some(window) = weak_window.upgrade() else {
             return;
         };
-        if comparison::has_focus(&window) {
+        if comparison::has_focus(&window) || rename_state.borrow().in_knowledge() {
             return;
         }
         if rename_remote.location().is_some() {
@@ -4352,6 +4440,17 @@ fn launch_directory(
         }
         return Ok(LaunchLocation::Reveal(path));
     }
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--open-anchor")) {
+        let uri = args.next().ok_or("--open-anchor requires an excerpt URI")?;
+        let id = uri
+            .to_str()
+            .and_then(jwm_markdown::references::excerpt_id)
+            .ok_or("expected a jwm-knowledge:excerpt URI")?;
+        if args.next().is_some() {
+            return Err("--open-anchor requires exactly one excerpt URI");
+        }
+        return Ok(LaunchLocation::OpenAnchor(id.to_owned()));
+    }
     let path = if argument.as_deref() == Some(std::ffi::OsStr::new("--")) {
         args.next()
     } else {
@@ -4372,17 +4471,89 @@ fn launch_directory(
     ))
 }
 
+fn export_knowledge(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitCode {
+    let destination = arguments.next();
+    let option = arguments.next();
+    let include_originals = option.as_deref() == Some(std::ffi::OsStr::new("--include-originals"));
+    let Some(destination) = destination
+        .filter(|_| (option.is_none() || include_originals) && arguments.next().is_none())
+    else {
+        eprintln!("Usage: jwm-files --export-knowledge DEST [--include-originals]");
+        return glib::ExitCode::FAILURE;
+    };
+    let exported = jwm_knowledge::store::Store::from_environment().and_then(|store| {
+        store.export_bundle(
+            Path::new(&destination),
+            include_originals,
+            &jwm_file_core::Cancellation::default(),
+        )
+    });
+    match exported {
+        Ok(summary) => {
+            println!(
+                "Knowledge backup saved to {} ({} source copies, {} unavailable)",
+                Path::new(&destination).display(),
+                summary.copied_sources,
+                summary.unavailable_sources,
+            );
+            glib::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Knowledge export failed: {error}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
+fn export_notebook(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitCode {
+    let (Some(source), Some(destination), None) =
+        (arguments.next(), arguments.next(), arguments.next())
+    else {
+        eprintln!("Usage: jwm-files --export-notebook SOURCE DEST");
+        return glib::ExitCode::FAILURE;
+    };
+    let destination = Path::new(&destination);
+    match jwm_knowledge::store::export_notebook(
+        Path::new(&source),
+        destination,
+        &jwm_file_core::Cancellation::default(),
+    ) {
+        Ok(summary) => {
+            println!(
+                "Notebook saved to {} ({} notes, {} attachments, {} history versions)",
+                destination.display(),
+                summary.notes,
+                summary.attachments,
+                summary.history_versions,
+            );
+            glib::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Notebook export failed: {error}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
     let mut worker_args = std::env::args_os().skip(1);
-    if worker_args
-        .next()
-        .is_some_and(|argument| argument == jwm_content_index::PHOTO_WORKER_ARGUMENT)
+    let first = worker_args.next();
+    if first.as_deref()
+        == Some(std::ffi::OsStr::new(
+            jwm_content_index::PHOTO_WORKER_ARGUMENT,
+        ))
     {
         return if worker_args.next().is_none() && jwm_content_index::photo_worker().is_ok() {
             glib::ExitCode::SUCCESS
         } else {
             glib::ExitCode::FAILURE
         };
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--export-knowledge")) {
+        return export_knowledge(worker_args);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--export-notebook")) {
+        return export_notebook(worker_args);
     }
     if let Some(code) = folder_terminal_handoff::run_if_child() {
         return code;
@@ -4430,11 +4601,15 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
             );
             return glib::ExitCode::FAILURE;
         }
     };
+    if export_file_manager && matches!(initial, browser_launch::LaunchLocation::OpenAnchor(_)) {
+        eprintln!("Use --open-anchor without --file-manager-service");
+        return glib::ExitCode::FAILURE;
+    }
     // Keep the launch directory for relative arguments without letting the
     // process working directory pin a removable mount after navigation.
     if let Err(error) = std::env::set_current_dir("/") {

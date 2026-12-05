@@ -1,5 +1,7 @@
 //! Native JWM applications: Cairo/Pango scenes on X11 and Wayland software surfaces.
+use jwm_knowledge::notes_member::NotesMemberVersion;
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -9,37 +11,44 @@ mod editor;
 mod find;
 mod host;
 pub mod notes;
+mod notes_scope;
 mod preview;
 mod theme;
 mod ui;
 pub mod viewer;
 
 pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
-    let mut paths = Vec::new();
-    let mut literal = false;
-    for argument in std::env::args_os().skip(1) {
-        if !literal && argument == "--" {
-            literal = true;
-            continue;
+    let launch = match parse_launch(notes, std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("{name}: {error}");
+            return ExitCode::FAILURE;
         }
-        if !literal && argument == "--version" {
-            println!("{name} {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    };
+    let Launch::Open {
+        notebook,
+        paths,
+        verification,
+    } = launch
+    else {
+        match launch {
+            Launch::Version => println!("{name} {}", env!("CARGO_PKG_VERSION")),
+            Launch::Help if notes => println!(
+                "Usage: {name} [--] [FILE…]\n       {name} --notebook DIR [--expect-member TOKEN] [-- FILE]\nNative JWM notes and UTF-8 text editor"
+            ),
+            Launch::Help => println!("Usage: {name} [--] [FILE…]\nNative JWM image viewer"),
+            Launch::Open { .. } => unreachable!(),
         }
-        if !literal && (argument == "--help" || argument == "-h") {
-            println!(
-                "Usage: {name} [--] [FILE…]\nNative JWM {}",
-                if notes {
-                    "notes and UTF-8 text editor"
-                } else {
-                    "image viewer"
-                }
-            );
-            return ExitCode::SUCCESS;
-        }
-        paths.push(PathBuf::from(argument));
-    }
-    match host::run(id, notes, paths) {
+        return ExitCode::SUCCESS;
+    };
+    let result = (|| {
+        let scope = notebook
+            .as_deref()
+            .map(notes_scope::NotebookScope::open)
+            .transpose()?;
+        host::run(id, notes, paths, scope, verification)
+    })();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{name}: {error}");
@@ -48,15 +57,79 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Open {
+        notebook: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        verification: Option<NotesMemberVersion>,
+    },
+    Help,
+    Version,
+}
+
+fn parse_launch(
+    notes: bool,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Launch, &'static str> {
+    let mut arguments = arguments.into_iter();
+    let mut paths = Vec::new();
+    let mut notebook = None;
+    let mut verification = None;
+    let mut literal = false;
+    while let Some(argument) = arguments.next() {
+        if !literal && argument == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && argument == "--version" {
+            return Ok(Launch::Version);
+        }
+        if !literal && (argument == "--help" || argument == "-h") {
+            return Ok(Launch::Help);
+        }
+        if notes && !literal && argument == "--notebook" {
+            if notebook.is_some() {
+                return Err("specify --notebook only once");
+            }
+            notebook = Some(PathBuf::from(
+                arguments
+                    .next()
+                    .filter(|value| !value.is_empty() && value != "--")
+                    .ok_or("--notebook requires an existing directory")?,
+            ));
+            continue;
+        }
+        if notes && !literal && argument == "--expect-member" {
+            if verification.is_some() {
+                return Err("specify --expect-member only once");
+            }
+            verification = Some(
+                arguments
+                    .next()
+                    .and_then(|token| NotesMemberVersion::decode(token.to_str()?))
+                    .ok_or("--expect-member requires a valid notebook member version")?,
+            );
+            continue;
+        }
+        paths.push(PathBuf::from(argument));
+    }
+    if notebook.is_some() && paths.len() > 1 {
+        return Err("--notebook accepts at most one file");
+    }
+    if verification.is_some() && (notebook.is_none() || paths.len() != 1) {
+        return Err("--expect-member requires --notebook and one file");
+    }
+    Ok(Launch::Open {
+        notebook,
+        paths,
+        verification,
+    })
+}
+
 pub fn note_title(text: &str) -> String {
     text.lines()
-        .find(|line| {
-            !line.trim().is_empty()
-                && !((line.starts_with("<!-- jwm-document-id: ")
-                    || line.starts_with("<!-- jwm-tags: ")
-                    || line.starts_with("<!-- jwm-block-id: "))
-                    && line.ends_with(" -->"))
-        })
+        .find(|line| !line.trim().is_empty() && !jwm_knowledge::markdown::is_metadata_line(line))
         .map(|line| line.trim().chars().take(48).collect())
         .unwrap_or_else(|| "未命名备忘录".into())
 }
@@ -157,10 +230,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notebook_option_is_explicit_and_preserves_literal_raw_paths() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = OsString::from_vec(b"\xff.md".to_vec());
+        let args = [
+            "--notebook".into(),
+            "research".into(),
+            "--".into(),
+            raw.clone(),
+        ];
+        assert_eq!(
+            parse_launch(true, args).unwrap(),
+            Launch::Open {
+                notebook: Some(PathBuf::from("research")),
+                paths: vec![PathBuf::from(raw)],
+                verification: None,
+            }
+        );
+        assert_eq!(
+            parse_launch(true, ["--".into(), "--notebook".into()]).unwrap(),
+            Launch::Open {
+                notebook: None,
+                paths: vec![PathBuf::from("--notebook")],
+                verification: None,
+            }
+        );
+        assert_eq!(
+            parse_launch(false, ["--notebook".into()]).unwrap(),
+            Launch::Open {
+                notebook: None,
+                paths: vec![PathBuf::from("--notebook")],
+                verification: None,
+            }
+        );
+        assert!(parse_launch(true, ["--notebook".into(), "--".into()]).is_err());
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--notebook".into(),
+                    "research".into(),
+                    "one".into(),
+                    "two".into()
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_notes_launch_requires_a_notebook_and_a_single_member() {
+        let verification = NotesMemberVersion {
+            root: (3, 5),
+            file: [6; 56],
+        };
+        let token = verification.encode();
+        assert_eq!(
+            parse_launch(
+                true,
+                [
+                    "--expect-member".into(),
+                    token.clone().into(),
+                    "--notebook".into(),
+                    "research".into(),
+                    "--".into(),
+                    "note.md".into(),
+                ]
+            )
+            .unwrap(),
+            Launch::Open {
+                notebook: Some(PathBuf::from("research")),
+                paths: vec![PathBuf::from("note.md")],
+                verification: Some(verification),
+            }
+        );
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--expect-member".into(),
+                    token.clone().into(),
+                    "note.md".into()
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--notebook".into(),
+                    "research".into(),
+                    "--expect-member".into(),
+                    token.into()
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn unicode_title_uses_first_nonempty_line_and_bounds_characters() {
         assert_eq!(note_title("\n  购物清单  \n牛奶"), "购物清单");
         assert_eq!(note_title(" \n"), "未命名备忘录");
         assert_eq!(note_title(&"备".repeat(100)).chars().count(), 48);
+        assert_eq!(note_title("<!-- jwm-tags: work -->"), "未命名备忘录");
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            note_title(&jwm_knowledge::markdown::with_identity("", id)),
+            "未命名备忘录"
+        );
+        let (anchored, _, _) = jwm_knowledge::blocks::anchor("# Heading\n", 1).unwrap();
+        assert_eq!(note_title(&anchored), note_title("# Heading\n"));
     }
 
     #[test]

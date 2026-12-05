@@ -1,3 +1,4 @@
+mod knowledge_media;
 pub mod mpris;
 pub mod network;
 mod queue;
@@ -12,6 +13,8 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gtk::prelude::*;
 use jwm_content_core::FileVersion;
+use jwm_knowledge::media_anchors::MediaAnchor;
+use knowledge_media::PendingAnchor;
 use resume::{ResumeStore, SavedPlayback};
 use std::fs::{File, OpenOptions};
 use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
@@ -194,6 +197,7 @@ struct LocalSource {
     path: PathBuf,
     version: FileVersion,
     stamp: Vec<u8>,
+    display_path_only: bool,
 }
 enum MediaSource {
     Local(LocalSource),
@@ -213,6 +217,7 @@ impl Source {
     }
     fn uri(&self) -> String {
         match &self.media {
+            MediaSource::Local(local) if local.display_path_only => String::new(),
             MediaSource::Local(local) => gtk::gio::File::for_path(&local.path).uri().to_string(),
             MediaSource::Remote(uri) => uri.clone(),
         }
@@ -233,8 +238,9 @@ impl Source {
 #[derive(Clone, Copy)]
 struct PlaybackControl {
     speed: f64,
-    a: Option<f64>,
-    b: Option<f64>,
+    a: Option<gst::ClockTime>,
+    b: Option<gst::ClockTime>,
+    saved_interval: bool,
     seek_seq: Option<gst::Seqnum>,
     segment_done: bool,
     rate_pending: bool,
@@ -245,6 +251,7 @@ impl Default for PlaybackControl {
             speed: 1.,
             a: None,
             b: None,
+            saved_interval: false,
             seek_seq: None,
             segment_done: false,
             rate_pending: false,
@@ -277,6 +284,11 @@ struct PendingStep {
     deadline: Instant,
 }
 
+enum SourceStart {
+    Normal(Option<SavedPlayback>),
+    Verified(Option<MediaAnchor>),
+}
+
 struct EngineInner {
     pipeline: gst::Element,
     network_policy: Arc<Mutex<Option<String>>>,
@@ -292,6 +304,7 @@ struct EngineInner {
     source: Mutex<Option<Source>>,
     resume: Mutex<Option<ResumeStore>>,
     resume_restart: Mutex<Option<SavedPlayback>>,
+    knowledge_anchor: Mutex<Option<PendingAnchor>>,
     notices: Mutex<Vec<String>>,
     native_sink: Mutex<Option<gst::Element>>,
     gl_presentation: Arc<AtomicBool>,
@@ -380,6 +393,7 @@ impl Engine {
                 source: Mutex::new(None),
                 resume: Mutex::new(None),
                 resume_restart: Mutex::new(None),
+                knowledge_anchor: Mutex::new(None),
                 notices: Mutex::new(Vec::new()),
                 native_sink: Mutex::new(None),
                 gl_presentation: Arc::new(AtomicBool::new(false)),
@@ -683,6 +697,10 @@ impl Engine {
         {
             return Ok(());
         }
+        if self.reset_knowledge_preroll()? {
+            self.inner.target_playing.store(false, Ordering::Relaxed);
+            return self.pause_for_preroll();
+        }
         *self
             .inner
             .render_restart
@@ -769,9 +787,10 @@ impl Engine {
                 path,
                 version,
                 stamp,
+                display_path_only: false,
             }),
             uri.as_str(),
-            saved,
+            SourceStart::Normal(saved),
         )
     }
 
@@ -779,7 +798,7 @@ impl Engine {
         &self,
         media: MediaSource,
         uri: &str,
-        saved: Option<SavedPlayback>,
+        start: SourceStart,
     ) -> Result<(), String> {
         self.inner
             .pipeline
@@ -841,15 +860,26 @@ impl Engine {
             .lock()
             .map_err(|error| error.to_string())? = None;
         self.inner.pipeline.set_property("suburi", None::<&str>);
+        let id = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed);
         *self
             .inner
             .source
             .lock()
             .map_err(|error| error.to_string())? = Some(Source {
-            id: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
+            id,
             media,
             recent_recorded: false,
         });
+        let (saved, anchor, verified) = match start {
+            SourceStart::Normal(saved) => (saved, None, false),
+            SourceStart::Verified(anchor) => (None, anchor, true),
+        };
+        *self
+            .inner
+            .knowledge_anchor
+            .lock()
+            .map_err(|error| error.to_string())? =
+            anchor.map(|anchor| PendingAnchor::new(id, anchor));
         *self
             .inner
             .resume_restart
@@ -863,7 +893,10 @@ impl Engine {
             .map_err(|error| error.to_string())?
             .as_ref()
             .map(|saved| saved.paused);
-        if let Some(paused) = resume_paused {
+        if verified {
+            self.inner.target_playing.store(false, Ordering::Relaxed);
+            self.pause_for_preroll()
+        } else if let Some(paused) = resume_paused {
             self.inner.target_playing.store(!paused, Ordering::Relaxed);
             self.pause_for_preroll()
         } else {
@@ -913,7 +946,7 @@ impl Engine {
         let Some(source) = source.as_ref() else {
             return Ok(());
         };
-        let Some(source) = source.local() else {
+        let Some(source) = source.local().filter(|source| !source.display_path_only) else {
             return Ok(());
         };
         let opened = source.file.metadata().map_err(|error| error.to_string())?;
@@ -957,10 +990,12 @@ impl Engine {
     }
 
     pub fn resuming(&self) -> bool {
-        self.inner
-            .resume_restart
-            .lock()
-            .is_ok_and(|pending| pending.is_some())
+        self.knowledge_media_pending()
+            || self
+                .inner
+                .resume_restart
+                .lock()
+                .is_ok_and(|pending| pending.is_some())
             || self
                 .inner
                 .render_restart
@@ -1033,7 +1068,12 @@ impl Engine {
         self.inner
             .playback
             .lock()
-            .map(|control| (control.a, control.b))
+            .map(|control| {
+                (
+                    control.a.map(|time| time.seconds_f64()),
+                    control.b.map(|time| time.seconds_f64()),
+                )
+            })
             .unwrap_or((None, None))
     }
 
@@ -1061,7 +1101,7 @@ impl Engine {
                 .playback
                 .lock()
                 .map_err(|error| error.to_string())?;
-            control.a = Some(self.position());
+            control.a = Some(self.clock_position());
             control.b = None;
             control.segment_done = false;
         }
@@ -1072,16 +1112,37 @@ impl Engine {
     }
 
     pub fn mark_repeat_b(&self) -> Result<(), String> {
-        let a = self.repeat_markers().0.ok_or("Set A before setting B")?;
-        self.set_ab_repeat(a, self.position())
+        let a = self
+            .inner
+            .playback
+            .lock()
+            .map_err(|error| error.to_string())?
+            .a
+            .ok_or("Set A before setting B")?;
+        self.set_repeat_times(a, self.clock_position(), false)
     }
 
     pub fn set_ab_repeat(&self, a: f64, b: f64) -> Result<(), String> {
-        if !a.is_finite()
-            || !b.is_finite()
-            || a < 0.
-            || b <= a
-            || (self.duration() > 0. && b > self.duration())
+        if self.knowledge_media_pending() {
+            return Err("Wait for the saved media position to open".into());
+        }
+        let a = gst::ClockTime::try_from_seconds_f64(a).map_err(|error| error.to_string())?;
+        let b = gst::ClockTime::try_from_seconds_f64(b).map_err(|error| error.to_string())?;
+        self.set_repeat_times(a, b, false)
+    }
+
+    fn set_repeat_times(
+        &self,
+        a: gst::ClockTime,
+        b: gst::ClockTime,
+        saved_interval: bool,
+    ) -> Result<(), String> {
+        if b <= a
+            || self
+                .inner
+                .pipeline
+                .query_duration::<gst::ClockTime>()
+                .is_some_and(|duration| duration > gst::ClockTime::ZERO && b > duration)
         {
             return Err("B must follow A within the video".into());
         }
@@ -1094,9 +1155,10 @@ impl Engine {
             let previous = *control;
             control.a = Some(a);
             control.b = Some(b);
+            control.saved_interval = saved_interval;
             previous
         };
-        if let Err(error) = self.seek(a) {
+        if let Err(error) = self.seek_clock(a) {
             *self
                 .inner
                 .playback
@@ -1193,6 +1255,7 @@ impl Engine {
             && !source.recent_recorded
             && self.last_sink_frame().is_some()
             && let MediaSource::Local(local) = &source.media
+            && !local.display_path_only
         {
             source.recent_recorded = jwm_content_recent::publish(
                 local.path.clone(),
@@ -1222,6 +1285,9 @@ impl Engine {
     }
 
     pub fn play(&self) -> Result<(), String> {
+        if self.knowledge_media_pending() {
+            return Err("Wait for the saved media position to open".into());
+        }
         if self.is_remote()
             && (self.inner.failed.load(Ordering::Relaxed)
                 || self.inner.ended.load(Ordering::Relaxed)
@@ -1248,9 +1314,9 @@ impl Engine {
             .map_err(|error| error.to_string())?;
         if control.segment_done
             && let (Some(a), Some(b)) = (control.a, control.b)
-            && (self.position() < a || self.position() >= b)
+            && (self.clock_position() < a || self.clock_position() >= b)
         {
-            self.seek(a)?;
+            self.seek_clock(a)?;
         }
         if control.speed != 1. && !self.is_playing() && !self.is_paused() {
             *self
@@ -1282,7 +1348,19 @@ impl Engine {
             .pipeline
             .set_state(gst::State::Null)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(pending) = self.take_knowledge_anchor() {
+            self.discard_knowledge_source(pending);
+        }
+        if let Ok(mut source) = self.inner.source.lock()
+            && source
+                .as_ref()
+                .and_then(Source::local)
+                .is_some_and(|local| local.display_path_only)
+        {
+            *source = None;
+        }
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -1296,6 +1374,9 @@ impl Engine {
             .pipeline
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
+        if let Some(pending) = self.take_knowledge_anchor() {
+            self.discard_knowledge_source(pending);
+        }
         {
             let mut control = self
                 .inner
@@ -1398,12 +1479,19 @@ impl Engine {
     }
 
     pub fn seek(&self, seconds: f64) -> Result<(), String> {
-        self.timeline_capability()?;
+        if self.knowledge_media_pending() {
+            return Err("Wait for the saved media position to open".into());
+        }
         if !seconds.is_finite() || seconds < 0. {
             return Err("Invalid seek position".into());
         }
         let position =
             gst::ClockTime::try_from_seconds_f64(seconds).map_err(|error| error.to_string())?;
+        self.seek_clock(position)
+    }
+
+    fn seek_clock(&self, position: gst::ClockTime) -> Result<(), String> {
+        self.timeline_capability()?;
         // A paused playbin with recently switched audio/text selectors can
         // hold stream locks needed by a flushing seek (GStreamer 1.20).
         // Advance the pipeline silently while releasing those selectors,
@@ -1438,7 +1526,6 @@ impl Engine {
     }
 
     fn send_seek(&self, position: gst::ClockTime, flushing: bool) -> Result<(), String> {
-        let seconds = position.seconds_f64();
         let control = {
             let mut control = self
                 .inner
@@ -1447,7 +1534,7 @@ impl Engine {
                 .map_err(|error| error.to_string())?;
             if flushing
                 && let (Some(a), Some(b)) = (control.a, control.b)
-                && (seconds < a || seconds >= b)
+                && (position < a || position >= b)
             {
                 control.a = None;
                 control.b = None;
@@ -1458,11 +1545,7 @@ impl Engine {
         if flushing {
             flags |= gst::SeekFlags::FLUSH;
         }
-        let stop = control
-            .b
-            .map(gst::ClockTime::try_from_seconds_f64)
-            .transpose()
-            .map_err(|error| error.to_string())?;
+        let stop = control.b;
         if stop.is_some() {
             flags |= gst::SeekFlags::SEGMENT;
         }
@@ -1774,6 +1857,14 @@ impl Engine {
     }
 
     pub fn select_subtitle(&self, index: Option<i32>) -> Result<(), String> {
+        self.set_subtitle_track(index)?;
+        if self.is_paused() {
+            self.seek(self.position_in_repeat(self.position()))?;
+        }
+        Ok(())
+    }
+
+    fn set_subtitle_track(&self, index: Option<i32>) -> Result<(), String> {
         self.timeline_capability()?;
         if let Some(index) = index {
             if !(0..self.inner.pipeline.property::<i32>("n-text")).contains(&index) {
@@ -1781,11 +1872,7 @@ impl Engine {
             }
             self.inner.pipeline.set_property("current-text", index);
         }
-        self.enable_subtitles(index.is_some())?;
-        if self.is_paused() {
-            self.seek(self.position_in_repeat(self.position()))?;
-        }
-        Ok(())
+        self.enable_subtitles(index.is_some())
     }
 
     pub fn load_subtitle(&self, path: &Path) -> Result<(), String> {
@@ -1850,10 +1937,14 @@ impl Engine {
     }
 
     pub fn position(&self) -> f64 {
+        self.clock_position().seconds_f64()
+    }
+
+    fn clock_position(&self) -> gst::ClockTime {
         self.inner
             .pipeline
             .query_position::<gst::ClockTime>()
-            .map_or(0., |time| time.seconds_f64())
+            .unwrap_or(gst::ClockTime::ZERO)
     }
 
     pub fn duration(&self) -> f64 {
@@ -1954,6 +2045,9 @@ impl Engine {
                         self.inner.failed.store(true, Ordering::Relaxed);
                         self.inner.target_playing.store(false, Ordering::Relaxed);
                         let _ = self.inner.pipeline.set_state(gst::State::Null);
+                        if let Some(pending) = self.take_knowledge_anchor() {
+                            self.discard_knowledge_source(pending);
+                        }
                         if let Ok(mut pending) = self.inner.resume_restart.lock() {
                             *pending = None;
                         }
@@ -1968,6 +2062,9 @@ impl Engine {
                     gst::MessageView::AsyncDone(_) => {
                         if self.inner.pipeline.current_state() != gst::State::Paused {
                             return None;
+                        }
+                        if let Some(result) = self.handle_knowledge_preroll() {
+                            return result.err().map(Err);
                         }
                         let render = self
                             .inner
@@ -2063,6 +2160,9 @@ impl Engine {
                     _ => None,
                 }),
         );
+        if let Some(error) = self.expire_knowledge_anchor() {
+            events.push(Err(error));
+        }
         if events.iter().any(Result::is_ok)
             && self.inner.target_playing.load(Ordering::Relaxed)
             && !self.is_remote()
@@ -2114,11 +2214,13 @@ impl Engine {
             }
         });
         if let Some(a) = repeat
-            && let Err(error) = gst::ClockTime::try_from_seconds_f64(a)
-                .map_err(|error| error.to_string())
-                .and_then(|position| self.send_seek(position, false))
+            && let Err(error) = self.send_seek(a, false)
         {
             let _ = self.clear_ab_repeat();
+            events.push(Err(error));
+        } else if repeat.is_none()
+            && let Some(Err(error)) = self.restart_verified_range_at_end()
+        {
             events.push(Err(error));
         }
         events

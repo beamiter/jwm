@@ -211,6 +211,9 @@ pub(crate) fn install_actions(
             return;
         };
         let browser = state.borrow();
+        if browser.in_knowledge() {
+            return;
+        }
         let parent = browser.parent.clone();
         let target = if let Some(remote) = &browser.tabs.active().remote {
             (browser.remote_pending.is_none() && browser.remote_view.has_listing())

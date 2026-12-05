@@ -587,6 +587,13 @@ pub(super) fn install(
     action.connect_activate({
         let finder = finder.clone();
         move |_, _| {
+            if finder
+                .browser
+                .upgrade()
+                .is_some_and(|state| state.borrow().in_knowledge())
+            {
+                return;
+            }
             let remote_view = finder.browser.upgrade().and_then(|state| {
                 let browser = state.borrow();
                 browser

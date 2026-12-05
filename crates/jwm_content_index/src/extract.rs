@@ -1,11 +1,14 @@
-use super::Kind;
+use super::{Kind, RESEARCH_TAG_SOURCE_BYTES, TEXT_BODY_INDEX_BYTES};
+pub(crate) mod pdf;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
-use jwm_file_core::{Cancellation, PreviewSource};
+use jwm_file_core::{Cancellation, PreviewSource, TEXT_PREVIEW_LIMIT, decode_preview_text};
+pub(crate) use pdf::pdf_extract;
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{self, Read},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::process::CommandExt,
+    os::unix::{fs::FileExt, process::CommandExt},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -20,6 +23,7 @@ pub const PHOTO_WORKER_ARGUMENT: &str = "--jwm-content-index-photo-worker";
 #[derive(Default)]
 pub(crate) struct Fields {
     pub title: String,
+    pub source_title: String,
     pub detail: String,
     pub body: String,
     pub enriched: bool,
@@ -27,28 +31,9 @@ pub(crate) struct Fields {
 
 pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) -> Fields {
     match kind {
-        Kind::Note => source
+        Kind::Note | Kind::Code | Kind::Log => source
             .read_text(cancel)
-            .map(|value| {
-                let body = bounded(&value.text, 65536);
-                let title = body
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("<!--"))
-                    .map(|line| line.trim_start_matches('#').trim())
-                    .map_or_else(String::new, |line| label(line, 180));
-                let detail = body
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with(['#', '<']))
-                    .map_or_else(String::new, |line| label(line, 240));
-                Fields {
-                    title,
-                    detail,
-                    body,
-                    enriched: true,
-                }
-            })
+            .map(|value| text_fields(kind, &value.text))
             .unwrap_or_default(),
         Kind::Image => source
             .clone_input()
@@ -68,6 +53,83 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
             .and_then(|file| probe(file, kind, cancel))
             .filter(|_| source.verify(cancel).is_ok())
             .unwrap_or_default(),
+        // The research catalog stores PDF pages and coverage separately.
+        Kind::Pdf => Fields::default(),
+    }
+}
+
+/// Keep the usual lexical prefix, while reading tags from the whole supported note.
+pub(crate) fn research_markdown(
+    source: PreviewSource,
+    cancel: &Cancellation,
+) -> Option<(Fields, BTreeSet<String>)> {
+    let length = source.version().byte_len();
+    if length <= TEXT_PREVIEW_LIMIT as u64 || length > RESEARCH_TAG_SOURCE_BYTES as u64 {
+        let preview = source.read_text(cancel).ok()?;
+        let tags = if preview.truncated {
+            BTreeSet::new()
+        } else {
+            jwm_markdown::metadata::tags(&preview.text)
+        };
+        return Some((text_fields(Kind::Note, &preview.text), tags));
+    }
+
+    let file = source.clone_input().ok()?;
+    let mut bytes = vec![0; length as usize];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        cancel.check().ok()?;
+        let end = (offset + 8192).min(bytes.len());
+        match file.read_at(&mut bytes[offset..end], offset as u64) {
+            Ok(0) => return None,
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    source.verify(cancel).ok()?;
+    let preview = decode_preview_text(bytes[..=TEXT_PREVIEW_LIMIT].to_vec()).ok()?;
+    let tags = String::from_utf8(bytes)
+        .ok()
+        .map_or_else(BTreeSet::new, |text| jwm_markdown::metadata::tags(&text));
+    cancel.check().ok()?;
+    Some((text_fields(Kind::Note, &preview.text), tags))
+}
+
+fn text_fields(kind: Kind, text: &str) -> Fields {
+    let body = bounded(text, TEXT_BODY_INDEX_BYTES);
+    let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
+    let (title, source_title, first_detail) = if kind == Kind::Note {
+        let line = body.split_inclusive('\n').find(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("<!--")
+        });
+        let title = line
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        let source_title =
+            if line.is_some_and(|line| line.ends_with('\n') || body.len() == text.len()) {
+                title.to_owned()
+            } else {
+                String::new()
+            };
+        (
+            label(title, 180),
+            source_title,
+            lines().find(|line| !line.starts_with(['#', '<'])),
+        )
+    } else {
+        (String::new(), String::new(), lines().next())
+    };
+    let detail = first_detail.map_or_else(String::new, |line| label(line, 240));
+    Fields {
+        title,
+        source_title,
+        detail,
+        body,
+        enriched: true,
     }
 }
 
@@ -164,8 +226,8 @@ fn probe(file: File, kind: Kind, cancel: &Cancellation) -> Option<Fields> {
     Some(Fields {
         title: tag("title").unwrap_or_default(),
         detail,
-        body: String::new(),
         enriched: true,
+        ..Fields::default()
     })
 }
 
@@ -173,12 +235,14 @@ struct ProbePermit;
 
 impl ProbePermit {
     fn acquire() -> Option<Self> {
-        PROBES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < 4).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self)
+        #[allow(
+            deprecated,
+            reason = "MSRV 1.92 predates AtomicUsize::try_update; preserve the bounded atomic update"
+        )]
+        let acquired = PROBES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 4).then_some(count + 1)
+        });
+        acquired.ok().map(|_| Self)
     }
 }
 

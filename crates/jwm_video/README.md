@@ -148,7 +148,7 @@ The Xvfb llvmpipe measurements fall below the 60 fps delivery target, with their
 software GL renderer and dropped/coalesced frames recorded explicitly.
 
 To reproduce automatic GL-error recovery on an owned Xvfb display, run the
-presentation target with `GST_GL_WINDOW=invalid`,
+presentation target with `GST_GL_PLATFORM=invalid`,
 `JWM_VIDEO_REQUIRE_FALLBACK=1`, and `JWM_VIDEO_EXPECT_DECODER=nvh264sldec`.
 The gate requires an explicit retry diagnostic, negotiated system-memory output,
 decoded pixels and EOS. Host-memory presentation can also be measured directly
@@ -390,7 +390,7 @@ The software SRT probe remains the default `subtitle_delay` test. Explicit GL
 error recovery can be checked on an owned X11 display:
 
 ```sh
-GST_GL_WINDOW=invalid GIO_USE_VFS=local GTK_USE_PORTAL=0 \
+GST_GL_PLATFORM=invalid GIO_USE_VFS=local GTK_USE_PORTAL=0 \
   dbus-run-session -- xvfb-run -a cargo +1.92.0 test --locked \
   --manifest-path crates/jwm_video/Cargo.toml --test native_fallback \
   -- --ignored --nocapture

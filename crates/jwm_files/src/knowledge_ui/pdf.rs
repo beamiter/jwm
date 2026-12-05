@@ -1,0 +1,668 @@
+//! Read-only PDF page rendering with page-local text and versioned excerpts.
+
+use super::{
+    Job, QUOTE_TAG, SavedExcerpt, View, add_quote_tag, display_path, error_text, selected_range,
+    unavailable,
+};
+use gtk4::{self as gtk, gdk, gdk_pixbuf, prelude::*};
+use jwm_knowledge::{
+    anchors::{AnchorUnavailable, SourceUnavailable},
+    markdown,
+    pdf_anchors::{PdfAnchorUnavailable, PdfRect, PdfResolution},
+    pdf_workspace::{self, OpenPdfPage, PdfSelection, PdfWorkspaceError},
+    store::{PdfExcerpt, SpaceId},
+};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+};
+
+pub(super) const RENDER_DIMENSION: u32 = 1200;
+
+pub(super) struct Pane {
+    previous: gtk::Button,
+    next: gtk::Button,
+    reload: gtk::Button,
+    page_label: gtk::Label,
+    picture: gtk::Picture,
+    overlay: gtk::DrawingArea,
+    highlight_boxes: Rc<RefCell<Option<Highlight>>>,
+    text: gtk::TextView,
+    no_text: gtk::Label,
+    find: gtk::Entry,
+    find_next: gtk::Button,
+    find_from: Cell<usize>,
+    shown: RefCell<Option<Arc<OpenPdfPage>>>,
+}
+
+struct Highlight {
+    points: (f64, f64),
+    pixels: (f64, f64),
+    boxes: Vec<PdfRect>,
+}
+
+impl Pane {
+    pub(super) fn new(stack: &gtk::Stack) -> Self {
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        panel.set_widget_name("jwm-knowledge-pdf");
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let previous = gtk::Button::with_label("上一页");
+        previous.set_widget_name("jwm-knowledge-pdf-previous");
+        let next = gtk::Button::with_label("下一页");
+        next.set_widget_name("jwm-knowledge-pdf-next");
+        let page_label = gtk::Label::new(None);
+        page_label.set_widget_name("jwm-knowledge-pdf-page");
+        page_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        page_label.set_max_width_chars(36);
+        let reload = gtk::Button::from_icon_name("view-refresh-symbolic");
+        reload.set_widget_name("jwm-knowledge-pdf-reload");
+        reload.set_tooltip_text(Some("重新打开 PDF 当前页"));
+        crate::browser_chrome::accessible_text(&reload, "重新打开 PDF 当前页", None);
+        toolbar.append(&previous);
+        toolbar.append(&page_label);
+        toolbar.append(&next);
+        toolbar.append(&reload);
+        panel.append(&toolbar);
+
+        let picture = gtk::Picture::builder().can_shrink(true).build();
+        picture.set_widget_name("jwm-knowledge-pdf-picture");
+        picture.set_alternative_text(Some("PDF 页面"));
+        let overlay = gtk::DrawingArea::builder().can_target(false).build();
+        overlay.set_widget_name("jwm-knowledge-pdf-highlight");
+        let highlight_boxes = Rc::new(RefCell::new(None::<Highlight>));
+        overlay.set_draw_func({
+            let boxes = highlight_boxes.clone();
+            move |_, cairo, width, height| {
+                if let Some(highlight) = boxes.borrow().as_ref() {
+                    highlight.draw(cairo, width, height);
+                }
+            }
+        });
+        let image = gtk::Overlay::builder()
+            .child(&picture)
+            .vexpand(true)
+            .build();
+        image.add_overlay(&overlay);
+
+        let extracted = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let find = gtk::Entry::builder()
+            .placeholder_text("查找本页文本")
+            .hexpand(true)
+            .width_chars(10)
+            .build();
+        find.set_widget_name("jwm-knowledge-pdf-find");
+        let find_next = gtk::Button::with_label("查找下一处");
+        find_next.set_widget_name("jwm-knowledge-pdf-find-next");
+        let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        find_bar.add_css_class("linked");
+        find_bar.append(&find);
+        find_bar.append(&find_next);
+        extracted.append(&find_bar);
+        let no_text = gtk::Label::new(Some("此页没有可选文本。"));
+        no_text.set_widget_name("jwm-knowledge-pdf-no-text");
+        no_text.set_xalign(0.0);
+        no_text.set_visible(false);
+        extracted.append(&no_text);
+        let text = gtk::TextView::builder()
+            .editable(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(6)
+            .right_margin(6)
+            .build();
+        text.set_widget_name("jwm-knowledge-pdf-text");
+        crate::browser_chrome::accessible_text(&text, "PDF 当前页可选择文本", None);
+        add_quote_tag(&text.buffer());
+        let text_scroll = gtk::ScrolledWindow::builder()
+            .child(&text)
+            .vexpand(true)
+            .min_content_height(82)
+            .build();
+        extracted.append(&text_scroll);
+        let body = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .start_child(&image)
+            .end_child(&extracted)
+            .resize_end_child(false)
+            .position(240)
+            .vexpand(true)
+            .build();
+        panel.append(&body);
+        stack.add_named(&panel, Some("pdf"));
+        Self {
+            previous,
+            next,
+            reload,
+            page_label,
+            picture,
+            overlay,
+            highlight_boxes,
+            text,
+            no_text,
+            find,
+            find_next,
+            find_from: Cell::new(0),
+            shown: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn connect(&self, view: &Rc<View>) {
+        for (button, advance) in [(&self.previous, false), (&self.next, true)] {
+            let view = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = view.upgrade() {
+                    view.turn_pdf_page(advance);
+                }
+            });
+        }
+        let weak = Rc::downgrade(view);
+        self.reload.connect_clicked(move |_| {
+            if let Some(view) = weak
+                .upgrade()
+                .filter(|view| view.is_pdf() && view.pending.borrow().is_none())
+                && let Some(state) = view.current()
+            {
+                view.open_document(state.document, state.query.submitted);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.text.buffer().connect_has_selection_notify(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.sync_controls();
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.find.connect_changed(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.pdf.find_from.set(0);
+                view.sync_controls();
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.find.connect_activate(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.find_in_pdf();
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.find_next.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.find_in_pdf();
+            }
+        });
+    }
+
+    pub(super) fn sync_controls(&self, ready: bool) {
+        let shown = self.shown.borrow();
+        self.previous
+            .set_sensitive(ready && shown.as_ref().is_some_and(|page| page.page_number() > 1));
+        self.next.set_sensitive(
+            ready
+                && shown
+                    .as_ref()
+                    .is_some_and(|page| page.page_number() < page.document().page_count()),
+        );
+        self.reload.set_sensitive(ready);
+        let has_text = ready
+            && shown
+                .as_ref()
+                .is_some_and(|page| !page.text().trim().is_empty());
+        self.find.set_sensitive(has_text);
+        self.find_next
+            .set_sensitive(has_text && !self.find.text().trim().is_empty());
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.shown.borrow().is_some() && self.text.buffer().has_selection()
+    }
+
+    pub(super) fn displays_document(&self, id: &str) -> bool {
+        self.shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|page| page.document().document_id() == id)
+    }
+
+    pub(super) fn clear(&self) {
+        self.clear_page();
+        self.find.set_text("");
+    }
+
+    fn clear_page(&self) {
+        self.shown.take();
+        self.picture.set_paintable(Option::<&gdk::Paintable>::None);
+        self.text.buffer().set_text("");
+        self.page_label.set_text("");
+        self.page_label.set_tooltip_text(None);
+        self.no_text.set_visible(false);
+        self.find_from.set(0);
+        self.highlight_boxes.take();
+        self.overlay.queue_draw();
+    }
+
+    fn display(&self, page: OpenPdfPage) -> Result<(), String> {
+        let rendered = page.rendered();
+        let loader = gdk_pixbuf::PixbufLoader::with_type("png").map_err(error_text)?;
+        loader.write(&rendered.png).map_err(error_text)?;
+        loader.close().map_err(error_text)?;
+        let bitmap = loader.pixbuf().ok_or("无法显示 PDF 页面。")?;
+        if u32::try_from(bitmap.width()).ok() != Some(rendered.width)
+            || u32::try_from(bitmap.height()).ok() != Some(rendered.height)
+        {
+            return Err("PDF 页面图像尺寸不一致。".into());
+        }
+        self.clear_page();
+        self.picture
+            .set_paintable(Some(&gdk::Texture::for_pixbuf(&bitmap)));
+        self.text.buffer().set_text(page.text());
+        self.no_text.set_visible(page.text().trim().is_empty());
+        let count = page.document().page_count();
+        let number = page.page_number();
+        let position = match page.display_label() {
+            Some(label) => format!("{number} / {count} · 页标 {label}"),
+            None => format!("{number} / {count}"),
+        };
+        self.page_label.set_text(&position);
+        self.page_label
+            .set_tooltip_text(page.display_label().map(|_| position.as_str()));
+        self.shown.replace(Some(Arc::new(page)));
+        Ok(())
+    }
+
+    fn highlight(&self, page: &OpenPdfPage, range: Range<usize>, boxes: Vec<PdfRect>) {
+        let text = page.text();
+        let (Some(before), Some(selection)) = (text.get(..range.start), text.get(range)) else {
+            return;
+        };
+        let start = before.chars().count() as i32;
+        let end = start + selection.chars().count() as i32;
+        let buffer = self.text.buffer();
+        buffer.remove_tag_by_name(QUOTE_TAG, &buffer.start_iter(), &buffer.end_iter());
+        let mut start = buffer.iter_at_offset(start);
+        let end = buffer.iter_at_offset(end);
+        buffer.apply_tag_by_name(QUOTE_TAG, &start, &end);
+        self.text.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
+        self.highlight_boxes.replace(Some(Highlight {
+            points: page.size().points(),
+            pixels: (
+                f64::from(page.rendered().width),
+                f64::from(page.rendered().height),
+            ),
+            boxes,
+        }));
+        self.overlay.queue_draw();
+    }
+}
+
+impl Highlight {
+    fn draw(&self, cairo: &gtk::cairo::Context, width: i32, height: i32) {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let scale = (width / self.pixels.0).min(height / self.pixels.1);
+        let fit = (self.pixels.0 * scale, self.pixels.1 * scale);
+        let origin = ((width - fit.0) / 2.0, (height - fit.1) / 2.0);
+        let x_scale = fit.0 / self.points.0;
+        let y_scale = fit.1 / self.points.1;
+        cairo.set_source_rgba(0.95, 0.72, 0.10, 0.40);
+        for bounds in &self.boxes {
+            let (left, top, right, bottom) = bounds.points();
+            cairo.rectangle(
+                origin.0 + left * x_scale,
+                origin.1 + top * y_scale,
+                (right - left) * x_scale,
+                (bottom - top) * y_scale,
+            );
+        }
+        let _ = cairo.fill();
+    }
+}
+
+impl View {
+    pub(super) fn open_pdf_document(
+        self: &Rc<Self>,
+        space: SpaceId,
+        document: String,
+        path: &Path,
+        page: u32,
+        restore_search: bool,
+    ) {
+        self.reader_stack.set_visible_child_name("pdf");
+        self.title.set_text(&display_path(path));
+        let Some(hold) = self.hold(path) else {
+            self.sync_controls();
+            return;
+        };
+        self.status.set_text("正在核对 PDF 来源并读取页面…");
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                let excerpts = store.pdf_excerpts(space, &document).map_err(error_text)?;
+                let opened = pdf_workspace::open_pdf(&mut store, space, &document, &cancel)
+                    .and_then(|opened| {
+                        pdf_workspace::read_page(
+                            &mut store,
+                            &opened,
+                            page.min(opened.page_count()),
+                            RENDER_DIMENSION,
+                            &cancel,
+                        )
+                    });
+                Ok((excerpts, opened))
+            },
+            move |view, (excerpts, opened)| {
+                view.show_pdf_excerpts(excerpts);
+                match opened {
+                    Ok(page) => view.display_pdf_page(page),
+                    Err(failure) => view.status.set_text(&error(failure)),
+                }
+                if restore_search
+                    && let Some(state) = view.current().filter(|state| state.query.submitted)
+                {
+                    view.search_documents(state);
+                }
+            },
+        );
+    }
+
+    fn turn_pdf_page(self: &Rc<Self>, advance: bool) {
+        if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
+            return;
+        }
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return;
+        };
+        let requested = if advance {
+            page.page_number().saturating_add(1)
+        } else {
+            page.page_number().saturating_sub(1)
+        };
+        let opened = page.document().clone();
+        if requested == 0 || requested > opened.page_count() {
+            return;
+        }
+        let Some(hold) = self.hold(opened.path()) else {
+            return;
+        };
+        self.status.set_text("正在读取 PDF 页面…");
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                Ok(pdf_workspace::read_page(
+                    &mut store,
+                    &opened,
+                    requested,
+                    RENDER_DIMENSION,
+                    &cancel,
+                ))
+            },
+            |view, result| match result {
+                Ok(page) => {
+                    view.comment.set_text("");
+                    view.display_pdf_page(page);
+                }
+                Err(failure) => {
+                    view.pdf.clear_page();
+                    view.comment.set_text("");
+                    view.status.set_text(&error(failure));
+                }
+            },
+        );
+    }
+
+    pub(super) fn display_pdf_page(&self, page: OpenPdfPage) {
+        self.layout.reset_reader_scroll();
+        let number = page.page_number();
+        let title = display_path(page.document().path());
+        match self.pdf.display(page) {
+            Ok(()) => {
+                self.reader_stack.set_visible_child_name("pdf");
+                self.title.set_text(&title);
+                self.update(|state| state.pdf_page = Some(number));
+                self.status.set_text("");
+            }
+            Err(failure) => {
+                self.pdf.clear_page();
+                self.status.set_text(&failure);
+            }
+        }
+    }
+
+    pub(super) fn capture_pdf(self: &Rc<Self>, space: SpaceId) {
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return;
+        };
+        let Some(range) = selected_range(&self.pdf.text.buffer(), page.text()) else {
+            return;
+        };
+        let Ok(request_id) = markdown::new_id() else {
+            self.status.set_text("无法生成摘录编号。");
+            return;
+        };
+        let comment = self.comment.text().to_string();
+        let original_comment = comment.clone();
+        self.run(
+            Job::Write,
+            None,
+            move |mut store, _| {
+                pdf_workspace::capture_selection(
+                    &mut store,
+                    space,
+                    &page,
+                    PdfSelection {
+                        request_id: &request_id,
+                        range,
+                        comment: &comment,
+                    },
+                )
+                .map_err(error)?;
+                store
+                    .pdf_excerpts(space, page.document().document_id())
+                    .map_err(error_text)
+            },
+            move |view, excerpts| {
+                if view.comment.text().as_str() == original_comment {
+                    view.comment.set_text("");
+                }
+                view.show_pdf_excerpts(excerpts);
+                view.status.set_text("摘录已保存。");
+            },
+        );
+    }
+
+    pub(super) fn show_pdf_excerpts(&self, excerpts: Vec<PdfExcerpt>) {
+        self.show_saved_excerpts(excerpts.into_iter().map(SavedExcerpt::Pdf).collect());
+    }
+
+    pub(super) fn reopen_pdf(self: &Rc<Self>, excerpt: PdfExcerpt) {
+        let Some(state) = self.current() else { return };
+        let (Some(space), Some(document)) = (state.space, state.document) else {
+            return;
+        };
+        let Some(hold) = self.hold_document(&document) else {
+            return;
+        };
+        self.status.set_text("正在核对 PDF 摘录来源…");
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                Ok(pdf_workspace::reopen_excerpt(
+                    &mut store,
+                    space,
+                    &excerpt,
+                    RENDER_DIMENSION,
+                    &cancel,
+                ))
+            },
+            |view, result| view.display_reopened_pdf(result),
+        );
+    }
+
+    pub(super) fn display_reopened_pdf(
+        &self,
+        result: Result<pdf_workspace::ReopenedPdfExcerpt, PdfWorkspaceError>,
+    ) {
+        self.pdf.clear_page();
+        self.comment.set_text("");
+        let reopened = match result {
+            Ok(reopened) => reopened,
+            Err(failure) => {
+                self.status.set_text(&error(failure));
+                return;
+            }
+        };
+        let updated = matches!(&reopened.resolution, PdfResolution::Updated(_));
+        match reopened.resolution {
+            PdfResolution::Exact(location) | PdfResolution::Updated(location) => {
+                let Some(page) = reopened.page else {
+                    self.status.set_text("无法显示定位到的 PDF 页面。");
+                    return;
+                };
+                self.display_pdf_page(page);
+                if let Some(page) = self.pdf.shown.borrow().clone()
+                    && let Some(range) = location.range.as_range()
+                {
+                    self.pdf.highlight(&page, range, location.rectangles);
+                    self.status.set_text(if updated {
+                        "PDF 已更新，已重新定位摘录。"
+                    } else {
+                        "已定位 PDF 摘录原文。"
+                    });
+                }
+            }
+            PdfResolution::Ambiguous {
+                candidates,
+                has_more,
+            } => {
+                let mut pages = candidates
+                    .iter()
+                    .map(|location| location.page_index + 1)
+                    .collect::<Vec<_>>();
+                pages.sort_unstable();
+                pages.dedup();
+                let list = pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let more = if has_more { "等" } else { "" };
+                self.status
+                    .set_text(&format!("第 {list} {more}页有多个可能位置，请核对原文。"));
+            }
+            PdfResolution::Unavailable(reason) => self.status.set_text(pdf_unavailable(reason)),
+        }
+    }
+
+    fn find_in_pdf(&self) {
+        if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
+            return;
+        }
+        let query = self.pdf.find.text();
+        let query = query.trim();
+        let Some(page) = self
+            .pdf
+            .shown
+            .borrow()
+            .clone()
+            .filter(|_| !query.is_empty())
+        else {
+            return;
+        };
+        let text = page.text();
+        let after = self.pdf.find_from.get();
+        let start = text
+            .get(after..)
+            .and_then(|text| text.find(query))
+            .map(|start| after + start)
+            .or_else(|| text.find(query));
+        let Some(start) = start else {
+            self.status.set_text("本页未找到所查文本。");
+            return;
+        };
+        let end = start + query.len();
+        self.pdf.find_from.set(end);
+        let boxes = page
+            .words()
+            .iter()
+            .filter(|word| word.range.start < end && word.range.end > start)
+            .map(|word| word.bounds)
+            .collect();
+        self.pdf.highlight(&page, start..end, boxes);
+        self.status.set_text("已定位本页匹配文本。");
+    }
+
+    pub(super) fn highlight_pdf_evidence(&self, range: Range<usize>) -> bool {
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return false;
+        };
+        if page.text().get(range.clone()).is_none_or(str::is_empty) {
+            return false;
+        }
+        let boxes = page
+            .words()
+            .iter()
+            .filter(|word| word.range.start < range.end && word.range.end > range.start)
+            .map(|word| word.bounds)
+            .collect();
+        self.pdf.highlight(&page, range, boxes);
+        true
+    }
+}
+
+pub(super) fn supports(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+pub(super) fn error(failure: PdfWorkspaceError) -> String {
+    match failure {
+        PdfWorkspaceError::Unavailable(SourceUnavailable::Unverified) => {
+            "PDF 版本或来源授权已变化，请重新打开核对。".into()
+        }
+        PdfWorkspaceError::Unavailable(reason) => {
+            unavailable(AnchorUnavailable::Source(reason)).into()
+        }
+        failure => error_text(failure),
+    }
+}
+
+fn pdf_unavailable(reason: PdfAnchorUnavailable) -> &'static str {
+    match reason {
+        PdfAnchorUnavailable::Source(reason) => unavailable(AnchorUnavailable::Source(reason)),
+        PdfAnchorUnavailable::PartialPageCoverage => "只核对了部分页面，无法确认唯一的摘录位置。",
+        PdfAnchorUnavailable::QuoteNotFound => "当前 PDF 版本中未找到摘录原文。",
+        _ => "无法核对原 PDF 页码或摘录位置。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_paints_the_cropped_rotated_page_at_its_fitted_origin() {
+        let mut surface =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 90, 100).unwrap();
+        let stride = surface.stride() as usize;
+        let cairo = gtk::cairo::Context::new(&surface).unwrap();
+        Highlight {
+            points: (180.0, 260.0),
+            pixels: (250.0, 360.0),
+            boxes: vec![PdfRect::from_points(0.0, 0.0, 45.0, 65.0).unwrap()],
+        }
+        .draw(&cairo, 90, 100);
+        drop(cairo);
+        let pixels = surface.data().unwrap();
+        let alpha = |x: usize, y: usize| {
+            let start = y * stride + x * 4;
+            u32::from_ne_bytes(pixels[start..start + 4].try_into().unwrap()) >> 24
+        };
+        assert!(alpha(20, 15) > 0);
+        assert_eq!(alpha(5, 15), 0);
+        assert_eq!(alpha(35, 15), 0);
+        assert_eq!(alpha(20, 40), 0);
+    }
+}

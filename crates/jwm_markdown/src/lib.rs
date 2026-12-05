@@ -2,6 +2,9 @@
 
 mod highlight;
 mod math;
+pub mod metadata;
+pub mod references;
+pub mod source_outline;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 

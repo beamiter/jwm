@@ -6,15 +6,7 @@ const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 pub(crate) fn markup(source: &str) -> String {
     jwm_markdown::advanced_pango_markup(source, MAX_PREVIEW_BYTES, |html| {
-        html.trim_end_matches(['\r', '\n'])
-            .strip_prefix("<!-- jwm-block-id: ")
-            .and_then(|value| value.strip_suffix(" -->"))
-            .is_some_and(|id| {
-                id.len() == 32
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
+        jwm_knowledge::blocks::marker_id(html).is_some()
     })
     .unwrap_or_else(|| "预览限于 256 KiB；源文件仍可编辑和保存。".into())
 }

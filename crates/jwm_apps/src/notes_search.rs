@@ -1,6 +1,8 @@
 //! Persistent FTS5 candidates with source reconciliation and opened-path witnesses.
-use super::{MAX_TEXT_BYTES, knowledge, read_limited};
+use super::{MAX_TEXT_BYTES, read_limited};
+use crate::notes_scope::{NotebookScope, descriptor_path};
 use jwm_content_core::FileVersion;
+use jwm_knowledge::markdown::{tags, valid_tag};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +22,36 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+fn query_text(query: &str) -> Option<&str> {
+    let mut remainder = query;
+    while let Some(tag) = remainder.strip_prefix("tag:") {
+        let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+        if !valid_tag(&tag[..end]) {
+            return None;
+        }
+        remainder = tag[end..].trim_start();
+    }
+    Some(remainder)
+}
+
+fn matches_query(text: &str, query: &str) -> bool {
+    let Some(remainder) = query_text(query) else {
+        return false;
+    };
+    let mut filters = query;
+    if filters != remainder {
+        let available = tags(text);
+        while let Some(tag) = filters.strip_prefix("tag:") {
+            let end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            if !available.contains(&tag[..end]) {
+                return false;
+            }
+            filters = tag[end..].trim_start();
+        }
+    }
+    remainder.is_empty() || text.to_lowercase().contains(remainder)
+}
 
 const APPLICATION_ID: i64 = 0x4a574e53;
 const SCHEMA: &str = "
@@ -101,10 +133,45 @@ fn check_root(root: &Path, identity: (u64, u64)) -> Result<(), String> {
 /// Open only normal descendants of the selected directory, without following
 /// intermediate or final symlinks. Callers retain this descriptor while reading.
 pub(super) fn open_member(root: &Path, identity: (u64, u64), path: &Path) -> Result<File, String> {
+    open_member_from(root, identity, path, directory(root)?)
+}
+
+pub(super) fn open_scoped_member(scope: &NotebookScope, path: &Path) -> Result<File, String> {
+    let path = scope.member_path(path)?;
+    let name = path.file_name().ok_or("笔记文件名无效。")?;
+    let parent = scope.member_parent(&path)?;
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(descriptor_path(&parent).join(name))
+        .map_err(|error| error.to_string())?;
+    let metadata = pinned.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("请选择笔记本内的普通文本文件。".into());
+    }
+    let file = File::open(descriptor_path(&pinned)).map_err(|error| error.to_string())?;
+    let current = scope.member_parent(&path)?;
+    let named = fs::symlink_metadata(descriptor_path(&current).join(name))
+        .map_err(|error| error.to_string())?;
+    if !named.is_file()
+        || FileVersion::from(&named) != FileVersion::from(&metadata)
+        || FileVersion::from(&file.metadata().map_err(|error| error.to_string())?)
+            != FileVersion::from(&metadata)
+    {
+        return Err("笔记路径已更改或被替换。".into());
+    }
+    Ok(file)
+}
+
+fn open_member_from(
+    root: &Path,
+    identity: (u64, u64),
+    path: &Path,
+    mut parent: File,
+) -> Result<File, String> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| "搜索结果超出笔记目录。")?;
-    let mut parent = directory(root)?;
     if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
         return Err("搜索结果所属目录已被替换。".into());
     }
@@ -205,8 +272,17 @@ fn read_note(path: &Path, expected: &fs::Metadata) -> Result<Option<String>, Str
 }
 
 pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result<Snapshot, String> {
+    direct_in(root, None, query, cancelled)
+}
+
+pub(super) fn direct_in(
+    root: &Path,
+    scope: Option<&NotebookScope>,
+    query: &str,
+    cancelled: &AtomicBool,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
-    let opened = directory(root)?;
+    let opened = scope.map_or_else(|| directory(root), NotebookScope::directory)?;
     let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
     let mut snapshot = Snapshot::empty(identity);
     let mut rows = Vec::new();
@@ -219,7 +295,7 @@ pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result
             snapshot.metrics.observed += 1;
             snapshot.metrics.read_files += 1;
             if let Some(body) = read_note(&anchored, &metadata)?
-                && knowledge::matches_query(&body, query)
+                && matches_query(&body, query)
             {
                 snapshot
                     .versions
@@ -249,6 +325,9 @@ pub(super) fn direct(root: &Path, query: &str, cancelled: &AtomicBool) -> Result
         })
         .collect();
     snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    if let Some(scope) = scope {
+        scope.verify()?;
+    }
     Ok(snapshot)
 }
 
@@ -261,6 +340,7 @@ pub(super) fn cache_path(root: &Path, cache: &Path) -> PathBuf {
 
 fn indexed(
     root: &Path,
+    explicit_scope: Option<&NotebookScope>,
     cache: &Path,
     query: &str,
     cancelled: Arc<AtomicBool>,
@@ -322,7 +402,7 @@ fn indexed(
     connection
         .progress_handler(1000, Some(move || interrupt.load(Ordering::Relaxed)))
         .map_err(|e| e.to_string())?;
-    let opened = directory(root)?;
+    let opened = explicit_scope.map_or_else(|| directory(root), NotebookScope::directory)?;
     let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
     let mut snapshot = Snapshot::empty(identity);
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
@@ -452,7 +532,7 @@ fn indexed(
             )
             .map_err(|e| e.to_string())?;
     }
-    let text = knowledge::query_text(query).unwrap_or("");
+    let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
     let sql = if snapshot.metrics.fts_used {
         "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
@@ -467,7 +547,7 @@ fn indexed(
             return Err("搜索已取消。".into());
         }
         let body: String = row.get(2).map_err(|e| e.to_string())?;
-        if !knowledge::matches_query(&body, query) {
+        if !matches_query(&body, query) {
             continue;
         }
         use std::os::unix::ffi::OsStringExt;
@@ -491,6 +571,9 @@ fn indexed(
     drop(rows);
     drop(statement);
     check_root(root, identity)?;
+    if let Some(scope) = explicit_scope {
+        scope.verify()?;
+    }
     if cancelled.load(Ordering::Relaxed) {
         return Err("搜索已取消。".into());
     }
@@ -505,11 +588,21 @@ pub(super) fn scan(
     query: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Snapshot, String> {
+    scan_in(root, None, cache, query, cancelled)
+}
+
+pub(super) fn scan_in(
+    root: &Path,
+    scope: Option<&NotebookScope>,
+    cache: &Path,
+    query: &str,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Snapshot, String> {
     let started = Instant::now();
-    let mut result = match indexed(root, cache, query, cancelled.clone()) {
+    let mut result = match indexed(root, scope, cache, query, cancelled.clone()) {
         Ok(snapshot) => Ok(snapshot),
         Err(error) if !cancelled.load(Ordering::Relaxed) => {
-            direct(root, query, &cancelled).map(|mut snapshot| {
+            direct_in(root, scope, query, &cancelled).map(|mut snapshot| {
                 snapshot.index_error = Some(error);
                 snapshot
             })
@@ -530,6 +623,26 @@ pub(super) fn scan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_tags_filter_without_changing_literal_body_search() {
+        let text = "Title\nNeedle with spaces\n<!-- jwm-tags: Work, 中文, work -->\n```markdown\n<!-- jwm-tags: hidden -->\n```\n";
+        assert_eq!(tags(text).into_iter().collect::<Vec<_>>(), ["work", "中文"]);
+        assert!(matches_query(text, "tag:work tag:中文 needle with spaces"));
+        assert!(matches_query(text, "needle with spaces"));
+        assert!(!matches_query(text, "tag:hidden"));
+        assert!(!matches_query(text, "tag:unknown needle"));
+        assert!(!matches_query(text, "tag:work missing"));
+        assert!(!matches_query(text, "tag:"));
+        assert!(tags("<!-- jwm-tags: malformed tag -->").is_empty());
+        assert!(tags("`<!-- jwm-tags: inline -->`").is_empty());
+        assert!(matches_query("<!-- jwm-tags: İ -->", "tag:i\u{0307}"));
+        let expanded = "İ".repeat(64);
+        assert!(matches_query(
+            &format!("<!-- jwm-tags: {expanded} -->"),
+            &format!("tag:{}", expanded.to_lowercase())
+        ));
+    }
+
     use super::*;
     use std::{
         io::Write,
@@ -824,7 +937,7 @@ mod tests {
                 [
                     include_bytes!("notes_search.rs").as_slice(),
                     include_bytes!("notes.rs").as_slice(),
-                    include_bytes!("notes_knowledge.rs").as_slice(),
+                    include_bytes!("../../jwm_knowledge/src/markdown.rs").as_slice(),
                     include_bytes!("../Cargo.lock").as_slice()
                 ]
                 .concat()

@@ -6,7 +6,9 @@ on:
     paths:
       - 'crates/jwm_apps/**'
       - 'crates/jwm_content_core/**'
+      - 'crates/jwm_file_core/**'
       - 'crates/jwm_markdown/**'
+      - 'crates/jwm_knowledge/**'
       - 'crates/jwm_music/**'
       - 'crates/jwm_video/**'
       - 'crates/jwm_mpris/**'

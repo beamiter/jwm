@@ -22,6 +22,7 @@ accesskit = { version = "=0.24.1", optional = true }
 accesskit_winit = { version = "=0.32.2", optional = true, default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
 jwm_ipc_client = { path = "../jwm_ipc_client" }
 jwm_content_core = { path = "../jwm_content_core" }
+jwm_file_core = { path = "../jwm_file_core" }
 jwm_content_recent = { path = "../jwm_content_recent" }
 jwm_content_image = { path = "../jwm_content_image", features = ["disk-cache", "native-jpeg"] }
 jwm_content_metadata = { path = "../jwm_content_metadata" }
@@ -39,6 +40,7 @@ arboard = { version = "3.6.1", default-features = false, features = ["wayland-da
 unicode-segmentation = "1.12"
 jwm_content_mermaid = { path = "../jwm_content_mermaid" }
 jwm_markdown = { path = "../jwm_markdown" }
+jwm_knowledge = { path = "../jwm_knowledge" }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pnm"] }
 

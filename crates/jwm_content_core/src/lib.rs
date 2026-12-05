@@ -2,6 +2,7 @@
 
 mod byte_cache;
 pub mod commands;
+pub mod text_formats;
 pub use byte_cache::ByteCache;
 
 #[cfg(unix)]
@@ -27,6 +28,11 @@ impl FileVersion {
 
     pub fn byte_len(self) -> u64 {
         self.length
+    }
+
+    /// Read the recorded length from a replaceable cache key.
+    pub fn cached_byte_len(key: &[u8; 56]) -> u64 {
+        u64::from_le_bytes(key.as_chunks::<8>().0[2])
     }
 
     /// Stable little-endian key material for replaceable cache formats.

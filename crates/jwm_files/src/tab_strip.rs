@@ -418,6 +418,7 @@ pub(super) struct TabStrip {
     owner: Rc<()>,
     context: Rc<crate::tab_context::Context>,
     reveal: Rc<ActiveReveal>,
+    knowledge: RefCell<Option<Rc<crate::knowledge_ui::View>>>,
 }
 
 impl TabStrip {
@@ -500,10 +501,18 @@ impl TabStrip {
             owner,
             context,
             reveal,
+            knowledge: RefCell::new(None),
         }
     }
 
+    pub(super) fn set_knowledge(&self, knowledge: Rc<crate::knowledge_ui::View>) {
+        self.knowledge.replace(Some(knowledge));
+    }
+
     pub(super) fn sync(&self, tabs: &Tabs) {
+        if let Some(knowledge) = self.knowledge.borrow().as_ref() {
+            knowledge.sync(tabs);
+        }
         self.context.update(tabs);
         let active = tabs.active_id();
         let paths = describe_tabs(tabs.iter().map(|(id, path)| {

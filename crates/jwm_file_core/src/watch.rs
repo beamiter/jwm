@@ -1,8 +1,10 @@
-use crate::DirectoryHandle;
+use crate::{DirectoryHandle, IndexChildKey, index_walk::is_index_basename};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
-use std::{ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, time::Instant};
+use std::{
+    collections::BTreeSet, ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectoryChange {
@@ -164,24 +166,83 @@ pub enum IndexChanges {
     Full,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum IndexContentChanges {
+    /// File basenames to observe again under the witnessed directory.
+    Files(Vec<IndexChildKey>),
+    /// The watch set must be replaced by a complete reconciled walk.
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexWatchMode {
+    Names,
+    Content,
+    ContentInvalidated,
+}
+
+const CONTENT_CHILD_EVENTS: ReadFlags = ReadFlags::MODIFY
+    .union(ReadFlags::CLOSE_WRITE)
+    .union(ReadFlags::ATTRIB)
+    .union(ReadFlags::CREATE)
+    .union(ReadFlags::DELETE)
+    .union(ReadFlags::MOVED_FROM)
+    .union(ReadFlags::MOVED_TO);
+const CONTENT_INVALIDATION: ReadFlags = ReadFlags::ISDIR
+    .union(ReadFlags::QUEUE_OVERFLOW)
+    .union(ReadFlags::DELETE_SELF)
+    .union(ReadFlags::MOVE_SELF)
+    .union(ReadFlags::UNMOUNT)
+    .union(ReadFlags::IGNORED);
+const CONTENT_MAX_EVENTS: usize = 4096;
+const CONTENT_MAX_FILES: usize = 128;
+
 pub struct IndexWatchSet {
     fd: OwnedFd,
     directories: std::collections::HashMap<i32, WatchedDirectory>,
     unavailable: bool,
+    mode: IndexWatchMode,
 }
 
 impl IndexWatchSet {
     pub fn new() -> io::Result<Self> {
+        Self::with_mode(IndexWatchMode::Names)
+    }
+
+    /// Opt in to per-file dirty hints, including in-place writes. Arm during
+    /// `visit_watched_local_index` and reconcile with `content_changes`.
+    pub fn new_content() -> io::Result<Self> {
+        Self::with_mode(IndexWatchMode::Content)
+    }
+
+    fn with_mode(mode: IndexWatchMode) -> io::Result<Self> {
         Ok(Self {
             fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?,
             directories: Default::default(),
             unavailable: false,
+            mode,
         })
     }
 
     /// An OS watch installation failed, independent from the directory read.
     pub fn unavailable(&self) -> bool {
         self.unavailable
+    }
+
+    pub(crate) fn begin_index_walk(&mut self) -> bool {
+        if self.mode == IndexWatchMode::Names
+            || (self.mode == IndexWatchMode::Content && self.directories.is_empty())
+        {
+            return true;
+        }
+        self.invalidate_content();
+        false
+    }
+
+    pub(crate) fn invalidate_content(&mut self) {
+        if self.mode != IndexWatchMode::Names {
+            self.mode = IndexWatchMode::ContentInvalidated;
+        }
     }
 
     pub(crate) fn arm(
@@ -191,6 +252,10 @@ impl IndexWatchSet {
         identity: crate::FileIdentity,
     ) -> io::Result<i32> {
         let pinned = format!("/proc/self/fd/{}", directory.as_raw_fd());
+        let content = match self.mode {
+            IndexWatchMode::Names => WatchFlags::empty(),
+            _ => WatchFlags::MODIFY | WatchFlags::CLOSE_WRITE,
+        };
         let wd = inotify::add_watch(
             &self.fd,
             pinned.as_str(),
@@ -201,7 +266,8 @@ impl IndexWatchSet {
                 | WatchFlags::ATTRIB
                 | WatchFlags::DELETE_SELF
                 | WatchFlags::MOVE_SELF
-                | WatchFlags::ONLYDIR,
+                | WatchFlags::ONLYDIR
+                | content,
         )
         .inspect_err(|_| self.unavailable = true)?;
         let entry = WatchedDirectory {
@@ -213,6 +279,7 @@ impl IndexWatchSet {
             namespace_changed: false,
         };
         if self.directories.insert(wd, entry).is_some() {
+            self.invalidate_content();
             return Err(io::Error::other(
                 "index directory changed while installing watches",
             ));
@@ -228,6 +295,10 @@ impl IndexWatchSet {
     }
 
     pub fn changes(&mut self) -> io::Result<IndexChanges> {
+        if self.mode != IndexWatchMode::Names {
+            self.mode = IndexWatchMode::ContentInvalidated;
+            return Ok(IndexChanges::Full);
+        }
         let mut buf = [MaybeUninit::uninit(); 8192];
         let mut reader = Reader::new(&self.fd, &mut buf);
         let mut seen = std::collections::BTreeMap::new();
@@ -272,6 +343,68 @@ impl IndexWatchSet {
             }
         }
         Ok(IndexChanges::Full)
+    }
+
+    /// Drain a bounded set of content changes. A full reconciliation stays
+    /// required even if later calls find no events. Name-only watches require
+    /// full content reconciliation.
+    pub fn content_changes(&mut self) -> io::Result<IndexContentChanges> {
+        if self.mode != IndexWatchMode::Content {
+            return Ok(IndexContentChanges::Full);
+        }
+        let changes = if self.unavailable || self.directories.is_empty() {
+            IndexContentChanges::Full
+        } else {
+            self.read_content_changes()
+        };
+        if matches!(changes, IndexContentChanges::Full) {
+            self.invalidate_content();
+        }
+        Ok(changes)
+    }
+
+    fn read_content_changes(&self) -> IndexContentChanges {
+        let mut buf = [MaybeUninit::uninit(); 8192];
+        let mut reader = Reader::new(&self.fd, &mut buf);
+        let mut seen = BTreeSet::new();
+        for _ in 0..CONTENT_MAX_EVENTS {
+            match reader.next() {
+                Ok(event) => {
+                    let flags = event.events();
+                    let name = event.file_name().map(|name| name.to_bytes());
+                    let Some(name) = name.filter(|name| is_index_basename(name)) else {
+                        return IndexContentChanges::Full;
+                    };
+                    if flags.intersects(CONTENT_INVALIDATION)
+                        || !flags.intersects(CONTENT_CHILD_EVENTS)
+                        || !self.directories.contains_key(&event.wd())
+                    {
+                        return IndexContentChanges::Full;
+                    }
+                    seen.insert((event.wd(), OsStr::from_bytes(name).to_owned()));
+                    if seen.len() > CONTENT_MAX_FILES {
+                        return IndexContentChanges::Full;
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return IndexContentChanges::Files(
+                        seen.into_iter()
+                            .map(|(wd, name)| {
+                                let dir = &self.directories[&wd];
+                                IndexChildKey {
+                                    directory: dir.relative.clone(),
+                                    directory_identity: dir.identity,
+                                    name,
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+                Err(_) => return IndexContentChanges::Full,
+            }
+        }
+        IndexContentChanges::Full
     }
 }
 

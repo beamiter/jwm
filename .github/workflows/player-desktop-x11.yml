@@ -10,6 +10,8 @@ on:
       - 'bridge/dist/jwm-video.desktop'
       - 'bridge/src/bin/jwm_player.rs'
       - 'bridge/src/player/**'
+      - 'bridge/tests/player_knowledge.rs'
+      - 'crates/jwm_knowledge/src/media_anchors.rs'
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
       - 'scripts/test_player_ui.py'
@@ -24,6 +26,8 @@ on:
       - 'bridge/dist/jwm-video.desktop'
       - 'bridge/src/bin/jwm_player.rs'
       - 'bridge/src/player/**'
+      - 'bridge/tests/player_knowledge.rs'
+      - 'crates/jwm_knowledge/src/media_anchors.rs'
       - 'scripts/ci-install-deps.sh'
       - 'scripts/test-player-desktop-entrypoints.py'
       - 'scripts/test_player_ui.py'
@@ -69,6 +73,12 @@ jobs:
         run: /usr/bin/python3 scripts/test_player_queue_identity.py -v QueueX11
       - name: Build the shipping player
         run: cargo build --manifest-path bridge/Cargo.toml --locked --bin jwm-player --target-dir target/player-desktop
+      - name: Verify the shipped player can reopen a pinned Knowledge source
+        timeout-minutes: 2
+        run: |
+          JWM_TEST_NATIVE_KNOWLEDGE_PLAYER=1 xvfb-run -a cargo test --locked \
+            --manifest-path bridge/Cargo.toml --target-dir target/player-desktop \
+            --test player_knowledge -- --nocapture
       - name: Launch the Music and Video desktop entries with real GIO, player and mpv
         timeout-minutes: 2
         run: /usr/bin/python3 scripts/test-player-desktop-entrypoints.py target/player-desktop/debug/jwm-player
