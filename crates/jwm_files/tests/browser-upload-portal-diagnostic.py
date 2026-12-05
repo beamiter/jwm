@@ -88,7 +88,6 @@ def main():
     (fixture / "交接 % 浏览器副本.txt").write_bytes(b"do not read the sibling\n")
     profile = root / "chrome-profile"
     profile.mkdir(mode=0o700)
-    version = subprocess.check_output([chrome, "--version"], timeout=6, text=True).strip()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/"
@@ -123,6 +122,11 @@ def main():
                 return next((t["webSocketDebuggerUrl"] for t in tabs if t.get("url") == url), None)
 
             browser = Browser(wait_for(target, "private browser tab unavailable", seconds=18))
+            # Bind provenance to the live browser instead of starting a second
+            # launcher from a freshly redirected HOME just to query its version.
+            version = browser.call("Browser.getVersion")["product"]
+            assert version.startswith(("Chrome/", "Chromium/")), version
+            print("native browser:", version, "pid", process.pid, flush=True)
 
             def evaluate(expression):
                 return browser.call("Runtime.evaluate", expression=expression,
