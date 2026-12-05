@@ -8,10 +8,16 @@ permissions:
 jobs:
   folio:
     runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 22
     env:
       FOLIO_SOURCE: e759cc99ce18edfa1c59a0c206d8f160019fb20c
     steps:
+      - name: Prepare Git on disposable Arch runner
+        run: pacman -Syu --noconfirm --needed git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -21,14 +27,13 @@ jobs:
           ref: e759cc99ce18edfa1c59a0c206d8f160019fb20c
           path: folio-source
           persist-credentials: false
-      - name: Install isolated Qt and native display dependencies
+      - name: Install current Arch Qt and private display dependencies
         run: |
-          bash scripts/ci-install-deps.sh cmake ninja-build build-essential pkg-config qt6-base-dev \
-            qt6-declarative-dev qt6-declarative-dev-tools libfontconfig1-dev libglib2.0-dev zlib1g-dev \
-            qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtquick-controls \
-            qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtqml-models \
-            qml6-module-qtqml-workerscript qml6-module-qt-labs-folderlistmodel \
-            xvfb xauth xdotool xclip dbus-x11 fonts-noto-cjk imagemagick
+          pacman -S --noconfirm --needed cmake ninja gcc make pkgconf glib2 fontconfig zlib \
+            qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
+            libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
+            noto-fonts-cjk imagemagick python
+          useradd -M folio-test
       - name: Build frozen upstream Folio, not a distribution package
         run: |
           set -euo pipefail
@@ -36,7 +41,8 @@ jobs:
           mkdir -p "$dir"
           test "$(git -C folio-source rev-parse HEAD)" = "$FOLIO_SOURCE"
           printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git rev-parse HEAD)" > "$dir/source.txt"
-          dpkg-query -W qt6-base-dev qt6-declarative-dev >> "$dir/source.txt"
+          cat /etc/os-release >> "$dir/source.txt"
+          pacman -Q qt6-base qt6-declarative mesa >> "$dir/source.txt"
           cmake -S folio-source -B "$RUNNER_TEMP/folio-build" -G Ninja \
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
           cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
@@ -46,6 +52,11 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/folio-smoke"
+          chown folio-test "$dir"
+          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" <<'PRIVATE'
+          set -euo pipefail
+          folio="$1"
+          dir="$2"
           profile=$(mktemp -d)
           trap 'rm -rf -- "$profile"' EXIT
           /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files 10000 > "$dir/manifest.json"
@@ -55,7 +66,7 @@ jobs:
           export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
           dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' bash -s -- \
-            "$RUNNER_TEMP/folio-build/folio" "$profile/corpus/search-root" "$dir" <<'SH'
+            "$folio" "$profile/corpus/search-root" "$dir" <<'SH'
           set -euo pipefail
           "$1" "$2" > "$3/folio.log" 2>&1 &
           app=$!
@@ -74,6 +85,7 @@ jobs:
           import -window "$window" "$3/after-down.png"
           printf 'Native capture only; no result identity, open receipt or comparison score asserted.\n' > "$3/limitations.txt"
           SH
+          PRIVATE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
