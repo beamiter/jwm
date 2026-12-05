@@ -1,6 +1,8 @@
 //! A bounded process-local cache of watched root indexes. Each connection
 //! and all filesystem reads stay on its owner thread.
 mod cache;
+#[cfg(all(test, feature = "files-hint-validation"))]
+mod hint_handoff_validation;
 
 use futures_channel::oneshot;
 use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary};
