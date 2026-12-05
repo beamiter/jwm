@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 TITLE = "Private Orca GTK control"
 PHRASE = "violet meadow"
 STOCK_LINE = "amber harbor"
+BODY = {"alpha": "alpha compass", "beta": "beta lantern"}
 
 
 def control():
@@ -226,12 +227,15 @@ def correlate_speech(events, phrase, start_ns):
 
 
 
-def find_in_review(root, label, phrase, owner_pid):
-    # Search only an interior substring: the complete line cannot be an
-    # echo of text typed in the Find dialog. Completion is checked after KP8.
-    needle = phrase[2:-3]
+def find_in_review(root, label, phrase, owner_pid, trace):
+    # Orca 50.3 searches line, zone, then WORD. A cross-word needle may
+    # appear in the first two and still be rejected by the final stage.
+    word = phrase.split()[-1]
+    needle = word[1:-1]
     original = run("xdotool", "getwindowfocus")
-    assert original.isdecimal() and len(needle.split()) == 2
+    assert original.isdecimal() and needle.isalpha() and len(needle) >= 3
+    debug = root / "orca-debug.log"
+    debug_offset = debug.stat().st_size
     find = []
 
     def dialog_focused():
@@ -250,6 +254,7 @@ def find_in_review(root, label, phrase, owner_pid):
     run("xdotool", "key", "--clearmodifiers", "ctrl+a")
     run("xdotool", "type", "--clearmodifiers", "--", needle)
     assert run("xdotool", "getwindowfocus") == find[0]
+    submitted_ns = time.monotonic_ns()
     run("xdotool", "key", "--clearmodifiers", "Return")
     until(lambda: run("xdotool", "getwindowfocus") == original,
           "Find did not return focus to the original window")
@@ -259,7 +264,19 @@ def find_in_review(root, label, phrase, owner_pid):
             break
     else:
         raise RuntimeError("speech did not settle after Find")
-    print(json.dumps({"find_case": label, "needle": needle, "window": original,
+    def word_matched():
+        with debug.open("rb") as stream:
+            stream.seek(debug_offset)
+            lines = stream.read().decode(errors="replace").splitlines()
+        return any(
+            "FLAT REVIEW FINDER: Looking in WORD='" in line
+            and line.split("Looking in WORD='", 1)[1].split("'. Match:", 1)[0].strip() == word
+            and f"match='{needle}'" in line for line in lines
+        )
+
+    until(word_matched, "Orca did not positively match the unique preview word")
+    assert not correlate_speech(trace.snapshot(), "string not found", submitted_ns)
+    print(json.dumps({"find_case": label, "needle": needle, "matched_word": word, "window": original,
                       "dialog": find[0], "dialog_title": find[1], "orca_pid": owner_pid,
                       "quiet": quiet}), flush=True)
 
@@ -319,10 +336,10 @@ def exercise_files(root, executable, trace, orca_pid):
                     quiet_trials.append(quiet)
                     if quiet["frames"] >= 16000 and quiet["above_threshold"] < 64:
                         break
-                find_in_review(root, f"files-{name}", f"{name} preview", orca_pid)
+                find_in_review(root, f"files-{name}", BODY[name], orca_pid, trace)
                 pcm, events, expected, key_time = review_flat(
-                    root, trace, f"files-{name}-flat", f"{name} preview")
-                other_utterances = correlate_speech(events, f"{other} preview", key_time)
+                    root, trace, f"files-{name}-flat", BODY[name])
+                other_utterances = correlate_speech(events, BODY[other], key_time)
                 confirmed = any(x["events"] == [701, 702] and x["ordered"] for x in expected)
                 stale_completed = any(x["events"] == [701, 702] for x in other_utterances)
                 cases.append({"case": name, "expected": expected, "stale": other_utterances,
@@ -472,7 +489,7 @@ def main(root, files=None):
             run("xdotool", "key", "--clearmodifiers", "Tab")
             until(lambda: focus_is(STOCK_LINE), "stock GtkTextView did not receive focus")
             stock_before = record(root, "stock-text-before", 1.2)
-            find_in_review(root, "stock-text", STOCK_LINE, orca_proc.pid)
+            find_in_review(root, "stock-text", STOCK_LINE, orca_proc.pid, trace)
             stock_pcm, _, stock_matches, _ = review_flat(root, trace, "stock-text-flat", STOCK_LINE)
             stock_text = {"phrase": STOCK_LINE, "matches": stock_matches,
                           "quiet": stock_before, "capture": stock_pcm}

@@ -302,8 +302,8 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     fs::write(&hidden, b"hidden payload stays outside the search scope").unwrap();
     let original = fs::metadata(&raw).unwrap();
     for (folder, payload) in [
-        ("alpha", "alpha preview"),
-        ("beta", "beta preview"),
+        ("alpha", "alpha compass"),
+        ("beta", "beta lantern"),
         ("error", "\0binary preview"),
     ] {
         let folder = sub.join(folder);
@@ -461,7 +461,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         );
         preview.emit_clicked();
         until(
-            || read_preview().as_str() == "beta preview",
+            || read_preview().as_str() == "beta lantern",
             "beta publishes while the cancelled completion is still held",
         );
         let elapsed_us = started.elapsed().as_micros();
@@ -478,7 +478,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             previews_idle,
             "the old completion released only its own slot",
         );
-        assert_eq!(read_preview().as_str(), "beta preview");
+        assert_eq!(read_preview().as_str(), "beta lantern");
         assert_eq!(preview_path.text().as_str(), "sub/beta/same-preview.txt");
         assert!(
             preview_text.has_focus(),
@@ -512,7 +512,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     }
     drop(held_alpha);
     until(
-        || read_preview().as_str() == "alpha preview",
+        || read_preview().as_str() == "alpha compass",
         "only the last queued alpha starts when a slot becomes available",
     );
     assert_eq!(
@@ -527,7 +527,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         previews_idle,
         "the second stale read releases the final old slot",
     );
-    assert_eq!(read_preview().as_str(), "alpha preview");
+    assert_eq!(read_preview().as_str(), "alpha compass");
     assert_eq!(
         crate::index_search_ui::test_preview_started_count(),
         before + 3
@@ -550,7 +550,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         assert!(alpha.grab_focus());
         send_key("space");
         until(
-            || read_preview().as_str() == "alpha preview",
+            || read_preview().as_str() == "alpha compass",
             "Space on the result opens the same scoped preview",
         );
         send_key("Tab");
@@ -565,7 +565,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         );
         preview.emit_clicked();
         until(
-            || read_preview().as_str() == "alpha preview",
+            || read_preview().as_str() == "alpha compass",
             "the explicit button also opens the selected text",
         );
         preview.emit_clicked();
@@ -575,13 +575,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         );
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_ATSPI").is_some() {
             for (row, path, first_line) in [
-                (&alpha, "sub/alpha/same-preview.txt", "alpha preview"),
-                (&beta, "sub/beta/same-preview.txt", "beta preview"),
+                (&alpha, "sub/alpha/same-preview.txt", "alpha compass"),
+                (&beta, "sub/beta/same-preview.txt", "beta lantern"),
             ] {
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
                 external_preview_accessibility("row_before", path, "");
-                let hold = first_line == "alpha preview";
+                let hold = first_line == "alpha compass";
                 crate::index_search_ui::hold_test_preview_completion(hold);
                 send_key("space");
                 if hold {
@@ -650,15 +650,15 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             assert!(beta.grab_focus());
             send_key("space");
             until(
-                || read_preview().as_str() == "beta preview",
-                "keyboard beta preview bypasses the held alpha completion",
+                || read_preview().as_str() == "beta lantern",
+                "keyboard beta lantern bypasses the held alpha completion",
             );
             send_key("Tab");
             until(
                 || preview_text.has_focus(),
                 "the latest beta text has focus",
             );
-            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta preview");
+            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta lantern");
             assert!(crate::index_search_ui::test_preview_completion_waiting_for(
                 held.0
             ));
@@ -668,7 +668,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 "the held alpha completion drained after the AT-SPI check",
             );
             assert!(preview_text.has_focus());
-            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta preview");
+            external_preview_accessibility("preview", "sub/beta/same-preview.txt", "beta lantern");
             send_key("Escape");
             until(
                 || read_preview().is_empty() && beta.has_focus(),
@@ -683,9 +683,9 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             let mut samples_us = Vec::new();
             for trial in 0..30 {
                 let (row, label, payload) = if trial % 2 == 0 {
-                    (&alpha, "alpha", "alpha preview")
+                    (&alpha, "alpha", "alpha compass")
                 } else {
-                    (&beta, "beta", "beta preview")
+                    (&beta, "beta", "beta lantern")
                 };
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
@@ -864,7 +864,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     );
     drop(held_alpha);
     until(
-        || reopened_content().as_str() == "alpha preview",
+        || reopened_content().as_str() == "alpha compass",
         "the reopened panel starts its latest request in the released slot",
     );
     assert!(!previews_idle());
@@ -878,7 +878,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         before + 3
     );
     assert!(read_preview().is_empty() && preview_path.text().is_empty());
-    assert_eq!(reopened_content().as_str(), "alpha preview");
+    assert_eq!(reopened_content().as_str(), "alpha compass");
     reopened.close();
     println!(
         "files-search-preview-cancel-v1 backend={backend} mode=close queued_started=false preflight_waited=true reopened_started=1"
