@@ -24,7 +24,7 @@ jobs:
       - name: Install private accessibility and audio dependencies
         run: |
           bash scripts/ci-install-deps.sh orca speech-dispatcher speech-dispatcher-espeak-ng \
-            pulseaudio pulseaudio-utils libgtk-4-dev libjpeg-dev gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core
+            pulseaudio pulseaudio-utils libgtk-4-dev libjpeg-dev gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core openbox x11-utils
       - name: Record GTK and accessibility versions
         run: |
           mkdir -p artifacts/orca-stock
@@ -48,8 +48,22 @@ jobs:
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi LC_ALL=C.UTF-8 LANGUAGE=en_US:en
           /usr/bin/python3 -m py_compile crates/jwm_files/tests/orca-find-speech-diagnostic.py
           dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
-            bash -ec 'export JWM_ORCA_X11="$DISPLAY"; exec /usr/bin/python3 "$@"' bash \
-            crates/jwm_files/tests/orca-find-speech-diagnostic.py "$PWD/artifacts/orca-stock" "$JWM_ORCA_TEST_BINARY"
+            bash -s -- crates/jwm_files/tests/orca-find-speech-diagnostic.py "$PWD/artifacts/orca-stock" "$JWM_ORCA_TEST_BINARY" <<'SESSION'
+          set -Eeuo pipefail
+          export JWM_ORCA_X11="$DISPLAY"
+          # Find maps a real GTK dialog. A bare X server does not activate it
+          # or naturally restore focus afterwards. Use an isolated WM rather
+          # than forcing focus (which could reset Orca's review position).
+          openbox --sm-disable > "$2/window-manager.log" 2>&1 & wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for (( n = 0; n < 50; ++n )); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id #'; then break; fi
+            sleep .1
+          done
+          kill -0 "$wm"
+          xprop -root _NET_SUPPORTING_WM_CHECK | grep 'window id #' >> "$2/window-manager.log"
+          /usr/bin/python3 "$@"
+          SESSION
       - name: Retain synthetic speech logs and captured audio
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
