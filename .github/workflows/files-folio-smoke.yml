@@ -1,7 +1,7 @@
-name: Files Folio comparator smoke
+name: Files Folio return-to-search smoke
 on:
   push:
-    branches: [ci/files-folio-smoke-20261205]
+    branches: [ci/files-folio-return-20261205]
 permissions:
   contents: read
 
@@ -47,7 +47,7 @@ jobs:
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
           cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
           sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
-      - name: Open both duplicate search results through the private painted viewer
+      - name: Return to the same Folio window and open the other duplicate
         timeout-minutes: 6
         run: |
           set -euo pipefail
@@ -92,20 +92,24 @@ jobs:
           grep -Fq org.jwm.SearchBenchmarkViewer.desktop "$3/default-handler.txt"
           app=
           trap 'if [[ -n "$app" ]]; then kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :; fi' EXIT
+          "$1" "$2" > "$3/folio.log" 2>&1 &
+          app=$!
+          window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
+          xdotool windowsize "$window" 1540 940
+          xdotool windowfocus --sync "$window"
+          sleep .25
+          xdotool key --clearmodifiers slash
+          printf '%s' '机房交接' | xclip -selection clipboard -in
+          xdotool key --clearmodifiers ctrl+v
+          sleep 2
           for candidate in alpha beta; do
             export JWM_SEARCH_VIEWER_EVENTS="$3/$candidate.jsonl"
-            "$1" "$2" > "$3/$candidate-folio.log" 2>&1 &
-            app=$!
-            window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
-            xdotool windowsize "$window" 1540 940
+            test "$(xdotool getwindowpid "$window")" = "$app"
             xdotool windowfocus --sync "$window"
-            sleep .25
-            xdotool key --clearmodifiers slash
-            printf '%s' '机房交接' | xclip -selection clipboard -in
-            xdotool key --clearmodifiers ctrl+v
-            sleep 2
+            if [[ "$candidate" == beta ]]; then
+              import -window "$window" "$3/returned-search-before-down.png"
+            fi
             xdotool key --clearmodifiers Down
-            if [[ "$candidate" == beta ]]; then xdotool key --clearmodifiers Down; fi
             sleep .25
             import -window "$window" "$3/$candidate-before-open.png"
             xdotool key --clearmodifiers Return
@@ -129,17 +133,19 @@ jobs:
             import -window "$view" "$3/$candidate-viewer.png"
             xdotool windowfocus --sync "$view"
             xdotool key --clearmodifiers ctrl+w
-            kill "$app"
-            wait "$app" || :
-            app=
+            for attempt in $(seq 1 40); do
+              if ! xdotool getwindowname "$view" >/dev/null 2>&1; then break; fi
+              sleep .1
+            done
+            if xdotool getwindowname "$view" >/dev/null 2>&1; then exit 1; fi
           done
-          printf 'Two correctness observations only. No timing or cross-manager rank.\n' > "$3/limitations.txt"
+          printf 'Same window and initial search only. Two correctness observations; no timing or rank.\n' > "$3/limitations.txt"
           SH
           PRIVATE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-folio-smoke
+          name: files-folio-return
           path: ${{ runner.temp }}/folio-smoke
           if-no-files-found: warn
           retention-days: 7
