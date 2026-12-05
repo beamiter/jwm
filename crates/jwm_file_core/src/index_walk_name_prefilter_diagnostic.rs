@@ -1,0 +1,135 @@
+//! Synthetic selective-query diagnostic. Skipped nonmatching regular d_type
+//! hints are not validated metadata and this must not become a complete index.
+use super::*;
+use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
+
+struct Prefilter {
+    term: String,
+    skipped: usize,
+}
+thread_local! {
+    static ACTIVE: RefCell<Option<Prefilter>> = const { RefCell::new(None) };
+}
+
+fn matches_name(name: &OsStr, term: &str) -> bool {
+    crate::display_contains(&crate::display_native_name(name).to_lowercase(), term)
+}
+
+pub(super) fn skip(hint: FileType, name: &OsStr) -> bool {
+    if hint != FileType::RegularFile {
+        return false;
+    }
+    ACTIVE.with_borrow_mut(|slot| {
+        if let Some(p) = slot
+            && !matches_name(name, &p.term)
+        {
+            p.skipped += 1;
+            return true;
+        }
+        false
+    })
+}
+
+#[test]
+#[ignore = "requires exact disposable 100k fixture and text-only search markers"]
+fn compare_selective_scan_with_and_without_name_prefilter() {
+    let root = PathBuf::from(std::env::var_os("JWM_PREFILTER_FIXTURE").unwrap());
+    let mode = std::env::var("JWM_PREFILTER_MODE").unwrap();
+    let query = std::env::var("JWM_PREFILTER_QUERY").unwrap();
+    let (term, expected): (&str, &[(&str, &str)]) = match query.as_str() {
+        "sparse" => (
+            "机房交接",
+            &[
+                ("projects/alpha/records/机房交接.txt", "alpha-proof-4701\n"),
+                ("projects/beta/records/机房交接.txt", "beta-proof-7193\n"),
+            ],
+        ),
+        "miss" => ("no-such-sentinel-search", &[]),
+        _ => panic!("use sparse or miss"),
+    };
+    assert!(mode == "full" || mode == "prefilter");
+    let options = WalkOptions {
+        entries: 160_000,
+        directories: 8_192,
+        depth: 48,
+        show_hidden: false,
+    };
+    let root_identity = DirectoryHandle::open_without_symlinks(&root)
+        .unwrap()
+        .identity();
+    let cancel = Cancellation::default();
+    let mut watch = crate::IndexWatchSet::new().unwrap();
+    if mode == "prefilter" {
+        ACTIVE.with_borrow_mut(|x| {
+            *x = Some(Prefilter {
+                term: term.to_owned(),
+                skipped: 0,
+            })
+        });
+    }
+    let mut kept = Vec::new();
+    let mut callbacks = 0;
+    let t0 = Instant::now();
+    let summary = visit_watched_local_index(
+        &root,
+        root_identity,
+        options,
+        &cancel,
+        &mut watch,
+        |entry| {
+            callbacks += 1;
+            if entry.kind == FileKind::Regular
+                && matches_name(entry.relative.file_name().unwrap(), term)
+            {
+                kept.push((
+                    entry.relative.to_owned(),
+                    entry.identity,
+                    entry.parent_identity,
+                    t0.elapsed().as_micros(),
+                ));
+            }
+        },
+    )
+    .unwrap();
+    let done = t0.elapsed().as_micros();
+    let skipped = ACTIVE.with_borrow_mut(|x| x.take().map_or(0, |p| p.skipped));
+    assert!(!summary.incomplete && !watch.unavailable() && summary.excluded_mounts == 0);
+    assert_eq!(summary.observed_names, 106_007);
+    assert_eq!(summary.read_directories, 6_007);
+    assert_eq!(callbacks + skipped, summary.observed_names);
+    assert_eq!(kept.len(), expected.len());
+    let first = kept.first().map_or(0, |hit| hit.3);
+    let last = kept.last().map_or(0, |hit| hit.3);
+    kept.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut signer = DefaultHasher::new();
+    for ((path, item, parent, _), (wanted, payload)) in kept.iter().zip(expected.iter()) {
+        assert_eq!(path, Path::new(wanted));
+        validate_indexed_entry(
+            &root,
+            root_identity,
+            path,
+            *parent,
+            *item,
+            FileKind::Regular,
+            &cancel,
+        )
+        .unwrap();
+        let bytes = std::fs::read(root.join(path)).unwrap();
+        assert_eq!(bytes, payload.as_bytes());
+        path.hash(&mut signer);
+        item.inode.hash(&mut signer);
+        item.device.hash(&mut signer);
+        parent.inode.hash(&mut signer);
+        parent.device.hash(&mut signer);
+        bytes.hash(&mut signer);
+    }
+    println!(
+        "prefilter-scan mode={mode} case={query} names={} directories={} skipped_dtype_regular={skipped} first_us={first} last_us={last} complete_us={done} matched={} receipt={:016x}",
+        summary.observed_names,
+        summary.read_directories,
+        kept.len(),
+        signer.finish()
+    );
+}
