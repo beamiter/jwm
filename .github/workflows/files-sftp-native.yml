@@ -76,6 +76,7 @@ jobs:
           /usr/bin/python3 ../../scripts/test-remote-fault-proxy.py -v
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
           cargo test --locked remote_open_storage::tests
+          cargo test --locked remote_ssh::tests::sftp_listing
           cargo build --locked
       - name: Test native SFTP document open with a private default application
         if: matrix.display == 'x11'
