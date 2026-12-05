@@ -1092,7 +1092,11 @@ impl SearchPanel {
         if scope.is_none_or(|scope| self.index_changed(scope)) {
             return false;
         }
-        let Some(row) = self.list.selected_row().or_else(|| self.list.row_at_index(0)) else {
+        let Some(row) = self
+            .list
+            .selected_row()
+            .or_else(|| self.list.row_at_index(0))
+        else {
             return false;
         };
         if !row.grab_focus() {

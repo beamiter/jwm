@@ -759,9 +759,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         let first_result = results.row_at_index(0).unwrap();
         send_key("alt+Down");
         until(
-            || {
-                first_result.has_focus() && results.selected_row().as_ref() == Some(&first_result)
-            },
+            || first_result.has_focus() && results.selected_row().as_ref() == Some(&first_result),
             "Alt+Down focuses the first displayed result when none was selected",
         );
         assert!(read_preview().is_empty());
