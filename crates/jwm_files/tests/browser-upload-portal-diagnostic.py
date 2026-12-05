@@ -11,6 +11,7 @@ import sys
 import threading
 from urllib.request import ProxyHandler, build_opener
 
+import pyatspi
 from gi.repository import Gio, GLib
 
 from browser_download_filemanager1 import Browser, stop, wait_for
@@ -67,6 +68,44 @@ def visible(pid):
     found = subprocess.run(("xdotool", "search", "--onlyvisible", "--pid", str(pid)),
                            capture_output=True, text=True, timeout=4, check=False)
     return set(found.stdout.splitlines())
+
+
+def select_when_ready(pid, window):
+    title = xdo("getwindowname", window, capture_output=True, text=True).stdout.strip()
+    assert title
+
+    def ready_point():
+        stack = [(app, False) for app in pyatspi.Registry.getDesktop(0)
+                 if app.get_process_id() == pid]
+        result = []
+        for _ in range(2000):
+            if not stack:
+                break
+            node, in_dialog = stack.pop()
+            if node is None:
+                continue
+            in_dialog = in_dialog or node.name == title
+            if in_dialog and node.name == "Select" and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
+                states = node.getState()
+                if all(states.contains(state) for state in
+                       (pyatspi.STATE_SHOWING, pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE)):
+                    x, y, w, h = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                    if w > 0 and h > 0:
+                        result.append((x + w // 2, y + h // 2))
+            stack.extend((child, in_dialog) for child in node)
+        assert not stack, "chooser tree exceeded bound"
+        assert len(result) <= 1, result
+        return result[0] if result else None
+
+    x, y = wait_for(ready_point, "GTK Select never became enabled after entering the fixture path")
+    rect = dict(line.split("=", 1) for line in xdo(
+        "getwindowgeometry", "--shell", window, capture_output=True, text=True).stdout.splitlines()
+        if "=" in line)
+    left, top, width, height = (int(rect[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+    assert left <= x < left + width and top <= y < top + height
+    assert xdo("getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+    print("enabled native Select hit", x, y, flush=True)
+    xdo("mousemove", str(x), str(y), "click", "1")
 
 
 def main():
@@ -170,7 +209,9 @@ def main():
                     xdo("key", "--clearmodifiers", "ctrl+v")
                     subprocess.run(("import", "-window", window, str(out / "browser-choose-entry.png")),
                                    check=True, timeout=5)
-                    xdo("key", "--clearmodifiers", "Return")
+                    # The GTK location entry validates asynchronously. An
+                    # early Return can be ignored while Select is disabled.
+                    select_when_ready(gtk_pid, window)
                     expected = {"id": field, "type": "change", "count": 1, "name": desired.name,
                                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
                 else:
